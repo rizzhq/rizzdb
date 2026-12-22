@@ -1036,7 +1036,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             bytes[8..].copy_from_slice(&lo);
             bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
             bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122/9562 variant
-            Ok(Value::text(&rizzdb_core::types::format_uuid_bytes(&bytes)))
+            Ok(Value::Uuid(bytes))
         }
         "CURRENT_DATE" => {
             if !args.is_empty() {
@@ -1298,9 +1298,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 let piece = match eval(a)? {
                     Value::Null => "NULL".to_owned(),
                     Value::Text(s) => format_pg_array_element(Some(&s)),
-                    other => {
-                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()))
-                    }
+                    other => format_pg_array_element(Some(&other.pg_text().unwrap_or_default())),
                 };
                 let added = piece.len().saturating_add(usize::from(!first));
                 let projected = out.len().saturating_add(added).saturating_add(1);
@@ -1331,8 +1329,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     Ok(Value::text(&format!("{{{elem}}}")))
                 }
                 other => {
-                    let elem =
-                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()));
+                    let elem = format_pg_array_element(Some(&other.pg_text().unwrap_or_default()));
                     let _guard = reserve_scalar_bytes(rc, elem.len().saturating_add(2))?;
                     Ok(Value::text(&format!("{{{elem}}}")))
                 }
@@ -1967,7 +1964,7 @@ pub fn format_pg_array_values(rc: &dyn Resources, values: &[Value]) -> Result<Va
         let piece = match val {
             Value::Null => "NULL".to_owned(),
             Value::Text(s) => format_pg_array_element(Some(s)),
-            other => format_pg_array_element(Some(&other.format_text().unwrap_or_default())),
+            other => format_pg_array_element(Some(&other.pg_text().unwrap_or_default())),
         };
         let added = piece.len().saturating_add(usize::from(idx > 0));
         let projected = out.len().saturating_add(added).saturating_add(1);

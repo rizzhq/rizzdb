@@ -90,14 +90,71 @@ pub(crate) fn json_path(e: &TypedExpr) -> Option<(usize, String, DataType)> {
         .then(|| (b.slot.0, path.to_owned(), target))
 }
 
+/// Whether `e` depends only on literals and/or parameters (e.g., `$1`, `CAST($1 AS BIGINT)`, `-42`).
+pub(crate) fn is_const_or_param(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Literal(..) | TypedExpr::Param { .. } => true,
+        TypedExpr::Cast { expr, .. } | TypedExpr::Neg { expr, .. } => is_const_or_param(expr),
+        _ => false,
+    }
+}
+
+/// Whether `e` contains at least one [`TypedExpr::Param`] node.
+fn has_param(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Param { .. } => true,
+        TypedExpr::Cast { expr, .. } | TypedExpr::Neg { expr, .. } => has_param(expr),
+        _ => false,
+    }
+}
+
+/// Unwraps lossless, strictly order-preserving `CAST(col AS T)` layers around a depth-0 column
+/// reference (`ADR-0026`, `ADR-0098`).
+pub(crate) fn unwrap_lossless_column(e: &TypedExpr) -> Option<usize> {
+    match e {
+        TypedExpr::Column(b) if b.depth == 0 => Some(b.slot.0),
+        TypedExpr::Cast { expr, target } => {
+            if matches!(
+                target,
+                rizzdb_core::CastTarget::Scalar { bound: Some(_), .. }
+            ) {
+                return None;
+            }
+            let from = expr.data_type()?;
+            let to = target.output_data_type();
+            if DataType::is_lossless_order_preserving_cast(from, to) {
+                unwrap_lossless_column(expr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates a parameter-free constant expression (`Literal`, `Cast`, `Neg`) at plan time.
+fn eval_const_expr(e: &TypedExpr) -> Option<Value> {
+    if has_param(e) || !is_const_or_param(e) {
+        return None;
+    }
+    let ctx = crate::QueryCtx::new(usize::MAX, 0);
+    let env = Env {
+        params: &[],
+        rc: &ctx,
+        catalog_funcs: None,
+        scans: &[],
+        cte_tables: None,
+    };
+    eval_row(e, &[], &[], &env).ok()
+}
+
 /// The JSON-path test conjunct `c` is.
 fn json_fact(c: &TypedExpr) -> Option<JsonFact> {
-    let is_value = |e: &TypedExpr| matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. });
     let ((slot, path, target), test) = match c {
         TypedExpr::Cmp { op, lhs, rhs } if *op != CmpOp::Ne => {
-            if is_value(rhs) {
+            if is_const_or_param(rhs) {
                 (json_path(lhs)?, JsonTest::Cmp(*op, (**rhs).clone()))
-            } else if is_value(lhs) {
+            } else if is_const_or_param(lhs) {
                 (
                     json_path(rhs)?,
                     JsonTest::Cmp(op.flipped(), (**lhs).clone()),
@@ -117,7 +174,7 @@ fn json_fact(c: &TypedExpr) -> Option<JsonFact> {
         TypedExpr::Func { name, args, .. } if name == "PG_IN_LIST" && args.len() > 1 => {
             let members = args[1..]
                 .iter()
-                .map(|v| is_value(v).then(|| Member::Expr(v.clone())))
+                .map(|v| is_const_or_param(v).then(|| Member::Expr(v.clone())))
                 .collect::<Option<_>>()?;
             (json_path(&args[0])?, JsonTest::In(members))
         }
@@ -194,19 +251,23 @@ fn or_of_equalities(e: &TypedExpr) -> Option<(usize, Vec<Member>)> {
     Some((slot?, out))
 }
 
-/// A comparison of a table column with a constant or parameter.
+/// A comparison of a table column (or lossless order-preserving cast thereof) with a constant or
+/// parameter expression (`ADR-0098`).
 pub(crate) fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
     let TypedExpr::Cmp { op, lhs, rhs } = e else {
         return None;
     };
-    let is_value = |e: &TypedExpr| matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. });
-    match (&**lhs, &**rhs) {
-        (TypedExpr::Column(b), v) if b.depth == 0 && is_value(v) => Some((b.slot.0, *op, v)),
-        (v, TypedExpr::Column(b)) if b.depth == 0 && is_value(v) => {
-            Some((b.slot.0, op.flipped(), v))
-        }
-        _ => None,
+    if let Some(slot) = unwrap_lossless_column(lhs)
+        && is_const_or_param(rhs)
+    {
+        return Some((slot, *op, rhs));
     }
+    if let Some(slot) = unwrap_lossless_column(rhs)
+        && is_const_or_param(lhs)
+    {
+        return Some((slot, op.flipped(), lhs));
+    }
+    None
 }
 
 /// The conjuncts of `filter`.
@@ -237,46 +298,77 @@ fn bounds(op: CmpOp, v: Value) -> Option<(Bound<Value>, Bound<Value>)> {
     })
 }
 
-/// A comparison of a column with a parameter (`index`, 1-based), the operator as seen from
-/// the column of type `dt`.
+/// An empty [`ValueRange`] on `column` of type `dt` that matches no row and prunes every zone map.
+fn empty_value_range(column: ColumnId, dt: DataType) -> ValueRange {
+    let s = dt.sample_value();
+    ValueRange {
+        column,
+        lower: Bound::Excluded(s.clone()),
+        upper: Bound::Excluded(s),
+    }
+}
+
+/// A comparison of a column with a parameterized expression (e.g. `$1`, `CAST($1 AS BIGINT)`),
+/// the operator as seen from the column of type `dt`.
 #[derive(Clone, Debug)]
 pub(crate) struct ParamRange {
     column: ColumnId,
     op: CmpOp,
-    index: usize,
+    expr: TypedExpr,
     dt: DataType,
 }
 
-/// Whether `values` give each of `params` a value of its column's type, so that
-/// [`with_param_ranges`] adds a range for each.
-pub(crate) fn param_ranges_apply(params: &[ParamRange], values: &[Value]) -> bool {
+/// Whether `env` gives every [`ParamRange`] an exact or tightened target-typed range (so that
+/// [`with_param_ranges`] answers each comparison without a residual filter).
+pub(crate) fn param_ranges_apply(params: &[ParamRange], env: &Env<'_>) -> bool {
     params.iter().all(|r| {
-        values
-            .get(r.index.wrapping_sub(1))
-            .is_some_and(|v| *v != Value::Null && r.dt.admits(v))
+        let Ok(v) = eval_row(&r.expr, &[], &[], env) else {
+            return false;
+        };
+        matches!(
+            r.dt.coerce_cmp_for_target(&v, r.op),
+            rizzdb_core::TargetCmp::Exact(_)
+                | rizzdb_core::TargetCmp::Bound { .. }
+                | rizzdb_core::TargetCmp::AlwaysFalse
+        )
     })
 }
 
-/// `scan` with the ranges of `params` that `values` give a value of the column's type.
+/// `scan` with the ranges of `params` evaluated under `env` and folded into each column's type.
 pub(crate) fn with_param_ranges(
     scan: &crate::storage::ScanFilters,
     params: &[ParamRange],
-    values: &[Value],
+    env: &Env<'_>,
 ) -> crate::storage::ScanFilters {
+    use rizzdb_core::TargetCmp;
     let mut out = scan.clone();
     for r in params {
-        let Some(v) = values.get(r.index.wrapping_sub(1)) else {
+        let Ok(v) = eval_row(&r.expr, &[], &[], env) else {
             continue;
         };
-        if *v == Value::Null || !r.dt.admits(v) {
-            continue;
-        }
-        if let Some((lower, upper)) = bounds(r.op, v.clone()) {
-            out.ranges.push(ValueRange {
-                column: r.column,
-                lower,
-                upper,
-            });
+        match r.dt.coerce_cmp_for_target(&v, r.op) {
+            TargetCmp::Exact(ev) => {
+                if let Some((lower, upper)) = bounds(r.op, ev) {
+                    out.ranges.push(ValueRange {
+                        column: r.column,
+                        lower,
+                        upper,
+                    });
+                }
+            }
+            TargetCmp::Bound { value, op } => {
+                if let Some((lower, upper)) = bounds(op, value) {
+                    out.ranges.push(ValueRange {
+                        column: r.column,
+                        lower,
+                        upper,
+                    });
+                }
+            }
+            TargetCmp::AlwaysFalse => {
+                out.ranges.push(empty_value_range(r.column, r.dt));
+            }
+            TargetCmp::AlwaysTrue | TargetCmp::Unusable => {}
         }
     }
     out
@@ -301,7 +393,7 @@ impl Facts {
         def: &TableDef,
         slots: &[ColumnId],
     ) -> (crate::storage::ScanFilters, bool, Vec<ParamRange>) {
-        let ranges = self.literal_ranges(def, slots);
+        let (ranges, lit_exact) = self.literal_ranges(def, slots);
         let params = self.param_ranges(def, slots);
         // A column with one range answers its comparison.
         let columns: Vec<ColumnId> = ranges
@@ -347,7 +439,7 @@ impl Facts {
                 })
             })
             .collect();
-        let all = self.conjuncts > 0 && answered + text.len() == self.conjuncts;
+        let all = lit_exact && self.conjuncts > 0 && answered + text.len() == self.conjuncts;
         // An `IN` set keeps the rows between its least and greatest member; the filter still
         // tests the members.
         let mut ranges = ranges;
@@ -367,85 +459,129 @@ impl Facts {
         self.cmps
             .iter()
             .filter_map(|(slot, op, e)| {
-                let TypedExpr::Param { index, .. } = e else {
+                if !has_param(e) || !is_const_or_param(e) {
                     return None;
-                };
+                }
                 let column = *slots.get(*slot)?;
                 let dt = def.columns[column.index()].data_type;
-                if dt == DataType::Float64 || dt == DataType::Json || *op == CmpOp::Ne {
+                if matches!(dt, DataType::Float32 | DataType::Float64 | DataType::Json)
+                    || *op == CmpOp::Ne
+                {
                     return None;
                 }
                 Some(ParamRange {
                     column,
                     op: *op,
-                    index: *index,
+                    expr: e.clone(),
                     dt,
                 })
             })
             .collect()
     }
 
-    pub(crate) fn literal_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
-        self.cmps
-            .iter()
-            .filter_map(|(slot, op, e)| {
-                let TypedExpr::Literal(v, _) = e else {
-                    return None;
-                };
-                let column = *slots.get(*slot)?;
-                let dt = def.columns[column.index()].data_type;
-                if *v == Value::Null
-                    || dt == DataType::Float64
-                    || dt == DataType::Json
-                    || !dt.admits(v)
-                {
-                    return None;
+    pub(crate) fn literal_ranges(
+        &self,
+        def: &TableDef,
+        slots: &[ColumnId],
+    ) -> (Vec<ValueRange>, bool) {
+        use rizzdb_core::TargetCmp;
+        let mut out = Vec::new();
+        let mut all_exact = true;
+        for (slot, op, e) in &self.cmps {
+            let Some(v) = eval_const_expr(e) else {
+                continue;
+            };
+            let Some(&column) = slots.get(*slot) else {
+                continue;
+            };
+            let dt = def.columns[column.index()].data_type;
+            if v == Value::Null
+                || matches!(dt, DataType::Float32 | DataType::Float64 | DataType::Json)
+                || *op == CmpOp::Ne
+            {
+                continue;
+            }
+            match dt.coerce_cmp_for_target(&v, *op) {
+                TargetCmp::Exact(ev) => {
+                    if let Some((lower, upper)) = bounds(*op, ev) {
+                        out.push(ValueRange {
+                            column,
+                            lower,
+                            upper,
+                        });
+                    }
                 }
-                let (lower, upper) = bounds(*op, v.clone())?;
-                Some(ValueRange {
-                    column,
-                    lower,
-                    upper,
-                })
-            })
-            .collect()
+                TargetCmp::Bound { value, op: bop } => {
+                    if let Some((lower, upper)) = bounds(bop, value) {
+                        out.push(ValueRange {
+                            column,
+                            lower,
+                            upper,
+                        });
+                    }
+                }
+                TargetCmp::AlwaysFalse => {
+                    out.push(empty_value_range(column, dt));
+                }
+                TargetCmp::AlwaysTrue => {
+                    all_exact = false;
+                }
+                TargetCmp::Unusable => {}
+            }
+        }
+        (out, all_exact)
     }
 
     /// The range from the least to the greatest member of each `IN` set of literals, its
     /// `NULL` members aside.
     fn in_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
+        use rizzdb_core::TargetCmp;
         self.ins
             .iter()
             .filter_map(|(slot, members)| {
                 let column = *slots.get(*slot)?;
                 let dt = def.columns[column.index()].data_type;
-                if dt == DataType::Float64 || dt == DataType::Json {
+                if matches!(dt, DataType::Float32 | DataType::Float64 | DataType::Json) {
                     return None;
                 }
-                let (mut lo, mut hi): (Option<&Value>, Option<&Value>) = (None, None);
+                let (mut lo, mut hi): (Option<Value>, Option<Value>) = (None, None);
+                let mut saw_any = false;
                 for m in members {
                     let v = match m {
-                        Member::Value(v) | Member::Expr(TypedExpr::Literal(v, _)) => v,
-                        Member::Expr(_) => return None,
+                        Member::Value(v) => v.clone(),
+                        Member::Expr(e) => eval_const_expr(e)?,
                     };
-                    if *v == Value::Null {
+                    if v == Value::Null {
                         continue;
                     }
-                    if !dt.admits(v) {
-                        return None;
+                    saw_any = true;
+                    let ev = match dt.coerce_cmp_for_target(&v, CmpOp::Eq) {
+                        TargetCmp::Exact(ev) => ev,
+                        TargetCmp::AlwaysFalse => continue,
+                        _ => return None,
+                    };
+                    if lo
+                        .as_ref()
+                        .is_none_or(|l| ev.sql_cmp(l) == Some(std::cmp::Ordering::Less))
+                    {
+                        lo = Some(ev.clone());
                     }
-                    if lo.is_none_or(|l| v.sql_cmp(l) == Some(std::cmp::Ordering::Less)) {
-                        lo = Some(v);
-                    }
-                    if hi.is_none_or(|h| v.sql_cmp(h) == Some(std::cmp::Ordering::Greater)) {
-                        hi = Some(v);
+                    if hi
+                        .as_ref()
+                        .is_none_or(|h| ev.sql_cmp(h) == Some(std::cmp::Ordering::Greater))
+                    {
+                        hi = Some(ev);
                     }
                 }
-                Some(ValueRange {
-                    column,
-                    lower: Bound::Included(lo?.clone()),
-                    upper: Bound::Included(hi?.clone()),
-                })
+                match (lo, hi) {
+                    (Some(lo), Some(hi)) => Some(ValueRange {
+                        column,
+                        lower: Bound::Included(lo),
+                        upper: Bound::Included(hi),
+                    }),
+                    _ if saw_any => Some(empty_value_range(column, dt)),
+                    _ => None,
+                }
             })
             .collect()
     }
@@ -501,12 +637,19 @@ impl Facts {
                 values,
                 negated: false,
             } = c
-                && let TypedExpr::Column(b) = &**expr
-                && b.depth == 0
+                && let Some(slot) = unwrap_lossless_column(expr)
                 && !values.is_empty()
             {
                 let members = values.values().iter().cloned().map(Member::Value);
-                facts.ins.push((b.slot.0, members.collect()));
+                facts.ins.push((slot, members.collect()));
+            } else if let TypedExpr::Func { name, args, .. } = c
+                && name == "PG_IN_LIST"
+                && args.len() > 1
+                && let Some(slot) = unwrap_lossless_column(&args[0])
+                && args[1..].iter().all(is_const_or_param)
+            {
+                let members = args[1..].iter().cloned().map(Member::Expr).collect();
+                facts.ins.push((slot, members));
             } else if let TypedExpr::Or(..) = c {
                 match or_of_equalities(c) {
                     Some(set) => facts.ins.push(set),
@@ -586,12 +729,12 @@ struct KeyUse<'f> {
 }
 
 /// The slots of key columns `cols`, or `None` when one is not a live column or the key holds
-/// a column whose order or equality the key's encoding does not follow (`Float64`).
+/// a column whose order or equality the key's encoding does not follow (`Float32`, `Float64`).
 fn key_slots(def: &TableDef, slots: &[ColumnId], cols: &[ColumnId]) -> Option<Vec<usize>> {
     cols.iter()
         .map(|c| {
             let dt = def.columns.get(c.index())?.data_type;
-            if dt == DataType::Float64 {
+            if matches!(dt, DataType::Float32 | DataType::Float64) {
                 return None;
             }
             slots.iter().position(|s| s == c)
@@ -737,13 +880,15 @@ enum KeyValue {
 }
 
 fn key_value(e: &TypedExpr, dt: DataType, env: &Env<'_>) -> Result<KeyValue> {
+    use rizzdb_core::TargetCmp;
     let v = eval_row(e, &[], &[], env)?;
-    Ok(if v == Value::Null {
-        KeyValue::Null
-    } else if dt.admits(&v) {
-        KeyValue::Value(v)
-    } else {
-        KeyValue::Foreign
+    if v == Value::Null {
+        return Ok(KeyValue::Null);
+    }
+    Ok(match dt.coerce_cmp_for_target(&v, CmpOp::Eq) {
+        TargetCmp::Exact(ev) => KeyValue::Value(ev),
+        TargetCmp::AlwaysFalse => KeyValue::Null,
+        TargetCmp::Bound { .. } | TargetCmp::AlwaysTrue | TargetCmp::Unusable => KeyValue::Foreign,
     })
 }
 
@@ -769,25 +914,70 @@ fn key_values(
     Ok(Ok(out))
 }
 
-/// A bound of the key's next column: `Ok(None)` unbounded, `Err(..)` as [`key_values`].
+/// Evaluates composite keyset tuple values (`(a, b) > (x, y)`): every component must coerce
+/// losslessly to an exact value in its column type; otherwise falls back to residual filtering
+/// rather than folding to `Read::Nothing`.
+fn keyset_values(
+    exprs: &[&TypedExpr],
+    dts: impl Iterator<Item = DataType>,
+    env: &Env<'_>,
+) -> Result<Option<Vec<Value>>> {
+    use rizzdb_core::TargetCmp;
+    let mut out = Vec::with_capacity(exprs.len());
+    for (e, dt) in exprs.iter().zip(dts) {
+        let v = eval_row(e, &[], &[], env)?;
+        if v == Value::Null {
+            return Ok(None);
+        }
+        match dt.coerce_cmp_for_target(&v, CmpOp::Eq) {
+            TargetCmp::Exact(ev) => out.push(ev),
+            TargetCmp::Bound { .. }
+            | TargetCmp::AlwaysTrue
+            | TargetCmp::AlwaysFalse
+            | TargetCmp::Unusable => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+type ResolvedBound = (Option<(Value, bool)>, bool);
+
+/// A bound of the key's next column: `Ok((bound, always_true))`, `Err(..)` as [`key_values`].
 fn bound_value(
     b: Option<(&TypedExpr, bool)>,
+    is_lower: bool,
     dt: DataType,
     env: &Env<'_>,
-) -> Result<Resolved<Option<(Value, bool)>>> {
+) -> Result<Resolved<ResolvedBound>> {
+    use rizzdb_core::TargetCmp;
     let Some((e, incl)) = b else {
-        return Ok(Ok(None));
+        return Ok(Ok((None, false)));
     };
-    Ok(match key_value(e, dt, env)? {
-        KeyValue::Value(v) => Ok(Some((v, incl))),
-        KeyValue::Null => Err(Some(Read::Nothing)),
-        KeyValue::Foreign => Err(None),
+    let v = eval_row(e, &[], &[], env)?;
+    if v == Value::Null {
+        return Ok(Err(Some(Read::Nothing)));
+    }
+    let op = match (is_lower, incl) {
+        (true, true) => CmpOp::Ge,
+        (true, false) => CmpOp::Gt,
+        (false, true) => CmpOp::Le,
+        (false, false) => CmpOp::Lt,
+    };
+    Ok(match dt.coerce_cmp_for_target(&v, op) {
+        TargetCmp::Exact(ev) => Ok((Some((ev, incl)), false)),
+        TargetCmp::Bound { value, op: bop } => {
+            Ok((Some((value, matches!(bop, CmpOp::Le | CmpOp::Ge))), false))
+        }
+        TargetCmp::AlwaysFalse => Err(Some(Read::Nothing)),
+        TargetCmp::AlwaysTrue => Ok((None, true)),
+        TargetCmp::Unusable => Err(None),
     })
 }
 
-/// The values of an `IN` set for a key column of type `dt`, sorted and distinct, `NULL`s
-/// dropped; `None` when one is of another type (the filter decides).
+/// The values of an `IN` set for a key column of type `dt`, sorted and distinct, `NULL`s and
+/// out-of-range/impossible values dropped; `None` when one is unusable (the filter decides).
 fn member_values(members: &[Member], dt: DataType, env: &Env<'_>) -> Result<Option<Vec<Value>>> {
+    use rizzdb_core::TargetCmp;
     let mut out = Vec::with_capacity(members.len());
     for m in members {
         let v = match m {
@@ -804,10 +994,13 @@ fn member_values(members: &[Member], dt: DataType, env: &Env<'_>) -> Result<Opti
         if v == Value::Null {
             continue;
         }
-        if !dt.admits(&v) {
-            return Ok(None);
+        match dt.coerce_cmp_for_target(&v, CmpOp::Eq) {
+            TargetCmp::Exact(ev) => out.push(ev),
+            TargetCmp::AlwaysFalse => continue,
+            TargetCmp::Bound { .. } | TargetCmp::AlwaysTrue | TargetCmp::Unusable => {
+                return Ok(None);
+            }
         }
-        out.push(v);
     }
     if out.len() > 1 {
         out.sort();
@@ -1048,7 +1241,8 @@ pub(crate) fn choose(
         };
         let icols = idx.ordered_index_columns(def);
         let u = key_use(facts, &key, &icols);
-        let Some((ranges, keep_rows)) = index_ranges(&icols, &u, facts, keep, env)? else {
+        let Some((ranges, keep_rows, bounds_exact)) = index_ranges(&icols, &u, facts, keep, env)?
+        else {
             continue;
         };
         let Some(ranges) = ranges else {
@@ -1126,19 +1320,20 @@ pub(crate) fn choose(
             unestimated_best = unestimated;
             bounded_stop_best = false;
             // The ranges hold keys of values the columns' types admit, so the entries in them
-            // satisfy every comparison that bounds them (no `Float64` key: its equality is
-            // not the encoding's); an index entry is never `NULL` where a comparison bound it.
+            // satisfy every comparison that bounds them (no `Float32`/`Float64` key: its equality
+            // is not the encoding's); an index entry is never `NULL` where a comparison bound it.
             let bounded = u
                 .keyset
                 .as_ref()
                 .map_or(usize::from(u.lower.is_some() || u.upper.is_some()), |k| {
                     k.values.len()
                 });
-            let exact = u.answered == facts.conjuncts
-                && icols
-                    .iter()
-                    .take(u.fixed() + bounded)
-                    .all(|c| c.data_type.is_key_type() && c.data_type != DataType::Float64);
+            let exact = bounds_exact
+                && u.answered == facts.conjuncts
+                && icols.iter().take(u.fixed() + bounded).all(|c| {
+                    c.data_type.is_key_type()
+                        && !matches!(c.data_type, DataType::Float32 | DataType::Float64)
+                });
             best = (cost, Read::Index(idx.id, ranges, keep_rule), exact);
         }
     }
@@ -1158,7 +1353,10 @@ fn bitmap_conds(
     let def = t.def;
     let position = |slot: usize| {
         let col = *t.slots.get(slot)?;
-        if def.columns[col.index()].data_type == DataType::Float64 {
+        if matches!(
+            def.columns[col.index()].data_type,
+            DataType::Float32 | DataType::Float64
+        ) {
             return None;
         }
         indexes
@@ -1307,11 +1505,19 @@ fn json_read(
                 continue;
             }
             match &f.test {
-                JsonTest::Cmp(op, e) => match key_value(e, f.target, env)? {
-                    KeyValue::Value(v) => {
-                        let Some((lower, upper)) = bounds(*op, v) else {
-                            continue;
-                        };
+                JsonTest::Cmp(op, e) => {
+                    use rizzdb_core::TargetCmp;
+                    let v = eval_row(e, &[], &[], env)?;
+                    if v == Value::Null {
+                        return Ok(Some(Err(Read::Nothing)));
+                    }
+                    let range_bounds = match f.target.coerce_cmp_for_target(&v, *op) {
+                        TargetCmp::Exact(ev) => bounds(*op, ev),
+                        TargetCmp::Bound { op: bop, value } => bounds(bop, value),
+                        TargetCmp::AlwaysFalse => return Ok(Some(Err(Read::Nothing))),
+                        TargetCmp::AlwaysTrue | TargetCmp::Unusable => None,
+                    };
+                    if let Some((lower, upper)) = range_bounds {
                         let range = ValueRange {
                             column: col,
                             lower,
@@ -1320,9 +1526,7 @@ fn json_read(
                         ranges.push((format!("$.{}", f.path), f.target, range));
                         asked.push(k);
                     }
-                    KeyValue::Null => return Ok(Some(Err(Read::Nothing))),
-                    KeyValue::Foreign => {}
-                },
+                }
                 JsonTest::In(m) => match member_values(m, f.target, env)? {
                     Some(v) if v.is_empty() => return Ok(Some(Err(Read::Nothing))),
                     Some(v) => {
@@ -1427,22 +1631,26 @@ fn stop_of(
     (facts.limited && k > 0).then(|| (n, reverse, u.fixed()..u.fixed() + k))
 }
 
-/// [`stop_of`] of an index read, with whether conjuncts are left to the filter.
+/// [`stop_of`] of an index read, with whether conjuncts (or inexact `AlwaysTrue` bounds that still
+/// must reject `NULL`s) are left to the filter.
 fn index_stop(
     u: &KeyUse<'_>,
     facts: &Facts,
     keep: Option<usize>,
+    bounds_exact: bool,
 ) -> Option<(usize, bool, Range<usize>, bool)> {
-    stop_of(u, facts, keep).map(|(n, r, tie)| (n, r, tie, u.answered < facts.conjuncts))
+    stop_of(u, facts, keep)
+        .map(|(n, r, tie)| (n, r, tie, u.answered < facts.conjuncts || !bounds_exact))
 }
 
 type IndexRead = (
     Option<Vec<KeyRange>>,
     Option<(usize, bool, Range<usize>, bool)>,
+    bool,
 );
 
-/// The ranges of ordered index `idx` for `u` (`Some(None)`: nothing matches) and its keep
-/// rule; `None` when the index is not usable.
+/// The ranges of ordered index `idx` for `u` (`Some((None, _, _))`: nothing matches), its keep
+/// rule, and whether all range bounds are exact; `None` when the index is not usable.
 fn index_ranges(
     icols: &[IndexColumn],
     u: &KeyUse<'_>,
@@ -1454,7 +1662,7 @@ fn index_ranges(
     let m = u.eq.len();
     let eq = match key_values(&u.eq, dts.iter().copied(), env)? {
         Ok(v) => v,
-        Err(Some(_)) => return Ok(Some((None, None))),
+        Err(Some(_)) => return Ok(Some((None, None, true))),
         Err(None) => return Ok(None),
     };
     if let Some(members) = u.lead_in {
@@ -1462,26 +1670,30 @@ fn index_ranges(
             return Ok(None);
         };
         if values.is_empty() {
-            return Ok(Some((None, None)));
+            return Ok(Some((None, None, true)));
         }
         let tail = match key_values(&u.tail, dts[m + 1..].iter().copied(), env)? {
             Ok(v) => v,
-            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(Some(_)) => return Ok(Some((None, None, true))),
             Err(None) => return Ok(None),
         };
         // Bounds on the column after the set's and its equalities', and a cut of each range.
+        let mut bounds_exact = true;
         let (lower, upper) = match dts.get(m + 1 + tail.len()) {
             Some(dt) => {
-                let lower = match bound_value(u.lower, *dt, env)? {
+                let (lower, lt_true) = match bound_value(u.lower, true, *dt, env)? {
                     Ok(b) => b,
-                    Err(Some(_)) => return Ok(Some((None, None))),
+                    Err(Some(_)) => return Ok(Some((None, None, true))),
                     Err(None) => return Ok(None),
                 };
-                let upper = match bound_value(u.upper, *dt, env)? {
+                let (upper, ut_true) = match bound_value(u.upper, false, *dt, env)? {
                     Ok(b) => b,
-                    Err(Some(_)) => return Ok(Some((None, None))),
+                    Err(Some(_)) => return Ok(Some((None, None, true))),
                     Err(None) => return Ok(None),
                 };
+                if lt_true || ut_true {
+                    bounds_exact = false;
+                }
                 (lower, upper)
             }
             None => (None, None),
@@ -1506,33 +1718,42 @@ fn index_ranges(
             }
         }
         if ranges.is_empty() {
-            return Ok(Some((None, None)));
+            return Ok(Some((None, None, true)));
         }
-        return Ok(Some((Some(ranges), index_stop(u, facts, keep))));
+        return Ok(Some((
+            Some(ranges),
+            index_stop(u, facts, keep, bounds_exact),
+            bounds_exact,
+        )));
     }
-    let keep_rule = index_stop(u, facts, keep);
+    let has_stop = stop_of(u, facts, keep).is_some();
     let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());
-    if m == 0 && !bounded && u.keyset.is_none() && keep_rule.is_none() {
+    if m == 0 && !bounded && u.keyset.is_none() && !has_stop {
         return Ok(None);
     }
+    let mut bounds_exact = true;
     let range = if let Some(k) = &u.keyset {
-        let tail = match key_values(&k.values, dts[m..].iter().copied(), env)? {
-            Ok(v) => v,
-            Err(Some(_)) => return Ok(Some((None, None))),
-            Err(None) => return Ok(None),
+        let Some(tail) = keyset_values(&k.values, dts[m..].iter().copied(), env)? else {
+            return Ok(None);
         };
         KeyRange::index_tuple(icols, &eq, &tail, k.above, k.inclusive)?
     } else if bounded {
-        let lower = match bound_value(u.lower, dts[m], env)? {
+        let (lower, lt_true) = match bound_value(u.lower, true, dts[m], env)? {
             Ok(b) => b,
-            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(Some(_)) => return Ok(Some((None, None, true))),
             Err(None) => return Ok(None),
         };
-        let upper = match bound_value(u.upper, dts[m], env)? {
+        let (upper, ut_true) = match bound_value(u.upper, false, dts[m], env)? {
             Ok(b) => b,
-            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(Some(_)) => return Ok(Some((None, None, true))),
             Err(None) => return Ok(None),
         };
+        if lt_true || ut_true {
+            bounds_exact = false;
+        }
+        if m == 0 && lower.is_none() && upper.is_none() && !has_stop {
+            return Ok(None);
+        }
         KeyRange::index(
             icols,
             &eq,
@@ -1543,9 +1764,10 @@ fn index_ranges(
         KeyRange::index_prefix(icols, &eq)?
     };
     if range.is_empty() {
-        return Ok(Some((None, None)));
+        return Ok(Some((None, None, true)));
     }
-    Ok(Some((Some(vec![range]), keep_rule)))
+    let keep_rule = index_stop(u, facts, keep, bounds_exact);
+    Ok(Some((Some(vec![range]), keep_rule, bounds_exact)))
 }
 
 /// Where `MIN` or `MAX` of a column is read: the first or last visible tuple of an ordered
@@ -1593,10 +1815,11 @@ pub(crate) fn extremes(
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<Option<Vec<Extreme>>> {
+    use rizzdb_core::TargetCmp;
     let def = t.def;
     let key_type = |c: ColumnId| {
         let dt = def.columns[c.index()].data_type;
-        dt.is_key_type() && dt != DataType::Float64
+        dt.is_key_type() && !matches!(dt, DataType::Float32 | DataType::Float64)
     };
     if !storage.reads_extremes(def.id)
         || !facts.ins.is_empty()
@@ -1614,9 +1837,17 @@ pub(crate) fn extremes(
         if *op == CmpOp::Ne || !key_type(col) {
             return Ok(None);
         }
-        match key_value(e, def.columns[col.index()].data_type, env)? {
-            KeyValue::Value(v) => cmps.push((col, *op, v)),
-            KeyValue::Null | KeyValue::Foreign => return Ok(None),
+        let dt = def.columns[col.index()].data_type;
+        let v = eval_row(e, &[], &[], env)?;
+        if v == Value::Null {
+            return Ok(None);
+        }
+        match dt.coerce_cmp_for_target(&v, *op) {
+            TargetCmp::Exact(ev) => cmps.push((col, *op, ev)),
+            TargetCmp::Bound { value, op: bop } => cmps.push((col, bop, value)),
+            TargetCmp::AlwaysFalse | TargetCmp::AlwaysTrue | TargetCmp::Unusable => {
+                return Ok(None);
+            }
         }
     }
     let indexes = storage.indexes_of(def.id);

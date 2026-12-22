@@ -186,9 +186,9 @@ impl fmt::Debug for Json {
 /// `Eq`, `Ord` and `Hash` form a **total, internal** order used for keys, grouping and
 /// deterministic iteration: `Null` sorts first, values of different types order by variant
 /// (`Null < Bool < Int16 < Int32 < Int64 < Float32 < Float64 < Text < Json < Decimal < Date <
-/// Timestamp < Bytes`), and `Text`/`Json` compare by bytes. Within one type the order is numeric
-/// (decimals of one scale by their units, ADR-0026 decision 1). Queries never observe the
-/// cross-type order, because there are no implicit casts. SQL comparison semantics are
+/// Timestamp < Bytes < Uuid`), and `Text`/`Json`/`Uuid` compare by bytes. Within one type the
+/// order is numeric (decimals of one scale by their units, ADR-0026 decision 1). Queries never
+/// observe the cross-type order, because there are no implicit casts. SQL comparison semantics are
 /// [`Value::sql_eq`] and [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`]
 /// (ADR-0026 decision 3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -219,6 +219,8 @@ pub enum Value {
     Timestamp(TimestampMicros),
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes(Arc<[u8]>),
+    /// 128-bit RFC 4122 UUID (`UUID`).
+    Uuid([u8; 16]),
 }
 
 impl Value {
@@ -240,6 +242,11 @@ impl Value {
     /// Creates a raw binary bytes value.
     pub fn bytes(b: impl Into<Arc<[u8]>>) -> Self {
         Self::Bytes(b.into())
+    }
+
+    /// Creates a 128-bit UUID value.
+    pub const fn uuid(bytes: [u8; 16]) -> Self {
+        Self::Uuid(bytes)
     }
 
     /// Widens any integer value (`Int16`, `Int32`, `Int64`) to `i64`.
@@ -280,6 +287,7 @@ impl Value {
             Self::Date(_) => TypeKind::Date,
             Self::Timestamp(_) => TypeKind::Timestamp,
             Self::Bytes(_) => TypeKind::Bytes,
+            Self::Uuid(_) => TypeKind::Uuid,
         })
     }
 
@@ -343,6 +351,7 @@ impl Value {
             Self::Decimal(d) => d.to_string(),
             Self::Date(d) => d.to_string(),
             Self::Timestamp(t) => t.format_pg(),
+            Self::Uuid(b) => crate::types::format_uuid_bytes(b),
         })
     }
 }

@@ -1263,14 +1263,75 @@ impl TypedExpr {
             | "CARDINALITY"
             | "ARRAY_POSITION" => ExprType::Known(DataType::Int32),
             "STRING_TO_ARRAY" => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
-            "ARRAY_APPEND" | "ARRAY_CAT" => match args.first().and_then(Self::describe_data_type) {
-                Some(dt) if dt.is_array() => ExprType::Known(dt),
-                _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
-            },
-            "ARRAY_PREPEND" => match args.get(1).and_then(Self::describe_data_type) {
-                Some(dt) if dt.is_array() => ExprType::Known(dt),
-                _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
-            },
+            "ARRAY_APPEND" => {
+                let arr_elem = args
+                    .first()
+                    .and_then(Self::describe_data_type)
+                    .and_then(DataType::array_elem);
+                let elem = args.get(1).and_then(Self::describe_data_type);
+                match (arr_elem, elem) {
+                    (Some(a), Some(b)) => a
+                        .common_type(b)
+                        .and_then(DataType::array_of)
+                        .or_else(|| DataType::array_of(a))
+                        .map_or(
+                            ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                            ExprType::Known,
+                        ),
+                    (Some(a), None) => DataType::array_of(a).map_or(
+                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                        ExprType::Known,
+                    ),
+                    _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                }
+            }
+            "ARRAY_CAT" => {
+                let a = args
+                    .first()
+                    .and_then(Self::describe_data_type)
+                    .and_then(DataType::array_elem);
+                let b = args
+                    .get(1)
+                    .and_then(Self::describe_data_type)
+                    .and_then(DataType::array_elem);
+                match (a, b) {
+                    (Some(e1), Some(e2)) => e1
+                        .common_type(e2)
+                        .and_then(DataType::array_of)
+                        .or_else(|| DataType::array_of(e1))
+                        .map_or(
+                            ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                            ExprType::Known,
+                        ),
+                    (Some(e), None) | (None, Some(e)) => DataType::array_of(e).map_or(
+                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                        ExprType::Known,
+                    ),
+                    _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                }
+            }
+            "ARRAY_PREPEND" => {
+                let elem = args.first().and_then(Self::describe_data_type);
+                let arr_elem = args
+                    .get(1)
+                    .and_then(Self::describe_data_type)
+                    .and_then(DataType::array_elem);
+                match (arr_elem, elem) {
+                    (Some(a), Some(b)) => a
+                        .common_type(b)
+                        .and_then(DataType::array_of)
+                        .or_else(|| DataType::array_of(a))
+                        .map_or(
+                            ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                            ExprType::Known,
+                        ),
+                    (Some(a), None) => DataType::array_of(a).map_or(
+                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                        ExprType::Known,
+                    ),
+                    _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                }
+            }
             "GEN_RANDOM_UUID" => ExprType::Known(DataType::Uuid),
             "CURRENT_TIMESTAMP" | "NOW" => {
                 DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
@@ -2793,6 +2854,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut rhs = self.bind_expr_inner(b, params)?;
                 propagate_binary_param_types(&mut lhs, &mut rhs, params);
                 coerce_untyped_cmp_pair(&mut lhs, &mut rhs)?;
+                check_comparable_pair(&lhs, &rhs, &format!("{op:?}"))?;
                 TypedExpr::Cmp {
                     op: *op,
                     lhs: Box::new(lhs),
@@ -2875,6 +2937,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if let TypedExpr::Param { index, .. } = &inner {
             set_param(params, *index, target.output_data_type());
         }
+        if !matches!(inner, TypedExpr::Literal(Value::Null, _))
+            && let Some(from) = inner.data_type()
+            && !DataType::can_cast_to(from, target)
+        {
+            return Err(invalid(format!(
+                "cannot cast type {} to {}",
+                from.pg_type_name(),
+                target.display_sql()
+            )));
+        }
         Ok(TypedExpr::Cast {
             expr: Box::new(inner),
             target: target.clone(),
@@ -2893,6 +2965,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let mut pat = self.bind_expr_inner(pattern, params)?;
         param_as(&mut lhs, DataType::Text, params);
         param_as(&mut pat, DataType::Text, params);
+        check_text_operand(&lhs, "LIKE")?;
+        check_text_operand(&pat, "LIKE")?;
         Ok(TypedExpr::Like {
             expr: Box::new(lhs),
             pattern: Box::new(pat),
@@ -2971,6 +3045,156 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         coerce_untyped_func_cmp_literals(name, &mut bound_args)?;
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
             check_branch_types(name, &bound_args)?;
+        }
+        if matches!(name, "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM") && bound_args.len() == 2 {
+            check_comparable_pair(&bound_args[0], &bound_args[1], name)?;
+        }
+        if matches!(name, "PG_IN_LIST" | "PG_BETWEEN") && bound_args.len() >= 2 {
+            for rhs in &bound_args[1..] {
+                check_comparable_pair(&bound_args[0], rhs, name)?;
+            }
+        }
+        if matches!(
+            name,
+            "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE" | "PG_REGEX_MATCH" | "PG_REGEX_IMATCH"
+        ) && bound_args.len() >= 2
+        {
+            check_text_operand(&bound_args[0], name)?;
+            check_text_operand(&bound_args[1], name)?;
+        }
+        if matches!(name, "LOWER" | "UPPER") && bound_args.len() == 1 {
+            check_text_operand(&bound_args[0], name)?;
+        }
+        if name == "PG_ARRAY" && !bound_args.is_empty() {
+            params_as_common(bound_args.iter_mut().collect(), params);
+            check_branch_types("ARRAY", &bound_args)?;
+            let common = rizzdb_core::select_common_type_opt(
+                bound_args
+                    .iter()
+                    .filter(|e| !is_untyped_text_literal(e))
+                    .filter_map(TypedExpr::data_type)
+                    .map(Some),
+            );
+            if let Some(dt) = common
+                && dt != DataType::Text
+            {
+                for a in &mut bound_args {
+                    coerce_untyped_literal_to(a, dt)?;
+                }
+            }
+        }
+        if name == "CONCAT_OP" && bound_args.len() == 2 {
+            let ldt = bound_args[0].data_type();
+            let rdt = bound_args[1].data_type();
+            let l_arr = ldt.and_then(DataType::array_elem);
+            let r_arr = rdt.and_then(DataType::array_elem);
+            if l_arr.is_some() || r_arr.is_some() {
+                let effective = match (l_arr, r_arr) {
+                    (Some(e1), Some(e2)) => {
+                        if e1.common_type(e2).is_none() {
+                            return Err(invalid(format!(
+                                "operator does not exist: {} || {}",
+                                ldt.expect("arr").pg_type_name(),
+                                rdt.expect("arr").pg_type_name()
+                            )));
+                        }
+                        "ARRAY_CAT"
+                    }
+                    (Some(e), None) => {
+                        if is_untyped_text_literal(&bound_args[1]) {
+                            coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+                            param_as(&mut bound_args[1], e, params);
+                        } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
+                            && let Some(s) = bound_args[1].data_type()
+                        {
+                            if e.common_type(s).is_none() {
+                                return Err(invalid(format!(
+                                    "operator does not exist: {} || {}",
+                                    ldt.expect("arr").pg_type_name(),
+                                    s.pg_type_name()
+                                )));
+                            }
+                            narrow_int_literal_to_elem(&mut bound_args[1], e);
+                        }
+                        "ARRAY_APPEND"
+                    }
+                    (None, Some(e)) => {
+                        if is_untyped_text_literal(&bound_args[0]) {
+                            coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+                            param_as(&mut bound_args[0], e, params);
+                        } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
+                            && let Some(s) = bound_args[0].data_type()
+                        {
+                            if e.common_type(s).is_none() {
+                                return Err(invalid(format!(
+                                    "operator does not exist: {} || {}",
+                                    s.pg_type_name(),
+                                    rdt.expect("arr").pg_type_name()
+                                )));
+                            }
+                            narrow_int_literal_to_elem(&mut bound_args[0], e);
+                        }
+                        "ARRAY_PREPEND"
+                    }
+                    (None, None) => unreachable!(),
+                };
+                let ty = TypedExpr::infer_func_type(effective, &bound_args);
+                return Ok(TypedExpr::Func {
+                    name: effective.to_owned(),
+                    args: bound_args,
+                    ty,
+                });
+            }
+        }
+        if name == "ARRAY_APPEND" && bound_args.len() == 2 {
+            if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
+                if is_untyped_text_literal(&bound_args[1]) {
+                    coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[1].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "ARRAY_APPEND types {} and {} cannot be matched",
+                            e.pg_type_name(),
+                            s.pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[1], e);
+                }
+            }
+        } else if name == "ARRAY_PREPEND" && bound_args.len() == 2 {
+            if let Some(e) = bound_args[1].data_type().and_then(DataType::array_elem) {
+                if is_untyped_text_literal(&bound_args[0]) {
+                    coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[0].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "ARRAY_PREPEND types {} and {} cannot be matched",
+                            s.pg_type_name(),
+                            e.pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[0], e);
+                }
+            }
+        } else if name == "ARRAY_CAT"
+            && bound_args.len() == 2
+            && let (Some(e1), Some(e2)) = (
+                bound_args[0].data_type().and_then(DataType::array_elem),
+                bound_args[1].data_type().and_then(DataType::array_elem),
+            )
+            && e1.common_type(e2).is_none()
+        {
+            return Err(invalid(format!(
+                "ARRAY_CAT types {} and {} cannot be matched",
+                e1.pg_type_name(),
+                e2.pg_type_name()
+            )));
         }
         let ty = TypedExpr::infer_func_type(name, &bound_args);
         Ok(TypedExpr::Func {
@@ -3790,9 +4014,72 @@ fn coerce_untyped_literal_to(lit: &mut TypedExpr, target: DataType) -> Result<()
         return Ok(());
     };
     let parsed = target.parse_untyped_cmp_literal(s)?;
-    let ty = ExprType::of_value(&parsed);
+    let ty = if target.is_array() || target == DataType::Timestamptz {
+        ExprType::Known(target)
+    } else {
+        ExprType::of_value(&parsed)
+    };
     *lit = TypedExpr::Literal(parsed, ty);
     Ok(())
+}
+
+/// Checks that two non-NULL typed operands are comparable under [`BinaryTypeCoercer::comparison_type`].
+fn check_comparable_pair(lhs: &TypedExpr, rhs: &TypedExpr, op: &str) -> Result<()> {
+    if matches!(lhs, TypedExpr::Literal(Value::Null, _))
+        || matches!(rhs, TypedExpr::Literal(Value::Null, _))
+    {
+        return Ok(());
+    }
+    if let (Some(ldt), Some(rdt)) = (lhs.data_type(), rhs.data_type())
+        && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
+    {
+        return Err(invalid(format!(
+            "operator does not exist: {} {op} {}",
+            ldt.pg_type_name(),
+            rdt.pg_type_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that a pattern-matching (`LIKE` / `ILIKE` / regex) operand is `Text` (or `NULL`/unknown).
+fn check_text_operand(expr: &TypedExpr, op: &str) -> Result<()> {
+    if matches!(expr, TypedExpr::Literal(Value::Null, _)) {
+        return Ok(());
+    }
+    if let Some(dt) = expr.data_type()
+        && dt != DataType::Text
+    {
+        return Err(invalid(format!(
+            "operator {op} requires text operand, found {}",
+            dt.pg_type_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Narrows an integer literal (`Int64`) to a narrower integer array element type (`Int16`/`Int32`)
+/// when it fits in range, matching PostgreSQL's `int4` literal typing for `int[] || 4`.
+fn narrow_int_literal_to_elem(expr: &mut TypedExpr, elem_dt: DataType) {
+    if let TypedExpr::Literal(v, ty) = expr
+        && let Some(n) = v.as_i64()
+    {
+        match elem_dt {
+            DataType::Int16 => {
+                if let Ok(narrow) = i16::try_from(n) {
+                    *v = Value::Int16(narrow);
+                    *ty = ExprType::Known(DataType::Int16);
+                }
+            }
+            DataType::Int32 => {
+                if let Ok(narrow) = i32::try_from(n) {
+                    *v = Value::Int32(narrow);
+                    *ty = ExprType::Known(DataType::Int32);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// When one side of a binary comparison is an untyped string literal and the other has a concrete

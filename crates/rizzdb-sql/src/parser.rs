@@ -839,6 +839,26 @@ impl InValueSet {
         self.data_type
     }
 
+    /// Returns a copy of this set with every element losslessly coerced to `target`, or `None` if
+    /// the set is already typed as `target`, has no non-null values, or any element cannot be
+    /// represented losslessly in `target`.
+    #[must_use]
+    pub fn try_coerce_lossless(&self, target: DataType) -> Option<Self> {
+        if self.data_type == Some(target) || self.values.is_empty() {
+            return None;
+        }
+        let mut coerced = Vec::with_capacity(self.values.len());
+        for v in &self.values {
+            coerced.push(v.try_coerce_cmp_literal(target)?);
+        }
+        let mut out = Self::new(Some(target));
+        out.has_null = self.has_null;
+        for v in coerced {
+            out.insert(v);
+        }
+        Some(out)
+    }
+
     /// Evaluates `lv [NOT] IN self` with full SQL 3-valued NULL semantics and type checks.
     pub fn eval(&self, lv: &Value, negated: bool) -> Result<Value> {
         if self.is_empty() {
@@ -859,13 +879,13 @@ impl InValueSet {
             }
             if self.values.is_empty() || lv.sql_cmp(lv).is_none() {
                 false
-            } else if set_dt == DataType::Float64
+            } else if matches!(set_dt, DataType::Float32 | DataType::Float64)
                 && let Some(f) = lv.decimal_to_f64()
             {
-                // Match `Value::sql_cmp_mixed` / PostgreSQL `numeric = float8` semantics.
+                // Match `Value::sql_cmp_mixed` / PostgreSQL `numeric = float` semantics.
                 self.hashed
                     .contains(&rizzdb_core::SqlSetKey(Value::Float64(f)))
-            } else if let Value::Float64(f) = lv
+            } else if let Some(f) = lv.as_f64()
                 && set_dt.is_decimal()
             {
                 let fset = self.dec_as_f64.get_or_init(|| {
@@ -874,7 +894,7 @@ impl InValueSet {
                         .filter_map(Value::decimal_to_f64)
                         .collect()
                 });
-                fset.contains(f)
+                fset.contains(&rizzdb_core::F64::new(f))
             } else if mixed_compat || lv_dt == set_dt || set_dt.admits(lv) {
                 self.hashed.contains(&rizzdb_core::SqlSetKey(lv.clone()))
             } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {

@@ -453,7 +453,10 @@ pub(super) fn ranged_columns(def: &TableDef, rest: &[BoundExpr]) -> Vec<ColumnId
         if let Some((c, op, v)) = e.as_column_cmp()
             && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
             && def.columns.get(c.index()).is_some_and(|d| {
-                d.data_type != rizzdb_core::DataType::Float64 && d.data_type.admits(v)
+                !matches!(
+                    d.data_type,
+                    rizzdb_core::DataType::Float32 | rizzdb_core::DataType::Float64
+                ) && d.data_type.admits(v)
             })
             && !ranged.contains(&c)
         {

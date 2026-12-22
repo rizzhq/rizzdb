@@ -79,7 +79,9 @@ pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
         TypedExpr::UnresolvedColumn(c) => c.column.clone(),
         TypedExpr::Literal(v, _) => v.literal_text(),
         TypedExpr::Param { index, .. } => format!("${index}"),
-        TypedExpr::Cast { expr, target } => format!("CAST({} AS {target:?})", x(expr)),
+        TypedExpr::Cast { expr, target } => {
+            format!("CAST({} AS {})", x(expr), target.display_sql())
+        }
         TypedExpr::Neg { expr, .. } => format!("(-{})", x(expr)),
         TypedExpr::BinOp { op, lhs, rhs, .. } => {
             let op = match op {

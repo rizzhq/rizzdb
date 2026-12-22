@@ -397,6 +397,22 @@ pub fn canonicalize_pg_array(raw: &str, elem_dt: DataType) -> Result<String> {
     Ok(arr.format_pg_text())
 }
 
+/// Returns `true` if `raw` is a syntactically valid PostgreSQL array literal whose non-NULL
+/// elements all parse cleanly as `elem_dt` (used by [`DataType::admits`]).
+#[must_use]
+pub fn validate_pg_array(raw: &str, elem_dt: DataType) -> bool {
+    let Ok(arr) = parse_pg_array(raw) else {
+        return false;
+    };
+    if elem_dt == DataType::Text {
+        return true;
+    }
+    arr.elems.iter().all(|e| {
+        e.as_deref()
+            .is_none_or(|s| elem_dt.parse_assignment_value(s).is_ok())
+    })
+}
+
 /// Parses a PostgreSQL array literal and converts all leaf elements into typed [`Value`]s in
 /// row-major order (for `unnest(array)`).
 pub fn parse_pg_array_values(raw: &str, elem_dt: DataType) -> Result<Vec<Value>> {

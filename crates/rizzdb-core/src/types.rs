@@ -229,6 +229,10 @@ pub enum TypeKind {
     Timestamp,
     /// [`DataType::Bytes`].
     Bytes,
+    /// [`DataType::Uuid`].
+    Uuid,
+    /// [`DataType::Array`].
+    Array,
 }
 
 /// A borrowed physical value ([`Value::physical`]).
@@ -2097,6 +2101,22 @@ pub fn canonicalize_uuid(text: &str) -> Result<String> {
     Ok(format_uuid_bytes(&bytes))
 }
 
+/// Order-preserving bijection from 16 big-endian UUID bytes to `i128` (`[0x00; 16]` → `i128::MIN`,
+/// `[0xff; 16]` → `i128::MAX`) so [`DataType::Uuid`] shares [`PhysicalType::I128`] columns, zone
+/// maps, and memcomparable key encodings (`ADR-0026`, `ADR-0098`).
+#[inline]
+#[must_use]
+pub const fn uuid_to_i128(bytes: [u8; 16]) -> i128 {
+    (u128::from_be_bytes(bytes) ^ (1u128 << 127)).cast_signed()
+}
+
+/// Inverse of [`uuid_to_i128`].
+#[inline]
+#[must_use]
+pub const fn i128_to_uuid(n: i128) -> [u8; 16] {
+    (n.cast_unsigned() ^ (1u128 << 127)).to_be_bytes()
+}
+
 /// Formats an `f32` in PostgreSQL text format (`NaN`, `Infinity`, `-Infinity`, or decimal string).
 pub fn format_pg_f32(x: f32) -> String {
     if x.is_nan() {
@@ -2194,7 +2214,8 @@ impl DataType {
     }
 
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
-    /// decimals (`19 ≤ p ≤ 38`) use `I128`, narrow integers use `I16`/`I32`, `Float32` uses `F32`.
+    /// decimals (`19 ≤ p ≤ 38`) and `Uuid` use `I128`, narrow integers use `I16`/`I32`, `Float32`
+    /// uses `F32`.
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
@@ -2203,6 +2224,7 @@ impl DataType {
             DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION => {
                 PhysicalType::I128
             }
+            DataType::Uuid => PhysicalType::I128,
             DataType::Int64
             | DataType::Decimal { .. }
             | DataType::Date
@@ -2211,7 +2233,7 @@ impl DataType {
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
-            DataType::Text | DataType::Uuid | DataType::Array(_) => PhysicalType::Text,
+            DataType::Text | DataType::Array(_) => PhysicalType::Text,
             DataType::Json => PhysicalType::Json,
             DataType::Bytes => PhysicalType::Bytes,
         }
@@ -2242,8 +2264,9 @@ impl DataType {
         }
     }
 
-    /// For an `I128` type (wide `Decimal(p, s)` with `19 ≤ p ≤ 38`), the integers that are values
-    /// of it, inclusive (`±(10^p − 1)`). `None` for other types and for an invalid `Decimal`.
+    /// For an `I128` type (wide `Decimal(p, s)` with `19 ≤ p ≤ 38`, or `Uuid`), the integers that
+    /// are values of it, inclusive (`±(10^p − 1)` for wide `Decimal`, `i128::MIN..=i128::MAX` for
+    /// `Uuid`). `None` for other types and for an invalid `Decimal`.
     pub const fn i128_range(self) -> Option<(i128, i128)> {
         match self {
             DataType::Decimal { precision, scale } if precision > MAX_NARROW_DECIMAL_PRECISION => {
@@ -2252,6 +2275,7 @@ impl DataType {
                     None => None,
                 }
             }
+            DataType::Uuid => Some((i128::MIN, i128::MAX)),
             _ => None,
         }
     }
@@ -2265,7 +2289,9 @@ impl DataType {
             DataType::Float32 => TypeKind::Float32,
             DataType::Float64 => TypeKind::Float64,
             DataType::Bool => TypeKind::Bool,
-            DataType::Text | DataType::Uuid | DataType::Array(_) => TypeKind::Text,
+            DataType::Text => TypeKind::Text,
+            DataType::Uuid => TypeKind::Uuid,
+            DataType::Array(_) => TypeKind::Array,
             DataType::Json => TypeKind::Json,
             DataType::Decimal { .. } => TypeKind::Decimal,
             DataType::Date => TypeKind::Date,
@@ -2342,7 +2368,8 @@ impl DataType {
     }
 
     /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
-    /// scale and at most its precision in digits (dates and timestamps are range-checked at
+    /// scale and at most its precision in digits, for arrays valid PostgreSQL array syntax whose
+    /// elements parse as the declared element type (dates, timestamps, and UUIDs are validated at
     /// construction). NULL: `false` (nullability is the column's rule); an invalid `Decimal`
     /// type ([`DataType::is_valid`]) admits nothing.
     #[inline]
@@ -2354,11 +2381,15 @@ impl DataType {
             | (DataType::Float32, Value::Float32(_))
             | (DataType::Float64, Value::Float64(_))
             | (DataType::Bool, Value::Bool(_))
-            | (DataType::Text | DataType::Uuid | DataType::Array(_), Value::Text(_))
+            | (DataType::Text, Value::Text(_))
+            | (DataType::Uuid, Value::Uuid(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Date, Value::Date(_))
             | (DataType::Timestamp | DataType::Timestamptz, Value::Timestamp(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
+            (DataType::Array(elem), Value::Text(raw)) => {
+                crate::array::validate_pg_array(raw, elem.to_data_type())
+            }
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
                 max_units(precision, scale).is_some_and(|m| {
                     d.scale == scale && d.units().unsigned_abs() <= m.unsigned_abs()
@@ -2701,6 +2732,7 @@ impl DataType {
             Value::Date(_) => DataType::Date,
             Value::Timestamp(_) => DataType::Timestamp,
             Value::Bytes(_) => DataType::Bytes,
+            Value::Uuid(_) => DataType::Uuid,
         })
     }
 
@@ -2936,7 +2968,7 @@ impl DataType {
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
             DataType::Timestamptz => Value::Timestamp(TimestampMicros::parse_pg_tz(text)?),
-            DataType::Uuid => Value::text(&canonicalize_uuid(text)?),
+            DataType::Uuid => Value::Uuid(parse_uuid_bytes(text)?),
             DataType::Bytes => {
                 let hex = text
                     .strip_prefix("\\x")
@@ -3166,7 +3198,7 @@ impl DataType {
             DataType::Bytes => Self::parse_pg_bytea(text),
             DataType::Timestamp => TimestampMicros::parse_pg(text).map(Value::Timestamp),
             DataType::Timestamptz => TimestampMicros::parse_pg_tz(text).map(Value::Timestamp),
-            DataType::Uuid => canonicalize_uuid(text).map(|s| Value::text(&s)),
+            DataType::Uuid => parse_uuid_bytes(text).map(Value::Uuid),
             _ => self.parse_value(text),
         }
     }
@@ -3576,12 +3608,6 @@ impl DataType {
         if *val == Value::Null {
             return false;
         }
-        if let (Self::Uuid, Value::Text(raw)) = (self, val)
-            && let Ok(bytes) = parse_uuid_bytes(raw)
-        {
-            out.extend_from_slice(&bytes);
-            return true;
-        }
         if let (Self::Array(elem), Value::Text(raw)) = (self, val) {
             let start = out.len();
             if crate::array::encode_pg_binary_array(raw, elem.to_data_type(), out).is_ok() {
@@ -3663,7 +3689,7 @@ impl DataType {
                 }),
             2950 => bytes
                 .try_into()
-                .map(|arr: [u8; 16]| Value::text(&format_uuid_bytes(&arr)))
+                .map(Value::Uuid)
                 .map_err(|_| invalid_value("binary UUID expects 16 bytes")),
             _ => return None,
         })
@@ -3726,7 +3752,7 @@ impl DataType {
             }
             Self::Uuid if bytes.len() == 16 => {
                 let arr: [u8; 16] = bytes.try_into().expect("16 bytes");
-                Ok(Value::text(&format_uuid_bytes(&arr)))
+                Ok(Value::Uuid(arr))
             }
             Self::Json => {
                 let s = std::str::from_utf8(bytes)
@@ -3748,6 +3774,449 @@ impl DataType {
             ))),
         }
     }
+
+    /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `ADR-0026`, `ADR-0098`).
+    ///
+    /// Note that untyped string literals (`unknown`) are parsed at bind time before this check;
+    /// `from` here is always a concrete expression [`DataType`].
+    #[must_use]
+    pub fn can_coerce(from: DataType, to: DataType, ctx: CoercionContext) -> bool {
+        if from == to {
+            return true;
+        }
+        match ctx {
+            CoercionContext::Implicit => match (from, to) {
+                (DataType::Array(a), DataType::Array(b)) => a == b,
+                (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+                | (DataType::Timestamp, DataType::Timestamptz)
+                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                (a, b) if a.is_numeric() && b.is_numeric() => a.common_type(b) == Some(b),
+                _ => false,
+            },
+            CoercionContext::Assignment => match (from, to) {
+                (DataType::Array(a), DataType::Array(b)) => Self::can_coerce(
+                    a.to_data_type(),
+                    b.to_data_type(),
+                    CoercionContext::Assignment,
+                ),
+                (
+                    DataType::Int16 | DataType::Int32 | DataType::Int64,
+                    DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Decimal { .. }
+                    | DataType::Float32
+                    | DataType::Float64,
+                )
+                | (
+                    DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
+                    DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
+                )
+                | (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+                | (DataType::Timestamp, DataType::Timestamptz)
+                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                _ => false,
+            },
+            CoercionContext::Explicit => match (from, to) {
+                (DataType::Uuid, DataType::Text) | (DataType::Text, DataType::Uuid) => true,
+                (DataType::Uuid, _) | (_, DataType::Uuid) => false,
+                (DataType::Array(_), DataType::Text) | (DataType::Text, DataType::Array(_)) => true,
+                (DataType::Array(a), DataType::Array(b)) => Self::can_coerce(
+                    a.to_data_type(),
+                    b.to_data_type(),
+                    CoercionContext::Explicit,
+                ),
+                (DataType::Array(_), _) | (_, DataType::Array(_)) => false,
+                (DataType::Text, _) | (_, DataType::Text) => true,
+                (a, b) if a.is_numeric() && b.is_numeric() => true,
+                (DataType::Bool, b) if b.is_integer() => true,
+                (a, DataType::Bool) if a.is_integer() => true,
+                (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+                | (DataType::Timestamp | DataType::Timestamptz, DataType::Date)
+                | (DataType::Timestamp, DataType::Timestamptz)
+                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                (DataType::Json, _) | (_, DataType::Json) => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// Checks whether an explicit `CAST(from AS target)` is legal at bind time (`ADR-0098`).
+    #[must_use]
+    pub fn can_cast_to(from: DataType, target: &crate::semantics::CastTarget) -> bool {
+        use crate::semantics::CastTarget;
+        match target {
+            CastTarget::Scalar {
+                data_type: DataType::Text,
+                bound: Some(_),
+            } if from == DataType::Uuid => false,
+            CastTarget::Scalar { data_type, .. } => {
+                Self::can_coerce(from, *data_type, CoercionContext::Explicit)
+            }
+            CastTarget::UnboundedNumeric => {
+                from.is_numeric() || matches!(from, DataType::Text | DataType::Json)
+            }
+            CastTarget::Array(_) => {
+                Self::can_coerce(from, target.output_data_type(), CoercionContext::Explicit)
+            }
+        }
+    }
+
+    /// Returns a representative non-null value admitted by `self` (for static DEFAULT checks
+    /// against catalog-volatile expressions like `nextval(...)` / `gen_random_uuid()`).
+    #[must_use]
+    pub fn sample_value(self) -> Value {
+        match self {
+            DataType::Bool => Value::Bool(false),
+            DataType::Int16 => Value::Int16(1),
+            DataType::Int32 => Value::Int32(1),
+            DataType::Int64 => Value::Int64(1),
+            DataType::Float32 => Value::float32(1.0),
+            DataType::Float64 => Value::float(1.0),
+            DataType::Text => Value::text("a"),
+            DataType::Bytes => Value::bytes(Vec::new()),
+            DataType::Json => Value::Json(Json::parse("null").expect("valid json")),
+            DataType::Decimal { scale, .. } => Value::Decimal(Decimal::from_raw(scale, 0)),
+            DataType::Date => Value::Date(Date(0)),
+            DataType::Timestamp | DataType::Timestamptz => Value::Timestamp(TimestampMicros(0)),
+            DataType::Uuid => Value::Uuid([0u8; 16]),
+            DataType::Array(_) => Value::text("{}"),
+        }
+    }
+
+    /// Whether `v` can be bound directly as a parameter of inferred type `self` without casting
+    /// (`ADR-0026`, `ADR-0098`): accepts `NULL`, any value admitted by `self`, and any
+    /// `Value::Decimal` for a `Decimal` parameter (preserving natural scale).
+    #[inline]
+    #[must_use]
+    pub fn admits_param(self, v: &Value) -> bool {
+        *v == Value::Null
+            || self.admits(v)
+            || (matches!(self, DataType::Decimal { .. }) && matches!(v, Value::Decimal(_)))
+    }
+
+    /// Binds a runtime parameter value against inferred parameter type `self` (`ADR-0026`,
+    /// `ADR-0098`).
+    ///
+    /// For `Decimal` parameters, preserves the caller's exact natural scale (and exact integer
+    /// values as scale-0 `Decimal`) so `WHERE` predicates never silently round `10.555` to
+    /// `10.56` or overflow narrow column precisions; DML assignment funnels still round and
+    /// range-check on write.
+    pub fn bind_param_value(self, v: Value) -> Result<Value> {
+        if v == Value::Null {
+            return Ok(Value::Null);
+        }
+        if matches!(self, DataType::Decimal { .. }) {
+            return v.cast_unbounded_numeric();
+        }
+        if self.admits(&v) {
+            return Ok(v);
+        }
+        crate::semantics::CastRegistry::cast_scalar(v, self)
+    }
+
+    /// Human-readable SQL type name used in `EXPLAIN` output (`ADR-0026`).
+    #[must_use]
+    pub fn display_sql(self) -> String {
+        match self {
+            DataType::Int16 => "SMALLINT".to_owned(),
+            DataType::Int32 => "INT".to_owned(),
+            DataType::Int64 => "BIGINT".to_owned(),
+            DataType::Float32 => "REAL".to_owned(),
+            DataType::Float64 => "DOUBLE PRECISION".to_owned(),
+            DataType::Bool => "BOOL".to_owned(),
+            DataType::Text => "TEXT".to_owned(),
+            DataType::Json => "JSON".to_owned(),
+            DataType::Bytes => "BYTEA".to_owned(),
+            DataType::Decimal { precision, scale } => format!("DECIMAL({precision}, {scale})"),
+            DataType::Date => "DATE".to_owned(),
+            DataType::Timestamp => "TIMESTAMP".to_owned(),
+            DataType::Timestamptz => "TIMESTAMPTZ".to_owned(),
+            DataType::Uuid => "UUID".to_owned(),
+            DataType::Array(elem) => format!("{}[]", elem.to_data_type().display_sql()),
+        }
+    }
+
+    /// Returns `true` when `CAST(x AS to)` is injective and strictly order-preserving for every
+    /// value of `from` (`ADR-0026`, `ADR-0098`), allowing planners to unwrap `CAST(col AS to)`
+    /// when pushing index / primary-key / zone-map predicates and lookup joins.
+    #[must_use]
+    pub const fn is_lossless_order_preserving_cast(from: DataType, to: DataType) -> bool {
+        match (from, to) {
+            (a, b) if a.eq_const(b) => true,
+            (
+                DataType::Int16,
+                DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+            ) => true,
+            (DataType::Int32, DataType::Int64 | DataType::Float64) => true,
+            (DataType::Int16, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 5
+            }
+            (DataType::Int32, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 10
+            }
+            (DataType::Int64, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 19
+            }
+            (
+                DataType::Decimal {
+                    precision: p1,
+                    scale: s1,
+                },
+                DataType::Decimal {
+                    precision: p2,
+                    scale: s2,
+                },
+            ) => s2 >= s1 && p2.saturating_sub(s2) >= p1.saturating_sub(s1),
+            (DataType::Float32, DataType::Float64) => true,
+            (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+            | (DataType::Timestamp, DataType::Timestamptz)
+            | (DataType::Timestamptz, DataType::Timestamp) => true,
+            _ => false,
+        }
+    }
+
+    const fn eq_const(self, other: DataType) -> bool {
+        match (self, other) {
+            (DataType::Int16, DataType::Int16)
+            | (DataType::Int32, DataType::Int32)
+            | (DataType::Int64, DataType::Int64)
+            | (DataType::Float32, DataType::Float32)
+            | (DataType::Float64, DataType::Float64)
+            | (DataType::Bool, DataType::Bool)
+            | (DataType::Text, DataType::Text)
+            | (DataType::Json, DataType::Json)
+            | (DataType::Bytes, DataType::Bytes)
+            | (DataType::Date, DataType::Date)
+            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::Timestamptz, DataType::Timestamptz)
+            | (DataType::Uuid, DataType::Uuid) => true,
+            (
+                DataType::Decimal {
+                    precision: p1,
+                    scale: s1,
+                },
+                DataType::Decimal {
+                    precision: p2,
+                    scale: s2,
+                },
+            ) => p1 == p2 && s1 == s2,
+            _ => false,
+        }
+    }
+
+    /// Rewrites `col <op> val` (where `col` has type `self`) into an exact or tightened
+    /// target-typed comparison for PK/index/zone-map pushdown, folding out-of-range or
+    /// fractional comparisons to [`TargetCmp::AlwaysFalse`] / [`TargetCmp::AlwaysTrue`]
+    /// (`ADR-0026`, `ADR-0098`).
+    #[must_use]
+    pub fn coerce_cmp_for_target(self, val: &Value, op: crate::ast::CmpOp) -> TargetCmp {
+        use crate::ast::CmpOp;
+        if *val == Value::Null {
+            return TargetCmp::Unusable;
+        }
+        if matches!(self, DataType::Float32 | DataType::Float64) {
+            return TargetCmp::Unusable;
+        }
+        if self.admits(val) {
+            return TargetCmp::Exact(val.clone());
+        }
+        let fold_below_min = |op: CmpOp| match op {
+            CmpOp::Eq | CmpOp::Lt | CmpOp::Le => TargetCmp::AlwaysFalse,
+            CmpOp::Gt | CmpOp::Ge | CmpOp::Ne => TargetCmp::AlwaysTrue,
+        };
+        let fold_above_max = |op: CmpOp| match op {
+            CmpOp::Eq | CmpOp::Gt | CmpOp::Ge => TargetCmp::AlwaysFalse,
+            CmpOp::Lt | CmpOp::Le | CmpOp::Ne => TargetCmp::AlwaysTrue,
+        };
+        let fold_discrete = |floor_i: i128,
+                             is_exact: bool,
+                             min_v: i128,
+                             max_v: i128,
+                             make: &dyn Fn(i128) -> Value|
+         -> TargetCmp {
+            if is_exact {
+                if floor_i < min_v {
+                    return fold_below_min(op);
+                }
+                if floor_i > max_v {
+                    return fold_above_max(op);
+                }
+                return TargetCmp::Exact(make(floor_i));
+            }
+            let ceil_i = floor_i + 1;
+            match op {
+                CmpOp::Eq => TargetCmp::AlwaysFalse,
+                CmpOp::Ne => TargetCmp::AlwaysTrue,
+                CmpOp::Lt | CmpOp::Le => {
+                    if floor_i < min_v {
+                        TargetCmp::AlwaysFalse
+                    } else if floor_i >= max_v {
+                        TargetCmp::AlwaysTrue
+                    } else {
+                        TargetCmp::Bound {
+                            value: make(floor_i),
+                            op: CmpOp::Le,
+                        }
+                    }
+                }
+                CmpOp::Gt | CmpOp::Ge => {
+                    if ceil_i > max_v {
+                        TargetCmp::AlwaysFalse
+                    } else if ceil_i <= min_v {
+                        TargetCmp::AlwaysTrue
+                    } else {
+                        TargetCmp::Bound {
+                            value: make(ceil_i),
+                            op: CmpOp::Ge,
+                        }
+                    }
+                }
+            }
+        };
+
+        match self {
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                let (min_v, max_v): (i128, i128) = match self {
+                    DataType::Int16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+                    DataType::Int32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+                    DataType::Int64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+                    _ => unreachable!(),
+                };
+                let make = |n: i128| match self {
+                    DataType::Int16 => Value::Int16(i16::try_from(n).expect("in i16 range")),
+                    DataType::Int32 => Value::Int32(i32::try_from(n).expect("in i32 range")),
+                    DataType::Int64 => Value::Int64(i64::try_from(n).expect("in i64 range")),
+                    _ => unreachable!(),
+                };
+                if let Some(n) = val.as_i64() {
+                    return fold_discrete(i128::from(n), true, min_v, max_v, &make);
+                }
+                if let Value::Decimal(d) = val {
+                    if d.scale() == 0 {
+                        return fold_discrete(d.units(), true, min_v, max_v, &make);
+                    }
+                    let Some(&factor) = POW10.get(usize::from(d.scale())) else {
+                        return TargetCmp::Unusable;
+                    };
+                    let q = d.units().div_euclid(factor);
+                    let rem = d.units().rem_euclid(factor);
+                    return fold_discrete(q, rem == 0, min_v, max_v, &make);
+                }
+                if let Some(f) = val.as_f64() {
+                    if f.is_nan() {
+                        return TargetCmp::Unusable;
+                    }
+                    if f.is_infinite() {
+                        return if f.is_sign_positive() {
+                            fold_above_max(op)
+                        } else {
+                            fold_below_min(op)
+                        };
+                    }
+                    if let Some(exact) = val.try_coerce_cmp_literal(self) {
+                        return TargetCmp::Exact(exact);
+                    }
+                    return TargetCmp::Unusable;
+                }
+                TargetCmp::Unusable
+            }
+            DataType::Decimal { precision, scale } => {
+                let Some(max_u) = max_units(precision, scale) else {
+                    return TargetCmp::Unusable;
+                };
+                let min_u = -max_u;
+                let make = |u: i128| Value::Decimal(Decimal::from_raw(scale, u));
+                let d = match val {
+                    Value::Decimal(d) => *d,
+                    v if v.as_i64().is_some() => {
+                        let Ok(d) = Decimal::new(i128::from(v.as_i64().expect("int")), 0) else {
+                            return TargetCmp::Unusable;
+                        };
+                        d
+                    }
+                    _ => return TargetCmp::Unusable,
+                };
+                if d.scale() <= scale {
+                    let diff = usize::from(scale - d.scale());
+                    let Some(&factor) = POW10.get(diff) else {
+                        return TargetCmp::Unusable;
+                    };
+                    match d.units().checked_mul(factor) {
+                        Some(scaled) => fold_discrete(scaled, true, min_u, max_u, &make),
+                        None => {
+                            if d.units() < 0 {
+                                fold_below_min(op)
+                            } else {
+                                fold_above_max(op)
+                            }
+                        }
+                    }
+                } else {
+                    let diff = usize::from(d.scale() - scale);
+                    let Some(&factor) = POW10.get(diff) else {
+                        return TargetCmp::Unusable;
+                    };
+                    let q = d.units().div_euclid(factor);
+                    let rem = d.units().rem_euclid(factor);
+                    fold_discrete(q, rem == 0, min_u, max_u, &make)
+                }
+            }
+            DataType::Date => match val {
+                Value::Timestamp(ts) => {
+                    let days = i128::from(ts.micros().div_euclid(MICROS_PER_DAY));
+                    let rem = ts.micros().rem_euclid(MICROS_PER_DAY);
+                    let make =
+                        |d: i128| Value::Date(Date(i32::try_from(d).expect("in date range")));
+                    fold_discrete(
+                        days,
+                        rem == 0,
+                        i128::from(Date::MIN.0),
+                        i128::from(Date::MAX.0),
+                        &make,
+                    )
+                }
+                _ => TargetCmp::Unusable,
+            },
+            DataType::Timestamp | DataType::Timestamptz => match val {
+                Value::Date(d) => TargetCmp::Exact(Value::Timestamp(d.to_timestamp_micros())),
+                _ => TargetCmp::Unusable,
+            },
+            _ => TargetCmp::Unusable,
+        }
+    }
+}
+
+/// PostgreSQL 3-tier SQL coercion context (`parse_coerce.c`; `ADR-0026`, `ADR-0098`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoercionContext {
+    /// Implicit coercion in expressions, operators, `CASE`/`COALESCE`/`UNION`.
+    Implicit,
+    /// Assignment coercion in `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, `COPY`.
+    Assignment,
+    /// Explicit `CAST(x AS T)` / `x::T`.
+    Explicit,
+}
+
+/// Outcome of rewriting a column comparison `col <op> val` into the column's own [`DataType`]
+/// for index / primary-key / zone-map pushdown (`ADR-0026`, `ADR-0098`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetCmp {
+    /// `val` converts losslessly to the column's exact type; `col <op> value` is exact.
+    Exact(Value),
+    /// Fractional or narrower-domain value tightened to an exact target bound `col <op> value`.
+    Bound {
+        /// Tightened bound value admitted by the column's type.
+        value: Value,
+        /// Effective comparison operator (`Le` or `Ge`).
+        op: crate::ast::CmpOp,
+    },
+    /// Every non-NULL value of the column fails the predicate (predicate is identically false).
+    AlwaysFalse,
+    /// Every non-NULL value of the column satisfies the predicate (no index bound; keep residual).
+    AlwaysTrue,
+    /// Predicate cannot be rewritten into the column's type (fall back to row evaluator).
+    Unusable,
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -3835,6 +4304,7 @@ impl Value {
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.format_pg()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
+            Value::Uuid(b) => Some(format_uuid_bytes(b)),
         }
     }
 
@@ -3880,6 +4350,7 @@ impl Value {
             Value::Date(d) => format!("'{d}'"),
             Value::Timestamp(t) => format!("'{t}'"),
             Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
+            Value::Uuid(b) => format!("'{}'::uuid", format_uuid_bytes(b)),
         }
     }
 
@@ -3899,6 +4370,7 @@ impl Value {
             Value::Text(s) => Some(s.as_bytes().to_vec()),
             Value::Json(j) => Some(j.as_str().as_bytes().to_vec()),
             Value::Bytes(b) => Some(b.as_ref().to_vec()),
+            Value::Uuid(b) => Some(b.to_vec()),
             Value::Date(d) => Some(
                 d.days()
                     .saturating_sub(PG_EPOCH_DAYS_OFFSET)
@@ -3961,6 +4433,9 @@ impl Value {
                     out.push(HEX[(byte & 0x0F) as usize]);
                 }
             }
+            Value::Uuid(b) => {
+                out.extend_from_slice(format_uuid_bytes(b).as_bytes());
+            }
         }
         true
     }
@@ -3981,6 +4456,7 @@ impl Value {
             Value::Text(s) => out.extend_from_slice(s.as_bytes()),
             Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
             Value::Bytes(b) => out.extend_from_slice(b.as_ref()),
+            Value::Uuid(b) => out.extend_from_slice(b),
             Value::Date(d) => {
                 out.extend_from_slice(&d.days().saturating_sub(PG_EPOCH_DAYS_OFFSET).to_be_bytes())
             }
@@ -3995,8 +4471,8 @@ impl Value {
     }
 
     /// The borrowed physical value (ADR-0026 decision 2): decimals whose units fit in `i64` yield
-    /// `Physical::I64`; wider decimals yield `Physical::I128`. Use [`Value::physical_for`] when
-    /// matching a column's declared [`DataType`].
+    /// `Physical::I64`; wider decimals and `Uuid` yield `Physical::I128`. Use [`Value::physical_for`]
+    /// when matching a column's declared [`DataType`].
     #[inline]
     pub fn physical(&self) -> Physical<'_> {
         match self {
@@ -4019,6 +4495,7 @@ impl Value {
             Value::Date(d) => Physical::I64(i64::from(d.0)),
             Value::Timestamp(t) => Physical::I64(t.0),
             Value::Bytes(b) => Physical::Bytes(b),
+            Value::Uuid(b) => Physical::I128(uuid_to_i128(*b)),
         }
     }
 
@@ -4060,6 +4537,7 @@ impl Value {
                 debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
                 Value::Decimal(Decimal::from_raw(scale, units))
             }
+            (DataType::Uuid, Physical::I128(n)) => Value::Uuid(i128_to_uuid(n)),
             (DataType::Date, Physical::I64(days)) => {
                 debug_assert!(
                     i32::try_from(days).is_ok_and(|d| Date::from_days(d).is_ok()),
@@ -4078,9 +4556,7 @@ impl Value {
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
-            (DataType::Text | DataType::Uuid | DataType::Array(_), Physical::Text(s)) => {
-                Value::text(s)
-            }
+            (DataType::Text | DataType::Array(_), Physical::Text(s)) => Value::text(s),
             (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
             (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
             (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
@@ -4117,7 +4593,8 @@ impl Value {
             | (DataType::Float32, Physical::F32(_))
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
-            | (DataType::Text | DataType::Uuid | DataType::Array(_), Physical::Text(_))
+            | (DataType::Text | DataType::Array(_), Physical::Text(_))
+            | (DataType::Uuid, Physical::I128(_))
             | (DataType::Json, Physical::Json(_))
             | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
             _ => return None,
@@ -4127,7 +4604,7 @@ impl Value {
 
     /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
     /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
-    /// `timestamp'2024-10-04T12:00:00'`, `bytes'\x...'`.
+    /// `timestamp'2024-10-04T12:00:00'`, `bytes'\x...'`, `uuid'...'`.
     pub fn literal_text(&self) -> String {
         match self {
             Value::Null => "NULL".to_owned(),
@@ -4143,6 +4620,7 @@ impl Value {
             Value::Date(d) => format!("date'{d}'"),
             Value::Timestamp(t) => format!("timestamp'{t}'"),
             Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
+            Value::Uuid(b) => format!("uuid'{}'", format_uuid_bytes(b)),
         }
     }
 
@@ -4546,6 +5024,32 @@ impl Value {
             }
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
             (other, _) => Ok(other),
+        }
+    }
+
+    /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
+    /// `ALTER TABLE ADD COLUMN` (`ADR-0026`, `ADR-0098`).
+    ///
+    /// Coerces compatible numeric widths/scales, widens `Date` to `Timestamp`/`Timestamptz`, and
+    /// validates/canonicalizes array values (e.g., `ARRAY[1, 2]` assigned to `INT[]`). Never
+    /// implicitly parses arbitrary `Text` into `Uuid`, `Date`, `Timestamp`, `Int*`, etc. (untyped
+    /// string literals are parsed at bind time before evaluation).
+    pub fn coerce_for_assignment(self, target: DataType) -> Result<Value> {
+        if self == Value::Null {
+            return Ok(self);
+        }
+        if let (Value::Text(raw), DataType::Array(elem)) = (&self, target) {
+            let canonical = crate::array::canonicalize_pg_array(raw, elem.to_data_type())?;
+            return Ok(Value::text(&canonical));
+        }
+        if target.admits(&self) {
+            return Ok(self);
+        }
+        match (self, target) {
+            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
+                Ok(Value::Timestamp(d.to_timestamp_micros()))
+            }
+            (other, _) => other.coerce_numeric_literal(target),
         }
     }
 

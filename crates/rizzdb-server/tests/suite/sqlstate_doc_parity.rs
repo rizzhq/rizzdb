@@ -279,6 +279,12 @@ fn documented_postgresql_sqlstates_match_live_server() {
         "invalid integer text input",
         c.query_sqlstate("SELECT 'abc'::int"),
     );
+    check_row(
+        "`SMALLINT`/`INT2`",
+        "0A000",
+        "non-UTC SET TIME ZONE unsupported",
+        c.query_sqlstate("SET TIME ZONE 'America/New_York'"),
+    );
 
     // Row: CREATE TABLE / ALTER TABLE ADD COLUMN NOT NULL on non-empty table -> `23502`.
     check_row(

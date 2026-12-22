@@ -1,11 +1,13 @@
 ---
 id: ISS-3h51
 title: "Logical type integrity (Value::Uuid, CoercionContext, Decimal param WHERE) and planner cast/cross-width unwrapping"
-status: planned
+status: done
 priority: P0
 milestone: MS-0042
 depends: []
 created: 2026-12-21
+adrs: [ADR-0098]
+closed: 2026-12-22
 ---
 
 # ISS-3h51 — Logical type integrity (Value::Uuid, CoercionContext, Decimal param WHERE) and planner cast/cross-width unwrapping
@@ -64,3 +66,62 @@ Reproducers: [`SQL-uuid-array-unvalidated-text.sql`](../reviews/2026-12-21-claud
 When this closes: all three reproducers pass, `Decimal` `WHERE` parameters never silently round,
 the type-agreement oracle validates non-literal `UUID`/`Array` expressions, and the Planner
 Access-Path Invariant Oracle passes across row and column storage.
+
+## Behavior
+
+- **Native `Value::Uuid([u8; 16])` & strict `TypeKind` separation (`ADR-0098`):**
+  - `Value::Uuid([u8; 16])` is stored as a 16-byte fixed-width `PhysicalType::I128` via an
+    order-preserving bijection (`uuid_to_i128` / `i128_to_uuid`) and WAL/SSTable value tag `17`.
+  - `TypeKind::{Text, Uuid, Array}` are distinct; `DataType::admits` enforces `Value::Uuid` for
+    `Uuid` and validates PG array syntax & per-element values (`validate_pg_array`) for `Array(_)`.
+  - `gen_random_uuid()` produces `Value::Uuid`; `ARRAY[bytea]` and array formatting use `pg_text()`
+    so binary elements never collapse to empty strings.
+- **3-tier `CoercionContext` & unified assignment barrier (`ADR-0098`):**
+  - `DataType::can_coerce` / `can_cast_to` enforce PG's `Implicit` / `Assignment` / `Explicit`
+    boundaries: `uuid = text`, `uuid LIKE ...`, `uuid::varchar(n)`/`char(n)`, `array = text`,
+    mixed incompatible `ARRAY[1, 'x']`, `ARRAY_APPEND`/`ARRAY_CAT` mismatches, and implicit
+    text-to-uuid / text-to-array writes fail with `42804` (`TypeMismatch`) or `22P02`.
+  - `ARRAY || ARRAY`, `ARRAY || elem`, and `elem || ARRAY` lower to typed `ARRAY_CAT` /
+    `ARRAY_APPEND` / `ARRAY_PREPEND` with element compatibility checking.
+  - All write and DDL paths (`INSERT VALUES`, `INSERT ... SELECT`, `UPDATE`, `ON CONFLICT DO UPDATE`,
+    `DEFAULT`, `ALTER TABLE ADD COLUMN DEFAULT`, `COPY`, `TableDef::check_row`) funnel through
+    `Value::coerce_for_assignment` and strict untyped-literal rules.
+- **Non-rounding `Decimal` `WHERE` parameters:**
+  - `bind_param_values` (`DataType::admits_param` + `bind_param_value`) preserves a `Decimal`
+    parameter's natural scale in query predicates instead of rounding to the target column's scale.
+- **Honest UTC-only `TimeZone`:**
+  - `SessionGucs::try_from_startup` (including `options=-c timezone=...` / `--timezone=...`) and
+    `SET timezone` / `SET TIME ZONE` accept UTC aliases (`UTC`, `Etc/UTC`, `GMT`, `+00:00`, `LOCAL`,
+    `DEFAULT`) and reject non-UTC time zones with `0A000` (`FATAL` at startup, `ERROR` in session).
+- **Planner cast/cross-width unwrapping across all access paths (`ADR-0098`):**
+  - `DataType::coerce_cmp_for_target` folds cross-width integer, `Decimal`, and `Date`/`Timestamp`
+    literals/parameters (and lossless `CAST(col AS ...)` / `CAST($1 AS ...)`) into `Exact`,
+    `AlwaysFalse` (`Empty` / zero-key lookup), or `AlwaysTrue` (clearing `bounds_exact` so residual
+    filters still reject `NULL`s) across PK point lookups, `IN` lists (`PG_IN_LIST` & `InSet`),
+    range scans, secondary indexes, zone maps, and `DriveLeft` keyed joins (`join.rs`, guarded to
+    same-domain integers so `KeyTable::I64` never mixes `Date`/`Timestamp`).
+  - `TypeCoercer` losslessly coerces `TypedExpr::InSet` values; `Prepared::explain` binds params
+    through `bind_param_values`; `EXPLAIN` renders `CAST` targets via `CastTarget::display_sql`;
+    `Float32` is added to all `Float64` access-path/join guards.
+
+## Tests
+
+- [`crates/rizzdb-query/tests/fast/sql/type_integrity_and_planner_oracle.rs`](../../crates/rizzdb-query/tests/fast/sql/type_integrity_and_planner_oracle.rs):
+  - `sql_uuid_and_array_type_integrity_and_reopen` (row & column storage, all `SQL-uuid-array-unvalidated-text.sql` cases, `ARRAY ||`, `ARRAY[bytea]`, secondary UUID index + WAL reopen).
+  - `decimal_where_param_never_silently_rounds` (row & column storage, `10.555` / `10.550` / high-scale params across `=`, `<`, `<=`, `>`, `>=` + `EXPLAIN`).
+  - `float32_indexed_preserves_signed_zero_and_nan` (row & column storage parity vs unindexed scan).
+  - `planner_access_path_invariant_oracle` (permanent matrix over row/column × 9 types × literal/param/cast/IN/range/`DriveLeft` join/`InSet`, including `NULL` rows and out-of-range `AlwaysTrue`/`AlwaysFalse` boundaries).
+- [`crates/rizzdb-server/tests/suite/pgwire_extended.rs`](../../crates/rizzdb-server/tests/suite/pgwire_extended.rs):
+  - `pgwire_utc_only_timezone_startup_and_set` (`SQL-timezone-ignored.py` cases over startup & session `SET`).
+  - `pgwire_cross_width_param_pk_point_lookup_and_copy_validation` (`LEAD-param-type-pk-scan.py` `int2`/`int4`/`int8` OIDs + `COPY FROM STDIN` UUID/array validation).
+- [`crates/rizzdb-server/tests/suite/sqlstate_doc_parity.rs`](../../crates/rizzdb-server/tests/suite/sqlstate_doc_parity.rs): live `0A000` assertion for non-UTC `SET TIME ZONE`.
+
+## Outcome
+
+All three review reproducers (`SQL-uuid-array-unvalidated-text.sql`, `LEAD-param-type-pk-scan.py`,
+`SQL-timezone-ignored.py`) are fixed at the root cause under `ADR-0098`. Native 16-byte `Value::Uuid`,
+strict 3-tier SQL coercion across all write/DDL/query paths, non-rounding `Decimal` predicate
+parameters, honest UTC-only `TimeZone` rejection (`0A000`), and full planner cast/cross-width
+unwrapping with the permanent Planner Access-Path Invariant Oracle are in place and verified across
+row and column storage.
+

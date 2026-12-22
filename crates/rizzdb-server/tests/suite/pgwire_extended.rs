@@ -3364,3 +3364,301 @@ fn pgwire_param_inference_union_coalesce_datetime_and_regclass() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_utc_only_timezone_startup_and_set() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+
+    let send_startup = |pairs: &[(&str, &str)]| -> (Option<String>, bool) {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&196_608u32.to_be_bytes());
+        payload.extend_from_slice(b"user\0postgres\0database\0rizzdb\0");
+        for (k, v) in pairs {
+            payload.extend_from_slice(k.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(v.as_bytes());
+            payload.push(0);
+        }
+        payload.push(0);
+        let len = (payload.len() as u32 + 4).to_be_bytes();
+        s.write_all(&len).unwrap();
+        s.write_all(&payload).unwrap();
+        s.flush().unwrap();
+        let mut err_code = None;
+        loop {
+            let mut hdr = [0u8; 5];
+            if s.read_exact(&mut hdr).is_err() {
+                return (err_code, false);
+            }
+            let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; mlen];
+            s.read_exact(&mut body).unwrap();
+            match hdr[0] {
+                b'E' => {
+                    err_code = Some(parse_error_code_and_msg(&body));
+                    return (err_code, false);
+                }
+                b'Z' => {
+                    let _ = s.write_all(&[b'X', 0, 0, 0, 4]);
+                    return (None, true);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Non-UTC startup TimeZone or options=-c timezone=... must fail with FATAL 0A000.
+    for (label, pairs) in [
+        ("startup TimeZone", &[("TimeZone", "America/New_York")][..]),
+        (
+            "startup options -c timezone",
+            &[("options", "-c timezone=Europe/Prague")][..],
+        ),
+        (
+            "startup options --timezone",
+            &[("options", "--timezone=+02:00")][..],
+        ),
+    ] {
+        let (err, ok) = send_startup(pairs);
+        assert!(!ok, "{label} should fail startup");
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("0A000")),
+            "{label} expected 0A000, got {err:?}"
+        );
+    }
+
+    // UTC aliases in startup succeed.
+    for pairs in [
+        &[("TimeZone", "UTC")][..],
+        &[("options", "-c timezone=Etc/UTC")][..],
+    ] {
+        let (err, ok) = send_startup(pairs);
+        assert!(ok && err.is_none(), "UTC startup {pairs:?} failed: {err:?}");
+    }
+
+    // Session SET timezone / SET TIME ZONE: accept UTC aliases, reject non-UTC with 0A000.
+    let mut c = ExtClient::connect_plain(addr, "postgres", None).expect("connect");
+    for ok_sql in [
+        "SET timezone = 'UTC'",
+        "SET timezone = 'Etc/UTC'",
+        "SET timezone = 'GMT'",
+        "SET timezone = '+00:00'",
+        "SET TIME ZONE LOCAL",
+        "SET TIME ZONE DEFAULT",
+    ] {
+        let mut q = ok_sql.as_bytes().to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{ok_sql}: {msgs:?}");
+    }
+
+    for bad_sql in [
+        "SET timezone = 'Europe/Prague'",
+        "SET TIME ZONE 'America/New_York'",
+        "SET timezone = '+02:00'",
+        "SET TIME ZONE INTERVAL '+02:00'",
+    ] {
+        let mut q = bad_sql.as_bytes().to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 0A000 for `{bad_sql}`"));
+        assert!(
+            err.contains("0A000"),
+            "expected 0A000 for `{bad_sql}`, got {err}"
+        );
+    }
+
+    // SHOW timezone and current_setting('timezone') must still report 'UTC'.
+    for qsql in ["SHOW timezone", "SELECT current_setting('timezone')"] {
+        let mut q = qsql.as_bytes().to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        let val = msgs
+            .iter()
+            .find(|m| m.tag == b'D')
+            .map(|m| String::from_utf8(parse_data_row(&m.body)[0].clone().unwrap()).unwrap())
+            .expect(qsql);
+        assert_eq!(val, "UTC", "{qsql}");
+    }
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn pgwire_cross_width_param_pk_point_lookup_and_copy_validation() {
+    let db = Database::in_memory().expect("db");
+    db.execute("CREATE TABLE pt (id INT PRIMARY KEY, v BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE ptb (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE ucopy (id INT PRIMARY KEY, u UUID, xs INT[])")
+        .unwrap();
+    db.bulk_load(
+        "pt",
+        (0..500_i32).map(|i| {
+            vec![
+                rizzdb_core::Value::Int32(i),
+                rizzdb_core::Value::Int64(i64::from(i) * 10),
+            ]
+        }),
+    )
+    .unwrap();
+    db.bulk_load(
+        "ptb",
+        (0..500_i64).map(|i| {
+            vec![
+                rizzdb_core::Value::Int64(i),
+                rizzdb_core::Value::Int64(i * 10),
+            ]
+        }),
+    )
+    .unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "postgres", None).expect("connect");
+
+    let run_explain_ext =
+        |c: &mut ExtClient, name: &str, sql: &str, oids: &[i32], params: &[&[u8]]| -> String {
+            c.send_parse(name, sql, oids);
+            let pfmts = vec![0i16; params.len()];
+            let pvals: Vec<Option<&[u8]>> = params.iter().map(|b| Some(*b)).collect();
+            c.send_bind("", name, &pfmts, &pvals, &[0]);
+            c.send_execute("", 0);
+            c.send_sync();
+            let (msgs, status) = c.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(!msgs.iter().any(|m| m.tag == b'E'), "{sql}: {msgs:?}");
+            msgs.iter()
+                .filter(|m| m.tag == b'D')
+                .map(|m| String::from_utf8(parse_data_row(&m.body)[0].clone().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+    // psycopg 3 default int2 OID (21) against INT4 and INT8 PKs, int8 OID (20) against INT4 PK,
+    // explicit $1::int cast, and IN ($1, $2) with int2 OIDs must all plan RowPointLookup.
+    for (name, sql, oids, params, expected_substr) in [
+        (
+            "p_i4_i2",
+            "EXPLAIN SELECT v FROM pt WHERE id = $1",
+            &[21i32][..],
+            &[b"77".as_slice()][..],
+            "RowPointLookup",
+        ),
+        (
+            "p_i4_i8",
+            "EXPLAIN SELECT v FROM pt WHERE id = $1",
+            &[20i32][..],
+            &[b"77".as_slice()][..],
+            "RowPointLookup",
+        ),
+        (
+            "p_i4_cast",
+            "EXPLAIN SELECT v FROM pt WHERE id = $1::int",
+            &[21i32][..],
+            &[b"77".as_slice()][..],
+            "RowPointLookup",
+        ),
+        (
+            "p_i8_i2",
+            "EXPLAIN SELECT v FROM ptb WHERE id = $1",
+            &[21i32][..],
+            &[b"77".as_slice()][..],
+            "RowPointLookup",
+        ),
+        (
+            "p_i4_in_i2",
+            "EXPLAIN SELECT v FROM pt WHERE id IN ($1, $2)",
+            &[21i32, 21][..],
+            &[b"5".as_slice(), b"6".as_slice()][..],
+            "RowPointLookup",
+        ),
+        (
+            "p_i4_oor",
+            "EXPLAIN SELECT v FROM pt WHERE id = $1",
+            &[20i32][..],
+            &[b"3000000000".as_slice()][..],
+            "keys=[]",
+        ),
+    ] {
+        let plan = run_explain_ext(&mut c, name, sql, oids, params);
+        assert!(
+            plan.contains(expected_substr) && !plan.contains("TableColumnsScan"),
+            "{name} ({sql}) expected `{expected_substr}`, got:\n{plan}"
+        );
+    }
+
+    // COPY FROM STDIN must reject invalid UUID and invalid INT[] payloads with 22P02 while
+    // accepting canonical UUID and valid array payloads.
+    for (label, payload, expect_ok) in [
+        (
+            "valid_copy",
+            "1\tA0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11\t{1,2,3}\n",
+            true,
+        ),
+        ("bad_uuid_copy", "2\tnot-a-uuid\t{1,2}\n", false),
+        ("bad_array_copy", "3\t\\N\tnot-an-array\n", false),
+        ("bad_array_elem_copy", "4\t\\N\t{1,abc}\n", false),
+    ] {
+        let mut q = b"COPY ucopy FROM STDIN".to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let m = c.read_msg().expect("CopyInResponse");
+        assert_eq!(m.tag, b'G', "{label}: expected CopyInResponse");
+        c.send_msg(b'd', payload.as_bytes());
+        c.send_msg(b'c', &[]);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body));
+        if expect_ok {
+            assert!(err.is_none(), "{label} unexpectedly failed: {err:?}");
+        } else {
+            assert!(
+                err.as_deref().is_some_and(|e| e.contains("22P02")),
+                "{label} expected 22P02, got {err:?}"
+            );
+        }
+    }
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

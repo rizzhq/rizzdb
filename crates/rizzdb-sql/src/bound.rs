@@ -649,11 +649,15 @@ fn update_clauses(
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => {
+                check_assign_literal(id, ty, v)?;
+                BoundAssign::Literal(v.clone())
+            }
             SqlUpdateExpr::Expr(e) => {
                 hint_param(e, ty, params);
                 let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
                 finalize_expr(&mut bound.expr, Some(ty));
+                check_assign_expr(id, ty, &mut bound.expr)?;
                 BoundAssign::Expr(bound)
             }
         };
@@ -668,6 +672,41 @@ fn update_clauses(
         })
         .transpose()?;
     Ok((out, checks, returning))
+}
+
+fn check_assign_literal(col_id: rizzdb_core::ColumnId, target: DataType, v: &Value) -> Result<()> {
+    if *v == Value::Null || target.admits(v) {
+        return Ok(());
+    }
+    if let Some(from) = DataType::of_literal(v)
+        && DataType::can_coerce(from, target, rizzdb_core::CoercionContext::Assignment)
+    {
+        return Ok(());
+    }
+    Err(Error::TypeMismatch { column: col_id })
+}
+
+fn check_assign_expr(
+    col_id: rizzdb_core::ColumnId,
+    target: DataType,
+    expr: &mut TypedExpr,
+) -> Result<()> {
+    if matches!(expr, TypedExpr::Literal(Value::Null, _)) {
+        return Ok(());
+    }
+    if let TypedExpr::Literal(Value::Text(s), _) = expr
+        && target != DataType::Text
+    {
+        let parsed = target.parse_assignment_value(s)?;
+        *expr = TypedExpr::Literal(parsed, ExprType::Known(target));
+        return Ok(());
+    }
+    if let Some(from) = expr.data_type()
+        && !DataType::can_coerce(from, target, rizzdb_core::CoercionContext::Assignment)
+    {
+        return Err(Error::TypeMismatch { column: col_id });
+    }
+    Ok(())
 }
 
 fn finalize_returning(ret: &mut crate::row_bind::BoundReturning) {
@@ -787,6 +826,7 @@ fn bind_insert(
                                     params,
                                 )?;
                                 finalize_expr(&mut bound.expr, Some(ty));
+                                check_assign_expr(*id, ty, &mut bound.expr)?;
                                 BoundAssign::Expr(bound)
                             }
                         });
@@ -825,8 +865,40 @@ fn bind_insert(
         };
         bound = again;
     }
-    let (source, on_conflict, returning) = bound;
-    if let BoundInsertSource::Select(sel) = &source {
+    let (mut source, on_conflict, returning) = bound;
+    if let BoundInsertSource::Select(sel) = &mut source {
+        if sel.output_schema.len() == slots.len() {
+            for (i, &col_id) in slots.iter().enumerate() {
+                let target_ty = def.columns[col_id.index()].data_type;
+                if sel.unions.is_empty()
+                    && let Some(proj) = sel.projections.get_mut(i)
+                {
+                    if matches!(proj.expr, TypedExpr::Literal(Value::Null, _)) {
+                        proj.expr = TypedExpr::Literal(Value::Null, ExprType::Known(target_ty));
+                        proj.data_type = target_ty;
+                        sel.output_schema[i].1 = target_ty;
+                        continue;
+                    }
+                    if let TypedExpr::Literal(Value::Text(s), _) = &proj.expr
+                        && target_ty != DataType::Text
+                    {
+                        let parsed = target_ty.parse_assignment_value(s)?;
+                        proj.expr = TypedExpr::Literal(parsed, ExprType::Known(target_ty));
+                        proj.data_type = target_ty;
+                        sel.output_schema[i].1 = target_ty;
+                        continue;
+                    }
+                }
+                let src_ty = sel.output_schema[i].1;
+                if !DataType::can_coerce(
+                    src_ty,
+                    target_ty,
+                    rizzdb_core::CoercionContext::Assignment,
+                ) {
+                    return Err(Error::TypeMismatch { column: col_id });
+                }
+            }
+        }
         check_final_types(sel)?;
     }
     let defaults = def
@@ -932,11 +1004,15 @@ fn bind_on_conflict(
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => {
+                check_assign_literal(id, ty, v)?;
+                BoundAssign::Literal(v.clone())
+            }
             SqlUpdateExpr::Expr(e) => {
                 hint_param(e, ty, params);
                 let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
                 finalize_expr(&mut bound.expr, Some(ty));
+                check_assign_expr(id, ty, &mut bound.expr)?;
                 BoundAssign::Expr(bound)
             }
         };
