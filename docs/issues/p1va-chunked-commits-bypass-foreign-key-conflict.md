@@ -1,30 +1,44 @@
 ---
 id: ISS-p1va
-title: "Chunked commits bypass foreign-key conflict detection and commit orphan child rows"
+title: "Unify commit validation, FK conflict recording, and index-delta contracts across normal, chunked, and DDL commits"
 status: planned
 priority: P0
-depends: []
+milestone: MS-0042
+depends: [ISS-0yxa]
 created: 2026-12-21
 ---
 
-# ISS-p1va — Chunked commits bypass foreign-key conflict detection and commit orphan child rows
+# ISS-p1va — Unify commit validation, FK conflict recording, and index-delta contracts across normal, chunked, and DDL commits
 
 ## Goal
 
-Reported as finding 4 of the [2026-12-21 review](../reviews/2026-12-21-claude.md).
+Addresses finding 4 (`TXN-fk-chunked-commit-orphans`) of the
+[2026-12-21 review](../reviews/2026-12-21-claude.md) and eliminates the structural divergence
+between `commit_normal`, `commit_chunked`, and `commit_with_ddl` that caused multiple silent
+correctness defects:
 
-`commit_chunked` records only `record_chunked(conflict_summary)`
-(`crates/rizzdb-txn/src/txn/commit.rs:1469`) where the normal path records `key_refs`
-(`commit.rs:1048-1057`), so `index_referenced_after`
-(`crates/rizzdb-txn/src/conflict.rs:400-408`) cannot see a chunked commit. An autocommit `COPY`
-of more than 4 MiB into a foreign-key child table and a concurrent transaction deleting the
-parent both commit: a 10-row `COPY` gives the deleter `40001`, a 12,000-row `COPY` leaves
-`orphans=12000`. This contradicts the concurrent FK integrity claim in
-`docs/postgresql-compatibility.md`.
+1. **Symmetric FK conflict recording & parent schema validation in chunked commits:**
+   Extend `ChunkedCommitConflict` (`crates/rizzdb-txn/src/conflict.rs`) to record `key_refs` (or
+   per-parent-index reference sets) so `index_referenced_after` sees chunked child commits in both
+   commit orders (chunked child vs normal parent delete, and chunked child vs chunked parent
+   delete). Also validate every referenced parent `(table, index)` liveness and `index_version` in
+   `commit_chunked`, matching `commit_normal` (`commit.rs:936-946`).
+2. **Unify shared commit validation & delta-building helpers across all three commit paths:**
+   - Enforce ADR-0030 online unique-index completion (`index_complete && !probed_complete`) in
+     `commit_chunked` (currently omitted, allowing duplicate unique keys on concurrent backfill).
+   - Share the `skip_index` non-indexed `Patch` guard in `build_chunk_mutation` (currently emits
+     spurious secondary ordered-index deltas on non-indexed updates).
+   - Enforce `admit_storage`, `check_encoded_key_len`, `has_unprepared_indexes` re-check under
+     `CommitGuard`, pressure-scaled `ConflictTable` pruning, and `commit_times`/`sync_stats`
+     recording consistently across `commit_normal`, `commit_chunked`, and `commit_with_ddl`.
+3. **Eliminate silent data loss on spilled writes + staged DDL:**
+   Fix `commit_traced` (`commit.rs:208-217`) and `commit_with_ddl` (`txn/ddl.rs:2326`) /
+   `has_writes` / `has_changes` / `create_index_def` so a transaction that spilled writes before
+   staging DDL either commits spilled writes atomically with DDL or explicitly forbids mixing
+   without ever silently dropping spilled rows.
 
-Reproducer:
-[`TXN-fk-chunked-commit-orphans.py`](../reviews/2026-12-21-claude/TXN-fk-chunked-commit-orphans.py).
+Reproducer: [`TXN-fk-chunked-commit-orphans.py`](../reviews/2026-12-21-claude/TXN-fk-chunked-commit-orphans.py).
 
-When this closes: chunked commits record the parent keys they reference so a concurrent parent
-delete or key update conflicts in either commit order, and the concurrent FK tests run on both
-the normal and the chunked commit path.
+When this closes: `commit_normal`, `commit_chunked`, and `commit_with_ddl` share one validation
+and index-delta contract; concurrent FK, online unique-index backfill, non-indexed `Patch`, and
+spilled+DDL tests pass on both normal and chunked paths in row and column storage.

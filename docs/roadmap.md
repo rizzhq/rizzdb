@@ -14,7 +14,14 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- No active milestone — [MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md) closed; choose the next milestone from `## Next` below.
+- **[MS-0042 — Structural hardening: chunked commits, session/lock architecture, type integrity, and server-level oracles](milestones/0042-structural-hardening-chunked-commits-session.md)** (`active`):
+  True [ADR-0081](adr/0081-large-transactions-are-wal-chunks-with-a-commit.md) direct L0 chunked
+  publish & savepoint-compatible spill, unified commit validation & FK conflict recording,
+  chunk-aware verified backups, intent-locked `RowLockTable` + on-demand deadlock DFS + unified
+  `SqlSession`, `Value::Uuid` + strict `CoercionContext` + planner cast/cross-width unwrapping,
+  `pg_depend`-style catalog dependencies + binder arity + PG alias grammar, atomic pgwire framing
+  + strict UTF-8, read-only & accurate `verify` + release `overflow-checks = true`, upgraded
+  `SimVfs`/Loom/Shuttle/server/PG19 oracles, and documentation truthfulness.
 
 ## Next
 
