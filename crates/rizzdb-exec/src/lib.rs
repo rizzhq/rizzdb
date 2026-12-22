@@ -39,7 +39,6 @@ pub mod vector;
 mod window;
 
 use rizzdb_core::result::ResultSet;
-use rizzdb_core::semantics::CastRegistry;
 use rizzdb_core::{DataType, Error, Result, ResultBatch, Value};
 use rizzdb_sql::BoundStatement;
 
@@ -292,17 +291,14 @@ fn bind_param_values<'a>(
             ),
         });
     }
-    let admitted = |(v, dt): (&Value, &DataType)| *v == Value::Null || dt.admits(v);
-    if params.iter().zip(types).all(admitted) {
+    if params.iter().zip(types).all(|(v, dt)| dt.admits_param(v)) {
         return Ok(std::borrow::Cow::Borrowed(params));
     }
     params
         .iter()
         .zip(types.iter().map(Some).chain(std::iter::repeat(None)))
         .map(|(v, dt)| match dt {
-            Some(dt) if *v != Value::Null && !dt.admits(v) => {
-                CastRegistry::cast_scalar(v.clone(), *dt)
-            }
+            Some(dt) if *v != Value::Null => dt.bind_param_value(v.clone()),
             _ => Ok(v.clone()),
         })
         .collect::<Result<Vec<_>>>()
@@ -373,8 +369,13 @@ impl Prepared {
         ctx: &QueryCtx,
         storage: &dyn Storage,
     ) -> Result<(String, String)> {
+        let bound = if params.is_empty() && !self.params.is_empty() {
+            std::borrow::Cow::Borrowed(params)
+        } else {
+            bind_param_values(&self.params, params)?
+        };
         let env = Env {
-            params,
+            params: &bound,
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &[],

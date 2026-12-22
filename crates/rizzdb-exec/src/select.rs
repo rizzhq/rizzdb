@@ -122,7 +122,7 @@ impl TableSource {
         self.scanned_exact
             && (self.params.is_empty()
                 || self.scan_number.is_some_and(|i| i < env.scans.len())
-                    && crate::access::param_ranges_apply(&self.params, env.params))
+                    && crate::access::param_ranges_apply(&self.params, env))
             && storage.scan_filters_rows(self.table)
     }
 
@@ -131,8 +131,7 @@ impl TableSource {
     fn scan_filters<'a>(&'a self, env: &Env<'a>) -> &'a crate::storage::ScanFilters {
         match self.scan_number.and_then(|i| env.scans.get(i)) {
             Some(cell) => cell.get_or_init(|| {
-                let mut scan =
-                    crate::access::with_param_ranges(&self.scan, &self.params, env.params);
+                let mut scan = crate::access::with_param_ranges(&self.scan, &self.params, env);
                 if !scan.text.is_empty() {
                     let statement = env.rc.statement();
                     for f in &mut scan.text {

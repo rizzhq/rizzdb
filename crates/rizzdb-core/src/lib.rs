@@ -66,7 +66,7 @@ pub use semantics::{
     parse_pg_array_elements, select_common_type, select_common_type_opt,
 };
 pub use types::{
-    ArrayElemType, AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType,
-    TimestampMicros, TypeKind,
+    ArrayElemType, AvgAcc, CoercionContext, DataType, Date, Decimal, NumericOp, Physical,
+    PhysicalType, TargetCmp, TimestampMicros, TypeKind,
 };
 pub use value::{F32, F64, Json, Value};

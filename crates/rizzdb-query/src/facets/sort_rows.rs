@@ -737,7 +737,10 @@ fn page_by_values(
         return Ok(None);
     };
     let tail = &keys[1..];
-    if plan.def.columns[c.index()].data_type == rizzdb_core::DataType::Float64 {
+    if matches!(
+        plan.def.columns[c.index()].data_type,
+        rizzdb_core::DataType::Float32 | rizzdb_core::DataType::Float64
+    ) {
         return Ok(None);
     }
     // A condition on the column (a selection, a filter conjunct, a range) reads it.
@@ -903,7 +906,10 @@ fn walk_pk_sorted(
     let matches_pk = pk.iter().zip(keys.iter()).all(|(&pk_col, &(c, o))| {
         c == pk_col
             && o.is_desc() == desc
-            && plan.def.columns[pk_col.index()].data_type != rizzdb_core::DataType::Float64
+            && !matches!(
+                plan.def.columns[pk_col.index()].data_type,
+                rizzdb_core::DataType::Float32 | rizzdb_core::DataType::Float64
+            )
     });
     if !matches_pk {
         return Ok(None);
@@ -985,7 +991,11 @@ fn walk_sorted(
     }
     let plain = keys.iter().all(|(c, _)| {
         let column = &plan.def.columns[c.index()];
-        !column.nullable && column.data_type != rizzdb_core::DataType::Float64
+        !column.nullable
+            && !matches!(
+                column.data_type,
+                rizzdb_core::DataType::Float32 | rizzdb_core::DataType::Float64
+            )
     });
     if !plain {
         return Ok(None);
@@ -1008,7 +1018,10 @@ fn walk_sorted(
         if bcol.bands.is_some() {
             continue;
         }
-        if plan.def.columns[bcol.column.index()].data_type == rizzdb_core::DataType::Float64 {
+        if matches!(
+            plan.def.columns[bcol.column.index()].data_type,
+            rizzdb_core::DataType::Float32 | rizzdb_core::DataType::Float64
+        ) {
             continue;
         }
         pinned_eq

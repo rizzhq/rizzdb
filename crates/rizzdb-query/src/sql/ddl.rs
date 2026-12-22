@@ -551,8 +551,13 @@ pub(super) fn exec_stmt_in_txn(
                     default,
                     type_bound,
                 } => {
-                    let coerced_default =
-                        default.clone().coerce_numeric_literal(column.data_type)?;
+                    let coerced_default = if let Value::Text(s) = default
+                        && column.data_type != rizzdb_core::DataType::Text
+                    {
+                        column.data_type.parse_assignment_value(s)?
+                    } else {
+                        default.clone().coerce_for_assignment(column.data_type)?
+                    };
                     let _ = txn.add_column_with_bound(
                         table_id,
                         column.clone(),

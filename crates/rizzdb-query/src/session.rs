@@ -89,6 +89,76 @@ impl SessionGucs {
         gucs
     }
 
+    /// Builds session GUCs from PostgreSQL startup parameters, failing with [`Error::Unsupported`]
+    /// if the client explicitly requests a non-UTC `TimeZone` (directly or via `options=-c
+    /// timezone=...` / `--timezone=...`), while ignoring unknown non-timezone startup keys.
+    pub fn try_from_startup(params: &[(String, String)]) -> Result<Self> {
+        let mut gucs = Self::default();
+        for (k, v) in params {
+            if k.eq_ignore_ascii_case("timezone") || k.eq_ignore_ascii_case("time zone") {
+                gucs.set_param(k, Some(v))?;
+            } else if k.eq_ignore_ascii_case("options") {
+                for (opt_k, opt_v) in parse_pg_startup_options(v) {
+                    if opt_k.eq_ignore_ascii_case("timezone")
+                        || opt_k.eq_ignore_ascii_case("time_zone")
+                        || opt_k.eq_ignore_ascii_case("time zone")
+                    {
+                        gucs.set_param("timezone", Some(&opt_v))?;
+                    } else {
+                        let _ = gucs.set_param(&opt_k, Some(&opt_v));
+                    }
+                }
+            } else {
+                let _ = gucs.set_param(k, Some(v));
+            }
+        }
+        gucs.defaults = gucs.cur.clone();
+        Ok(gucs)
+    }
+
+    /// Returns whether `raw` denotes UTC (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`, `GMT0`, `GMT+0`,
+    /// `GMT-0`, `Z`, `0`, `+00:00`, `-00:00`, `LOCAL`, `DEFAULT`, etc.).
+    #[must_use]
+    pub fn is_utc_timezone(raw: &str) -> bool {
+        let s = raw.trim();
+        let lower = s.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "utc"
+                | "etc/utc"
+                | "uct"
+                | "etc/uct"
+                | "gmt"
+                | "etc/gmt"
+                | "gmt0"
+                | "gmt+0"
+                | "gmt-0"
+                | "etc/gmt0"
+                | "etc/gmt+0"
+                | "etc/gmt-0"
+                | "universal"
+                | "etc/universal"
+                | "greenwich"
+                | "etc/greenwich"
+                | "z"
+                | "0"
+                | "+0"
+                | "-0"
+                | "+00"
+                | "-00"
+                | "00:00"
+                | "+00:00"
+                | "-00:00"
+                | "+0000"
+                | "-0000"
+                | "00:00:00"
+                | "+00:00:00"
+                | "-00:00:00"
+                | "local"
+                | "default"
+        )
+    }
+
     /// Current GUC values.
     #[must_use]
     pub fn cur(&self) -> &GucValues {
@@ -171,8 +241,14 @@ impl SessionGucs {
             "timezone" | "time zone" => {
                 let next = match value {
                     None => def.time_zone.clone(),
-                    Some(v) if v.eq_ignore_ascii_case("LOCAL") => def.time_zone.clone(),
-                    Some(v) => v.to_owned(),
+                    Some(v) if Self::is_utc_timezone(v) => "UTC".to_owned(),
+                    Some(other) => {
+                        return Err(Error::Unsupported {
+                            message: format!(
+                                "unsupported TimeZone {other:?}: RizzDB operates in UTC only"
+                            ),
+                        });
+                    }
                 };
                 self.cur.time_zone = next.clone();
                 Ok(Some(("TimeZone", next)))
@@ -461,6 +537,61 @@ impl SessionGucs {
             ),
         ]
     }
+}
+
+/// Parses PostgreSQL startup `options` strings (`-c name=value`, `-cname=value`, `--name=value`)
+/// into `(name, value)` pairs, respecting backslash escapes (matching `pg_split_opts`).
+fn parse_pg_startup_options(raw: &str) -> Vec<(String, String)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+                in_token = true;
+            }
+        } else if c.is_ascii_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(c);
+            in_token = true;
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "-c" {
+            if let Some(next) = tokens.get(i + 1)
+                && let Some((k, v)) = next.split_once('=')
+            {
+                out.push((k.trim().to_owned(), v.trim().to_owned()));
+            }
+            i += 2;
+        } else if let Some(rest) = tok.strip_prefix("-c") {
+            if let Some((k, v)) = rest.split_once('=') {
+                out.push((k.trim().to_owned(), v.trim().to_owned()));
+            }
+            i += 1;
+        } else if let Some(rest) = tok.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                out.push((k.trim().to_owned(), v.trim().to_owned()));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// PostgreSQL-style transaction block state (`TBlockState` in `xact.c`).

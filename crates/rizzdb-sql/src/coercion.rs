@@ -244,10 +244,15 @@ impl TypeCoercer {
             }
             TypedExpr::InSet {
                 mut expr,
-                values,
+                mut values,
                 negated,
             } => {
                 Self::coerce_in_place(&mut expr);
+                if let Some(lhs_dt) = expr.data_type()
+                    && let Some(coerced) = values.try_coerce_lossless(lhs_dt)
+                {
+                    values = std::sync::Arc::new(coerced);
+                }
                 TypedExpr::InSet {
                     expr,
                     values,

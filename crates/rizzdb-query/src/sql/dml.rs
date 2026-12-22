@@ -114,23 +114,16 @@ impl CompiledTableConstraints {
             let dt = def.columns[cid.index()].data_type;
             let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
                 v
+            } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &expr.expr
+                && dt != rizzdb_core::DataType::Text
+            {
+                dt.parse_assignment_value(s)?
             } else {
                 let raw = match catalog_funcs {
                     Some(cf) => expr.eval_constant_with_catalog(res, cf)?,
                     None => expr.eval_constant(res)?,
                 };
-                let val = check_finite_float(raw)?;
-                if let Value::Text(s) = &val
-                    && dt != rizzdb_core::DataType::Text
-                {
-                    match dt.parse_assignment_value(s) {
-                        Ok(parsed_val) => parsed_val,
-                        Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
-                        Err(_) => val.coerce_numeric_literal(dt)?,
-                    }
-                } else {
-                    val.coerce_numeric_literal(dt)?
-                }
+                check_finite_float(raw)?.coerce_for_assignment(dt)?
             };
             if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
                 return bound.enforce_assignment(raw_val);
@@ -349,8 +342,20 @@ pub(super) fn build_table_constraints(
             // never during `CREATE TABLE`, so check type compatibility against a representative
             // value of the expression's inferred return type without advancing sequences.
             if let Some(inferred) = bound.expr.data_type() {
-                let sample = sample_value_for_type(inferred);
-                let coerced = sample.coerce_numeric_literal(col.data_type)?;
+                if !DataType::can_coerce(
+                    inferred,
+                    col.data_type,
+                    rizzdb_core::CoercionContext::Assignment,
+                ) {
+                    return Err(Error::InvalidValue {
+                        message: format!(
+                            "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                            col.name, col.data_type
+                        ),
+                    });
+                }
+                let sample = inferred.sample_value();
+                let coerced = sample.coerce_for_assignment(col.data_type)?;
                 if coerced != Value::Null && !col.data_type.admits(&coerced) {
                     return Err(Error::InvalidValue {
                         message: format!(
@@ -363,19 +368,28 @@ pub(super) fn build_table_constraints(
         } else {
             let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
                 v
+            } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
+                && col.data_type != rizzdb_core::DataType::Text
+            {
+                col.data_type.parse_assignment_value(s)?
             } else {
-                let v = check_finite_float(bound.eval_constant(&statement)?)?;
-                if let Value::Text(s) = &v
-                    && col.data_type != rizzdb_core::DataType::Text
+                if let Some(inferred) = bound.expr.data_type()
+                    && !matches!(bound.expr, rizzdb_sql::TypedExpr::Literal(Value::Null, _))
+                    && !DataType::can_coerce(
+                        inferred,
+                        col.data_type,
+                        rizzdb_core::CoercionContext::Assignment,
+                    )
                 {
-                    match col.data_type.parse_assignment_value(s) {
-                        Ok(parsed_val) => parsed_val,
-                        Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
-                        Err(_) => v.coerce_numeric_literal(col.data_type)?,
-                    }
-                } else {
-                    v.coerce_numeric_literal(col.data_type)?
+                    return Err(Error::InvalidValue {
+                        message: format!(
+                            "DEFAULT expression for column {:?} has type {:?}, incompatible with {:?}",
+                            col.name, inferred, col.data_type
+                        ),
+                    });
                 }
+                check_finite_float(bound.eval_constant(&statement)?)?
+                    .coerce_for_assignment(col.data_type)?
             };
             if sample != Value::Null && !col.data_type.admits(&sample) {
                 return Err(Error::InvalidValue {
@@ -422,19 +436,6 @@ fn expr_is_volatile_default(expr: &rizzdb_sql::TypedExpr) -> bool {
     ];
     rizzdb_exec::expr_calls_any(expr, &VOLATILE_DEFAULTS)
         || rizzdb_exec::expr_calls_any(expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS)
-}
-
-fn sample_value_for_type(dt: DataType) -> Value {
-    match dt {
-        DataType::Bool => Value::Bool(false),
-        DataType::Int16 => Value::Int16(1),
-        DataType::Int32 => Value::Int32(1),
-        DataType::Int64 => Value::Int64(1),
-        DataType::Float64 => Value::float(1.0),
-        DataType::Text => Value::text("a"),
-        DataType::Bytes => Value::bytes(vec![]),
-        _ => Value::Null,
-    }
 }
 
 pub(super) fn validate_table_checks(def: &TableDef) -> Result<()> {

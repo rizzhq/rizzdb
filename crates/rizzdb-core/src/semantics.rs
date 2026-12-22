@@ -288,6 +288,20 @@ impl CastTarget {
             Self::UnboundedNumeric | Self::Array(_) => None,
         }
     }
+
+    /// Human-readable SQL representation of this cast target for `EXPLAIN` (`ADR-0026`).
+    #[must_use]
+    pub fn display_sql(&self) -> String {
+        match self {
+            Self::Scalar { data_type, bound } => match bound {
+                Some(ColumnTypeBound::Varchar(n)) => format!("VARCHAR({n})"),
+                Some(ColumnTypeBound::Char(n)) => format!("CHAR({n})"),
+                None => data_type.display_sql(),
+            },
+            Self::UnboundedNumeric => "NUMERIC".to_owned(),
+            Self::Array(inner) => format!("{}[]", inner.display_sql()),
+        }
+    }
 }
 
 /// Execution guardrails passed to [`CastRegistry::cast`] for bounded array parsing/formatting
@@ -365,6 +379,14 @@ impl CastRegistry {
                 ..
             } => Self::cast_array(value, &CastTarget::scalar(elem.to_data_type()), ctx),
             CastTarget::Scalar { data_type, bound } => {
+                if matches!(value, Value::Uuid(_))
+                    && *data_type == DataType::Text
+                    && bound.is_some()
+                {
+                    return Err(Error::InvalidQuery {
+                        message: "cannot cast type uuid to character varying/character".to_owned(),
+                    });
+                }
                 let casted = Self::cast_scalar(value, *data_type)?;
                 if let Some(b) = bound {
                     b.enforce_cast(casted)
@@ -558,6 +580,11 @@ impl CastRegistry {
                 Value::Bytes(b) => Ok(Value::Bytes(b)),
                 Value::Text(s) => DataType::parse_pg_bytea(&s),
                 other => Err(invalid_cast(&other, "BLOB")),
+            },
+            DataType::Uuid => match v {
+                Value::Uuid(b) => Ok(Value::Uuid(b)),
+                Value::Text(s) => crate::types::parse_uuid_bytes(s.trim()).map(Value::Uuid),
+                other => Err(invalid_cast(&other, "UUID")),
             },
             DataType::Array(elem) => {
                 let target = CastTarget::scalar(elem.to_data_type());

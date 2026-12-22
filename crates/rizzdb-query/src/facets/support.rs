@@ -134,7 +134,10 @@ pub(crate) fn bitmap_index_on<'i>(
     indexes: &'i [IndexDef],
     c: ColumnId,
 ) -> Option<(&'i IndexDef, u8)> {
-    if def.columns[c.index()].data_type == DataType::Float64 {
+    if matches!(
+        def.columns[c.index()].data_type,
+        DataType::Float32 | DataType::Float64
+    ) {
         return None;
     }
     position_on(indexes, c, false)

@@ -376,6 +376,10 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.u8(16);
             w.u32(f.get().to_bits());
         }
+        Value::Uuid(b) => {
+            w.u8(17);
+            w.raw(b);
+        }
     }
 }
 
@@ -434,6 +438,10 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
                 return Err("non-canonical float32".to_owned());
             }
             Value::Float32(f)
+        }
+        17 => {
+            let raw: [u8; 16] = r.bytes(16)?.try_into().expect("16 bytes");
+            Value::Uuid(raw)
         }
         t => return Err(format!("invalid value tag {t}")),
     })
@@ -539,6 +547,7 @@ pub fn value_len(v: &Value) -> usize {
         Value::Date(_) => 4,
         Value::Timestamp(_) => 8,
         Value::Bytes(b) => 4 + b.len(),
+        Value::Uuid(_) => 16,
     }
 }
 
@@ -666,6 +675,10 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             }
             0
         }
+        17 => {
+            r.bytes(16)?;
+            0
+        }
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -690,6 +703,7 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
             Some(2) if rest >= 9 => r.pos = p + 9,
             Some(14) if rest >= 3 => r.pos = p + 3,
             Some(15) if rest >= 5 => r.pos = p + 5,
+            Some(17) if rest >= 17 => r.pos = p + 17,
             Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
             Some(4 | 5 | 9) if rest >= 5 => {
                 let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes"));
@@ -724,6 +738,7 @@ pub fn skip_row_framing(r: &mut Reader<'_>) -> DecodeResult<usize> {
             Some(2) if rest >= 9 => r.pos = p + 9,
             Some(14) if rest >= 3 => r.pos = p + 3,
             Some(15) if rest >= 5 => r.pos = p + 5,
+            Some(17) if rest >= 17 => r.pos = p + 17,
             Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
             Some(4 | 5 | 9) if rest >= 5 => {
                 let len =
@@ -809,6 +824,10 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 10;
             return Ok(());
         }
+        Some(17) if rest >= 17 => {
+            r.pos = p + 17;
+            return Ok(());
+        }
         Some(10) if rest >= 18 => {
             r.pos = p + 18;
             return Ok(());
@@ -827,6 +846,7 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         2 | 3 | 8 => 8,
         4 | 5 | 9 => r.count(1)?,
         6 => 9,
+        17 => 16,
         10 => 17,
         TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => BLOB_REF_LEN,
         t => return Err(format!("invalid value tag {t}")),
@@ -975,15 +995,7 @@ fn push_walked_value(
             }
             return Ok(0);
         }
-        Some(4) if rest >= 5 => {
-            if !matches!(
-                expected_type,
-                DataType::Text | DataType::Uuid | DataType::Array(_)
-            ) {
-                return Err(format!(
-                    "row slot Text does not match column type {expected_type:?}"
-                ));
-            }
+        Some(4) if rest >= 5 && expected_type == DataType::Text => {
             let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
             if len <= rest - 5 {
                 let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
@@ -1182,18 +1194,12 @@ pub fn eval_walked_row_filters_with_blobs(
                 }
                 ok
             }
-            Some(4) if rest >= 5 => {
-                for item in &filters[f..end] {
-                    let expected = item.1.expected_type();
-                    if !matches!(
-                        expected,
-                        DataType::Text | DataType::Uuid | DataType::Array(_)
-                    ) {
-                        return Err(format!(
-                            "row slot Text does not match column type {expected:?}"
-                        ));
-                    }
-                }
+            Some(4)
+                if rest >= 5
+                    && filters[f..end]
+                        .iter()
+                        .all(|item| item.1.expected_type() == DataType::Text) =>
+            {
                 let len =
                     u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
                 if len <= rest - 5 {

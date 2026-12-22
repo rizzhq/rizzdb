@@ -524,7 +524,15 @@ fn handle_post_startup(
         pid,
     };
 
-    let gucs = SessionGucs::from_startup(&startup_params);
+    let gucs = match SessionGucs::try_from_startup(&startup_params) {
+        Ok(g) => g,
+        Err(err) => {
+            let code = sqlstate(&err);
+            write_fatal(stream, code, &err.to_string())?;
+            stream.flush()?;
+            return Ok(());
+        }
+    };
     write_auth_ok(stream)?;
     write_param_status(stream, "server_version", "19.0 (RizzDB)")?;
     write_param_status(stream, "server_encoding", "UTF8")?;

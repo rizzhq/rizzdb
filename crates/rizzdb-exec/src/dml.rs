@@ -837,7 +837,7 @@ impl Update {
                             val
                         }
                     };
-                    let v = v.coerce_numeric_literal(dt)?;
+                    let v = v.coerce_for_assignment(dt)?;
                     out[pos] = match def.constraints.type_bounds.get(cid) {
                         Some(&bound) => bound.enforce_assignment(v)?,
                         None => v,
@@ -915,7 +915,7 @@ impl Update {
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_pure(&values, &env)?,
                 };
-                let v = v.coerce_numeric_literal(dt)?;
+                let v = v.coerce_for_assignment(dt)?;
                 out[pos] = match def.constraints.type_bounds.get(id) {
                     Some(&bound) => bound.enforce_assignment(v)?,
                     None => v,
@@ -1122,7 +1122,7 @@ impl Insert {
                         Assign::Expr(e) => e.eval_with(&old, row.values(), &env, &*writer)?,
                     };
                     values[id.index()] =
-                        v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+                        v.coerce_for_assignment(def.columns[id.index()].data_type)?;
                 }
                 let updated = self.finish_row(values, &env)?;
                 record(&updated)?;
@@ -1168,10 +1168,10 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v.clone(),
+                                Assign::Literal(v) => v.clone().coerce_for_assignment(dt)?,
                                 Assign::Expr(e) => e
                                     .eval_with(&[], &[], &env, &*writer)?
-                                    .coerce_numeric_literal(dt)?,
+                                    .coerce_for_assignment(dt)?,
                             };
                         }
                         prep_held.grow(
@@ -1196,9 +1196,9 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v.clone(),
+                                Assign::Literal(v) => v.clone().coerce_for_assignment(dt)?,
                                 Assign::Expr(e) => {
-                                    e.eval_pure(&[], &env)?.coerce_numeric_literal(dt)?
+                                    e.eval_pure(&[], &env)?.coerce_for_assignment(dt)?
                                 }
                             };
                         }
@@ -1238,7 +1238,7 @@ impl Insert {
                     let mut values = self.defaults_row(&self.slots, &env)?;
                     for (id, v) in self.slots.iter().zip(row) {
                         values[id.index()] =
-                            v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+                            v.coerce_for_assignment(def.columns[id.index()].data_type)?;
                     }
                     write(values, writer)
                 })?;
@@ -1369,16 +1369,13 @@ fn default_value(
         Some((sql, e)) => {
             if let Ok(Some(v)) = dt.parse_decimal_literal(sql.trim()) {
                 v
+            } else if let TypedExpr::Literal(Value::Text(s), _) = e
+                && dt != DataType::Text
+            {
+                dt.parse_assignment_value(s)?
             } else {
                 let val = crate::expr::eval_row(e, &[], &[], env)?;
-                match &val {
-                    Value::Text(s) if dt != DataType::Text => match dt.parse_assignment_value(s) {
-                        Ok(v) => v,
-                        Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
-                        Err(_) => val.coerce_numeric_literal(dt)?,
-                    },
-                    _ => val.coerce_numeric_literal(dt)?,
-                }
+                val.coerce_for_assignment(dt)?
             }
         }
     };

@@ -343,7 +343,9 @@ fn keys_hash_join_compatible(a: DataType, b: DataType) -> bool {
     if a == b {
         return true;
     }
-    if (a.is_decimal() && b == DataType::Float64) || (b.is_decimal() && a == DataType::Float64) {
+    if (a.is_decimal() && matches!(b, DataType::Float32 | DataType::Float64))
+        || (b.is_decimal() && matches!(a, DataType::Float32 | DataType::Float64))
+    {
         return false;
     }
     DataType::comparable(a, b) || DataType::is_mixed_comparable(a, b)

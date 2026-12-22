@@ -372,6 +372,12 @@ impl Leaf {
             return false;
         };
         let col = self.cols[slot];
+        if matches!(
+            def.columns[col.index()].data_type,
+            DataType::Float32 | DataType::Float64
+        ) {
+            return false;
+        }
         def.primary_key == [col]
             || storage.indexes_of(*table).iter().any(|ix| match &ix.kind {
                 IndexKind::Ordered { columns, .. } => columns.first() == Some(&col),
@@ -638,12 +644,7 @@ impl KeyTable {
             return Ok(Self::All((0..len).collect()));
         }
         if let [key] = keys
-            && matches!(
-                key.data_type().physical(),
-                rizzdb_core::PhysicalType::I16
-                    | rizzdb_core::PhysicalType::I32
-                    | rizzdb_core::PhysicalType::I64
-            )
+            && key.data_type().is_integer()
         {
             let groups = Groups::new(env, len, |i| i64_at(key, i))?;
             return Ok(Self::dense(&groups).unwrap_or(Self::I64(groups)));
@@ -711,10 +712,21 @@ impl KeyTable {
     fn get<'a>(&'a self, keys: &[&Column], i: usize, one: &'a mut [usize; 1]) -> &'a [usize] {
         match self {
             Self::All(rows) => rows,
-            Self::I64(_) | Self::Dense { .. } => match i64_at(keys[0], i) {
-                Some(k) => self.get_i64(k, one),
-                None => &[],
-            },
+            Self::I64(_) | Self::Dense { .. } => {
+                let k = if keys[0].data_type().is_integer() {
+                    i64_at(keys[0], i)
+                } else {
+                    let v = keys[0].get(i);
+                    match v.try_coerce_cmp_literal(DataType::Int64) {
+                        Some(Value::Int64(n)) => Some(n),
+                        _ => None,
+                    }
+                };
+                match k {
+                    Some(k) => self.get_i64(k, one),
+                    None => &[],
+                }
+            }
             Self::Values(g) => {
                 let mut key = Vec::with_capacity(keys.len());
                 for col in keys {
@@ -742,10 +754,14 @@ struct Prober<'a> {
 impl<'a> Prober<'a> {
     fn new(table: &'a KeyTable, keys: Vec<&'a Column>) -> Self {
         let ints = match (table, keys.as_slice()) {
-            (KeyTable::I64(_) | KeyTable::Dense { .. }, [k]) => match k.data() {
-                ColumnVec::Int64(v) => Some((v.as_slice(), k.validity())),
-                _ => None,
-            },
+            (KeyTable::I64(_) | KeyTable::Dense { .. }, [k])
+                if k.data_type() == DataType::Int64 =>
+            {
+                match k.data() {
+                    ColumnVec::Int64(v) => Some((v.as_slice(), k.validity())),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         Self {
@@ -1425,15 +1441,21 @@ impl JoinPlan {
             let mut residual = Vec::new();
             for e in on {
                 if let Some((p_expr, b_expr)) = equi_join_pair(e, &self.owner, &placed, l) {
-                    let pk = match p_expr {
-                        TypedExpr::Column(c) if c.depth == 0 => JoinKey::Slot(pos(c.slot.0)),
-                        _ => JoinKey::Expr(compile(&map_slots(p_expr, &pos), Some(params))?),
+                    let unwrap_same_domain = |expr: &TypedExpr| -> Option<usize> {
+                        let slot = crate::access::unwrap_lossless_column(expr)?;
+                        let target_dt = expr.data_type()?;
+                        let (owner_leaf, leaf_slot) = self.owner[slot];
+                        let raw_dt = self.leaves[owner_leaf].types[leaf_slot];
+                        (raw_dt == target_dt || (raw_dt.is_integer() && target_dt.is_integer()))
+                            .then_some(slot)
                     };
-                    let bk = match b_expr {
-                        TypedExpr::Column(c) if c.depth == 0 => {
-                            BuildKey::Slot(self.owner[c.slot.0].1)
-                        }
-                        _ => {
+                    let pk = match unwrap_same_domain(p_expr) {
+                        Some(slot) => JoinKey::Slot(pos(slot)),
+                        None => JoinKey::Expr(compile(&map_slots(p_expr, &pos), Some(params))?),
+                    };
+                    let bk = match unwrap_same_domain(b_expr) {
+                        Some(slot) => BuildKey::Slot(self.owner[slot].1),
+                        None => {
                             let build_pos = |s: usize| self.leaves[l].carried_pos(self.owner[s].1);
                             BuildKey::Expr(compile(&map_slots(b_expr, &build_pos), Some(params))?)
                         }
