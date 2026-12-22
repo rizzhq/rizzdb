@@ -56,7 +56,7 @@ fn cmp_op_tag(op: CmpOp) -> &'static str {
 fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
     match (&mut expr, target) {
         (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
-            if name == "PG_ARRAY" =>
+            if name == "PG_ARRAY" && !args.is_empty() =>
         {
             let args = std::mem::take(args)
                 .into_iter()
@@ -82,9 +82,11 @@ fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
         return 1;
     }
     match expr {
-        SqlExpr::Func { name, args } if name == "PG_ARRAY" => args.iter().fold(0usize, |acc, a| {
-            acc.saturating_add(count_array_cast_leaves(a, dims - 1))
-        }),
+        SqlExpr::Func { name, args } if name == "PG_ARRAY" && !args.is_empty() => {
+            args.iter().fold(0usize, |acc, a| {
+                acc.saturating_add(count_array_cast_leaves(a, dims - 1))
+            })
+        }
         _ => 1,
     }
 }
