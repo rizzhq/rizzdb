@@ -95,6 +95,11 @@ pub(crate) fn tokenize_spanned_with_limit(
     max_tokens: usize,
 ) -> Result<Vec<(Token, usize, usize)>> {
     let bytes = sql.as_bytes();
+    if bytes.contains(&0) {
+        return Err(Error::InvalidEncoding {
+            message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+        });
+    }
     let mut i = 0;
     let mut out = Vec::new();
 
@@ -315,22 +320,47 @@ pub(crate) fn tokenize_spanned_with_limit(
                 Token::Ident(sql[start..i].to_owned())
             }
             b'$' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                if let Some(tag_end) = crate::scanner::match_dollar_tag(bytes, i) {
+                    let tag = &bytes[i..tag_end];
+                    let content_start = tag_end;
+                    i = tag_end;
+                    let mut closed_at = None;
+                    while i + tag.len() <= bytes.len() {
+                        if &bytes[i..i + tag.len()] == tag {
+                            closed_at = Some(i);
+                            i += tag.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let Some(content_end) = closed_at else {
+                        return Err(lex_err("unterminated dollar-quoted string"));
+                    };
+                    let content = &sql[content_start..content_end];
+                    if content.as_bytes().contains(&0) {
+                        return Err(Error::InvalidEncoding {
+                            message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+                        });
+                    }
+                    Token::Str(content.to_owned())
+                } else {
                     i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == start {
+                        return Err(lex_err("expected parameter index after '$'"));
+                    }
+                    let idx: usize = sql[start..i]
+                        .parse()
+                        .map_err(|_| lex_err("invalid parameter index"))?;
+                    if idx == 0 {
+                        return Err(lex_err("parameter indices are 1-based (got $0)"));
+                    }
+                    Limit::ParamIndex.check(idx, || format!("parameter index ${idx}"))?;
+                    Token::Param(idx)
                 }
-                if i == start {
-                    return Err(lex_err("expected parameter index after '$'"));
-                }
-                let idx: usize = sql[start..i]
-                    .parse()
-                    .map_err(|_| lex_err("invalid parameter index"))?;
-                if idx == 0 {
-                    return Err(lex_err("parameter indices are 1-based (got $0)"));
-                }
-                Limit::ParamIndex.check(idx, || format!("parameter index ${idx}"))?;
-                Token::Param(idx)
             }
             _ => {
                 let ch = sql[i..].chars().next().expect("valid utf8");

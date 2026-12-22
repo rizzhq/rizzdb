@@ -1137,9 +1137,7 @@ impl Connection {
     /// (`CHECKPOINT`, `COMPACT`) are rejected inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let _ = self.engine()?;
-        let stripped = strip_leading_sql_comments(sql);
-        let first_word = stripped.split_whitespace().next().unwrap_or("");
-        let first_word = first_word.trim_end_matches(';');
+        let first_word = rizzdb_query::peek_leading_sql_keyword(sql);
         if first_word.eq_ignore_ascii_case("BEGIN")
             || first_word.eq_ignore_ascii_case("START")
             || first_word.eq_ignore_ascii_case("COMMIT")
@@ -1398,41 +1396,6 @@ impl<'a> NamedRow<'a> {
             other => Err(Error::InvalidQuery {
                 message: format!("column {name:?} is not Json: {other:?}"),
             }),
-        }
-    }
-}
-
-/// Strips leading ASCII whitespace, `-- ...` line comments, and `/* ... */` (including nested)
-/// block comments from `sql` so control-command detection handles commented statements cleanly.
-fn strip_leading_sql_comments(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(rest) = sql.strip_prefix("--") {
-            match rest.find('\n') {
-                Some(idx) => sql = &rest[idx + 1..],
-                None => return "",
-            }
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            let bytes = rest.as_bytes();
-            let mut i = 0;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                return sql;
-            }
-            sql = &rest[i..];
-        } else {
-            return sql;
         }
     }
 }

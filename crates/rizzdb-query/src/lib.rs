@@ -74,6 +74,10 @@ pub use rizzdb_core::ast::{
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use rizzdb_exec::kernels::{group_key_values, kernel_rows};
+pub use rizzdb_sql::scanner::{
+    peek_leading_sql_keyword, scan_parenthesized_sql, split_sql_statements,
+    strip_leading_sql_comments, strip_sql_comments,
+};
 pub use session::{
     BeginOutcome, CommitOutcome, GucValues, MAX_GUC_VALUE_BYTES, MAX_LOCK_WAIT_RETRIES,
     MAX_SAVEPOINT_NAME_BYTES, MAX_SAVEPOINTS_PER_TXN, SessionGucs, SqlSession, TxnBlockState,

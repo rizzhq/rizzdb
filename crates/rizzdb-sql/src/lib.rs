@@ -15,6 +15,7 @@ pub(crate) mod lexer;
 pub mod limits;
 mod parser;
 pub mod row_bind;
+pub mod scanner;
 pub mod utility;
 
 use rizzdb_core::ast::{BoundExpr, InList};
