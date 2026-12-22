@@ -1502,7 +1502,11 @@ pub fn finish(
             // `previous_salt`), then open the initial segment un-preallocated if needed so the
             // post-open cleanup below can delete the remaining covered WAL segment too.
             if let Ok(segs) = list_segments(fs) {
-                checkpointer.set_segments(SegmentList::new(segs));
+                let seg_list = SegmentList::new(segs);
+                for &(first_seg_ts, commit_ts) in &replayed.chunk_segment_pins {
+                    seg_list.pin_chunk_span(first_seg_ts, commit_ts);
+                }
+                checkpointer.set_segments(seg_list);
                 checkpointer.cleanup();
             }
             match WalWriter::create_with(

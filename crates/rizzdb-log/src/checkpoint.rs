@@ -197,29 +197,36 @@ struct OpenLog {
     edits: u64,
 }
 
-/// One registered hold (ADR-0040, ADR-0081): the held manifest's files
-/// and the WAL it needs.
+/// One registered backup hold (`ADR-0040`): the held manifest's files and the effective WAL
+/// retention floor (accounting for active chunked-commit spans and `WalHold`s).
 #[derive(Clone, Debug)]
-struct Held {
+struct HeldFile {
     files: std::collections::HashSet<FileId>,
+    wal_min_replay_from: Timestamp,
+}
+
+/// One registered WAL-only hold for an in-flight or unflushed chunked transaction (`ADR-0081`).
+#[derive(Clone, Debug)]
+struct HeldWal {
     min_replay_from: Timestamp,
     /// When `Some(ts)`, this hold is automatically released once `current.min_replay_from() >= ts`.
     release_at: Option<Timestamp>,
 }
 
-/// The holds of one checkpointer, shared with each [`FileHold`] and [`WalHold`] (a leaf lock:
-/// O(1) per registration and release, O(holds) per cleanup read; nothing is locked under it).
-#[derive(Clone, Debug)]
-struct Holds(Arc<Mutex<(u64, BTreeMap<u64, Held>)>>);
-
-impl Default for Holds {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new((0, BTreeMap::new()))))
-    }
+#[derive(Debug, Default)]
+struct HoldsState {
+    next_id: u64,
+    file_holds: BTreeMap<u64, HeldFile>,
+    wal_holds: BTreeMap<u64, HeldWal>,
 }
 
+/// The holds of one checkpointer, shared with each [`FileHold`] and [`WalHold`] (a leaf lock:
+/// O(1) per registration and release, O(holds) per cleanup read; nothing is locked under it).
+#[derive(Clone, Debug, Default)]
+struct Holds(Arc<Mutex<HoldsState>>);
+
 impl Holds {
-    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Held>)> {
+    fn lock(&self) -> MutexGuard<'_, HoldsState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -236,12 +243,11 @@ impl WalHoldPool {
     /// is dropped or converted via [`WalHold::retain_until_flushed`].
     pub fn hold_wal(&self, min_replay_from: Timestamp) -> WalHold {
         let mut holds = self.holds.lock();
-        holds.0 += 1;
-        let id = holds.0;
-        holds.1.insert(
+        holds.next_id += 1;
+        let id = holds.next_id;
+        holds.wal_holds.insert(
             id,
-            Held {
-                files: std::collections::HashSet::new(),
+            HeldWal {
                 min_replay_from,
                 release_at: None,
             },
@@ -267,7 +273,7 @@ impl WalHold {
     pub fn retain_until_flushed(mut self, commit_ts: Timestamp) {
         if let Some(id) = self.id.take() {
             let mut holds = self.holds.lock();
-            if let Some(h) = holds.1.get_mut(&id) {
+            if let Some(h) = holds.wal_holds.get_mut(&id) {
                 h.release_at = Some(commit_ts);
             }
         }
@@ -277,19 +283,20 @@ impl WalHold {
 impl Drop for WalHold {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            self.holds.lock().1.remove(&id);
+            self.holds.lock().wal_holds.remove(&id);
         }
     }
 }
 
 /// While alive, no file the held manifest references is deleted and no WAL segment its
-/// `min_replay_from` needs is deleted (ADR-0040). Taken by [`Checkpointer::hold`] under the
-/// manifest mutex; dropping it releases the hold (item 26b/3's backup is its user).
+/// `wal_min_replay_from` needs is deleted (`ADR-0040`, `ADR-0081`). Taken by
+/// [`Checkpointer::hold`] under the manifest mutex; dropping it releases the hold.
 #[derive(Debug)]
 pub struct FileHold {
     id: u64,
     manifest: ManifestV2,
     min_replay_from: Timestamp,
+    wal_min_replay_from: Timestamp,
     holds: Holds,
 }
 
@@ -299,15 +306,21 @@ impl FileHold {
         &self.manifest
     }
 
-    /// The oldest replay point of the held manifest: WAL after it is kept.
+    /// The oldest replay point of the held manifest itself (`manifest.min_replay_from()`).
     pub fn min_replay_from(&self) -> Timestamp {
         self.min_replay_from
+    }
+
+    /// The effective WAL retention floor pinned by this hold (`<= min_replay_from`), accounting
+    /// for active chunked-commit spans and active WAL holds (`ADR-0040`, `ADR-0081`).
+    pub fn wal_min_replay_from(&self) -> Timestamp {
+        self.wal_min_replay_from
     }
 }
 
 impl Drop for FileHold {
     fn drop(&mut self) {
-        self.holds.lock().1.remove(&self.id);
+        self.holds.lock().file_holds.remove(&self.id);
     }
 }
 
@@ -661,20 +674,37 @@ impl Checkpointer {
         self.stats.derived_mismatches += 1;
     }
 
-    /// Holds the current manifest's files and the WAL it needs (ADR-0040), O(files), until the
-    /// returned guard drops (item 26b/3's backup).
+    /// Holds the current manifest's files and the WAL it needs (`ADR-0040`, `ADR-0081`), O(files),
+    /// until the returned guard drops. Samples active chunked-commit segment spans and active
+    /// [`WalHold`]s so online backups pin and export every WAL segment required to replay
+    /// chunked commits above `min_replay_from` (RocksDB `ComputeMinLogNumberToKeep` ordering).
     pub fn hold(&mut self) -> FileHold {
         let min_replay_from = self.current.min_replay_from();
         let files = self.referenced.keys().copied().collect();
+        // Sample `SegmentList` before locking `holds` (never nest leaf locks).
+        let seg_replay = self
+            .segments
+            .as_ref()
+            .and_then(|s| s.earliest_required_segment(min_replay_from.next()))
+            .map(|seg_ts| Timestamp::new(seg_ts.get().saturating_sub(1)));
         let mut holds = self.holds.lock();
-        holds.0 += 1;
-        let id = holds.0;
-        holds.1.insert(
+        holds
+            .wal_holds
+            .retain(|_, h| h.release_at.is_none_or(|ts| min_replay_from < ts));
+        let mut wal_min_replay_from = min_replay_from;
+        if let Some(s) = seg_replay {
+            wal_min_replay_from = wal_min_replay_from.min(s);
+        }
+        if let Some(w) = holds.wal_holds.values().map(|h| h.min_replay_from).min() {
+            wal_min_replay_from = wal_min_replay_from.min(w);
+        }
+        holds.next_id += 1;
+        let id = holds.next_id;
+        holds.file_holds.insert(
             id,
-            Held {
+            HeldFile {
                 files,
-                min_replay_from,
-                release_at: None,
+                wal_min_replay_from,
             },
         );
         drop(holds);
@@ -682,6 +712,7 @@ impl Checkpointer {
             id,
             manifest: self.current.clone(),
             min_replay_from,
+            wal_min_replay_from,
             holds: self.holds.clone(),
         }
     }
@@ -696,8 +727,10 @@ impl Checkpointer {
 
     /// Whether any [`FileHold`] (online backup, ADR-0040) is currently active on this
     /// checkpointer. Callers holding the manifest mutex are strictly ordered with [`Self::hold`].
+    /// WAL-only [`WalHold`]s for chunked commits are tracked separately so they never spuriously
+    /// block direct `bulk_load`.
     pub fn has_active_holds(&self) -> bool {
-        !self.holds.lock().1.is_empty()
+        !self.holds.lock().file_holds.is_empty()
     }
 
     /// The next id of the lease; if the lease is used up, first extends it by
@@ -1279,14 +1312,19 @@ impl Checkpointer {
         let (held, held_replay) = {
             let mut holds = self.holds.lock();
             holds
-                .1
+                .wal_holds
                 .retain(|_, h| h.release_at.is_none_or(|ts| current_min_replay < ts));
             let files: std::collections::HashSet<FileId> = holds
-                .1
+                .file_holds
                 .values()
                 .flat_map(|h| h.files.iter().copied())
                 .collect();
-            let replay = holds.1.values().map(|h| h.min_replay_from).min();
+            let replay = holds
+                .file_holds
+                .values()
+                .map(|h| h.wal_min_replay_from)
+                .chain(holds.wal_holds.values().map(|h| h.min_replay_from))
+                .min();
             (files, replay)
         };
 

@@ -817,4 +817,60 @@ fn snapshot_cap_refuses_overflowing_edit_without_bricking_later_rolls() {
     assert_eq!(&recovered, c.current());
 }
 
+#[test]
+fn wal_hold_separation_and_file_hold_chunk_floor() {
+    let vfs = TestVfs::new(41);
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
+    for t in [1, 4, 8] {
+        WalWriter::create(Arc::new(vfs.clone()), ts(t), 1 << 20).unwrap();
+    }
+    vfs.sim.sync_dir().unwrap();
+    let segs = SegmentList::new(crate::wal::list_segments(&vfs.sim).unwrap());
+    // Pin a chunk span from segment 1 through commit_ts 9.
+    segs.pin_chunk_span(ts(1), ts(9));
+    c.set_segments(segs);
+
+    // Advance manifest min_replay_from to 6 (above segment 4, below commit_ts 9).
+    let e = replace(&mut c, 0, 6);
+    c.install_edit(&e).unwrap();
+    let ckpt = synth(&vfs, FileKind::System, c.allocate().unwrap());
+    c.install_edit(&ManifestEdit::new(vec![EditOp::Checkpoint {
+        checkpoint_ts: ts(6),
+        system: ckpt,
+    }]))
+    .unwrap();
+    assert_eq!(c.current().min_replay_from(), ts(6));
+
+    // A WalHold does NOT trigger `has_active_holds()` (does not block direct bulk_load).
+    let wal_pool = c.wal_hold_pool();
+    let wal_hold = wal_pool.hold_wal(ts(3));
+    assert!(!c.has_active_holds());
+
+    // A FileHold DOES trigger `has_active_holds()` and captures the chunk-span WAL floor (ts(0))
+    // while keeping `hold.min_replay_from() == ts(6)`.
+    let file_hold = c.hold();
+    assert!(c.has_active_holds());
+    assert_eq!(file_hold.min_replay_from(), ts(6));
+    assert_eq!(file_hold.wal_min_replay_from(), ts(0));
+
+    // Even after WalHold drops and a checkpoint advances min_replay_from past 9, FileHold keeps
+    // segment 1 alive until FileHold drops.
+    drop(wal_hold);
+    let e2 = replace(&mut c, 0, 12);
+    c.install_edit(&e2).unwrap();
+    let ckpt2 = synth(&vfs, FileKind::System, c.allocate().unwrap());
+    c.install_edit(&ManifestEdit::new(vec![EditOp::Checkpoint {
+        checkpoint_ts: ts(12),
+        system: ckpt2,
+    }]))
+    .unwrap();
+    c.cleanup();
+    assert_eq!(crate::wal::list_segments(&vfs.sim).unwrap().len(), 3);
+
+    drop(file_hold);
+    assert!(!c.has_active_holds());
+    c.cleanup();
+    assert_eq!(crate::wal::list_segments(&vfs.sim).unwrap().len(), 1);
+}
+
 mod crash_points;
