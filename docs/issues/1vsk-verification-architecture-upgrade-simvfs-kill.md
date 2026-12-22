@@ -1,7 +1,7 @@
 ---
 id: ISS-1vsk
 title: "Verification architecture upgrade (SimVfs kill-mode, server/PG19 oracles) and documentation truthfulness"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0042
 depends: [ISS-0yxa, ISS-p1va, ISS-4vcv, ISS-20c3, ISS-9h31, ISS-3h51, ISS-j2xw, ISS-0n4r, ISS-0qh3]

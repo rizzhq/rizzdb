@@ -67,11 +67,14 @@ extensions**:
 
 ### Existing Measured Evidence (Snapshots, Not Final Verdicts)
 
-- **OLTP & live HTAP over TCP `pgwire` vs. PostgreSQL 16**
+- **OLTP & live HTAP over TCP `pgwire` vs. PostgreSQL 16 (caveated small-scale snapshot)**
   ([Cross-DB E-shop Benchmark](experiments/eshop-crossdb-results.md),
-  [Multi-Domain Performance Audit](experiments/perf-audit-2026-12.md)): RizzDB outperformed PostgreSQL 16 on
-  6 of 7 e-shop scenarios (1.3–1.9× lower p50 on transactional workflows, 1.5× higher 16-client
-  hot-SKU checkout throughput, and 3.7× faster live HTAP dashboard queries without ETL).
+  [Multi-Domain Performance Audit](experiments/perf-audit-2026-12.md)): On an early shared-CI
+  snapshot (`2,000` products / `200` ops, with PostgreSQL 16 in Docker and RizzDB native on
+  loopback — not a same-container apples-to-apples production benchmark), RizzDB recorded lower
+  p50 on 6 of 7 e-shop scenarios and faster live HTAP dashboard queries without ETL. For an
+  equal-container (`2g RAM / 2 CPU`) comparison at `400k` rows against PostgreSQL 16 and
+  PostgreSQL + extensions, see [RizzDB vs. PostgreSQL + Extensions](experiments/pg-extensions-eval.md).
 - **Full-text search & facets** ([Multi-Domain Performance Audit](experiments/perf-audit-2026-12.md),
   [MS-0015](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md)): Tens to hundreds of
   times faster than PostgreSQL GIN and SQLite FTS5, and competitive with or faster than Tantivy on
@@ -105,8 +108,10 @@ PostgreSQL + extensions), RizzDB still needs:
 
 Because **PostgreSQL + extensions** (not vanilla PostgreSQL alone) is the most realistic alternative
 a cloud engineering team would adopt today, we benchmarked RizzDB head-to-head against PostgreSQL 16,
-**ParadeDB (`pg_search 0.28.0`)**, **`pg_duckdb 1.2.2`**, and **`pg_mooncake 0.3.0`** on a 400k-row
-e-shop / SaaS HTAP + Search + JSON workload — see the full results and analysis in
+**ParadeDB (`pg_search 0.28.0`)**, **`pg_duckdb 1.2.2`**, and **`pg_mooncake 0.3.0`** in equal
+`2g RAM / 2 CPU` Docker containers on a 400k-row e-shop / SaaS HTAP + Search + JSON workload — see
+the full results and methodology caveats (including that its NDCG@10 search relevance check uses a
+rule-based synthetic 10-query grader rather than human judgements) in
 [RizzDB vs. PostgreSQL + Extensions](experiments/pg-extensions-eval.md) ([ISS-pntd](issues/pntd-benchmark-and-evaluate-rizzdb-vs-postgresql-with.md)).
 
 Key dimensions tracked in ongoing evaluations against PostgreSQL + extensions:

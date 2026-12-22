@@ -457,6 +457,7 @@ def run_join_having_distinct_tlp(
     *,
     seed: int,
     num_queries: int = 24,
+    rows_eq_fn: Callable[[Any, Any], bool] | None = None,
 ) -> None:
     """3-table JOIN TLP, GROUP BY/HAVING TLP, and DISTINCT + ORDER BY NULLS + LIMIT 4-way oracle."""
     rng = random.Random(seed + 419)
@@ -602,10 +603,13 @@ def run_join_having_distinct_tlp(
                         f"FROM {fc} GROUP BY p.tag HAVING {hpred} ORDER BY p.tag ASC NULLS LAST"
                     ).fetchall()
                 )
-                if g_t + g_f + g_n != g_all or rz_rows != pg_rows:
+                rows_ok = (
+                    rows_eq_fn(pg_rows, rz_rows) if rows_eq_fn is not None else (rz_rows == pg_rows)
+                )
+                if g_t + g_f + g_n != g_all or not rows_ok:
                     res.fail(
                         f"having-tlp/{pfx}/{i}",
-                        f"seed={seed} TLP({g_t}+{g_f}+{g_n}!={g_all}) or rows mismatch",
+                        f"seed={seed} TLP({g_t}+{g_f}+{g_n}!={g_all}) or rows mismatch PG={pg_rows[:3]} RZ={rz_rows[:3]}",
                         pg_q,
                     )
                     ok = False
@@ -982,7 +986,7 @@ def run_sqlsmith_fuzzer(
                     failures.append(f"[sqlsmith/{layout}/{qi}] rizzdb-server crashed! | SQL: {q}")
                     return (passed, failed, failures, time.monotonic() - t0)
                 check_state = pg_out[0] == "ERR" and pg_out[1][0] in ("22012", "22003", "21000")
-                diff = compare_fn(pg_out, rz_out, ordered=True, check_sqlstate=check_state)
+                diff = compare_fn(pg_out, rz_out, ordered=True, check_sqlstate=check_state, sql=q)
                 if diff is None:
                     passed += 1
                 else:

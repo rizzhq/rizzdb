@@ -65,18 +65,28 @@ jobs:
           - label: log-blob-recovery
             package: rizzdb-log
             file: crates/rizzdb-log/src/blob.rs
+            targets: --lib --test suite
+            filter: test(blob)
           - label: lsm-flush
             package: rizzdb-lsm
             file: crates/rizzdb-lsm/src/flush.rs
+            targets: --test fast
+            filter: test(/compaction_gc|stateful_lsm/)
           - label: store-blobs
             package: rizzdb-store
             file: crates/rizzdb-store/src/blobs.rs
+            targets: --lib
+            filter: test(blob)
           - label: exec-spill
             package: rizzdb-exec
             file: crates/rizzdb-exec/src/spill.rs
+            targets: --lib
+            filter: test(spill)
           - label: txn-spill
             package: rizzdb-txn
             file: crates/rizzdb-txn/src/txn/spill.rs
+            targets: --lib --test fast
+            filter: test(/spill|chunk/)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain from rust-toolchain.toml
@@ -95,20 +105,32 @@ jobs:
           PKG: ${{ matrix.package }}
           TARGET_FILE: ${{ matrix.file }}
           LABEL: ${{ matrix.label }}
+          TEST_TARGETS: ${{ matrix.targets }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
           mkdir -p target/test-strength
+          set +e
+          # shellcheck disable=SC2086
           cargo mutants \
             --test-tool nextest \
             --package "$PKG" \
             --file "$TARGET_FILE" \
             --output "target/test-strength/mutants-${LABEL}" \
-            --timeout 90 \
+            --timeout 60 \
             --jobs 2 \
-            -- --profile ci || true
-          if [ -f "target/test-strength/mutants-${LABEL}/mutants.out/outcomes.json" ]; then
-            python3 scripts/test-strength.py mutants-report \
-              "target/test-strength/mutants-${LABEL}/mutants.out/outcomes.json" \
-              | tee "target/test-strength/mutants-${LABEL}-summary.txt"
+            -- --profile ci $TEST_TARGETS -E "$TEST_FILTER"
+          rc=$?
+          set -e
+          outcomes="target/test-strength/mutants-${LABEL}/mutants.out/outcomes.json"
+          if [ ! -f "$outcomes" ]; then
+            echo "cargo-mutants produced no outcomes.json (exit $rc)" >&2
+            exit "${rc:-1}"
+          fi
+          python3 scripts/test-strength.py mutants-report "$outcomes" \
+            | tee "target/test-strength/mutants-${LABEL}-summary.txt"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "cargo-mutants failed with error exit code $rc" >&2
+            exit "$rc"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()

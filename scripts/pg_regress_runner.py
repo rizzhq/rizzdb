@@ -355,12 +355,35 @@ def parse_pg_regress_file(path: Path) -> RegressFile:
     )
 
 
+def _load_pg_domain_map(conn: Any, psycopg_mod: Any) -> dict[int, int]:
+    """Map PostgreSQL domain OIDs (e.g. `information_schema.*`) to their base type OID."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT oid, typbasetype FROM pg_type WHERE typtype = 'd' AND typbasetype <> 0"
+            )
+            raw = {int(oid): int(base) for oid, base in cur.fetchall()}
+        # Follow nested domain chains defensively.
+        resolved: dict[int, int] = {}
+        for oid in raw:
+            cur_oid = oid
+            seen: set[int] = set()
+            while cur_oid in raw and cur_oid not in seen:
+                seen.add(cur_oid)
+                cur_oid = raw[cur_oid]
+            resolved[oid] = cur_oid
+        return resolved
+    except psycopg_mod.Error:
+        return {}
+
+
 def _exec_step_on_conn(
     conn: Any,
     psycopg_mod: Any,
     sql: str,
     copy_lines: list[str] | None,
-) -> tuple[str, Any]:
+    domain_map: dict[int, int] | None = None,
+) -> tuple[Any, ...]:
     try:
         if copy_lines is not None:
             with conn.cursor().copy(sql) as cp:
@@ -370,7 +393,13 @@ def _exec_step_on_conn(
         with conn.cursor() as cur:
             cur.execute(sql)
             if cur.description is not None:
-                return ("OK", cur.fetchall())
+                if domain_map:
+                    oids = tuple(
+                        domain_map.get(col.type_code, col.type_code) for col in cur.description
+                    )
+                else:
+                    oids = tuple(col.type_code for col in cur.description)
+                return ("OK", cur.fetchall(), oids)
             return ("OK", None)
     except psycopg_mod.Error as exc:
         return ("ERR", (exc.sqlstate or "", str(exc).splitlines()[0]))
@@ -387,7 +416,7 @@ def run_pg_regress_suite(
     repo_root: Path,
     file_filter: list[str] | None = None,
 ) -> list[FileOutcome]:
-    """Run all adapted `tests/pg_regress/*.sql` files against PG 16 and RizzDB (`row` + `column`)."""
+    """Run all adapted `tests/pg_regress/*.sql` files against PG 19 and RizzDB (`row` + `column`)."""
     sql_files = sorted(p for p in regress_dir.glob("*.sql") if not p.name.startswith("_"))
     if file_filter:
         wanted = set(file_filter)
@@ -395,6 +424,11 @@ def run_pg_regress_suite(
     parsed_files = [parse_pg_regress_file(p) for p in sql_files]
     all_tags = [tag for rf in parsed_files for tag in rf.skip_tags]
     validate_skip_tags(all_tags, repo_root)
+
+    with psycopg_mod.connect(
+        pg_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+    ) as pg_meta_conn:
+        pg_domain_map = _load_pg_domain_map(pg_meta_conn, psycopg_mod)
 
     outcomes: list[FileOutcome] = []
     for rf in parsed_files:
@@ -421,13 +455,16 @@ def run_pg_regress_suite(
                     rz_sql = (
                         rewrite_create_table_column(step.sql) if layout == "column" else step.sql
                     )
-                    pg_out = _exec_step_on_conn(pg_conn, psycopg_mod, pg_sql, step.copy_lines)
+                    pg_out = _exec_step_on_conn(
+                        pg_conn, psycopg_mod, pg_sql, step.copy_lines, pg_domain_map
+                    )
                     rz_out = _exec_step_on_conn(rz_conn, psycopg_mod, rz_sql, step.copy_lines)
                     diff = compare_fn(
                         pg_out,
                         rz_out,
                         ordered=not step.unordered,
                         check_sqlstate=step.check_sqlstate,
+                        sql=step.sql,
                     )
                     if diff is None:
                         suite_result.ok()

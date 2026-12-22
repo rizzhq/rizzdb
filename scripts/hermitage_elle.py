@@ -617,6 +617,7 @@ def _run_elle_wave(
     psycopg_mod: Any,
     dsn: str,
     tbl: str,
+    copy_tbl: str,
     *,
     seed: int,
     num_threads: int,
@@ -624,9 +625,11 @@ def _run_elle_wave(
     start_txn_id: int,
     start_val: int,
     keys: list[int],
-) -> tuple[list[TxnRecord], int, int]:
-    """Execute concurrent multi-threaded Elle list-append transactions over pgwire."""
+) -> tuple[list[TxnRecord], int, int, set[int], set[int]]:
+    """Execute concurrent multi-threaded Elle list-append + DELETE + COPY transactions over pgwire."""
     records: list[TxnRecord] = []
+    committed_copy_tids: set[int] = set()
+    aborted_copy_tids: set[int] = set()
     rec_lock = threading.Lock()
     counter_lock = threading.Lock()
     next_tid = [start_txn_id]
@@ -650,6 +653,7 @@ def _run_elle_wave(
             for _ in range(txns_per_thread):
                 tid = alloc_tid()
                 rec = TxnRecord(txn_id=tid, committed=False)
+                did_copy = False
                 try:
                     conn.execute("BEGIN")
                     op_count = rng.randint(2, 4)
@@ -657,7 +661,7 @@ def _run_elle_wave(
                     for _step in range(op_count):
                         k = rng.choice(keys)
                         action = rng.random()
-                        if action < 0.45:
+                        if action < 0.40:
                             # Read via PK or via ORDERED index range predicate.
                             if rng.random() < 0.5:
                                 row = conn.execute(
@@ -669,7 +673,7 @@ def _run_elle_wave(
                                 ).fetchone()
                             lst = _parse_int_list(row[0] if row else "")
                             rec.ops.append(TxnOp("r", k, lst))
-                        elif action < 0.62:
+                        elif action < 0.55:
                             # SAVEPOINT + append + ROLLBACK TO SAVEPOINT (must never leak!)
                             sp_val = alloc_val()
                             conn.execute("SAVEPOINT sp_elle")
@@ -681,9 +685,30 @@ def _run_elle_wave(
                             )
                             conn.execute("ROLLBACK TO SAVEPOINT sp_elle")
                             rec.rolled_back_appends.append((k, sp_val))
+                        elif action < 0.67 and not did_copy:
+                            # COPY FROM STDIN multi-row batch inside the concurrent transaction.
+                            with conn.cursor().copy(f"COPY {copy_tbl} FROM STDIN") as cp:
+                                cp.write(f"{tid}\t1\n{tid}\t2\n")
+                            did_copy = True
                         else:
                             val = alloc_val()
-                            if rng.random() < 0.4:
+                            roll = rng.random()
+                            if roll < 0.25:
+                                # DELETE + re-insert append path (exercises DELETE tombstones +
+                                # PK/UNIQUE/ORDERED/FK index maintenance under concurrent SI).
+                                cur_row = conn.execute(
+                                    f"SELECT ver, log FROM {tbl} WHERE k = %s", (k,)
+                                ).fetchone()
+                                assert cur_row is not None, f"missing row k={k} before delete"
+                                cur_ver, cur_log = int(cur_row[0]), str(cur_row[1])
+                                new_log = str(val) if not cur_log else f"{cur_log},{val}"
+                                conn.execute(f"DELETE FROM {tbl} WHERE k = %s", (k,))
+                                conn.execute(
+                                    f"INSERT INTO {tbl} (k, ucode, bucket_id, ver, log) "
+                                    f"VALUES (%s, %s, %s, %s, %s)",
+                                    (k, f"u{k}", (k % 2) + 1, cur_ver + 1, new_log),
+                                )
+                            elif roll < 0.55:
                                 # ON CONFLICT upsert append path (exercises PK + UNIQUE + FK).
                                 conn.execute(
                                     f"INSERT INTO {tbl} (k, ucode, bucket_id, ver, log) "
@@ -716,6 +741,11 @@ def _run_elle_wave(
                     rec.committed = False
                 with rec_lock:
                     records.append(rec)
+                    if did_copy:
+                        if rec.committed:
+                            committed_copy_tids.add(tid)
+                        else:
+                            aborted_copy_tids.add(tid)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
     for th in threads:
@@ -723,7 +753,30 @@ def _run_elle_wave(
     for th in threads:
         th.join()
 
-    return (records, next_tid[0], next_val[0])
+    return (records, next_tid[0], next_val[0], committed_copy_tids, aborted_copy_tids)
+
+
+def _verify_copy_batches(
+    psycopg_mod: Any,
+    dsn: str,
+    copy_tbl: str,
+    committed_tids: set[int],
+    aborted_tids: set[int],
+) -> str | None:
+    with psycopg_mod.connect(dsn, autocommit=True) as obs:
+        rows = obs.execute(
+            f"SELECT batch_tid, COUNT(*) FROM {copy_tbl} GROUP BY batch_tid"
+        ).fetchall()
+    counts = {int(tid): int(cnt) for tid, cnt in rows}
+    leaked = sorted(tid for tid in aborted_tids if tid in counts)
+    if leaked:
+        return f"aborted COPY batches leaked rows: {leaked[:5]}"
+    missing = sorted(tid for tid in committed_tids if counts.get(tid) != 2)
+    if missing:
+        return (
+            f"committed COPY batches missing/torn rows: {[(t, counts.get(t)) for t in missing[:5]]}"
+        )
+    return None
 
 
 def run_elle_pgwire_workload(
@@ -738,14 +791,16 @@ def run_elle_pgwire_workload(
     num_threads: int = 4,
     txns_per_thread: int = 20,
 ) -> None:
-    """Run Elle list-append workloads over live pgwire on `row`, `column`, and SIGKILL+restart."""
+    """Run Elle list-append + DELETE + COPY workloads over live pgwire on `row`, `column`, and SIGKILL+restart."""
     keys = [1, 2, 3, 4, 5]
 
-    def setup_elle_schema(dsn: str, pfx: str, storage: str) -> str:
+    def setup_elle_schema(dsn: str, pfx: str, storage: str) -> tuple[str, str]:
         opts = " WITH (storage = 'column')" if storage == "column" else ""
         b_tbl = f"{pfx}_buckets"
         tbl = f"{pfx}_lists"
+        copy_tbl = f"{pfx}_copy"
         with psycopg_mod.connect(dsn, autocommit=True) as c:
+            c.execute(f"DROP TABLE IF EXISTS {copy_tbl}")
             c.execute(f"DROP TABLE IF EXISTS {tbl}")
             c.execute(f"DROP TABLE IF EXISTS {b_tbl}")
             c.execute(f"CREATE TABLE {b_tbl} (id BIGINT PRIMARY KEY, name TEXT){opts}")
@@ -759,20 +814,27 @@ def run_elle_pgwire_workload(
                 f"log TEXT NOT NULL){opts}"
             )
             c.execute(f"CREATE INDEX idx_{tbl}_ver ON {tbl} USING ORDERED (ver ASC, k ASC)")
+            c.execute(
+                f"CREATE TABLE {copy_tbl} ("
+                f"batch_tid BIGINT NOT NULL, "
+                f"seq INT NOT NULL, "
+                f"PRIMARY KEY (batch_tid, seq)){opts}"
+            )
             for k in keys:
                 c.execute(
                     f"INSERT INTO {tbl} VALUES (%s, %s, %s, 0, '')",
                     (k, f"u{k}", (k % 2) + 1),
                 )
-        return tbl
+        return (tbl, copy_tbl)
 
     # 1. Live multi-client Elle SI check on `row` and `column` tables.
     for s_idx, storage in enumerate(("row", "column")):
-        tbl = setup_elle_schema(rizz_dsn, f"elle_{storage}", storage)
-        txns, _, _ = _run_elle_wave(
+        tbl, copy_tbl = setup_elle_schema(rizz_dsn, f"elle_{storage}", storage)
+        txns, _, _, c_copy, a_copy = _run_elle_wave(
             psycopg_mod,
             rizz_dsn,
             tbl,
+            copy_tbl,
             seed=seed + s_idx * 1009,
             num_threads=num_threads,
             txns_per_thread=txns_per_thread,
@@ -784,13 +846,14 @@ def run_elle_pgwire_workload(
             rows = obs.execute(f"SELECT k, log FROM {tbl} ORDER BY k").fetchall()
         final_state = {int(k): _parse_int_list(log) for k, log in rows}
         report = verify_elle_si_history(txns, final_state)
-        if report.ok and report.committed_txns > 0:
+        copy_err = _verify_copy_batches(psycopg_mod, rizz_dsn, copy_tbl, c_copy, a_copy)
+        if report.ok and report.committed_txns > 0 and copy_err is None:
             res.ok()
         else:
             res.fail(
                 f"elle/{storage}",
                 f"seed={seed} committed={report.committed_txns} edges={report.edges} "
-                f"violations={report.violations[:5]}",
+                f"violations={report.violations[:5]} copy_err={copy_err}",
             )
 
     # 2. SIGKILL + restart durability & SI cycle check on a dedicated temporary rizzdb-server.
@@ -818,11 +881,12 @@ def run_elle_pgwire_workload(
             proc1 = start_srv(port1)
             dsn1 = f"host=127.0.0.1 port={port1} user=postgres dbname=postgres"
             try:
-                tbl = setup_elle_schema(dsn1, "elle_crash", "row")
-                txns1, next_tid, next_val = _run_elle_wave(
+                tbl, copy_tbl = setup_elle_schema(dsn1, "elle_crash", "row")
+                txns1, next_tid, next_val, c_copy1, a_copy1 = _run_elle_wave(
                     psycopg_mod,
                     dsn1,
                     tbl,
+                    copy_tbl,
                     seed=seed + 5003,
                     num_threads=3,
                     txns_per_thread=12,
@@ -839,10 +903,11 @@ def run_elle_pgwire_workload(
             proc2 = start_srv(port2)
             dsn2 = f"host=127.0.0.1 port={port2} user=postgres dbname=postgres"
             try:
-                txns2, _, _ = _run_elle_wave(
+                txns2, _, _, c_copy2, a_copy2 = _run_elle_wave(
                     psycopg_mod,
                     dsn2,
                     tbl,
+                    copy_tbl,
                     seed=seed + 7001,
                     num_threads=3,
                     txns_per_thread=12,
@@ -852,17 +917,20 @@ def run_elle_pgwire_workload(
                 )
                 with psycopg_mod.connect(dsn2, autocommit=True) as obs:
                     rows = obs.execute(f"SELECT k, log FROM {tbl} ORDER BY k").fetchall()
+                copy_err = _verify_copy_batches(
+                    psycopg_mod, dsn2, copy_tbl, c_copy1 | c_copy2, a_copy1 | a_copy2
+                )
             finally:
                 proc2.terminate()
                 proc2.wait(timeout=5)
 
             final_state = {int(k): _parse_int_list(log) for k, log in rows}
             report = verify_elle_si_history(txns1 + txns2, final_state)
-            if report.ok and report.committed_txns > 0:
+            if report.ok and report.committed_txns > 0 and copy_err is None:
                 res.ok()
             else:
                 res.fail(
                     "elle/sigkill-restart",
                     f"seed={seed} committed={report.committed_txns} edges={report.edges} "
-                    f"violations={report.violations[:5]}",
+                    f"violations={report.violations[:5]} copy_err={copy_err}",
                 )

@@ -58,7 +58,7 @@ container as all PostgreSQL engines (`ISS-4v9c`):
 | Bulk load (`400k` rows) | `5.91 s` *(INSERT)* | **`1.36 s`** *(`COPY`)* | **4.3× faster** |
 | `fts_broad_bm25` (`'pro'`, top 20) p50 | `9.469 ms` | **`0.794 ms`** | **11.9× faster** |
 | `fts_typo_bm25` (`'ultrabok'`, edit-1) p50 | `3.225 ms` | **`0.848 ms`** | **3.8× faster** |
-| Judged relevance `mean_ndcg@10` / `mean_p@10` | *(unmeasured; boolean TF)* | **`1.0000` / `1.0000`** | **ParadeDB parity** |
+| Synthetic rule-graded relevance `mean_ndcg@10` / `mean_p@10` (10 queries) | *(unmeasured; boolean TF)* | **`1.0000` / `1.0000`** | **ParadeDB parity** |
 | `json_attr_filter` (`cat=1` + JSON `oled`, top 20) p50 | `3.431 ms` | **`0.447 ms`** | **7.7× faster** |
 | `oltp_product_update_1c` p99 | `21.937 ms` | **`4.035 ms`** | **5.4× lower p99** |
 | `oltp_checkout_8c` confirmed throughput | `311.0 tx/s` | **`553.0 tx/s`** *(800/800)* | **+78% (#1 of 5)** |
@@ -106,7 +106,7 @@ load the 400k-row dataset with `COPY ... FROM STDIN`.
 
 ---
 
-## 2. Search, Judged Relevance, Facets & Semi-Structured JSON
+## 2. Search, Synthetic Rule-Graded Relevance, Facets & Semi-Structured JSON
 
 All engines index `products.name` (50,000 products) and query over TCP loopback into their
 container.
@@ -121,12 +121,14 @@ container.
 | `fts_plus_facets` (FTS + `GROUP BY brand`) | **0.438** / 0.735 | 1.079 / 1.610 | 1.274 / 2.822 *(1.442 `pdb.agg`)* | 0.974 / 1.451 | 0.982 / 1.462 |
 | `json_attr_filter` (`cat=1` + JSON `oled`, top 20) | 0.447 / 2.636 | 0.364 / 0.807 | 0.359 / 1.308 | 0.427 / 0.848 | **0.357** / 0.775 |
 
-### Judged Top-10 Search Relevance (10 Queries Across 5 Categories)
+### Synthetic Rule-Graded Top-10 Search Relevance (10 Queries Across 5 Categories)
 
-Objective graded relevance (`0..3`) evaluated across frequent single-term (`oled`, `pro`),
-multi-term with TF boost (`oled ultrabook`, `nordtech wireless headphones`), exact contiguous
-phrase (`"pro ultrabook"`, `"wireless headphones"`), edit-1 typo (`ultrabok`, `headphnes`), and
-zero-hit (`xyzzynonexistent99`, `unobtaniumwidget`) queries:
+Deterministic rule-based synthetic relevance grades (`0..3`, computed programmatically from token
+and phrase match rules — **not** human relevance judgements or an external IR benchmark such as
+BEIR/MS MARCO) evaluated across frequent single-term (`oled`, `pro`), multi-term with TF boost
+(`oled ultrabook`, `nordtech wireless headphones`), exact contiguous phrase (`"pro ultrabook"`,
+`"wireless headphones"`), edit-1 typo (`ultrabok`, `headphnes`), and zero-hit
+(`xyzzynonexistent99`, `unobtaniumwidget`) queries:
 
 | Metric | **RizzDB** | PG 16 | ParadeDB (`pg_search`) | PG + `pg_duckdb` | PG + `pg_mooncake` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -142,9 +144,9 @@ zero-hit (`xyzzynonexistent99`, `unobtaniumwidget`) queries:
 **Key findings:**
 - **RizzDB is now #1 across every single full-text and faceted search scenario**, beating ParadeDB
   (`pg_search` / Tantivy) by **1.6–2.9×** (`0.44–0.85 ms` vs. `1.17–1.82 ms`) and vanilla PG 16 by
-  **2.5–43.5×**, while achieving **perfect `1.0000` NDCG@10 / `1.0000` P@10 parity with ParadeDB**
-  (and beating PG's `ts_rank_cd` at `0.9331`, which scored `0.4649` on `oled ultrabook` because
-  `ts_rank_cd` lacks Okapi BM25 TF saturation).
+  **2.5–43.5×**, while matching ParadeDB at **`1.0000` NDCG@10 / `1.0000` P@10 on this synthetic
+  10-query rule-based suite** (and beating PG's `ts_rank_cd` at `0.9331`, which scored `0.4649` on
+  `oled ultrabook` because `ts_rank_cd` lacks Okapi BM25 TF saturation).
 - **Ordered-index + `JsonBitmap` Top-N pushdown (`ISS-egeb`) cut `json_attr_filter` by 7.7×** from
   `3.431 ms` down to **`0.447 ms`**, putting RizzDB within `0.09 ms` of PostgreSQL's B-tree early
   stop (`0.357–0.427 ms`) inside Docker (`~0.17 ms` server execution time + Docker TCP loopback).
@@ -246,7 +248,8 @@ JSON-filtered Top-N speed, or concurrent write throughput to get unified HTAP:
 1. **Across this 5-way containerized benchmark, RizzDB is the only single server that wins or ties
    on all four dimensions simultaneously:**
    - **#1 in full-text & faceted search latency** (`0.44–0.85 ms`, 1.6–2.9× faster than ParadeDB)
-     with **perfect `1.0000` NDCG@10 / `1.0000` P@10 relevance parity** with ParadeDB.
+     with **`1.0000` NDCG@10 / `1.0000` P@10 parity with ParadeDB on the synthetic 10-query
+     rule-based suite**.
    - **#1 in 8-client concurrent ACID checkout** (`553.0 tx/s`, `24.0 ms` p99) and **#1 in mixed
      4-writer throughput** (`389.9 tx/s`), with `0` reconciliation mismatches.
    - **2–6× faster live HTAP than PG 16 and ParadeDB** (`5.67–46.22 ms`, #1 on `htap_weekly_funnel`)

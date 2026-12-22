@@ -52,6 +52,16 @@ jobs:
           name: rizzdb-server-bin
           path: target/release-checked/rizzdb-server
           retention-days: 1
+      - name: Build rizzdb-server with type-oracle (release-checked)
+        run: >-
+          cargo build -p rizzdb-server --bin rizzdb-server --features type-oracle
+          --profile release-checked
+          && cp target/release-checked/rizzdb-server target/release-checked/rizzdb-server-type-oracle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rizzdb-server-type-oracle-bin
+          path: target/release-checked/rizzdb-server-type-oracle
+          retention-days: 1
 
   full:
     needs: [build-artifacts]
@@ -271,14 +281,14 @@ jobs:
   pg-compat:
     needs: [build-artifacts]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: rizzdb-server-bin
+          name: rizzdb-server-type-oracle-bin
           path: target/release-checked
-      - run: chmod +x target/release-checked/rizzdb-server
+      - run: chmod +x target/release-checked/rizzdb-server-type-oracle
       - name: Ensure PostgreSQL 19 server binaries and psycopg v3 are installed
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
@@ -290,12 +300,21 @@ jobs:
             sudo apt-get install -y -qq postgresql-19
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2"
-      - name: Run live PostgreSQL 19 differential, TLP/4-way, isolation, and pgwire suite
-        run: >-
-          python3 scripts/verify-pg-compat.py
-          --pg-bin /usr/lib/postgresql/19/bin
-          --expect-pg-major 19
-          --server-bin target/release-checked/rizzdb-server
+      - name: Run live PostgreSQL 19 differential, TLP/4-way, negative-diff, isolation, and pgwire suite (fixed + rotating seeds)
+        run: |
+          python3 scripts/verify-pg-compat.py \
+            --pg-bin /usr/lib/postgresql/19/bin \
+            --expect-pg-major 19 \
+            --server-bin target/release-checked/rizzdb-server-type-oracle \
+            --seed 20261211
+          ROT_SEED=$(( 20261211 + GITHUB_RUN_NUMBER ))
+          echo "Running rotating randomized suites with seed=${ROT_SEED}"
+          python3 scripts/verify-pg-compat.py \
+            --pg-bin /usr/lib/postgresql/19/bin \
+            --expect-pg-major 19 \
+            --server-bin target/release-checked/rizzdb-server-type-oracle \
+            --seed "${ROT_SEED}" \
+            --suite tlp-4way --suite sqlsmith --suite negative-diff --suite isolation
 
   # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql 19, psycopg)
   # against the shared `rizzdb-server` binary.

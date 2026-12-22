@@ -166,13 +166,14 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   index-versus-scan agreement, crash recovery) that run in CI, not a count of audit findings
   ([ADR-0077](adr/0077-target-architecture-one-plan-and-executor.md)).
 - **Scoped blind Red-Team as a source of oracle cases:** on milestones that change storage,
-  transactions, SQL semantics, or server/pgwire, one round of fresh read-only agents split
-  across the affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics,
-  Server/pgwire) with no access to [`docs/reviews/`](reviews/), [`docs/issues/`](issues/), [`docs/milestones/`](milestones/), or
-  `git log`, asked to report only verifiable P0/P1 defects with a concrete trigger path. Each
-  confirmed finding is fixed as a class and turned into an oracle case or generator rule; a
-  milestone does not use "an audit round with zero findings" as an exit criterion, and rounds
-  are not repeated until one comes back empty.
+  transactions, SQL semantics, or server/pgwire — and periodically whenever a milestone adds major
+  SQL or transactional surface — run one round of fresh read-only agents split across the affected
+  domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics, Server/pgwire) with no
+  access to [`docs/reviews/`](reviews/), [`docs/issues/`](issues/),
+  [`docs/milestones/`](milestones/), or `git log`, asked to report only verifiable P0/P1 defects
+  with a concrete trigger path. Each confirmed finding is fixed as a class and turned into an oracle
+  case or generator rule; a milestone does not use "an audit round with zero findings" as an exit
+  criterion, and rounds are not repeated until one comes back empty.
 - **Rule of 3 (refactor instead of patching):** when P0 defects return to the same module or
   invariant three or more times across 1–2 milestones, stop point-patching and schedule a
   structural consolidation issue that enforces the invariant by construction (typed IR, shared
@@ -183,6 +184,11 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **Before every push:** run `scripts/check-closeout.py --pre-push` (1:1 parity with push
   [`ci.yml`](../.github/workflows/ci.yml); see the [Testing & Verification Guide](testing.md)), chained with `&&` so a failing check stops the
   push: `scripts/check-closeout.py --pre-push && git push origin HEAD:main`. Never chain with `;`.
+- **SQL- and server-visible exit criteria must be verified over `pgwire`:** any issue or milestone
+  exit criterion about SQL behavior, session state, cancellation, `COPY`, wire types/OIDs, or
+  server error handling must be verified against `rizzdb-server` over `pgwire` (not solely via
+  embedded `Database::execute`), because wire framing, parameter binding, transaction-state
+  transitions, and concurrency scheduling differ at the server boundary.
 - **At issue close, once:** run `scripts/check-closeout.py --pre-push` plus any relevant deep
   checks (`--differentials`, [`scripts/check-closeout.py`](../scripts/check-closeout.py), or `gh workflow run nightly.yml`), and a
   crash campaign ([`scripts/crash-campaign.py`](../scripts/crash-campaign.py)) when touching durability or recovery.

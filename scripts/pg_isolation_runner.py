@@ -476,6 +476,16 @@ def run_pg_isolation_suite(
                             )
                             so.failed += 1
                             perm_ok = False
+                        if sn in perm.expects:
+                            allowed = perm.expects[sn]
+                            if not any(match_expect_token(rz_out, tok) for tok in allowed):
+                                suite_result.fail(
+                                    f"{label}/{sn}",
+                                    f"expected {'|'.join(allowed)}, got {rz_out}",
+                                    sp.sessions[sp.step_to_session[sn]].steps[sn],
+                                )
+                                so.failed += 1
+                                perm_ok = False
                     for (vsql, pg_v), (_, rz_v) in zip(pg_verifies, rz_verifies, strict=True):
                         diff = compare_fn(pg_v, rz_v, ordered=True, check_sqlstate=False)
                         if diff is not None:

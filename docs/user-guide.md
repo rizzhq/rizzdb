@@ -78,6 +78,11 @@ Verified drivers and ORMs:
   lock with `SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]`.
 - `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO SAVEPOINT`, and
   transactional DDL (including interleaved DDL + DML) are supported.
+- **Read-write transaction age limit:** Read-write transactions have a default 15-minute snapshot
+  pin limit (`PinPolicy::read_write_limit`); transactions held open past 15 minutes may be revoked
+  for GC and fail with `SnapshotTooOld` (`40001`).
+- **UTC-only `TimeZone`:** `TIMESTAMPTZ` values operate strictly in UTC; setting a non-UTC
+  `TimeZone` (via `SET TIME ZONE` or startup parameter) fails with `0A000`.
 
 ---
 
@@ -123,17 +128,20 @@ CREATE INDEX idx_products_cat_price
 
 ### Bitmap & Facet Indexes
 
-Accelerate disjunctive multi-attribute filters (`AND`/`OR`), numeric range bands, and dynamic
-`JSON` paths:
+Accelerate disjunctive multi-attribute filters (`AND`/`OR`), numeric range bands, and flattened
+scalar `JSON`/`JSONB` paths (index a `JSON`/`JSONB` column directly with a dedicated `USING BITMAP`
+index):
 
 ```sql
 CREATE INDEX idx_products_facets
     ON products USING BITMAP (
         category_id,
         brand,
-        price_cents BANDS (2000, 5000, 10000, 20000),
-        specs.color
+        price_cents BANDS (2000, 5000, 10000, 20000)
     );
+
+CREATE INDEX idx_products_specs_facets
+    ON products USING BITMAP (specs);
 ```
 
 ### Full-Text Search (BM25)
@@ -185,9 +193,9 @@ When started with `--allow-maintenance`, operators can run maintenance SQL outsi
 block:
 
 ```sql
-CHECKPOINT;       -- Flush dirty memtables and advance WAL truncation point
-COMPACT;          -- Trigger LSM compaction across tables
-VERIFY DATABASE;  -- Online read-only checksum & cross-structure integrity check
+CHECKPOINT;              -- Flush dirty memtables and advance WAL truncation point
+COMPACT TABLE products;  -- Trigger LSM compaction for a specific table
+VERIFY DATABASE;         -- Online read-only checksum & cross-structure integrity check
 ```
 
 ### Online Backup (`--backup-root <dir>`)

@@ -77,23 +77,27 @@ LIMIT 20;
 [Architecture overview](docs/architecture.md) for the full system design):
 
 - **Single MVCC core:** Snapshot isolation with first-committer-wins, logical WAL with group
-  commit, transactional DDL, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, online backup, and strict
-  **snapshot equivalence** across every access path.
+  commit, transactional DDL, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, online backup, default
+  15-minute read-write transaction age cap (`PinPolicy::read_write_limit`) to bound MVCC garbage
+  collection, and strict **snapshot equivalence** across every access path.
 - **Per-table authoritative storage:** Choose `row` or `column` LSM storage per table at
   `CREATE TABLE`. Column-primary tables use typed per-chunk compression, zone maps, and parallel
   direct-run bulk loading; a table is stored once and never duplicated.
 - **PostgreSQL SQL & wire compatibility:** Exact 128-bit `DECIMAL`, native `ARRAY`s, `UUID`,
-  `TIMESTAMPTZ`, `SEQUENCE` / `SERIAL` / `IDENTITY`, constraints (`DEFAULT`, `CHECK`, `UNIQUE`,
-  `FOREIGN KEY`), `INSERT ... ON CONFLICT`, `RETURNING`, persisted `VIEW`s, user `SCHEMA`s +
-  `search_path`, `UNION`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE` CTEs, correlated subqueries,
-  window functions (`OVER`, `FILTER`), `COPY FROM STDIN` / `COPY TO STDOUT`, pooler session
-  commands, and transactional `pg_catalog` / `information_schema` introspection
-  ([PostgreSQL Compatibility & SQL Matrix](docs/postgresql-compatibility.md)).
+  `TIMESTAMPTZ` (UTC session `TimeZone` only — non-UTC `SET timezone` is rejected with `0A000`),
+  `SEQUENCE` / `SERIAL` / `IDENTITY`, constraints (`DEFAULT`, `CHECK`, `UNIQUE`, `FOREIGN KEY`),
+  `INSERT ... ON CONFLICT`, `RETURNING`, persisted `VIEW`s, user `SCHEMA`s + `search_path`,
+  `UNION`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE` CTEs, correlated subqueries, window functions
+  (`OVER`, `FILTER`), `COPY FROM STDIN` / `COPY TO STDOUT`, pooler session commands, and
+  transactional `pg_catalog` / `information_schema` introspection. Everyday PostgreSQL features not
+  yet implemented (`INTERVAL`, `ALTER COLUMN TYPE`, `LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`,
+  `MERGE`, triggers, PL/pgSQL, partial/expression indexes) are catalogued in the
+  [PostgreSQL Compatibility & SQL Matrix](docs/postgresql-compatibility.md).
 - **Built-in search, facets, and JSON:**
   - **Ordered indexes** (`ASC`/`DESC`, `UNIQUE`, online background builds, `ORDER BY ... LIMIT`
     pushdown).
-  - **Bitmap / facet indexes** (`USING BITMAP`, numeric `BANDS (...)`, dynamic JSON paths) for
-    disjunctive faceted filtering.
+  - **Bitmap / facet indexes** (`USING BITMAP` on scalar columns, numeric `BANDS (...)`, or `JSON`
+    columns for dynamic JSON-path bitmaps) for disjunctive faceted filtering.
   - **Full-text search** (`USING FULLTEXT` over `TEXT` and `JSON`) with disk-backed Okapi BM25
     ranking, exact phrase search, typo fallback, and SQL `fts_match` / `MATCH ... AGAINST` /
     `bm25()`.

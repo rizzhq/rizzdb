@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import random
 import resource
@@ -661,6 +662,152 @@ def enospc():
         shutil.rmtree(mnt, ignore_errors=True)
 
 
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, int]]:
+    out: dict[str, tuple[str, int]] = {}
+    for p in sorted(root.iterdir()):
+        if p.is_file():
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            out[p.name] = (digest, p.stat().st_mtime_ns)
+    return out
+
+
+def _populate_verify_db(srv: Server) -> None:
+    c = srv.connect()
+    c.execute(
+        "CREATE TABLE v_docs (id INT PRIMARY KEY, cat TEXT NOT NULL, body TEXT NOT NULL, meta JSONB NOT NULL)"
+    )
+    c.execute("CREATE INDEX v_docs_cat_ord ON v_docs (cat)")
+    c.execute("CREATE INDEX v_docs_cat_bm ON v_docs USING BITMAP (cat)")
+    c.execute("CREATE INDEX v_docs_meta_jb ON v_docs USING BITMAP (meta)")
+    c.execute("CREATE INDEX v_docs_ft ON v_docs USING FULLTEXT (body, meta)")
+    blob_pad = "x" * 4500
+    c.execute(
+        "INSERT INTO v_docs VALUES "
+        '(1, \'alpha\', %s, \'{"n": 2, "panel": "oled"}\'), '
+        '(2, \'beta\', \'Wi-Fi 7 plain laptop\', \'{"n": "2", "port": "USB-C"}\')',
+        (f"oled Wi-Fi {blob_pad}",),
+    )
+    c.execute("CHECKPOINT")
+    # Leave an uncheckpointed WAL commit (including an out-of-row `.blb` payload).
+    c.execute(
+        'INSERT INTO v_docs VALUES (3, \'gamma\', %s, \'{"n": 3, "note": "oled"}\')',
+        (f"USB-C tail {blob_pad}",),
+    )
+    c.close()
+
+
+def verify_readonly() -> str:
+    """`rizzdb-server verify` succeeds on a `chmod -R a-w` snapshot without mutating any file."""
+    srv = Server("--allow-maintenance")
+    _populate_verify_db(srv)
+    srv.kill9()
+
+    before = _snapshot_tree(srv.data_dir)
+    files = [p for p in srv.data_dir.iterdir() if p.is_file()]
+    try:
+        for p in files:
+            os.chmod(p, 0o444)
+        os.chmod(srv.data_dir, 0o555)
+
+        proc = subprocess.run(
+            [str(SERVER_BIN), "verify", "--data", str(srv.data_dir), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, f"verify exited {proc.returncode}: {proc.stdout} {proc.stderr}"
+        report = json.loads(proc.stdout)
+        assert report.get("ok") is True, f"verify not ok: {report}"
+        assert report.get("findings") == [], f"unexpected findings: {report}"
+        rec = report.get("recovery") or {}
+        assert rec.get("replayed", 0) >= 1, f"expected uncheckpointed WAL replay preview: {report}"
+        assert rec.get("torn_tail") is False, f"unexpected torn_tail: {report}"
+        assert rec.get("discarded_tail_bytes") == 0, f"unexpected discarded_tail_bytes: {report}"
+
+        after = _snapshot_tree(srv.data_dir)
+        assert before == after, "offline verify mutated files or mtimes on chmod a-w directory"
+        return (
+            f"verified {len(files)} read-only files (replayed={rec.get('replayed')}) byte-identical"
+        )
+    finally:
+        os.chmod(srv.data_dir, 0o755)
+        for p in srv.data_dir.iterdir():
+            if p.is_file():
+                os.chmod(p, 0o644)
+
+
+def verify_corruption_matrix() -> str:
+    """`rizzdb-server verify` detects manifest, WAL, `.run`, `.seg`, and `.blb` corruption read-only."""
+    srv = Server("--allow-maintenance")
+    _populate_verify_db(srv)
+    srv.kill9()
+
+    cases: list[tuple[str, str]] = []
+    manifest = next(
+        (p.name for p in sorted(srv.data_dir.iterdir()) if p.name.startswith("MANIFEST-")), None
+    )
+    wal = sorted(
+        p.name
+        for p in srv.data_dir.iterdir()
+        if p.name.startswith("wal-") and p.name.endswith(".log")
+    )
+    run_f = next((p.name for p in sorted(srv.data_dir.iterdir()) if p.name.endswith(".run")), None)
+    seg_f = next((p.name for p in sorted(srv.data_dir.iterdir()) if p.name.endswith(".seg")), None)
+    blb_f = next((p.name for p in sorted(srv.data_dir.iterdir()) if p.name.endswith(".blb")), None)
+
+    assert manifest and wal and run_f and seg_f and blb_f, (
+        f"missing expected files for corruption matrix: "
+        f"manifest={manifest} wal={wal} run={run_f} seg={seg_f} blb={blb_f}"
+    )
+
+    targets = [
+        ("manifest_flip", manifest, "flip_mid"),
+        ("wal_flip_last", wal[-1], "flip_tail"),
+        ("wal_truncate_mid", wal[-1], "truncate_tail"),
+        ("run_flip", run_f, "flip_mid"),
+        ("seg_flip", seg_f, "flip_mid"),
+        ("blb_flip", blb_f, "flip_mid"),
+    ]
+
+    for label, fname, mode in targets:
+        clone = Path(tempfile.mkdtemp(prefix=f"rizz-vcorrupt-{label}-"))
+        try:
+            shutil.copytree(srv.data_dir, clone, dirs_exist_ok=True)
+            target = clone / fname
+            data = bytearray(target.read_bytes())
+            assert len(data) > 16, f"{label}: file {fname} unexpectedly short ({len(data)}B)"
+            if mode == "flip_mid":
+                data[len(data) // 2] ^= 0x01
+            elif mode == "flip_tail":
+                last_nz = max((i for i, b in enumerate(data) if b != 0), default=len(data) - 1)
+                data[max(0, last_nz - 4)] ^= 0x01
+            elif mode == "truncate_tail":
+                last_nz = max((i for i, b in enumerate(data) if b != 0), default=len(data) - 1)
+                data = data[: max(16, last_nz - 8)]
+            target.write_bytes(data)
+
+            before = _snapshot_tree(clone)
+            proc = subprocess.run(
+                [str(SERVER_BIN), "verify", "--data", str(clone), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert proc.returncode != 0, f"{label}: verify falsely returned 0: {proc.stdout}"
+            report = json.loads(proc.stdout)
+            assert report.get("ok") is False, f"{label}: report.ok was not false: {report}"
+            assert report.get("findings"), f"{label}: report.findings was empty: {report}"
+            after = _snapshot_tree(clone)
+            assert before == after, f"{label}: offline verify mutated disk on damaged snapshot"
+            cases.append((label, str(len(report["findings"]))))
+        finally:
+            shutil.rmtree(clone, ignore_errors=True)
+
+    return "caught " + ", ".join(f"{lbl}({n})" for lbl, n in cases)
+
+
 SCENARIOS = {
     "accept-emfile": accept_emfile,
     "copy-unterminated-row": copy_unterminated_row,
@@ -673,6 +820,8 @@ SCENARIOS = {
     "bitflip-row": bitflip_row,
     "bitflip-column": bitflip_column,
     "enospc": enospc,
+    "verify-readonly": verify_readonly,
+    "verify-corruption-matrix": verify_corruption_matrix,
 }
 
 
