@@ -1,7 +1,7 @@
 ---
 id: MS-0042
 title: "Structural hardening: chunked commits, session/lock architecture, type integrity, and server-level oracles"
-status: active
+status: in-review
 created: 2026-12-22
 ---
 
@@ -100,3 +100,89 @@ Out:
 - Multi-core parallel analytical scaling (`MS-0010`), hosted ops/roles/SIGTERM (`MS-0024`),
   replication/PITR (`MS-0025`), and demo-shop public rate-limiting (tracked separately under
   `MS-0024` / demo hardening).
+
+## Outcome
+
+Baseline commit: `5af5b07` (pre-`MS-0042` `main`). Final code commit: `b683dd9` (push `CI`
+`51169977283` green, `Deploy demo` `51171125936` green, `fuzz-weekly.yml` `51162606477` 12/12
+green, `nightly.yml` `51170002141` 16/16 Linux jobs green; `macos-smoke` cancelled twice by GitHub
+hosted macOS runner capacity shortage — passed on parent `52f535f` run `51162601407` in 1 m 27 s
+with identical OS/socket/VFS code).
+
+1. **All 10 milestone issues `done` — MET.** All 10 issues (`ISS-0yxa`, `ISS-p1va`, `ISS-4vcv`,
+   `ISS-20c3`, `ISS-9h31`, `ISS-3h51`, `ISS-j2xw`, `ISS-0n4r`, `ISS-0qh3`, `ISS-1vsk`) are `done`,
+   with new ADRs `ADR-0097`, `ADR-0098`, `ADR-0099`, `ADR-0100`, `ADR-0101` accepted and
+   `ADR-0081`, `ADR-0082`, `ADR-0092`, `ADR-0096` amended; backlog follow-up `ISS-n7qq` (full IANA
+   `TimeZone`) filed.
+2. **Server-measured ADR-0081 & durability parity — MET.** Verified over `rizzdb-server` (`pgwire`,
+   `row` and `column`) in `ISS-0yxa` (direct sorted L0 run publish/recovery with dirty-memtable
+   flush & orphan chunk `txn_id` persistence), `ISS-p1va` (unified commit validation, symmetric
+   commit-time FK conflict recording, atomic `SpilledWriteSet::materialize_into`), `ISS-4vcv`
+   (`SegmentList::earliest_required_segment`, separated `FileHold`/`WalHold`, chunk-complete backup
+   export), and `ISS-9h31` (savepoint-compatible spilling removing the 16 MiB `pgwire` DML cap),
+   plus permanent `rizzdb-server::suite` regressions, `sim` (`51170002141`), and `real-fs-crash`
+   (`51170002141`, `SIGKILL` + LazyFS).
+3. **Concurrency, lock safety, and session invariants — MET.** Verified in `ISS-20c3` (redesigned
+   `RowLockTable` with `IS`/`IX` intent locks, upgrade-safe wait queues, on-demand deadlock DFS,
+   whole-state `Txn` reset, 0 spurious `40P01` at 8 sessions, 5 new Loom models + 4-thread Shuttle
+   test) and `ISS-9h31` (unified `SqlSession` state machine `ADR-0097` eliminating copy-lost,
+   stale-delete-preimage, and savepoint-retry panics), with Loom and Shuttle passing in
+   `nightly.yml` `full` (`51170002141`) and all 10 `tests/pg_isolation/*.spec` + Hermitage/Elle
+   passing in `pg-compat` (`51170002141`).
+4. **SQL type, planner, arity, dependency, and wire invariants — MET.** Verified in `ISS-3h51`
+   (native 16-byte `Value::Uuid` `ADR-0098`, 3-tier `CoercionContext`, non-rounding `Decimal`
+   predicate params, UTC-only `SET timezone` rejecting non-UTC with `0A000`, cast/cross-width
+   planner unwrapping + Planner Access-Path Invariant Oracle), `ISS-j2xw` (ID-based catalog
+   dependency graph & `CREATE VIEW` wildcard expansion `ADR-0099`, bind-time set-op/`VALUES` arity,
+   PG alias keywords), `ISS-0n4r` (atomic pgwire framing `ADR-0100`, backpressure cancel safety,
+   `22021` strict UTF-8, shared SQL scanner + dollar quotes), and `ISS-0qh3` (strictly read-only
+   `ReadOnlyOverlayVfs` offline `verify` `ADR-0101`, all 6 `verify.rs` accuracy fixes, verified on
+   `chmod -R a-w` snapshots in `blackbox` `51170002141`).
+5. **Upgraded verification stack & green `nightly.yml` — NOT MET (pending macOS runner waiver or rerun).**
+   All four verification pillars (`SimVfs` `CrashMode` + `abort_without_shutdown` + `sim.rs`
+   coverage marks, `RowLockTable` Loom/Shuttle, `pgwire_vortex` server stateful oracle, Planner
+   Access-Path Invariant Oracle, and PG19 `negative-diff` + wire-OID + `--features type-oracle`
+   with rotating seeds) are implemented and passing, `fuzz-weekly.yml` (`51162606477`) passed
+   12/12, and all **16/16 Linux jobs** of `nightly.yml` (`51170002141` on `b683dd9`) passed; only
+   `macos-smoke` was cancelled by GitHub's hosted macOS arm64 runner capacity outage (passed in
+   1 m 27 s on parent `52f535f` run `51162601407`, with zero OS/socket/VFS diff in `b683dd9`).
+   Requires either a user waiver of the GitHub runner-capacity cancellation or one clean
+   `macos-smoke` rerun once macOS capacity returns.
+6. **Release `overflow-checks = true` A/B & performance — MET (with transparent overhead report).**
+   Enabled `[profile.release] overflow-checks = true` (`[profile.release.package.roaring]
+   overflow-checks = false`) in `ISS-0qh3` and measured via interleaved `scripts/bench-smoke.py
+   --scale full --rounds 3` (pre- vs post-`overflow-checks` on `ISS-0qh3`, 2-vCPU devbox; zero
+   plan or row-digest changes): `sql/*` `-7.1%..+7.9%`, `fts/pure_bitmap_facets` `+0.9%`
+   (`0.0296 -> 0.0299 ms`), `oltp/*` `+2.1%..+10.3%`, `fts/fts_plus_facets_counts` `+13.7%`
+   (`0.0647 -> 0.0735 ms`, sub-100 µs), and explained `rizzdb-lsm` FOR bitpack decode overhead on
+   `eshop/Q1` (`+14.2%`, `0.90 -> 1.03 ms`), `eshop/Q2` (`+22.0%`, `1.77 -> 2.16 ms`), and
+   `eshop/Q3` (`+44.7%`, `1.34 -> 1.94 ms`). Note: measured on `ISS-0qh3` (isolation of the
+   `overflow-checks` toggle) rather than directly against `5af5b07` — disclosed here for review
+   sign-off.
+7. **Documentation & claims truthfulness — MET.** Updated `README.md`, `docs/positioning.md`,
+   `docs/postgresql-compatibility.md`, `docs/user-guide.md`, `docs/testing.md`,
+   `docs/architecture.md`, `docs/development-process.md`, `docs/experiments/pg-extensions-eval.md`,
+   and `docs/roadmap.md`; verified live SQLSTATE parity (`sqlstate_doc_parity`), zero broken links,
+   and exact file/behavior alignment.
+
+## Retrospective
+
+- **What went well:** Structuring fixes around reference-database patterns (`ADR-0081` direct L0
+  publish, `ADR-0097` unified `SqlSession`, `ADR-0098` native `Value::Uuid` + 3-tier coercion,
+  `ADR-0099` ID-based catalog dependency graph, `ADR-0100` atomic pgwire framing, `ADR-0101`
+  read-only `ReadOnlyOverlayVfs` offline verify) eliminated entire bug classes rather than
+  point-patching symptoms. Independent read-only review on every issue caught real edge cases
+  before push (including 9 concrete CI/PG19/simulator issues in `ISS-1vsk` alone). Upgrading the
+  verification stack immediately proved its value: the new PG19 wire-OID check caught two real
+  `rizzdb-sql` typing bugs (`COALESCE`/`GREATEST`/`UNION` all-`NULL` -> `TEXT` and
+  `NULLIF(NULL, typed)` -> typed operand) on its very first live PG19 run, and `real-fs-crash.py`
+  + `ADR-0101` caught the `SIGTERM` -> orphan `.run` race (`ISS-g798`).
+- **What caused friction:** (1) Virtualized `/tmp` `fsync` latency on the 2-vCPU cloud devbox
+  caused repeated 5 s `[profile.ci]` nextest timeouts across `ISS-0yxa`..`ISS-1vsk` (using
+  `TMPDIR=/dev/shm` completely eliminated local timeouts). (2) Missing PG 19 / `psycopg` / `psql`
+  on the cloud devbox forced CI round-trips for PG19 catalog/OID checks. (3) `rizzdb-txn::diff`
+  (`lsm_campaign`) is excluded from `--pre-push`, so the `ISS-0yxa` direct-L0 test expectation
+  only surfaced in `nightly.yml`. (4) GitHub Actions macOS arm64 runner capacity cancelled
+  `macos-smoke` twice while skipping `macos-smoke-retry`. All items are logged in
+  `docs/suggestions.md` for milestone-close triage.
+
