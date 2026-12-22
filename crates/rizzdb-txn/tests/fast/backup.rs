@@ -915,3 +915,311 @@ fn backup_verifies_sealed_wal_crcs_and_writes_empty_tail_segment() {
         );
     }
 }
+
+/// Deterministic `DUR-backup-chunked-copy` regression test (`ADR-0040`, `ADR-0081`):
+/// A chunked commit spanning multiple WAL segments interleaves with small commits, segment
+/// rollovers, and checkpoints while `Engine::backup` runs (both when the chunked commit is
+/// in-flight across `BackupPoint::Held` -> `BackupPoint::Sealed` and when already committed
+/// before `BackupPoint::Held`). Every acknowledged backup opens, verifies, and matches the
+/// source snapshot at `report.backup_ts` in both row and column storage.
+#[test]
+fn backup_with_concurrent_chunked_commits_rollovers_and_checkpoints_restores_cleanly() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(0xB401 + u64::from(storage == RowStorage::Column));
+        let mut cfg = config();
+        cfg.row_storage = storage;
+        cfg.write_set_spill_bytes = 4 * 1024;
+        cfg.durable.segment_size = 16 * 1024;
+        cfg.durable.preallocate = false;
+        cfg.lsm = cfg.lsm.with_memtable_bytes(32 * 1024);
+        let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+
+        let (big, _) = e.create_table(table("big")).unwrap();
+        let (small, _) = e.create_table(table("small")).unwrap();
+        insert(&e, big, 0..1);
+        e.checkpoint().unwrap();
+
+        let big_row = |k: u64, tag: u64| {
+            Row::new(vec![
+                Value::Int64(k as i64),
+                Value::Int64(tag as i64),
+                Value::text(&format!("{tag:04}-{k:06}-{}", "x".repeat(250))),
+            ])
+        };
+
+        // Scenario 1: Active segment holds a chunked commit that starts & commits between
+        // `BackupPoint::Held` and `BackupPoint::Sealed`, spanning WAL rollovers + checkpoints.
+        let e_hook = Arc::clone(&e);
+        e.set_backup_hook(Some(Arc::new(
+            move |eng: &EngineInner, point: &BackupPoint| match point {
+                BackupPoint::Held => {
+                    // Interleave a chunked commit spanning multiple 16 KiB WAL segments with
+                    // small commits and a checkpoint advancing `min_replay_from`.
+                    let mut tx = e_hook.begin();
+                    for k in 10..180u64 {
+                        tx.insert(big, big_row(k, 1)).unwrap();
+                    }
+                    insert(eng, small, 0..30);
+                    let _ = eng.checkpoint();
+                    tx.commit().unwrap().unwrap();
+                    insert(eng, small, 30..60);
+                    let _ = eng.checkpoint();
+                }
+                BackupPoint::Sealed => {
+                    // Advance checkpoint + cleanup AFTER seal while backup is still exporting.
+                    insert(eng, small, 60..90);
+                    let _ = eng.checkpoint();
+                }
+                BackupPoint::Export(_) => {}
+            },
+        )));
+        let dest1 = SimVfs::new(0xB410 + u64::from(storage == RowStorage::Column));
+        let pin1 = e.begin_read_only();
+        let report1 = e.backup(shared(&dest1), BackupOptions::default()).unwrap();
+        e.set_backup_hook(None);
+
+        let at_t1 = e.read_at(report1.backup_ts).unwrap();
+        let restored1 = Engine::open(shared(&dest1), cfg.clone()).unwrap();
+        assert_eq!(restored1.visible_ts(), report1.backup_ts);
+        assert!(
+            restored1
+                .verify(rizzdb_txn::VerifyOptions::default())
+                .unwrap()
+                .is_ok(),
+            "[{storage:?}] restored backup1 must pass verify"
+        );
+        let r1 = restored1.begin_read_only();
+        assert_eq!(r1.scan(big).unwrap(), at_t1.scan(big).unwrap());
+        assert_eq!(r1.scan(small).unwrap(), at_t1.scan(small).unwrap());
+        assert_eq!(r1.scan(big).unwrap().len(), 171);
+        drop(r1);
+        drop((at_t1, pin1, restored1));
+
+        // Scenario 1b: Chunked commit spanning WAL rollovers commits *before* `Engine::backup`
+        // (so `Checkpointer::hold()` must capture `min_committed` / retained `WalHold` floor),
+        // then `BackupPoint::Held` runs a checkpoint + cleanup advancing `min_replay_from` past
+        // the chunked commit while `backup` is still exporting.
+        let mut tx_pre = e.begin();
+        for k in 500..660u64 {
+            tx_pre.insert(big, big_row(k, 10)).unwrap();
+        }
+        tx_pre.commit().unwrap().unwrap();
+        insert(&e, small, 200..220);
+
+        e.set_backup_hook(Some(Arc::new(
+            move |eng: &EngineInner, point: &BackupPoint| {
+                if *point == BackupPoint::Held {
+                    insert(eng, small, 220..240);
+                    let _ = eng.checkpoint();
+                }
+            },
+        )));
+        let dest1b = SimVfs::new(0xB418 + u64::from(storage == RowStorage::Column));
+        let pin1b = e.begin_read_only();
+        let report1b = e.backup(shared(&dest1b), BackupOptions::default()).unwrap();
+        e.set_backup_hook(None);
+
+        let at_t1b = e.read_at(report1b.backup_ts).unwrap();
+        let restored1b = Engine::open(shared(&dest1b), cfg.clone()).unwrap();
+        assert_eq!(restored1b.visible_ts(), report1b.backup_ts);
+        assert!(
+            restored1b
+                .verify(rizzdb_txn::VerifyOptions::default())
+                .unwrap()
+                .is_ok(),
+            "[{storage:?}] restored backup1b must pass verify"
+        );
+        let r1b = restored1b.begin_read_only();
+        assert_eq!(r1b.scan(big).unwrap(), at_t1b.scan(big).unwrap());
+        assert_eq!(r1b.scan(small).unwrap(), at_t1b.scan(small).unwrap());
+        assert_eq!(r1b.scan(big).unwrap().len(), 331);
+        drop(r1b);
+        drop((at_t1b, pin1b, restored1b));
+
+        // Scenario 2: Concurrent chunked commit thread + checkpoint thread + backup loop.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e_chunk = Arc::clone(&e);
+        let stop_chunk = Arc::clone(&stop);
+        let t_chunk = std::thread::spawn(move || {
+            for round in 2..6u64 {
+                let mut tx = e_chunk.begin();
+                let base = round * 1_000;
+                for k in base..(base + 140) {
+                    tx.insert(big, big_row(k, round)).unwrap();
+                }
+                tx.commit().unwrap().unwrap();
+                if stop_chunk.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        let e_ckpt = Arc::clone(&e);
+        let stop_ckpt = Arc::clone(&stop);
+        let t_ckpt = std::thread::spawn(move || {
+            let mut next = 1_000i64;
+            while !stop_ckpt.load(std::sync::atomic::Ordering::Relaxed) {
+                insert(&e_ckpt, small, next..(next + 10));
+                next += 10;
+                let _ = e_ckpt.checkpoint();
+                std::thread::yield_now();
+            }
+        });
+
+        for b in 0..4u64 {
+            let dest = SimVfs::new(0xB420 + b + 10 * u64::from(storage == RowStorage::Column));
+            let pin = e.begin_read_only();
+            let report = e.backup(shared(&dest), BackupOptions::default()).unwrap();
+            let at_t = e.read_at(report.backup_ts).unwrap();
+            let restored = Engine::open(shared(&dest), cfg.clone()).unwrap();
+            assert_eq!(restored.visible_ts(), report.backup_ts);
+            assert!(
+                restored
+                    .verify(rizzdb_txn::VerifyOptions::default())
+                    .unwrap()
+                    .is_ok(),
+                "[{storage:?}] concurrent backup {b} failed verify"
+            );
+            let now = restored.begin_read_only();
+            assert_eq!(now.scan(big).unwrap(), at_t.scan(big).unwrap());
+            assert_eq!(now.scan(small).unwrap(), at_t.scan(small).unwrap());
+            drop(now);
+            drop((at_t, pin, restored));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        t_chunk.join().unwrap();
+        t_ckpt.join().unwrap();
+    }
+}
+
+/// Active `WalHold`s (from an unflushed/in-flight chunked commit) must not spuriously block
+/// direct `bulk_load` (which only falls back to WAL commits when a `FileHold` backup is active).
+#[test]
+fn wal_hold_does_not_block_direct_bulk_load() {
+    let mut cfg = config();
+    cfg.write_set_spill_bytes = 4 * 1024;
+    cfg.column_primary_tables.push("bulk_target".to_owned());
+    let vfs = SimVfs::new(0xB430);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (other, _) = e.create_table(table("other")).unwrap();
+    let (bulk_target, _) = e.create_table(table("bulk_target")).unwrap();
+
+    // Commit a chunked transaction on `other` (which registers a post-commit `WalHold` until
+    // flushed/checkpointed).
+    let mut tx = e.begin();
+    for k in 0..100u64 {
+        tx.insert(
+            other,
+            Row::new(vec![
+                Value::Int64(k as i64),
+                Value::Int64(0),
+                Value::text(&"w".repeat(200)),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap().unwrap();
+
+    // Require the direct atomic bulk-load path explicitly (`DirectOnly`): if `WalHold` were
+    // counted in `has_active_holds()`, this would fail instead of taking `DirectAtomic`.
+    assert!(e.can_direct_bulk_load(bulk_target));
+    let report = e
+        .bulk_load_with_mode(
+            bulk_target,
+            (0..200i64).map(|k| row(k, 1)),
+            rizzdb_txn::BulkLoadMode::DirectOnly,
+        )
+        .unwrap();
+    assert_eq!(report.rows, 200);
+    assert_eq!(report.path, rizzdb_txn::BulkLoadPath::DirectAtomic);
+    e.close().unwrap();
+    let restored = Engine::open(shared(&vfs), cfg).unwrap();
+    assert_eq!(
+        restored.begin_read_only().scan(bulk_target).unwrap().len(),
+        200
+    );
+}
+
+/// Pre-ack verification catches destination WAL corruption introduced during export before
+/// writing a manifest or acknowledging `BACKUP TO`, and cleans up `dest`.
+#[test]
+fn backup_pre_ack_verification_rejects_corrupt_dest_and_cleans_up() {
+    let (_vfs, e, _t) = quiet(0xB440, 40);
+    // Add uncheckpointed WAL commits so `dest` receives non-empty WAL segments.
+    let (t2, _) = e.create_table(table("unckpt")).unwrap();
+    insert(&e, t2, 0..20);
+
+    let dest_sim = SimVfs::new(0xB441);
+    // Corrupt the destination's copied WAL segment right as Step 5's `sync_dir` finishes
+    // (immediately before Step 5b pre-ack verification runs).
+    struct CorruptOnFirstSyncDir {
+        inner: SimVfs,
+        done: std::sync::atomic::AtomicBool,
+    }
+    impl Vfs for CorruptOnFirstSyncDir {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsReadFile>> {
+            self.inner.open_read(name)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()?;
+            if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let segs = rizzdb_log::wal::list_segments(&self.inner).unwrap();
+                if let Some((_, seg_name)) = segs.last() {
+                    let _ = self.inner.corrupt_synced_bit(seg_name, 46, 0);
+                }
+            }
+            Ok(())
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsLock>> {
+            self.inner.lock()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn export(
+            &self,
+            src: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            dest_name: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(src, len, dest, dest_name)
+        }
+    }
+
+    let wrapper = Arc::new(CorruptOnFirstSyncDir {
+        inner: dest_sim.clone(),
+        done: std::sync::atomic::AtomicBool::new(false),
+    });
+    let err = e.backup(wrapper, BackupOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, Error::WalCorrupted { .. }),
+        "expected pre-ack WalCorrupted, got {err:?}"
+    );
+    assert!(
+        !holds_manifest(&dest_sim),
+        "failed pre-ack verification must never leave a manifest in dest"
+    );
+    let left = dest_sim.list().unwrap();
+    assert!(
+        left.iter().all(|n| n == rizzdb_log::LOCK_FILE),
+        "failed pre-ack verification must clean up dest, left: {left:?}"
+    );
+}

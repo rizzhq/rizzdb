@@ -2171,3 +2171,275 @@ fn open_removes_only_the_engine_s_own_leftovers() {
         );
     }
 }
+
+/// Tight-disk recovery (`preallocate = true` hitting an initial I/O failure during
+/// `recovery::finish`) must apply `replayed.chunk_segment_pins` *before* running
+/// `checkpointer.cleanup()`, so earlier chunk segments needed by a non-re-persisted chunked
+/// commit are never deleted (`ADR-0081`).
+#[test]
+fn tight_disk_recovery_preserves_pinned_chunk_segments() {
+    let vfs = SimVfs::new(8409);
+    let mut c = rizzdb_log::checkpoint::bootstrap(shared(&vfs)).unwrap();
+
+    // Segment 1 (first_ts = 1): commit 1 (CreateTable) + chunk 0 of chunked txn 50.
+    // Segment 2 (first_ts = 2, forced by tiny segment_size): commit 2 + chunk 1 + TxnCommit at ts=3.
+    let mut w = rizzdb_log::wal::WalWriter::create(shared(&vfs), Timestamp::new(1), 500).unwrap();
+    let def = rizzdb_core::TableDef {
+        id: TableId::new(0),
+        name: "t".to_owned(),
+        columns: vec![
+            rizzdb_core::ColumnDef {
+                name: "id".to_owned(),
+                data_type: rizzdb_core::DataType::Int64,
+                nullable: false,
+            },
+            rizzdb_core::ColumnDef {
+                name: "v".to_owned(),
+                data_type: rizzdb_core::DataType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: Vec::new(),
+        primary_key_index: None,
+        storage: rizzdb_core::TableStorage::default(),
+        constraints: Default::default(),
+        evolution: Default::default(),
+    };
+    w.append(&rizzdb_log::Record::Catalog(rizzdb_log::CatalogRecord {
+        commit_ts: Timestamp::new(1),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        change: rizzdb_log::CatalogChange::CreateTable(def.clone()),
+    }))
+    .unwrap();
+    let (crc0, seg0_ts) = w
+        .append_chunk(&rizzdb_log::TxnChunkRecord {
+            txn_id: rizzdb_core::TxnId::new(50),
+            chunk_no: 0,
+            mutations: vec![rizzdb_log::RowMutation {
+                table: TableId::new(0),
+                row_id: rizzdb_core::RowId::new(1),
+                op: rizzdb_log::MutationOp::Put(rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(1),
+                    rizzdb_core::Value::text(&"a".repeat(250)),
+                ])),
+            }],
+        })
+        .unwrap();
+    w.append(&rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
+        commit_ts: Timestamp::new(2),
+        txn_id: rizzdb_core::TxnId::new(2),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        mutations: vec![rizzdb_log::RowMutation {
+            table: TableId::new(0),
+            row_id: rizzdb_core::RowId::new(0),
+            op: rizzdb_log::MutationOp::Put(rizzdb_core::Row::new(vec![
+                rizzdb_core::Value::Int64(0),
+                rizzdb_core::Value::text("seed"),
+            ])),
+        }],
+    }))
+    .unwrap();
+    let (crc1, _seg1_ts) = w
+        .append_chunk(&rizzdb_log::TxnChunkRecord {
+            txn_id: rizzdb_core::TxnId::new(50),
+            chunk_no: 1,
+            mutations: vec![rizzdb_log::RowMutation {
+                table: TableId::new(0),
+                row_id: rizzdb_core::RowId::new(2),
+                op: rizzdb_log::MutationOp::Put(rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(2),
+                    rizzdb_core::Value::text(&"b".repeat(250)),
+                ])),
+            }],
+        })
+        .unwrap();
+    let chunks_crc = rizzdb_log::codec::accumulate_chunks_crc(
+        rizzdb_log::codec::accumulate_chunks_crc(0, crc0),
+        crc1,
+    );
+    w.append_txn_commit_unsynced(&rizzdb_log::TxnCommitRecord {
+        commit_ts: Timestamp::new(3),
+        txn_id: rizzdb_core::TxnId::new(50),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        chunk_count: 2,
+        chunks_crc,
+        mutations: Vec::new(),
+    })
+    .unwrap();
+    w.sync_point().unwrap().sync().unwrap();
+    drop(w);
+
+    // Advance manifest to replay_from=2 with the CreateTable catalog record persisted in the
+    // system file (so segment 1's successor starts at 2 <= replay_from+1 = 3, meaning ONLY
+    // `pin_chunk_span(seg0_ts, 3)` protects segment 1 from deletion!).
+    let mut history = rizzdb_log::CatalogHistory::default();
+    history
+        .push(&rizzdb_log::CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: rizzdb_core::CatalogVersion::new(1),
+            change: rizzdb_log::CatalogChange::CreateTable(def.clone()),
+        })
+        .unwrap();
+    let sys_id = c.allocate().unwrap();
+    let sys_ref = rizzdb_log::components::write_system_file(
+        &vfs,
+        sys_id,
+        Timestamp::new(2),
+        rizzdb_core::TxnId::new(3),
+        &history,
+    )
+    .unwrap();
+    let tbl_id = c.allocate().unwrap();
+    let mut tbl_writer = rizzdb_log::components::TableFileWriter::new(
+        &vfs,
+        tbl_id,
+        rizzdb_log::components::TableFileHeader {
+            table: TableId::new(0),
+            created_at: Timestamp::new(1),
+            written_at: Timestamp::new(2),
+            next_sequence: 1,
+        },
+    )
+    .unwrap();
+    tbl_writer
+        .push_chunk(&rizzdb_core::RowChunk {
+            rows: vec![(
+                rizzdb_core::RowId::new(0),
+                Timestamp::new(2),
+                rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(0),
+                    rizzdb_core::Value::text("seed"),
+                ]),
+            )],
+            resume_after: None,
+        })
+        .unwrap();
+    let tbl_ref = tbl_writer.finish().unwrap();
+    vfs.sync_dir().unwrap();
+    c.install_edit(&rizzdb_log::manifest::ManifestEdit::new(vec![
+        rizzdb_log::manifest::EditOp::Checkpoint {
+            checkpoint_ts: Timestamp::new(2),
+            system: sys_ref,
+        },
+        rizzdb_log::manifest::EditOp::Table {
+            table: TableId::new(0),
+            edit: rizzdb_log::manifest::ComponentEdit::Replace(
+                rizzdb_log::manifest::TableComponent::FullState(
+                    rizzdb_log::manifest::FullStateEntry {
+                        table: TableId::new(0),
+                        replay_from: Timestamp::new(2),
+                        next_sequence: 1,
+                        file: Some(tbl_ref),
+                    },
+                ),
+            ),
+        },
+    ]))
+    .unwrap();
+    drop(c);
+
+    let segs_before = rizzdb_log::wal::list_segments(&vfs).unwrap();
+    assert!(
+        segs_before.len() >= 2,
+        "chunked commit must span >= 2 WAL segments"
+    );
+    let first_seg = segs_before[0].1.clone();
+    assert_eq!(segs_before[0].0, seg0_ts);
+
+    // Run recovery::plan + recovery::replay, then install only a lease extension (so
+    // `wrote_manifest = true` while `min_replay_from` remains 2 < 3).
+    let mut plan = recovery::plan(&shared(&vfs)).unwrap();
+    let mut target = FullStateTarget::open(&mut plan, &vfs).unwrap();
+    let replayed =
+        recovery::replay(&vfs, &mut plan, &mut target, InvalidRecordPolicy::Fail).unwrap();
+    assert!(
+        replayed
+            .chunk_segment_pins
+            .contains(&(seg0_ts, Timestamp::new(3))),
+        "expected chunk_segment_pins to record ({seg0_ts}, 3): {:?}",
+        replayed.chunk_segment_pins
+    );
+    let names_now = vfs.list().unwrap();
+    let mut cp = rizzdb_log::checkpoint::Checkpointer::recovered(
+        shared(&vfs),
+        plan.manifest.clone(),
+        &names_now,
+    );
+    cp.extend_lease(1).unwrap();
+
+    // Wrapper that fails the very first `create` of `wal-00000000000000000004.log` with `Error::Io`
+    // to deterministically enter the tight-disk recovery cleanup path in `recovery::finish`.
+    struct FailFirstWalCreate {
+        inner: SimVfs,
+        target: String,
+        failed: std::sync::atomic::AtomicBool,
+    }
+    impl Vfs for FailFirstWalCreate {
+        fn create(&self, name: &str) -> Result<Box<dyn rizzdb_log::VfsFile>, Error> {
+            if name == self.target && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Io {
+                    file: name.to_owned(),
+                    op: "create",
+                    message: "simulated ENOSPC on preallocated WAL segment".to_owned(),
+                });
+            }
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> Result<Box<dyn rizzdb_log::VfsFile>, Error> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> Result<Box<dyn rizzdb_log::VfsReadFile>, Error> {
+            self.inner.open_read(name)
+        }
+        fn remove(&self, name: &str) -> Result<(), Error> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
+            self.inner.rename(from, to)
+        }
+        fn exists(&self, name: &str) -> Result<bool, Error> {
+            self.inner.exists(name)
+        }
+        fn list(&self) -> Result<Vec<String>, Error> {
+            self.inner.list()
+        }
+        fn sync_dir(&self) -> Result<(), Error> {
+            self.inner.sync_dir()
+        }
+        fn lock(&self) -> Result<Box<dyn rizzdb_log::VfsLock>, Error> {
+            self.inner.lock()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn export(
+            &self,
+            src: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            dest_name: &str,
+        ) -> Result<u64, Error> {
+            self.inner.export(src, len, dest, dest_name)
+        }
+    }
+
+    let tight_vfs: Arc<dyn Vfs> = Arc::new(FailFirstWalCreate {
+        inner: vfs.clone(),
+        target: rizzdb_log::wal::segment_name(Timestamp::new(4)),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (_wal, _report) =
+        recovery::finish(&tight_vfs, plan, &replayed, &mut cp, 4096, true, true).unwrap();
+
+    // Segment 1 holding chunk 0 MUST still exist after tight-disk cleanup!
+    assert!(
+        vfs.exists(&first_seg).unwrap(),
+        "tight-disk recovery cleanup deleted pinned chunk segment {first_seg}"
+    );
+    // And a subsequent recovery must still replay commit_ts=3 cleanly without missing chunk 0.
+    let mut plan2 = recovery::plan(&shared(&vfs)).unwrap();
+    let mut target2 = FullStateTarget::open(&mut plan2, &vfs).unwrap();
+    let replayed2 =
+        recovery::replay(&vfs, &mut plan2, &mut target2, InvalidRecordPolicy::Fail).unwrap();
+    assert_eq!(replayed2.visible_ts, Timestamp::new(3));
+}

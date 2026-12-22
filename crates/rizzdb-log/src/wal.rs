@@ -315,13 +315,45 @@ impl SegmentList {
 
     /// Pins every segment in `[first_seg_ts, commit_ts]` against reclamation until
     /// `replayed_after > commit_ts` (used during recovery for replayed chunked commits).
-    pub(crate) fn pin_chunk_span(&self, first_seg_ts: Timestamp, commit_ts: Timestamp) {
+    pub fn pin_chunk_span(&self, first_seg_ts: Timestamp, commit_ts: Timestamp) {
         let mut st = self.lock();
         for (seg_ts, _, max_dep) in &mut st.segments {
             if *seg_ts >= first_seg_ts && *seg_ts <= commit_ts {
                 *max_dep = (*max_dep).max(commit_ts);
             }
         }
+    }
+
+    /// The `first_commit_ts` of the newest (currently active) segment in the list, if any.
+    pub fn current_segment_first_ts(&self) -> Option<Timestamp> {
+        self.lock().segments.last().map(|(ts, _, _)| *ts)
+    }
+
+    /// Returns the earliest segment `first_commit_ts` required to replay from `replayed_after`
+    /// onward, accounting for:
+    /// 1. the segment currently covering `replayed_after` (protecting an active segment that may
+    ///    still receive chunks before a subsequent rollover),
+    /// 2. every in-flight chunked transaction's earliest chunk segment, and
+    /// 3. every segment holding chunks of a committed transaction with `commit_ts >= replayed_after`
+    ///    (`ADR-0040`, `ADR-0081`).
+    pub fn earliest_required_segment(&self, replayed_after: Timestamp) -> Option<Timestamp> {
+        let st = self.lock();
+        let covering = st
+            .segments
+            .iter()
+            .rposition(|(ts, _, _)| *ts <= replayed_after)
+            .map(|idx| st.segments[idx].0);
+        let min_in_flight = st.in_flight_chunks.values().copied().min();
+        let min_committed = st
+            .segments
+            .iter()
+            .filter(|(_, _, max_dep)| *max_dep >= replayed_after)
+            .map(|(seg_ts, _, _)| *seg_ts)
+            .min();
+        [covering, min_in_flight, min_committed]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The segments whose successor starts at or below `replayed_after`, whose chunked-commit
@@ -488,6 +520,55 @@ pub fn verified_frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
 pub fn write_empty_segment(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<(String, u64)> {
     let (_file, _header) = new_segment(vfs, first_commit_ts, None, None)?;
     Ok((segment_name(first_commit_ts), HEADER_LEN as u64))
+}
+
+/// Verifies (read-only) that the exported WAL segments in `vfs` form a complete, uncorrupted,
+/// non-torn replay stream covering `(min_replay_from, backup_ts]`, including every preceding
+/// `KIND_TXN_CHUNK` and `chunks_crc` of every chunked commit (`ADR-0040`, `ADR-0081`).
+///
+/// # Errors
+///
+/// `WalCorrupted` if any segment header/frame/CRC is invalid, a chunked commit is missing chunks
+/// or fails its `chunks_crc`, a torn tail is present, any commit exceeds `backup_ts`, or the WAL
+/// does not reach `backup_ts`; I/O errors from reading `vfs`.
+pub fn verify_backup_wal(
+    vfs: &dyn Vfs,
+    min_replay_from: Timestamp,
+    backup_ts: Timestamp,
+) -> Result<()> {
+    let segs = list_segments(vfs)?;
+    if segs.is_empty() {
+        return Err(corrupted_at("", 0, "backup contains no WAL segments"));
+    }
+    for (_, name) in &segs {
+        verified_frames_end(vfs, name)?;
+    }
+    let mut reader = WalReader::new(vfs, min_replay_from)?;
+    let mut last_ts = min_replay_from;
+    while let Some(entry) = reader.next_entry()? {
+        let ts = entry.record.commit_ts();
+        if ts > backup_ts {
+            return Err(corrupted_at(
+                &entry.file,
+                entry.offset,
+                format!("backup WAL contains commit_ts {ts} above backup_ts {backup_ts}"),
+            ));
+        }
+        last_ts = ts;
+    }
+    if reader.torn_tail() {
+        let file = reader.last_segment_name().unwrap_or("");
+        return Err(corrupted_at(file, 0, "backup WAL ends with a torn tail"));
+    }
+    if last_ts != backup_ts {
+        let file = reader.last_segment_name().unwrap_or("");
+        return Err(corrupted_at(
+            file,
+            0,
+            format!("backup WAL ends at commit_ts {last_ts}, expected backup_ts {backup_ts}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Default streaming read window for WAL segment readers and probes (`1 MiB`).
@@ -4776,6 +4857,118 @@ mod tests {
                 segment_name(Timestamp::new(7)),
             ]
         );
+    }
+
+    #[test]
+    fn segment_list_earliest_required_segment_covers_active_in_flight_and_committed_spans() {
+        let segs = SegmentList::new(vec![
+            (Timestamp::new(1), segment_name(Timestamp::new(1))),
+            (Timestamp::new(5), segment_name(Timestamp::new(5))),
+            (Timestamp::new(10), segment_name(Timestamp::new(10))),
+        ]);
+        assert_eq!(segs.current_segment_first_ts(), Some(Timestamp::new(10)));
+        // Active covering segment for replayed_after=13 is segment 10.
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(13)),
+            Some(Timestamp::new(10))
+        );
+        // Active covering segment for replayed_after=7 is segment 5.
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(7)),
+            Some(Timestamp::new(5))
+        );
+
+        // Committed chunk span starting at segment 1 with commit_ts=12 pulls replayed_after=12
+        // back to segment 1, while replayed_after=13 ignores it.
+        segs.pin_chunk_span(Timestamp::new(1), Timestamp::new(12));
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(12)),
+            Some(Timestamp::new(1))
+        );
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(13)),
+            Some(Timestamp::new(10))
+        );
+
+        // An in-flight chunk in segment 5 pulls any higher replayed_after back to segment 5.
+        segs.note_chunk_appended(TxnId::new(77), Timestamp::new(5));
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(13)),
+            Some(Timestamp::new(5))
+        );
+        segs.note_chunk_aborted(TxnId::new(77));
+        assert_eq!(
+            segs.earliest_required_segment(Timestamp::new(13)),
+            Some(Timestamp::new(10))
+        );
+    }
+
+    #[test]
+    fn verify_backup_wal_checks_chunk_completeness_and_bounds() {
+        let vfs = SimVfs::new(8401);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 450).unwrap();
+        let mut r = rec(1, 1);
+        w.append(&r).unwrap();
+        let (crc0, seg0_ts) = w
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(50),
+                chunk_no: 0,
+                mutations: vec![crate::RowMutation {
+                    table: TableId::new(0),
+                    row_id: RowId::new(1),
+                    op: crate::MutationOp::Put(Row::new(vec![Value::text(&"a".repeat(250))])),
+                }],
+            })
+            .unwrap();
+        assert_eq!(seg0_ts, Timestamp::new(1));
+        r = rec(2, 2);
+        w.append(&r).unwrap();
+        let (crc1, seg1_ts) = w
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(50),
+                chunk_no: 1,
+                mutations: vec![crate::RowMutation {
+                    table: TableId::new(0),
+                    row_id: RowId::new(2),
+                    op: crate::MutationOp::Put(Row::new(vec![Value::text(&"b".repeat(250))])),
+                }],
+            })
+            .unwrap();
+        assert!(seg1_ts > seg0_ts);
+        let chunks_crc = accumulate_chunks_crc(accumulate_chunks_crc(0, crc0), crc1);
+        w.append_txn_commit_unsynced(&crate::record::TxnCommitRecord {
+            commit_ts: Timestamp::new(3),
+            txn_id: TxnId::new(50),
+            catalog_version: CatalogVersion::ZERO,
+            chunk_count: 2,
+            chunks_crc,
+            mutations: Vec::new(),
+        })
+        .unwrap();
+        w.sync_point().unwrap().sync().unwrap();
+        drop(w);
+
+        // Complete WAL passes for min_replay_from=2, backup_ts=3 (chunk 0 is in covered seg 1).
+        verify_backup_wal(&vfs, Timestamp::new(2), Timestamp::new(3)).unwrap();
+        // Mismatched backup_ts (too high or too low) fails with WalCorrupted.
+        assert!(matches!(
+            verify_backup_wal(&vfs, Timestamp::new(2), Timestamp::new(4)),
+            Err(Error::WalCorrupted { .. })
+        ));
+        assert!(matches!(
+            verify_backup_wal(&vfs, Timestamp::new(1), Timestamp::new(2)),
+            Err(Error::WalCorrupted { .. })
+        ));
+
+        // Dropping segment 1 (holding chunk 0) fails pre-ack verification.
+        let segs = list_segments(&vfs).unwrap();
+        assert!(segs.len() >= 2, "chunked txn must span >= 2 WAL segments");
+        assert_eq!(segs[0].0, Timestamp::new(1));
+        vfs.remove(&segs[0].1).unwrap();
+        assert!(matches!(
+            verify_backup_wal(&vfs, Timestamp::new(2), Timestamp::new(3)),
+            Err(Error::WalCorrupted { .. })
+        ));
     }
 
     #[test]

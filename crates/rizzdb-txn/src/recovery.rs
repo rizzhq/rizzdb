@@ -2269,6 +2269,9 @@ pub(crate) fn open(
             && let Ok(segs) = rizzdb_log::wal::list_segments(vfs.as_ref())
         {
             let seg_list = rizzdb_log::wal::SegmentList::new(segs);
+            for &(first_seg_ts, commit_ts) in &replayed.chunk_segment_pins {
+                seg_list.pin_chunk_span(first_seg_ts, commit_ts);
+            }
             let (mut c, _rank) = lock_manifest(&manifest);
             c.set_segments(seg_list);
             c.cleanup();

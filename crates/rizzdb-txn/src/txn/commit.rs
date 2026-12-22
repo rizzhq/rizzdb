@@ -1093,9 +1093,14 @@ impl<'e> Txn<'e> {
             return (Err(e), None);
         }
 
-        // Pin WAL segments before appending the first chunk so checkpoint cleanup cannot delete
-        // segments holding chunks of this transaction (`ADR-0081`).
-        let wal_pin_ts = Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire));
+        // Pin WAL segments before appending the first chunk so checkpoint cleanup and online
+        // backups cannot drop the active segment holding chunk 0 (`ADR-0081`).
+        let wal_pin_ts = engine
+            .commit
+            .wal_segments
+            .current_segment_first_ts()
+            .map(|ts| Timestamp::new(ts.get().saturating_sub(1)))
+            .unwrap_or_else(|| Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)));
         let wal_hold = engine.commit.wal_holds.hold_wal(wal_pin_ts);
 
         let mut conflict_summary = crate::conflict::ChunkedCommitConflict::new(Timestamp::ZERO);

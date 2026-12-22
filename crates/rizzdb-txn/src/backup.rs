@@ -165,9 +165,10 @@ impl EngineInner {
             .into_iter()
             .filter(|e| !held.blobs.contains_key(&e.file.id))
             .collect();
-        // 4. One listing: the segments from the one holding `min_replay_from + 1` through the
-        // last one starting at or below `T` (the next one starts at `T + 1`).
-        let start = hold.min_replay_from().next();
+        // 4. One listing: the segments from the effective WAL floor (covering held manifest
+        // replay_from plus any active/committed chunked-commit spans) through the last segment
+        // starting at or below `T` (the next one starts at `T + 1`).
+        let start = hold.wal_min_replay_from().next();
         let segments = list_segments(&*self.vfs)?;
         let first = segments
             .iter()
@@ -228,7 +229,9 @@ impl EngineInner {
             report.wal_segments += 1;
         }
         dest.sync_dir()?;
-        // 6. The manifest last.
+        // 5b. Pre-ack verification (read-only on `dest`, before writing the manifest): confirm
+        // every referenced data/blob file exists at its exact manifest length and every exported
+        // WAL segment decodes cleanly with complete chunked commits through `backup_ts`.
         let mut dest_manifest = held.clone();
         for entry in &extra_blobs {
             dest_manifest.blobs.insert(entry.file.id, *entry);
@@ -237,6 +240,21 @@ impl EngineInner {
             }
         }
         let name = manifest_name(dest_manifest.n);
+        for (kind, file) in dest_manifest.files() {
+            let fname = file_name(file.id, kind);
+            let actual_len = dest.open_read(&fname)?.len()?;
+            if actual_len != file.len {
+                return Err(corrupted(
+                    &name,
+                    format!(
+                        "exported file {fname} has {actual_len} bytes, manifest expects {}",
+                        file.len
+                    ),
+                ));
+            }
+        }
+        rizzdb_log::wal::verify_backup_wal(dest, hold.min_replay_from(), backup_ts)?;
+        // 6. The manifest last.
         let bytes = dest_manifest
             .encode(dest.random_u64())
             .map_err(|rule| corrupted(&name, rule))?;
@@ -250,7 +268,17 @@ impl EngineInner {
         created.push(name.clone());
         file.append(&bytes)?;
         file.sync()?;
+        drop(file);
         dest.sync_dir()?;
+        // Confirm the synced manifest decodes cleanly from `dest` before acknowledging.
+        let verified_manifest =
+            rizzdb_log::checkpoint::newest_valid_manifest(dest, std::slice::from_ref(&name))?;
+        if verified_manifest.as_ref().map(|m| m.n) != Some(dest_manifest.n) {
+            return Err(corrupted(
+                &name,
+                "exported manifest failed post-write decode verification".to_owned(),
+            ));
+        }
         report.copied_bytes += bytes.len() as u64;
         // What the hold kept that the source no longer references.
         let current: HashSet<FileId> = {
