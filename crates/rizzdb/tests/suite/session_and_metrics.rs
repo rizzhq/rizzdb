@@ -473,3 +473,137 @@ fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizz
     db.close()?;
     Ok(())
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // multi-threaded autocommit lock-wait contention test
+fn embedded_autocommit_locking_select_dml_retry_atomic_truncate_and_seq_state() -> rizzdb::Result<()>
+{
+    use std::time::Duration;
+
+    use rizzdb::{SqlResult, Value};
+
+    let db = std::sync::Arc::new(Database::in_memory()?);
+    db.execute("CREATE TABLE items (id SERIAL PRIMARY KEY, v INT)")?;
+    db.execute("INSERT INTO items (v) VALUES (10), (20)")?;
+
+    // 1. Autocommit SELECT ... FOR UPDATE (including Database::query, PreparedStatement::query,
+    //    CTE, and EXPLAIN ANALYZE) succeeds instead of failing with read-only 25006.
+    let SqlResult::Query(rs) = db.execute("SELECT id, v FROM items WHERE id = 1 FOR UPDATE")?
+    else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int32(1), Value::Int32(10)]]);
+    assert_eq!(
+        db.query("SELECT id, v FROM items WHERE id = 1 FOR UPDATE")?
+            .into_raw(),
+        vec![vec![Value::Int32(1), Value::Int32(10)]]
+    );
+    let prep_lock = db.prepare("SELECT id, v FROM items WHERE id = $1 FOR UPDATE")?;
+    assert_eq!(
+        prep_lock.query(&[Value::Int32(1)])?.into_raw(),
+        vec![vec![Value::Int32(1), Value::Int32(10)]]
+    );
+    assert_eq!(
+        db.query(
+            "WITH c AS (SELECT id, v FROM items WHERE id = 1 FOR UPDATE) SELECT id, v FROM c"
+        )?
+        .into_raw(),
+        vec![vec![Value::Int32(1), Value::Int32(10)]]
+    );
+    assert!(matches!(
+        db.execute("EXPLAIN ANALYZE SELECT id, v FROM items WHERE id = 1 FOR UPDATE")?,
+        SqlResult::Explain(_)
+    ));
+
+    let mut conn = db.connect();
+    let rows = conn.query("SELECT id, v FROM items WHERE id = 2 FOR SHARE")?;
+    assert_eq!(
+        rows.into_raw(),
+        vec![vec![Value::Int32(2), Value::Int32(20)]]
+    );
+
+    // 2. Concurrent autocommit DML via Database::execute and Connection::execute serializes
+    //    hot-row increments via ADR-0082 lock-wait retries with zero lost updates.
+    const WRITERS: usize = 4;
+    const ITERS: usize = 12;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+    let mut handles = Vec::new();
+    for w in 0..WRITERS {
+        let db_w = std::sync::Arc::clone(&db);
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut c = db_w.connect();
+            b.wait();
+            for i in 0..ITERS {
+                if (w + i) % 2 == 0 {
+                    db_w.execute("UPDATE items SET v = v + 1 WHERE id = 1")
+                        .expect("Database::execute autocommit retry");
+                } else {
+                    c.execute("UPDATE items SET v = v + 1 WHERE id = 1")
+                        .expect("Connection::execute autocommit retry");
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join writer");
+    }
+    assert_eq!(
+        db.query("SELECT v FROM items WHERE id = 1")?.into_raw(),
+        vec![vec![Value::Int32(10 + (WRITERS * ITERS) as i32)]]
+    );
+
+    // 2b. Embedded Connection: a failing first statement inside BEGIN marks snapshot_used so
+    //     statement 2 cannot silently advance the snapshot on a subsequent lock-wait conflict.
+    let mut holder = db.connect();
+    holder.begin()?;
+    holder.execute("UPDATE items SET v = 200 WHERE id = 1")?;
+
+    conn.begin()?;
+    assert!(conn.execute("SELECT 1 / 0 FROM items").is_err());
+    holder.commit()?;
+    let conflict = conn.execute("UPDATE items SET v = 201 WHERE id = 1");
+    assert!(
+        matches!(conflict, Err(rizzdb::Error::WriteConflict { .. })),
+        "failing first statement must forbid fresh-snapshot retry, got {conflict:?}"
+    );
+    conn.rollback()?;
+
+    // 3. TRUNCATE ... RESTART IDENTITY empties the table and resets the owned sequence atomically.
+    db.execute("TRUNCATE TABLE items RESTART IDENTITY")?;
+    db.execute("INSERT INTO items (v) VALUES (99)")?;
+    assert_eq!(
+        db.query("SELECT id, v FROM items")?.into_raw(),
+        vec![vec![Value::Int32(1), Value::Int32(99)]]
+    );
+
+    // 4. Database::execute_with_timeout and PreparedStatement preserve currval/lastval seq_state.
+    db.execute("CREATE SEQUENCE s_emb START 50")?;
+    let next_stmt = db.prepare("SELECT nextval('s_emb')")?;
+    let curr_stmt = db.prepare("SELECT currval('s_emb')")?;
+    let r1 = next_stmt.query(&[])?;
+    assert_eq!(r1.into_raw(), vec![vec![Value::Int64(50)]]);
+    assert_eq!(
+        curr_stmt.query(&[])?.into_raw(),
+        vec![vec![Value::Int64(50)]]
+    );
+    let SqlResult::Query(rs_to) =
+        db.execute_with_timeout("SELECT lastval()", Some(Duration::from_secs(5)))?
+    else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs_to.to_rows(), vec![vec![Value::Int64(50)]]);
+
+    let SqlResult::Query(rs_to2) =
+        db.execute_with_timeout("SELECT nextval('s_emb')", Some(Duration::from_secs(5)))?
+    else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs_to2.to_rows(), vec![vec![Value::Int64(51)]]);
+    assert_eq!(
+        db.query("SELECT currval('s_emb')")?.into_raw(),
+        vec![vec![Value::Int64(51)]]
+    );
+
+    Ok(())
+}

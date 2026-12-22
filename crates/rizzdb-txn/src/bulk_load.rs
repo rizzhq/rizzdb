@@ -190,7 +190,11 @@ impl EngineInner {
         let eligible_lsm = {
             let snap = self.catalog_snapshot();
             let latest_ver = snap.catalog.latest_catalog_version();
-            if expected_catalog_version.is_some_and(|exp| latest_ver != exp) {
+            if expected_catalog_version.is_some_and(|exp| {
+                !snap
+                    .catalog
+                    .table_schema_unchanged_since(exp, latest_ver, table)
+            }) {
                 return Err(Error::SchemaChanged { table });
             }
             let def = snap.catalog.table_def(latest_ver, table)?;
@@ -263,7 +267,13 @@ impl EngineInner {
                 return Err(Error::Poisoned);
             }
             let meta = section.durable.meta();
-            if expected_catalog_version.is_some_and(|exp| meta.catalog_version != exp) {
+            if expected_catalog_version.is_some_and(|exp| {
+                !section.catalog.catalog.table_schema_unchanged_since(
+                    exp,
+                    meta.catalog_version,
+                    table,
+                )
+            }) {
                 return Err(Error::SchemaChanged { table });
             }
             let has_index = meta
@@ -416,7 +426,13 @@ impl EngineInner {
                 return Err(Error::Poisoned);
             }
             let meta = section.durable.meta();
-            if expected_catalog_version.is_some_and(|exp| meta.catalog_version != exp) {
+            if expected_catalog_version.is_some_and(|exp| {
+                !section.catalog.catalog.table_schema_unchanged_since(
+                    exp,
+                    meta.catalog_version,
+                    table,
+                )
+            }) {
                 drop(section);
                 drop(_run);
                 drop(_rank);
@@ -564,7 +580,12 @@ impl EngineInner {
         let installed_entry = {
             let (fence, snap) = crate::commit_fence::CommitFence::enter_exclusive_manifest(self)?;
             let has_live_subs = snap.has_live_subs;
-            if expected_catalog_version.is_some_and(|exp| snap.catalog_version != exp) {
+            if expected_catalog_version.is_some_and(|exp| {
+                !self
+                    .catalog_snapshot()
+                    .catalog
+                    .table_schema_unchanged_since(exp, snap.catalog_version, table)
+            }) {
                 drop(fence);
                 drop(version);
                 drop(guard);
@@ -832,7 +853,8 @@ impl EngineInner {
     ) -> Result<usize> {
         const CHUNK: usize = 5_000;
         let mut tx = self.begin();
-        if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
+        if expected_catalog_version.is_some_and(|exp| !tx.table_schema_unchanged_since(table, exp))
+        {
             return Err(Error::SchemaChanged { table });
         }
         let mut total = 0usize;
@@ -871,7 +893,8 @@ impl EngineInner {
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
     ) -> Result<usize> {
         let mut tx = self.begin();
-        if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
+        if expected_catalog_version.is_some_and(|exp| !tx.table_schema_unchanged_since(table, exp))
+        {
             return Err(Error::SchemaChanged { table });
         }
         let mut total = 0usize;
@@ -914,7 +937,8 @@ impl EngineInner {
                 }
                 let n = batch.len();
                 let mut tx = self.begin();
-                if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp)
+                if expected_catalog_version
+                    .is_some_and(|exp| !tx.table_schema_unchanged_since(table, exp))
                 {
                     return Err(Error::SchemaChanged { table });
                 }
@@ -949,7 +973,9 @@ impl EngineInner {
                 check()?;
             }
             let mut tx = self.begin();
-            if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
+            if expected_catalog_version
+                .is_some_and(|exp| !tx.table_schema_unchanged_since(table, exp))
+            {
                 return Err(Error::SchemaChanged { table });
             }
             let mut in_batch = 0usize;

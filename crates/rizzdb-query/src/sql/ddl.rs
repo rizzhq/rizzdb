@@ -764,6 +764,39 @@ pub(super) fn exec_stmt_on_engine(
 ) -> Result<SqlResult> {
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
+            StatementKind::Query if stmt.is_locking_select() => {
+                let mut attempt = 0usize;
+                loop {
+                    let tx = engine.begin();
+                    let attempt_stmt = statement.fresh_for_retry();
+                    let entered = attempt_stmt.enter(&tx)?;
+                    match super::routed::select(&tx, memo.map(|m| m.0), text, stmt, params) {
+                        Ok(rs) => {
+                            drop(entered);
+                            match tx.commit() {
+                                Ok(_) => {
+                                    attempt_stmt.finish()?;
+                                    return Ok(SqlResult::Query(rs));
+                                }
+                                Err(Error::WriteConflict { .. })
+                                    if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                                {
+                                    attempt += 1;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(Error::WriteConflict { .. })
+                            if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                        {
+                            drop(entered);
+                            drop(tx);
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             StatementKind::Query => {
                 let ro = engine.begin_read_only();
                 let _entered = ro.enter_statement(statement.shared());
@@ -775,6 +808,40 @@ pub(super) fn exec_stmt_on_engine(
                     params,
                 )?))
             }
+            StatementKind::Explain if stmt.is_locking_select() => {
+                let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
+                let mut attempt = 0usize;
+                loop {
+                    let tx = engine.begin();
+                    let attempt_stmt = statement.fresh_for_retry();
+                    let entered = attempt_stmt.enter(&tx)?;
+                    match exec_explain(&tx, &query, params, analyze) {
+                        Ok(plan) => {
+                            drop(entered);
+                            match tx.commit() {
+                                Ok(_) => {
+                                    attempt_stmt.finish()?;
+                                    return Ok(SqlResult::Explain(plan));
+                                }
+                                Err(Error::WriteConflict { .. })
+                                    if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                                {
+                                    attempt += 1;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(Error::WriteConflict { .. })
+                            if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                        {
+                            drop(entered);
+                            drop(tx);
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             StatementKind::Explain => {
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 let ro = engine.begin_read_only();
@@ -784,12 +851,37 @@ pub(super) fn exec_stmt_on_engine(
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
-                let mut tx = engine.begin();
-                let entered = tx.enter_statement(statement.shared());
-                let res = super::routed::write(&mut tx, stmt, params, memo.map(|m| m.1))?;
-                drop(entered);
-                tx.commit()?;
-                Ok(res)
+                let mut attempt = 0usize;
+                loop {
+                    let mut tx = engine.begin();
+                    let attempt_stmt = statement.fresh_for_retry();
+                    let entered = attempt_stmt.enter(&tx)?;
+                    match super::routed::write(&mut tx, stmt, params, memo.map(|m| m.1)) {
+                        Ok(res) => {
+                            drop(entered);
+                            match tx.commit() {
+                                Ok(_) => {
+                                    attempt_stmt.finish()?;
+                                    return Ok(res);
+                                }
+                                Err(Error::WriteConflict { .. })
+                                    if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                                {
+                                    attempt += 1;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(Error::WriteConflict { .. })
+                            if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                        {
+                            drop(entered);
+                            drop(tx);
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             _ => Err(transaction_control()),
         };
@@ -898,21 +990,6 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Utility::DropIndex { name } => {
-            let ro = engine.begin_read_only();
-            let found = ro.index(name);
-            if let Some(idx_id) = found {
-                fk::check_drop_index_fks(&ro, idx_id)?;
-            }
-            drop(ro);
-            let Some(idx_id) = found else {
-                return Err(Error::InvalidQuery {
-                    message: format!("unknown index {name:?}"),
-                });
-            };
-            let _ = engine.drop_index(idx_id)?;
-            Ok(SqlResult::Ddl)
-        }
         Utility::DropTable { name, if_exists } => {
             let mut txn = engine.begin();
             let entered = txn.enter_statement(statement.shared());
@@ -929,89 +1006,42 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Utility::AlterTable { table, op } => {
-            let ro = engine.begin_read_only();
-            let entered = ro.enter_statement(statement.shared());
-            let table_id = resolve_table(&ro, table)?;
-            let def = ro.table_def(table_id)?;
-            match op {
-                AlterTableOp::AddColumn {
-                    column,
-                    default,
-                    type_bound,
-                } => {
-                    drop(entered);
-                    drop(ro);
-                    let coerced_default =
-                        default.clone().coerce_numeric_literal(column.data_type)?;
-                    let _ = engine.add_column_with_bound(
-                        table_id,
-                        column.clone(),
-                        coerced_default,
-                        *type_bound,
-                    )?;
-                }
-                AlterTableOp::DropColumn { name } => {
-                    let cid = live_col_ci(&def, name)
-                        .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-                    let col_name = &def.columns[cid.index()].name;
-                    for chk in &def.constraints.checks {
-                        if check_reads_column(&def, &chk.expr, cid) {
-                            return Err(Error::InvalidQuery {
-                                message: format!(
-                                    "cannot drop column {col_name:?} because a CHECK constraint depends on it"
-                                ),
-                            });
+        // Run DROP INDEX, ALTER TABLE, and TRUNCATE [RESTART IDENTITY] inside a single MVCC
+        // transaction so FK/CHECK validation and catalog mutation commit atomically without a
+        // read-then-drop TOCTOU window, and TRUNCATE + RESTART IDENTITY cannot split on crash.
+        // Retry transiently on concurrent catalog/DML conflict (matching `run_autocommit_ddl`).
+        Utility::DropIndex { .. } | Utility::AlterTable { .. } | Utility::Truncate { .. } => {
+            let mut attempt = 0usize;
+            loop {
+                let mut txn = engine.begin();
+                let attempt_stmt = statement.fresh_for_retry();
+                let entered = attempt_stmt.enter(&txn)?;
+                match exec_stmt_in_txn(&mut txn, stmt, text, memo, params) {
+                    Ok(res) => {
+                        drop(entered);
+                        match txn.commit() {
+                            Ok(_) => {
+                                attempt_stmt.finish()?;
+                                return Ok(res);
+                            }
+                            Err(Error::WriteConflict { .. } | Error::SnapshotTooOld { .. })
+                                if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                            {
+                                attempt += 1;
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
-                    fk::check_drop_column_fks(&ro, table_id, &def, cid)?;
-                    drop(entered);
-                    drop(ro);
-                    let _ = engine.drop_column(table_id, cid)?;
-                }
-                AlterTableOp::RenameColumn { old_name, new_name } => {
-                    drop(entered);
-                    drop(ro);
-                    let cid =
-                        live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
-                            name: old_name.clone(),
-                        })?;
-                    let preview = def.evolve(
-                        &rizzdb_core::SchemaChange::RenameColumn {
-                            column: cid,
-                            name: new_name.clone(),
-                        },
-                        rizzdb_core::Timestamp::new(1),
-                        1,
-                    )?;
-                    validate_table_checks(&preview)?;
-                    let _ = engine.rename_column(table_id, cid, new_name)?;
+                    Err(Error::WriteConflict { .. } | Error::SnapshotTooOld { .. })
+                        if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                    {
+                        drop(entered);
+                        drop(txn);
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Ok(SqlResult::Ddl)
-        }
-        Utility::Truncate {
-            table,
-            restart_identity,
-        } => {
-            let ro = engine.begin_read_only();
-            let entered = ro.enter_statement(statement.shared());
-            let table_id = resolve_table(&ro, table)?;
-            let table_name = ro.table_def(table_id)?.name.clone();
-            fk::check_no_external_fk_dependents(&ro, table_id)?;
-            drop(entered);
-            drop(ro);
-            let (_, removed, _) = engine.truncate_table(table_id)?;
-            if *restart_identity {
-                let mut tx = engine.begin();
-                let entered = tx.enter_statement(statement.shared());
-                tx.restart_owned_sequences(&table_name)?;
-                drop(entered);
-                let _ = tx.commit()?;
-            }
-            Ok(SqlResult::Affected(
-                usize::try_from(removed).unwrap_or(usize::MAX),
-            ))
         }
         Utility::CreateView(cv) => {
             let mut txn = engine.begin();

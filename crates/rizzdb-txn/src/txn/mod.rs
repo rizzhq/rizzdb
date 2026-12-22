@@ -191,6 +191,9 @@ pub(crate) struct TxnMutableState {
     pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
     /// Transaction-private staging area for out-of-row `.blb` files (`ADR-0089`).
     pub(crate) staged_blobs: Option<crate::blobs::StagedBlobs>,
+    /// Whether any prior statement in this transaction has observed or depended on its snapshot
+    /// (`ADR-0082`: once set, fresh-snapshot retry is forbidden; reset as a unit on retry).
+    snapshot_used: rizzdb_sync::sync::AtomicBool,
 }
 
 impl TxnMutableState {
@@ -215,6 +218,7 @@ impl TxnMutableState {
                 rizzdb_core::MemoryClass::TxnSpill,
             ),
             staged_blobs: None,
+            snapshot_used: rizzdb_sync::sync::AtomicBool::new(false),
         }
     }
 }
@@ -1257,6 +1261,49 @@ impl<'e> Txn<'e> {
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
     }
+
+    /// Marks this transaction's snapshot as having been observed or depended upon by a statement
+    /// (`ADR-0082`). Once marked, [`Self::can_retry_fresh_snapshot`] returns `false` until
+    /// [`Self::rollback_to_fresh_snapshot`] resets the transaction state.
+    pub fn mark_snapshot_used(&self) {
+        self.state.snapshot_used.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::mark_snapshot_used`] has been recorded on this transaction.
+    pub fn snapshot_used(&self) -> bool {
+        self.state.snapshot_used.load(Ordering::Acquire)
+    }
+
+    /// Whether this transaction currently holds any row or table locks.
+    pub fn has_row_locks(&self) -> bool {
+        rizzdb_sync::sync::engine_lock(&self.state.row_locks)
+            .as_ref()
+            .is_some_and(|l| !l.is_empty())
+    }
+
+    /// Whether this transaction is eligible for an `ADR-0082` first-statement fresh-snapshot
+    /// retry: no prior statement observed its snapshot, no buffered/spilled writes or staged DDL
+    /// exist, no savepoints are active, and no row or table locks are held.
+    ///
+    /// Callers must sample this **before** running a statement (since the statement itself may
+    /// acquire locks or buffer partial writes before encountering a `WriteConflict`).
+    pub fn can_retry_fresh_snapshot(&self) -> bool {
+        !self.snapshot_used()
+            && !self.has_changes()
+            && self.state.savepoints.is_empty()
+            && !self.has_row_locks()
+    }
+
+    /// Whether `table` is still live and its `TableDef` and live index set have not changed
+    /// between `since` and this transaction's effective catalog version (including staged DDL,
+    /// unaffected by DDL on unrelated tables).
+    pub fn table_schema_unchanged_since(&self, table: TableId, since: CatalogVersion) -> bool {
+        self.catalog_view().catalog.table_schema_unchanged_since(
+            since,
+            self.effective_catalog_version(),
+            table,
+        )
+    }
 }
 
 /// Opaque handle to a [`Txn`] savepoint ($O(1)$ creation and release, $O(\Delta)$ rollback).
@@ -1270,8 +1317,10 @@ pub struct TxnSavepoint {
 impl<'e> Txn<'e> {
     /// Captures an $O(1)$ savepoint mark in the transaction's incremental undo log so a failing
     /// statement or `ROLLBACK TO SAVEPOINT` can unwind only the mutations performed since the
-    /// savepoint.
+    /// savepoint. Marks the transaction snapshot as used immediately so a subsequent lock-wait
+    /// conflict cannot replace the transaction state even after `RELEASE SAVEPOINT`.
     pub fn savepoint(&mut self) -> TxnSavepoint {
+        self.mark_snapshot_used();
         let depth = self.state.savepoints.len();
         let generation = self.state.next_savepoint_gen;
         self.state.next_savepoint_gen += 1;

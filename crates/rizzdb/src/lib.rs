@@ -29,9 +29,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
-use rizzdb_txn::{
-    BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, TxnSavepoint,
-};
+use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, RowStorage};
 
 /// The profile of a query — counters and exclusive phase times of what a closure did on the
 /// calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
@@ -303,16 +301,34 @@ impl Database {
         rizzdb_query::execute_sql_with(
             &self.engine,
             sql,
-            &new_statement(self.query_pool.as_ref(), effective),
+            &new_statement_with_seq(
+                self.query_pool.as_ref(),
+                effective,
+                Some(Arc::clone(&self.seq_state)),
+            ),
         )
     }
 
     /// Executes a SQL `SELECT` and returns named/typed [`QueryRows`].
     pub fn query(&self, sql: &str) -> Result<QueryRows> {
+        let prepared = rizzdb_query::prepare_sql(sql)?;
+        if !prepared.is_select() {
+            return Err(Error::InvalidQuery {
+                message: "query() expects a SELECT statement".to_owned(),
+            });
+        }
+        if prepared.is_locking_select() {
+            let SqlResult::Query(rs) =
+                prepared.execute_with(&self.engine, &[], &self.statement())?
+            else {
+                return Err(Error::InvalidQuery {
+                    message: "query() expects a SELECT statement".to_owned(),
+                });
+            };
+            return Ok(QueryRows::from_result_set(rs));
+        }
         let ro = self.engine.begin_read_only();
-        let rs = self
-            .statement()
-            .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
+        let rs = self.statement().run(&ro, || prepared.query(&ro, &[]))?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -384,21 +400,22 @@ impl Database {
             engine: Arc::downgrade(&self.engine),
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
+            seq_state: Arc::clone(&self.seq_state),
             inner: rizzdb_query::prepare_sql(sql)?,
         })
     }
 
     /// Opens a new owned [`Connection`] (session) for multi-statement transactions.
     pub fn connect(&self) -> Connection {
+        let engine = Arc::downgrade(&self.engine);
         Connection {
-            engine: Arc::downgrade(&self.engine),
+            sql: rizzdb_query::SqlSession::new(
+                Weak::clone(&engine),
+                rizzdb_query::SessionGucs::default(),
+            ),
+            engine,
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
-            txn: None,
-            savepoints: Vec::new(),
-            seq_state: Arc::new(std::sync::Mutex::new(
-                rizzdb_query::SessionSeqState::default(),
-            )),
         }
     }
 
@@ -909,6 +926,7 @@ pub struct PreparedStatement {
     engine: Weak<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
+    seq_state: Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>,
     inner: rizzdb_query::PreparedSql,
 }
 
@@ -922,7 +940,11 @@ impl PreparedStatement {
     }
 
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
-        new_statement(self.query_pool.as_ref(), self.statement_timeout)
+        new_statement_with_seq(
+            self.query_pool.as_ref(),
+            self.statement_timeout,
+            Some(Arc::clone(&self.seq_state)),
+        )
     }
 
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
@@ -939,6 +961,22 @@ impl PreparedStatement {
     /// Executes a prepared `SELECT` with `params` and returns [`QueryRows`].
     pub fn query(&self, params: &[Value]) -> Result<QueryRows> {
         let engine = self.engine()?;
+        if !self.inner.is_select() {
+            return Err(Error::InvalidQuery {
+                message: "PreparedSql::query accepts SELECT statements only".to_owned(),
+            });
+        }
+        if self.inner.is_locking_select() {
+            let SqlResult::Query(rs) =
+                self.inner
+                    .execute_with(&engine, params, &self.statement())?
+            else {
+                return Err(Error::InvalidQuery {
+                    message: "PreparedSql::query accepts SELECT statements only".to_owned(),
+                });
+            };
+            return Ok(QueryRows::from_result_set(rs));
+        }
         let ro = engine.session().begin_read_only()?;
         let rs = self
             .statement()
@@ -956,44 +994,30 @@ pub struct Connection {
     engine: Weak<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
-    txn: Option<OwnedTxn>,
-    savepoints: Vec<(String, TxnSavepoint)>,
-    seq_state: Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>,
+    sql: rizzdb_query::SqlSession,
 }
 
 impl Connection {
     fn engine(&self) -> Result<Arc<Engine>> {
-        let engine = self.engine.upgrade().ok_or(Error::Closed)?;
-        if engine.is_closed() {
-            return Err(Error::Closed);
-        }
-        Ok(engine)
+        self.sql.engine()
     }
 
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
         new_statement_with_seq(
             self.query_pool.as_ref(),
             self.statement_timeout,
-            Some(Arc::clone(&self.seq_state)),
+            Some(Arc::clone(self.sql.seq_state())),
         )
     }
 
     /// Whether an explicit transaction is currently open on this connection.
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.sql.in_transaction()
     }
 
     /// Begins an explicit read-write transaction.
     pub fn begin(&mut self) -> Result<()> {
-        if self.txn.is_some() {
-            return Err(Error::InvalidQuery {
-                message: "a transaction is already active on this connection".to_owned(),
-            });
-        }
-        let engine = self.engine()?;
-        self.txn = Some(engine.session().begin()?);
-        self.savepoints.clear();
-        Ok(())
+        self.sql.begin_explicit_strict()
     }
 
     /// Commits the active explicit transaction.
@@ -1005,21 +1029,12 @@ impl Connection {
     /// Commits the active explicit transaction and returns its commit timestamp (`None` if the
     /// transaction had an empty write set).
     pub fn commit_ts(&mut self) -> Result<Option<Timestamp>> {
-        self.savepoints.clear();
-        let Some(tx) = self.txn.take() else {
-            return Err(Error::NoActiveTransaction);
-        };
-        tx.commit()
+        self.sql.commit_explicit_strict()
     }
 
     /// Rolls back the active explicit transaction (releasing its snapshot pin).
     pub fn rollback(&mut self) -> Result<()> {
-        self.savepoints.clear();
-        let Some(tx) = self.txn.take() else {
-            return Err(Error::NoActiveTransaction);
-        };
-        drop(tx);
-        Ok(())
+        self.sql.rollback_explicit_strict()
     }
 
     /// Establishes a named savepoint inside the active explicit transaction.
@@ -1027,46 +1042,19 @@ impl Connection {
     /// Names are matched exactly (SQL `SAVEPOINT` folds unquoted identifiers to ASCII lowercase
     /// at parse time while preserving the case of double-quoted identifiers).
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
-        let Some(tx) = self.txn.as_mut() else {
-            return Err(Error::NoActiveTransaction);
-        };
-        let sp = tx.savepoint();
-        self.savepoints.push((name.to_owned(), sp));
-        Ok(())
+        self.sql.savepoint(name)
     }
 
     /// Releases the most recent savepoint named `name` (exact-case match) and any savepoints
     /// established after it while keeping their writes in the active transaction.
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
-        let Some(tx) = self.txn.as_mut() else {
-            return Err(Error::NoActiveTransaction);
-        };
-        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
-            return Err(Error::InvalidSavepoint {
-                name: name.to_owned(),
-            });
-        };
-        let (_, sp) = self.savepoints.drain(idx..).next().expect("idx < len");
-        tx.release_savepoint(sp);
-        Ok(())
+        self.sql.release_savepoint(name)
     }
 
     /// Rolls back writes made after the most recent savepoint named `name` (exact-case match),
     /// keeping the savepoint itself active for subsequent rollbacks (matching PostgreSQL semantics).
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
-        let Some(tx) = self.txn.as_mut() else {
-            return Err(Error::NoActiveTransaction);
-        };
-        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
-            return Err(Error::InvalidSavepoint {
-                name: name.to_owned(),
-            });
-        };
-        self.savepoints.truncate(idx + 1);
-        let (saved_name, sp) = self.savepoints.pop().expect("idx < len");
-        tx.rollback_to(sp);
-        self.savepoints.push((saved_name, tx.savepoint()));
-        Ok(())
+        self.sql.rollback_to_savepoint(name)
     }
 
     /// Makes every commit assigned so far durable (ADR-0023 decision 4) via this connection's
@@ -1113,8 +1101,31 @@ impl Connection {
             engine: Weak::clone(&self.engine),
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
+            seq_state: Arc::clone(self.sql.seq_state()),
             inner: rizzdb_query::prepare_sql(sql)?,
         })
+    }
+
+    #[allow(clippy::disallowed_methods)] // wall-clock deadline computed once at public facade boundary
+    fn run_prepared_sql(
+        &mut self,
+        prepared: &rizzdb_query::PreparedSql,
+        params: &[Value],
+    ) -> Result<SqlResult> {
+        let pool = self.query_pool.clone();
+        let deadline = self
+            .statement_timeout
+            .map(|d| std::time::Instant::now() + d);
+        let (res, _stmt) =
+            self.sql
+                .execute_prepared(prepared, params, false, |_gucs, seq_state| {
+                    new_statement_with_deadline_and_seq(
+                        pool.as_ref(),
+                        deadline,
+                        Some(Arc::clone(seq_state)),
+                    )
+                })?;
+        Ok(res)
     }
 
     /// Executes a SQL statement on this connection.
@@ -1125,7 +1136,7 @@ impl Connection {
     /// `ROLLBACK TO SAVEPOINT`); otherwise each statement auto-commits. Maintenance statements
     /// (`CHECKPOINT`, `COMPACT`) are rejected inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
-        let engine = self.engine()?;
+        let _ = self.engine()?;
         let stripped = strip_leading_sql_comments(sql);
         let first_word = stripped.split_whitespace().next().unwrap_or("");
         let first_word = first_word.trim_end_matches(';');
@@ -1166,15 +1177,8 @@ impl Connection {
                 _ => {}
             }
         }
-        let statement = self.statement();
-        if let Some(tx) = self.txn.as_mut() {
-            let _entered = statement.enter(tx)?;
-            let res = rizzdb_query::execute_sql_in_txn(tx, sql)?;
-            statement.finish()?;
-            Ok(res)
-        } else {
-            rizzdb_query::execute_sql_with(&engine, sql, &statement)
-        }
+        let prepared = rizzdb_query::prepare_sql(sql)?;
+        self.run_prepared_sql(&prepared, &[])
     }
 
     /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
@@ -1184,16 +1188,8 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
-        let engine = self.engine()?;
-        let statement = self.statement();
-        if let Some(tx) = self.txn.as_mut() {
-            let _entered = statement.enter(tx)?;
-            let res = stmt.inner.execute_in_txn(tx, params)?;
-            statement.finish()?;
-            Ok(res)
-        } else {
-            stmt.inner.execute_with(&engine, params, &statement)
-        }
+        let _ = self.engine()?;
+        self.run_prepared_sql(&stmt.inner, params)
     }
 
     /// Executes a row-returning SQL statement (`SELECT`, `EXPLAIN`, or DML with `RETURNING`) on
@@ -1206,16 +1202,8 @@ impl Connection {
                 message: "query() expects a SELECT statement".to_owned(),
             });
         }
-        let engine = self.engine()?;
-        let statement = self.statement();
-        let res = if let Some(tx) = self.txn.as_mut() {
-            let _entered = statement.enter(tx)?;
-            let res = prepared.execute_in_txn(tx, &[])?;
-            statement.finish()?;
-            res
-        } else {
-            prepared.execute_with(&engine, &[], &statement)?
-        };
+        let _ = self.engine()?;
+        let res = self.run_prepared_sql(&prepared, &[])?;
         match res {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
             SqlResult::Explain(plan) => Ok(QueryRows {
@@ -1449,15 +1437,7 @@ fn strip_leading_sql_comments(mut sql: &str) -> &str {
     }
 }
 
-/// A statement charging `pool` and cancelled after `timeout`, as configured (ADR-0080).
-#[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
-fn new_statement(
-    pool: Option<&Arc<QueryMemoryPool>>,
-    timeout: Option<Duration>,
-) -> Arc<rizzdb_query::Statement> {
-    new_statement_with_seq(pool, timeout, None)
-}
-
+/// A statement charging `pool`, cancelled after `timeout`, and sharing `seq_state` (ADR-0080).
 #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
 fn new_statement_with_seq(
     pool: Option<&Arc<QueryMemoryPool>>,
@@ -1465,6 +1445,14 @@ fn new_statement_with_seq(
     seq_state: Option<Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>>,
 ) -> Arc<rizzdb_query::Statement> {
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
+    new_statement_with_deadline_and_seq(pool, deadline, seq_state)
+}
+
+fn new_statement_with_deadline_and_seq(
+    pool: Option<&Arc<QueryMemoryPool>>,
+    deadline: Option<std::time::Instant>,
+    seq_state: Option<Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>>,
+) -> Arc<rizzdb_query::Statement> {
     let mut stmt = rizzdb_query::Statement::new()
         .metered(pool)
         .with_deadline(deadline);

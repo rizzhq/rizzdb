@@ -55,6 +55,7 @@ pub use rizzdb_exec::cost;
 mod facets;
 mod kernels;
 mod reader;
+mod session;
 pub mod sql;
 
 pub use budget::{
@@ -73,6 +74,10 @@ pub use rizzdb_core::ast::{
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use rizzdb_exec::kernels::{group_key_values, kernel_rows};
+pub use session::{
+    BeginOutcome, CommitOutcome, GucValues, MAX_GUC_VALUE_BYTES, MAX_LOCK_WAIT_RETRIES,
+    MAX_SAVEPOINT_NAME_BYTES, MAX_SAVEPOINTS_PER_TXN, SessionGucs, SqlSession, TxnBlockState,
+};
 pub use sql::{
     CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator, Parsed,
     PreparedDescription, PreparedSql, SqlQueryStats, SqlResult, StatementKind, StreamItem,
