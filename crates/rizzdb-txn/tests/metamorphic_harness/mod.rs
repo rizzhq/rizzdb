@@ -491,9 +491,18 @@ fn execute_sequence(summary: &ConfigSummary, ops: &[MetaOp]) -> Vec<(usize, Obse
     while let Some((next_pos, crash_seed)) =
         run_epoch(&engine, ids, summary.durability, ops, pos, &mut transcript)
     {
-        drop(engine);
         if let Some(seed) = crash_seed {
-            vfs = Arc::new(vfs.crash(seed));
+            let mode = match seed % 4 {
+                0 => rizzdb_log::CrashMode::Kill9,
+                1 => rizzdb_log::CrashMode::PowerLossDropUnsynced,
+                2 => rizzdb_log::CrashMode::PowerLossTornPrefix,
+                _ => rizzdb_log::CrashMode::PowerLossSparseSectors,
+            };
+            engine.abort_without_shutdown();
+            drop(engine);
+            vfs = Arc::new(vfs.crash_with(seed, mode));
+        } else {
+            drop(engine);
         }
         engine = Engine::open(vfs.clone(), summary.config.clone()).unwrap();
         wait_indexes_readable(&engine, ord_idx, bm_idx);

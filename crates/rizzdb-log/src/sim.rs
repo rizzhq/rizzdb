@@ -51,6 +51,25 @@ use rizzdb_core::{Error, Result};
 
 use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
+/// Failure model applied by [`SimVfs::crash_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashMode {
+    /// Process terminated abruptly (`SIGKILL`) while the OS page cache survived intact: all
+    /// unsynced writes and pending directory operations remain visible (respecting bytes already
+    /// zeroed by a prior failed sync), producing realistic mid-commit states such as orphan
+    /// `KIND_TXN_CHUNK` WAL frames and unflushed memtable/derived state.
+    Kill9,
+    /// Power loss that discards every unsynced write and pending directory operation, reverting
+    /// every file and directory entry to its last synced state.
+    PowerLossDropUnsynced,
+    /// Power loss that preserves a contiguous prefix of pending directory operations and, per
+    /// modified file, a contiguous sector-aligned prefix of unsynced writes.
+    PowerLossTornPrefix,
+    /// Power loss with independent 50% survival per pending directory operation and per differing
+    /// 512-byte sector (the legacy [`SimVfs::crash`] model).
+    PowerLossSparseSectors,
+}
+
 /// Self-contained deterministic PRNG (`xoshiro256++`, seeded via SplitMix64) so `rizzdb-log`
 /// needs no external RNG dependency in production builds.
 #[derive(Clone, Debug)]
@@ -939,26 +958,60 @@ impl SimVfs {
 
     /// The file system that might exist after a crash now. Everything in it is durable, and it
     /// has no faults or halt configured.
+    ///
+    /// Equivalent to [`SimVfs::crash_with`] using [`CrashMode::PowerLossSparseSectors`].
     pub fn crash(&self, seed: u64) -> SimVfs {
+        self.crash_with(seed, CrashMode::PowerLossSparseSectors)
+    }
+
+    /// The file system that might exist after a crash under `mode`. Everything in the returned
+    /// `SimVfs` is durable, unlocked, and has no faults or halt configured.
+    pub fn crash_with(&self, seed: u64, mode: CrashMode) -> SimVfs {
         let inner = self.state();
         let mut rng = SimRng::seed_from_u64(seed);
-        let mut entries = inner.durable.clone();
-        for op in &inner.pending {
-            if rng.random_bool(0.5) {
-                apply_dir_op(&mut entries, op);
+        let mut entries = match mode {
+            CrashMode::Kill9 => inner.current.clone(),
+            CrashMode::PowerLossDropUnsynced => inner.durable.clone(),
+            CrashMode::PowerLossTornPrefix => {
+                let mut e = inner.durable.clone();
+                let keep = rng.random_usize_below(inner.pending.len() + 1);
+                for op in &inner.pending[..keep] {
+                    apply_dir_op(&mut e, op);
+                }
+                e
             }
-        }
+            CrashMode::PowerLossSparseSectors => {
+                let mut e = inner.durable.clone();
+                for op in &inner.pending {
+                    if rng.random_bool(0.5) {
+                        apply_dir_op(&mut e, op);
+                    }
+                }
+                e
+            }
+        };
+        // Avoid unused-mut warning across match arms.
+        let _ = &mut entries;
         let mut files = HashMap::new();
         for (name, id) in &entries {
             if files.contains_key(id) {
                 continue;
             }
             let file = &inner.files[id];
-            let content = crash_content(
-                &file.durable.to_vec(),
-                &file.persistable().to_vec(),
-                &mut rng,
-            );
+            let content = match mode {
+                CrashMode::Kill9 => file.persistable().to_vec(),
+                CrashMode::PowerLossDropUnsynced => file.durable.to_vec(),
+                CrashMode::PowerLossTornPrefix => crash_content_torn_prefix(
+                    &file.durable.to_vec(),
+                    &file.persistable().to_vec(),
+                    &mut rng,
+                ),
+                CrashMode::PowerLossSparseSectors => crash_content(
+                    &file.durable.to_vec(),
+                    &file.persistable().to_vec(),
+                    &mut rng,
+                ),
+            };
             let content = Content::from_bytes(&content);
             files.insert(
                 *id,
@@ -1217,6 +1270,62 @@ fn crash_content(durable: &[u8], current: &[u8], rng: &mut SimRng) -> Vec<u8> {
         for (i, slot) in out[start..end].iter_mut().enumerate() {
             *slot = byte(source, start + i);
         }
+    }
+    out
+}
+
+/// Content after a torn-prefix power loss: preserves a contiguous prefix of unsynced writes up to
+/// a sector boundary (or `durable`/`current` length), handling both append-only files and
+/// preallocated in-place writes.
+fn crash_content_torn_prefix(durable: &[u8], current: &[u8], rng: &mut SimRng) -> Vec<u8> {
+    if durable == current {
+        return durable.to_vec();
+    }
+    let (lo, hi) = (
+        durable.len().min(current.len()),
+        durable.len().max(current.len()),
+    );
+    let mut lengths = vec![lo];
+    let mut b = lo / SECTOR * SECTOR + SECTOR;
+    while b < hi {
+        lengths.push(b);
+        b += SECTOR;
+    }
+    lengths.push(hi);
+    let len = lengths[rng.random_usize_below(lengths.len())];
+    if current.len() > durable.len() && current.starts_with(durable) {
+        return current[..len].to_vec();
+    }
+
+    let mut first_diff = len;
+    let mut last_diff = 0;
+    let byte = |v: &[u8], i: usize| v.get(i).copied().unwrap_or(0);
+    for i in 0..len {
+        if byte(durable, i) != byte(current, i) {
+            first_diff = first_diff.min(i);
+            last_diff = i + 1;
+        }
+    }
+    let cut = if first_diff >= last_diff {
+        len
+    } else {
+        let mut cuts = vec![first_diff];
+        let mut c = first_diff / SECTOR * SECTOR + SECTOR;
+        while c < last_diff {
+            cuts.push(c);
+            c += SECTOR;
+        }
+        cuts.push(last_diff);
+        cuts[rng.random_usize_below(cuts.len())]
+    };
+
+    let mut out = vec![0; len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = if i < cut {
+            byte(current, i)
+        } else {
+            byte(durable, i)
+        };
     }
     out
 }
@@ -2452,5 +2561,46 @@ mod tests {
         assert!(vfs.sync_dir().is_err());
         let crashed2 = vfs.crash(2);
         assert!(crashed2.exists("other.dat").unwrap());
+    }
+
+    #[test]
+    fn crash_modes_model_kill9_drop_unsynced_and_torn_prefix() {
+        let vfs = SimVfs::new(99);
+        let mut f = vfs.create("wal.log").unwrap();
+        let synced = vec![0xAA; 256];
+        f.append(&synced).unwrap();
+        f.sync_data().unwrap();
+        vfs.sync_dir().unwrap();
+
+        let unsynced = vec![0xBB; 2048];
+        f.append(&unsynced).unwrap();
+        drop(f);
+        let mut pending_file = vfs.create("unsynced.tmp").unwrap();
+        pending_file.append(b"page-cache-only").unwrap();
+        drop(pending_file);
+
+        // Kill9 preserves all page-cache writes and pending directory entries intact.
+        let kill9 = vfs.crash_with(1, CrashMode::Kill9);
+        assert!(kill9.exists("unsynced.tmp").unwrap());
+        let got_kill9 = kill9.open_read("wal.log").unwrap().read_all().unwrap();
+        assert_eq!(got_kill9.len(), synced.len() + unsynced.len());
+        assert_eq!(&got_kill9[..synced.len()], synced.as_slice());
+        assert_eq!(&got_kill9[synced.len()..], unsynced.as_slice());
+
+        // PowerLossDropUnsynced reverts every file and directory entry to last synced state.
+        let dropped = vfs.crash_with(1, CrashMode::PowerLossDropUnsynced);
+        assert!(!dropped.exists("unsynced.tmp").unwrap());
+        let got_dropped = dropped.open_read("wal.log").unwrap().read_all().unwrap();
+        assert_eq!(got_dropped, synced);
+
+        // PowerLossTornPrefix produces only contiguous prefixes of `synced || unsynced`.
+        let mut full = synced.clone();
+        full.extend_from_slice(&unsynced);
+        for seed in 0..32u64 {
+            let torn = vfs.crash_with(seed, CrashMode::PowerLossTornPrefix);
+            let got = torn.open_read("wal.log").unwrap().read_all().unwrap();
+            assert!(got.len() >= synced.len() && got.len() <= full.len());
+            assert_eq!(got.as_slice(), &full[..got.len()]);
+        }
     }
 }

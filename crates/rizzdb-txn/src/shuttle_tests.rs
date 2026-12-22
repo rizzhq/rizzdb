@@ -926,13 +926,19 @@ fn shuttle_chunked_txn_races_row_locks_and_crash() {
         }
         assert!(committed.load(std::sync::atomic::Ordering::Acquire) >= 1);
         let expected = engine.begin_read_only().scan(tid).unwrap();
+        engine.abort_without_shutdown();
         drop(engine);
 
-        let crashed = vfs.crash(0x5EED_C40C);
-        let recovered = Engine::open(shared(&crashed), cfg).unwrap();
-        let got = recovered.begin_read_only().scan(tid).unwrap();
-        assert_eq!(got.len(), expected.len());
-        assert_eq!(got, expected);
+        for mode in [
+            rizzdb_log::CrashMode::Kill9,
+            rizzdb_log::CrashMode::PowerLossSparseSectors,
+        ] {
+            let crashed = vfs.crash_with(0x5EED_C40C, mode);
+            let recovered = Engine::open(shared(&crashed), cfg.clone()).unwrap();
+            let got = recovered.begin_read_only().scan(tid).unwrap();
+            assert_eq!(got.len(), expected.len());
+            assert_eq!(got, expected);
+        }
     });
 }
 

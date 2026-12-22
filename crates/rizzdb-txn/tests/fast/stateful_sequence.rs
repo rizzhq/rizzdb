@@ -327,9 +327,18 @@ fn run_txn_sequence(storage: RowStorage, ops: &[TxnOp]) {
 
     let mut pos = 0;
     while let Some((next_pos, crash_seed)) = run_epoch(&engine, &mut model, table, ops, pos) {
-        drop(engine);
         if let Some(seed) = crash_seed {
-            vfs = Arc::new(vfs.crash(seed));
+            let mode = match seed % 4 {
+                0 => rizzdb_log::CrashMode::Kill9,
+                1 => rizzdb_log::CrashMode::PowerLossDropUnsynced,
+                2 => rizzdb_log::CrashMode::PowerLossTornPrefix,
+                _ => rizzdb_log::CrashMode::PowerLossSparseSectors,
+            };
+            engine.abort_without_shutdown();
+            drop(engine);
+            vfs = Arc::new(vfs.crash_with(seed, mode));
+        } else {
+            drop(engine);
         }
         engine = Engine::open(vfs.clone(), cfg.clone()).unwrap();
         let empty = VecDeque::new();
@@ -450,11 +459,20 @@ fn chunked_commit_replays_into_derived_indexes_and_survives_seal_backup() {
     engine
         .backup(backup2.clone(), rizzdb_txn::BackupOptions {})
         .unwrap();
+    engine.abort_without_shutdown();
     drop(engine);
 
-    // Both crash recovery and backup restores must recover all bitmap and FTS index entries.
+    // Both crash recovery (Kill9 + sparse power loss) and backup restores must recover all bitmap
+    // and FTS index entries.
     for (label, open_vfs) in [
-        ("crash", Arc::new(vfs.crash(0xC0A5_0001))),
+        (
+            "kill9",
+            Arc::new(vfs.crash_with(0xC0A5_0001, rizzdb_log::CrashMode::Kill9)),
+        ),
+        (
+            "crash",
+            Arc::new(vfs.crash_with(0xC0A5_0001, rizzdb_log::CrashMode::PowerLossSparseSectors)),
+        ),
         ("backup1", backup1),
         ("backup2", backup2),
     ] {

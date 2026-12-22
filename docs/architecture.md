@@ -107,14 +107,16 @@ order matches logical order ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-
 - **Logical types:** `Int16`, `Int32`, `Int64`, `Float32`, `Float64` (canonicalized NaN/signed
   zero), `Bool`, `Text` (UTF-8), `Json` (normalized), `Decimal { precision: 1..=38, scale }`,
   `Date` (Gregorian day), `Timestamp` (microseconds without time zone), `TimestampTz`
-  (timezone-aware UTC microseconds), `Uuid` (16-byte RFC 4122), `Bytes`, and 1D native SQL
+  (timezone-aware UTC microseconds), `Uuid` (16-byte RFC 4122,
+  [ADR-0098](adr/0098-native-uuid-values-3-tier-sql-coercion-and.md)), `Bytes`, and 1D native SQL
   `Array(T)` over every scalar element type.
 - **Physical types:** `I16`, `I32`, `I64` (`Int64`, narrow `Decimal` with `p ≤ 18`, `Date`,
-  `Timestamp`, `TimestampTz`), `I128` (wide `Decimal` with `19 ≤ p ≤ 38`), `F32`, `F64`, `Bool`,
-  `Text`, `Json`, `Bytes` (also backing `Uuid` and encoded `Array(T)` values).
+  `Timestamp`, `TimestampTz`), `I128` (wide `Decimal` with `19 ≤ p ≤ 38`, `Uuid`), `F32`, `F64`,
+  `Bool`, `Text` (`Text` and encoded `Array(T)` values), `Json`, `Bytes`.
 - **Catalog objects & schema evolution ([ADR-0020](adr/0020-stable-column-ids-and-schema-evolution.md),
   [ADR-0093](adr/0093-persisted-sql-views-set-operations-and-recursive.md),
-  [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)):**
+  [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md),
+  [ADR-0099](adr/0099-id-based-catalog-dependency-graph-view-expansion.md)):**
   The versioned catalog persists tables, user namespaces (`CREATE`/`DROP SCHEMA` + `search_path`),
   views (`CREATE [OR REPLACE] VIEW`), and non-transactional sequences (`SEQUENCE`/`SERIAL`/
   `IDENTITY`). Table columns carry stable `ColumnId`s independent of positional display order so
@@ -138,6 +140,9 @@ RizzDB implements Snapshot Isolation with First-Committer-Wins (FCW) conflict de
 
 - **Snapshot pins (`SnapshotRegistry`):** Every active `Txn` (`ReadWrite`), `ReadTxn` (`ReadOnly`),
   and internal background job (`Maintenance(Build | Checkpoint)`) holds a pin at its `read_ts`.
+  To keep MVCC horizons and `ConflictTable` growth bounded, `PinPolicy::read_write_limit` enforces
+  a default 15-minute maximum age on open read-write transactions (after which the transaction is
+  aborted on its next operation or commit).
 - **Two horizons:**
   - **Conflict horizon** — oldest live `ReadWrite` pin (or `visible_ts`). Drives pruning of
     `ConflictTable`, which tracks recently committed row/key/table changes since the conflict

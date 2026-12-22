@@ -80,8 +80,11 @@ class VerifyPgCompatTest(unittest.TestCase):
         mod = _MOD
         self.assertEqual(mod.norm_val(None), ("NULL",))
         self.assertEqual(mod.norm_val(True), ("BOOL", True))
-        self.assertEqual(mod.norm_val(1), ("NUM", decimal.Decimal(1)))
+        self.assertEqual(mod.norm_val(1), ("INT", 1))
         self.assertNotEqual(mod.norm_val(True), mod.norm_val(1))
+        self.assertNotEqual(mod.norm_val(1), mod.norm_val(decimal.Decimal(1)))
+        self.assertNotEqual(mod.norm_val(1), mod.norm_val(1.0))
+        self.assertNotEqual(mod.norm_val(decimal.Decimal("1.0")), mod.norm_val(1.0))
         self.assertEqual(
             mod.norm_val(decimal.Decimal("12.300")),
             mod.norm_val(decimal.Decimal("12.3")),
@@ -109,8 +112,54 @@ class VerifyPgCompatTest(unittest.TestCase):
         mod = _MOD
         self.assertIsNone(
             mod.compare_query_outcome(
-                ("OK", [(1, decimal.Decimal("1.50"))]),
-                ("OK", [(1, decimal.Decimal("1.5"))]),
+                ("OK", [(1, decimal.Decimal("1.50"))], (23, 1700)),
+                ("OK", [(1, decimal.Decimal("1.5"))], (20, 1700)),
+            )
+        )
+        # Non-aggregate INT vs DEC/FLT must fail.
+        self.assertIsNotNone(
+            mod.compare_query_outcome(
+                ("OK", [(decimal.Decimal(1),)], (1700,)),
+                ("OK", [(1,)], (20,)),
+                sql="SELECT 1::numeric",
+            )
+        )
+        # Documented DIFF-11/DIFF-12/EXTRACT numeric diff allowed for SUM/AVG/EXTRACT.
+        self.assertIsNone(
+            mod.compare_query_outcome(
+                ("OK", [(decimal.Decimal(15),)], (1700,)),
+                ("OK", [(15,)], (20,)),
+                sql="SELECT SUM(b) FROM t",
+            )
+        )
+        self.assertIsNone(
+            mod.compare_query_outcome(
+                ("OK", [(decimal.Decimal(2024),)], (1700,)),
+                ("OK", [(2024.0,)], (701,)),
+                sql="SELECT EXTRACT(YEAR FROM d) FROM t",
+            )
+        )
+        # Catalog regtype(2206) -> text(25) and name[](1003) -> text[](1009) are allowed.
+        self.assertIsNone(
+            mod.compare_query_outcome(
+                ("OK", [("integer",)], (2206,)),
+                ("OK", [("integer",)], (25,)),
+                sql="SELECT pg_typeof(1)",
+            )
+        )
+        self.assertIsNone(
+            mod.compare_query_outcome(
+                ("OK", [(["public"],)], (1003,)),
+                ("OK", [(["public"],)], (1009,)),
+                sql="SELECT current_schemas(true)",
+            )
+        )
+        # Wire OID mismatch (e.g. UUID 2950 vs TEXT 25) must fail.
+        self.assertIsNotNone(
+            mod.compare_query_outcome(
+                ("OK", [("abc",)], (2950,)),
+                ("OK", [("abc",)], (25,)),
+                sql="SELECT u FROM t",
             )
         )
         self.assertIsNotNone(

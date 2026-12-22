@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import struct
@@ -137,7 +138,13 @@ def sql_escape(val: str) -> str:
     return val.replace("'", "''")
 
 
-def run_cli_verify(server_bin: Path, data_dir: Path, storage: str) -> dict:
+def run_cli_verify(
+    server_bin: Path,
+    data_dir: Path,
+    storage: str,
+    *,
+    allow_unclean_stop_orphans: bool = False,
+) -> dict:
     proc = subprocess.run(
         [
             str(server_bin),
@@ -153,11 +160,28 @@ def run_cli_verify(server_bin: Path, data_dir: Path, storage: str) -> dict:
         check=False,
     )
     stdout = proc.stdout.strip()
+    if not stdout:
+        raise AssertionError(
+            f"rizzdb-server verify produced empty stdout (rc={proc.returncode}): stderr={proc.stderr!r}"
+        )
+    data = json.loads(stdout)
+    findings = data.get("findings") or []
+    if (
+        allow_unclean_stop_orphans
+        and findings
+        and all(f.get("kind") == "orphan_file" for f in findings)
+    ):
+        rec = data.get("recovery") or {}
+        if (
+            not rec.get("torn_tail", False)
+            and rec.get("lost_after_tear", 0) == 0
+            and rec.get("orphans_deleted", 0) >= len(findings)
+        ):
+            return data
     if proc.returncode != 0:
         raise AssertionError(
             f"rizzdb-server verify failed (rc={proc.returncode}): stdout={stdout!r} stderr={proc.stderr!r}"
         )
-    data = json.loads(stdout)
     if not data.get("ok"):
         raise AssertionError(f"rizzdb-server verify reported findings: {data}")
     return data
@@ -294,6 +318,9 @@ def run_campaign(
 
         log_path = work_dir / "server.log"
 
+        backup_dir = work_dir / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
         def spawn_server() -> tuple[subprocess.Popen[bytes], int]:
             port = free_port()
             with open(log_path, "ab") as log:
@@ -307,6 +334,8 @@ def run_campaign(
                         "--storage",
                         storage,
                         "--allow-maintenance",
+                        "--backup-root",
+                        str(backup_dir),
                     ],
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -316,6 +345,7 @@ def run_campaign(
 
         # Model: key -> (ver, payload) for acknowledged state; optional racing in-flight update.
         acked: dict[int, tuple[int, str]] = {}
+        acked_children: dict[int, int] = {}
         inflight: tuple[int, tuple[int, str] | None, tuple[int, str] | None] | None = None
         seq = 0
         ack_commits = 0
@@ -325,7 +355,7 @@ def run_campaign(
         verify_passes = 0
 
         try:
-            # Bootstrap schema cleanly once.
+            # Bootstrap schema cleanly once (parent KV + child FK + DDL scratch table).
             proc, port = spawn_server()
             cli = PgWireClient("127.0.0.1", port)
             cli.query(
@@ -335,6 +365,14 @@ def run_campaign(
                 "payload TEXT NOT NULL"
                 ")"
             )
+            cli.query(
+                "CREATE TABLE crash_child ("
+                "cid INT PRIMARY KEY, "
+                "parent_id INT NOT NULL REFERENCES crash_kv(id), "
+                "note TEXT NOT NULL"
+                ")"
+            )
+            cli.query("CREATE TABLE crash_ddl (id INT PRIMARY KEY, payload TEXT NOT NULL)")
             cli.close()
             proc.terminate()
             proc.wait(timeout=10)
@@ -378,6 +416,23 @@ def run_campaign(
                             f"diffs={diffs[:5]}"
                         )
 
+                    # Verify FK child table referential integrity after every crash recovery.
+                    child_rows = cli.query("SELECT cid, parent_id FROM crash_child ORDER BY cid")
+                    got_children = {
+                        int(r[0]): int(r[1])
+                        for r in child_rows
+                        if r[0] is not None and r[1] is not None
+                    }
+                    for cid, pid in got_children.items():
+                        if pid not in got:
+                            raise AssertionError(
+                                f"cycle {cycle}: FK violation after crash: child {cid} -> missing parent {pid}"
+                            )
+                    if got_children != acked_children:
+                        raise AssertionError(
+                            f"cycle {cycle}: crash_child diverged: got {len(got_children)} vs acked {len(acked_children)}"
+                        )
+
                     # 2. Periodic online pgwire VERIFY DATABASE check.
                     if verify_every > 0 and cycle % verify_every == 0:
                         vrows = cli.query("VERIFY DATABASE")
@@ -385,13 +440,14 @@ def run_campaign(
                             raise AssertionError(f"cycle {cycle}: VERIFY DATABASE failed: {vrows}")
                         verify_passes += 1
 
-                    # 3. Issue 2..4 acknowledged commits (mix of inline, blob > 4 KiB, deletes).
+                    # 3. Issue 2..4 acknowledged commits (mix of inline, blob > 4 KiB, deletes, FK).
+                    referenced_parents = set(acked_children.values())
                     n_ops = rng.randint(2, 4)
                     for _ in range(n_ops):
                         seq += 1
                         key = rng.randint(0, 63)
                         op_roll = rng.random()
-                        if op_roll < 0.15 and key in acked:
+                        if op_roll < 0.15 and key in acked and key not in referenced_parents:
                             cli.query(f"DELETE FROM crash_kv WHERE id = {key}")
                             del acked[key]
                         else:
@@ -409,17 +465,78 @@ def run_campaign(
                             acked[key] = (seq, payload)
                         ack_commits += 1
 
+                    # Exercise FK child inserts/deletes against live parent rows.
+                    if acked:
+                        cid = rng.randint(0, 15)
+                        if cid in acked_children and rng.random() < 0.35:
+                            cli.query(f"DELETE FROM crash_child WHERE cid = {cid}")
+                            del acked_children[cid]
+                        else:
+                            parent_id = rng.choice(sorted(acked))
+                            cli.query(
+                                f"INSERT INTO crash_child (cid, parent_id, note) "
+                                f"VALUES ({cid}, {parent_id}, 'c{cycle}') "
+                                f"ON CONFLICT (cid) DO UPDATE SET parent_id = {parent_id}, note = 'c{cycle}'"
+                            )
+                            acked_children[cid] = parent_id
+                        ack_commits += 1
+
+                    # Periodic multi-row out-of-row `.blb` transaction (12 x 4.3 KiB payloads).
+                    if cycle % 5 == 0:
+                        cli.query("BEGIN")
+                        batch_updates: dict[int, tuple[int, str]] = {}
+                        for j in range(12):
+                            seq += 1
+                            ck = 100 + j
+                            cpayload = f"chunk-c{cycle}-{j}-" + ("C" * 4300)
+                            cesc = sql_escape(cpayload)
+                            cli.query(
+                                f"INSERT INTO crash_kv (id, ver, payload) "
+                                f"VALUES ({ck}, {seq}, '{cesc}') "
+                                f"ON CONFLICT (id) DO UPDATE SET ver = {seq}, payload = '{cesc}'"
+                            )
+                            batch_updates[ck] = (seq, cpayload)
+                        cli.query("COMMIT")
+                        acked.update(batch_updates)
+                        ack_commits += 1
+
+                    # Periodic DDL interleaved with writes on `crash_ddl`.
+                    if cycle % 8 == 0:
+                        col = f"extra_c{cycle}"
+                        cli.query(f"ALTER TABLE crash_ddl ADD COLUMN {col} TEXT")
+                        cli.query(
+                            f"INSERT INTO crash_ddl (id, payload, {col}) "
+                            f"VALUES ({cycle}, 'ddl-{cycle}', 'v-{cycle}') "
+                            f"ON CONFLICT (id) DO UPDATE SET payload = 'ddl-{cycle}', {col} = 'v-{cycle}'"
+                        )
+                        cli.query(f"ALTER TABLE crash_ddl DROP COLUMN {col}")
+                        ack_commits += 1
+
+                    # Periodic online BACKUP TO verified via read-only `rizzdb-server verify`.
+                    if cycle % 12 == 0:
+                        bk_path = backup_dir / f"bk_c{cycle}"
+                        if bk_path.exists():
+                            shutil.rmtree(bk_path, ignore_errors=True)
+                        cli.query(f"BACKUP TO '{sql_escape(str(bk_path))}'")
+                        run_cli_verify(server_bin, bk_path, storage)
+                        verify_passes += 1
+
                     if cycle % 15 == 0:
                         cli.query("CHECKPOINT")
                         checkpoints += 1
 
                     # 4. On ~50% of cycles, launch a racing in-flight commit right before SIGKILL.
                     racer: threading.Thread | None = None
+                    referenced_parents = set(acked_children.values())
                     if rng.random() < 0.5:
                         seq += 1
                         ikey = rng.randint(0, 63)
                         before_val = acked.get(ikey)
-                        if rng.random() < 0.2 and before_val is not None:
+                        if (
+                            rng.random() < 0.2
+                            and before_val is not None
+                            and ikey not in referenced_parents
+                        ):
                             after_val = None
                             race_sql = f"DELETE FROM crash_kv WHERE id = {ikey}"
                         else:
@@ -498,11 +615,34 @@ def run_campaign(
                 raise AssertionError(
                     f"final recovery diverged: got {len(got)} rows vs acked {len(acked)}"
                 )
+            child_rows = cli.query("SELECT cid, parent_id FROM crash_child ORDER BY cid ASC")
+            got_children = {
+                int(r[0]): int(r[1]) for r in child_rows if r[0] is not None and r[1] is not None
+            }
+            for cid, pid in got_children.items():
+                if pid not in acked:
+                    raise AssertionError(
+                        f"final recovery FK violation: crash_child.cid={cid} references missing parent_id={pid}"
+                    )
+            if got_children != acked_children:
+                raise AssertionError(
+                    f"final recovery crash_child diverged: got {len(got_children)} vs acked {len(acked_children)}"
+                )
+            vrows = cli.query("VERIFY DATABASE")
+            if not vrows or vrows[0][0] != "OK":
+                raise AssertionError(f"final online VERIFY DATABASE failed: {vrows!r}")
+            verify_passes += 1
+            final_bk = backup_dir / "bk_final"
+            if final_bk.exists():
+                shutil.rmtree(final_bk, ignore_errors=True)
+            cli.query(f"BACKUP TO '{sql_escape(str(final_bk))}'")
+            run_cli_verify(server_bin, final_bk, storage)
+            verify_passes += 1
             cli.close()
             proc.terminate()
             proc.wait(timeout=10)
 
-            run_cli_verify(server_bin, data_dir, storage)
+            run_cli_verify(server_bin, data_dir, storage, allow_unclean_stop_orphans=True)
             verify_passes += 1
         finally:
             if lazyfs is not None:

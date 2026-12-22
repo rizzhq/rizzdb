@@ -4,5 +4,6 @@ mod implicit_txn;
 mod pg_compat_diffs;
 mod pgwire_basic;
 mod pgwire_extended;
+mod pgwire_vortex;
 mod row_locks;
 mod sqlstate_doc_parity;

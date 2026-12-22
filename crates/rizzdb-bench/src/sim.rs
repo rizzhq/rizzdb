@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Json, Key, KeyRange, LockMode, LockWait, Row, RowId,
-    TableDef, TableDefInput, TableId, Value,
+    ColumnDef, ColumnId, DataType, Error, ForeignKeyAction, ForeignKeyConstraint, Json, Key,
+    KeyRange, LockMode, LockWait, Row, RowId, TableConstraints, TableDef, TableDefInput, TableId,
+    Value,
 };
-use rizzdb_log::{DurableConfig, SimVfs, Vfs};
+use rizzdb_log::{CrashMode, DurableConfig, SimVfs, Vfs};
 use rizzdb_model::{Model, ModelTxn};
 use rizzdb_txn::testing::check_engine_indexes_vs_scan;
 use rizzdb_txn::{
@@ -164,6 +165,8 @@ impl SwarmProfile {
     fn engine_config(&self, clock: Arc<SimClock>) -> EngineConfig {
         let mut lsm = LsmConfig::tiny().with_memtable_bytes(self.memtable_bytes);
         lsm.checkpoint_wal_bytes = 4 << 10;
+        lsm.run_target_bytes = 64 << 10;
+        lsm.level_base_bytes = 128 << 10;
         // Bounded stall timeout with `SimAutoClock` lets synchronous help run first and fail
         // cleanly with `WriteStalled` during active fault windows without real-time sleeps.
         lsm.stall_timeout = Duration::from_secs(1);
@@ -311,6 +314,65 @@ pub enum SimOp {
         /// Signed millisecond delta (positive = forward jump, negative = backward jump).
         delta_ms: i64,
     },
+    /// Exercises FK child-table inserts, negative FK rejection, parent-delete rejection, and
+    /// symmetric concurrent FK conflict checks against `sim_items`.
+    FkChildOp {
+        /// Child row primary key.
+        child_id: i64,
+        /// Parent key to reference in `sim_items`.
+        parent_key: i64,
+        /// `true` to delete `child_id`, `false` to insert/check FK invariants.
+        delete: bool,
+    },
+    /// Dirties the memtable with an unflushed write, then commits a spilled chunked direct-L0 batch.
+    ChunkedDirtyMemtable {
+        /// First key of the chunked batch.
+        start_key: i64,
+        /// Number of keys written in the chunked batch.
+        count: u8,
+        /// Base value offset.
+        val_base: i64,
+    },
+    /// Interleaves schema DDL (`ADD`/`RENAME`/`DROP COLUMN`) on `sim_ddl_scratch` with spilled
+    /// chunked commits.
+    DdlInterleavedChunked {
+        /// First key for the interleaved chunked batch.
+        start_key: i64,
+        /// Number of rows to write in the chunked batch.
+        count: u8,
+        /// Base value offset.
+        val_base: i64,
+    },
+    /// Takes an online backup while a chunked transaction has spilled `KIND_TXN_CHUNK` frames in
+    /// WAL, commits the chunked transaction across the backup seal, then takes and verifies a
+    /// second backup.
+    ConcurrentBackupChunked {
+        /// Seed for the backup destination `SimVfs` instances.
+        vfs_seed: u64,
+        /// First key of the chunked batch.
+        start_key: i64,
+        /// Number of keys in the chunked batch.
+        count: u8,
+        /// Base value offset.
+        val_base: i64,
+    },
+    /// Triggers `CompactionKind::IntraL0` compaction over spilled chunked direct-L0 runs overlapping
+    /// a larger L1 run and verifies `compactions_by_kind[4]` advances.
+    TriggerIntraL0 {
+        /// Base value offset for the chunked L0 runs.
+        val_base: i64,
+    },
+    /// Spills uncommitted `KIND_TXN_CHUNK` frames into WAL, crashes via `CrashMode::Kill9` without
+    /// clean shutdown (leaving intact orphan chunks), recovers, and immediately commits a fresh
+    /// chunked transaction verifying monotonic `txn_id` progression across a second `Kill9` restart.
+    Kill9OrphanChunkRestart {
+        /// Seed for the `Kill9` crash snapshots.
+        crash_seed: u64,
+        /// First key for the post-restart chunked commit.
+        start_key: i64,
+        /// Base value offset.
+        val_base: i64,
+    },
 }
 
 /// Options controlling a simulator sweep (`rizzdb-experiment sim`).
@@ -366,6 +428,17 @@ pub struct SeedStats {
     pub bit_rot_probes: usize,
     /// Bit-rot probes that detected corruption on open or scan.
     pub bit_rot_detected: usize,
+    /// Coverage mark: `IntraL0` compactions executed with chunked direct-L0 runs present.
+    pub intra_l0_with_chunked: usize,
+    /// Coverage mark: `Kill9` restarts with orphan `KIND_TXN_CHUNK` frames followed by post-restart
+    /// chunked commit (`txn_id` progression past orphan chunks).
+    pub orphan_chunk_txn_id_reused: usize,
+    /// Coverage mark: online backups verified concurrently with in-flight spilled chunked commits.
+    pub backup_concurrent_with_chunked: usize,
+    /// FK child-table and symmetric conflict operations verified.
+    pub fk_ops: usize,
+    /// DDL-interleaved chunked operations verified.
+    pub ddl_chunked_ops: usize,
     /// Whether the post-fault liveness phase succeeded.
     pub liveness_ok: bool,
 }
@@ -431,6 +504,12 @@ pub struct SimSweepReport {
     pub total_fault_errors: usize,
     /// Total bit-rot probes run.
     pub total_bit_rot_probes: usize,
+    /// Total `IntraL0` compactions executed with chunked direct-L0 runs present.
+    pub total_intra_l0_with_chunked: usize,
+    /// Total `Kill9` orphan-chunk restarts with post-restart chunked commits verified.
+    pub total_orphan_chunk_txn_id_reused: usize,
+    /// Total concurrent chunked+backup verification sequences completed.
+    pub total_backup_concurrent_with_chunked: usize,
     /// Wall-clock duration of the sweep.
     pub elapsed: Duration,
     /// First failure encountered, if any.
@@ -445,7 +524,7 @@ impl SimSweepReport {
         #[allow(clippy::cast_precision_loss)]
         let ops_per_sec = self.total_ops as f64 / secs;
         let mut s = format!(
-            "sim: seeds={} (first={}) total_ops={} ({:.0} ops/s) commits={} conflicts={} crashes={} backups={} fault_errors={} bit_rot_probes={} elapsed={:.2}s status={}\n",
+            "sim: seeds={} (first={}) total_ops={} ({:.0} ops/s) commits={} conflicts={} crashes={} backups={} fault_errors={} bit_rot_probes={} marks[intra_l0={} orphan_chunk={} backup_chunked={}] elapsed={:.2}s status={}\n",
             self.seeds,
             self.first_seed,
             self.total_ops,
@@ -456,6 +535,9 @@ impl SimSweepReport {
             self.total_backups_verified,
             self.total_fault_errors,
             self.total_bit_rot_probes,
+            self.total_intra_l0_with_chunked,
+            self.total_orphan_chunk_txn_id_reused,
+            self.total_backup_concurrent_with_chunked,
             secs,
             if self.failure.is_none() {
                 "PASS"
@@ -483,6 +565,9 @@ impl SimSweepReport {
             "total_backups_verified": self.total_backups_verified,
             "total_fault_errors": self.total_fault_errors,
             "total_bit_rot_probes": self.total_bit_rot_probes,
+            "total_intra_l0_with_chunked": self.total_intra_l0_with_chunked,
+            "total_orphan_chunk_txn_id_reused": self.total_orphan_chunk_txn_id_reused,
+            "total_backup_concurrent_with_chunked": self.total_backup_concurrent_with_chunked,
             "elapsed_ms": self.elapsed.as_millis(),
             "passed": self.failure.is_none(),
             "failure": self.failure.as_ref().map(SimFailure::render),
@@ -518,6 +603,49 @@ fn sim_table_def() -> TableDefInput {
             ColumnDef {
                 name: "meta".to_owned(),
                 data_type: DataType::Json,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn sim_child_table_def() -> TableDefInput {
+    TableDefInput {
+        name: "sim_children".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "cid".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "parent_k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "note".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn sim_ddl_table_def() -> TableDefInput {
+    TableDefInput {
+        name: "sim_ddl_scratch".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "payload".to_owned(),
+                data_type: DataType::Text,
                 nullable: false,
             },
         ],
@@ -561,8 +689,11 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
     let mut slot_ro = [false; MAX_SLOTS];
     let mut fault_active = false;
     let mut fault_ops_remaining = 0usize;
+    let mut saw_intra_l0 = false;
+    let mut saw_kill9_orphan = false;
+    let mut saw_backup_chunked = false;
 
-    // Scale heavy-op periods so both small smoke runs (500 ops) and long runs (100k ops)
+    // Scale heavy-op periods so both small smoke runs (400 ops) and long runs (100k ops)
     // exercise every subsystem without spending 99% of CPU on repeated full-DB crashes/backups.
     let heavy_divisor = (ops_len / 200).clamp(1, 250);
 
@@ -579,12 +710,45 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
             fault_ops_remaining -= 1;
         }
 
+        // Guarantee every run with >= 200 ops deterministically exercises the three structural
+        // coverage marks outside any active fault window.
+        if ops_len >= 200 && !fault_active {
+            if !saw_backup_chunked && step >= ops_len / 4 {
+                saw_backup_chunked = true;
+                ops.push(SimOp::ConcurrentBackupChunked {
+                    vfs_seed: rng.random(),
+                    start_key: rng.random_range(0..profile.key_space),
+                    count: rng.random_range(4..8u8),
+                    val_base: rng.random_range(1..10_000i64),
+                });
+                continue;
+            }
+            if !saw_intra_l0 && step >= ops_len / 2 {
+                saw_intra_l0 = true;
+                ops.push(SimOp::TriggerIntraL0 {
+                    val_base: rng.random_range(1..10_000i64),
+                });
+                continue;
+            }
+            if !saw_kill9_orphan && step >= (ops_len * 3) / 4 {
+                saw_kill9_orphan = true;
+                ops.push(SimOp::Kill9OrphanChunkRestart {
+                    crash_seed: rng.random(),
+                    start_key: rng.random_range(0..profile.key_space),
+                    val_base: rng.random_range(1..10_000i64),
+                });
+                slot_open = [false; MAX_SLOTS];
+                fault_active = false;
+                continue;
+            }
+        }
+
         let roll = rng.random_range(0..1000u32);
         let heavy_slot = (step + 1) % (40 * heavy_divisor) == 0;
         let medium_slot = (step + 1) % (15 * heavy_divisor) == 0;
 
         if heavy_slot {
-            let pick = rng.random_range(0..5u32);
+            let pick = rng.random_range(0..8u32);
             match pick {
                 0 => {
                     ops.push(SimOp::CrashRestart {
@@ -611,6 +775,34 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
                     });
                     continue;
                 }
+                4 if !fault_active => {
+                    saw_backup_chunked = true;
+                    ops.push(SimOp::ConcurrentBackupChunked {
+                        vfs_seed: rng.random(),
+                        start_key: rng.random_range(0..profile.key_space),
+                        count: rng.random_range(4..8u8),
+                        val_base: rng.random_range(1..10_000i64),
+                    });
+                    continue;
+                }
+                5 if !fault_active => {
+                    saw_kill9_orphan = true;
+                    ops.push(SimOp::Kill9OrphanChunkRestart {
+                        crash_seed: rng.random(),
+                        start_key: rng.random_range(0..profile.key_space),
+                        val_base: rng.random_range(1..10_000i64),
+                    });
+                    slot_open = [false; MAX_SLOTS];
+                    fault_active = false;
+                    continue;
+                }
+                6 if !fault_active => {
+                    saw_intra_l0 = true;
+                    ops.push(SimOp::TriggerIntraL0 {
+                        val_base: rng.random_range(1..10_000i64),
+                    });
+                    continue;
+                }
                 _ if profile.enable_faults && !fault_active => {
                     let kind = match rng.random_range(0..6u8) {
                         0 => SimFaultKind::WriteErrors,
@@ -633,23 +825,33 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
         }
 
         if medium_slot {
-            if rng.random_bool(0.55) {
-                ops.push(SimOp::CheckIndexes {
+            match rng.random_range(0..10u32) {
+                0..=2 => ops.push(SimOp::CheckIndexes {
                     probe_seed: rng.random(),
-                });
-            } else if profile.enable_chunked && rng.random_bool(0.5) {
-                let start_key = rng.random_range(0..profile.key_space);
-                let count = rng.random_range(4..9u8);
-                let val_base = rng.random_range(1..10_000i64);
-                ops.push(SimOp::ChunkedBatch {
-                    start_key,
-                    count,
-                    val_base,
-                });
-            } else {
-                ops.push(SimOp::Maintain {
+                }),
+                3..=4 if profile.enable_chunked => ops.push(SimOp::ChunkedBatch {
+                    start_key: rng.random_range(0..profile.key_space),
+                    count: rng.random_range(4..9u8),
+                    val_base: rng.random_range(1..10_000i64),
+                }),
+                5 => ops.push(SimOp::ChunkedDirtyMemtable {
+                    start_key: rng.random_range(0..profile.key_space),
+                    count: rng.random_range(4..8u8),
+                    val_base: rng.random_range(1..10_000i64),
+                }),
+                6 => ops.push(SimOp::DdlInterleavedChunked {
+                    start_key: rng.random_range(0..profile.key_space),
+                    count: rng.random_range(4..7u8),
+                    val_base: rng.random_range(1..10_000i64),
+                }),
+                7..=8 => ops.push(SimOp::FkChildOp {
+                    child_id: rng.random_range(0..16i64),
+                    parent_key: rng.random_range(0..profile.key_space),
+                    delete: rng.random_bool(0.35),
+                }),
+                _ => ops.push(SimOp::Maintain {
                     full: rng.random_bool(0.4),
-                });
+                }),
             }
             continue;
         }
@@ -818,6 +1020,9 @@ struct OpenSlot {
     /// True once a staged write inside this slot hit an injected `Error::Io` (which may poison
     /// a staged `.blb` file and cause `commit()` to reject cleanly after the fault window ends).
     io_fault_seen: bool,
+    /// Snapshot of `SimHarness::fk_child_commit_seq` when this slot began, so a concurrent
+    /// `FkChildOp` referencing a parent row is recognized as a legitimate commit-time FK conflict.
+    start_fk_child_commit_seq: u64,
 }
 
 struct SimHarness {
@@ -826,12 +1031,23 @@ struct SimHarness {
     clock: Arc<SimClock>,
     engine: Option<Arc<Engine>>,
     table: TableId,
+    child_table: TableId,
+    ddl_table: TableId,
     table_def: TableDef,
     model: Model,
     model_table: TableId,
     model_commits: usize,
     /// Authoritative committed state matching the last acknowledged commit.
     committed: BTreeMap<i64, Row>,
+    /// Authoritative committed child rows (`cid -> parent_k`) referencing `sim_items(k)`.
+    committed_children: BTreeMap<i64, i64>,
+    /// Incremented whenever `FkChildOp` commits a child reference (`assert_pk_exists`) against
+    /// `sim_items`, which adds a symmetric FK conflict guard in `ConflictTable`.
+    fk_child_commit_seq: u64,
+    /// Monotonic counter for DDL column names and scratch row IDs on `sim_ddl_scratch`.
+    ddl_seq: u32,
+    /// Whether the baseline L1 run for `TriggerIntraL0` has been seeded on `sim_ddl_scratch`.
+    intra_l0_seeded: bool,
     /// Candidate committed states from commits whose outcome was ambiguous due to injected faults.
     ambiguous_candidates: Vec<BTreeMap<i64, Row>>,
     slots: [Option<OpenSlot>; MAX_SLOTS],
@@ -852,6 +1068,23 @@ impl SimHarness {
         let (table, _) = engine
             .create_table(sim_table_def())
             .map_err(|e| format!("create_table failed: {e}"))?;
+        let child_constraints = TableConstraints {
+            foreign_keys: vec![ForeignKeyConstraint {
+                name: Some("fk_sim_children_parent".to_owned()),
+                columns: vec![ColumnId::new(1)],
+                parent_table: table,
+                parent_columns: vec![ColumnId::ZERO],
+                on_delete: ForeignKeyAction::Restrict,
+                on_update: ForeignKeyAction::Restrict,
+            }],
+            ..TableConstraints::default()
+        };
+        let (child_table, _) = engine
+            .create_table_with_options(sim_child_table_def(), None, child_constraints)
+            .map_err(|e| format!("create child table failed: {e}"))?;
+        let (ddl_table, _) = engine
+            .create_table(sim_ddl_table_def())
+            .map_err(|e| format!("create ddl scratch table failed: {e}"))?;
         if profile.enable_ordered {
             engine
                 .create_ordered_index("ix_sim_cat_ord", table, vec![ColumnId::new(2)], false)
@@ -883,11 +1116,17 @@ impl SimHarness {
             clock,
             engine: Some(engine),
             table,
+            child_table,
+            ddl_table,
             table_def,
             model,
             model_table,
             model_commits: 0,
             committed: BTreeMap::new(),
+            committed_children: BTreeMap::new(),
+            fk_child_commit_seq: 0,
+            ddl_seq: 0,
+            intra_l0_seeded: false,
             ambiguous_candidates: Vec::new(),
             slots: [None, None, None],
             faults_enabled: false,
@@ -921,8 +1160,39 @@ impl SimHarness {
         }
     }
 
+    fn scan_children_and_verify_fk(
+        engine: &Engine,
+        child_table: TableId,
+        parents: &BTreeMap<i64, Row>,
+        context: &str,
+    ) -> Result<BTreeMap<i64, i64>, String> {
+        let rows = engine
+            .begin_read_only()
+            .scan(child_table)
+            .map_err(|e| format!("{context}: scan sim_children failed: {e}"))?;
+        let mut children = BTreeMap::new();
+        for (_, row) in rows {
+            let Some(Value::Int64(cid)) = row.get(ColumnId::ZERO) else {
+                return Err(format!("{context}: non-i64 child cid"));
+            };
+            let Some(Value::Int64(parent_k)) = row.get(ColumnId::new(1)) else {
+                return Err(format!("{context}: non-i64 child parent_k"));
+            };
+            if !parents.contains_key(parent_k) {
+                return Err(format!(
+                    "{context}: FK violation in recovered state: child {cid} references missing parent {parent_k}"
+                ));
+            }
+            children.insert(*cid, *parent_k);
+        }
+        Ok(children)
+    }
+
     fn recover_from_vfs(&mut self, next_vfs: SimVfs, crashed: bool) -> Result<(), String> {
         self.drop_all_slots();
+        if crashed && let Some(eng) = &self.engine {
+            eng.abort_without_shutdown();
+        }
         self.engine = None;
 
         next_vfs.clear_faults();
@@ -953,6 +1223,18 @@ impl SimHarness {
                 self.ambiguous_candidates.len()
             ));
         }
+
+        // Verify every child row still references an existing parent in `sim_items` after recovery.
+        self.committed_children = Self::scan_children_and_verify_fk(
+            &reopened,
+            self.child_table,
+            &recovered_map,
+            if crashed {
+                "crash recovery"
+            } else {
+                "clean reopen"
+            },
+        )?;
 
         // Verify all secondary indexes agree with full table scan after recovery.
         let _ = check_engine_indexes_vs_scan(&reopened, self.stats.seed ^ 0x1D3C);
@@ -1099,6 +1381,7 @@ impl SimHarness {
                     staged: BTreeMap::new(),
                     clock_advanced: self.slow_io_active,
                     io_fault_seen: false,
+                    start_fk_child_commit_seq: self.fk_child_commit_seq,
                 });
             }
             SimOp::BeginRo { slot } => {
@@ -1119,6 +1402,7 @@ impl SimHarness {
                     staged: BTreeMap::new(),
                     clock_advanced: self.slow_io_active,
                     io_fault_seen: false,
+                    start_fk_child_commit_seq: self.fk_child_commit_seq,
                 });
             }
             SimOp::Put {
@@ -1214,7 +1498,7 @@ impl SimHarness {
                 let Some(open) = self.slots[idx].as_mut() else {
                     return Ok(());
                 };
-                if open.read_only {
+                if open.read_only || self.committed_children.values().any(|&pk| pk == key) {
                     return Ok(());
                 }
                 let eng_found = match open.eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
@@ -1261,6 +1545,11 @@ impl SimHarness {
                             } else {
                                 open.staged.remove(&key);
                             }
+                        }
+                        Err(Error::ForeignKeyViolation { .. })
+                            if self.committed_children.values().any(|&pk| pk == key) =>
+                        {
+                            self.stats.conflicts += 1;
                         }
                         Err(Error::WriteConflict { .. } | Error::LockNotAvailable { .. })
                             if has_concurrency =>
@@ -1401,8 +1690,9 @@ impl SimHarness {
                         self.maybe_compact_model();
                     }
                     Err(Error::WriteConflict { .. }) => {
-                        let concurrent_commit_occurred =
-                            open.mod_tx.snapshot().read_ts < self.model.visible_ts();
+                        let concurrent_commit_occurred = open.mod_tx.snapshot().read_ts
+                            < self.model.visible_ts()
+                            || self.fk_child_commit_seq > open.start_fk_child_commit_seq;
                         self.model.abort(open.mod_tx);
                         if !concurrent_commit_occurred {
                             return Err(
@@ -1410,6 +1700,14 @@ impl SimHarness {
                                     .to_owned(),
                             );
                         }
+                        self.stats.conflicts += 1;
+                    }
+                    Err(Error::ForeignKeyViolation { .. })
+                        if staged.iter().any(|(k, v)| {
+                            v.is_none() && self.committed_children.values().any(|pk| pk == k)
+                        }) =>
+                    {
+                        self.model.abort(open.mod_tx);
                         self.stats.conflicts += 1;
                     }
                     Err(Error::SnapshotTooOld { .. }) if clock_advanced => {
@@ -1447,110 +1745,7 @@ impl SimHarness {
                 count,
                 val_base,
             } => {
-                let mut eng_tx = match self.engine().session().begin() {
-                    Ok(tx) => tx,
-                    Err(e) => return self.handle_fault_or_fail(&e, "chunked begin"),
-                };
-                let mut mod_tx = self.model.begin();
-                let mut staged = BTreeMap::new();
-                let mut faulted = false;
-                for offset in 0..i64::from(count) {
-                    let key = (start_key + offset).rem_euclid(self.profile.key_space);
-                    let row = make_row(key, val_base + offset, key % 8, true);
-                    let eng_found = match eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            self.handle_fault_or_fail(&e, "chunked lookup")?;
-                            faulted = true;
-                            break;
-                        }
-                    };
-                    let mod_found = mod_tx
-                        .get_by_pk(&self.model, self.model_table, &[Value::Int64(key)])
-                        .map_err(|e| format!("model chunked lookup failed: {e}"))?;
-                    match (eng_found, mod_found) {
-                        (Some((erid, _)), Some((mrid, _))) => {
-                            match eng_tx.lock_row(
-                                self.table,
-                                erid,
-                                LockMode::Exclusive,
-                                LockWait::NoWait,
-                            ) {
-                                Ok(_) => {}
-                                Err(
-                                    Error::LockNotAvailable { .. } | Error::WriteConflict { .. },
-                                ) => {
-                                    self.stats.conflicts += 1;
-                                    faulted = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    self.handle_fault_or_fail(&e, "chunked lock_row")?;
-                                    faulted = true;
-                                    break;
-                                }
-                            }
-                            if let Err(e) = eng_tx.update(self.table, erid, row.clone()) {
-                                self.handle_fault_or_fail(&e, "chunked update")?;
-                                faulted = true;
-                                break;
-                            }
-                            mod_tx
-                                .update(&self.model, self.model_table, mrid, row.clone())
-                                .map_err(|e| format!("model chunked update failed: {e}"))?;
-                            staged.insert(key, Some(row));
-                        }
-                        (None, None) => {
-                            if let Err(e) = eng_tx.insert(self.table, row.clone()) {
-                                self.handle_fault_or_fail(&e, "chunked insert")?;
-                                faulted = true;
-                                break;
-                            }
-                            mod_tx
-                                .insert(&mut self.model, self.model_table, row.clone())
-                                .map_err(|e| format!("model chunked insert failed: {e}"))?;
-                            staged.insert(key, Some(row));
-                        }
-                        _ => {
-                            return Err(format!("chunked pre-read mismatch on key {key}"));
-                        }
-                    }
-                }
-                if faulted {
-                    eng_tx.abort();
-                    self.model.abort(mod_tx);
-                    return Ok(());
-                }
-                match eng_tx.commit() {
-                    Ok(ts) => {
-                        self.model
-                            .commit(mod_tx)
-                            .map_err(|e| format!("model chunked commit diverged: {e:?}"))?;
-                        if ts.is_some() {
-                            for (k, v) in staged {
-                                if let Some(r) = v {
-                                    self.committed.insert(k, r);
-                                }
-                            }
-                            self.stats.commits += 1;
-                            self.stats.chunked_commits += 1;
-                            self.model_commits += 1;
-                        }
-                        self.maybe_compact_model();
-                    }
-                    Err(e)
-                        if is_fault_error(&e)
-                            && (self.faults_enabled || self.engine().poisoned()) =>
-                    {
-                        self.stats.fault_errors += 1;
-                        self.model.abort(mod_tx);
-                        self.record_ambiguous_state(&staged);
-                    }
-                    Err(e) => {
-                        self.model.abort(mod_tx);
-                        return Err(format!("chunked commit failed unexpectedly: {e:?}"));
-                    }
-                }
+                self.run_chunked_batch(start_key, count, val_base)?;
             }
             SimOp::CheckIndexes { probe_seed } => {
                 if self.faults_enabled || self.engine().poisoned() {
@@ -1593,6 +1788,12 @@ impl SimHarness {
                         expected.len()
                     ));
                 }
+                let _ = Self::scan_children_and_verify_fk(
+                    &backup_eng,
+                    self.child_table,
+                    &got,
+                    "backup verify",
+                )?;
                 let _ = check_engine_indexes_vs_scan(&backup_eng, vfs_seed);
                 self.stats.backups_verified += 1;
             }
@@ -1608,7 +1809,13 @@ impl SimHarness {
                 }
             }
             SimOp::CrashRestart { crash_seed } => {
-                let crashed = self.vfs.crash(crash_seed);
+                let mode = match crash_seed % 4 {
+                    0 => CrashMode::Kill9,
+                    1 => CrashMode::PowerLossDropUnsynced,
+                    2 => CrashMode::PowerLossTornPrefix,
+                    _ => CrashMode::PowerLossSparseSectors,
+                };
+                let crashed = self.vfs.crash_with(crash_seed, mode);
                 self.recover_from_vfs(crashed, true)?;
                 self.stats.crash_restarts += 1;
             }
@@ -1713,8 +1920,677 @@ impl SimHarness {
                 }
                 self.mark_slots_clock_advanced();
             }
+            SimOp::FkChildOp {
+                child_id,
+                parent_key,
+                delete,
+            } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                if delete {
+                    if self.committed_children.contains_key(&child_id) {
+                        let mut tx = self.engine().begin();
+                        if let Ok(Some((rid, _))) =
+                            tx.get_by_pk(self.child_table, &[Value::Int64(child_id)])
+                        {
+                            tx.delete(self.child_table, rid)
+                                .map_err(|e| format!("fk child delete failed: {e}"))?;
+                            tx.commit()
+                                .map_err(|e| format!("fk child delete commit failed: {e}"))?;
+                            self.committed_children.remove(&child_id);
+                            self.stats.fk_ops += 1;
+                        } else {
+                            tx.abort();
+                        }
+                    }
+                    return Ok(());
+                }
+
+                // 1. Negative check: missing parent key MUST return `assert_pk_exists == false`.
+                let missing_parent = self.profile.key_space + 999;
+                {
+                    let mut neg = self.engine().begin();
+                    let exists = neg
+                        .assert_pk_exists(self.table, &[Value::Int64(missing_parent)])
+                        .map_err(|e| format!("fk assert_pk_exists failed: {e}"))?;
+                    neg.abort();
+                    if exists {
+                        return Err(format!(
+                            "assert_pk_exists falsely returned true for missing parent {missing_parent}"
+                        ));
+                    }
+                }
+
+                // 2. Pick a live committed parent key to reference.
+                let live_parent = if self.committed.contains_key(&parent_key) {
+                    Some(parent_key)
+                } else {
+                    self.committed.keys().next().copied()
+                };
+                let Some(pk) = live_parent else {
+                    return Ok(());
+                };
+
+                // 3. Upsert child row referencing `pk` using `assert_pk_exists`.
+                let mut tx = self.engine().begin();
+                if !tx
+                    .assert_pk_exists(self.table, &[Value::Int64(pk)])
+                    .map_err(|e| format!("fk assert_pk_exists(live) failed: {e}"))?
+                {
+                    tx.abort();
+                    return Err(format!(
+                        "assert_pk_exists returned false for committed parent {pk}"
+                    ));
+                }
+                let child_row = Row::new(vec![
+                    Value::Int64(child_id),
+                    Value::Int64(pk),
+                    Value::text(&format!("child-{child_id}->parent-{pk}")),
+                ]);
+                match tx
+                    .get_by_pk(self.child_table, &[Value::Int64(child_id)])
+                    .map_err(|e| format!("fk child lookup failed: {e}"))?
+                {
+                    Some((rid, _)) => {
+                        tx.update(self.child_table, rid, child_row)
+                            .map_err(|e| format!("fk child update failed: {e}"))?;
+                    }
+                    None => {
+                        tx.insert(self.child_table, child_row)
+                            .map_err(|e| format!("fk child insert failed: {e}"))?;
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| format!("fk child upsert commit failed: {e}"))?;
+                self.committed_children.insert(child_id, pk);
+                self.fk_child_commit_seq += 1;
+
+                // 4. Symmetric concurrent FK conflict: `tx_del` begins before `tx_child` inserts
+                //    a probe child referencing `pk`; once `tx_child` commits with
+                //    `assert_pk_exists`, `tx_del` MUST fail with `WriteConflict` (or
+                //    `LockNotAvailable` if an open slot holds `pk`).
+                let probe_cid = child_id + 10_000;
+                let mut tx_del = self.engine().begin();
+                if let Some((parent_rid, _)) = tx_del
+                    .get_by_pk(self.table, &[Value::Int64(pk)])
+                    .map_err(|e| format!("fk parent lookup failed: {e}"))?
+                {
+                    let mut tx_child = self.engine().begin();
+                    let ok_parent = tx_child
+                        .assert_pk_exists(self.table, &[Value::Int64(pk)])
+                        .map_err(|e| format!("fk probe assert_pk_exists failed: {e}"))?;
+                    if !ok_parent {
+                        tx_child.abort();
+                        tx_del.abort();
+                        return Err(format!("fk probe missing committed parent {pk}"));
+                    }
+                    tx_child
+                        .insert(
+                            self.child_table,
+                            Row::new(vec![
+                                Value::Int64(probe_cid),
+                                Value::Int64(pk),
+                                Value::text("fk-probe"),
+                            ]),
+                        )
+                        .map_err(|e| format!("fk probe insert failed: {e}"))?;
+                    tx_child
+                        .commit()
+                        .map_err(|e| format!("fk probe commit failed: {e}"))?;
+
+                    let del_res = tx_del
+                        .lock_row(
+                            self.table,
+                            parent_rid,
+                            LockMode::Exclusive,
+                            LockWait::NoWait,
+                        )
+                        .and_then(|_| tx_del.delete(self.table, parent_rid))
+                        .and_then(|()| tx_del.commit().map(|_| ()));
+                    match del_res {
+                        Err(Error::WriteConflict { .. } | Error::LockNotAvailable { .. }) => {}
+                        other => {
+                            return Err(format!(
+                                "symmetric FK conflict violated: parent {pk} delete returned {other:?} after concurrent child insert"
+                            ));
+                        }
+                    }
+
+                    // Clean up the probe child row.
+                    let mut clean = self.engine().begin();
+                    if let Some((rid, _)) = clean
+                        .get_by_pk(self.child_table, &[Value::Int64(probe_cid)])
+                        .map_err(|e| format!("fk probe cleanup lookup failed: {e}"))?
+                    {
+                        clean
+                            .delete(self.child_table, rid)
+                            .map_err(|e| format!("fk probe cleanup delete failed: {e}"))?;
+                        clean
+                            .commit()
+                            .map_err(|e| format!("fk probe cleanup commit failed: {e}"))?;
+                    }
+                } else {
+                    tx_del.abort();
+                }
+                self.stats.fk_ops += 1;
+            }
+            SimOp::ChunkedDirtyMemtable {
+                start_key,
+                count,
+                val_base,
+            } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                let batch_n = i64::from(count.max(4));
+                let dirty_key = (start_key + batch_n + 1).rem_euclid(self.profile.key_space);
+                // 1. Dirty the memtable with a small regular commit (no flush).
+                let mut d_tx = self
+                    .engine()
+                    .session()
+                    .begin()
+                    .map_err(|e| format!("{e}"))?;
+                let mut d_mod = self.model.begin();
+                let d_row = make_row(dirty_key, val_base, dirty_key % 8, false);
+                let eng_found = d_tx
+                    .get_by_pk(self.table, &[Value::Int64(dirty_key)])
+                    .map_err(|e| format!("dirty pre-read failed: {e}"))?;
+                let mod_found = d_mod
+                    .get_by_pk(&self.model, self.model_table, &[Value::Int64(dirty_key)])
+                    .map_err(|e| format!("model dirty pre-read failed: {e}"))?;
+                let mut d_ok = true;
+                match (eng_found, mod_found) {
+                    (Some((erid, _)), Some((mrid, _))) => {
+                        if d_tx
+                            .lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait)
+                            .is_ok()
+                        {
+                            d_tx.update(self.table, erid, d_row.clone())
+                                .map_err(|e| format!("dirty update failed: {e}"))?;
+                            d_mod
+                                .update(&self.model, self.model_table, mrid, d_row.clone())
+                                .map_err(|e| format!("model dirty update failed: {e}"))?;
+                        } else {
+                            d_ok = false;
+                        }
+                    }
+                    (None, None) => {
+                        d_tx.insert(self.table, d_row.clone())
+                            .map_err(|e| format!("dirty insert failed: {e}"))?;
+                        d_mod
+                            .insert(&mut self.model, self.model_table, d_row.clone())
+                            .map_err(|e| format!("model dirty insert failed: {e}"))?;
+                    }
+                    _ => return Err(format!("dirty memtable pre-read mismatch on {dirty_key}")),
+                }
+                if d_ok && d_tx.commit().is_ok() {
+                    self.model
+                        .commit(d_mod)
+                        .map_err(|e| format!("model dirty commit failed: {e:?}"))?;
+                    self.committed.insert(dirty_key, d_row);
+                    self.stats.commits += 1;
+                    self.model_commits += 1;
+                } else {
+                    self.model.abort(d_mod);
+                }
+
+                // 2. Immediately run a spilled chunked direct-L0 commit over the dirty memtable.
+                // Each blob-offloaded row estimates ~97 B in `WriteSet`, so >= 16 rows (> 1.5 KiB)
+                // guarantees spilling `KIND_TXN_CHUNK` across all `write_set_spill_bytes` (<= 1024).
+                self.run_chunked_batch(start_key, count.max(16), val_base + 100)?;
+            }
+            SimOp::DdlInterleavedChunked {
+                start_key,
+                count,
+                val_base,
+            } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                self.ddl_seq += 1;
+                let seq = self.ddl_seq;
+                let col_a = format!("extra_{seq}");
+                let col_b = format!("extra_{seq}_r");
+                let (col_id, _) = self
+                    .engine()
+                    .add_column(
+                        self.ddl_table,
+                        ColumnDef {
+                            name: col_a,
+                            data_type: DataType::Text,
+                            nullable: true,
+                        },
+                        Value::Null,
+                    )
+                    .map_err(|e| format!("ddl add_column failed: {e}"))?;
+                let td = self
+                    .engine()
+                    .begin_read_only()
+                    .table_def(self.ddl_table)
+                    .map_err(|e| format!("ddl table_def failed: {e}"))?;
+                let mut tx = self.engine().begin();
+                for i in 0..16i64 {
+                    let id = i64::from(seq) * 20 + i;
+                    let mut vals = vec![Value::Null; td.columns.len()];
+                    vals[0] = Value::Int64(id);
+                    vals[1] = Value::text(&format!("ddl-chunk-{id}-{}", "d".repeat(260)));
+                    vals[col_id.index()] = Value::text(&format!("v-{seq}-{i}"));
+                    tx.insert(self.ddl_table, Row::new(vals))
+                        .map_err(|e| format!("ddl chunk insert failed: {e}"))?;
+                }
+                tx.commit()
+                    .map_err(|e| format!("ddl chunk commit failed: {e}"))?;
+
+                // Interleave a chunked batch on `sim_items`, then rename & drop the scratch column.
+                self.run_chunked_batch(start_key, count.max(16), val_base)?;
+                self.engine()
+                    .rename_column(self.ddl_table, col_id, &col_b)
+                    .map_err(|e| format!("ddl rename_column failed: {e}"))?;
+                self.engine()
+                    .drop_column(self.ddl_table, col_id)
+                    .map_err(|e| format!("ddl drop_column failed: {e}"))?;
+                let _ = self
+                    .engine()
+                    .begin_read_only()
+                    .scan(self.ddl_table)
+                    .map_err(|e| format!("ddl post-drop scan failed: {e}"))?;
+                self.stats.ddl_chunked_ops += 1;
+            }
+            SimOp::ConcurrentBackupChunked {
+                vfs_seed,
+                start_key,
+                count,
+                val_base,
+            } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                let pre_committed = self.committed.clone();
+                let mut eng_tx = self
+                    .engine()
+                    .session()
+                    .begin()
+                    .map_err(|e| format!("backup-chunked begin failed: {e}"))?;
+                let mut mod_tx = self.model.begin();
+                let mut staged = BTreeMap::new();
+                let mut spilled_rows = 0usize;
+                for offset in 0..i64::from(count.max(5)) {
+                    let key = (start_key + offset).rem_euclid(self.profile.key_space);
+                    let row = make_row(key, val_base + offset, key % 8, true);
+                    let eng_found = eng_tx
+                        .get_by_pk(self.table, &[Value::Int64(key)])
+                        .map_err(|e| format!("backup-chunked lookup failed: {e}"))?;
+                    let mod_found = mod_tx
+                        .get_by_pk(&self.model, self.model_table, &[Value::Int64(key)])
+                        .map_err(|e| format!("model backup-chunked lookup failed: {e}"))?;
+                    match (eng_found, mod_found) {
+                        (Some((erid, _)), Some((mrid, _))) => {
+                            if eng_tx
+                                .lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait)
+                                .is_ok()
+                            {
+                                eng_tx
+                                    .update(self.table, erid, row.clone())
+                                    .map_err(|e| format!("backup-chunked update failed: {e}"))?;
+                                mod_tx
+                                    .update(&self.model, self.model_table, mrid, row.clone())
+                                    .map_err(|e| {
+                                        format!("model backup-chunked update failed: {e}")
+                                    })?;
+                                staged.insert(key, row);
+                                spilled_rows += 1;
+                            }
+                        }
+                        (None, None) => {
+                            eng_tx
+                                .insert(self.table, row.clone())
+                                .map_err(|e| format!("backup-chunked insert failed: {e}"))?;
+                            mod_tx
+                                .insert(&mut self.model, self.model_table, row.clone())
+                                .map_err(|e| format!("model backup-chunked insert failed: {e}"))?;
+                            staged.insert(key, row);
+                            spilled_rows += 1;
+                        }
+                        _ => return Err(format!("backup-chunked pre-read mismatch on key {key}")),
+                    }
+                }
+                // Guarantee the in-flight txn exceeds `write_set_spill_bytes` even if open slots
+                // locked some keys in `sim_items`, by spilling extra rows to `sim_ddl_scratch`.
+                if spilled_rows < 24 {
+                    let td = self
+                        .engine()
+                        .begin_read_only()
+                        .table_def(self.ddl_table)
+                        .map_err(|e| format!("backup-chunked ddl table_def failed: {e}"))?;
+                    self.ddl_seq += 1;
+                    let base = i64::from(self.ddl_seq) * 100 + 500_000;
+                    for i in 0..24i64 {
+                        let mut vals = vec![Value::Null; td.columns.len()];
+                        vals[0] = Value::Int64(base + i);
+                        vals[1] = Value::text(&format!("bk-spill-{i}-{}", "b".repeat(260)));
+                        eng_tx
+                            .insert(self.ddl_table, Row::new(vals))
+                            .map_err(|e| format!("backup-chunked ddl spill insert failed: {e}"))?;
+                    }
+                }
+
+                // 1. Take backup #1 while `eng_tx` has uncommitted spilled `KIND_TXN_CHUNK` frames
+                //    in the active WAL segment (backup seals the WAL across the in-flight chunks!).
+                let dest1 = Arc::new(SimVfs::new(vfs_seed));
+                self.engine()
+                    .backup(dest1.clone(), BackupOptions {})
+                    .map_err(|e| format!("concurrent backup #1 failed: {e}"))?;
+
+                // 2. Commit `eng_tx` (its `KIND_TXN_COMMIT` lands in the post-seal WAL segment).
+                eng_tx
+                    .commit()
+                    .map_err(|e| format!("backup-chunked commit failed: {e}"))?;
+                self.model
+                    .commit(mod_tx)
+                    .map_err(|e| format!("model backup-chunked commit failed: {e:?}"))?;
+                for (k, r) in staged {
+                    self.committed.insert(k, r);
+                }
+                let post_committed = self.committed.clone();
+                self.stats.commits += 1;
+                self.stats.chunked_commits += 1;
+                self.model_commits += 1;
+
+                // 3. Take backup #2 immediately after the cross-segment chunked commit.
+                let dest2 = Arc::new(SimVfs::new(vfs_seed ^ 0x5555_AAAA));
+                self.engine()
+                    .backup(dest2.clone(), BackupOptions {})
+                    .map_err(|e| format!("concurrent backup #2 failed: {e}"))?;
+
+                for (label, dest, expected) in [
+                    ("concurrent-backup-pre", dest1, &pre_committed),
+                    ("concurrent-backup-post", dest2, &post_committed),
+                ] {
+                    let b_eng =
+                        Engine::open(dest, self.profile.engine_config(Arc::clone(&self.clock)))
+                            .map_err(|e| format!("{label} open failed: {e}"))?;
+                    let got = scan_map(&b_eng, self.table)
+                        .map_err(|e| format!("{label} scan failed: {e}"))?;
+                    if got != *expected {
+                        return Err(format!(
+                            "{label} mismatch: got {} rows != expected {}",
+                            got.len(),
+                            expected.len()
+                        ));
+                    }
+                    let _ =
+                        Self::scan_children_and_verify_fk(&b_eng, self.child_table, &got, label)?;
+                    let vr = b_eng
+                        .verify(VerifyOptions::default())
+                        .map_err(|e| format!("{label} verify error: {e}"))?;
+                    if !vr.is_ok() {
+                        return Err(format!("{label} verify findings: {:?}", vr.findings));
+                    }
+                    let _ = check_engine_indexes_vs_scan(&b_eng, vfs_seed);
+                }
+                self.stats.backups_verified += 2;
+                self.stats.backup_concurrent_with_chunked += 1;
+                self.maybe_compact_model();
+            }
+            SimOp::TriggerIntraL0 { val_base } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                let td = self
+                    .engine()
+                    .begin_read_only()
+                    .table_def(self.ddl_table)
+                    .map_err(|e| format!("intra-l0 table_def failed: {e}"))?;
+                // Seed an incompressible ~40 KiB L1 run on `sim_ddl_scratch` (inline strings below
+                // `inline_value_threshold`), then publish tiny blob-ref chunked L0 runs (~1.5 KiB
+                // each in `.run`) so `b0 * l0_overlap_ratio < overlap` triggers `IntraL0` on both
+                // Row and Column storage.
+                if !self.intra_l0_seeded {
+                    let mut tx = self.engine().begin();
+                    let mut lcg = 0x5EED_1010_u64;
+                    let inline_len = self
+                        .profile
+                        .inline_value_threshold
+                        .saturating_sub(4)
+                        .clamp(36, 44);
+                    for i in 0..900i64 {
+                        let mut s = String::with_capacity(inline_len);
+                        for _ in 0..inline_len {
+                            lcg = lcg
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let ch = b"abcdefghijklmnopqrstuvwxyz0123456789"
+                                [((lcg >> 33) as usize) % 36];
+                            s.push(ch as char);
+                        }
+                        let mut vals = vec![Value::Null; td.columns.len()];
+                        vals[0] = Value::Int64(1_000_000 + i);
+                        vals[1] = Value::text(&s);
+                        tx.insert(self.ddl_table, Row::new(vals))
+                            .map_err(|e| format!("intra-l0 seed insert failed: {e}"))?;
+                    }
+                    tx.commit()
+                        .map_err(|e| format!("intra-l0 seed commit failed: {e}"))?;
+                    let _ = self.engine().lsm_freeze(self.ddl_table);
+                    let _ = self.engine().lsm_flush(self.ddl_table);
+                    for _ in 0..4 {
+                        if !self.engine().lsm_compact(self.ddl_table).unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    self.intra_l0_seeded = true;
+                }
+
+                let before_intra = self.engine().lsm_stats().compactions_by_kind[4];
+                // Publish 3 small spilled chunked direct-L0 runs overlapping L1 keys. Each round
+                // writes 24 blob-offloaded rows so `WriteSet` strictly exceeds
+                // `write_set_spill_bytes` (<= 1024 B) while each published `.run` holds only tiny
+                // `BlobRef`s (~1.5 KiB << ~40 KiB L1 run).
+                let blob_pad = "c".repeat(self.profile.inline_value_threshold + 64);
+                for round in 0..3i64 {
+                    let mut tx = self.engine().begin();
+                    for j in 0..24i64 {
+                        let key = 1_000_000 + round * 24 + j;
+                        let mut vals = vec![Value::Null; td.columns.len()];
+                        vals[0] = Value::Int64(key);
+                        vals[1] = Value::text(&format!("l0-{val_base}-{round}-{j}-{blob_pad}"));
+                        match tx
+                            .get_by_pk(self.ddl_table, &[Value::Int64(key)])
+                            .map_err(|e| format!("intra-l0 lookup failed: {e}"))?
+                        {
+                            Some((rid, _)) => tx
+                                .update(self.ddl_table, rid, Row::new(vals))
+                                .map_err(|e| format!("intra-l0 update failed: {e}"))?,
+                            None => {
+                                tx.insert(self.ddl_table, Row::new(vals))
+                                    .map_err(|e| format!("intra-l0 insert failed: {e}"))?;
+                            }
+                        }
+                    }
+                    tx.commit()
+                        .map_err(|e| format!("intra-l0 chunk commit failed: {e}"))?;
+                    self.stats.chunked_commits += 1;
+                }
+                for _ in 0..4 {
+                    if !self.engine().lsm_compact(self.ddl_table).unwrap_or(false) {
+                        break;
+                    }
+                }
+                let after_intra = self.engine().lsm_stats().compactions_by_kind[4];
+                if after_intra > before_intra {
+                    self.stats.intra_l0_with_chunked += (after_intra - before_intra) as usize;
+                }
+            }
+            SimOp::Kill9OrphanChunkRestart {
+                crash_seed,
+                start_key,
+                val_base,
+            } => {
+                if self.faults_enabled || self.engine().poisoned() {
+                    return Ok(());
+                }
+                // 1. Spill uncommitted `KIND_TXN_CHUNK` frames into the active WAL segment on
+                //    `sim_ddl_scratch` (28 rows guaranteed > `write_set_spill_bytes`) and take a
+                //    `CrashMode::Kill9` snapshot while `orphan_tx` is still live (zero
+                //    `KIND_TXN_ABORT`, zero `KIND_TXN_COMMIT`).
+                let td = self
+                    .engine()
+                    .begin_read_only()
+                    .table_def(self.ddl_table)
+                    .map_err(|e| format!("kill9-orphan table_def failed: {e}"))?;
+                self.ddl_seq += 1;
+                let base_id = i64::from(self.ddl_seq) * 100 + 2_000_000;
+                let mut orphan_tx = self
+                    .engine()
+                    .session()
+                    .begin()
+                    .map_err(|e| format!("{e}"))?;
+                for i in 0..28i64 {
+                    let mut vals = vec![Value::Null; td.columns.len()];
+                    vals[0] = Value::Int64(base_id + i);
+                    vals[1] = Value::text(&format!("orphan-chunk-{i}-{}", "o".repeat(260)));
+                    orphan_tx
+                        .insert(self.ddl_table, Row::new(vals))
+                        .map_err(|e| format!("kill9-orphan insert failed: {e}"))?;
+                }
+                let crashed1 = self.vfs.crash_with(crash_seed, CrashMode::Kill9);
+                orphan_tx.abort();
+                self.recover_from_vfs(crashed1, true)?;
+                self.stats.crash_restarts += 1;
+
+                // Confirm none of the orphan chunk rows became visible after recovery.
+                if self
+                    .engine()
+                    .begin_read_only()
+                    .get_by_pk(self.ddl_table, &[Value::Int64(base_id)])
+                    .map_err(|e| format!("kill9-orphan post-recovery check failed: {e}"))?
+                    .is_some()
+                {
+                    return Err(format!(
+                        "orphan chunk row {base_id} leaked into visibility after Kill9 recovery"
+                    ));
+                }
+
+                // 2. Immediately issue a spilled chunked commit on `sim_items` after recovery to
+                //    exercise monotonic `txn_id` progression past recovered orphan chunks.
+                //    16 blob-offloaded rows (~1.55 KiB) guarantees spilling across all profiles.
+                self.run_chunked_batch(start_key, 16, val_base)?;
+
+                // 3. Crash via `Kill9` a second time and verify the post-restart chunked commit
+                //    survives cleanly with zero orphan-chunk collision.
+                let crashed2 = self
+                    .vfs
+                    .crash_with(crash_seed ^ 0x9999_5555, CrashMode::Kill9);
+                self.recover_from_vfs(crashed2, true)?;
+                self.stats.crash_restarts += 1;
+                self.stats.orphan_chunk_txn_id_reused += 1;
+            }
         }
 
+        Ok(())
+    }
+
+    fn run_chunked_batch(
+        &mut self,
+        start_key: i64,
+        count: u8,
+        val_base: i64,
+    ) -> Result<(), String> {
+        let mut eng_tx = match self.engine().session().begin() {
+            Ok(tx) => tx,
+            Err(e) => return self.handle_fault_or_fail(&e, "chunked begin"),
+        };
+        let mut mod_tx = self.model.begin();
+        let mut staged = BTreeMap::new();
+        let mut faulted = false;
+        for offset in 0..i64::from(count) {
+            let key = (start_key + offset).rem_euclid(self.profile.key_space);
+            let row = make_row(key, val_base + offset, key % 8, true);
+            let eng_found = match eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.handle_fault_or_fail(&e, "chunked lookup")?;
+                    faulted = true;
+                    break;
+                }
+            };
+            let mod_found = mod_tx
+                .get_by_pk(&self.model, self.model_table, &[Value::Int64(key)])
+                .map_err(|e| format!("model chunked lookup failed: {e}"))?;
+            match (eng_found, mod_found) {
+                (Some((erid, _)), Some((mrid, _))) => {
+                    match eng_tx.lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait) {
+                        Ok(_) => {}
+                        Err(Error::LockNotAvailable { .. } | Error::WriteConflict { .. }) => {
+                            self.stats.conflicts += 1;
+                            faulted = true;
+                            break;
+                        }
+                        Err(e) => {
+                            self.handle_fault_or_fail(&e, "chunked lock_row")?;
+                            faulted = true;
+                            break;
+                        }
+                    }
+                    if let Err(e) = eng_tx.update(self.table, erid, row.clone()) {
+                        self.handle_fault_or_fail(&e, "chunked update")?;
+                        faulted = true;
+                        break;
+                    }
+                    mod_tx
+                        .update(&self.model, self.model_table, mrid, row.clone())
+                        .map_err(|e| format!("model chunked update failed: {e}"))?;
+                    staged.insert(key, Some(row));
+                }
+                (None, None) => {
+                    if let Err(e) = eng_tx.insert(self.table, row.clone()) {
+                        self.handle_fault_or_fail(&e, "chunked insert")?;
+                        faulted = true;
+                        break;
+                    }
+                    mod_tx
+                        .insert(&mut self.model, self.model_table, row.clone())
+                        .map_err(|e| format!("model chunked insert failed: {e}"))?;
+                    staged.insert(key, Some(row));
+                }
+                _ => {
+                    return Err(format!("chunked pre-read mismatch on key {key}"));
+                }
+            }
+        }
+        if faulted {
+            eng_tx.abort();
+            self.model.abort(mod_tx);
+            return Ok(());
+        }
+        match eng_tx.commit() {
+            Ok(ts) => {
+                self.model
+                    .commit(mod_tx)
+                    .map_err(|e| format!("model chunked commit diverged: {e:?}"))?;
+                if ts.is_some() {
+                    for (k, v) in staged {
+                        if let Some(r) = v {
+                            self.committed.insert(k, r);
+                        }
+                    }
+                    self.stats.commits += 1;
+                    self.stats.chunked_commits += 1;
+                    self.model_commits += 1;
+                }
+                self.maybe_compact_model();
+            }
+            Err(e) if is_fault_error(&e) && (self.faults_enabled || self.engine().poisoned()) => {
+                self.stats.fault_errors += 1;
+                self.model.abort(mod_tx);
+                self.record_ambiguous_state(&staged);
+            }
+            Err(e) => {
+                self.model.abort(mod_tx);
+                return Err(format!("chunked commit failed unexpectedly: {e:?}"));
+            }
+        }
         Ok(())
     }
 
@@ -1984,6 +2860,9 @@ pub fn run_sweep(opts: &SimRunOptions) -> SimSweepReport {
         total_backups_verified: 0,
         total_fault_errors: 0,
         total_bit_rot_probes: 0,
+        total_intra_l0_with_chunked: 0,
+        total_orphan_chunk_txn_id_reused: 0,
+        total_backup_concurrent_with_chunked: 0,
         elapsed: start.elapsed(),
         failure: None,
     };
@@ -1998,6 +2877,9 @@ pub fn run_sweep(opts: &SimRunOptions) -> SimSweepReport {
                 report.total_backups_verified += s.backups_verified;
                 report.total_fault_errors += s.fault_errors;
                 report.total_bit_rot_probes += s.bit_rot_probes;
+                report.total_intra_l0_with_chunked += s.intra_l0_with_chunked;
+                report.total_orphan_chunk_txn_id_reused += s.orphan_chunk_txn_id_reused;
+                report.total_backup_concurrent_with_chunked += s.backup_concurrent_with_chunked;
             }
             Err(f) => {
                 if report.failure.is_none() {
@@ -2006,6 +2888,34 @@ pub fn run_sweep(opts: &SimRunOptions) -> SimSweepReport {
             }
         }
     }
+
+    // End-of-sweep coverage-mark assertions: fail the sweep if structural chunked/crash/backup
+    // interactions were silently never exercised.
+    if report.failure.is_none() && opts.seeds >= 1 && opts.ops_per_seed >= 200 {
+        let mut missing = Vec::new();
+        if report.total_intra_l0_with_chunked == 0 {
+            missing.push("intra_l0_with_chunked");
+        }
+        if report.total_orphan_chunk_txn_id_reused == 0 {
+            missing.push("orphan_chunk_txn_id_reused");
+        }
+        if report.total_backup_concurrent_with_chunked == 0 {
+            missing.push("backup_concurrent_with_chunked");
+        }
+        if !missing.is_empty() {
+            report.failure = Some(SimFailure {
+                seed: opts.first_seed,
+                ops_per_seed: opts.ops_per_seed,
+                message: format!(
+                    "coverage marks not hit during sweep: {}",
+                    missing.join(", ")
+                ),
+                original_ops: 0,
+                minimized_ops: Vec::new(),
+            });
+        }
+    }
+
     report.elapsed = start.elapsed();
     report
 }
@@ -2055,6 +2965,21 @@ mod tests {
         assert_eq!(a.commits, b.commits);
         assert_eq!(a.conflicts, b.conflicts);
         assert_eq!(a.crash_restarts, b.crash_restarts);
+        assert_eq!(a.intra_l0_with_chunked, b.intra_l0_with_chunked);
+        assert_eq!(a.orphan_chunk_txn_id_reused, b.orphan_chunk_txn_id_reused);
+        assert_eq!(
+            a.backup_concurrent_with_chunked,
+            b.backup_concurrent_with_chunked
+        );
+        assert!(a.intra_l0_with_chunked > 0, "intra_l0_with_chunked not hit");
+        assert!(
+            a.orphan_chunk_txn_id_reused > 0,
+            "orphan_chunk_txn_id_reused not hit"
+        );
+        assert!(
+            a.backup_concurrent_with_chunked > 0,
+            "backup_concurrent_with_chunked not hit"
+        );
         assert!(a.liveness_ok);
     }
 }

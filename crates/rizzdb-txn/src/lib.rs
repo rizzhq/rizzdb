@@ -495,6 +495,25 @@ impl Engine {
         self.inner.shut_down()
     }
 
+    /// Stops background tasks and marks the engine closed without finishing compaction jobs,
+    /// sealing the WAL, or flushing derived index deltas to `.seg` files.
+    ///
+    /// Use before `drop(engine)` and `SimVfs::crash*()` in crash tests so `Drop` does not convert
+    /// an active engine state into a clean-shutdown image.
+    #[cfg(feature = "testing")]
+    pub fn abort_without_shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.inner.close();
+        self.inner.stop_tasks();
+        if self.inner.tasks.owned_executor
+            && let Some(executor) = &self.inner.tasks.executor
+        {
+            executor.shutdown();
+        }
+    }
+
     /// Whether the engine has been closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.inner.close.is_closed()

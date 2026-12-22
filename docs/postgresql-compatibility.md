@@ -36,10 +36,29 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 | `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `BOOL` (full PG input literals `'t'/'f'/'y'/'yes'/'n'/'no'/'on'/'off'/'of'/'1'/'0'`), `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `JSON`/`JSONB` | **Supported** | Native `Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Uuid` (16-byte `PhysicalType::I128`)/`TimestampTz` (UTC-only; non-UTC `SET TIME ZONE` or startup `TimeZone` fails with `0A000`) storage, expression typing, width-preserving arithmetic, and wire OIDs (`21`/`23`/`20`/`700`/`701`/`2950`/`1184`); `gen_random_uuid()`, `pg_typeof`; untyped string literals coerce in comparisons; exact `22003`/`22007`/`22008`/`22P02` SQLSTATEs; `Float -> Int` rounds half-to-even ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
 | Exact 128-bit `DECIMAL(p, s)` / `NUMERIC(p, s)` (`+`, `-`, `*`, `/`, `%`, mixed-scale coercion, `AVG(numeric)`, decimal `generate_series`, scientific notation text input) | **Supported** | Up to 38 digits (`1 ≤ p ≤ 38`, `0 ≤ s ≤ p`); one decimal scale per expression: division keeps `max(s1, s2, 16)` fractional digits (`1.00 / 3` is `0.3333333333333333`; PostgreSQL's per-value `select_div_scale` gives 20) and `AVG(numeric(p, s))` the same scale within the input's integer digits; bare `::numeric` of text, floats or JSON has 16 places, half-away-from-zero scale rounding on `INSERT`/`UPDATE`/`COPY`/`DEFAULT`/`CAST`, lossless predicates, exact `NUMERIC` return from `AVG(numeric)`; typed `CASE`/`COALESCE` branches without a common type fail when bound; values exceeding 38 digits raise `22003` ([ADR-0010](adr/0010-p0-data-types.md), [ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)) |
 | `SEQUENCE` (`CREATE`/`ALTER`/`DROP SEQUENCE`), `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY` (`OVERRIDING {SYSTEM \| USER} VALUE`), `nextval`/`currval`/`lastval`/`setval`, `INSERT ... DEFAULT VALUES`, `TRUNCATE ... RESTART/CONTINUE IDENTITY` | **Supported** | Persistent non-transactional sequence state (survives `ROLLBACK` and restart) with per-session `currval`/`lastval` (`55000` before `nextval`, cleared by `DISCARD SEQUENCES`/`DISCARD ALL`) and `428C9` enforcement on `GENERATED ALWAYS` ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
-| `::` casts, `CAST(...)`, typed literals (`BOOL`/`TEXT`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`/`NUMERIC`/`JSON '...'`), PG 16+ radix literals (`0x`/`0o`/`0b`), `_` digit separators, `E'...'` escape strings, `\|\|`, `%`, `ILIKE`, `LIKE` (default `\` escape & `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`, lazy quantifiers, `2201B`), `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, `TRIM(... FROM ...)`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`/`CONCAT_WS`, `SQRT`/`POWER`/`EXP`/`LN` (`2201E`/`2201F`), `EXTRACT`, `DATE_TRUNC`, `NOW`/`CURRENT_DATE`, `gen_random_uuid`, `pg_typeof` | **Supported** | Live differential-tested against pinned PostgreSQL 19 (`tests/pg_regress/*.sql`) |
+| `::` casts, `CAST(...)`, typed literals (`BOOL`/`TEXT`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`/`NUMERIC`/`JSON '...'`), dollar-quoted string literals (`$$...$$`, `$tag$...$tag$`), PG 16+ radix literals (`0x`/`0o`/`0b`), `_` digit separators, `E'...'` escape strings, `\|\|`, `%`, `ILIKE`, `LIKE` (default `\` escape & `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`, lazy quantifiers, `2201B`), `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, `TRIM(... FROM ...)`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`/`CONCAT_WS`, `SQRT`/`POWER`/`EXP`/`LN` (`2201E`/`2201F`), `EXTRACT`, `DATE_TRUNC`, `NOW`/`CURRENT_DATE`, `gen_random_uuid`, `pg_typeof` | **Supported** | Live differential-tested against pinned PostgreSQL 19 (`tests/pg_regress/*.sql`) |
 | JSON operators (`->`, `->>`, negative array indexing, `json_extract`, `json_build_object` / `jsonb_build_object`, dot paths in `SELECT`/`WHERE`/`UPDATE SET`/`RETURNING`) | **Supported** | Prefer PG `->`/`->>` over 3-part dot paths (`schema.table.col` takes precedence when matching an in-scope relation) |
-| Native SQL `ARRAY` types (`T[]`), `ARRAY[...]` / `ARRAY(SELECT ...)`, `ANY`/`ALL`, `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`, `unnest`, `generate_subscripts`, `LATERAL` SRF joins | **Supported** | 1D native array columns and expressions with text/binary `pgwire` codecs across all scalar element types including `UUID[]` and `TIMESTAMPTZ[]` ([ADR-0095](adr/0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
+| Native SQL `ARRAY` types (`T[]`), `ARRAY[...]` / `ARRAY(SELECT ...)`, `ANY`/`ALL`, `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`, standalone `unnest(...)` / `generate_subscripts(...)` / `generate_series(...)` table functions | **Supported** | 1D native array columns and expressions with text/binary `pgwire` codecs across all scalar element types including `UUID[]` and `TIMESTAMPTZ[]` ([ADR-0095](adr/0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)); correlated `LATERAL (SELECT ...)` subqueries and column-referencing SRF joins (`FROM t, unnest(t.arr)`) are unsupported |
 | `INTERVAL`, `ENUM`, composite/range/domain types | **Planned / Backlog** | Tracked in post-v1 backlog ([ISS-0023](issues/0023-extension-framework-isolation.md)) |
+
+### Unsupported Everyday PostgreSQL Syntax
+
+To avoid surprises when porting existing PostgreSQL applications, the following everyday PostgreSQL
+constructs are **not** currently supported and return parse or `0A000` (`feature_not_supported`)
+errors:
+
+- **Joins & subqueries:** `JOIN ... USING (...)`, correlated `LATERAL (SELECT ...)` subqueries,
+  correlated column-referencing SRF joins (`FROM t, unnest(t.col)`).
+- **DML & CTEs:** `UPDATE ... FROM ...`, `DELETE ... USING ...`, updating `PRIMARY KEY` columns,
+  writable CTEs (`WITH ... INSERT/UPDATE/DELETE`).
+- **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `INTERVAL`, `ENUM` / domain / range /
+  composite types, non-UTC `TimeZone` (`SET TIME ZONE` or startup `TimeZone` other than UTC fails
+  with `0A000`).
+- **DDL & indexes:** `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... ADD CONSTRAINT`,
+  `ALTER TABLE ... ALTER COLUMN`, expression indexes, partial indexes (`WHERE ...`).
+- **SQL-level prepared statements & string helpers:** SQL `PREPARE` / `EXECUTE` (protocol-level
+  Extended Query `Parse`/`Bind`/`Execute` is supported), `split_part`, `to_char`, `format`,
+  `regexp_replace`.
 
 ## 3. DDL, Constraints & Transactions
 
@@ -48,7 +67,7 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 | `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE ADD/DROP/RENAME COLUMN`, `CREATE [OR REPLACE] VIEW` / `DROP VIEW`, `CREATE SCHEMA` / `DROP SCHEMA [RESTRICT \| CASCADE]`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `IF [NOT] EXISTS` | **Supported** | Persisted via WAL/manifest with explicit single/composite `PRIMARY KEY`, `ALTER TABLE ... ADD COLUMN ... NOT NULL` on empty tables (`23502` on non-empty), tables without `PRIMARY KEY` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)), persisted views ([ADR-0093](adr/0093-persisted-sql-views-set-operations-and-recursive.md)), and user namespaces + `search_path` ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
 | `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, column `DEFAULT`, `CHECK` | **Supported** | Persisted in catalog ([ADR-0056](adr/0056-catalog-persistence-for-sql-defaults-and-check.md)); `CREATE TABLE (... UNIQUE ...)` builds empty indexes synchronously |
 | `FOREIGN KEY` (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`, composite `MATCH SIMPLE`) | **Supported** | Enforced atomically under MVCC (including concurrent parent `UNIQUE`-`UPDATE` vs child `COPY`); live PG 19 & `pg_isolation`-verified |
-| `BEGIN` / `COMMIT` / `ROLLBACK`, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (including quoted case-sensitive names) | **Supported** | Snapshot Isolation with first-committer-wins (embedded and pgwire); multi-statement Simple Query batches and Extended Query pipelines run atomically in an implicit transaction up to end-of-query / `Sync` |
+| `BEGIN` / `COMMIT` / `ROLLBACK`, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (including quoted case-sensitive names) | **Supported** | Snapshot Isolation with first-committer-wins (embedded and pgwire); multi-statement Simple Query batches and Extended Query pipelines run atomically in an implicit transaction up to end-of-query / `Sync`. Read-write transactions have a default **15-minute snapshot age limit** (`PinPolicy::read_write_limit`), after which GC may reclaim their pin and fail the transaction with `SnapshotTooOld`. |
 | Transactional DDL inside explicit `BEGIN ... COMMIT` | **Supported** | Staged catalog overlay with atomic single-frame WAL commit across embedded `Connection` and `pgwire` ([ADR-0060](adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)); supports interleaved DDL + DML, `ROLLBACK`, and `ROLLBACK TO SAVEPOINT`, with FCW conflict detection (`40001`). `CHECKPOINT` and `COMPACT` remain disallowed inside transaction blocks |
 | Tables without `PRIMARY KEY` | **Supported** | Optional `Tree::Keys` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)); zero PK-tree overhead, multiset semantics with `RowId`-level MVCC |
 | `SELECT ... FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE [NOWAIT \| SKIP LOCKED]` | **Supported** | Row locks with waiting, `lock_timeout` / `NOWAIT` (`55P03`), deadlock detection (`40P01`), and Snapshot Isolation conflict detection (`40001`, [ADR-0082](adr/0082-row-locks-in-a-lock-table-of-the-transaction.md)) |
@@ -77,11 +96,11 @@ PostgreSQL ORMs on the same database:
 | --- | --- | --- |
 | Per-table storage layout | `CREATE TABLE ... WITH (storage = 'column' \| 'row')` | Choose authoritative column-primary or row-primary LSM per table ([ADR-0035](adr/0035-resident-projections-retired.md)) |
 | Ordered indexes | `CREATE [UNIQUE] INDEX ... USING ORDERED (col ASC\|DESC, ...)` | Range/equality scans and `ORDER BY ... LIMIT` Top-N pushdown |
-| Bitmap / facet indexes | `CREATE INDEX ... USING BITMAP (col, num BANDS (...), json_col.path)` | Disjunctive roaring-bitmap faceted filtering |
+| Bitmap / facet indexes | `CREATE INDEX ... USING BITMAP (col, num BANDS (...))` or `CREATE INDEX ... USING BITMAP (json_col)` | Disjunctive roaring-bitmap faceted filtering over scalar columns, numeric bands, or a JSON/JSONB column (indexing all flattened scalar paths) |
 | Full-text search | `CREATE INDEX ... USING FULLTEXT (text_col, json_col)`, `fts_match('...')`, `MATCH (...) AGAINST (...)`, `bm25()` | Disk-backed Block-Max WAND search + BM25 ranking ([ADR-0052](adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)) |
-| Online maintenance & backup | `CHECKPOINT`, `COMPACT`, `BACKUP TO '...'` | Explicit durability/compaction/online backup (gated on pgwire by `--allow-maintenance`, [ADR-0054](adr/0054-sql-checkpoint-and-compact-maintenance.md)) |
+| Online maintenance & backup | `CHECKPOINT`, `COMPACT [TABLE] <table_name>`, `VERIFY DATABASE`, `BACKUP TO '...'` | Explicit durability/compaction/verification/online backup (gated on pgwire by `--allow-maintenance` / `--backup-root`, [ADR-0054](adr/0054-sql-checkpoint-and-compact-maintenance.md)) |
 
-## 6. Verified ORM, Client, Live PostgreSQL 19 & PCI Scorecard
+## 6. Verified ORM, Client, Live PostgreSQL 19 & PCI Rubric
 
 - **Wire identity:** `rizzdb-server` advertises `server_version = "19.0 (RizzDB)"` /
   `server_version_num = 190000` (`VERSION()` = `"PostgreSQL 19.0 (RizzDB)"`) with PG 19
@@ -94,23 +113,26 @@ PostgreSQL ORMs on the same database:
   `get_indexes`), Drizzle ORM 0.45, Rust `sqlx::PgPool`, `psql 19`, and `psycopg 3.3` +
   `psycopg_pool`.
 - **Live PostgreSQL 19 differential, fuzzing & isolation harness ([`scripts/verify-pg-compat.py`](../scripts/verify-pg-compat.py) `--expect-pg-major 19`, nightly job `pg-compat`):**
-  launches an isolated pinned PostgreSQL 19 instance alongside `rizzdb-server` and enforces 0
-  failures across **42** adapted `tests/pg_regress/*.sql` files (including `int2`/`int4`/`float4`,
+  launches an isolated pinned PostgreSQL 19 instance alongside `rizzdb-server` (built with
+  `--features type-oracle` in nightly CI, checking strict Python types and wire OIDs) and enforces
+  0 failures across **42** adapted `tests/pg_regress/*.sql` files (including `int2`/`int4`/`float4`,
   `scoping`, `views`, `window`, `arrays`, `uuid_timestamptz`, `sequences`, `schemas`, and Tiny
   TPC-H) in `row` & `column`, SQLancer TLP + NoREC + DQE + 3-table
-  `JOIN`/`HAVING`/`DISTINCT` 4-way oracles, schema-aware `SQLsmith` AST fuzzer over `pgwire`,
-  complete Kleppmann Hermitage SI suite + multi-threaded Elle black-box SI cycle checker
-  (including `SIGKILL`+restart) + **8** adapted `tests/pg_isolation/*.spec` concurrent specs, and
-  `pgwire` binary / `25P02` / `SQLSTATE` / independent-reader parity.
+  `JOIN`/`HAVING`/`DISTINCT` 4-way oracles, schema-aware `SQLsmith` AST fuzzer, the
+  `negative-diff` error/coercion/DDL-dependency/parser-keyword differential generator, complete
+  Kleppmann Hermitage SI suite + multi-threaded Elle black-box SI cycle checker (including
+  `DELETE`, `COPY`, and `SIGKILL`+restart) + **10** adapted `tests/pg_isolation/*.spec` concurrent
+  specs, and `pgwire` binary / `25P02` / `SQLSTATE` / independent-reader parity.
 - **In-tree `sqllogictest` external corpora ([`crates/rizzdb-query/tests/slt/`](../crates/rizzdb-query/tests/slt/)):** includes
   PostgreSQL-dialect SQLite `sqllogictest` (`onlyif`/`skipif postgresql`, `valuesort`,
   `hash-threshold`), Apache DataFusion `pg_compat`, and DuckDB SQLancer/Rigger minimized
   regressions across `Reference`, `Lsm`, and `Column` storage.
-- **PostgreSQL Compatibility Index (PCI) Scorecard ([`scripts/pg_pci_scorecard.py`](../scripts/pg_pci_scorecard.py)):** **87.1%**
-  across 12 categories (`50` full, `8` partial, `4` unsupported / planned / non-goal out of 62
-  evaluated items), synced with the machine-checked `@skip[non-goal:* | planned:ISS-XXXX]`
-  manifest (**101** structured annotations across 42 `pg_regress` files and 8 `pg_isolation`
-  specs: `89` `non-goal:*`, `12` `planned:ISS-XXXX`, 0 untagged).
+- **PostgreSQL Compatibility Index (PCI) Self-Assessment Rubric ([`scripts/pg_pci_scorecard.py`](../scripts/pg_pci_scorecard.py)):**
+  a hand-scored **self-assessment rubric** (not an automated PostgreSQL regression pass rate)
+  currently scoring **87.1%** across 12 curated feature categories (`50` full, `8` partial, `4`
+  unsupported / planned / non-goal out of 62 evaluated items), synced with the machine-checked
+  `@skip[non-goal:* | planned:ISS-XXXX]` manifest across the adapted `pg_regress` files and
+  `pg_isolation` specs.
 
 ---
 
