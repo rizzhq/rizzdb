@@ -209,6 +209,36 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
             "ARRAY[bytea] must preserve non-empty hex-escaped bytea values"
         );
 
+        // Empty typed array literals (`ARRAY[]::uuid[]`, `ARRAY[]::timestamptz[]`) retain their
+        // declared array type and satisfy strict assignment checks.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE tz_uuid_arr (id UUID PRIMARY KEY, tags UUID[], stamps TIMESTAMPTZ[]) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO tz_uuid_arr VALUES \
+             ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', \
+              ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid], \
+              ARRAY['2025-06-15 10:30:00+00'::timestamptz]), \
+             ('ffffffff-ffff-4fff-bfff-ffffffffffff', ARRAY[]::uuid[], ARRAY[]::timestamptz[])",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT pg_typeof(ARRAY[]::uuid[]), pg_typeof(ARRAY[]::timestamptz[]), pg_typeof(ARRAY[]::int[])"
+            ),
+            vec![vec![
+                Value::text("uuid[]"),
+                Value::text("timestamp with time zone[]"),
+                Value::text("integer[]"),
+            ]]
+        );
+
         // Secondary index on UUID + reopen durability across WAL/manifest.
         execute_sql(&engine, "CREATE INDEX uq_alt_idx ON uq (alt)").unwrap();
         wait_ordered_indexes_ready(&engine, "uq");
