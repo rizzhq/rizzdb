@@ -387,16 +387,15 @@ pub(super) fn enforce_identity_rules(
             let mut always_cols = Vec::new();
             let mut any_identity_cols = Vec::new();
             for seq in &seqs {
-                if let (Some(kind), Some((tbl, cname))) = (seq.identity, &seq.owned_by)
-                    && tbl.eq_ignore_ascii_case(&ins.def.name)
-                    && let Some((cid, _)) = ins
+                if let Some(kind) = seq.identity
+                    && let Some((cid, col)) = ins
                         .def
                         .live_columns()
-                        .find(|(_, c)| c.name.eq_ignore_ascii_case(cname))
+                        .find(|(cid, c)| seq.is_owned_by(ins.def.id, *cid, &ins.def.name, &c.name))
                 {
-                    any_identity_cols.push((cid, cname.clone()));
+                    any_identity_cols.push((cid, col.name.clone()));
                     if kind == rizzdb_core::IdentityKind::Always {
-                        always_cols.push((cid, cname.clone()));
+                        always_cols.push((cid, col.name.clone()));
                     }
                 }
             }
@@ -444,13 +443,11 @@ pub(super) fn enforce_identity_rules(
         rizzdb_sql::BoundStatement::Update(upd) => {
             let seqs = txn.live_sequences();
             for seq in &seqs {
-                if let (Some(rizzdb_core::IdentityKind::Always), Some((tbl, cname))) =
-                    (seq.identity, &seq.owned_by)
-                    && tbl.eq_ignore_ascii_case(&upd.def.name)
-                    && let Some((cid, _)) = upd
+                if seq.identity == Some(rizzdb_core::IdentityKind::Always)
+                    && let Some((cid, col)) = upd
                         .def
                         .live_columns()
-                        .find(|(_, c)| c.name.eq_ignore_ascii_case(cname))
+                        .find(|(cid, c)| seq.is_owned_by(upd.def.id, *cid, &upd.def.name, &c.name))
                 {
                     for (target_cid, assign) in &upd.assignments {
                         if *target_cid == cid
@@ -458,7 +455,8 @@ pub(super) fn enforce_identity_rules(
                         {
                             return Err(Error::InvalidQuery {
                                 message: format!(
-                                    "column \"{cname}\" can only be updated to DEFAULT"
+                                    "column \"{}\" can only be updated to DEFAULT",
+                                    col.name
                                 ),
                             });
                         }

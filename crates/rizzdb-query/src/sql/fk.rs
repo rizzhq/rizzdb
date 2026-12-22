@@ -241,24 +241,6 @@ pub(super) fn resolve_create_table_fks(
     Ok(out)
 }
 
-/// Rejects `DROP TABLE` / `TRUNCATE` when another live table references `table_id`.
-pub(super) fn check_no_external_fk_dependents(txn: &Txn<'_>, table_id: TableId) -> Result<()> {
-    for other in txn.live_tables() {
-        if other.id == table_id {
-            continue;
-        }
-        for fk in &other.constraints.foreign_keys {
-            if fk.parent_table == table_id {
-                return Err(Error::ForeignKeyViolation {
-                    table: other.name.clone(),
-                    constraint: fk_display_name(&other, fk),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Rejects `ALTER TABLE ... DROP COLUMN` when any live foreign key (own or external) depends on
 /// `(table_id, cid)`.
 pub(super) fn check_drop_column_fks(

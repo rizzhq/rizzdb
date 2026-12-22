@@ -411,6 +411,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 self.engine.rename_column(table, *column, name)
             }
             SchemaChange::DropColumn { column } => self.engine.drop_column(table, *column),
+            SchemaChange::DropForeignKeysReferencing { .. }
+            | SchemaChange::DropColumnDefault { .. } => {
+                unreachable!("cascade schema changes are only staged via Txn DDL")
+            }
         }
     }
     fn pump(&mut self, steps: u32) {

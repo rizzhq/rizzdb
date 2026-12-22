@@ -113,6 +113,11 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
+    /// A DDL `DROP` or `ALTER` is blocked by dependent catalog objects (`2BP01`, ADR-0099).
+    DependentObjectsStillExist {
+        /// Description of the blocking dependent object(s).
+        message: String,
+    },
     /// The WAL write or fsync failed; the commit may or may not be durable (ADR-0003).
     CommitOutcomeUnknown,
     /// A previous `CommitOutcomeUnknown` poisoned the database; restart required.
@@ -417,6 +422,7 @@ impl std::fmt::Display for Error {
             Self::InvalidJson { message } => write!(f, "invalid JSON: {message}"),
             Self::InvalidValue { message } => write!(f, "invalid value: {message}"),
             Self::InvalidSchema { message } => write!(f, "invalid schema: {message}"),
+            Self::DependentObjectsStillExist { message } => f.write_str(message),
             Self::CommitOutcomeUnknown => f.write_str("commit outcome unknown"),
             Self::Poisoned => {
                 f.write_str("database poisoned by an earlier I/O failure; restart required")

@@ -8,6 +8,7 @@ use rizzdb_query::{SqlResult, execute_sql};
 use rizzdb_txn::Engine;
 
 mod aggregates;
+mod catalog_deps_and_binder_arity;
 mod correlated_bound;
 mod ddl_dml;
 mod expressions_cte;

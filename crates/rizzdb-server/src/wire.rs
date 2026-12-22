@@ -1284,7 +1284,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
         Error::ReadOnlyTransaction => "25006",
-        Error::ColumnInUse { .. } => "2BP01",
+        Error::ColumnInUse { .. } | Error::DependentObjectsStillExist { .. } => "2BP01",
         Error::InvalidSchema { message } => {
             if message.contains("CHECK constraint")
                 || message.contains("depends on")

@@ -70,6 +70,11 @@ pub const CATALOG_KIND_VERSION_9: u8 = 9;
 /// the WAL and catalog history. Written only when a record carries schema or sequence DDL,
 /// keeping v1–v9 records byte-identical.
 pub const CATALOG_KIND_VERSION_10: u8 = 10;
+/// Version 11 of the catalog record kind: extends `CreateView` with explicit ID-based `deps` and
+/// `CreateSequence`/`AlterSequence` with stable `owned_by_id: Option<(TableId, ColumnId)>`
+/// (`ADR-0099`). Written only when a record carries v11 metadata, keeping v1–v10 records
+/// byte-identical.
+pub const CATALOG_KIND_VERSION_11: u8 = 11;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -103,6 +108,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_8
                     | CATALOG_KIND_VERSION_9
                     | CATALOG_KIND_VERSION_10
+                    | CATALOG_KIND_VERSION_11
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }
@@ -1706,8 +1712,11 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
+            let has_v11_deps = catalog_change_has_v11_deps(&c.change);
             let has_schemas_or_seqs = catalog_change_has_schemas_or_sequences(&c.change);
-            let kind_version = if has_schemas_or_seqs {
+            let kind_version = if has_v11_deps {
+                CATALOG_KIND_VERSION_11
+            } else if has_schemas_or_seqs {
                 CATALOG_KIND_VERSION_10
             } else if has_views {
                 CATALOG_KIND_VERSION_9
@@ -1744,6 +1753,22 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
     }
     w.into_bytes()
+}
+
+fn catalog_change_has_v11_deps(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateView(def) => !def.deps.is_empty(),
+        CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+            def.owned_by_id.is_some()
+        }
+        CatalogChange::AlterTable {
+            change:
+                SchemaChange::DropForeignKeysReferencing { .. } | SchemaChange::DropColumnDefault { .. },
+            ..
+        } => true,
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_v11_deps),
+        _ => false,
+    }
 }
 
 fn catalog_change_has_schemas_or_sequences(change: &CatalogChange) -> bool {
@@ -1878,6 +1903,16 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
                 w.u32(table.get());
                 w.u16(column.get());
             }
+            SchemaChange::DropForeignKeysReferencing { parent_table } => {
+                w.u8(22);
+                w.u32(table.get());
+                w.u32(parent_table.get());
+            }
+            SchemaChange::DropColumnDefault { column } => {
+                w.u8(23);
+                w.u32(table.get());
+                w.u16(column.get());
+            }
         },
         CatalogChange::DropIndex { index } => {
             w.u8(6);
@@ -1905,6 +1940,35 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
                 w.str(col_name);
                 put_data_type(w, *dt);
             }
+            if kind_version >= CATALOG_KIND_VERSION_11 {
+                w.len(def.deps.len());
+                for dep in &def.deps {
+                    match dep {
+                        rizzdb_core::ViewDep::Table {
+                            table_id,
+                            column_id,
+                        } => {
+                            w.u8(0);
+                            w.u32(table_id.get());
+                            match column_id {
+                                Some(cid) => {
+                                    w.u8(1);
+                                    w.u16(cid.get());
+                                }
+                                None => w.u8(0),
+                            }
+                        }
+                        rizzdb_core::ViewDep::View { name } => {
+                            w.u8(1);
+                            w.str(name);
+                        }
+                        rizzdb_core::ViewDep::Sequence { name } => {
+                            w.u8(2);
+                            w.str(name);
+                        }
+                    }
+                }
+            }
         }
         CatalogChange::DropView { name } => {
             w.u8(15);
@@ -1920,11 +1984,11 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
         }
         CatalogChange::CreateSequence(def) => {
             w.u8(18);
-            put_sequence_def(w, def);
+            put_sequence_def(w, def, kind_version >= CATALOG_KIND_VERSION_11);
         }
         CatalogChange::AlterSequence(def) => {
             w.u8(19);
-            put_sequence_def(w, def);
+            put_sequence_def(w, def, kind_version >= CATALOG_KIND_VERSION_11);
         }
         CatalogChange::DropSequence { name } => {
             w.u8(20);
@@ -1936,7 +2000,7 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
     }
 }
 
-fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef) {
+fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef, include_owned_by_id: bool) {
     w.str(&def.name);
     put_data_type(w, def.data_type);
     w.i64(def.increment);
@@ -1956,9 +2020,22 @@ fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef) {
         None => w.u8(0),
     }
     w.u8(def.identity.map_or(0, rizzdb_core::IdentityKind::to_u8));
+    if include_owned_by_id {
+        match def.owned_by_id {
+            Some((tid, cid)) => {
+                w.u8(1);
+                w.u32(tid.get());
+                w.u16(cid.get());
+            }
+            None => w.u8(0),
+        }
+    }
 }
 
-fn get_sequence_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::SequenceDef> {
+fn get_sequence_def(
+    r: &mut Reader<'_>,
+    include_owned_by_id: bool,
+) -> DecodeResult<rizzdb_core::SequenceDef> {
     let name = r.str()?;
     let data_type = get_data_type(r)?;
     let increment = r.i64()?;
@@ -1989,6 +2066,19 @@ fn get_sequence_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::SequenceDef
                 .ok_or_else(|| format!("invalid sequence identity tag {tag}"))?,
         ),
     };
+    let owned_by_id = if include_owned_by_id {
+        match r.u8()? {
+            0 => None,
+            1 => {
+                let tid = TableId::new(r.u32()?);
+                let cid = ColumnId::new(r.u16()?);
+                Some((tid, cid))
+            }
+            other => return Err(format!("invalid sequence owned_by_id flag {other}")),
+        }
+    } else {
+        None
+    };
     Ok(rizzdb_core::SequenceDef {
         name,
         data_type,
@@ -2001,6 +2091,7 @@ fn get_sequence_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::SequenceDef
         last_value,
         is_called,
         owned_by,
+        owned_by_id,
         identity,
     })
 }
@@ -2168,10 +2259,39 @@ fn get_single_catalog_change(
                 let dt = get_data_type(r)?;
                 columns.push((col_name, dt));
             }
+            let deps = if kind_version >= CATALOG_KIND_VERSION_11 {
+                let n_deps = r.count(5)?;
+                let mut deps = Vec::with_capacity(n_deps);
+                for _ in 0..n_deps {
+                    match r.u8()? {
+                        0 => {
+                            let table_id = TableId::new(r.u32()?);
+                            let column_id = match r.u8()? {
+                                0 => None,
+                                1 => Some(ColumnId::new(r.u16()?)),
+                                other => {
+                                    return Err(format!("invalid view dep column_id flag {other}"));
+                                }
+                            };
+                            deps.push(rizzdb_core::ViewDep::Table {
+                                table_id,
+                                column_id,
+                            });
+                        }
+                        1 => deps.push(rizzdb_core::ViewDep::View { name: r.str()? }),
+                        2 => deps.push(rizzdb_core::ViewDep::Sequence { name: r.str()? }),
+                        other => return Err(format!("invalid view dep tag {other}")),
+                    }
+                }
+                deps
+            } else {
+                Vec::new()
+            };
             Ok(CatalogChange::CreateView(rizzdb_core::ViewDef {
                 name,
                 sql,
                 columns,
+                deps,
             }))
         }
         15 => {
@@ -2207,7 +2327,10 @@ fn get_single_catalog_change(
                     "CreateSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
                 ));
             }
-            Ok(CatalogChange::CreateSequence(get_sequence_def(r)?))
+            Ok(CatalogChange::CreateSequence(get_sequence_def(
+                r,
+                kind_version >= CATALOG_KIND_VERSION_11,
+            )?))
         }
         19 => {
             if kind_version < CATALOG_KIND_VERSION_10 {
@@ -2215,7 +2338,10 @@ fn get_single_catalog_change(
                     "AlterSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
                 ));
             }
-            Ok(CatalogChange::AlterSequence(get_sequence_def(r)?))
+            Ok(CatalogChange::AlterSequence(get_sequence_def(
+                r,
+                kind_version >= CATALOG_KIND_VERSION_11,
+            )?))
         }
         20 => {
             if kind_version < CATALOG_KIND_VERSION_10 {
@@ -2225,6 +2351,32 @@ fn get_single_catalog_change(
             }
             let name = r.str()?;
             Ok(CatalogChange::DropSequence { name })
+        }
+        22 => {
+            if kind_version < CATALOG_KIND_VERSION_11 {
+                return Err(format!(
+                    "DropForeignKeysReferencing requires catalog record version {CATALOG_KIND_VERSION_11}"
+                ));
+            }
+            let table = TableId::new(r.u32()?);
+            let parent_table = TableId::new(r.u32()?);
+            Ok(CatalogChange::AlterTable {
+                table,
+                change: SchemaChange::DropForeignKeysReferencing { parent_table },
+            })
+        }
+        23 => {
+            if kind_version < CATALOG_KIND_VERSION_11 {
+                return Err(format!(
+                    "DropColumnDefault requires catalog record version {CATALOG_KIND_VERSION_11}"
+                ));
+            }
+            let table = TableId::new(r.u32()?);
+            let column = ColumnId::new(r.u16()?);
+            Ok(CatalogChange::AlterTable {
+                table,
+                change: SchemaChange::DropColumnDefault { column },
+            })
         }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
@@ -4482,6 +4634,7 @@ mod tests {
                         },
                     ),
                 ],
+                deps: Vec::new(),
             }),
         });
         let create_bytes = encode_record(&create_rec);
@@ -4511,6 +4664,7 @@ mod tests {
                     name: "v_b".to_owned(),
                     sql: "SELECT 1 AS x".to_owned(),
                     columns: vec![("x".to_owned(), DataType::Int64)],
+                    deps: Vec::new(),
                 }),
                 CatalogChange::DropView {
                     name: "v_b".to_owned(),
@@ -4536,6 +4690,7 @@ mod tests {
             last_value: 14,
             is_called: true,
             owned_by: Some(("app.orders".to_owned(), "id".to_owned())),
+            owned_by_id: None,
             identity: Some(rizzdb_core::IdentityKind::Always),
         };
         let cases = vec![
@@ -4571,6 +4726,82 @@ mod tests {
             assert!(
                 decode_record(&downgraded).is_err(),
                 "downgraded v10 record must fail under v9"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_v11_deps_and_cascade_roundtrip_and_version_gate() {
+        let view = rizzdb_core::ViewDef {
+            name: "v_deps".to_owned(),
+            sql: "SELECT \"t\".\"a\", nextval('s_id') FROM t".to_owned(),
+            columns: vec![
+                ("a".to_owned(), DataType::Int64),
+                ("n".to_owned(), DataType::Int64),
+            ],
+            deps: vec![
+                rizzdb_core::ViewDep::Table {
+                    table_id: TableId::new(7),
+                    column_id: Some(ColumnId::new(0)),
+                },
+                rizzdb_core::ViewDep::Table {
+                    table_id: TableId::new(7),
+                    column_id: None,
+                },
+                rizzdb_core::ViewDep::View {
+                    name: "v_base".to_owned(),
+                },
+                rizzdb_core::ViewDep::Sequence {
+                    name: "s_id".to_owned(),
+                },
+            ],
+        };
+        let seq = rizzdb_core::SequenceDef {
+            name: "app.orders_id_seq".to_owned(),
+            data_type: DataType::Int64,
+            increment: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            start_value: 1,
+            cache: 1,
+            cycle: false,
+            last_value: 1,
+            is_called: false,
+            owned_by: Some(("app.orders".to_owned(), "id".to_owned())),
+            owned_by_id: Some((TableId::new(11), ColumnId::new(0))),
+            identity: None,
+        };
+        let cases = vec![
+            CatalogChange::CreateView(view),
+            CatalogChange::CreateSequence(seq.clone()),
+            CatalogChange::AlterSequence(seq),
+            CatalogChange::AlterTable {
+                table: TableId::new(12),
+                change: rizzdb_core::SchemaChange::DropForeignKeysReferencing {
+                    parent_table: TableId::new(11),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(12),
+                change: rizzdb_core::SchemaChange::DropColumnDefault {
+                    column: ColumnId::new(1),
+                },
+            },
+        ];
+        for (i, change) in cases.into_iter().enumerate() {
+            let rec = Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(50 + i as u64),
+                catalog_version: CatalogVersion::new(20 + i as u64),
+                change,
+            });
+            let bytes = encode_record(&rec);
+            assert_eq!(bytes[2], CATALOG_KIND_VERSION_11);
+            assert_eq!(decode_record(&bytes), Ok(rec));
+            let mut downgraded = bytes.clone();
+            downgraded[2] = CATALOG_KIND_VERSION_10;
+            assert!(
+                decode_record(&downgraded).is_err(),
+                "downgraded v11 record must fail under v10"
             );
         }
     }

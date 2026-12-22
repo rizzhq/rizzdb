@@ -1300,6 +1300,7 @@ mod schema_stability_tests {
                 name: "v".to_owned(),
                 sql: "SELECT 1".to_owned(),
                 columns: Vec::new(),
+                deps: Vec::new(),
             })),
         });
         let v5 = CatalogVersion::new(5);
@@ -1319,6 +1320,7 @@ mod schema_stability_tests {
                 last_value: 1,
                 is_called: false,
                 owned_by: None,
+                owned_by_id: None,
                 identity: None,
             })),
             value_only: false,

@@ -708,6 +708,7 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
         last_value: 1,
         is_called: false,
         owned_by: None,
+        owned_by_id: None,
         identity: None,
     };
     let seq_other = SequenceDef {

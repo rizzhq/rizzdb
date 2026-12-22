@@ -17,12 +17,14 @@ pub enum Utility {
         /// The index.
         name: String,
     },
-    /// `DROP TABLE [IF EXISTS] name`.
+    /// `DROP TABLE [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropTable {
         /// The table.
         name: String,
         /// Whether a missing table is not an error.
         if_exists: bool,
+        /// Whether dependent views/constraints should be dropped (`CASCADE`).
+        cascade: bool,
     },
     /// `ALTER TABLE table <op>`.
     AlterTable {
@@ -31,12 +33,14 @@ pub enum Utility {
         /// The change.
         op: AlterTableOp,
     },
-    /// `TRUNCATE [TABLE] table [RESTART IDENTITY | CONTINUE IDENTITY]`.
+    /// `TRUNCATE [TABLE] table [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate {
         /// The table.
         table: String,
         /// Whether owned sequences should be restarted (`RESTART IDENTITY`).
         restart_identity: bool,
+        /// Whether referencing tables should also be truncated (`CASCADE`).
+        cascade: bool,
     },
     /// `CREATE [OR REPLACE] VIEW name [(cols)] AS <select>`.
     CreateView(CreateView),
@@ -223,10 +227,12 @@ pub enum AlterTableOp {
         /// Its length or precision bound.
         type_bound: Option<ColumnTypeBound>,
     },
-    /// `DROP [COLUMN] name`.
+    /// `DROP [COLUMN] name [CASCADE | RESTRICT]`.
     DropColumn {
         /// The column.
         name: String,
+        /// Whether dependent views/constraints should be dropped (`CASCADE`).
+        cascade: bool,
     },
     /// `RENAME [COLUMN] old TO new`.
     RenameColumn {

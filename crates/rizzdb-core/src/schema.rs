@@ -391,13 +391,29 @@ pub enum SchemaChange {
         /// The slot.
         column: ColumnId,
     },
+    /// Drops every foreign-key constraint on this table referencing `parent_table`
+    /// (`DROP TABLE parent CASCADE` / `DROP SCHEMA s CASCADE`; `ADR-0099`).
+    DropForeignKeysReferencing {
+        /// Referenced parent table whose incoming FKs are removed.
+        parent_table: TableId,
+    },
+    /// Clears the `DEFAULT` expression on `column` (`DROP SEQUENCE ... CASCADE`; `ADR-0099`).
+    DropColumnDefault {
+        /// Column whose default is cleared.
+        column: ColumnId,
+    },
 }
 
 impl SchemaChange {
-    /// Whether the change alters the table's shape (`ADD` or `DROP`; a rename does not, ADR
-    /// 0020).
+    /// Whether the change alters the table's shape (`ADD` or `DROP`; a rename or metadata-only
+    /// constraint/default change does not, ADR-0020).
     pub fn changes_shape(&self) -> bool {
-        !matches!(self, SchemaChange::RenameColumn { .. })
+        !matches!(
+            self,
+            SchemaChange::RenameColumn { .. }
+                | SchemaChange::DropForeignKeysReferencing { .. }
+                | SchemaChange::DropColumnDefault { .. }
+        )
     }
 }
 
@@ -611,6 +627,17 @@ impl TableDef {
                 next.evolution.dropped.insert(*column, ts);
                 next.constraints.default_exprs.remove(column);
                 next.constraints.type_bounds.remove(column);
+            }
+            SchemaChange::DropForeignKeysReferencing { parent_table } => {
+                next.constraints
+                    .foreign_keys
+                    .retain(|fk| fk.parent_table != *parent_table);
+            }
+            SchemaChange::DropColumnDefault { column } => {
+                if !live(*column) {
+                    return invalid(format!("no live column {column}"));
+                }
+                next.constraints.default_exprs.remove(column);
             }
         }
         if change.changes_shape() {
@@ -928,15 +955,40 @@ pub struct IndexDef {
     pub kind: IndexKind,
 }
 
+/// Explicit catalog dependency recorded for a persisted SQL view (`ADR-0099`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ViewDep {
+    /// Dependency on a table (`column_id = None` for whole-table, `Some(cid)` for a column).
+    Table {
+        /// Referenced table ID.
+        table_id: TableId,
+        /// Referenced column ID, when the view reads a specific column.
+        column_id: Option<ColumnId>,
+    },
+    /// Dependency on another persisted view by canonical object key.
+    View {
+        /// Canonical view key.
+        name: String,
+    },
+    /// Dependency on a persisted sequence by canonical object key.
+    Sequence {
+        /// Canonical sequence key.
+        name: String,
+    },
+}
+
 /// Definition of a persisted SQL view (`CREATE [OR REPLACE] VIEW`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewDef {
     /// View name (case-preserved; matched ASCII case-insensitively).
     pub name: String,
-    /// Defining `SELECT` query SQL text.
+    /// Defining `SELECT` query SQL text (with `SELECT *` / `t.*` expanded at view creation,
+    /// `ADR-0099`).
     pub sql: String,
     /// Output column names and types validated at creation/replacement time.
     pub columns: Vec<(String, DataType)>,
+    /// Explicit ID-based catalog dependencies (`ADR-0099`).
+    pub deps: Vec<ViewDep>,
 }
 
 /// Splits an internal object key (`"users"` or `"analytics.events"`) into `(schema, name)`.
@@ -958,6 +1010,43 @@ pub fn make_schema_key(schema: &str, name: &str) -> String {
     } else {
         format!("{}.{name}", schema.to_ascii_lowercase())
     }
+}
+
+/// Strips optional PostgreSQL double-quoting from a single identifier segment.
+fn unquote_ident_part(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].replace("\"\"", "\"")
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Splits an optionally double-quoted `schema.name` or `name` reference into
+/// `(Option<schema>, name)`.
+#[must_use]
+pub fn parse_qualified_ident(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+        } else if bytes[i] == b'.' && !in_quotes {
+            let sch = unquote_ident_part(&trimmed[..i]);
+            let obj = unquote_ident_part(&trimmed[i + 1..]);
+            if !sch.is_empty() && !obj.is_empty() {
+                return (Some(sch), obj);
+            }
+        }
+        i += 1;
+    }
+    (None, unquote_ident_part(trimmed))
 }
 
 /// PostgreSQL identity column generation mode (`GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`).
@@ -1023,13 +1112,47 @@ pub struct SequenceDef {
     pub last_value: i64,
     /// `false` until the first `nextval` or `setval(seq, v, true)`; `true` afterwards.
     pub is_called: bool,
-    /// Optional owning `(table_key, column_name)` for `SERIAL`, `IDENTITY`, or `OWNED BY`.
+    /// Optional owning `(table_key, column_name)` for display / legacy compatibility.
     pub owned_by: Option<(String, String)>,
+    /// Stable ID-based owner `(TableId, ColumnId)` (`ADR-0099`); survives `RENAME COLUMN` and is
+    /// remapped on `TRUNCATE`.
+    pub owned_by_id: Option<(TableId, ColumnId)>,
     /// Optional `GENERATED ... AS IDENTITY` kind when backing an identity column.
     pub identity: Option<IdentityKind>,
 }
 
 impl SequenceDef {
+    /// Returns whether this sequence is owned by `(table_id, col_id)`, preferring stable IDs and
+    /// falling back to `(table_name, col_name)` only for legacy v10 records lacking `owned_by_id`.
+    #[must_use]
+    pub fn is_owned_by(
+        &self,
+        table_id: TableId,
+        col_id: ColumnId,
+        table_name: &str,
+        col_name: &str,
+    ) -> bool {
+        if let Some((tid, cid)) = self.owned_by_id {
+            tid == table_id && cid == col_id
+        } else {
+            self.owned_by.as_ref().is_some_and(|(t, c)| {
+                t.eq_ignore_ascii_case(table_name) && c.eq_ignore_ascii_case(col_name)
+            })
+        }
+    }
+
+    /// Returns whether this sequence is owned by any column of `table_id` (or legacy `table_name`).
+    #[must_use]
+    pub fn is_owned_by_table(&self, table_id: TableId, table_name: &str) -> bool {
+        if let Some((tid, _)) = self.owned_by_id {
+            tid == table_id
+        } else {
+            self.owned_by
+                .as_ref()
+                .is_some_and(|(t, _)| t.eq_ignore_ascii_case(table_name))
+        }
+    }
+
     /// Returns the inclusive `(min, max)` integer bounds for a sequence's backing integer type.
     pub fn type_limits(data_type: DataType) -> Result<(i64, i64)> {
         match data_type {
@@ -1075,6 +1198,7 @@ impl SequenceDef {
             last_value: 1,
             is_called: false,
             owned_by,
+            owned_by_id: None,
             identity,
         })
     }
