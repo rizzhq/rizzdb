@@ -102,10 +102,20 @@ impl Parsed {
         }
     }
 
-    /// Whether this statement is a `SELECT` with a `FOR UPDATE | FOR SHARE` locking clause.
+    /// Whether executing this statement may acquire row locks (`SELECT ... FOR UPDATE/SHARE`,
+    /// including nested CTEs, derived tables, subqueries, set-operation branches, and
+    /// `EXPLAIN ANALYZE` wrapping any locking query).
     #[must_use]
     pub fn is_locking_select(&self) -> bool {
-        matches!(&self.stmt, Statement::Select(s) if !s.locking.is_empty())
+        match &self.stmt {
+            Statement::Select(s) => select_has_locking(s),
+            Statement::Explain {
+                analyze: true,
+                query,
+                ..
+            } => select_has_locking(query),
+            _ => false,
+        }
     }
 
     pub(crate) fn stmt(&self) -> &Statement {
@@ -1209,6 +1219,120 @@ fn untyped(message: String) -> Error {
     Error::InvalidQuery { message }
 }
 
+fn select_has_locking(s: &crate::parser::SelectStmt) -> bool {
+    if !s.locking.is_empty() {
+        return true;
+    }
+    if s.ctes.iter().any(|c| select_has_locking(&c.query)) {
+        return true;
+    }
+    if s.from.as_ref().is_some_and(table_ref_has_locking) {
+        return true;
+    }
+    if s.joins
+        .iter()
+        .any(|j| table_ref_has_locking(&j.table) || j.on.as_ref().is_some_and(expr_has_locking))
+    {
+        return true;
+    }
+    if s.items.iter().any(|item| match item {
+        crate::parser::SelectItem::Expr { expr, .. } => expr_has_locking(expr),
+        _ => false,
+    }) {
+        return true;
+    }
+    if s.filter.as_ref().is_some_and(expr_has_locking)
+        || s.group_by.iter().any(expr_has_locking)
+        || s.having.as_ref().is_some_and(expr_has_locking)
+        || s.windows.iter().any(|(_, w)| window_spec_has_locking(w))
+        || s.order_by.iter().any(|o| match &o.target {
+            crate::parser::OrderTarget::Expr(e) => expr_has_locking(e),
+            _ => false,
+        })
+        || s.limit_expr.as_deref().is_some_and(expr_has_locking)
+        || s.offset_expr.as_deref().is_some_and(expr_has_locking)
+    {
+        return true;
+    }
+    s.unions.iter().any(|(_, _, arm)| select_has_locking(arm))
+}
+
+fn table_ref_has_locking(tr: &crate::parser::TableRef) -> bool {
+    tr.subquery.as_deref().is_some_and(select_has_locking)
+        || tr
+            .table_func
+            .as_ref()
+            .is_some_and(|(_, args)| args.iter().any(expr_has_locking))
+}
+
+fn window_spec_has_locking(w: &crate::parser::SqlWindowSpec) -> bool {
+    w.partition_by.iter().any(expr_has_locking)
+        || w.order_by.iter().any(|(e, _)| expr_has_locking(e))
+        || w.frame.as_ref().is_some_and(|f| {
+            let bound = |b: &crate::parser::SqlWindowFrameBound| match b {
+                crate::parser::SqlWindowFrameBound::Preceding(e)
+                | crate::parser::SqlWindowFrameBound::Following(e) => expr_has_locking(e),
+                _ => false,
+            };
+            bound(&f.start) || bound(&f.end)
+        })
+}
+
+fn expr_has_locking(e: &crate::parser::SqlExpr) -> bool {
+    use crate::parser::{SqlExpr, SqlWindowOver};
+    match e {
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Agg {
+            arg,
+            delim,
+            filter,
+            order_by,
+            ..
+        } => {
+            arg.as_deref().is_some_and(expr_has_locking)
+                || delim.as_deref().is_some_and(expr_has_locking)
+                || filter.as_deref().is_some_and(expr_has_locking)
+                || order_by
+                    .as_deref()
+                    .is_some_and(|obs| obs.iter().any(|(e, _)| expr_has_locking(e)))
+        }
+        SqlExpr::Window(w) => {
+            w.args.iter().any(expr_has_locking)
+                || w.filter.as_deref().is_some_and(expr_has_locking)
+                || match &w.over {
+                    SqlWindowOver::Named(_) => false,
+                    SqlWindowOver::Inline(spec) => window_spec_has_locking(spec),
+                }
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_has_locking(a) || expr_has_locking(b),
+        SqlExpr::Not(x) | SqlExpr::IsNull(x) | SqlExpr::Neg(x) | SqlExpr::Cast { expr: x, .. } => {
+            expr_has_locking(x)
+        }
+        SqlExpr::Like { expr, pattern, .. } => expr_has_locking(expr) || expr_has_locking(pattern),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_locking)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_locking(w) || expr_has_locking(t))
+                || else_expr.as_deref().is_some_and(expr_has_locking)
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(expr_has_locking),
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            expr_has_locking(expr) || select_has_locking(subquery)
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => select_has_locking(subquery),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,5 +1472,40 @@ mod tests {
             bind(&parse("BEGIN").unwrap(), &OneTable::new(), &[]).unwrap(),
             BoundStatement::Other(StatementKind::Begin)
         ));
+    }
+
+    #[test]
+    fn is_locking_select_detects_nested_and_explain_analyze() {
+        assert!(!parse("SELECT id FROM t").unwrap().is_locking_select());
+        assert!(
+            parse("SELECT id FROM t WHERE id = 1 FOR UPDATE")
+                .unwrap()
+                .is_locking_select()
+        );
+        assert!(
+            parse("WITH c AS (SELECT id FROM t WHERE id = 1 FOR UPDATE) SELECT * FROM c")
+                .unwrap()
+                .is_locking_select()
+        );
+        assert!(
+            parse("SELECT * FROM (SELECT id FROM t WHERE id = 1 FOR SHARE) s")
+                .unwrap()
+                .is_locking_select()
+        );
+        assert!(
+            parse("SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE id = 1 FOR UPDATE)")
+                .unwrap()
+                .is_locking_select()
+        );
+        assert!(
+            parse("EXPLAIN ANALYZE SELECT id FROM t WHERE id = 1 FOR UPDATE")
+                .unwrap()
+                .is_locking_select()
+        );
+        assert!(
+            !parse("EXPLAIN SELECT id FROM t WHERE id = 1 FOR UPDATE")
+                .unwrap()
+                .is_locking_select()
+        );
     }
 }

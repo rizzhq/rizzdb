@@ -468,6 +468,61 @@ impl Catalog {
             .ok_or(Error::UnknownTable { table })
     }
 
+    /// Returns `true` if `table` is live at `to_ver` and neither its `TableDef` nor any index
+    /// belonging to `table` changed in `(from_ver, to_ver]`. Unrelated DDL on other tables, views,
+    /// schemas, or sequences returns `true`.
+    pub fn table_schema_unchanged_since(
+        &self,
+        from_ver: CatalogVersion,
+        to_ver: CatalogVersion,
+        table: TableId,
+    ) -> bool {
+        if self.table_dropped(to_ver, table) {
+            return false;
+        }
+        if from_ver == to_ver {
+            return self.table_def(to_ver, table).is_ok();
+        }
+        if to_ver < from_ver {
+            return false;
+        }
+        // Any TableDef evolution (ADD/DROP/RENAME COLUMN, constraint change) on `table` in
+        // `(from_ver, to_ver]`.
+        let t_lo = self.tables.partition_point(|e| e.version <= from_ver);
+        let t_hi = self.tables.partition_point(|e| e.version <= to_ver);
+        if self.tables[t_lo..t_hi].iter().any(|e| e.def.id == table) {
+            return false;
+        }
+        // Any newly created index on `table` in `(from_ver, to_ver]`.
+        let i_lo = self.indexes.partition_point(|e| e.version <= from_ver);
+        let i_hi = self.indexes.partition_point(|e| e.version <= to_ver);
+        if self.indexes[i_lo..i_hi]
+            .iter()
+            .any(|e| e.def.table == table)
+        {
+            return false;
+        }
+        // Any index lifecycle event on an index of `table` in `(from_ver, to_ver]` (`DropTable`
+        // at or below `to_ver` is already rejected by `table_dropped(to_ver, table)` above).
+        let l_lo = self.lifecycle.partition_point(|e| e.version <= from_ver);
+        let l_hi = self.lifecycle.partition_point(|e| e.version <= to_ver);
+        for lc in &self.lifecycle[l_lo..l_hi] {
+            match lc.change {
+                Lifecycle::IndexReady(idx)
+                | Lifecycle::IndexFailed(idx, _)
+                | Lifecycle::DropIndex(idx)
+                    if self.indexes[..i_hi]
+                        .iter()
+                        .any(|e| e.def.id == idx && e.def.table == table) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        self.table_def(to_ver, table).is_ok()
+    }
+
     /// The live table named `name` at `version` (ignores tables dropped at or below `version`).
     pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
         let n = self.tables.partition_point(|e| e.version <= version);
@@ -1170,5 +1225,166 @@ mod loom_tests {
             }
             writer.join().unwrap();
         });
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod schema_stability_tests {
+    use std::sync::Arc;
+
+    use rizzdb_core::{
+        CatalogVersion, ColumnDef, ColumnId, DataType, IndexDef, IndexId, SequenceDef, TableDef,
+        TableId, Timestamp, ViewDef,
+    };
+
+    use super::{
+        Catalog, CatalogEntry, IndexEntry, Lifecycle, LifecycleEntry, SchemaEntry, SequenceEntry,
+        ViewEntry,
+    };
+
+    fn make_table(id: TableId, name: &str) -> Arc<TableDef> {
+        Arc::new(TableDef {
+            id,
+            name: name.to_owned(),
+            columns: vec![ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: Default::default(),
+            evolution: Default::default(),
+            constraints: Default::default(),
+        })
+    }
+
+    #[test]
+    fn table_schema_unchanged_since_handles_target_and_unrelated_ddl() {
+        let mut cat = Catalog::default();
+        let t1 = TableId::new(1);
+        let t2 = TableId::new(2);
+        let v1 = CatalogVersion::new(1);
+        cat.tables.push(CatalogEntry {
+            commit_ts: Timestamp::new(1),
+            version: v1,
+            def: make_table(t1, "t1"),
+        });
+
+        // Same version: live table -> true, missing table -> false.
+        assert!(cat.table_schema_unchanged_since(v1, v1, t1));
+        assert!(!cat.table_schema_unchanged_since(v1, v1, t2));
+        // Inverted version range -> false.
+        assert!(!cat.table_schema_unchanged_since(CatalogVersion::new(2), v1, t1));
+
+        // Unrelated table, schema, view, sequence DDL leave t1 unchanged.
+        let v2 = CatalogVersion::new(2);
+        cat.tables.push(CatalogEntry {
+            commit_ts: Timestamp::new(2),
+            version: v2,
+            def: make_table(t2, "t2"),
+        });
+        let v3 = CatalogVersion::new(3);
+        cat.schemas.push(SchemaEntry {
+            commit_ts: Timestamp::new(3),
+            version: v3,
+            key: Arc::from("other"),
+            live: true,
+        });
+        let v4 = CatalogVersion::new(4);
+        cat.views.push(ViewEntry {
+            commit_ts: Timestamp::new(4),
+            version: v4,
+            key: Arc::from("v"),
+            def: Some(Arc::new(ViewDef {
+                name: "v".to_owned(),
+                sql: "SELECT 1".to_owned(),
+                columns: Vec::new(),
+            })),
+        });
+        let v5 = CatalogVersion::new(5);
+        cat.sequences.push(SequenceEntry {
+            commit_ts: Timestamp::new(5),
+            version: v5,
+            key: Arc::from("seq"),
+            def: Some(Arc::new(SequenceDef {
+                name: "seq".to_owned(),
+                data_type: DataType::Int64,
+                increment: 1,
+                min_value: 1,
+                max_value: i64::MAX,
+                start_value: 1,
+                cache: 1,
+                cycle: false,
+                last_value: 1,
+                is_called: false,
+                owned_by: None,
+                identity: None,
+            })),
+            value_only: false,
+        });
+        let v6 = CatalogVersion::new(6);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(6),
+            version: v6,
+            change: Lifecycle::DropTable(t2),
+        });
+        assert!(cat.table_schema_unchanged_since(v1, v6, t1));
+        assert!(!cat.table_schema_unchanged_since(v2, v6, t2));
+
+        // Creating an index on t1 invalidates (v1, v7], while (v7, v7] is unchanged.
+        let v7 = CatalogVersion::new(7);
+        let idx1 = IndexId::new(10);
+        cat.indexes.push(IndexEntry {
+            commit_ts: Timestamp::new(7),
+            version: v7,
+            def: IndexDef::bitmap(idx1, "idx_t1", t1, ColumnId::ZERO),
+        });
+        assert!(!cat.table_schema_unchanged_since(v1, v7, t1));
+        assert!(cat.table_schema_unchanged_since(v7, v7, t1));
+
+        // IndexReady / IndexFailed / DropIndex on t1's index invalidate t1.
+        let v8 = CatalogVersion::new(8);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(8),
+            version: v8,
+            change: Lifecycle::IndexReady(idx1),
+        });
+        assert!(!cat.table_schema_unchanged_since(v7, v8, t1));
+
+        let v9 = CatalogVersion::new(9);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(9),
+            version: v9,
+            change: Lifecycle::IndexFailed(idx1, Arc::from("dup")),
+        });
+        assert!(!cat.table_schema_unchanged_since(v8, v9, t1));
+
+        let v10 = CatalogVersion::new(10);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(10),
+            version: v10,
+            change: Lifecycle::DropIndex(idx1),
+        });
+        assert!(!cat.table_schema_unchanged_since(v9, v10, t1));
+
+        // AlterTable (new TableDef version) invalidates t1.
+        let v11 = CatalogVersion::new(11);
+        cat.tables.push(CatalogEntry {
+            commit_ts: Timestamp::new(11),
+            version: v11,
+            def: make_table(t1, "t1"),
+        });
+        assert!(!cat.table_schema_unchanged_since(v10, v11, t1));
+
+        // DropTable invalidates t1.
+        let v12 = CatalogVersion::new(12);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(12),
+            version: v12,
+            change: Lifecycle::DropTable(t1),
+        });
+        assert!(!cat.table_schema_unchanged_since(v11, v12, t1));
+        assert!(!cat.table_schema_unchanged_since(v12, v12, t1));
     }
 }

@@ -1,0 +1,1210 @@
+//! Unified SQL session state machine shared by `rizzdb-server` (pgwire) and embedded
+//! `rizzdb::Connection` (PostgreSQL `TBlockState` + `FirstSnapshotSet` model; ADR-0082).
+//!
+//! Centralizing transaction block states (`Idle`, `Implicit`, `Explicit`, `Aborted`), savepoint
+//! stack management, session GUCs, per-session sequence state (`currval`/`lastval`), and
+//! ADR-0082 lock-wait retries here guarantees that embedded and wire sessions obey identical
+//! snapshot-stability, savepoint, and retry invariants.
+
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use rizzdb_core::{CatalogVersion, Error, Result, Timestamp, Value};
+use rizzdb_txn::{Engine, OwnedTxn, TxnSavepoint};
+
+use crate::{PreparedSql, SessionSeqState, SqlResult, Statement};
+
+/// Maximum number of fresh-snapshot retries after a lock-wait `WriteConflict` (ADR-0082).
+pub const MAX_LOCK_WAIT_RETRIES: usize = 64;
+
+/// Maximum number of active nested savepoints in one transaction.
+pub const MAX_SAVEPOINTS_PER_TXN: usize = 256;
+
+/// Maximum length in bytes of a savepoint name.
+pub const MAX_SAVEPOINT_NAME_BYTES: usize = 256;
+
+/// Maximum length in bytes of a session GUC value.
+pub const MAX_GUC_VALUE_BYTES: usize = 4096;
+
+/// Mutable PostgreSQL session GUC values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GucValues {
+    /// Client-reported `application_name`.
+    pub application_name: String,
+    /// Client character encoding (`UTF8`).
+    pub client_encoding: String,
+    /// `DateStyle` setting.
+    pub date_style: String,
+    /// `IntervalStyle` setting.
+    pub interval_style: String,
+    /// `TimeZone` setting.
+    pub time_zone: String,
+    /// Schema `search_path` setting.
+    pub search_path: String,
+    /// `extra_float_digits` setting.
+    pub extra_float_digits: String,
+    /// `client_min_messages` setting.
+    pub client_min_messages: String,
+    /// `bytea_output` setting.
+    pub bytea_output: String,
+    /// Effective per-statement lock wait timeout (`None` disables the limit).
+    pub lock_timeout: Option<Duration>,
+}
+
+impl Default for GucValues {
+    fn default() -> Self {
+        Self {
+            application_name: String::new(),
+            client_encoding: "UTF8".to_owned(),
+            date_style: "ISO, MDY".to_owned(),
+            interval_style: "postgres".to_owned(),
+            time_zone: "UTC".to_owned(),
+            search_path: "\"$user\", public".to_owned(),
+            extra_float_digits: "1".to_owned(),
+            client_min_messages: "notice".to_owned(),
+            bytea_output: "hex".to_owned(),
+            lock_timeout: None,
+        }
+    }
+}
+
+/// Per-session PostgreSQL configuration parameters (GUCs), preserving startup `reset_val`s so
+/// `RESET` / `RESET ALL` / `DISCARD ALL` restore startup settings.
+#[derive(Clone, Debug, Default)]
+pub struct SessionGucs {
+    cur: GucValues,
+    defaults: GucValues,
+}
+
+impl SessionGucs {
+    /// Builds session GUCs from startup key-value parameters, ignoring unknown/unsupported keys
+    /// during startup handshake while capturing accepted values as reset defaults.
+    #[must_use]
+    pub fn from_startup(params: &[(String, String)]) -> Self {
+        let mut gucs = Self::default();
+        for (k, v) in params {
+            let _ = gucs.set_param(k, Some(v));
+        }
+        gucs.defaults = gucs.cur.clone();
+        gucs
+    }
+
+    /// Current GUC values.
+    #[must_use]
+    pub fn cur(&self) -> &GucValues {
+        &self.cur
+    }
+
+    /// Effective `lock_timeout` GUC.
+    #[must_use]
+    pub fn lock_timeout(&self) -> Option<Duration> {
+        self.cur.lock_timeout
+    }
+
+    /// Effective raw `search_path` GUC string.
+    #[must_use]
+    pub fn search_path(&self) -> &str {
+        &self.cur.search_path
+    }
+
+    /// Updates a supported session GUC (`value == None` resets to startup default). Returns
+    /// `Some((report_name, new_value))` when PostgreSQL `GUC_REPORT` requires a `ParameterStatus`.
+    pub fn set_param(
+        &mut self,
+        raw_param: &str,
+        value: Option<&str>,
+    ) -> Result<Option<(&'static str, String)>> {
+        if let Some(v) = value
+            && v.len() > MAX_GUC_VALUE_BYTES
+        {
+            return Err(Error::InvalidValue {
+                message: format!(
+                    "configuration parameter {raw_param:?} value exceeds maximum length ({MAX_GUC_VALUE_BYTES} bytes)"
+                ),
+            });
+        }
+        let def = &self.defaults;
+        let key = raw_param.to_ascii_lowercase();
+        match key.as_str() {
+            "application_name" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.application_name.clone());
+                self.cur.application_name = next.clone();
+                Ok(Some(("application_name", next)))
+            }
+            "client_encoding" | "names" => {
+                let next = match value {
+                    None => def.client_encoding.clone(),
+                    Some(v)
+                        if v.eq_ignore_ascii_case("UTF8")
+                            || v.eq_ignore_ascii_case("UTF-8")
+                            || v.eq_ignore_ascii_case("UNICODE") =>
+                    {
+                        "UTF8".to_owned()
+                    }
+                    Some(other) => {
+                        return Err(Error::Unsupported {
+                            message: format!(
+                                "unsupported client_encoding {other:?} (only UTF8 is supported)"
+                            ),
+                        });
+                    }
+                };
+                self.cur.client_encoding = next.clone();
+                Ok(Some(("client_encoding", next)))
+            }
+            "datestyle" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.date_style.clone());
+                self.cur.date_style = next.clone();
+                Ok(Some(("DateStyle", next)))
+            }
+            "intervalstyle" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.interval_style.clone());
+                self.cur.interval_style = next.clone();
+                Ok(Some(("IntervalStyle", next)))
+            }
+            "timezone" | "time zone" => {
+                let next = match value {
+                    None => def.time_zone.clone(),
+                    Some(v) if v.eq_ignore_ascii_case("LOCAL") => def.time_zone.clone(),
+                    Some(v) => v.to_owned(),
+                };
+                self.cur.time_zone = next.clone();
+                Ok(Some(("TimeZone", next)))
+            }
+            "search_path" => {
+                self.cur.search_path = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.search_path.clone());
+                Ok(None)
+            }
+            "extra_float_digits" => {
+                self.cur.extra_float_digits = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.extra_float_digits.clone());
+                Ok(None)
+            }
+            "client_min_messages" => {
+                self.cur.client_min_messages = value
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| def.client_min_messages.clone());
+                Ok(None)
+            }
+            "bytea_output" => {
+                self.cur.bytea_output = value
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| def.bytea_output.clone());
+                Ok(None)
+            }
+            "standard_conforming_strings" => {
+                let is_on = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
+                });
+                if !is_on {
+                    return Err(Error::Unsupported {
+                        message: "standard_conforming_strings cannot be disabled in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                Ok(Some(("standard_conforming_strings", "on".to_owned())))
+            }
+            "default_transaction_read_only" => {
+                let is_off = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0"
+                });
+                if !is_off {
+                    return Err(Error::Unsupported {
+                        message: "default_transaction_read_only = on is not supported in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            "lock_timeout" => {
+                self.cur.lock_timeout = match value {
+                    None => def.lock_timeout,
+                    Some(v) => Self::parse_timeout(v)?,
+                };
+                Ok(None)
+            }
+            _ => Err(Error::Unsupported {
+                message: format!("unsupported SET/RESET parameter {raw_param:?}"),
+            }),
+        }
+    }
+
+    fn parse_timeout(raw: &str) -> Result<Option<Duration>> {
+        let s = raw.trim();
+        let lower = s.to_ascii_lowercase();
+        let (num_str, mult_ms): (&str, u64) = if let Some(p) = lower.strip_suffix("ms") {
+            (p.trim(), 1)
+        } else if let Some(p) = lower.strip_suffix("min") {
+            (p.trim(), 60_000)
+        } else if let Some(p) = lower.strip_suffix('s') {
+            (p.trim(), 1_000)
+        } else if let Some(p) = lower.strip_suffix('h') {
+            (p.trim(), 3_600_000)
+        } else {
+            (lower.as_str(), 1)
+        };
+        let n: u64 = num_str.parse().map_err(|_| Error::InvalidParameterValue {
+            message: format!("invalid value for parameter \"lock_timeout\": {raw:?}"),
+        })?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(Duration::from_millis(n.saturating_mul(mult_ms))))
+        }
+    }
+
+    /// Resets all GUCs to their startup defaults and returns `GUC_REPORT` updates for parameters
+    /// whose effective value changed.
+    pub fn reset_all(&mut self) -> Vec<(&'static str, String)> {
+        let def = &self.defaults;
+        let mut updates = Vec::new();
+        if self.cur.application_name != def.application_name {
+            updates.push(("application_name", def.application_name.clone()));
+        }
+        if self.cur.client_encoding != def.client_encoding {
+            updates.push(("client_encoding", def.client_encoding.clone()));
+        }
+        if self.cur.date_style != def.date_style {
+            updates.push(("DateStyle", def.date_style.clone()));
+        }
+        if self.cur.interval_style != def.interval_style {
+            updates.push(("IntervalStyle", def.interval_style.clone()));
+        }
+        if self.cur.time_zone != def.time_zone {
+            updates.push(("TimeZone", def.time_zone.clone()));
+        }
+        self.cur = def.clone();
+        updates
+    }
+
+    fn format_timeout(timeout: Option<Duration>) -> String {
+        match timeout {
+            None => "0".to_owned(),
+            Some(d) => {
+                let ms = d.as_millis();
+                if ms == 0 {
+                    "0".to_owned()
+                } else if ms.is_multiple_of(1000) {
+                    format!("{}s", ms / 1000)
+                } else {
+                    format!("{ms}ms")
+                }
+            }
+        }
+    }
+
+    /// Returns the formatted string value for `SHOW <what>`.
+    pub fn show_param(&self, what: &str, statement_timeout: Option<Duration>) -> Result<String> {
+        let key = what.to_ascii_lowercase();
+        let val = match key.as_str() {
+            "server_version" => "19.0 (RizzDB)".to_owned(),
+            "server_version_num" => "190000".to_owned(),
+            "transaction_isolation" | "default_transaction_isolation" => {
+                "repeatable read".to_owned()
+            }
+            "transaction_read_only" | "default_transaction_read_only" => "off".to_owned(),
+            "server_encoding" => "UTF8".to_owned(),
+            "client_encoding" => self.cur.client_encoding.clone(),
+            "standard_conforming_strings" | "integer_datetimes" => "on".to_owned(),
+            "datestyle" => self.cur.date_style.clone(),
+            "intervalstyle" => self.cur.interval_style.clone(),
+            "timezone" | "time zone" => self.cur.time_zone.clone(),
+            "application_name" => self.cur.application_name.clone(),
+            "search_path" => self.cur.search_path.clone(),
+            "extra_float_digits" => self.cur.extra_float_digits.clone(),
+            "client_min_messages" => self.cur.client_min_messages.clone(),
+            "bytea_output" => self.cur.bytea_output.clone(),
+            "statement_timeout" => Self::format_timeout(statement_timeout),
+            "lock_timeout" => Self::format_timeout(self.cur.lock_timeout),
+            "max_identifier_length" => "63".to_owned(),
+            "is_superuser" => "on".to_owned(),
+            "in_hot_standby" => "off".to_owned(),
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message: format!("unrecognized configuration parameter \"{what}\""),
+                });
+            }
+        };
+        Ok(val)
+    }
+
+    /// Returns all `(name, setting, description)` entries for `SHOW ALL`.
+    #[must_use]
+    pub fn show_all(
+        &self,
+        statement_timeout: Option<Duration>,
+    ) -> Vec<(&'static str, String, &'static str)> {
+        vec![
+            (
+                "application_name",
+                self.cur.application_name.clone(),
+                "Sets the application name to be reported in statistics and logs.",
+            ),
+            (
+                "bytea_output",
+                self.cur.bytea_output.clone(),
+                "Sets the output format for bytea.",
+            ),
+            (
+                "client_encoding",
+                self.cur.client_encoding.clone(),
+                "Sets the client's character set encoding.",
+            ),
+            (
+                "client_min_messages",
+                self.cur.client_min_messages.clone(),
+                "Sets the message levels that are sent to the client.",
+            ),
+            (
+                "DateStyle",
+                self.cur.date_style.clone(),
+                "Sets the display format for date and time values.",
+            ),
+            (
+                "default_transaction_isolation",
+                "repeatable read".to_owned(),
+                "Sets the transaction isolation level of each new transaction.",
+            ),
+            (
+                "default_transaction_read_only",
+                "off".to_owned(),
+                "Sets the default read-only status of new transactions.",
+            ),
+            (
+                "extra_float_digits",
+                self.cur.extra_float_digits.clone(),
+                "Sets the number of digits displayed for floating-point values.",
+            ),
+            (
+                "in_hot_standby",
+                "off".to_owned(),
+                "Shows whether hot standby is currently active.",
+            ),
+            (
+                "integer_datetimes",
+                "on".to_owned(),
+                "Datetimes are integer based.",
+            ),
+            (
+                "IntervalStyle",
+                self.cur.interval_style.clone(),
+                "Sets the display format for interval values.",
+            ),
+            (
+                "is_superuser",
+                "on".to_owned(),
+                "Shows whether the current user is a superuser.",
+            ),
+            (
+                "max_identifier_length",
+                "63".to_owned(),
+                "Shows the maximum identifier length.",
+            ),
+            (
+                "search_path",
+                self.cur.search_path.clone(),
+                "Sets the schema search order for names that are not schema-qualified.",
+            ),
+            (
+                "server_encoding",
+                "UTF8".to_owned(),
+                "Sets the server (database) character set encoding.",
+            ),
+            (
+                "server_version",
+                "19.0 (RizzDB)".to_owned(),
+                "Shows the server version.",
+            ),
+            (
+                "server_version_num",
+                "190000".to_owned(),
+                "Shows the server version as an integer.",
+            ),
+            (
+                "standard_conforming_strings",
+                "on".to_owned(),
+                "Causes '...' strings to treat backslashes literally.",
+            ),
+            (
+                "statement_timeout",
+                Self::format_timeout(statement_timeout),
+                "Sets the maximum allowed duration of any statement.",
+            ),
+            (
+                "lock_timeout",
+                Self::format_timeout(self.cur.lock_timeout),
+                "Sets the maximum allowed duration of any wait for a lock.",
+            ),
+            (
+                "TimeZone",
+                self.cur.time_zone.clone(),
+                "Sets the time zone for displaying and interpreting time stamps.",
+            ),
+            (
+                "transaction_isolation",
+                "repeatable read".to_owned(),
+                "Sets the current transaction's isolation level.",
+            ),
+            (
+                "transaction_read_only",
+                "off".to_owned(),
+                "Sets the current transaction's read-only status.",
+            ),
+        ]
+    }
+}
+
+/// PostgreSQL-style transaction block state (`TBlockState` in `xact.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnBlockState {
+    /// Idle (`'I'`): no active transaction.
+    Idle,
+    /// Implicit transaction block started for a multi-statement Simple Query or an Extended Query
+    /// execution before `Sync`.
+    Implicit,
+    /// Explicit transaction block started by `BEGIN` / `START TRANSACTION` (`'T'`).
+    Explicit,
+    /// Aborted explicit transaction block (`'E'`): commands rejected until `ROLLBACK`, `COMMIT`
+    /// (which rolls back), or `ROLLBACK TO SAVEPOINT`.
+    Aborted,
+}
+
+/// Outcome of a PostgreSQL-style `BEGIN` command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeginOutcome {
+    /// Started a fresh explicit transaction from `Idle`.
+    Started,
+    /// Promoted an active `Implicit` transaction to `Explicit` without warning.
+    Promoted,
+    /// Already in an `Explicit` transaction (PostgreSQL emits warning `25001`).
+    AlreadyInTransaction,
+}
+
+/// Outcome of a PostgreSQL-style `COMMIT` command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Committed the active transaction, returning its commit timestamp (`None` if read-only).
+    Committed(Option<Timestamp>),
+    /// Rolled back an `Aborted` transaction block (PostgreSQL returns tag `ROLLBACK`).
+    RolledBackAborted,
+    /// No transaction was active (`Idle`).
+    NoActiveTransaction,
+}
+
+/// Unified SQL session state machine shared by `rizzdb-server` and embedded `rizzdb::Connection`.
+///
+/// Holds a `Weak<Engine>` so an idle session never prevents `Database::close` from releasing the
+/// engine; active transactions hold an [`OwnedTxn`] which pins the engine until commit/rollback.
+pub struct SqlSession {
+    engine: Weak<Engine>,
+    txn: Option<OwnedTxn>,
+    state: TxnBlockState,
+    savepoints: Vec<(String, TxnSavepoint)>,
+    gucs: SessionGucs,
+    seq_state: Arc<Mutex<SessionSeqState>>,
+}
+
+fn aborted_txn_error() -> Error {
+    Error::InvalidQuery {
+        message: "current transaction is aborted, commands ignored until end of transaction block"
+            .to_owned(),
+    }
+}
+
+impl SqlSession {
+    /// Creates a new idle session attached weakly to `engine` with startup `gucs`.
+    #[must_use]
+    pub fn new(engine: Weak<Engine>, gucs: SessionGucs) -> Self {
+        Self {
+            engine,
+            txn: None,
+            state: TxnBlockState::Idle,
+            savepoints: Vec::new(),
+            gucs,
+            // lock: leaf (held only to read/update per-session currval/lastval map)
+            seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
+        }
+    }
+
+    /// Resolves the backing engine, returning [`Error::Closed`] if dropped or closed.
+    pub fn engine(&self) -> Result<Arc<Engine>> {
+        let engine = self.engine.upgrade().ok_or(Error::Closed)?;
+        if engine.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(engine)
+    }
+
+    /// Current transaction block state.
+    #[must_use]
+    pub fn state(&self) -> TxnBlockState {
+        self.state
+    }
+
+    /// Whether the session is idle (no implicit, explicit, or aborted transaction block).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.state == TxnBlockState::Idle
+    }
+
+    /// Whether an implicit transaction is currently open.
+    #[must_use]
+    pub fn is_implicit(&self) -> bool {
+        self.state == TxnBlockState::Implicit
+    }
+
+    /// Whether an active (non-aborted) explicit transaction is currently open.
+    #[must_use]
+    pub fn is_explicit_active(&self) -> bool {
+        self.state == TxnBlockState::Explicit
+    }
+
+    /// Whether the session is inside an explicit transaction block (active or aborted).
+    #[must_use]
+    pub fn is_explicit_block(&self) -> bool {
+        matches!(self.state, TxnBlockState::Explicit | TxnBlockState::Aborted)
+    }
+
+    /// Whether the session is in an aborted explicit transaction block.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.state == TxnBlockState::Aborted
+    }
+
+    /// Whether any transaction block (implicit, explicit, or aborted) is open.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.state != TxnBlockState::Idle
+    }
+
+    /// Immutable reference to the active [`OwnedTxn`], if any.
+    #[must_use]
+    pub fn txn(&self) -> Option<&OwnedTxn> {
+        self.txn.as_ref()
+    }
+
+    /// Mutable reference to the active [`OwnedTxn`], if any.
+    pub fn txn_mut(&mut self) -> Option<&mut OwnedTxn> {
+        self.txn.as_mut()
+    }
+
+    /// Mutable reference to the active `Option<OwnedTxn>` slot (for wire `COPY` handlers).
+    pub fn txn_slot_mut(&mut self) -> &mut Option<OwnedTxn> {
+        &mut self.txn
+    }
+
+    /// Session GUCs.
+    #[must_use]
+    pub fn gucs(&self) -> &SessionGucs {
+        &self.gucs
+    }
+
+    /// Mutable session GUCs.
+    pub fn gucs_mut(&mut self) -> &mut SessionGucs {
+        &mut self.gucs
+    }
+
+    /// Shared per-session `currval`/`lastval` state.
+    #[must_use]
+    pub fn seq_state(&self) -> &Arc<Mutex<SessionSeqState>> {
+        &self.seq_state
+    }
+
+    /// Clears per-session `currval`/`lastval` sequence state (used by `DISCARD SEQUENCES`/`ALL`).
+    pub fn reset_seq_state(&self) {
+        if let Ok(mut seq) = self.seq_state.lock() {
+            seq.by_seq.clear();
+            seq.last = None;
+        }
+    }
+
+    /// Current catalog version visible to this session (the active transaction's snapshot version
+    /// when in a transaction, else the engine's latest committed catalog version).
+    #[must_use]
+    pub fn current_catalog_version(&self) -> CatalogVersion {
+        if let Some(tx) = self.txn.as_ref() {
+            tx.snapshot().catalog_version
+        } else if let Some(engine) = self.engine.upgrade() {
+            engine.catalog_version()
+        } else {
+            CatalogVersion::ZERO
+        }
+    }
+
+    /// PostgreSQL `ReadyForQuery` status byte (`b'I'`, `b'T'`, or `b'E'`).
+    #[must_use]
+    pub fn ready_status(&self) -> u8 {
+        debug_assert_ne!(
+            self.state,
+            TxnBlockState::Implicit,
+            "implicit transaction must be committed or aborted before ReadyForQuery"
+        );
+        match self.state {
+            TxnBlockState::Aborted => b'E',
+            TxnBlockState::Explicit | TxnBlockState::Implicit => b'T',
+            TxnBlockState::Idle => b'I',
+        }
+    }
+
+    /// Rejects non-transaction-ending commands when in [`TxnBlockState::Aborted`].
+    pub fn check_not_aborted(&self, is_txn_end: bool) -> Result<()> {
+        if self.state == TxnBlockState::Aborted && !is_txn_end {
+            return Err(aborted_txn_error());
+        }
+        Ok(())
+    }
+
+    /// Marks the active transaction's snapshot as used (e.g. before streaming row 0 of `SELECT` or
+    /// `COPY TO STDOUT`, or on entering `COPY FROM STDIN`).
+    pub fn mark_snapshot_used(&self) {
+        if let Some(tx) = self.txn.as_ref() {
+            tx.mark_snapshot_used();
+        }
+    }
+
+    /// Starts an implicit transaction block from `Idle`.
+    pub fn begin_implicit(&mut self) -> Result<()> {
+        if self.state != TxnBlockState::Idle {
+            return Err(Error::InvalidQuery {
+                message: "cannot begin implicit transaction while another transaction is active"
+                    .to_owned(),
+            });
+        }
+        debug_assert!(self.txn.is_none());
+        let engine = self.engine()?;
+        self.txn = Some(engine.session().begin()?);
+        self.state = TxnBlockState::Implicit;
+        self.savepoints.clear();
+        Ok(())
+    }
+
+    /// Ensures an implicit transaction is open when `implicit_eligible && self.is_idle()`.
+    pub fn ensure_implicit(&mut self, implicit_eligible: bool) -> Result<()> {
+        if implicit_eligible && self.state == TxnBlockState::Idle {
+            self.begin_implicit()?;
+        }
+        Ok(())
+    }
+
+    /// PostgreSQL-style `BEGIN` / `START TRANSACTION`: starts from `Idle`, promotes `Implicit`
+    /// without warning, or reports [`BeginOutcome::AlreadyInTransaction`] if already `Explicit`.
+    pub fn begin_explicit(&mut self) -> Result<BeginOutcome> {
+        self.check_not_aborted(false)?;
+        match self.state {
+            TxnBlockState::Explicit => Ok(BeginOutcome::AlreadyInTransaction),
+            TxnBlockState::Implicit => {
+                // Promote an active implicit transaction to an explicit transaction block without
+                // warning, matching PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS transition.
+                self.state = TxnBlockState::Explicit;
+                self.savepoints.clear();
+                Ok(BeginOutcome::Promoted)
+            }
+            TxnBlockState::Idle => {
+                let engine = self.engine()?;
+                self.txn = Some(engine.session().begin()?);
+                self.state = TxnBlockState::Explicit;
+                self.savepoints.clear();
+                Ok(BeginOutcome::Started)
+            }
+            TxnBlockState::Aborted => unreachable!("rejected by check_not_aborted"),
+        }
+    }
+
+    /// Strict `BEGIN` for embedded Rust callers: fails if any transaction is already open.
+    pub fn begin_explicit_strict(&mut self) -> Result<()> {
+        if self.state != TxnBlockState::Idle {
+            return Err(Error::InvalidQuery {
+                message: "a transaction is already active on this connection".to_owned(),
+            });
+        }
+        let engine = self.engine()?;
+        self.txn = Some(engine.session().begin()?);
+        self.state = TxnBlockState::Explicit;
+        self.savepoints.clear();
+        Ok(())
+    }
+
+    /// PostgreSQL-style `COMMIT`: commits `Explicit`/`Implicit`, rolls back `Aborted`, or returns
+    /// [`CommitOutcome::NoActiveTransaction`] when `Idle`.
+    pub fn commit_explicit(&mut self) -> Result<CommitOutcome> {
+        self.savepoints.clear();
+        match self.state {
+            TxnBlockState::Aborted => {
+                self.txn = None;
+                self.state = TxnBlockState::Idle;
+                Ok(CommitOutcome::RolledBackAborted)
+            }
+            TxnBlockState::Explicit | TxnBlockState::Implicit => {
+                let tx = self.txn.take();
+                self.state = TxnBlockState::Idle;
+                let ts = if let Some(tx) = tx {
+                    tx.commit()?
+                } else {
+                    None
+                };
+                Ok(CommitOutcome::Committed(ts))
+            }
+            TxnBlockState::Idle => Ok(CommitOutcome::NoActiveTransaction),
+        }
+    }
+
+    /// Strict `COMMIT` for embedded Rust callers: returns [`Error::NoActiveTransaction`] if idle.
+    pub fn commit_explicit_strict(&mut self) -> Result<Option<Timestamp>> {
+        self.savepoints.clear();
+        match self.state {
+            TxnBlockState::Idle => Err(Error::NoActiveTransaction),
+            TxnBlockState::Aborted => {
+                self.txn = None;
+                self.state = TxnBlockState::Idle;
+                Err(aborted_txn_error())
+            }
+            TxnBlockState::Explicit | TxnBlockState::Implicit => {
+                let Some(tx) = self.txn.take() else {
+                    self.state = TxnBlockState::Idle;
+                    return Err(Error::NoActiveTransaction);
+                };
+                self.state = TxnBlockState::Idle;
+                tx.commit()
+            }
+        }
+    }
+
+    /// PostgreSQL-style `ROLLBACK`: unconditionally aborts any active/aborted transaction and
+    /// returns to `Idle`.
+    pub fn rollback_explicit(&mut self) {
+        self.savepoints.clear();
+        self.txn = None;
+        self.state = TxnBlockState::Idle;
+    }
+
+    /// Strict `ROLLBACK` for embedded Rust callers: returns [`Error::NoActiveTransaction`] if idle.
+    pub fn rollback_explicit_strict(&mut self) -> Result<()> {
+        self.savepoints.clear();
+        if self.state == TxnBlockState::Idle {
+            return Err(Error::NoActiveTransaction);
+        }
+        self.txn = None;
+        self.state = TxnBlockState::Idle;
+        Ok(())
+    }
+
+    /// Immediately rolls back any active implicit transaction (no-op for `Explicit`/`Aborted`/`Idle`).
+    pub fn abort_implicit(&mut self) {
+        if self.state == TxnBlockState::Implicit {
+            self.txn = None;
+            self.state = TxnBlockState::Idle;
+            self.savepoints.clear();
+        }
+    }
+
+    /// Commits an active implicit transaction at a Simple Query end or Extended Query `Sync`
+    /// boundary. No-op for `Idle`, `Explicit`, and `Aborted`.
+    pub fn finish_implicit(&mut self, cancelled: bool) -> Result<()> {
+        if self.state != TxnBlockState::Implicit {
+            return Ok(());
+        }
+        let tx = self.txn.take();
+        self.state = TxnBlockState::Idle;
+        self.savepoints.clear();
+        if cancelled {
+            drop(tx);
+            return Err(Error::QueryCancelled {
+                reason: "canceling statement due to user request".to_owned(),
+            });
+        }
+        if let Some(tx) = tx {
+            let _ = tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Records a statement error in PostgreSQL transaction block semantics:
+    /// - `Explicit`: moves to `Aborted`; keeps `txn` alive only while savepoints exist so
+    ///   `ROLLBACK TO SAVEPOINT` can recover `Aborted -> Explicit` while immediately releasing the
+    ///   MVCC snapshot pin when no savepoints exist.
+    /// - `Implicit`: immediately rolls back to `Idle`.
+    /// - `Aborted` / `Idle`: unchanged.
+    pub fn mark_error(&mut self) {
+        match self.state {
+            TxnBlockState::Explicit => {
+                if self.savepoints.is_empty() {
+                    self.txn = None;
+                }
+                self.state = TxnBlockState::Aborted;
+            }
+            TxnBlockState::Implicit => {
+                self.abort_implicit();
+            }
+            TxnBlockState::Aborted | TxnBlockState::Idle => {}
+        }
+    }
+
+    /// Establishes a named savepoint inside the active explicit transaction (and marks the
+    /// transaction snapshot used so no subsequent lock-wait conflict can invalidate it).
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.check_not_aborted(false)?;
+        if self.state != TxnBlockState::Explicit {
+            return Err(Error::NoActiveTransaction);
+        }
+        if name.len() > MAX_SAVEPOINT_NAME_BYTES {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "savepoint name exceeds maximum length ({MAX_SAVEPOINT_NAME_BYTES} bytes)"
+                ),
+            });
+        }
+        if self.savepoints.len() >= MAX_SAVEPOINTS_PER_TXN {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "too many active savepoints in transaction (limit {MAX_SAVEPOINTS_PER_TXN})"
+                ),
+            });
+        }
+        let Some(tx) = self.txn.as_mut() else {
+            return Err(Error::NoActiveTransaction);
+        };
+        let sp = tx.savepoint();
+        self.savepoints.push((name.to_owned(), sp));
+        Ok(())
+    }
+
+    /// Releases the most recent savepoint named `name` (exact-case match) and any savepoints
+    /// established after it while keeping their writes in the active explicit transaction.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        self.check_not_aborted(false)?;
+        if self.state != TxnBlockState::Explicit {
+            return Err(Error::NoActiveTransaction);
+        }
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
+            return Err(Error::InvalidSavepoint {
+                name: name.to_owned(),
+            });
+        };
+        let (_, sp) = self.savepoints.drain(idx..).next().expect("idx < len");
+        if let Some(tx) = self.txn.as_mut() {
+            tx.release_savepoint(sp);
+        }
+        Ok(())
+    }
+
+    /// Rolls back writes made after the most recent savepoint named `name` (exact-case match),
+    /// keeping the savepoint itself active and recovering `Aborted -> Explicit`.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        if !self.is_explicit_block() {
+            return Err(Error::NoActiveTransaction);
+        }
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
+            return Err(Error::InvalidSavepoint {
+                name: name.to_owned(),
+            });
+        };
+        self.savepoints.truncate(idx + 1);
+        let (saved_name, sp) = self.savepoints.pop().expect("idx < len");
+        let tx = self
+            .txn
+            .as_mut()
+            .expect("txn kept alive while savepoints exist");
+        tx.rollback_to(sp);
+        self.savepoints.push((saved_name, tx.savepoint()));
+        self.state = TxnBlockState::Explicit;
+        Ok(())
+    }
+
+    /// Executes a [`PreparedSql`] statement inside this session with unified implicit-transaction
+    /// promotion and ADR-0082 lock-wait retry semantics.
+    ///
+    /// - When `implicit_eligible && self.is_idle() && !prepared.is_maintenance()`, opens an
+    ///   implicit transaction so `SELECT`, `SELECT ... FOR UPDATE/SHARE`, DML, and catalog DDL
+    ///   share one snapshot and hold row locks across a multi-statement Simple Query or Extended
+    ///   Query pipeline until `Sync`.
+    /// - Inside an active transaction, samples `tx.can_retry_fresh_snapshot()` **before** running
+    ///   the statement and allocates a fresh [`Statement`] via `make_statement` on every attempt.
+    ///   Marks `tx.mark_snapshot_used()` on both success and non-retried failure so a subsequent
+    ///   statement in embedded mode can never silently advance an already-observed snapshot.
+    /// - In autocommit (`Idle`), retries locking `SELECT` and DML up to [`MAX_LOCK_WAIT_RETRIES`]
+    ///   times with a fresh transaction and fresh [`Statement`] per attempt.
+    ///
+    /// Returns the [`SqlResult`] along with the winning [`Statement`] so callers can transfer
+    /// result memory reservations (`Statement::keep`).
+    pub fn execute_prepared(
+        &mut self,
+        prepared: &PreparedSql,
+        params: &[Value],
+        implicit_eligible: bool,
+        mut make_statement: impl FnMut(&SessionGucs, &Arc<Mutex<SessionSeqState>>) -> Arc<Statement>,
+    ) -> Result<(SqlResult, Arc<Statement>)> {
+        self.check_not_aborted(false)?;
+        if implicit_eligible && self.state == TxnBlockState::Idle && !prepared.is_maintenance() {
+            self.begin_implicit()?;
+        }
+        let lock_timeout = self.gucs.lock_timeout();
+        if let Some(tx) = self.txn.as_mut() {
+            let mut attempt = 0usize;
+            loop {
+                tx.set_lock_timeout(lock_timeout);
+                let retry_eligible = tx.can_retry_fresh_snapshot();
+                let statement = make_statement(&self.gucs, &self.seq_state);
+                let _entered = statement.enter(tx)?;
+                match prepared.execute_in_txn(tx, params) {
+                    Ok(res) => {
+                        tx.mark_snapshot_used();
+                        statement.finish()?;
+                        return Ok((res, statement));
+                    }
+                    Err(Error::WriteConflict { .. })
+                        if retry_eligible && attempt < MAX_LOCK_WAIT_RETRIES =>
+                    {
+                        drop(_entered);
+                        tx.rollback_to_fresh_snapshot()?;
+                        attempt += 1;
+                    }
+                    Err(e) => {
+                        tx.mark_snapshot_used();
+                        return Err(e);
+                    }
+                }
+            }
+        } else if prepared.is_locking_select() || prepared.is_dml() {
+            let engine = self.engine()?;
+            let mut attempt = 0usize;
+            loop {
+                let mut tx = engine.session().begin()?;
+                tx.set_lock_timeout(lock_timeout);
+                let statement = make_statement(&self.gucs, &self.seq_state);
+                let _entered = statement.enter(&tx)?;
+                match prepared.execute_in_txn(&mut tx, params) {
+                    Ok(res) => {
+                        drop(_entered);
+                        match tx.commit() {
+                            Ok(_) => {
+                                statement.finish()?;
+                                return Ok((res, statement));
+                            }
+                            Err(Error::WriteConflict { .. }) if attempt < MAX_LOCK_WAIT_RETRIES => {
+                                attempt += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(Error::WriteConflict { .. }) if attempt < MAX_LOCK_WAIT_RETRIES => {
+                        drop(_entered);
+                        drop(tx);
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let engine = self.engine()?;
+            let statement = make_statement(&self.gucs, &self.seq_state);
+            let res = prepared.execute_with(&engine, params, &statement)?;
+            Ok((res, statement))
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // multi-threaded lock-wait concurrency test
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use rizzdb_log::SimVfs;
+    use rizzdb_txn::{Engine, EngineConfig};
+
+    use super::*;
+    use crate::prepare_sql;
+
+    fn test_engine() -> Arc<Engine> {
+        let vfs = Arc::new(SimVfs::new(42));
+        Arc::new(Engine::create(vfs, EngineConfig::default()).expect("create engine"))
+    }
+
+    #[test]
+    fn sql_session_tblock_transitions_and_savepoint_recovery() {
+        let engine = test_engine();
+        let mut s = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
+        assert_eq!(s.state(), TxnBlockState::Idle);
+        assert_eq!(s.ready_status(), b'I');
+
+        // Implicit promotion to explicit preserves transaction and clears no writes.
+        s.begin_implicit().expect("implicit");
+        assert_eq!(s.state(), TxnBlockState::Implicit);
+        assert!(s.begin_implicit().is_err(), "cannot nest implicit txn");
+        assert_eq!(s.begin_explicit().expect("promote"), BeginOutcome::Promoted);
+        assert_eq!(s.state(), TxnBlockState::Explicit);
+        assert_eq!(
+            s.begin_explicit().expect("already"),
+            BeginOutcome::AlreadyInTransaction
+        );
+        assert_eq!(s.ready_status(), b'T');
+
+        // Without savepoints, mark_error drops the MVCC txn handle immediately while staying Aborted.
+        s.mark_error();
+        assert_eq!(s.state(), TxnBlockState::Aborted);
+        assert_eq!(s.ready_status(), b'E');
+        assert!(s.txn().is_none());
+        assert!(s.check_not_aborted(false).is_err());
+        assert!(s.check_not_aborted(true).is_ok());
+        assert_eq!(
+            s.commit_explicit().expect("commit aborted"),
+            CommitOutcome::RolledBackAborted
+        );
+        assert_eq!(s.state(), TxnBlockState::Idle);
+
+        // With savepoints, mark_error keeps the txn alive so ROLLBACK TO SAVEPOINT recovers Aborted -> Explicit.
+        assert_eq!(s.begin_explicit().expect("begin"), BeginOutcome::Started);
+        assert!(s.txn().expect("tx").can_retry_fresh_snapshot());
+        assert!(!s.txn().expect("tx").snapshot_used());
+        s.savepoint("sp1").expect("savepoint");
+        assert!(
+            s.txn().expect("tx").snapshot_used(),
+            "SAVEPOINT must mark snapshot_used immediately"
+        );
+        assert!(
+            !s.txn().expect("tx").can_retry_fresh_snapshot(),
+            "SAVEPOINT must disable fresh-snapshot retry"
+        );
+        // Even after RELEASE SAVEPOINT empties the savepoint stack, snapshot_used stays true.
+        s.release_savepoint("sp1").expect("release sp1");
+        assert!(s.txn().expect("tx").snapshot_used());
+        assert!(
+            !s.txn().expect("tx").can_retry_fresh_snapshot(),
+            "SAVEPOINT + RELEASE SAVEPOINT must still forbid fresh-snapshot retry"
+        );
+
+        s.savepoint("sp2").expect("savepoint sp2");
+        s.mark_error();
+        assert_eq!(s.state(), TxnBlockState::Aborted);
+        assert!(s.txn().is_some());
+        s.rollback_to_savepoint("sp2").expect("rollback to sp2");
+        assert_eq!(s.state(), TxnBlockState::Explicit);
+        assert_eq!(s.ready_status(), b'T');
+        s.rollback_explicit();
+        assert_eq!(s.state(), TxnBlockState::Idle);
+    }
+
+    #[test]
+    fn sql_session_allocates_fresh_statement_per_retry_and_blocks_retry_after_snapshot_use() {
+        let engine = test_engine();
+        let create = prepare_sql("CREATE TABLE kv (id INT PRIMARY KEY, v INT)").expect("parse");
+        let insert = prepare_sql("INSERT INTO kv VALUES (1, 10)").expect("parse");
+        let update_holder = prepare_sql("UPDATE kv SET v = 20 WHERE id = 1").expect("parse");
+        let update_waiter = prepare_sql("UPDATE kv SET v = v + 5 WHERE id = 1").expect("parse");
+        let select = prepare_sql("SELECT v FROM kv WHERE id = 1").expect("parse");
+
+        create.execute(&engine, &[]).expect("create");
+        insert.execute(&engine, &[]).expect("insert");
+
+        // 1. First statement in explicit BEGIN retries after lock wait, allocating a fresh
+        //    Statement per attempt and observing the committed value (20 -> 25).
+        let mut holder = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
+        holder.begin_explicit().expect("holder begin");
+        holder
+            .execute_prepared(&update_holder, &[], false, |_, seq| {
+                Arc::new(Statement::new().with_seq_state(Arc::clone(seq)))
+            })
+            .expect("holder update");
+
+        let engine2 = Arc::clone(&engine);
+        let upd2 = update_waiter.clone();
+        let started = Arc::new(Barrier::new(2));
+        let started2 = Arc::clone(&started);
+        let stmt_allocs = Arc::new(AtomicUsize::new(0));
+        let stmt_allocs2 = Arc::clone(&stmt_allocs);
+
+        let t = std::thread::spawn(move || {
+            let mut waiter = SqlSession::new(Arc::downgrade(&engine2), SessionGucs::default());
+            waiter.begin_explicit().expect("waiter begin");
+            started2.wait();
+            waiter
+                .execute_prepared(&upd2, &[], false, |_, seq| {
+                    stmt_allocs2.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(Statement::new().with_seq_state(Arc::clone(seq)))
+                })
+                .expect("waiter first-stmt retry succeeds");
+            waiter.commit_explicit().expect("waiter commit");
+        });
+
+        started.wait();
+        // Wait until waiter has begun and entered attempt 0 before committing holder.
+        while stmt_allocs.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        holder.commit_explicit().expect("holder commit");
+        t.join().expect("join waiter");
+
+        assert!(
+            stmt_allocs.load(Ordering::Relaxed) >= 2,
+            "expected fresh Statement per ADR-0082 retry attempt, saw {}",
+            stmt_allocs.load(Ordering::Relaxed)
+        );
+        let SqlResult::Query(rs) = select.execute(&engine, &[]).expect("select") else {
+            panic!("expected query result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int32(25)]]);
+
+        // 2. Marking snapshot used (e.g. COPY / SAVEPOINT / streaming SELECT) forbids retry and
+        //    surfaces WriteConflict cleanly.
+        holder.begin_explicit().expect("holder begin 2");
+        holder
+            .execute_prepared(&update_holder, &[], false, |_, seq| {
+                Arc::new(Statement::new().with_seq_state(Arc::clone(seq)))
+            })
+            .expect("holder update 2");
+
+        let engine3 = Arc::clone(&engine);
+        let upd3 = update_waiter.clone();
+        let started3 = Arc::new(Barrier::new(2));
+        let started3_c = Arc::clone(&started3);
+        let t2 = std::thread::spawn(move || {
+            let mut waiter = SqlSession::new(Arc::downgrade(&engine3), SessionGucs::default());
+            waiter.begin_explicit().expect("waiter2 begin");
+            waiter.mark_snapshot_used();
+            started3_c.wait();
+            waiter
+                .execute_prepared(&upd3, &[], false, |_, seq| {
+                    Arc::new(Statement::new().with_seq_state(Arc::clone(seq)))
+                })
+                .map(|_| ())
+        });
+
+        started3.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        holder.commit_explicit().expect("holder commit 2");
+        let err = t2
+            .join()
+            .expect("join waiter2")
+            .expect_err("must return WriteConflict after snapshot use");
+        assert!(
+            matches!(err, Error::WriteConflict { .. }),
+            "expected WriteConflict, got {err:?}"
+        );
+
+        // 3. A failing first statement (e.g. DuplicateKey / DivisionByZero in embedded mode where
+        //    the caller keeps the transaction open) MUST also mark snapshot_used so statement 2
+        //    cannot silently advance the snapshot.
+        let mut s = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
+        s.begin_explicit().expect("begin");
+        let div_zero = prepare_sql("SELECT 1 / 0 FROM kv").expect("parse");
+        assert!(
+            s.execute_prepared(&div_zero, &[], false, |_, seq| {
+                Arc::new(Statement::new().with_seq_state(Arc::clone(seq)))
+            })
+            .is_err()
+        );
+        assert!(s.txn().expect("tx").snapshot_used());
+        assert!(!s.txn().expect("tx").can_retry_fresh_snapshot());
+        s.rollback_explicit();
+    }
+}

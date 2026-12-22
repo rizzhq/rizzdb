@@ -176,7 +176,7 @@ pub struct Statement {
     account: Option<Mutex<Account>>,
     deadline: Option<Instant>,
     cancelled: Option<Arc<AtomicBool>>,
-    disconnected: Option<DisconnectCheck>,
+    disconnected: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Why the statement was cancelled, once it was: every later check fails at once.
     tripped: OnceLock<&'static str>,
     /// Checks so far: the clock and the disconnect check are read every 16th.
@@ -296,8 +296,38 @@ impl Statement {
     /// This statement, cancelled once `check` says the client went away.
     #[must_use]
     pub fn with_disconnect_check(mut self, check: Option<DisconnectCheck>) -> Self {
-        self.disconnected = check;
+        self.disconnected = check.map(Arc::from);
         self
+    }
+
+    /// Allocates a fresh statement attempt inheriting this statement's pool, deadline, cancel flag,
+    /// disconnect check, `search_path`, and session sequence state, with clean per-attempt memory
+    /// accounting and timestamp (ADR-0082 lock-wait retries).
+    #[must_use]
+    pub fn fresh_for_retry(&self) -> Arc<Self> {
+        let pool = self.account.as_ref().map(|a| Arc::clone(&lock(a).pool));
+        Arc::new(Self {
+            account: pool.map(|pool| {
+                // lock: leaf (held only to count bytes; the pool is atomics)
+                Mutex::new(Account {
+                    pool,
+                    free: FREE_BYTES,
+                    charged: 0,
+                    peak_charged: 0,
+                    exceeded: None,
+                })
+            }),
+            deadline: self.deadline,
+            cancelled: self.cancelled.clone(),
+            disconnected: self.disconnected.clone(),
+            tripped: OnceLock::new(),
+            ticks: AtomicU32::new(0),
+            micros: OnceLock::new(),
+            // lock: leaf (held only to swap or append a captured plan)
+            capture: Mutex::new(None),
+            search_path: self.search_path.clone(),
+            seq_state: Arc::clone(&self.seq_state),
+        })
     }
 
     /// This statement as the transaction layer holds it.

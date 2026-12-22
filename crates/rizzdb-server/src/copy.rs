@@ -1387,7 +1387,7 @@ fn handle_copy_from_stdin_inner(
                 Ok(0)
             } else {
                 let mut tx = session.begin()?;
-                if tx.snapshot().catalog_version != target.catalog_version {
+                if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
                     drop(prefix_res);
                     drop(tx);
                     return Err(Error::SchemaChanged {
@@ -1467,7 +1467,7 @@ fn handle_copy_from_stdin_inner(
         match session.begin() {
             Err(err) => Err(err),
             Ok(mut tx) => {
-                if tx.snapshot().catalog_version != target.catalog_version {
+                if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
                     drop(tx);
                     Err(Error::SchemaChanged {
                         table: target.table_id,
