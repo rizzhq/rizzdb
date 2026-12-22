@@ -35,18 +35,24 @@ Upcoming milestones in priority order (high-level scope; refined at activation):
    Kubernetes `/healthz`/`/readyz` probes, graceful `SIGTERM` shutdown, production container image,
    GCS backup/restore, strict isolation-level/read-only enforcement, server hardening, and
    decoupling `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire`.
-3. **[MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):**
+3. **[MS-0043 — Native vector type and hybrid search](milestones/0043-native-vector-type-and-hybrid-search.md):**
+   Native `VECTOR(N)` type with `pgvector`-compatible distance operators, MVCC-consistent
+   manifest-registered vector index segments, and single-query hybrid search (BM25 + vector +
+   facets via RRF/weighted fusion) ahead of the v1.0 format freeze.
+4. **[MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):**
    Schemas and query shapes from real open-source stacks that run PostgreSQL + ClickHouse /
    OpenSearch today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured head-to-head
    against the reference databases.
-4. **[MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):**
-   Frozen versioned on-disk format with cross-version upgrade paths, primary-follower streaming WAL
-   replication, continuous WAL archiving, PITR, and cross-host restore drills.
+5. **[MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):**
+   Frozen versioned on-disk format with forward-compatible post-v1 hooks (extensible
+   index/encoding tags, storage tier metadata, self-describing logical WAL) and cross-version
+   upgrade paths, instant Copy-on-Write local database cloning/branching (`ISS-2zwe`),
+   primary-follower streaming WAL replication, continuous WAL archiving, PITR, and cross-host
+   restore drills.
 
 ## Later
 
-Unscheduled post-v1 backlog (`P3`): single-node table partitioning ([ISS-0020](issues/0020-single-node-partitions.md)), vector ANN and
-geospatial index families ([ISS-0022](issues/0022-future-index-families.md)), serializable snapshot isolation (SSI) and optional
+Unscheduled post-v1 backlog (`P3`): single-node table partitioning ([ISS-0020](issues/0020-single-node-partitions.md)), geospatial and advanced vector ANN index families ([ISS-0022](issues/0022-future-index-families.md)), serializable snapshot isolation (SSI) and optional
 extension framework ([ISS-0023](issues/0023-extension-framework-isolation.md)), larger-than-memory / LTO benchmarks ([ISS-0018](issues/0018-query-scale-benchmarks-build-tuning.md)), embedded
 range-scan cache ([ISS-0029](issues/0029-pk-clustered-range-scan-cache-large-memtable.md)), long `IN`-list parser/range optimizations ([ISS-0108](issues/0108-a-statement-with-a-very-long-list-of-values.md), [ISS-p2qz](issues/p2qz-an-ordered-read-of-an-in-list-sorted-by-the.md)),
 and stateful property-test pilot ([ISS-hktr](issues/hktr-pilot-hegel-for-stateful-property-tests-against.md)).

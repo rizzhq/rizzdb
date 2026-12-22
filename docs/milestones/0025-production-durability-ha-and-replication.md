@@ -17,9 +17,14 @@ cloud deployments ([positioning.md](../positioning.md)):
 - Continuous WAL archiving and Point-in-Time Recovery (PITR) on top of online backups (`ISS-8ytk`),
   including cross-host restore drills, measured recovery-window (RPO/RTO) verification, and
   recovery under long-running compaction pressure ([2026-12-12-astra.md](../reviews/2026-12-12-astra.md));
+- Instant Copy-on-Write (CoW) local database cloning and branching over immutable `.run`/`.seg`/
+  `.blb` snapshots with independent manifest and GC isolation (`ISS-2zwe`);
 - Explicit on-disk format stability, versioning contract, and backward-compatible upgrade /
-  cross-version transition test coverage across manifest, WAL, LSM runs, `.fts`, and `.jbm` files
-  (`ISS-t5ag`).
+  cross-version transition test coverage across manifest, WAL, LSM runs, `.seg` (bitmap, JSON,
+  FTS, vector), and `.blb` files, including forward-compatible hooks for post-v1 evolution
+  (extensible index-family and column-encoding tags + manifest feature flags, optional storage
+  tier/location metadata for future S3/GCS cold-run tiering, and a self-describing versioned
+  logical WAL envelope for replication, CDC, and future IVM) (`ISS-t5ag`).
 
 ### Formal verification / model-checking note (selection deferred to milestone start)
 
