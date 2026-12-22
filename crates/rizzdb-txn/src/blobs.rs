@@ -81,7 +81,7 @@ pub(crate) struct StagedBlobs {
     all_files: Vec<FileId>,
     payload_bytes: u64,
     handed_off: bool,
-    torn_error: Option<rizzdb_core::Error>,
+    torn_errors: Vec<(FileId, rizzdb_core::Error)>,
 }
 
 impl std::fmt::Debug for StagedBlobs {
@@ -92,7 +92,7 @@ impl std::fmt::Debug for StagedBlobs {
             .field("all_files", &self.all_files.len())
             .field("payload_bytes", &self.payload_bytes)
             .field("handed_off", &self.handed_off)
-            .field("torn", &self.torn_error.is_some())
+            .field("torn", &!self.torn_errors.is_empty())
             .finish()
     }
 }
@@ -113,7 +113,7 @@ impl StagedBlobs {
             all_files: Vec::new(),
             payload_bytes: 0,
             handed_off: false,
-            torn_error: None,
+            torn_errors: Vec::new(),
         }
     }
 
@@ -132,6 +132,8 @@ impl StagedBlobs {
 
     /// Restores `payload_bytes` to `mark` and removes any `.blb` files created strictly after
     /// `mark` (pre-mark `.blb` files remain intact so earlier writes keep valid `BlobRef`s).
+    /// Also removes any `torn_errors` belonging strictly to dropped post-mark `.blb` files while
+    /// preserving errors on pre-mark files.
     pub(crate) fn rollback_to(&mut self, mark: StagedBlobsMark) {
         self.payload_bytes = mark.payload_bytes;
         if self.all_files.len() <= mark.all_files_len {
@@ -141,6 +143,8 @@ impl StagedBlobs {
         let dropped_set: HashSet<FileId> = dropped.iter().copied().collect();
         self.active.retain(|_, w| !dropped_set.contains(&w.id()));
         self.finished.retain(|e| !dropped_set.contains(&e.file.id));
+        self.torn_errors
+            .retain(|(fid, _)| !dropped_set.contains(fid));
         for fid in dropped {
             let _ = self.vfs.remove(&file_name(fid, FileKind::Blob));
         }
@@ -235,7 +239,7 @@ impl StagedBlobs {
                 let had_prior = writer.blob_count() > 0;
                 drop(writer);
                 if had_prior {
-                    self.torn_error.get_or_insert_with(|| e.clone());
+                    self.torn_errors.push((fid, e.clone()));
                 } else if self.vfs.remove(&file_name(fid, FileKind::Blob)).is_ok() {
                     self.all_files.retain(|id| *id != fid);
                 }
@@ -247,7 +251,7 @@ impl StagedBlobs {
     /// Finishes and fsyncs all open `.blb` files and syncs the directory (called outside
     /// `CommitSection` during commit `prepare`). Idempotent if called again on retry.
     pub(crate) fn finish_and_sync(&mut self) -> Result<Vec<BlobEntry>> {
-        if let Some(err) = &self.torn_error {
+        if let Some((_, err)) = self.torn_errors.first() {
             return Err(err.clone());
         }
         let active = std::mem::take(&mut self.active);
@@ -293,5 +297,69 @@ impl Drop for StagedBlobs {
         for &fid in &self.all_files {
             let _ = self.vfs.remove(&file_name(fid, FileKind::Blob));
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::{Engine, EngineConfig};
+    use rizzdb_core::Error;
+    use rizzdb_log::SimVfs;
+
+    #[test]
+    fn rollback_to_clears_post_mark_torn_error_and_preserves_pre_mark_torn_error() {
+        let vfs = Arc::new(SimVfs::new(4242));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        let manifest = &engine.inner.checkpoint.manifest;
+        let mut staged = StagedBlobs::new(vfs.clone());
+        let t1 = TableId::new(1);
+        let t2 = TableId::new(2);
+
+        // Scenario 1: Savepoint taken BEFORE any blob file exists on `t1`. Inside savepoint,
+        // first blob succeeds, second blob hits VFS write fault (sets torn_errors on new file).
+        // Rolling back to `mark` deletes the new file and must clear `torn_errors` so
+        // `finish_and_sync` succeeds.
+        let mark = staged.mark();
+        let _b1 = staged
+            .append_blob(t1, BlobKind::Bytes, b"first-blob-ok", manifest)
+            .expect("first blob succeeds");
+        vfs.fail_writes(1.0);
+        let err = staged
+            .append_blob(t1, BlobKind::Bytes, b"second-blob-fails", manifest)
+            .expect_err("injected write fault must fail");
+        vfs.fail_writes(0.0);
+        assert!(matches!(err, Error::Io { .. }));
+        assert!(staged.finish_and_sync().is_err(), "torn before rollback");
+
+        staged.rollback_to(mark);
+        let entries = staged
+            .finish_and_sync()
+            .expect("rollback_to must clear post-mark torn_error");
+        assert!(entries.is_empty());
+
+        // Scenario 2: File on `t1` created BEFORE savepoint; inside savepoint, a new post-mark
+        // file on `t2` tears FIRST, and then the pre-mark file on `t1` tears SECOND. Rolling back
+        // to `mark2` drops `t2`'s post-mark file but MUST preserve `t1`'s pre-mark torn error.
+        let _pre = staged
+            .append_blob(t1, BlobKind::Bytes, b"pre-mark-blob", manifest)
+            .expect("pre-mark blob succeeds");
+        let mark2 = staged.mark();
+        let _post_t2 = staged
+            .append_blob(t2, BlobKind::Bytes, b"post-mark-t2-ok", manifest)
+            .expect("post-mark t2 blob succeeds");
+        vfs.fail_writes(1.0);
+        let _ = staged
+            .append_blob(t2, BlobKind::Bytes, b"tears-post-mark-t2", manifest)
+            .expect_err("injected write fault must fail on t2");
+        let _ = staged
+            .append_blob(t1, BlobKind::Bytes, b"tears-pre-mark-t1", manifest)
+            .expect_err("injected write fault must fail on t1");
+        vfs.fail_writes(0.0);
+        staged.rollback_to(mark2);
+        assert!(
+            staged.finish_and_sync().is_err(),
+            "pre-mark file on t1 remains torn even after post-mark torn file on t2 was rolled back"
+        );
     }
 }

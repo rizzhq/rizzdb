@@ -3,7 +3,7 @@ id: ADR-0082
 title: "Row locks in a lock table of the transaction layer"
 status: accepted
 created: 2026-12-15
-issues: [ISS-zmk2]
+issues: [ISS-zmk2, ISS-20c3]
 ---
 
 # ADR-0082 — Row locks in a lock table of the transaction layer
@@ -83,3 +83,29 @@ isolation.
   Hermitage and `pg_isolation` cases for waits, deadlocks, `NOWAIT` and `SKIP LOCKED`.
 - Chunked transactions (ADR-0081) reach the escalation bound quickly; their locks are
   table-level in practice.
+
+## Amendments
+
+### 2026-12-22, ISS-20c3
+
+- **Multi-granularity intent locking (`IS`/`IX`/`S`/`X`):** `RowLockTable` acquires table-level
+  intent locks (`IntentShared` / `IntentExclusive`) on sharded `table_shards` before acquiring
+  row locks on `row_shards`, and table-level escalation acquires `Shared` or `Exclusive` directly
+  on `table_shards` without scanning row shards. This eliminates the `acquire_row` vs
+  `acquire_table` TOCTOU race and `row_waiter`/`active_table_locks` counter races. Escalating a
+  transaction holding any `Exclusive` row lock upgrades to table `Exclusive` (never downgrading
+  held exclusivity), and requesting `Exclusive` on a `Shared`-escalated table re-escalates to
+  table `Exclusive`.
+- **Upgrade-safe cancel/timeout:** `LockEntry<M>` separates granted `holders` from queued
+  `waiters`. Canceling or timing out an upgrade request removes only the waiter (or reverts a
+  concurrent grant back to `prev_mode`), never dropping a pre-existing weaker lock.
+- **On-demand live deadlock DFS:** The eagerly maintained `WaitGraph` is removed; deadlock
+  detection runs on demand after enqueueing by locking `table_shards` then `row_shards` in strict
+  ascending order, running DFS over live `(holders, waiters)` edges (exact dual of `grant_ready`),
+  and removing the victim waiter before releasing the shard locks so at most one transaction aborts
+  per cycle and stale-edge `40P01` deadlocks are impossible.
+- **Whole-state `Txn` reset with fresh `TxnId`:** All per-transaction mutable state (including
+  `delete_preimages`, `write_mem_guard`, and `row_locks`) lives in `TxnMutableState` and is
+  replaced as one unit in `Txn::rollback_to_fresh_snapshot`, which also allocates a fresh `TxnId`
+  after dropping old locks.
+

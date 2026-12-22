@@ -232,7 +232,7 @@ impl<'e> Txn<'e> {
                 if let Some((_, own)) = self.get_own_key(t, &prefix)? {
                     return Ok(Some(own));
                 }
-            } else if let Some(own) = self.indexes.own_holder(t, ix.id, &prefix, None) {
+            } else if let Some(own) = self.state.indexes.own_holder(t, ix.id, &prefix, None) {
                 return Ok(Some(own));
             }
             let authority = store.table(t);
@@ -305,12 +305,12 @@ impl<'e> Txn<'e> {
         })?;
         if let Some((pk_id, key)) = matched {
             let entry = (t, pk_id, key);
-            if !self.savepoints.is_empty() {
-                if self.key_refs.insert(entry.clone()) {
-                    self.undo.push(super::UndoEntry::KeyRefAdded(entry));
+            if !self.state.savepoints.is_empty() {
+                if self.state.key_refs.insert(entry.clone()) {
+                    self.state.undo.push(super::UndoEntry::KeyRefAdded(entry));
                 }
             } else {
-                self.key_refs.insert(entry);
+                self.state.key_refs.insert(entry);
             }
             Ok(true)
         } else {
@@ -358,7 +358,12 @@ impl<'e> Txn<'e> {
                 if self.get_own_key(t, &prefix)?.is_some() {
                     return Ok(Some(prefix));
                 }
-            } else if self.indexes.own_holder(t, ix.id, &prefix, None).is_some() {
+            } else if self
+                .state
+                .indexes
+                .own_holder(t, ix.id, &prefix, None)
+                .is_some()
+            {
                 return Ok(Some(prefix));
             }
             let authority = store.table(t);
@@ -397,12 +402,12 @@ impl<'e> Txn<'e> {
         })?;
         if let Some(prefix) = matched_prefix {
             let entry = (t, index_id, prefix);
-            if !self.savepoints.is_empty() {
-                if self.key_refs.insert(entry.clone()) {
-                    self.undo.push(super::UndoEntry::KeyRefAdded(entry));
+            if !self.state.savepoints.is_empty() {
+                if self.state.key_refs.insert(entry.clone()) {
+                    self.state.undo.push(super::UndoEntry::KeyRefAdded(entry));
                 }
             } else {
-                self.key_refs.insert(entry);
+                self.state.key_refs.insert(entry);
             }
             Ok(true)
         } else {
@@ -667,6 +672,7 @@ impl<'e> Txn<'e> {
         crate::chunked::check_chunk_max(max)?;
         let first = RowId::new(0);
         if self
+            .state
             .writes
             .range((t, first)..)
             .next()
@@ -705,6 +711,7 @@ impl<'e> Txn<'e> {
             let mut own_touched = std::collections::HashSet::new();
             let mut own_live = Vec::new();
             for ((_, id), op) in self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
@@ -794,6 +801,7 @@ impl<'e> Txn<'e> {
             let mut own_touched = std::collections::HashSet::new();
             let mut own_puts: Vec<(Key, RowId, Row)> = Vec::new();
             for ((_, id), op) in self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
@@ -964,10 +972,10 @@ impl<'e> Txn<'e> {
                     best = Some(key);
                 }
             };
-            if let Some(spilled) = &self.spilled
+            if let Some(spilled) = &self.state.spilled
                 && spilled.has_table(t)
             {
-                let mut iter = spilled.merged_iter(&self.writes)?;
+                let mut iter = spilled.merged_iter(&self.state.writes)?;
                 while let Some((wt, _, op)) = iter.next_entry()? {
                     if wt < t {
                         continue;
@@ -979,6 +987,7 @@ impl<'e> Txn<'e> {
                 }
             } else {
                 for ((_, _), op) in self
+                    .state
                     .writes
                     .range((t, RowId::new(0))..)
                     .take_while(|((wt, _), _)| *wt == t)
@@ -1154,10 +1163,10 @@ impl<'e> Txn<'e> {
             cursor = chunk.last;
         }
         let before_own = committed.len();
-        if let Some(spilled) = &self.spilled
+        if let Some(spilled) = &self.state.spilled
             && spilled.has_table(t)
         {
-            let mut iter = spilled.merged_iter(&self.writes)?;
+            let mut iter = spilled.merged_iter(&self.state.writes)?;
             while let Some((wt, id, op)) = iter.next_entry()? {
                 if wt < t {
                     continue;
@@ -1174,6 +1183,7 @@ impl<'e> Txn<'e> {
             }
         } else {
             for ((_, id), op) in self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
@@ -1735,6 +1745,7 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
     ) -> Result<Option<Batch>> {
         if self
+            .state
             .writes
             .range((t, RowId::new(0))..)
             .next()
@@ -1769,6 +1780,7 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
     ) -> Result<Batch> {
         if self
+            .state
             .writes
             .range((t, RowId::new(0))..)
             .next()

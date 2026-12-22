@@ -144,13 +144,11 @@ struct SavepointMark {
     blobs: Option<crate::blobs::StagedBlobsMark>,
 }
 
-/// A transaction. Dropping it without committing aborts it.
+/// All per-transaction mutable state that must be discarded as a unit on
+/// [`Txn::rollback_to_fresh_snapshot`] (`ADR-0082`). Keeping every mutable field inside this
+/// sub-struct guarantees that a fresh-snapshot retry can never leave stale per-field state behind.
 #[derive(Debug)]
-pub struct Txn<'e> {
-    pub(crate) pin: SnapshotPin,
-    kind: TxnKind,
-    pub(crate) snapshot: Snapshot,
-    txn_id: TxnId,
+pub(crate) struct TxnMutableState {
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
     /// Conservative lower bound on the encoded WAL commit-record payload size of `writes`
     /// currently resident in memory (initialized to the 31-byte commit record header).
@@ -163,52 +161,86 @@ pub struct Txn<'e> {
     pub(crate) spilled: Option<Box<spill::SpilledWriteSet>>,
     /// Committed row pre-images already read during `Txn::delete` on tables with bitmap or JSON
     /// bitmap indexes, avoiding a redundant `multi_get` in `Txn::prepare_derived_indexes`.
-    /// Cleared on spill so memory stays bounded.
+    /// Cleared on spill and on `rollback_to_fresh_snapshot`.
     pub(crate) delete_preimages: BTreeMap<(TableId, RowId), Row>,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
-    /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
-    /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
-    /// (a 10 000-row load transaction was quadratic), and with the lowest `RowId` among them,
-    /// so a read by key finds its own row the same way (a statement changing 10 000 rows by
-    /// key was quadratic too). Changed with `writes`, by `insert`, `update`, `update_columns`
-    /// and `delete` only.
-    own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    /// `Patch` writes; a row's key never changes) per table, each with its number of rows and
+    /// lowest `RowId`. Changed with `writes`, by `insert`, `update`, `update_columns` and
+    /// `delete` only.
+    pub(crate) own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    /// Ordered-index bookkeeping of the write set (`crate::ordered`).
+    pub(crate) indexes: rizzdb_index::ordered::TxnIndexes,
+    /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
+    /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
+    pub(crate) key_refs: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId, Key)>,
+    /// Transaction-private staged DDL overlay (`None` for DML-only transactions; `ADR-0060`).
+    pub(crate) staged_ddl: Option<Box<ddl::StagedCatalog>>,
+    /// Nested savepoint stack; empty whenever no savepoint is active.
+    savepoints: Vec<SavepointMark>,
+    /// Monotonic savepoint handle generator for stale-handle validation.
+    next_savepoint_gen: u64,
+    /// Incremental undo log populated only while `!savepoints.is_empty()`.
+    pub(crate) undo: Vec<UndoEntry>,
+    /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
+    undo_bytes: usize,
+    /// Row and table locks held by this transaction (`None` until first lock; ADR-0082).
+    /// Wrapped in an uncontended mutex so `SELECT ... FOR UPDATE/SHARE` can lock rows through
+    /// `&Txn` (`&dyn Storage`) while keeping `OwnedTxn: Send + 'static`.
+    pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
+    /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
+    pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
+    /// Transaction-private staging area for out-of-row `.blb` files (`ADR-0089`).
+    pub(crate) staged_blobs: Option<crate::blobs::StagedBlobs>,
+}
+
+impl TxnMutableState {
+    fn new(memory: Arc<rizzdb_core::MemoryManager>) -> Self {
+        Self {
+            writes: BTreeMap::new(),
+            writes_bytes: 31,
+            total_write_bytes: 31,
+            spilled: None,
+            delete_preimages: BTreeMap::new(),
+            own_keys: HashMap::new(),
+            indexes: rizzdb_index::ordered::TxnIndexes::default(),
+            key_refs: std::collections::BTreeSet::new(),
+            staged_ddl: None,
+            savepoints: Vec::new(),
+            next_savepoint_gen: 0,
+            undo: Vec::new(),
+            undo_bytes: 0,
+            row_locks: rizzdb_sync::sync::EngineMutex::new(None),
+            write_mem_guard: rizzdb_core::MemoryGuard::empty(
+                memory,
+                rizzdb_core::MemoryClass::TxnSpill,
+            ),
+            staged_blobs: None,
+        }
+    }
+}
+
+/// A transaction. Dropping it without committing aborts it.
+#[derive(Debug)]
+pub struct Txn<'e> {
+    pub(crate) pin: SnapshotPin,
+    kind: TxnKind,
+    pub(crate) snapshot: Snapshot,
+    txn_id: TxnId,
     /// When `commit()` returns (default [`Durability::Sync`]).
     durability: Durability,
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts`: every catalog read
     /// of the transaction uses it, without a lock.
     pub(crate) catalog: rizzdb_sync::sync::Arc<CatalogSnapshot>,
-    /// Ordered-index bookkeeping of the write set (`crate::ordered`).
-    indexes: rizzdb_index::ordered::TxnIndexes,
-    /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
-    /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
-    pub(crate) key_refs: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId, Key)>,
-    /// Transaction-private staged DDL overlay (`None` for DML-only transactions; `ADR-0060`).
-    staged_ddl: Option<Box<ddl::StagedCatalog>>,
-    /// Nested savepoint stack; empty whenever no savepoint is active.
-    savepoints: Vec<SavepointMark>,
-    /// Monotonic savepoint handle generator for stale-handle validation.
-    next_savepoint_gen: u64,
     /// The resources of the statement the transaction runs (ADR-0080): its reads poll the
     /// statement's cancellation and count their buffers against its memory account. Empty
     /// between statements.
     statement: std::sync::OnceLock<Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>>,
-    /// Incremental undo log populated only while `!savepoints.is_empty()`.
-    undo: Vec<UndoEntry>,
-    /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
-    undo_bytes: usize,
-    /// Row and escalated table locks held by this transaction (`None` until first lock; ADR-0082).
-    /// Wrapped in an uncontended mutex so `SELECT ... FOR UPDATE/SHARE` can lock rows through
-    /// `&Txn` (`&dyn Storage`) while keeping `OwnedTxn: Send + 'static`.
-    pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
     /// Per-statement / per-session `lock_timeout` (`None`: wait indefinitely; ADR-0082).
     lock_timeout: Option<std::time::Duration>,
-    /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
-    pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
-    /// Transaction-private staging area for out-of-row `.blb` files (`ADR-0089`).
-    pub(crate) staged_blobs: Option<crate::blobs::StagedBlobs>,
+    /// All mutable per-transaction state (replaced as a unit on fresh-snapshot retry).
+    pub(crate) state: TxnMutableState,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
-    /// transaction that holds the last reference drops its pin and catalog snapshot before
+    /// transaction that holds the last reference drops its pin, locks, and catalog snapshot before
     /// the engine's state (and its directory lock).
     pub(crate) engine: EngineRef<'e>,
 }
@@ -325,10 +357,7 @@ impl<'e> Txn<'e> {
         // `read_ts` (DDL swaps the cell before it publishes `visible_ts`).
         let catalog = engine.catalog_snapshot();
         let catalog_version = catalog.catalog.catalog_version_at(read_ts);
-        let write_mem_guard = rizzdb_core::MemoryGuard::empty(
-            engine.lsm_env.memory.clone(),
-            rizzdb_core::MemoryClass::TxnSpill,
-        );
+        let state = TxnMutableState::new(engine.lsm_env.memory.clone());
         Self {
             engine,
             pin,
@@ -338,39 +367,26 @@ impl<'e> Txn<'e> {
                 catalog_version,
             },
             txn_id,
-            writes: BTreeMap::new(),
-            writes_bytes: 31,
-            total_write_bytes: 31,
-            spilled: None,
-            delete_preimages: BTreeMap::new(),
-            own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,
-            indexes: rizzdb_index::ordered::TxnIndexes::default(),
-            key_refs: std::collections::BTreeSet::new(),
-            staged_ddl: None,
-            savepoints: Vec::new(),
-            next_savepoint_gen: 0,
             statement: std::sync::OnceLock::new(),
-            undo: Vec::new(),
-            undo_bytes: 0,
-            row_locks: rizzdb_sync::sync::EngineMutex::new(None),
             lock_timeout: None,
-            write_mem_guard,
-            staged_blobs: None,
+            state,
         }
     }
 
     /// Externalizes non-PK values in `row` larger than `EngineConfig::inline_value_threshold`
     /// into transaction-staged `.blb` files (`ADR-0089`).
     pub(crate) fn staged_blob_bytes(&self) -> u64 {
-        self.staged_blobs
+        self.state
+            .staged_blobs
             .as_ref()
             .map_or(0, crate::blobs::StagedBlobs::payload_bytes)
     }
 
     pub(crate) fn staged_blob_mark(&self) -> Option<crate::blobs::StagedBlobsMark> {
-        self.staged_blobs
+        self.state
+            .staged_blobs
             .as_ref()
             .map(crate::blobs::StagedBlobs::mark)
     }
@@ -378,12 +394,12 @@ impl<'e> Txn<'e> {
     pub(crate) fn rollback_staged_blobs(&mut self, mark: Option<crate::blobs::StagedBlobsMark>) {
         match mark {
             Some(m) => {
-                if let Some(staged) = self.staged_blobs.as_mut() {
+                if let Some(staged) = self.state.staged_blobs.as_mut() {
                     staged.rollback_to(m);
                 }
             }
             None => {
-                self.staged_blobs = None;
+                self.state.staged_blobs = None;
             }
         }
     }
@@ -443,6 +459,7 @@ impl<'e> Txn<'e> {
         }
         if let Some(cap) = self.engine.config.max_transaction_bytes {
             let projected = self
+                .state
                 .total_write_bytes
                 .saturating_add(self.staged_blob_bytes())
                 .saturating_add(pending_blob_bytes);
@@ -453,6 +470,7 @@ impl<'e> Txn<'e> {
             }
         }
         let staged = self
+            .state
             .staged_blobs
             .get_or_insert_with(|| crate::blobs::StagedBlobs::new(self.engine.vfs.clone()));
         staged.externalize_row(def, row, threshold, &self.engine.checkpoint.manifest)
@@ -460,7 +478,7 @@ impl<'e> Txn<'e> {
 
     /// Finishes and fsyncs any transaction-staged `.blb` files outside `CommitSection`.
     pub(crate) fn finish_staged_blobs(&mut self) -> Result<()> {
-        if let Some(staged) = self.staged_blobs.as_mut() {
+        if let Some(staged) = self.state.staged_blobs.as_mut() {
             let _ = staged.finish_and_sync()?;
         }
         Ok(())
@@ -495,7 +513,7 @@ impl<'e> Txn<'e> {
 
     /// Releases all row and table locks currently held by this transaction (called after publish).
     pub(crate) fn release_row_locks(&self) {
-        let taken = rizzdb_sync::sync::engine_lock(&self.row_locks).take();
+        let taken = rizzdb_sync::sync::engine_lock(&self.state.row_locks).take();
         drop(taken);
     }
 
@@ -516,21 +534,26 @@ impl<'e> Txn<'e> {
         self.enter()?;
 
         // Check if already held at >= mode (table-escalated or row-level), and read current
-        // per-table lock count without holding `self.row_locks` across any lock-table wait.
-        let (cur_table_rows, had_row) = {
-            let guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+        // per-table lock state without holding `self.state.row_locks` across any lock-table wait.
+        let (cur_table, table_covers_row, cur_table_rows, had_row, has_exclusive_row) = {
+            let guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
             if let Some(locks) = guard.as_ref() {
-                if locks.table_mode(table).is_some_and(|m| m >= mode)
-                    || locks.row_mode(table, id).is_some_and(|m| m >= mode)
-                {
+                // Only an explicit row lock on `(table, id)` already ran `row_changed_after` for
+                // `id`. An escalated table lock (`S`/`X`) covers the lock acquisition but MUST
+                // still run `row_changed_after(table, id, read_ts)` below.
+                if locks.row_mode(table, id).is_some_and(|m| m >= mode) {
                     return Ok(rizzdb_core::LockOutcome::Acquired);
                 }
+                let tm = locks.table_mode(table);
                 (
+                    tm,
+                    tm.is_some_and(|m| m.covers_row(mode)),
                     locks.table_row_count(table),
                     locks.row_mode(table, id).is_some(),
+                    locks.has_exclusive_row(table),
                 )
             } else {
-                (0, false)
+                (None, false, 0, false, false)
             }
         };
 
@@ -538,13 +561,27 @@ impl<'e> Txn<'e> {
         let clock = &*self.engine.config.clock;
         let max_locks = self.engine.config.max_row_locks_per_transaction;
 
-        // Escalate to a table-level lock once `max_row_locks_per_transaction` is reached on this
-        // table (`ADR-0082`).
-        let (newly_acquired_row, acquire_res) = if cur_table_rows >= max_locks {
-            let res = self.engine.row_locks.acquire_table(
+        // Escalate to a table-level lock (`S`/`X`) if already escalated (`Shared` -> `Exclusive`)
+        // or once `max_row_locks_per_transaction` is reached on this table (`ADR-0082`).
+        let already_escalated =
+            cur_table.is_some_and(crate::lock_table::TableLockMode::is_escalated);
+        let should_escalate = already_escalated || (!had_row && cur_table_rows >= max_locks);
+        let (newly_acquired_row, acquire_res) = if table_covers_row {
+            (false, crate::lock_table::AcquireResult::Immediate)
+        } else if should_escalate {
+            // Never downgrade already-held `Exclusive` row locks to a table-level `Shared` lock.
+            let target_table_mode = if mode == rizzdb_core::LockMode::Exclusive
+                || has_exclusive_row
+                || cur_table == Some(crate::lock_table::TableLockMode::IntentExclusive)
+            {
+                crate::lock_table::TableLockMode::Exclusive
+            } else {
+                crate::lock_table::TableLockMode::Shared
+            };
+            let res = self.engine.row_locks.acquire_table_mode(
                 self.txn_id,
                 table,
-                mode,
+                target_table_mode,
                 wait,
                 self.lock_timeout,
                 &stmt,
@@ -556,14 +593,14 @@ impl<'e> Txn<'e> {
                     | crate::lock_table::AcquireResult::AfterWait
             ) {
                 let prev_rows = {
-                    let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+                    let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
                     let locks = guard.get_or_insert_with(|| {
                         Box::new(crate::lock_table::TxnLocks::new(
                             self.txn_id,
                             Arc::clone(&self.engine.row_locks),
                         ))
                     });
-                    locks.record_table_escalation(table, mode)
+                    locks.record_table_escalation(table, target_table_mode)
                 };
                 if !prev_rows.is_empty() {
                     self.engine
@@ -573,11 +610,17 @@ impl<'e> Txn<'e> {
             }
             (false, res)
         } else {
+            let intent = crate::lock_table::TableLockMode::from_row_intent(mode);
+            let need_table_intent = !cur_table.is_some_and(|m| {
+                use crate::lock_table::LockModeOps;
+                m.covers(intent)
+            });
             let res = self.engine.row_locks.acquire_row(
                 self.txn_id,
                 table,
                 id,
                 mode,
+                cur_table,
                 wait,
                 self.lock_timeout,
                 &stmt,
@@ -588,7 +631,7 @@ impl<'e> Txn<'e> {
                 crate::lock_table::AcquireResult::Immediate
                     | crate::lock_table::AcquireResult::AfterWait
             ) {
-                let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+                let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
                 let locks = guard.get_or_insert_with(|| {
                     Box::new(crate::lock_table::TxnLocks::new(
                         self.txn_id,
@@ -600,6 +643,11 @@ impl<'e> Txn<'e> {
                     if !had_row {
                         self.engine.row_locks.release_row(self.txn_id, table, id);
                     }
+                    if need_table_intent {
+                        self.engine
+                            .row_locks
+                            .restore_table_mode(self.txn_id, table, cur_table);
+                    }
                     return Err(e);
                 }
             }
@@ -610,8 +658,25 @@ impl<'e> Txn<'e> {
             return Ok(rizzdb_core::LockOutcome::Skipped);
         }
 
+        let release_newly_acquired_row = || {
+            if newly_acquired_row {
+                self.engine.row_locks.release_row(self.txn_id, table, id);
+                let table_update = {
+                    let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
+                    guard.as_mut().and_then(|locks| locks.remove_row(table, id))
+                };
+                if let Some(new_table_mode) = table_update {
+                    self.engine
+                        .row_locks
+                        .restore_table_mode(self.txn_id, table, new_table_mode);
+                }
+            }
+        };
+
         // Post-acquire version check (`ADR-0082`): if any commit published after `read_ts`,
-        // check whether `(table, id)` has a committed version newer than our snapshot.
+        // check whether `(table, id)` has a committed version newer than our snapshot, and
+        // re-verify pin liveness so conflict-table pruning after an expired pin can never hide
+        // a concurrent write.
         let visible = Timestamp::new(self.engine.commit.visible_ts.load(Ordering::Acquire));
         if visible > self.snapshot.read_ts {
             let changed = {
@@ -620,14 +685,12 @@ impl<'e> Txn<'e> {
                     .conflicts
                     .row_changed_after(table, id, self.snapshot.read_ts)
             };
+            if let Err(e) = self.pin.check_live() {
+                release_newly_acquired_row();
+                return Err(e);
+            }
             if changed {
-                if newly_acquired_row {
-                    self.engine.row_locks.release_row(self.txn_id, table, id);
-                    let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
-                    if let Some(locks) = guard.as_mut() {
-                        locks.remove_row(table, id);
-                    }
-                }
+                release_newly_acquired_row();
                 if wait == rizzdb_core::LockWait::SkipLocked {
                     return Ok(rizzdb_core::LockOutcome::Skipped);
                 }
@@ -636,42 +699,57 @@ impl<'e> Txn<'e> {
                     target: rizzdb_core::ConflictTarget::Row(id),
                 });
             }
+        } else if let Err(e) = self.pin.check_live() {
+            release_newly_acquired_row();
+            return Err(e);
         }
 
         Ok(rizzdb_core::LockOutcome::Acquired)
     }
 
-    /// Discards all uncommitted state and row locks of this transaction and re-pins it at the
-    /// latest published snapshot (`ADR-0082` first-statement retry after lock wait).
+    /// Discards all uncommitted state and row/table locks of this transaction as one unit,
+    /// allocates a fresh [`TxnId`], and re-pins it at the latest published snapshot (`ADR-0082`
+    /// first-statement retry after lock wait).
     pub fn rollback_to_fresh_snapshot(&mut self) -> Result<()> {
         self.writable()?;
-        self.release_row_locks();
-        self.writes.clear();
-        self.writes_bytes = 31;
-        self.total_write_bytes = 31;
-        self.spilled = None;
-        self.own_keys.clear();
-        self.indexes = rizzdb_index::ordered::TxnIndexes::default();
-        self.key_refs.clear();
-        self.staged_ddl = None;
-        self.staged_blobs = None;
-        self.savepoints.clear();
-        self.undo.clear();
-        self.undo_bytes = 0;
+
+        // Exhaustive destructure guarantees any future field added to `Txn` must be explicitly
+        // classified as preserved or reset on retry.
+        let Self {
+            pin,
+            kind: _,
+            snapshot,
+            txn_id,
+            durability: _,
+            catalog,
+            statement: _,
+            lock_timeout: _,
+            state,
+            engine,
+        } = self;
+
+        // Replace all mutable state in one step: drops old `row_locks` under the old `txn_id`,
+        // removes spill/blob files, releases `write_mem_guard`, and clears `delete_preimages`,
+        // `writes`, `own_keys`, `indexes`, `key_refs`, `staged_ddl`, `savepoints`, and `undo`.
+        *state = TxnMutableState::new(engine.lsm_env.memory.clone());
+
+        // Allocate a fresh `TxnId` after releasing old locks so retried statements never reuse an
+        // identity in the lock table or WAL spill paths.
+        *txn_id = TxnId::new(engine.snapshots.next_txn_id.fetch_add(1, Ordering::Relaxed));
 
         // Re-pin at the latest published `visible_ts`.
         let new_pin = crate::registry::SnapshotRegistry::pin_current(
-            &self.engine.snapshots.registry,
-            &self.engine.commit.visible_ts,
+            &engine.snapshots.registry,
+            &engine.commit.visible_ts,
             PinKind::ReadWrite,
-            &*self.engine.config.clock,
+            &*engine.config.clock,
         );
         let read_ts = new_pin.ts();
-        let catalog = self.engine.catalog_snapshot();
-        let catalog_version = catalog.catalog.catalog_version_at(read_ts);
-        self.pin = new_pin;
-        self.catalog = catalog;
-        self.snapshot = Snapshot {
+        let new_catalog = engine.catalog_snapshot();
+        let catalog_version = new_catalog.catalog.catalog_version_at(read_ts);
+        *pin = new_pin;
+        *catalog = new_catalog;
+        *snapshot = Snapshot {
             read_ts,
             catalog_version,
         };
@@ -727,23 +805,23 @@ impl<'e> Txn<'e> {
     /// Whether this transaction has any buffered or spilled writes.
     #[inline]
     pub(super) fn has_any_writes(&self) -> bool {
-        !self.writes.is_empty() || self.spilled.is_some()
+        !self.state.writes.is_empty() || self.state.spilled.is_some()
     }
 
     /// Whether this transaction has any buffered or spilled writes for `t`.
     #[inline]
     pub(crate) fn has_writes_for_table(&self, t: TableId) -> bool {
-        self.writes.keys().any(|(wt, _)| *wt == t)
-            || self.spilled.as_ref().is_some_and(|s| s.has_table(t))
+        self.state.writes.keys().any(|(wt, _)| *wt == t)
+            || self.state.spilled.as_ref().is_some_and(|s| s.has_table(t))
     }
 
     /// Looks up `(t, id)` in the in-memory write set first, then in private spill runs.
     /// Returns `Ok(None)` if unwritten or masked by `WriteOp::Cancelled`.
     pub(super) fn get_write(&self, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
-        if let Some(op) = self.writes.get(&(t, id)) {
+        if let Some(op) = self.state.writes.get(&(t, id)) {
             return Ok((!matches!(op, WriteOp::Cancelled)).then(|| op.clone()));
         }
-        let Some(spilled) = &self.spilled else {
+        let Some(spilled) = &self.state.spilled else {
             return Ok(None);
         };
         if !spilled.has_table(t) {
@@ -756,10 +834,10 @@ impl<'e> Txn<'e> {
 
     /// Whether `(t, id)` has an active (non-cancelled) write in memory or on disk.
     pub(crate) fn has_write(&self, t: TableId, id: RowId) -> Result<bool> {
-        if let Some(op) = self.writes.get(&(t, id)) {
+        if let Some(op) = self.state.writes.get(&(t, id)) {
             return Ok(!matches!(op, WriteOp::Cancelled));
         }
-        let Some(spilled) = &self.spilled else {
+        let Some(spilled) = &self.state.spilled else {
             return Ok(false);
         };
         if !spilled.has_table(t) {
@@ -773,10 +851,10 @@ impl<'e> Txn<'e> {
     /// Looks up primary key `(t, key)` in `own_keys` first, then in spilled key runs.
     /// Returns `Ok(None)` if absent or tombstoned (`count == 0`).
     pub(super) fn get_own_key(&self, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
-        if let Some(&(cnt, id)) = self.own_keys.get(&t).and_then(|keys| keys.get(key)) {
+        if let Some(&(cnt, id)) = self.state.own_keys.get(&t).and_then(|keys| keys.get(key)) {
             return Ok((cnt > 0).then_some((cnt, id)));
         }
-        let Some(spilled) = &self.spilled else {
+        let Some(spilled) = &self.state.spilled else {
             return Ok(None);
         };
         if !spilled.has_table(t) {
@@ -789,9 +867,9 @@ impl<'e> Txn<'e> {
     /// a new write of `additional_bytes` when approximate in-memory heap bytes would reach the
     /// effective spill budget and no staged DDL or savepoint is active (`ADR-0081`).
     ///
-    /// Running the spill before mutating `self.writes` / `self.own_keys` / `self.indexes` ensures
+    /// Running the spill before mutating `self.state.writes` / `self.state.own_keys` / `self.state.indexes` ensures
     /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) leaves the failing DML
-    /// call completely unapplied rather than half-buffered in `self.writes`.
+    /// call completely unapplied rather than half-buffered in `self.state.writes`.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
         // bucket overhead alongside encoded payload bytes so the spill trigger reflects actual RAM
@@ -799,15 +877,18 @@ impl<'e> Txn<'e> {
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
         const CHARGE_QUANTUM: usize = 16 * 1024;
-        let own_key_entries: usize = self.own_keys.values().map(HashMap::len).sum();
+        let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
         let approx_heap = self
+            .state
             .writes_bytes
-            .saturating_add(self.writes.len().saturating_mul(WRITE_ENTRY_OVERHEAD))
+            .saturating_add(self.state.writes.len().saturating_mul(WRITE_ENTRY_OVERHEAD))
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD));
-        if approx_heap.abs_diff(self.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
-            self.write_mem_guard.resize_tracked(approx_heap as u64);
+        if approx_heap.abs_diff(self.state.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
+            self.state
+                .write_mem_guard
+                .resize_tracked(approx_heap as u64);
         }
-        if self.writes.is_empty() {
+        if self.state.writes.is_empty() {
             return Ok(());
         }
         let projected = approx_heap
@@ -819,18 +900,19 @@ impl<'e> Txn<'e> {
         if self.has_staged_ddl() {
             return Ok(());
         }
-        if !self.savepoints.is_empty() {
+        if !self.state.savepoints.is_empty() {
             return self.spill_with_savepoints();
         }
         let vfs = self.engine.vfs.clone();
         let txn_id = self.txn_id;
         let spilled = self
+            .state
             .spilled
             .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
-        spilled.spill(&mut self.writes, &mut self.own_keys)?;
-        self.delete_preimages.clear();
-        self.writes_bytes = 31;
-        self.write_mem_guard.clear();
+        spilled.spill(&mut self.state.writes, &mut self.state.own_keys)?;
+        self.state.delete_preimages.clear();
+        self.state.writes_bytes = 31;
+        self.state.write_mem_guard.clear();
         Ok(())
     }
 
@@ -838,66 +920,68 @@ impl<'e> Txn<'e> {
     ///
     /// Already-pinned savepoints keep their run watermarks untouched and spill only the current
     /// level above the topmost savepoint. Any unpinned savepoints are split backward via
-    /// `self.undo` into per-level runs without mutating `self` until every spill file succeeds.
+    /// `self.state.undo` into per-level runs without mutating `self` until every spill file succeeds.
     fn spill_with_savepoints(&mut self) -> Result<()> {
         let first_unpinned = self
+            .state
             .savepoints
             .iter()
             .position(|m| !m.pinned_to_spill)
-            .unwrap_or(self.savepoints.len());
+            .unwrap_or(self.state.savepoints.len());
 
-        if first_unpinned == self.savepoints.len() {
-            let top = *self.savepoints.last().expect("savepoints non-empty");
+        if first_unpinned == self.state.savepoints.len() {
+            let top = *self.state.savepoints.last().expect("savepoints non-empty");
             let vfs = self.engine.vfs.clone();
             let txn_id = self.txn_id;
             let spilled = self
+                .state
                 .spilled
                 .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
             spilled.spill_above(
-                &mut self.writes,
-                &mut self.own_keys,
+                &mut self.state.writes,
+                &mut self.state.own_keys,
                 top.spilled_write_runs,
                 top.spilled_key_runs,
             )?;
-            self.delete_preimages.clear();
-            self.writes_bytes = 31;
-            self.write_mem_guard.clear();
+            self.state.delete_preimages.clear();
+            self.state.writes_bytes = 31;
+            self.state.write_mem_guard.clear();
             // Drop Write/OwnKey undo entries above `top` (now backed by truncated spill runs),
             // keeping KeyRefAdded and Ddl entries intact.
-            let tail = self.undo.split_off(top.undo_len);
+            let tail = self.state.undo.split_off(top.undo_len);
             for entry in tail {
                 match entry {
                     UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
-                    other => self.undo.push(other),
+                    other => self.state.undo.push(other),
                 }
             }
-            self.undo_bytes = top.undo_bytes;
+            self.state.undo_bytes = top.undo_bytes;
             return Ok(());
         }
 
         type OwnKeysMap = HashMap<TableId, HashMap<Key, (u32, RowId)>>;
         type KeyEndEntry = ((TableId, Key), Option<(u32, RowId)>);
-        let k = self.savepoints.len();
+        let k = self.state.savepoints.len();
         let m = k - first_unpinned;
-        let mut cur_writes = self.writes.clone();
-        let mut cur_keys = self.own_keys.clone();
+        let mut cur_writes = self.state.writes.clone();
+        let mut cur_keys = self.state.own_keys.clone();
         let mut level_writes: Vec<BTreeMap<(TableId, RowId), WriteOp>> =
             (0..=m).map(|_| BTreeMap::new()).collect();
         let mut level_keys: Vec<OwnKeysMap> = (0..=m).map(|_| HashMap::new()).collect();
 
         for j in (1..=m).rev() {
             let sp_idx = first_unpinned + j - 1;
-            let start_undo = self.savepoints[sp_idx].undo_len;
+            let start_undo = self.state.savepoints[sp_idx].undo_len;
             let end_undo = if sp_idx + 1 < k {
-                self.savepoints[sp_idx + 1].undo_len
+                self.state.savepoints[sp_idx + 1].undo_len
             } else {
-                self.undo.len()
+                self.state.undo.len()
             };
             let mut touched_writes: std::collections::BTreeSet<(TableId, RowId)> =
                 std::collections::BTreeSet::new();
             let mut touched_keys: std::collections::BTreeSet<(TableId, Key)> =
                 std::collections::BTreeSet::new();
-            for entry in &self.undo[start_undo..end_undo] {
+            for entry in &self.state.undo[start_undo..end_undo] {
                 match entry {
                     UndoEntry::Write { table, id, .. } => {
                         touched_writes.insert((*table, *id));
@@ -922,7 +1006,7 @@ impl<'e> Txn<'e> {
                 })
                 .collect();
 
-            for entry in self.undo[start_undo..end_undo].iter().rev() {
+            for entry in self.state.undo[start_undo..end_undo].iter().rev() {
                 match entry {
                     UndoEntry::Write { table, id, prev } => match prev {
                         Some(op) => {
@@ -960,7 +1044,9 @@ impl<'e> Txn<'e> {
                     None => {
                         let existed_before = if cur_writes.contains_key(&(t, id)) {
                             true
-                        } else if let Some(s) = self.spilled.as_ref().filter(|s| s.has_table(t)) {
+                        } else if let Some(s) =
+                            self.state.spilled.as_ref().filter(|s| s.has_table(t))
+                        {
                             matches!(
                                 s.get_write(t, id)?,
                                 Some(o) if !matches!(o, WriteOp::Cancelled)
@@ -983,7 +1069,7 @@ impl<'e> Txn<'e> {
                         let before_val =
                             if let Some(v) = cur_keys.get(&t).and_then(|m| m.get(&key)).copied() {
                                 Some(v)
-                            } else if let Some(s) = self.spilled.as_ref() {
+                            } else if let Some(s) = self.state.spilled.as_ref() {
                                 s.get_own_key(t, &key)?.filter(|(c, _)| *c > 0)
                             } else {
                                 None
@@ -998,10 +1084,11 @@ impl<'e> Txn<'e> {
         level_writes[0] = cur_writes;
         level_keys[0] = cur_keys;
 
-        let had_spilled = self.spilled.is_some();
+        let had_spilled = self.state.spilled.is_some();
         let vfs = self.engine.vfs.clone();
         let txn_id = self.txn_id;
         let spilled = self
+            .state
             .spilled
             .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
         let orig_w = spilled.write_run_count();
@@ -1012,7 +1099,7 @@ impl<'e> Txn<'e> {
             if let Err(e) = spilled.spill_no_compact(&mut level_writes[b], &mut level_keys[b]) {
                 spilled.truncate_to(orig_w, orig_k);
                 if !had_spilled && spilled.is_empty() {
-                    self.spilled = None;
+                    self.state.spilled = None;
                 }
                 return Err(e);
             }
@@ -1025,24 +1112,26 @@ impl<'e> Txn<'e> {
         }
 
         // All level runs succeeded: clear in-memory maps and compact undo/savepoint marks.
-        self.writes.clear();
-        self.own_keys.clear();
-        self.delete_preimages.clear();
-        self.writes_bytes = 31;
-        self.write_mem_guard.clear();
+        self.state.writes.clear();
+        self.state.own_keys.clear();
+        self.state.delete_preimages.clear();
+        self.state.writes_bytes = 31;
+        self.state.write_mem_guard.clear();
 
         let strip_from = if first_unpinned > 0 {
-            self.savepoints[first_unpinned - 1].undo_len
+            self.state.savepoints[first_unpinned - 1].undo_len
         } else {
             0
         };
-        let mut new_undo = Vec::with_capacity(self.undo.len());
-        new_undo.extend(self.undo.drain(..strip_from));
+        let mut new_undo = Vec::with_capacity(self.state.undo.len());
+        new_undo.extend(self.state.undo.drain(..strip_from));
         let mut next_sp = first_unpinned;
-        for (offset, entry) in self.undo.drain(..).enumerate() {
+        for (offset, entry) in self.state.undo.drain(..).enumerate() {
             let old_idx = strip_from + offset;
-            while next_sp < self.savepoints.len() && self.savepoints[next_sp].undo_len == old_idx {
-                let mark = &mut self.savepoints[next_sp];
+            while next_sp < self.state.savepoints.len()
+                && self.state.savepoints[next_sp].undo_len == old_idx
+            {
+                let mark = &mut self.state.savepoints[next_sp];
                 let (wr, kr) = new_marks[next_sp - first_unpinned];
                 mark.undo_len = new_undo.len();
                 mark.undo_bytes = 0;
@@ -1057,8 +1146,8 @@ impl<'e> Txn<'e> {
                 other => new_undo.push(other),
             }
         }
-        while next_sp < self.savepoints.len() {
-            let mark = &mut self.savepoints[next_sp];
+        while next_sp < self.state.savepoints.len() {
+            let mark = &mut self.state.savepoints[next_sp];
             let (wr, kr) = new_marks[next_sp - first_unpinned];
             mark.undo_len = new_undo.len();
             mark.undo_bytes = 0;
@@ -1068,8 +1157,8 @@ impl<'e> Txn<'e> {
             mark.pinned_to_spill = true;
             next_sp += 1;
         }
-        self.undo = new_undo;
-        self.undo_bytes = 0;
+        self.state.undo = new_undo;
+        self.state.undo_bytes = 0;
         Ok(())
     }
 
@@ -1080,14 +1169,14 @@ impl<'e> Txn<'e> {
         table: TableId,
         keep: impl Fn(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        let Some(spilled) = &self.spilled else {
-            return Ok(overlay(committed, &self.writes, table, keep));
+        let Some(spilled) = &self.state.spilled else {
+            return Ok(overlay(committed, &self.state.writes, table, keep));
         };
         if !spilled.has_table(table) {
-            return Ok(overlay(committed, &self.writes, table, keep));
+            return Ok(overlay(committed, &self.state.writes, table, keep));
         }
         let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
-        let mut iter = spilled.merged_iter(&self.writes)?;
+        let mut iter = spilled.merged_iter(&self.state.writes)?;
         while let Some((t, id, op)) = iter.next_entry()? {
             if t < table {
                 continue;
@@ -1109,7 +1198,7 @@ impl<'e> Txn<'e> {
     /// else the committed catalog snapshot from `begin` (`ADR-0060`).
     #[inline]
     pub(crate) fn catalog_view(&self) -> &CatalogSnapshot {
-        match &self.staged_ddl {
+        match &self.state.staged_ddl {
             Some(s) => &s.overlay,
             None => &self.catalog,
         }
@@ -1118,7 +1207,7 @@ impl<'e> Txn<'e> {
     /// The effective catalog version visible to this transaction (`ADR-0060`).
     #[inline]
     pub(crate) fn effective_catalog_version(&self) -> CatalogVersion {
-        match &self.staged_ddl {
+        match &self.state.staged_ddl {
             Some(s) => s.version,
             None => self.snapshot.catalog_version,
         }
@@ -1128,7 +1217,8 @@ impl<'e> Txn<'e> {
     /// snapshot's, or `None` while the transaction holds uncommitted DDL.
     #[must_use]
     pub fn plan_catalog_version(&self) -> Option<CatalogVersion> {
-        self.staged_ddl
+        self.state
+            .staged_ddl
             .is_none()
             .then_some(self.snapshot.catalog_version)
     }
@@ -1182,24 +1272,30 @@ impl<'e> Txn<'e> {
     /// statement or `ROLLBACK TO SAVEPOINT` can unwind only the mutations performed since the
     /// savepoint.
     pub fn savepoint(&mut self) -> TxnSavepoint {
-        let depth = self.savepoints.len();
-        let generation = self.next_savepoint_gen;
-        self.next_savepoint_gen += 1;
+        let depth = self.state.savepoints.len();
+        let generation = self.state.next_savepoint_gen;
+        self.state.next_savepoint_gen += 1;
         let (spilled_write_runs, spilled_key_runs) = self
+            .state
             .spilled
             .as_ref()
             .map_or((0, 0), |s| (s.write_run_count(), s.key_run_count()));
         // Maintain the monotonic prefix invariant: a savepoint is pinned only if every outer
         // savepoint is also pinned and no uncommitted writes/keys currently sit in memory.
-        let parent_pinned = self.savepoints.last().is_none_or(|m| m.pinned_to_spill);
-        let pinned_to_spill = parent_pinned && self.writes.is_empty() && self.own_keys.is_empty();
-        self.savepoints.push(SavepointMark {
+        let parent_pinned = self
+            .state
+            .savepoints
+            .last()
+            .is_none_or(|m| m.pinned_to_spill);
+        let pinned_to_spill =
+            parent_pinned && self.state.writes.is_empty() && self.state.own_keys.is_empty();
+        self.state.savepoints.push(SavepointMark {
             generation,
-            undo_len: self.undo.len(),
-            undo_bytes: self.undo_bytes,
-            index_undo_len: self.indexes.undo_len(),
-            writes_bytes: self.writes_bytes,
-            total_write_bytes: self.total_write_bytes,
+            undo_len: self.state.undo.len(),
+            undo_bytes: self.state.undo_bytes,
+            index_undo_len: self.state.indexes.undo_len(),
+            writes_bytes: self.state.writes_bytes,
+            total_write_bytes: self.state.total_write_bytes,
             spilled_write_runs,
             spilled_key_runs,
             pinned_to_spill,
@@ -1217,21 +1313,23 @@ impl<'e> Txn<'e> {
     pub fn release_savepoint(&mut self, sp: TxnSavepoint) {
         if sp.txn_id == self.txn_id
             && self
+                .state
                 .savepoints
                 .get(sp.depth)
                 .is_some_and(|m| m.generation == sp.generation)
         {
-            self.savepoints.truncate(sp.depth);
-            if let Some(spilled) = self.spilled.as_mut() {
+            self.state.savepoints.truncate(sp.depth);
+            if let Some(spilled) = self.state.spilled.as_mut() {
                 let (min_w, min_k) = self
+                    .state
                     .savepoints
                     .last()
                     .map_or((0, 0), |m| (m.spilled_write_runs, m.spilled_key_runs));
                 spilled.compact_above(min_w, min_k);
             }
-            if self.savepoints.is_empty() {
+            if self.state.savepoints.is_empty() {
                 self.clear_undo();
-            } else if self.undo_bytes > rizzdb_log::wal::MAX_RECORD {
+            } else if self.state.undo_bytes > rizzdb_log::wal::MAX_RECORD {
                 self.compact_top_undo();
             }
         }
@@ -1243,23 +1341,24 @@ impl<'e> Txn<'e> {
         assert!(
             sp.txn_id == self.txn_id
                 && self
+                    .state
                     .savepoints
                     .get(sp.depth)
                     .is_some_and(|m| m.generation == sp.generation),
             "engine bug: rollback_to called with an invalid, foreign, or already-released savepoint"
         );
-        let mark = self.savepoints[sp.depth];
-        self.savepoints.truncate(sp.depth);
-        while self.undo.len() > mark.undo_len {
-            match self.undo.pop().expect("len > undo_len") {
+        let mark = self.state.savepoints[sp.depth];
+        self.state.savepoints.truncate(sp.depth);
+        while self.state.undo.len() > mark.undo_len {
+            match self.state.undo.pop().expect("len > undo_len") {
                 UndoEntry::Write { table, id, prev } => {
                     if !mark.pinned_to_spill {
                         match prev {
                             Some(op) => {
-                                self.writes.insert((table, id), op);
+                                self.state.writes.insert((table, id), op);
                             }
                             None => {
-                                self.writes.remove(&(table, id));
+                                self.state.writes.remove(&(table, id));
                             }
                         }
                     }
@@ -1268,13 +1367,17 @@ impl<'e> Txn<'e> {
                     if !mark.pinned_to_spill {
                         match prev {
                             Some(val) => {
-                                self.own_keys.entry(table).or_default().insert(key, val);
+                                self.state
+                                    .own_keys
+                                    .entry(table)
+                                    .or_default()
+                                    .insert(key, val);
                             }
                             None => {
-                                if let Some(keys) = self.own_keys.get_mut(&table) {
+                                if let Some(keys) = self.state.own_keys.get_mut(&table) {
                                     keys.remove(&key);
                                     if keys.is_empty() {
-                                        self.own_keys.remove(&table);
+                                        self.state.own_keys.remove(&table);
                                     }
                                 }
                             }
@@ -1282,7 +1385,7 @@ impl<'e> Txn<'e> {
                     }
                 }
                 UndoEntry::KeyRefAdded(entry) => {
-                    self.key_refs.remove(&entry);
+                    self.state.key_refs.remove(&entry);
                 }
                 UndoEntry::Ddl(ddl_mark) => {
                     self.rollback_ddl_to(ddl_mark);
@@ -1290,44 +1393,44 @@ impl<'e> Txn<'e> {
             }
         }
         if mark.pinned_to_spill {
-            self.writes.clear();
-            self.own_keys.clear();
-            self.write_mem_guard.clear();
-            if let Some(spilled) = self.spilled.as_mut() {
+            self.state.writes.clear();
+            self.state.own_keys.clear();
+            self.state.write_mem_guard.clear();
+            if let Some(spilled) = self.state.spilled.as_mut() {
                 spilled.truncate_to(mark.spilled_write_runs, mark.spilled_key_runs);
                 if spilled.is_empty() {
-                    self.spilled = None;
+                    self.state.spilled = None;
                 }
             }
         }
-        self.delete_preimages.clear();
-        self.undo_bytes = mark.undo_bytes;
-        self.writes_bytes = mark.writes_bytes;
-        self.total_write_bytes = mark.total_write_bytes;
+        self.state.delete_preimages.clear();
+        self.state.undo_bytes = mark.undo_bytes;
+        self.state.writes_bytes = mark.writes_bytes;
+        self.state.total_write_bytes = mark.total_write_bytes;
         self.rollback_staged_blobs(mark.blobs);
-        self.indexes.rollback_to(mark.index_undo_len);
-        if self.savepoints.is_empty() {
+        self.state.indexes.rollback_to(mark.index_undo_len);
+        if self.state.savepoints.is_empty() {
             self.clear_undo();
         }
     }
 
     fn clear_undo(&mut self) {
-        self.undo.clear();
-        self.undo_bytes = 0;
-        self.indexes.clear_undo();
-        if self.undo.capacity() > 4096 {
-            self.undo.shrink_to(4096);
+        self.state.undo.clear();
+        self.state.undo_bytes = 0;
+        self.state.indexes.clear_undo();
+        if self.state.undo.capacity() > 4096 {
+            self.state.undo.shrink_to(4096);
         }
     }
 
-    /// Compacts the topmost savepoint's undo tail (`self.undo[top.undo_len..]`), keeping only the
+    /// Compacts the topmost savepoint's undo tail (`self.state.undo[top.undo_len..]`), keeping only the
     /// earliest pre-image per `(table, id)` and `(table, key)` so repeated overwrites under a
     /// long-lived savepoint stay bounded in memory.
     pub(crate) fn compact_top_undo(&mut self) {
-        let Some(&top) = self.savepoints.last() else {
+        let Some(&top) = self.state.savepoints.last() else {
             return;
         };
-        let tail = self.undo.split_off(top.undo_len);
+        let tail = self.state.undo.split_off(top.undo_len);
         let mut seen_writes: std::collections::HashSet<(TableId, RowId)> =
             std::collections::HashSet::new();
         let mut seen_keys: std::collections::HashSet<(TableId, Key)> =
@@ -1337,39 +1440,40 @@ impl<'e> Txn<'e> {
             match entry {
                 UndoEntry::Write { table, id, prev } => {
                     if seen_writes.insert((table, id)) {
-                        if prev.is_none() && !self.writes.contains_key(&(table, id)) {
+                        if prev.is_none() && !self.state.writes.contains_key(&(table, id)) {
                             continue;
                         }
                         if let Some(op) = &prev {
                             tail_bytes =
                                 tail_bytes.saturating_add(write::estimate_write_op_bytes(op));
                         }
-                        self.undo.push(UndoEntry::Write { table, id, prev });
+                        self.state.undo.push(UndoEntry::Write { table, id, prev });
                     }
                 }
                 UndoEntry::OwnKey { table, key, prev } => {
                     if seen_keys.insert((table, key.clone())) {
                         if prev.is_none()
                             && !self
+                                .state
                                 .own_keys
                                 .get(&table)
                                 .is_some_and(|keys| keys.contains_key(&key))
                         {
                             continue;
                         }
-                        self.undo.push(UndoEntry::OwnKey { table, key, prev });
+                        self.state.undo.push(UndoEntry::OwnKey { table, key, prev });
                     }
                 }
                 UndoEntry::KeyRefAdded(key_ref) => {
-                    self.undo.push(UndoEntry::KeyRefAdded(key_ref));
+                    self.state.undo.push(UndoEntry::KeyRefAdded(key_ref));
                 }
                 UndoEntry::Ddl(ddl_mark) => {
-                    self.undo.push(UndoEntry::Ddl(ddl_mark));
+                    self.state.undo.push(UndoEntry::Ddl(ddl_mark));
                 }
             }
         }
-        self.undo_bytes = top.undo_bytes.saturating_add(tail_bytes);
-        self.indexes.compact_undo_from(top.index_undo_len);
+        self.state.undo_bytes = top.undo_bytes.saturating_add(tail_bytes);
+        self.state.indexes.compact_undo_from(top.index_undo_len);
     }
 }
 
@@ -1431,6 +1535,7 @@ impl<'e> Txn<'e> {
             .filter(|ix| {
                 (!self.is_staged_index(ix.id) && store.catalog.index_ready(ver, ix.id).is_some())
                     || self
+                        .state
                         .staged_ddl
                         .as_ref()
                         .is_some_and(|s| s.is_staged_unique_index(ix.id))
@@ -1484,7 +1589,7 @@ impl<'e> Txn<'e> {
     /// transaction's effective catalog, reflecting any uncommitted advances in this transaction.
     pub fn sequence_def(&self, name: &str) -> Option<Arc<rizzdb_core::SequenceDef>> {
         let key = name.to_ascii_lowercase();
-        if let Some(s) = self.staged_ddl.as_deref()
+        if let Some(s) = self.state.staged_ddl.as_deref()
             && let Ok(guard) = s.staged_seq_overrides.lock()
             && let Some(def) = guard.get(&key)
         {
@@ -1502,7 +1607,7 @@ impl<'e> Txn<'e> {
             .catalog_view()
             .catalog
             .live_sequences(self.effective_catalog_version());
-        if let Some(s) = self.staged_ddl.as_deref()
+        if let Some(s) = self.state.staged_ddl.as_deref()
             && let Ok(guard) = s.staged_seq_overrides.lock()
             && !guard.is_empty()
         {
@@ -1537,7 +1642,7 @@ impl<'e> Txn<'e> {
         mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
     ) -> Result<i64> {
         let key = name.to_ascii_lowercase();
-        if let Some(s) = self.staged_ddl.as_deref() {
+        if let Some(s) = self.state.staged_ddl.as_deref() {
             let staged_touched = s.ops.iter().any(|op| match op {
                 rizzdb_log::CatalogChange::CreateSequence(d)
                 | rizzdb_log::CatalogChange::AlterSequence(d) => d.name.eq_ignore_ascii_case(&key),
@@ -1579,7 +1684,7 @@ impl<'e> Txn<'e> {
     /// against this transaction's effective catalog (handling both committed sequences
     /// non-transactionally and uncommitted sequences staged in this transaction).
     pub fn sequence_accessor(&self) -> SequenceAccessor {
-        let staged = self.staged_ddl.as_deref().map(|s| {
+        let staged = self.state.staged_ddl.as_deref().map(|s| {
             let mut staged_defs = std::collections::BTreeMap::new();
             let mut staged_drops = std::collections::BTreeSet::new();
             for op in &s.ops {
@@ -1731,14 +1836,18 @@ impl<'e> Txn<'e> {
         result
     }
 
-    /// `SnapshotTooOld` if the pin was excluded, else a panic: an engine bug (rows an index
-    /// names are visible under a live pin).
+    /// `SnapshotTooOld` if the pin was excluded, else `StorageCorrupted` (never panics the
+    /// connection thread when an index points to a row invisible at `read_ts`).
     pub(crate) fn missing_index_row(&self, id: RowId) -> Result<Row> {
         self.pin.check_live()?;
-        panic!(
-            "engine bug: index row {id:?} is not visible at {}",
-            self.snapshot.read_ts
-        );
+        Err(Error::StorageCorrupted {
+            file: "index".to_owned(),
+            offset: 0,
+            reason: format!(
+                "index references row {id:?} not visible at {}",
+                self.snapshot.read_ts
+            ),
+        })
     }
 }
 
@@ -2022,5 +2131,80 @@ impl SequenceAccessor {
         }
         let engine = self.engine.upgrade().ok_or(Error::Closed)?;
         engine.mutate_sequence_durable(name, mutate)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod unit_tests {
+    use super::*;
+    use crate::{Engine, EngineConfig};
+    use rizzdb_core::{ColumnDef, DataType, TableDefInput};
+    use rizzdb_log::SimVfs;
+
+    #[test]
+    fn missing_index_row_returns_storage_corrupted_and_reset_clears_mem_guard() {
+        let vfs = Arc::new(SimVfs::new(9201));
+        let e = Engine::create(vfs, EngineConfig::default()).unwrap();
+        let (tid, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "payload".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+
+        let mut tx = e.begin();
+        // `missing_index_row` must return `Error::StorageCorrupted` instead of panicking.
+        let err = tx
+            .missing_index_row(RowId::new(999))
+            .expect_err("missing_index_row must return Err");
+        assert!(
+            matches!(err, Error::StorageCorrupted { .. }),
+            "expected StorageCorrupted, got {err:?}"
+        );
+
+        // Insert inline rows (< 16 KiB `inline_value_threshold`) to charge `write_mem_guard` plus
+        // one out-of-row blob to exercise `staged_blobs`, then verify `rollback_to_fresh_snapshot`
+        // zeroes `write_mem_guard`, clears `staged_blobs`/`delete_preimages`, and rotates `txn_id`.
+        let inline_val = "x".repeat(2 * 1024);
+        for i in 0..20i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![Value::Int64(i), Value::text(&inline_val)]),
+            )
+            .unwrap();
+        }
+        let blob_val = "b".repeat(64 * 1024);
+        tx.insert(
+            tid,
+            Row::new(vec![Value::Int64(100), Value::text(&blob_val)]),
+        )
+        .unwrap();
+        assert!(
+            tx.state.write_mem_guard.bytes() > 0,
+            "write_mem_guard must be charged after inline inserts"
+        );
+        assert!(tx.state.staged_blobs.is_some());
+        let old_id = tx.txn_id();
+        tx.rollback_to_fresh_snapshot().unwrap();
+        assert_eq!(
+            tx.state.write_mem_guard.bytes(),
+            0,
+            "write_mem_guard must be zeroed on rollback_to_fresh_snapshot"
+        );
+        assert!(tx.state.staged_blobs.is_none());
+        assert!(tx.state.delete_preimages.is_empty());
+        assert_ne!(tx.txn_id(), old_id);
     }
 }

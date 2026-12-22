@@ -120,12 +120,17 @@ pub(crate) struct DdlUndoMark {
     added_unique_index: Option<IndexId>,
     /// Ephemeral indexes attached to a newly created table's ephemeral authority (detached on undo).
     attached_ephemeral_index: Option<(TableId, IndexId)>,
+    /// Transaction-local staged sequence overrides specifically removed by this DDL op (restored on undo).
+    removed_seq_overrides: Vec<(String, rizzdb_core::SequenceDef)>,
 }
 
 impl<'e> Txn<'e> {
     /// Whether this transaction has any staged uncommitted DDL operations.
     pub fn has_staged_ddl(&self) -> bool {
-        self.staged_ddl.as_ref().is_some_and(|s| !s.ops.is_empty())
+        self.state
+            .staged_ddl
+            .as_ref()
+            .is_some_and(|s| !s.ops.is_empty())
     }
 
     /// Whether this transaction has any buffered or spilled DML writes or staged DDL operations.
@@ -136,7 +141,8 @@ impl<'e> Txn<'e> {
     /// Whether `index` was staged inside this transaction (virtual `IndexId` not yet published to
     /// the engine's live index registries).
     pub(crate) fn is_staged_index(&self, index: IndexId) -> bool {
-        self.staged_ddl
+        self.state
+            .staged_ddl
             .as_ref()
             .is_some_and(|s| index.get() >= s.base_index_count)
     }
@@ -144,40 +150,45 @@ impl<'e> Txn<'e> {
     /// Looks up a committed owner row recorded when staging `CREATE UNIQUE INDEX` on an existing
     /// table inside this transaction.
     pub(crate) fn staged_unique_owner(&self, index: IndexId, prefix: &Key) -> Option<RowId> {
-        self.staged_ddl
+        self.state
+            .staged_ddl
             .as_ref()?
             .staged_unique_existing
             .get(&(index, prefix.clone()))
             .copied()
     }
 
-    /// Ensures any spilled DML writes are either materialized back into `self.writes`/`self.own_keys`
+    /// Ensures any spilled DML writes are either materialized back into `self.state.writes`/`self.state.own_keys`
     /// (when no savepoints are active and the total size fits in `MAX_RECORD`) or rejected with
-    /// `Error::TransactionTooLarge` before inspecting `self.writes` or staging DDL (`ADR-0060`,
+    /// `Error::TransactionTooLarge` before inspecting `self.state.writes` or staging DDL (`ADR-0060`,
     /// `ADR-0081`). Never silently drops spilled rows.
     fn prepare_for_staged_ddl(&mut self) -> Result<()> {
-        let Some(spilled) = self.spilled.as_ref() else {
+        let Some(spilled) = self.state.spilled.as_ref() else {
             return Ok(());
         };
         let max_bytes = rizzdb_log::wal::MAX_RECORD;
-        if !self.savepoints.is_empty() || self.total_write_bytes > max_bytes as u64 {
+        if !self.state.savepoints.is_empty() || self.state.total_write_bytes > max_bytes as u64 {
             return Err(Error::TransactionTooLarge {
-                size: usize::try_from(self.total_write_bytes).unwrap_or(usize::MAX),
+                size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
             });
         }
-        let materialized_bytes =
-            spilled.materialize_into(&mut self.writes, &mut self.own_keys, max_bytes)?;
-        self.writes_bytes = materialized_bytes;
-        self.total_write_bytes = materialized_bytes as u64;
-        self.write_mem_guard
+        let materialized_bytes = spilled.materialize_into(
+            &mut self.state.writes,
+            &mut self.state.own_keys,
+            max_bytes,
+        )?;
+        self.state.writes_bytes = materialized_bytes;
+        self.state.total_write_bytes = materialized_bytes as u64;
+        self.state
+            .write_mem_guard
             .resize_tracked(materialized_bytes as u64);
-        self.spilled = None;
+        self.state.spilled = None;
         Ok(())
     }
 
     fn ensure_staged_ddl(&mut self) -> Result<&mut StagedCatalog> {
         self.prepare_for_staged_ddl()?;
-        if self.staged_ddl.is_none() {
+        if self.state.staged_ddl.is_none() {
             let base_version = self.snapshot.catalog_version;
             let mut overlay = (*self.catalog).clone();
             // `self.catalog` may contain concurrent DDL entries newer than `base_version`
@@ -213,7 +224,7 @@ impl<'e> Txn<'e> {
                 .max()
                 .unwrap_or(0);
             overlay.tables.retain(|id, _| id.get() < base_table_count);
-            self.staged_ddl = Some(Box::new(StagedCatalog {
+            self.state.staged_ddl = Some(Box::new(StagedCatalog {
                 overlay,
                 version: base_version,
                 base_version,
@@ -233,11 +244,15 @@ impl<'e> Txn<'e> {
                 )),
             }));
         }
-        Ok(self.staged_ddl.as_deref_mut().expect("initialized above"))
+        Ok(self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("initialized above"))
     }
 
     fn check_staged_ddl_op_limit(&self) -> Result<()> {
-        if let Some(s) = self.staged_ddl.as_deref() {
+        if let Some(s) = self.state.staged_ddl.as_deref() {
             s.check_op_limit()?;
         }
         Ok(())
@@ -245,6 +260,7 @@ impl<'e> Txn<'e> {
 
     fn capture_ddl_mark(&self) -> DdlUndoMark {
         let s = self
+            .state
             .staged_ddl
             .as_deref()
             .expect("capture_ddl_mark requires initialized staged_ddl");
@@ -263,11 +279,12 @@ impl<'e> Txn<'e> {
             added_unique_table: None,
             added_unique_index: None,
             attached_ephemeral_index: None,
+            removed_seq_overrides: Vec::new(),
         }
     }
 
     pub(super) fn rollback_ddl_to(&mut self, mark: DdlUndoMark) {
-        let Some(s) = self.staged_ddl.as_deref_mut() else {
+        let Some(s) = self.state.staged_ddl.as_deref_mut() else {
             return;
         };
         if let Some((t, idx)) = mark.attached_ephemeral_index
@@ -301,8 +318,17 @@ impl<'e> Txn<'e> {
                 .map(|(_, k)| k.as_bytes().len().saturating_add(64))
                 .sum();
         }
+        if !mark.removed_seq_overrides.is_empty() {
+            let mut guard = s
+                .staged_seq_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (k, v) in mark.removed_seq_overrides {
+                guard.insert(k, v);
+            }
+        }
         if s.ops.is_empty() {
-            self.staged_ddl = None;
+            self.state.staged_ddl = None;
         }
     }
 
@@ -337,7 +363,7 @@ impl<'e> Txn<'e> {
         let (def, index_defs) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
-            let next_tid = self.staged_ddl.as_ref().map_or_else(
+            let next_tid = self.state.staged_ddl.as_ref().map_or_else(
                 || {
                     store
                         .catalog
@@ -356,7 +382,7 @@ impl<'e> Txn<'e> {
                     fk.parent_table = id;
                 }
             }
-            let base_idx = self.staged_ddl.as_ref().map_or_else(
+            let base_idx = self.state.staged_ddl.as_ref().map_or_else(
                 || {
                     store
                         .catalog
@@ -520,6 +546,7 @@ impl<'e> Txn<'e> {
                         .into_iter()
                         .any(|ix| {
                             let is_staged_unique = self
+                                .state
                                 .staged_ddl
                                 .as_ref()
                                 .is_some_and(|s| s.is_staged_unique_index(ix.id));
@@ -562,12 +589,16 @@ impl<'e> Txn<'e> {
             ephemeral.sink.set_index_complete(idx_def.id);
         }
 
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.next_table_id = id.get() + 1;
@@ -604,7 +635,7 @@ impl<'e> Txn<'e> {
         s.ops.push(change);
         if let Some(m) = mark.as_mut() {
             m.added_created_table = Some(id);
-            self.undo.push(UndoEntry::Ddl(mark.expect("some")));
+            self.state.undo.push(UndoEntry::Ddl(mark.expect("some")));
         }
         Ok(Some(id))
     }
@@ -637,7 +668,7 @@ impl<'e> Txn<'e> {
             if name_taken && if_not_exists {
                 return Ok(None);
             }
-            let next_idx = self.staged_ddl.as_ref().map_or_else(
+            let next_idx = self.state.staged_ddl.as_ref().map_or_else(
                 || {
                     store
                         .catalog
@@ -674,6 +705,7 @@ impl<'e> Txn<'e> {
                 });
             }
             let is_created = self
+                .state
                 .staged_ddl
                 .as_ref()
                 .is_some_and(|s| s.created_tables.contains(&table));
@@ -698,6 +730,7 @@ impl<'e> Txn<'e> {
                 .unwrap_or(64 * 1024 * 1024);
                 self.check_staged_ddl_op_limit()?;
                 let mut unique_used: usize = self
+                    .state
                     .staged_ddl
                     .as_deref()
                     .map_or(0, |s| s.staged_unique_bytes);
@@ -733,7 +766,7 @@ impl<'e> Txn<'e> {
                             .into_batch()
                             .expect("a projected scan returns a batch");
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
-                            if self.writes.contains_key(&(table, rid)) {
+                            if self.state.writes.contains_key(&(table, rid)) {
                                 continue;
                             }
                             tuple.clear();
@@ -773,6 +806,7 @@ impl<'e> Txn<'e> {
                 }
 
                 for ((_, _), op) in self
+                    .state
                     .writes
                     .range((table, RowId::new(0))..)
                     .take_while(|((wt, _), _)| *wt == table)
@@ -815,12 +849,13 @@ impl<'e> Txn<'e> {
         }
 
         // Collect own-write rows and committed pre-images for any rows already buffered on `table`
-        // so `self.indexes` tracks their unique tuples and `OldEntry` tombstones across future
+        // so `self.state.indexes` tracks their unique tuples and `OldEntry` tombstones across future
         // writes, savepoints, and commit (`ADR-0060`).
         let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
             let ix_cols = OrderedIx::new(&idx_def, &table_def);
             let mut out = Vec::new();
             for ((_, rid), op) in self
+                .state
                 .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
@@ -854,6 +889,7 @@ impl<'e> Txn<'e> {
             let authority = self.catalog_view().table(table).clone();
             let mut entries = Vec::new();
             for ((_, rid), op) in self
+                .state
                 .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
@@ -871,7 +907,7 @@ impl<'e> Txn<'e> {
                     // Preserve the invariant that `has_old(table, rid) == true` implies every
                     // ordered index on `table` has its committed pre-image recorded: earlier
                     // non-indexed column updates may have taken the `skip_index` fast path.
-                    let old = if self.indexes.has_old(table, *rid) {
+                    let old = if self.state.indexes.has_old(table, *rid) {
                         rizzdb_index::ordered::old_entries(
                             std::slice::from_ref(&ix),
                             &table_def,
@@ -891,12 +927,16 @@ impl<'e> Txn<'e> {
             Vec::new()
         };
 
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
 
         let mut attached_ephemeral = None;
         if is_created_in_txn && idx_def.is_ordered() {
@@ -951,10 +991,10 @@ impl<'e> Txn<'e> {
             m.added_unique_table = added_unique_table;
             m.added_unique_index = added_unique_index;
             m.attached_ephemeral_index = attached_ephemeral;
-            self.undo.push(UndoEntry::Ddl(mark.expect("some")));
+            self.state.undo.push(UndoEntry::Ddl(mark.expect("some")));
         }
 
-        // Refresh `self.indexes` for any uncommitted rows already in `self.writes` on `table` so
+        // Refresh `self.state.indexes` for any uncommitted rows already in `self.state.writes` on `table` so
         // uniqueness checks for subsequent writes in this transaction see them.
         if !own_rows_for_index.is_empty() && idx_def.is_unique() {
             let ixs = self.ordered_of(table)?;
@@ -964,21 +1004,26 @@ impl<'e> Txn<'e> {
                     let (prefix, null) = ix.prefix(&table_def, &row);
                     if !null {
                         w.tuples.push((ix.id, prefix));
-                        if let Some(flag) = self.indexes.probe_flag(table, rid, ix.id) {
+                        if let Some(flag) = self.state.indexes.probe_flag(table, rid, ix.id) {
                             w.probes.push((ix.id, flag));
                         } else if is_created_in_txn {
                             w.probes.push((ix.id, true));
                         }
                     }
                 }
-                self.indexes
-                    .record_with_undo(table, rid, w, !self.savepoints.is_empty());
+                self.state.indexes.record_with_undo(
+                    table,
+                    rid,
+                    w,
+                    !self.state.savepoints.is_empty(),
+                );
             }
         }
         // Record committed pre-images for all buffered updates/patches/deletes on `table` so
         // `TxnIndexes::deltas` emits tombstones and `tuples.freed` for the newly created index.
         for (rid, old) in committed_old_for_index {
-            self.indexes
+            self.state
+                .indexes
                 .merge_old_entries_with_undo(table, rid, old, record_undo);
         }
         Ok(Some(idx_def.id))
@@ -1022,12 +1067,16 @@ impl<'e> Txn<'e> {
                 return Err(Error::ForeignKeyViolation { table, constraint });
             }
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_lifecycle(LifecycleEntry {
@@ -1040,7 +1089,7 @@ impl<'e> Txn<'e> {
             s.drop_index_failure = Some((index, err));
         }
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(())
     }
@@ -1098,7 +1147,8 @@ impl<'e> Txn<'e> {
         // undo-logged removals so `ROLLBACK TO SAVEPOINT` restores them cleanly.
         let table_rows: Vec<(RowId, Option<Key>)> = {
             let def = self.def_of(table)?.clone();
-            self.writes
+            self.state
+                .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
                 .map(|((_, rid), op)| {
@@ -1118,8 +1168,9 @@ impl<'e> Txn<'e> {
             {
                 self.remove_own_key(table, k, rid);
             }
-            self.indexes
-                .forget_with_undo(table, rid, !self.savepoints.is_empty());
+            self.state
+                .indexes
+                .forget_with_undo(table, rid, !self.state.savepoints.is_empty());
         }
 
         let dropped_table_name = self.table_def(table)?.name.clone();
@@ -1134,12 +1185,16 @@ impl<'e> Txn<'e> {
             .map(|seq| seq.name.clone())
             .collect();
 
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
-        let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         for idx_id in live_indexes {
@@ -1151,17 +1206,21 @@ impl<'e> Txn<'e> {
             s.ops.push(CatalogChange::DropIndex { index: idx_id });
         }
         for seq_name in owned_sequences {
+            let key_lower = seq_name.to_ascii_lowercase();
             s.overlay
                 .catalog
                 .add_sequence(crate::catalog::SequenceEntry {
                     commit_ts: read_ts,
                     version: next_ver,
-                    key: Arc::from(seq_name.to_ascii_lowercase()),
+                    key: Arc::from(key_lower.as_str()),
                     def: None,
                     value_only: false,
                 });
-            if let Ok(mut guard) = s.staged_seq_overrides.lock() {
-                guard.remove(&seq_name.to_ascii_lowercase());
+            if let Ok(mut guard) = s.staged_seq_overrides.lock()
+                && let Some(prev) = guard.remove(&key_lower)
+                && let Some(m) = mark.as_mut()
+            {
+                m.removed_seq_overrides.push((key_lower, prev));
             }
             s.ops.push(CatalogChange::DropSequence { name: seq_name });
         }
@@ -1172,7 +1231,7 @@ impl<'e> Txn<'e> {
         });
         s.ops.push(CatalogChange::DropTable { table });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(())
     }
@@ -1202,12 +1261,16 @@ impl<'e> Txn<'e> {
                 name: def.name.clone(),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_view(crate::catalog::ViewEntry {
@@ -1218,7 +1281,7 @@ impl<'e> Txn<'e> {
         });
         s.ops.push(CatalogChange::CreateView(def));
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(())
     }
@@ -1241,12 +1304,16 @@ impl<'e> Txn<'e> {
                 name: name.to_owned(),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_view(crate::catalog::ViewEntry {
@@ -1259,7 +1326,7 @@ impl<'e> Txn<'e> {
             name: name.to_owned(),
         });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
     }
@@ -1287,12 +1354,16 @@ impl<'e> Txn<'e> {
                 message: format!("schema \"{name}\" already exists"),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
@@ -1303,7 +1374,7 @@ impl<'e> Txn<'e> {
         });
         s.ops.push(CatalogChange::CreateSchema { name: lower });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
     }
@@ -1398,12 +1469,16 @@ impl<'e> Txn<'e> {
         for sq in seqs_in_schema {
             let _ = self.drop_sequence(&sq, true)?;
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
@@ -1414,7 +1489,7 @@ impl<'e> Txn<'e> {
         });
         s.ops.push(CatalogChange::DropSchema { name: lower });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
     }
@@ -1445,12 +1520,16 @@ impl<'e> Txn<'e> {
                 name: def.name.clone(),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay
@@ -1464,7 +1543,7 @@ impl<'e> Txn<'e> {
             });
         s.ops.push(CatalogChange::CreateSequence(def));
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
     }
@@ -1479,17 +1558,24 @@ impl<'e> Txn<'e> {
                 name: def.name.clone(),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
-        let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         let key_lower = def.name.to_ascii_lowercase();
-        if let Ok(mut guard) = s.staged_seq_overrides.lock() {
-            guard.remove(&key_lower);
+        if let Ok(mut guard) = s.staged_seq_overrides.lock()
+            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(m) = mark.as_mut()
+        {
+            m.removed_seq_overrides.push((key_lower.clone(), prev));
         }
         s.overlay
             .catalog
@@ -1502,7 +1588,7 @@ impl<'e> Txn<'e> {
             });
         s.ops.push(CatalogChange::AlterSequence(def));
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(())
     }
@@ -1524,17 +1610,24 @@ impl<'e> Txn<'e> {
                 name: name.to_owned(),
             });
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
-        let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         let key_lower = name.to_ascii_lowercase();
-        if let Ok(mut guard) = s.staged_seq_overrides.lock() {
-            guard.remove(&key_lower);
+        if let Ok(mut guard) = s.staged_seq_overrides.lock()
+            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(m) = mark.as_mut()
+        {
+            m.removed_seq_overrides.push((key_lower.clone(), prev));
         }
         s.overlay
             .catalog
@@ -1549,7 +1642,7 @@ impl<'e> Txn<'e> {
             name: name.to_owned(),
         });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
     }
@@ -1655,7 +1748,7 @@ impl<'e> Txn<'e> {
                     .expect("live table key/index references live column")
             };
             let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|&c| remap(c)).collect();
-            let next_tid = self.staged_ddl.as_ref().map_or_else(
+            let next_tid = self.state.staged_ddl.as_ref().map_or_else(
                 || {
                     store
                         .catalog
@@ -1721,7 +1814,7 @@ impl<'e> Txn<'e> {
                 foreign_keys: new_foreign_keys,
                 type_bounds: new_type_bounds,
             };
-            let base_idx = self.staged_ddl.as_ref().map_or_else(
+            let base_idx = self.state.staged_ddl.as_ref().map_or_else(
                 || {
                     store
                         .catalog
@@ -1819,7 +1912,8 @@ impl<'e> Txn<'e> {
         // Discard any uncommitted writes / own_keys / indexes buffered for the old table.
         let table_rows: Vec<(RowId, Option<Key>)> = {
             let def = self.def_of(table)?.clone();
-            self.writes
+            self.state
+                .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
                 .map(|((_, rid), op)| {
@@ -1839,8 +1933,9 @@ impl<'e> Txn<'e> {
             {
                 self.remove_own_key(table, k, rid);
             }
-            self.indexes
-                .forget_with_undo(table, rid, !self.savepoints.is_empty());
+            self.state
+                .indexes
+                .forget_with_undo(table, rid, !self.state.savepoints.is_empty());
         }
 
         let new_table_id = new_def.id;
@@ -1862,12 +1957,16 @@ impl<'e> Txn<'e> {
             }
         }
 
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.next_table_id = new_table_id.get() + 1;
@@ -1939,7 +2038,7 @@ impl<'e> Txn<'e> {
         }
         if let Some(m) = mark.as_mut() {
             m.added_created_table = Some(new_table_id);
-            self.undo.push(UndoEntry::Ddl(mark.expect("some")));
+            self.state.undo.push(UndoEntry::Ddl(mark.expect("some")));
         }
         Ok(new_table_id)
     }
@@ -2032,6 +2131,7 @@ impl<'e> Txn<'e> {
             Vec::new()
         };
         let raw_rows: Vec<(RowId, WriteOp)> = self
+            .state
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
@@ -2067,7 +2167,7 @@ impl<'e> Txn<'e> {
                     let next_row = Row::with_blobs(vals, row.blobs().to_vec());
                     let (next_row, ext_slots) = self.externalize_row(&def, next_row)?;
                     if !ext_slots.is_empty() {
-                        if !ordered_ixs.is_empty() && !self.indexes.has_old(table, rid) {
+                        if !ordered_ixs.is_empty() && !self.state.indexes.has_old(table, rid) {
                             let ix_cols: Vec<ColumnId> = ordered_ixs
                                 .iter()
                                 .flat_map(|ix| ix.columns().iter().copied())
@@ -2096,9 +2196,10 @@ impl<'e> Txn<'e> {
             };
             rows.push((rid, next_op));
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         for (rid, old) in patch_to_update_old {
-            self.indexes
+            self.state
+                .indexes
                 .merge_old_entries_with_undo(table, rid, old, record_undo);
         }
         for (rid, next_op) in rows {
@@ -2162,6 +2263,7 @@ impl<'e> Txn<'e> {
         };
         let mut rows: Vec<(RowId, WriteOp)> = Vec::new();
         for ((_, rid), op) in self
+            .state
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
@@ -2190,7 +2292,7 @@ impl<'e> Txn<'e> {
                     let next_changed: Vec<ColumnId> =
                         changed.iter().copied().filter(|c| *c != column).collect();
                     if next_changed.is_empty() {
-                        if !ordered_ixs.is_empty() && !self.indexes.has_old(table, *rid) {
+                        if !ordered_ixs.is_empty() && !self.state.indexes.has_old(table, *rid) {
                             // `Patch` took `skip_index`, so none of `ordered_ixs`'s columns
                             // changed; `next_row` holds the exact committed indexed values.
                             let resolved = crate::blobs::resolve_row_slots(
@@ -2217,9 +2319,10 @@ impl<'e> Txn<'e> {
             };
             rows.push((*rid, next_op));
         }
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         for (rid, old) in patch_to_update_old {
-            self.indexes
+            self.state
+                .indexes
                 .merge_old_entries_with_undo(table, rid, old, record_undo);
         }
         for (rid, next_op) in rows {
@@ -2291,12 +2394,16 @@ impl<'e> Txn<'e> {
                 current.evolve(&change, self.snapshot.read_ts, next_ver.get())?
             };
 
-        let record_undo = !self.savepoints.is_empty();
+        let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
-        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
         s.overlay.catalog.add_table(CatalogEntry {
@@ -2306,7 +2413,7 @@ impl<'e> Txn<'e> {
         });
         s.ops.push(CatalogChange::AlterTable { table, change });
         if let Some(m) = mark {
-            self.undo.push(UndoEntry::Ddl(m));
+            self.state.undo.push(UndoEntry::Ddl(m));
         }
         Ok(next_def)
     }
@@ -2320,10 +2427,10 @@ impl<'e> Txn<'e> {
         if let Err(e) = self.enter() {
             return (Err(e), None);
         }
-        if self.spilled.is_some() {
+        if self.state.spilled.is_some() {
             return (
                 Err(Error::TransactionTooLarge {
-                    size: usize::try_from(self.total_write_bytes).unwrap_or(usize::MAX),
+                    size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
                 }),
                 None,
             );
@@ -2332,6 +2439,7 @@ impl<'e> Txn<'e> {
             return (Err(e), None);
         }
         let staged = self
+            .state
             .staged_ddl
             .as_deref()
             .expect("commit_with_ddl requires staged_ddl");
@@ -2339,6 +2447,7 @@ impl<'e> Txn<'e> {
 
         // Admit existing written tables before acquiring the drained section.
         let existing_written_ids: BTreeSet<TableId> = self
+            .state
             .writes
             .keys()
             .map(|(t, _)| *t)
@@ -2359,7 +2468,7 @@ impl<'e> Txn<'e> {
         }
 
         // Prepare DML payloads against the post-DDL staged catalog overlay before locking.
-        let dml_prep = if self.writes.is_empty() {
+        let dml_prep = if self.state.writes.is_empty() {
             None
         } else {
             match self.prepare_dml_for_ddl_commit() {
@@ -2382,10 +2491,10 @@ impl<'e> Txn<'e> {
             .as_ref()
             .map_or((0, 0), |p| (p.tuples.taken.len(), p.tuples.freed.len()));
         let recorded = crate::conflict::ConflictTable::entries_of(
-            self.writes.len(),
+            self.state.writes.len(),
             taken_len,
             freed_len,
-            self.key_refs.len(),
+            self.state.key_refs.len(),
         );
         let budget = super::commit::pressure_scaled_prune_budget(engine, recorded);
         let live_res = prune_then_check_liveness(
@@ -2487,7 +2596,7 @@ impl<'e> Txn<'e> {
         // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
         // (ADR-0030 decision 4), and `key_refs` against `section.conflicts`.
         if !section.staged_unique_building.is_empty() {
-            for &(t, _) in self.writes.keys() {
+            for &(t, _) in self.state.writes.keys() {
                 if section.staged_unique_building.contains_key(&t) {
                     return (Err(Error::SchemaChanged { table: t }), Some(trace));
                 }
@@ -2511,7 +2620,7 @@ impl<'e> Txn<'e> {
                     && t.table.get() < staged.base_table_count
                     && t.index.get() < staged.base_index_count
                     && section.catalog.table(t.table).sink.index_complete(t.index)
-                    && !self.indexes.probed_complete(t.table, t.row, t.index)
+                    && !self.state.indexes.probed_complete(t.table, t.row, t.index)
                 {
                     return (Err(Error::SchemaChanged { table: t.table }), Some(trace));
                 }
@@ -2572,13 +2681,13 @@ impl<'e> Txn<'e> {
                 &commit_rec,
             ) {
                 Ok(()) => {
-                    if let Some(staged) = self.staged_blobs.as_mut() {
+                    if let Some(staged) = self.state.staged_blobs.as_mut() {
                         staged.mark_handed_off();
                         engine.blobs.record_committed(staged.entries_at(commit_ts));
                     }
                 }
                 Err(Error::CommitOutcomeUnknown) => {
-                    if let Some(staged) = self.staged_blobs.as_mut() {
+                    if let Some(staged) = self.state.staged_blobs.as_mut() {
                         staged.mark_handed_off();
                     }
                     return (Err(Error::CommitOutcomeUnknown), Some(trace));
@@ -2649,7 +2758,7 @@ impl<'e> Txn<'e> {
         for op in cat_rec.change.ops() {
             match op {
                 CatalogChange::CreateTable(def) => {
-                    let next_seq = max_written_seq(&self.writes, def.id);
+                    let next_seq = max_written_seq(&self.state.writes, def.id);
                     let table = EngineInner::new_authority(
                         &engine.config,
                         &engine.locks,
@@ -2677,7 +2786,7 @@ impl<'e> Txn<'e> {
                     table: def,
                     indexes,
                 } => {
-                    let next_seq = max_written_seq(&self.writes, def.id);
+                    let next_seq = max_written_seq(&self.state.writes, def.id);
                     let table = EngineInner::new_authority(
                         &engine.config,
                         &engine.locks,
@@ -2750,6 +2859,7 @@ impl<'e> Txn<'e> {
                                     idx_def, &table_def,
                                 );
                             let has_table_writes = self
+                                .state
                                 .writes
                                 .range((idx_def.table, RowId::new(0))..)
                                 .next()
@@ -2767,6 +2877,7 @@ impl<'e> Txn<'e> {
                         }
                         IndexKind::Fulltext { columns } => {
                             let has_table_writes = self
+                                .state
                                 .writes
                                 .range((idx_def.table, RowId::new(0))..)
                                 .next()
@@ -2789,6 +2900,7 @@ impl<'e> Txn<'e> {
                         }
                         IndexKind::JsonBitmap { column } => {
                             let has_table_writes = self
+                                .state
                                 .writes
                                 .range((idx_def.table, RowId::new(0))..)
                                 .next()
@@ -2995,13 +3107,13 @@ impl<'e> Txn<'e> {
             bitmap_needs_maint |= mf;
             section.conflicts.record_with_refs(
                 commit_ts,
-                self.writes.keys().copied(),
+                self.state.writes.keys().copied(),
                 tuples
                     .taken
                     .into_iter()
                     .map(|t| (t.table, t.index, t.prefix)),
                 tuples.freed,
-                self.key_refs.iter().cloned(),
+                self.state.key_refs.iter().cloned(),
             );
             engine
                 .lsm_env
@@ -3297,6 +3409,7 @@ impl<'e> Txn<'e> {
         let store = self.catalog_view();
         let ver = self.effective_catalog_version();
         let keys: Vec<Option<Key>> = self
+            .state
             .writes
             .iter()
             .map(|((t, _), op)| match op {
@@ -3309,6 +3422,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         let mutations: Vec<RowMutation> = self
+            .state
             .writes
             .iter()
             .map(|((t, id), op)| RowMutation {
@@ -3331,6 +3445,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         let prevs = self
+            .state
             .writes
             .values()
             .zip(&keys)
@@ -3344,6 +3459,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         let images = self
+            .state
             .writes
             .values()
             .map(|op| match op {
@@ -3353,9 +3469,9 @@ impl<'e> Txn<'e> {
             .collect();
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
-        let mut deltas = Vec::with_capacity(self.writes.len());
+        let mut deltas = Vec::with_capacity(self.state.writes.len());
         let skip_tombstones = self.engine.config.test_skip_index_tombstones();
-        for ((t, id), op) in &self.writes {
+        for ((t, id), op) in &self.state.writes {
             let def = store.catalog.table_def(ver, *t)?;
             if !ordered.contains_key(t) {
                 ordered.insert(
@@ -3370,14 +3486,14 @@ impl<'e> Txn<'e> {
                 op,
                 def,
                 ixs,
-                &self.indexes,
+                &self.state.indexes,
                 Some(self.engine.blob_reader.as_ref()),
                 Some(&mut tuples),
                 skip_tombstones,
             )?);
         }
         let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
-            &self.writes,
+            &self.state.writes,
             |tid| {
                 let mut cols = Vec::new();
                 for live in self.engine.bitmap_segments.indexes_of_table(tid) {
@@ -3395,7 +3511,7 @@ impl<'e> Txn<'e> {
             },
             self.engine.blob_reader.as_ref(),
         )?;
-        let derived_writes = resolved_derived.as_ref().unwrap_or(&self.writes);
+        let derived_writes = resolved_derived.as_ref().unwrap_or(&self.state.writes);
         let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
             derived_writes,
             self.snapshot.read_ts,
@@ -3455,7 +3571,7 @@ impl<'e> Txn<'e> {
                 },
             });
         }
-        for (table, index, key) in &self.key_refs {
+        for (table, index, key) in &self.state.key_refs {
             if conflicts.index_freed_after(*table, *index, key, self.snapshot.read_ts) {
                 let target = if is_pk(*table, *index) {
                     ConflictTarget::Key(key.clone())

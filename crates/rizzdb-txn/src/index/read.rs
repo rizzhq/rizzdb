@@ -220,7 +220,7 @@ impl Txn<'_> {
         let mut dirty = Vec::new();
         for seq in bits.iter() {
             let id = RowId::new(seq);
-            if self.writes.contains_key(&(def.table, id)) {
+            if self.state.writes.contains_key(&(def.table, id)) {
                 continue;
             }
             let is_dirty = dirty_set.contains(seq);
@@ -303,6 +303,7 @@ impl Txn<'_> {
         let position = def.bitmap_positions().first().expect(BITMAP);
         let mut out = Vec::new();
         for ((_, id), op) in self
+            .state
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
@@ -474,7 +475,7 @@ impl Txn<'_> {
             let mut committed_ids = Vec::with_capacity(sorted.len());
             let mut own: Vec<(RowId, &Row)> = Vec::new();
             for id in sorted {
-                match self.writes.get(&(table, id)) {
+                match self.state.writes.get(&(table, id)) {
                     Some(
                         crate::txn::WriteOp::Insert(row)
                         | crate::txn::WriteOp::Update(row, _)
@@ -550,6 +551,7 @@ impl Txn<'_> {
         }
         let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
         for ((wt, rid), op) in self
+            .state
             .writes
             .range((def.table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == def.table)
@@ -584,6 +586,7 @@ impl Txn<'_> {
         }
         let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
         for ((wt, rid), op) in self
+            .state
             .writes
             .range((def.table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == def.table)

@@ -1010,3 +1010,205 @@ fn shuttle_run_metadata_cache_eviction_races_readers_and_compaction() {
         }
     });
 }
+
+/// 4-thread Shuttle concurrency test over `Engine` with `max_row_locks_per_transaction = 2`
+/// exercising `Wait`/`NoWait`/`SkipLocked`, `Shared -> Exclusive` upgrades, `SimClock`
+/// `lock_timeout`, cancellation, and `SAVEPOINT` + `DELETE` (`ADR-0082`).
+#[test]
+fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use rizzdb_core::ctx::{Resources, SharedResources};
+    use rizzdb_core::{Error, LockMode, LockWait};
+
+    #[derive(Debug)]
+    struct CancelFlag(AtomicBool);
+    impl Resources for CancelFlag {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.0.load(Ordering::Acquire) {
+                Err(Error::QueryCancelled {
+                    reason: "shuttle cancel".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        fn reserve(&self, _bytes: usize) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {}
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    check_pct(
+        "row_lock_table_escalation_upgrades_timeouts_and_savepoints",
+        3,
+        20,
+        || {
+            let vfs = SimVfs::new(0x10CC_5407);
+            let clock = crate::SimClock::new();
+            let cfg = EngineConfig {
+                max_row_locks_per_transaction: 2,
+                clock: clock.clone(),
+                ..lsm_config(LsmConfig::tiny())
+            };
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (tid, _) = engine.create_table(items_table()).unwrap();
+            let mut rids = Vec::new();
+            {
+                let mut tx = engine.begin();
+                for k in 0..4i64 {
+                    let id = tx
+                        .insert(tid, Row::new(vec![Value::Int64(k), Value::text("init")]))
+                        .unwrap();
+                    rids.push((k, id));
+                }
+                tx.commit().unwrap();
+            }
+            let rids = Arc::new(rids);
+            let cancel_flag = std::sync::Arc::new(CancelFlag(AtomicBool::new(false)));
+
+            let is_expected_err = |e: &Error| {
+                matches!(
+                    e,
+                    Error::LockNotAvailable { .. }
+                        | Error::DeadlockDetected
+                        | Error::WriteConflict { .. }
+                        | Error::QueryCancelled { .. }
+                )
+            };
+
+            // Thread 0: escalates past max_row_locks_per_transaction = 2 (`Shared` -> `Exclusive`),
+            // exercises `SAVEPOINT` + `DELETE` + rollback to savepoint, then commits an update to row 0.
+            let e0 = Arc::clone(&engine);
+            let r0 = Arc::clone(&rids);
+            let t0 = thread::spawn(move || {
+                let mut tx = e0.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(50)));
+                for &(_, rid) in &r0[..3] {
+                    if let Err(e) = tx.lock_row(tid, rid, LockMode::Shared, LockWait::Wait) {
+                        assert!(is_expected_err(&e), "t0 unexpected shared lock err: {e:?}");
+                        tx.abort();
+                        return;
+                    }
+                }
+                // Re-escalate Shared table lock to Exclusive on row 0.
+                if let Err(e) = tx.lock_row(tid, r0[0].1, LockMode::Exclusive, LockWait::Wait) {
+                    assert!(is_expected_err(&e), "t0 unexpected escalate err: {e:?}");
+                    tx.abort();
+                    return;
+                }
+                let sp = tx.savepoint();
+                if let Err(e) = tx.delete(tid, r0[0].1) {
+                    assert!(is_expected_err(&e), "t0 unexpected delete err: {e:?}");
+                    tx.abort();
+                    return;
+                }
+                tx.rollback_to(sp);
+                if let Err(e) = tx.update(
+                    tid,
+                    r0[0].1,
+                    Row::new(vec![Value::Int64(0), Value::text("t0-updated")]),
+                ) {
+                    assert!(is_expected_err(&e), "t0 unexpected update err: {e:?}");
+                    tx.abort();
+                    return;
+                }
+                if let Err(e) = tx.commit() {
+                    assert!(is_expected_err(&e), "t0 unexpected commit err: {e:?}");
+                }
+            });
+
+            // Thread 1: acquires Shared on row 1, then upgrades Shared -> Exclusive with `lock_timeout`
+            // and tests `SkipLocked` on remaining rows.
+            let e1 = Arc::clone(&engine);
+            let r1 = Arc::clone(&rids);
+            let t1 = thread::spawn(move || {
+                let mut tx = e1.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(30)));
+                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Shared, LockWait::SkipLocked) {
+                    assert!(is_expected_err(&e), "t1 unexpected err: {e:?}");
+                }
+                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Exclusive, LockWait::Wait) {
+                    assert!(is_expected_err(&e), "t1 unexpected upgrade err: {e:?}");
+                }
+                if let Err(e) = tx.lock_row(tid, r1[2].1, LockMode::Exclusive, LockWait::SkipLocked)
+                {
+                    assert!(is_expected_err(&e), "t1 unexpected skip err: {e:?}");
+                }
+                if let Err(e) = tx.commit() {
+                    assert!(is_expected_err(&e), "t1 unexpected commit err: {e:?}");
+                }
+            });
+
+            // Thread 2: contends on row 0 (written by t0) under a cancellable statement context,
+            // exercising `NoWait`, `Wait`, `WriteConflict` -> `rollback_to_fresh_snapshot` retry.
+            let e2 = Arc::clone(&engine);
+            let r2 = Arc::clone(&rids);
+            let cf2 = std::sync::Arc::clone(&cancel_flag);
+            let t2 = thread::spawn(move || {
+                let mut tx = e2.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(40)));
+                let _g = tx.enter_statement(SharedResources::new(cf2));
+                if let Err(e) = tx.lock_row(tid, r2[1].1, LockMode::Exclusive, LockWait::NoWait) {
+                    assert!(is_expected_err(&e), "t2 unexpected nowait err: {e:?}");
+                }
+                match tx.lock_row(tid, r2[0].1, LockMode::Exclusive, LockWait::Wait) {
+                    Ok(_) => {
+                        if let Err(e) = tx.update(
+                            tid,
+                            r2[0].1,
+                            Row::new(vec![Value::Int64(0), Value::text("t2-updated")]),
+                        ) {
+                            assert!(is_expected_err(&e), "t2 unexpected update err: {e:?}");
+                            tx.abort();
+                            return;
+                        }
+                        if let Err(e) = tx.commit() {
+                            assert!(is_expected_err(&e), "t2 unexpected commit err: {e:?}");
+                        }
+                    }
+                    Err(Error::WriteConflict { .. }) => {
+                        tx.rollback_to_fresh_snapshot().unwrap();
+                        if let Err(e) = tx.commit() {
+                            assert!(is_expected_err(&e), "t2 unexpected retry commit err: {e:?}");
+                        }
+                    }
+                    Err(e) => {
+                        assert!(is_expected_err(&e), "t2 unexpected lock err: {e:?}");
+                        tx.abort();
+                    }
+                }
+            });
+
+            // Thread 3: advances `SimClock` and toggles cancel so every waiting thread wakes cleanly.
+            let c3 = clock.clone();
+            let cf3 = std::sync::Arc::clone(&cancel_flag);
+            let e3 = Arc::clone(&engine);
+            let r3 = Arc::clone(&rids);
+            let t3 = thread::spawn(move || {
+                let tx = e3.begin();
+                let _ = tx.lock_row(tid, r3[2].1, LockMode::Shared, LockWait::NoWait);
+                c3.advance(Duration::from_millis(60));
+                cf3.0.store(true, Ordering::Release);
+                tx.abort();
+            });
+
+            t0.join().unwrap();
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+
+            // Every transaction finished: lock table must be completely drained and all 4 rows intact.
+            assert!(
+                engine.inner_row_locks_is_empty(),
+                "RowLockTable must have zero leaked locks or waiters after all transactions end"
+            );
+            let rows = engine.begin_read_only().scan(tid).unwrap();
+            assert_eq!(rows.len(), 4);
+        },
+    );
+}

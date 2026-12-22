@@ -170,7 +170,8 @@ impl Txn<'_> {
 
     /// The write set's rows of `t`, ascending, with their images (`None`: deleted).
     fn own_rows(&self, t: TableId) -> Vec<OwnRow<'_>> {
-        self.writes
+        self.state
+            .writes
             .range((t, RowId::new(0))..)
             .take_while(|((table, _), _)| *table == t)
             .map(|((_, id), op)| OwnRow {
@@ -200,6 +201,7 @@ impl Txn<'_> {
         let reader = self.engine.blob_reader.as_ref();
         let mut out = Vec::new();
         for ((_, id), op) in self
+            .state
             .writes
             .range((t, RowId::new(0))..)
             .take_while(|((table, _), _)| *table == t)
