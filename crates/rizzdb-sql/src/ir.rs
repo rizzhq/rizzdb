@@ -1147,7 +1147,10 @@ impl TypedExpr {
                     .chain(else_expr.as_deref().map(Self::describe_data_type)),
             ),
             Self::Func { name, args, .. }
-                if matches!(name.as_str(), "COALESCE" | "MOD" | "GREATEST" | "LEAST") =>
+                if matches!(
+                    name.as_str(),
+                    "COALESCE" | "NULLIF" | "MOD" | "GREATEST" | "LEAST"
+                ) =>
             {
                 rizzdb_core::select_common_type_opt(args.iter().map(Self::describe_data_type))
             }
@@ -1413,6 +1416,7 @@ impl TypedExpr {
                         BinaryTypeCoercer::nullif_type(Some(ta), Some(tb))
                             .map_or(ExprType::Known(ta), ExprType::Known)
                     }
+                    (ExprType::Null, ExprType::Known(tb)) => ExprType::Known(tb),
                     (ty, _) => ty,
                 },
                 (Some(a), None) => a.expr_type(),

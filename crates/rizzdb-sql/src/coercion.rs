@@ -952,4 +952,27 @@ mod tests {
             bind_and_coerce_select(&cat, &sel_case, BindMode::Strict, &mut params).unwrap();
         assert_eq!(bound_case.output_schema[0].1, DataType::Int64);
     }
+
+    #[test]
+    fn all_null_and_nullif_output_types_match_postgresql() {
+        let cat = MemCatalog::new();
+        for sql in [
+            "SELECT COALESCE(NULL, NULL)",
+            "SELECT GREATEST(NULL, NULL)",
+            "SELECT LEAST(NULL, NULL)",
+            "SELECT NULL AS v UNION SELECT NULL",
+            "SELECT NULL AS v UNION ALL SELECT NULL",
+        ] {
+            let sel = parse_select(sql);
+            let mut params = [];
+            let bound = bind_and_coerce_select(&cat, &sel, BindMode::Strict, &mut params).unwrap();
+            assert_eq!(bound.output_schema[0].1, DataType::Text, "sql={sql}");
+        }
+        let sel = parse_select("SELECT NULLIF(1, 1), NULLIF(NULL, 1), NULLIF(1, NULL)");
+        let mut params = [];
+        let bound = bind_and_coerce_select(&cat, &sel, BindMode::Strict, &mut params).unwrap();
+        assert_eq!(bound.output_schema[0].1, DataType::Int32);
+        assert_eq!(bound.output_schema[1].1, DataType::Int32);
+        assert_eq!(bound.output_schema[2].1, DataType::Int32);
+    }
 }
