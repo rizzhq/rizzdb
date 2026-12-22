@@ -85,9 +85,7 @@ impl<'e> Txn<'e> {
             .total_write_bytes
             .saturating_sub(old_op as u64)
             .saturating_add(new_op as u64);
-        if (self.has_staged_ddl() || !self.savepoints.is_empty())
-            && next_mem > rizzdb_log::wal::MAX_RECORD
-        {
+        if self.has_staged_ddl() && next_mem > rizzdb_log::wal::MAX_RECORD {
             return Err(Error::TransactionTooLarge { size: next_mem });
         }
         if let Some(cap) = self.engine.config.max_transaction_bytes {
@@ -147,6 +145,13 @@ impl<'e> Txn<'e> {
         let Some(existing) = self.writes.get(&(t, id)) else {
             if in_spilled {
                 self.writes.insert((t, id), WriteOp::Cancelled);
+                if !self.savepoints.is_empty() {
+                    self.undo.push(UndoEntry::Write {
+                        table: t,
+                        id,
+                        prev: None,
+                    });
+                }
                 return Ok(true);
             }
             return Ok(false);
@@ -344,10 +349,11 @@ impl<'e> Txn<'e> {
                     let id = RowId::new(authority.sink.allocate_sequence());
                     let own_table = self.own_keys.entry(t).or_default();
                     if !self.savepoints.is_empty() {
+                        let prev = own_table.get(&key).copied();
                         self.undo.push(UndoEntry::OwnKey {
                             table: t,
                             key: key.clone(),
-                            prev: None,
+                            prev,
                         });
                     }
                     own_table.insert(key, (1, id));
@@ -404,6 +410,13 @@ impl<'e> Txn<'e> {
                     .as_ref()
                     .and_then(|s| s.get_own_key(t, key).ok().flatten())
                     .expect("engine bug: a write without its key");
+                if !self.savepoints.is_empty() {
+                    self.undo.push(UndoEntry::OwnKey {
+                        table: t,
+                        key: key.clone(),
+                        prev: None,
+                    });
+                }
                 let new_cnt = spilled.0.saturating_sub(1);
                 self.own_keys
                     .entry(t)

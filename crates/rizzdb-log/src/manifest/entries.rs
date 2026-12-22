@@ -446,7 +446,7 @@ impl IndexSegmentsEntry {
                 ));
             }
         }
-        let mut prev_max = self.base.map(|b| b.max_ts);
+        let mut prev_range = self.base.map(|b| (b.min_ts, b.max_ts));
         for d in &self.deltas {
             if d.is_base {
                 return Err(format!(
@@ -466,15 +466,20 @@ impl IndexSegmentsEntry {
                     self.index, d.file.id.0, d.max_ts, self.replay_from
                 ));
             }
-            if let Some(pm) = prev_max
-                && d.min_ts <= pm
-            {
-                return Err(format!(
-                    "index segments {}: delta segment {} min_ts {} not above previous max_ts {pm}",
-                    self.index, d.file.id.0, d.min_ts
-                ));
+            if let Some((prev_min, prev_max)) = prev_range {
+                // Chunked commits (ADR-0081) can spill multiple derived-index delta segments at
+                // the same single commit timestamp; each entry within one commit has a distinct
+                // row sequence.
+                let same_single_ts =
+                    prev_min == prev_max && d.min_ts == d.max_ts && d.min_ts == prev_max;
+                if d.min_ts <= prev_max && !same_single_ts {
+                    return Err(format!(
+                        "index segments {}: delta segment {} min_ts {} not above previous max_ts {prev_max}",
+                        self.index, d.file.id.0, d.min_ts
+                    ));
+                }
             }
-            prev_max = Some(d.max_ts);
+            prev_range = Some((d.min_ts, d.max_ts));
         }
         Ok(())
     }

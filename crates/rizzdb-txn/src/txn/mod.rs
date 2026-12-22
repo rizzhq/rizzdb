@@ -137,6 +137,10 @@ struct SavepointMark {
     undo_bytes: usize,
     index_undo_len: usize,
     writes_bytes: usize,
+    total_write_bytes: u64,
+    spilled_write_runs: usize,
+    spilled_key_runs: usize,
+    pinned_to_spill: bool,
     blobs: Option<crate::blobs::StagedBlobsMark>,
 }
 
@@ -812,8 +816,11 @@ impl<'e> Txn<'e> {
         if projected < self.effective_spill_bytes() {
             return Ok(());
         }
-        if self.has_staged_ddl() || !self.savepoints.is_empty() {
+        if self.has_staged_ddl() {
             return Ok(());
+        }
+        if !self.savepoints.is_empty() {
+            return self.spill_with_savepoints();
         }
         let vfs = self.engine.vfs.clone();
         let txn_id = self.txn_id;
@@ -824,6 +831,245 @@ impl<'e> Txn<'e> {
         self.delete_preimages.clear();
         self.writes_bytes = 31;
         self.write_mem_guard.clear();
+        Ok(())
+    }
+
+    /// Spills in-memory writes/own_keys while one or more savepoints are open (`ADR-0081`).
+    ///
+    /// Already-pinned savepoints keep their run watermarks untouched and spill only the current
+    /// level above the topmost savepoint. Any unpinned savepoints are split backward via
+    /// `self.undo` into per-level runs without mutating `self` until every spill file succeeds.
+    fn spill_with_savepoints(&mut self) -> Result<()> {
+        let first_unpinned = self
+            .savepoints
+            .iter()
+            .position(|m| !m.pinned_to_spill)
+            .unwrap_or(self.savepoints.len());
+
+        if first_unpinned == self.savepoints.len() {
+            let top = *self.savepoints.last().expect("savepoints non-empty");
+            let vfs = self.engine.vfs.clone();
+            let txn_id = self.txn_id;
+            let spilled = self
+                .spilled
+                .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
+            spilled.spill_above(
+                &mut self.writes,
+                &mut self.own_keys,
+                top.spilled_write_runs,
+                top.spilled_key_runs,
+            )?;
+            self.delete_preimages.clear();
+            self.writes_bytes = 31;
+            self.write_mem_guard.clear();
+            // Drop Write/OwnKey undo entries above `top` (now backed by truncated spill runs),
+            // keeping KeyRefAdded and Ddl entries intact.
+            let tail = self.undo.split_off(top.undo_len);
+            for entry in tail {
+                match entry {
+                    UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
+                    other => self.undo.push(other),
+                }
+            }
+            self.undo_bytes = top.undo_bytes;
+            return Ok(());
+        }
+
+        type OwnKeysMap = HashMap<TableId, HashMap<Key, (u32, RowId)>>;
+        type KeyEndEntry = ((TableId, Key), Option<(u32, RowId)>);
+        let k = self.savepoints.len();
+        let m = k - first_unpinned;
+        let mut cur_writes = self.writes.clone();
+        let mut cur_keys = self.own_keys.clone();
+        let mut level_writes: Vec<BTreeMap<(TableId, RowId), WriteOp>> =
+            (0..=m).map(|_| BTreeMap::new()).collect();
+        let mut level_keys: Vec<OwnKeysMap> = (0..=m).map(|_| HashMap::new()).collect();
+
+        for j in (1..=m).rev() {
+            let sp_idx = first_unpinned + j - 1;
+            let start_undo = self.savepoints[sp_idx].undo_len;
+            let end_undo = if sp_idx + 1 < k {
+                self.savepoints[sp_idx + 1].undo_len
+            } else {
+                self.undo.len()
+            };
+            let mut touched_writes: std::collections::BTreeSet<(TableId, RowId)> =
+                std::collections::BTreeSet::new();
+            let mut touched_keys: std::collections::BTreeSet<(TableId, Key)> =
+                std::collections::BTreeSet::new();
+            for entry in &self.undo[start_undo..end_undo] {
+                match entry {
+                    UndoEntry::Write { table, id, .. } => {
+                        touched_writes.insert((*table, *id));
+                    }
+                    UndoEntry::OwnKey { table, key, .. } => {
+                        touched_keys.insert((*table, key.clone()));
+                    }
+                    UndoEntry::KeyRefAdded(_) | UndoEntry::Ddl(_) => {}
+                }
+            }
+            let end_writes: Vec<((TableId, RowId), Option<WriteOp>)> = touched_writes
+                .iter()
+                .map(|&key| (key, cur_writes.get(&key).cloned()))
+                .collect();
+            let end_keys: Vec<KeyEndEntry> = touched_keys
+                .iter()
+                .map(|(t, key)| {
+                    (
+                        (*t, key.clone()),
+                        cur_keys.get(t).and_then(|m| m.get(key)).copied(),
+                    )
+                })
+                .collect();
+
+            for entry in self.undo[start_undo..end_undo].iter().rev() {
+                match entry {
+                    UndoEntry::Write { table, id, prev } => match prev {
+                        Some(op) => {
+                            cur_writes.insert((*table, *id), op.clone());
+                        }
+                        None => {
+                            cur_writes.remove(&(*table, *id));
+                        }
+                    },
+                    UndoEntry::OwnKey { table, key, prev } => match prev {
+                        Some(val) => {
+                            cur_keys
+                                .entry(*table)
+                                .or_default()
+                                .insert(key.clone(), *val);
+                        }
+                        None => {
+                            if let Some(keys) = cur_keys.get_mut(table) {
+                                keys.remove(key);
+                                if keys.is_empty() {
+                                    cur_keys.remove(table);
+                                }
+                            }
+                        }
+                    },
+                    UndoEntry::KeyRefAdded(_) | UndoEntry::Ddl(_) => {}
+                }
+            }
+
+            for ((t, id), end_val) in end_writes {
+                match end_val {
+                    Some(op) => {
+                        level_writes[j].insert((t, id), op);
+                    }
+                    None => {
+                        let existed_before = if cur_writes.contains_key(&(t, id)) {
+                            true
+                        } else if let Some(s) = self.spilled.as_ref().filter(|s| s.has_table(t)) {
+                            matches!(
+                                s.get_write(t, id)?,
+                                Some(o) if !matches!(o, WriteOp::Cancelled)
+                            )
+                        } else {
+                            false
+                        };
+                        if existed_before {
+                            level_writes[j].insert((t, id), WriteOp::Cancelled);
+                        }
+                    }
+                }
+            }
+            for ((t, key), end_val) in end_keys {
+                match end_val {
+                    Some(val) => {
+                        level_keys[j].entry(t).or_default().insert(key, val);
+                    }
+                    None => {
+                        let before_val =
+                            if let Some(v) = cur_keys.get(&t).and_then(|m| m.get(&key)).copied() {
+                                Some(v)
+                            } else if let Some(s) = self.spilled.as_ref() {
+                                s.get_own_key(t, &key)?.filter(|(c, _)| *c > 0)
+                            } else {
+                                None
+                            };
+                        if let Some((_, rid)) = before_val {
+                            level_keys[j].entry(t).or_default().insert(key, (0, rid));
+                        }
+                    }
+                }
+            }
+        }
+        level_writes[0] = cur_writes;
+        level_keys[0] = cur_keys;
+
+        let had_spilled = self.spilled.is_some();
+        let vfs = self.engine.vfs.clone();
+        let txn_id = self.txn_id;
+        let spilled = self
+            .spilled
+            .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
+        let orig_w = spilled.write_run_count();
+        let orig_k = spilled.key_run_count();
+        let mut new_marks: Vec<(usize, usize)> = Vec::with_capacity(m);
+
+        for b in 0..=m {
+            if let Err(e) = spilled.spill_no_compact(&mut level_writes[b], &mut level_keys[b]) {
+                spilled.truncate_to(orig_w, orig_k);
+                if !had_spilled && spilled.is_empty() {
+                    self.spilled = None;
+                }
+                return Err(e);
+            }
+            if b < m {
+                new_marks.push((spilled.write_run_count(), spilled.key_run_count()));
+            }
+        }
+        if let Some(&(min_w, min_k)) = new_marks.last() {
+            spilled.compact_above(min_w, min_k);
+        }
+
+        // All level runs succeeded: clear in-memory maps and compact undo/savepoint marks.
+        self.writes.clear();
+        self.own_keys.clear();
+        self.delete_preimages.clear();
+        self.writes_bytes = 31;
+        self.write_mem_guard.clear();
+
+        let strip_from = if first_unpinned > 0 {
+            self.savepoints[first_unpinned - 1].undo_len
+        } else {
+            0
+        };
+        let mut new_undo = Vec::with_capacity(self.undo.len());
+        new_undo.extend(self.undo.drain(..strip_from));
+        let mut next_sp = first_unpinned;
+        for (offset, entry) in self.undo.drain(..).enumerate() {
+            let old_idx = strip_from + offset;
+            while next_sp < self.savepoints.len() && self.savepoints[next_sp].undo_len == old_idx {
+                let mark = &mut self.savepoints[next_sp];
+                let (wr, kr) = new_marks[next_sp - first_unpinned];
+                mark.undo_len = new_undo.len();
+                mark.undo_bytes = 0;
+                mark.writes_bytes = 31;
+                mark.spilled_write_runs = wr;
+                mark.spilled_key_runs = kr;
+                mark.pinned_to_spill = true;
+                next_sp += 1;
+            }
+            match entry {
+                UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
+                other => new_undo.push(other),
+            }
+        }
+        while next_sp < self.savepoints.len() {
+            let mark = &mut self.savepoints[next_sp];
+            let (wr, kr) = new_marks[next_sp - first_unpinned];
+            mark.undo_len = new_undo.len();
+            mark.undo_bytes = 0;
+            mark.writes_bytes = 31;
+            mark.spilled_write_runs = wr;
+            mark.spilled_key_runs = kr;
+            mark.pinned_to_spill = true;
+            next_sp += 1;
+        }
+        self.undo = new_undo;
+        self.undo_bytes = 0;
         Ok(())
     }
 
@@ -939,12 +1185,24 @@ impl<'e> Txn<'e> {
         let depth = self.savepoints.len();
         let generation = self.next_savepoint_gen;
         self.next_savepoint_gen += 1;
+        let (spilled_write_runs, spilled_key_runs) = self
+            .spilled
+            .as_ref()
+            .map_or((0, 0), |s| (s.write_run_count(), s.key_run_count()));
+        // Maintain the monotonic prefix invariant: a savepoint is pinned only if every outer
+        // savepoint is also pinned and no uncommitted writes/keys currently sit in memory.
+        let parent_pinned = self.savepoints.last().is_none_or(|m| m.pinned_to_spill);
+        let pinned_to_spill = parent_pinned && self.writes.is_empty() && self.own_keys.is_empty();
         self.savepoints.push(SavepointMark {
             generation,
             undo_len: self.undo.len(),
             undo_bytes: self.undo_bytes,
             index_undo_len: self.indexes.undo_len(),
             writes_bytes: self.writes_bytes,
+            total_write_bytes: self.total_write_bytes,
+            spilled_write_runs,
+            spilled_key_runs,
+            pinned_to_spill,
             blobs: self.staged_blob_mark(),
         });
         TxnSavepoint {
@@ -964,6 +1222,13 @@ impl<'e> Txn<'e> {
                 .is_some_and(|m| m.generation == sp.generation)
         {
             self.savepoints.truncate(sp.depth);
+            if let Some(spilled) = self.spilled.as_mut() {
+                let (min_w, min_k) = self
+                    .savepoints
+                    .last()
+                    .map_or((0, 0), |m| (m.spilled_write_runs, m.spilled_key_runs));
+                spilled.compact_above(min_w, min_k);
+            }
             if self.savepoints.is_empty() {
                 self.clear_undo();
             } else if self.undo_bytes > rizzdb_log::wal::MAX_RECORD {
@@ -987,27 +1252,35 @@ impl<'e> Txn<'e> {
         self.savepoints.truncate(sp.depth);
         while self.undo.len() > mark.undo_len {
             match self.undo.pop().expect("len > undo_len") {
-                UndoEntry::Write { table, id, prev } => match prev {
-                    Some(op) => {
-                        self.writes.insert((table, id), op);
-                    }
-                    None => {
-                        self.writes.remove(&(table, id));
-                    }
-                },
-                UndoEntry::OwnKey { table, key, prev } => match prev {
-                    Some(val) => {
-                        self.own_keys.entry(table).or_default().insert(key, val);
-                    }
-                    None => {
-                        if let Some(keys) = self.own_keys.get_mut(&table) {
-                            keys.remove(&key);
-                            if keys.is_empty() {
-                                self.own_keys.remove(&table);
+                UndoEntry::Write { table, id, prev } => {
+                    if !mark.pinned_to_spill {
+                        match prev {
+                            Some(op) => {
+                                self.writes.insert((table, id), op);
+                            }
+                            None => {
+                                self.writes.remove(&(table, id));
                             }
                         }
                     }
-                },
+                }
+                UndoEntry::OwnKey { table, key, prev } => {
+                    if !mark.pinned_to_spill {
+                        match prev {
+                            Some(val) => {
+                                self.own_keys.entry(table).or_default().insert(key, val);
+                            }
+                            None => {
+                                if let Some(keys) = self.own_keys.get_mut(&table) {
+                                    keys.remove(&key);
+                                    if keys.is_empty() {
+                                        self.own_keys.remove(&table);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 UndoEntry::KeyRefAdded(entry) => {
                     self.key_refs.remove(&entry);
                 }
@@ -1016,8 +1289,21 @@ impl<'e> Txn<'e> {
                 }
             }
         }
+        if mark.pinned_to_spill {
+            self.writes.clear();
+            self.own_keys.clear();
+            self.write_mem_guard.clear();
+            if let Some(spilled) = self.spilled.as_mut() {
+                spilled.truncate_to(mark.spilled_write_runs, mark.spilled_key_runs);
+                if spilled.is_empty() {
+                    self.spilled = None;
+                }
+            }
+        }
+        self.delete_preimages.clear();
         self.undo_bytes = mark.undo_bytes;
         self.writes_bytes = mark.writes_bytes;
+        self.total_write_bytes = mark.total_write_bytes;
         self.rollback_staged_blobs(mark.blobs);
         self.indexes.rollback_to(mark.index_undo_len);
         if self.savepoints.is_empty() {

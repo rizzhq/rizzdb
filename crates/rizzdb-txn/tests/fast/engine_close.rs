@@ -54,15 +54,18 @@ fn config(events: &Arc<Events>) -> EngineConfig {
     }
 }
 
-/// Commits the rows `j * 2 + offset` for `j` in `0..n` (interleaved keys: runs overlap).
+/// Commits the rows `j * 2 + offset` for `j` in `0..n` (interleaved keys: runs overlap)
+/// in non-spilling batches so the rows land in the active memtable for explicit `lsm_freeze`.
 fn insert(e: &Engine, t: TableId, n: i64, offset: i64) {
-    let mut tx = e.begin();
-    for j in 0..n {
-        let k = j * 2 + offset;
-        tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k % 7)]))
-            .unwrap();
+    for start in (0..n).step_by(200) {
+        let mut tx = e.begin();
+        for j in start..(start + 200).min(n) {
+            let k = j * 2 + offset;
+            tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k % 7)]))
+                .unwrap();
+        }
+        tx.commit().unwrap();
     }
-    tx.commit().unwrap();
 }
 
 /// The seal's error (the WAL's sync fails) is what `close` returns; a drop without `close`

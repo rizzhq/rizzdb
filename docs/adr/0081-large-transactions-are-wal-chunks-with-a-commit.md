@@ -3,7 +3,7 @@ id: ADR-0081
 title: "Large transactions are WAL chunks with a commit record and a spilled write set"
 status: accepted
 created: 2026-12-15
-issues: [ISS-nand]
+issues: [ISS-nand, ISS-0yxa]
 ---
 
 # ADR-0081 — Large transactions are WAL chunks with a commit record and a spilled write set
@@ -83,3 +83,31 @@ segment for chunks and applies frames above the replay timestamp.
 - New crash points: between chunks, between the last chunk and the commit frame, between the
   commit frame and the run install. Each needs a simulation test in MS-0039.
 - To revisit: the spill threshold and chunk size, after MS-0039 measures them.
+
+## Amendments
+
+### 2026-12-22, ISS-0yxa
+
+Clarifies and completes four implementation contracts for chunked transactions:
+
+1. **Direct L0 run install & recovery (no dirty-memtable mixing):** Before installing or replaying a
+   chunked commit at `commit_ts` into an LSM table, any non-empty pre-commit memtable (`< commit_ts`)
+   is frozen and flushed first. The chunked commit's row and ordered-index L0 runs are built
+   directly on disk outside `CommitGuard` (using bounded external sorting for index trees) and
+   installed atomically at `min_ts == max_ts == commit_ts` in one manifest edit (`AddL0Runs`),
+   avoiding mixed `[older, commit_ts]` + `[commit_ts, commit_ts]` L0 runs (`refs/rocksdb`
+   `external_sst_file_ingestion_job.cc`).
+2. **Boundary-aware `IntraL0` compaction and derived-index deltas:** `Picker::intra_l0` never
+   splits a contiguous group of same-timestamp L0 runs across a partial merge (expanding the pick
+   range across any `pair[0].min_ts == pair[1].max_ts` tie, inspired by `refs/rocksdb`
+   `compaction_picker_level.cc`). `IndexSegmentsEntry::check` likewise permits adjacent single-ts
+   delta segments emitted by one chunked commit during recovery.
+3. **Orphan-chunk `txn_id` monotonicity:** WAL recovery advances `next_txn_id` past every valid
+   WAL frame's `txn_id` — including uncommitted `KIND_TXN_CHUNK` and `KIND_TXN_ABORT` frames —
+   matching PostgreSQL's `AdvanceNextFullTransactionIdPastXid` (`refs/postgres`
+   `xlogrecovery.c:1927-1930`), preventing `txn_id` reuse against surviving orphan chunks.
+4. **Savepoint-compatible write-set spill:** Spilling is permitted while savepoints are active.
+   When a spill triggers under open savepoints, pre-savepoint in-memory deltas are split and
+   pinned to exact `(write_runs, key_runs)` boundaries in `SpilledWriteSet`; subsequent spills
+   under the topmost savepoint compact only above its boundary, and `rollback_to` truncates both
+   in-memory undo and spilled runs past the savepoint's boundary.

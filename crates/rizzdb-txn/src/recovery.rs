@@ -239,6 +239,14 @@ pub(crate) struct EngineReplay<'a> {
     derived: DerivedReport,
     /// Out-of-row `.blb` files discovered in WAL records during replay (`ADR-0089`).
     wal_blobs: BTreeMap<rizzdb_log::files::FileId, (TableId, Timestamp)>,
+    /// Active chunked-commit timestamp when inside `begin_chunked_commit..finish_chunked_commit`.
+    chunked_ts: Option<Timestamp>,
+    /// Set when `begin_chunked_commit` could not pre-spill an older derived delta (exhausted
+    /// lease or I/O error), preventing mid-chunk derived spills from writing `[older, ts]` +
+    /// `[ts, ts]` segments if `ChunkedL0Builder` extends the lease during Pass 2.
+    derived_spill_blocked: bool,
+    /// Direct sorted L0 builders accumulated across chunks of `chunked_ts` (`ADR-0081`).
+    chunked_builders: BTreeMap<TableId, rizzdb_store::ChunkedL0Builder>,
 }
 
 impl<'a> EngineReplay<'a> {
@@ -525,6 +533,9 @@ impl<'a> EngineReplay<'a> {
             uncreated_fts_segments,
             derived,
             wal_blobs: BTreeMap::new(),
+            chunked_ts: None,
+            derived_spill_blocked: false,
+            chunked_builders: BTreeMap::new(),
         })
     }
 
@@ -933,6 +944,222 @@ impl ReplayTarget for EngineReplay<'_> {
         validate_commit_rows(record, self.applies(ts), &*self)
     }
 
+    fn validate_chunk(
+        &mut self,
+        ts: Timestamp,
+        record: &CommitRecord,
+        pk_state: &mut rizzdb_log::recovery::ChunkPkState,
+    ) -> Result<std::result::Result<ResolvedRows, String>> {
+        rizzdb_log::recovery::validate_chunked_rows(record, self.applies(ts), &*self, pk_state)
+    }
+
+    fn begin_chunked_commit(&mut self, ts: Timestamp) -> Result<()> {
+        self.chunked_ts = Some(ts);
+        self.derived_spill_blocked = false;
+        self.chunked_builders.clear();
+        // Pre-spill any non-empty derived index delta carrying commits strictly older than `ts`
+        // so mid-chunk spills during `ts` emit clean `[ts, ts]` delta segments rather than
+        // `[older, ts]` followed by `[ts, ts]`. If any pre-spill is skipped (exhausted lease or
+        // transient I/O error), block mid-chunk derived spills for this commit.
+        let can_spill = |cp: &rizzdb_sync::sync::EngineMutex<Checkpointer>| {
+            let (c, _rank) = lock_manifest(cp);
+            c.next_id().get() < c.current().next_file_id.get()
+        };
+        for seg in self.bitmap_segs.values_mut() {
+            if !seg.delta.is_empty() && seg.delta.min_ts.is_some_and(|m| m < ts) {
+                if !can_spill(self.checkpointer) {
+                    self.derived_spill_blocked = true;
+                    continue;
+                }
+                let fid = alloc_segment_file_id(self.checkpointer)?;
+                let as_base = seg.base.is_none()
+                    && seg.deltas.is_empty()
+                    && seg.spilled.is_empty()
+                    && seg.delta.live_del.is_empty()
+                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
+                let spill_ts = seg.delta.max_ts;
+                match flush_delta_to_segment(
+                    self.vfs,
+                    fid,
+                    seg.def.id,
+                    seg.def.table,
+                    seg.positions.clone(),
+                    &seg.delta,
+                    as_base,
+                    seg.lower,
+                    spill_ts,
+                ) {
+                    Ok(seg_ref) => {
+                        let expect = BitmapSegmentExpect {
+                            def: seg.def.clone(),
+                            positions: seg.positions.clone(),
+                        };
+                        match BitmapSegmentReader::open(
+                            self.vfs,
+                            &seg_ref,
+                            &expect,
+                            Arc::clone(&self.seg_cache),
+                        ) {
+                            Ok(r) => {
+                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                seg.delta = BitmapDelta::empty(seg.positions.len());
+                                seg.lower = seg.lower.max(spill_ts);
+                            }
+                            Err(e) => {
+                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                                if !matches!(e, Error::Io { .. }) {
+                                    return Err(e);
+                                }
+                                self.derived_spill_blocked = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                        if !matches!(e, Error::Io { .. }) {
+                            return Err(e);
+                        }
+                        self.derived_spill_blocked = true;
+                    }
+                }
+            }
+        }
+        for seg in self.json_bitmap_segs.values_mut() {
+            if !seg.active.is_empty() && seg.active.min_ts < ts {
+                if !can_spill(self.checkpointer) {
+                    self.derived_spill_blocked = true;
+                    continue;
+                }
+                let fid = alloc_segment_file_id(self.checkpointer)?;
+                let as_base = seg.base.is_none()
+                    && seg.deltas.is_empty()
+                    && seg.spilled.is_empty()
+                    && seg.active.live_del.is_empty()
+                    && seg.active.overflow_any_del.is_empty()
+                    && seg.active.del.is_empty();
+                let spill_ts = seg.active.max_ts;
+                match flush_json_delta_to_segment(
+                    self.vfs,
+                    fid,
+                    seg.def.id,
+                    seg.def.table,
+                    seg.column,
+                    &seg.active,
+                    as_base,
+                    seg.lower,
+                    spill_ts,
+                ) {
+                    Ok(seg_ref) => {
+                        let expect = JsonSegmentExpect {
+                            index: seg.def.id,
+                            table: seg.def.table,
+                            column: seg.column,
+                            is_base: seg_ref.is_base,
+                        };
+                        match JsonBitmapSegmentReader::open(
+                            self.vfs,
+                            &seg_ref,
+                            &expect,
+                            Arc::clone(&self.seg_cache),
+                        ) {
+                            Ok(r) => {
+                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                seg.active = JsonBitmapDelta::empty();
+                                seg.lower = seg.lower.max(spill_ts);
+                            }
+                            Err(e) => {
+                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                                if !matches!(e, Error::Io { .. }) {
+                                    return Err(e);
+                                }
+                                self.derived_spill_blocked = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                        if !matches!(e, Error::Io { .. }) {
+                            return Err(e);
+                        }
+                        self.derived_spill_blocked = true;
+                    }
+                }
+            }
+        }
+        for seg in self.fts_segs.values_mut() {
+            if !seg.active.is_empty() && seg.active.min_ts < ts {
+                if !can_spill(self.checkpointer) {
+                    self.derived_spill_blocked = true;
+                    continue;
+                }
+                let fid = alloc_segment_file_id(self.checkpointer)?;
+                let as_base = seg.base.is_none()
+                    && seg.deltas.is_empty()
+                    && seg.spilled.is_empty()
+                    && seg.active.deleted.is_empty()
+                    && seg.active.doc_count_delta >= 0;
+                let spill_ts = seg.active.max_ts;
+                match flush_fts_delta_to_segment(
+                    self.vfs,
+                    fid,
+                    seg.def.id,
+                    seg.def.table,
+                    &seg.columns,
+                    &seg.active,
+                    as_base,
+                    seg.lower,
+                    spill_ts,
+                ) {
+                    Ok(seg_ref) => {
+                        let expect = FtsSegmentExpect {
+                            index: seg.def.id,
+                            table: seg.def.table,
+                            columns: seg.columns.clone(),
+                            is_base: seg_ref.is_base,
+                        };
+                        match FtsSegmentReader::open(
+                            self.vfs,
+                            &seg_ref,
+                            &expect,
+                            Arc::clone(&self.seg_cache),
+                        ) {
+                            Ok(r) => {
+                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                seg.active = FtsDelta::empty();
+                                seg.lower = seg.lower.max(spill_ts);
+                            }
+                            Err(e) => {
+                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                                if !matches!(e, Error::Io { .. }) {
+                                    return Err(e);
+                                }
+                                self.derived_spill_blocked = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                        if !matches!(e, Error::Io { .. }) {
+                            return Err(e);
+                        }
+                        self.derived_spill_blocked = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_chunked_commit(&mut self, _ts: Timestamp) -> Result<()> {
+        self.chunked_ts = None;
+        self.derived_spill_blocked = false;
+        let builders = std::mem::take(&mut self.chunked_builders);
+        for (_, builder) in builders {
+            builder.finish(self.checkpointer)?;
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()> {
         let prevs = &rows.prevs;
         let ts = record.commit_ts;
@@ -1050,18 +1277,36 @@ impl ReplayTarget for EngineReplay<'_> {
                         Applied::new(m, image.as_ref(), prev).with_index(index)
                     }),
             );
-            let t = self.table(table);
-            t.table.sink.apply(ts, &applied);
-            // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
-            // memory only (named by the re-persist; no manifest mid-replay), while the
-            // pre-replay lease has ids for it (row + one per attached ordered index tree).
-            if let Some(lsm) = t.table.storage() {
-                let needed = 1u64.saturating_add(lsm.index_tree_count() as u64);
-                let allowed = || {
-                    let (c, _rank) = lock_manifest(self.checkpointer);
-                    c.next_id().get().saturating_add(needed) <= c.current().next_file_id.get()
-                };
-                lsm.spill(self.checkpointer, &allowed)?;
+            let chunked_lsm = self.chunked_ts == Some(ts)
+                && self
+                    .tables
+                    .get(&table)
+                    .and_then(|t| t.table.storage())
+                    .is_some();
+            if chunked_lsm {
+                let cp = self.checkpointer;
+                let builder = self.chunked_builders.entry(table).or_insert_with(|| {
+                    self.tables[&table]
+                        .table
+                        .storage()
+                        .expect("checked LSM")
+                        .begin_chunked_l0(ts, true)
+                });
+                builder.push(&applied, cp)?;
+            } else {
+                let t = self.table(table);
+                t.table.sink.apply(ts, &applied);
+                // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
+                // memory only (named by the re-persist; no manifest mid-replay), while the
+                // pre-replay lease has ids for it (row + one per attached ordered index tree).
+                if let Some(lsm) = t.table.storage() {
+                    let needed = 1u64.saturating_add(lsm.index_tree_count() as u64);
+                    let allowed = || {
+                        let (c, _rank) = lock_manifest(self.checkpointer);
+                        c.next_id().get().saturating_add(needed) <= c.current().next_file_id.get()
+                    };
+                    lsm.spill(self.checkpointer, &allowed)?;
+                }
             }
         }
         // Recovery step 3 (segmented bitmaps): apply WAL tail mutations above each index's
@@ -1246,14 +1491,17 @@ impl ReplayTarget for EngineReplay<'_> {
                         seg.delta.apply_batch(ts, &changes);
                         seg.replayed = true;
                         seg.upper = seg.upper.max(ts);
-                        if seg.delta.approx_bytes() >= self.replay_spill_bytes {
+                        if seg.delta.approx_bytes() >= self.replay_spill_bytes
+                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
+                        {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
                             };
                             if can_spill {
                                 let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = seg.base.is_none()
+                                let as_base = self.chunked_ts != Some(ts)
+                                    && seg.base.is_none()
                                     && seg.deltas.is_empty()
                                     && seg.spilled.is_empty()
                                     && seg.delta.live_del.is_empty()
@@ -1283,6 +1531,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                             Ok(r) => {
                                                 seg.spilled.push((seg_ref, Arc::new(r)));
                                                 seg.delta = BitmapDelta::empty(seg.positions.len());
+                                                seg.lower = seg.lower.max(ts);
                                             }
                                             Err(e) => {
                                                 let _ = self.vfs.remove(&file_name(
@@ -1463,14 +1712,17 @@ impl ReplayTarget for EngineReplay<'_> {
                     }
                     if !changes.is_empty() {
                         seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.replay_spill_bytes {
+                        if seg.active.approx_bytes() >= self.replay_spill_bytes
+                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
+                        {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
                             };
                             if can_spill {
                                 let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = seg.base.is_none()
+                                let as_base = self.chunked_ts != Some(ts)
+                                    && seg.base.is_none()
                                     && seg.deltas.is_empty()
                                     && seg.spilled.is_empty()
                                     && seg.active.live_del.is_empty()
@@ -1503,6 +1755,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                             Ok(r) => {
                                                 seg.spilled.push((seg_ref, Arc::new(r)));
                                                 seg.active = JsonBitmapDelta::empty();
+                                                seg.lower = seg.lower.max(ts);
                                             }
                                             Err(e) => {
                                                 let _ = self.vfs.remove(&file_name(
@@ -1746,14 +1999,17 @@ impl ReplayTarget for EngineReplay<'_> {
                     }
                     if !changes.is_empty() {
                         seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.replay_spill_bytes {
+                        if seg.active.approx_bytes() >= self.replay_spill_bytes
+                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
+                        {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
                             };
                             if can_spill {
                                 let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = seg.base.is_none()
+                                let as_base = self.chunked_ts != Some(ts)
+                                    && seg.base.is_none()
                                     && seg.deltas.is_empty()
                                     && seg.spilled.is_empty()
                                     && seg.active.deleted.is_empty()
@@ -1785,6 +2041,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                             Ok(r) => {
                                                 seg.spilled.push((seg_ref, Arc::new(r)));
                                                 seg.active = FtsDelta::empty();
+                                                seg.lower = seg.lower.max(ts);
                                             }
                                             Err(e) => {
                                                 let _ = self.vfs.remove(&file_name(

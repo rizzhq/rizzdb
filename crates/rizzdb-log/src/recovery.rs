@@ -252,6 +252,16 @@ pub trait RowLookup {
 ///
 /// Returns the superseded versions and the patches' after-images ([`ResolvedRows`]), or the
 /// violated rule naming the mutation (table, `RowId`, key).
+/// Cross-sub-batch primary-key state carried across slices of one chunked commit (`ADR-0081`)
+/// so a delete in an earlier sub-batch frees its PK for a later insert, and duplicate new PKs
+/// across sub-batches are rejected.
+#[derive(Debug, Default)]
+pub struct ChunkPkState {
+    removed: BTreeMap<TableId, BTreeSet<Key>>,
+    seen: BTreeSet<(TableId, Key)>,
+}
+
+/// Validates a single commit record against `lookup` at `commit_ts - 1`.
 ///
 /// # Errors
 ///
@@ -261,11 +271,26 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     applies: impl Fn(TableId) -> bool,
     lookup: &L,
 ) -> std::result::Result<std::result::Result<ResolvedRows, String>, L::Error> {
+    let mut state = ChunkPkState::default();
+    validate_chunked_rows(c, applies, lookup, &mut state)
+}
+
+/// Like [`validate_commit_rows`], accumulating freed and inserted primary keys in `pk_state`
+/// across multiple sub-batches of the same chunked commit (`ADR-0081`).
+///
+/// # Errors
+///
+/// The outer error is a failed read of `lookup`.
+pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
+    c: &CommitRecord,
+    applies: impl Fn(TableId) -> bool,
+    lookup: &L,
+    pk_state: &mut ChunkPkState,
+) -> std::result::Result<std::result::Result<ResolvedRows, String>, L::Error> {
     use crate::meta::mutation_at;
     use crate::record::MutationOp;
     let mut prevs = Vec::with_capacity(c.mutations.len());
     let mut images = vec![None; c.mutations.len()];
-    let mut removed: BTreeMap<TableId, BTreeSet<Key>> = BTreeMap::new();
     let mut added = Vec::new();
     for (i, m) in c.mutations.iter().enumerate() {
         if !applies(m.table) {
@@ -301,7 +326,11 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             (MutationOp::Put(_), None) => added.push(i),
             (MutationOp::Delete, Some(old)) => {
                 if let Some(old_key) = &old.key {
-                    removed.entry(m.table).or_default().insert(old_key.clone());
+                    pk_state
+                        .removed
+                        .entry(m.table)
+                        .or_default()
+                        .insert(old_key.clone());
                 }
             }
             (MutationOp::Delete, None) => {
@@ -346,7 +375,6 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         }
         prevs.push(existing);
     }
-    let mut seen = BTreeSet::new();
     for i in added {
         let m = &c.mutations[i];
         let def = lookup.def(m.table);
@@ -356,9 +384,12 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         let Some(key) = def.key_of(row) else {
             continue;
         };
-        let freed = removed.get(&m.table).is_some_and(|r| r.contains(&key));
+        let freed = pk_state
+            .removed
+            .get(&m.table)
+            .is_some_and(|r| r.contains(&key));
         let taken = !freed && lookup.key_taken(m.table, &key)?;
-        if taken || !seen.insert((m.table, key)) {
+        if taken || !pk_state.seen.insert((m.table, key)) {
             return Ok(Err(format!(
                 "{}: duplicate primary key",
                 mutation_at(def, m, None)
@@ -442,6 +473,18 @@ pub trait ReplayTarget {
         record: &CommitRecord,
     ) -> Result<std::result::Result<ResolvedRows, String>>;
 
+    /// Like [`Self::validate`], carrying cross-sub-batch primary-key state across slices of one
+    /// chunked commit (`ADR-0081`).
+    fn validate_chunk(
+        &mut self,
+        ts: Timestamp,
+        record: &CommitRecord,
+        pk_state: &mut ChunkPkState,
+    ) -> Result<std::result::Result<ResolvedRows, String>> {
+        let _ = pk_state;
+        self.validate(ts, record)
+    }
+
     /// Applies the mutations of `record` that belong to tables whose `replay_from < ts`
     /// (the LSM target may flush inline here, hence `Result`), and gives the record to the
     /// derived components whose `replay_from < ts` (`prevs` are all `None` when no
@@ -451,6 +494,28 @@ pub trait ReplayTarget {
     ///
     /// The target's errors (recovery fails with them).
     fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()>;
+
+    /// Called once before streaming the batches of a validated chunked commit at `ts` (`ADR-0081`)
+    /// so LSM/derived targets can drain pre-commit memtables and stage direct L0 runs.
+    ///
+    /// # Errors
+    ///
+    /// The target's errors (recovery fails with them).
+    fn begin_chunked_commit(&mut self, ts: Timestamp) -> Result<()> {
+        let _ = ts;
+        Ok(())
+    }
+
+    /// Called once after all batches of a chunked commit at `ts` have been applied (`ADR-0081`)
+    /// so targets finalize and stage their L0 runs.
+    ///
+    /// # Errors
+    ///
+    /// The target's errors (recovery fails with them).
+    fn finish_chunked_commit(&mut self, ts: Timestamp) -> Result<()> {
+        let _ = ts;
+        Ok(())
+    }
 }
 
 /// A pending loss report found by [`plan`]: `lost-<first_lost>-<k>.report`.
@@ -915,6 +980,10 @@ pub fn replay(
         }
     }
     meta.visible_ts = end;
+    if let Some(max_seen) = reader.max_seen_txn_id() {
+        let next = TxnId::new(max_seen.get().saturating_add(1));
+        meta.next_txn_id = meta.next_txn_id.max(next);
+    }
     for (t, c) in &plan.manifest.tables {
         if let Some(m) = meta.tables.get_mut(t) {
             m.next_sequence = m.next_sequence.max(c.next_sequence());
@@ -943,6 +1012,9 @@ pub fn replay(
 
 /// Replays one chunked commit (`KIND_TXN_COMMIT`, ADR-0081) by streaming each chunk from the WAL
 /// on demand so recovery memory stays bounded to one 4 MiB chunk at a time.
+///
+/// Performs a bounded validate-only pass over every chunk before mutating `target` or `meta` so
+/// `InvalidRecordPolicy::StopBefore` never leaves a chunked transaction partially applied.
 fn replay_chunked_commit(
     vfs: &dyn Vfs,
     entry: &crate::wal::WalEntry,
@@ -965,7 +1037,66 @@ fn replay_chunked_commit(
         ));
     }
 
+    const REPLAY_SUB_BATCH: usize = 4096;
+
+    // Pass 1: validate every chunk and tail sub-batch before mutating `target` or `meta` so
+    // `InvalidRecordPolicy::StopBefore` remains strictly atomic across chunked commits.
+    // `pk_state` spans all sub-batches so a delete in an earlier slice frees its PK for a later
+    // insert and duplicate PKs across slices are rejected.
     let mut prev_last = None;
+    let mut pass1_pk = ChunkPkState::default();
+    let mut validate_slice =
+        |mutations: Vec<crate::record::RowMutation>| -> std::result::Result<(), RecordFailure> {
+            if mutations.is_empty() {
+                return Ok(());
+            }
+            meta.validate_chunk_mutations(ts, &mutations, &mut prev_last)
+                .map_err(RecordFailure::Rule)?;
+            let any_table = mutations
+                .iter()
+                .any(|m| target.replay_from(m.table).is_some_and(|r| r < ts));
+            if any_table {
+                let chunk_rec = CommitRecord {
+                    commit_ts: ts,
+                    txn_id: tail.txn_id,
+                    catalog_version: tail.catalog_version,
+                    mutations,
+                };
+                let _rows = target
+                    .validate_chunk(ts, &chunk_rec, &mut pass1_pk)
+                    .map_err(RecordFailure::Fatal)?
+                    .map_err(RecordFailure::Rule)?;
+            }
+            Ok(())
+        };
+    for loc in &entry.chunks {
+        let chunk = crate::wal::read_chunk(vfs, loc).map_err(RecordFailure::Fatal)?;
+        if chunk.txn_id != tail.txn_id {
+            return Err(RecordFailure::Rule(format!(
+                "chunk txn_id {} differs from commit txn_id {}",
+                chunk.txn_id, tail.txn_id
+            )));
+        }
+        let mut iter = chunk.mutations.into_iter();
+        loop {
+            let batch: Vec<crate::record::RowMutation> =
+                iter.by_ref().take(REPLAY_SUB_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            validate_slice(batch)?;
+        }
+    }
+    if !tail.mutations.is_empty() {
+        validate_slice(tail.mutations.clone())?;
+    }
+    drop(pass1_pk);
+
+    // Pass 2: all chunks validated cleanly; drain pre-commit memtables and apply atomically.
+    target
+        .begin_chunked_commit(ts)
+        .map_err(RecordFailure::Fatal)?;
+    let mut pass2_pk = ChunkPkState::default();
     let mut apply_slice = |mutations: Vec<crate::record::RowMutation>,
                            meta: &mut DurableMeta,
                            target: &mut dyn ReplayTarget|
@@ -973,8 +1104,6 @@ fn replay_chunked_commit(
         if mutations.is_empty() {
             return Ok(());
         }
-        meta.validate_chunk_mutations(ts, &mutations, &mut prev_last)
-            .map_err(RecordFailure::Rule)?;
         let any_table = mutations
             .iter()
             .any(|m| target.replay_from(m.table).is_some_and(|r| r < ts));
@@ -990,7 +1119,7 @@ fn replay_chunked_commit(
                 mutations,
             };
             let rows = target
-                .validate(ts, &chunk_rec)
+                .validate_chunk(ts, &chunk_rec, &mut pass2_pk)
                 .map_err(RecordFailure::Fatal)?
                 .map_err(RecordFailure::Rule)?;
             target
@@ -1014,15 +1143,8 @@ fn replay_chunked_commit(
         Ok(())
     };
 
-    const REPLAY_SUB_BATCH: usize = 4096;
     for loc in &entry.chunks {
         let chunk = crate::wal::read_chunk(vfs, loc).map_err(RecordFailure::Fatal)?;
-        if chunk.txn_id != tail.txn_id {
-            return Err(RecordFailure::Rule(format!(
-                "chunk txn_id {} differs from commit txn_id {}",
-                chunk.txn_id, tail.txn_id
-            )));
-        }
         let mut iter = chunk.mutations.into_iter();
         loop {
             let batch: Vec<crate::record::RowMutation> =
@@ -1036,6 +1158,9 @@ fn replay_chunked_commit(
     if !tail.mutations.is_empty() {
         apply_slice(tail.mutations.clone(), meta, target)?;
     }
+    target
+        .finish_chunked_commit(ts)
+        .map_err(RecordFailure::Fatal)?;
     meta.finish_chunked_commit(ts, tail.txn_id, &[]);
     Ok(())
 }
@@ -1605,6 +1730,16 @@ impl ReplayTarget for FullStateTarget {
         record: &CommitRecord,
     ) -> Result<std::result::Result<ResolvedRows, String>> {
         Ok(self.state.validate_rows(record, self.applies(ts)))
+    }
+
+    fn validate_chunk(
+        &mut self,
+        ts: Timestamp,
+        record: &CommitRecord,
+        pk_state: &mut ChunkPkState,
+    ) -> Result<std::result::Result<ResolvedRows, String>> {
+        let Ok(res) = validate_chunked_rows(record, self.applies(ts), &self.state, pk_state);
+        Ok(res)
     }
 
     fn apply(&mut self, record: &CommitRecord, _rows: &ResolvedRows) -> Result<()> {

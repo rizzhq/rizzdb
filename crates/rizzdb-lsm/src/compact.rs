@@ -770,23 +770,29 @@ impl Picker {
     /// its source order) into one level-0 run at their place (ADR-0037 rules 2 and 3): the older
     /// level-0 runs after it and every level ≥ 1 count for the drop rule. `None` if `range` is
     /// empty or beyond level 0. The picker's rules choose `range`; tests call it directly.
+    ///
+    /// Never splits a contiguous same-timestamp L0 run group emitted by one chunked commit
+    /// (`ADR-0081`): `range` is expanded across any `l0[k].min_ts == l0[k + 1].max_ts` tie so
+    /// the resulting merged run strictly preserves L0 timestamp order.
     pub fn intra_l0(
         levels: &Levels,
         range: std::ops::Range<usize>,
         horizon: Timestamp,
     ) -> Option<CompactionPlan> {
         let l0 = levels.level(0);
-        (!range.is_empty() && range.end <= l0.len()).then(|| {
-            CompactionPlan::new(
-                levels,
-                CompactionKind::IntraL0,
-                0,
-                l0[range.clone()].to_vec(),
-                Vec::new(),
-                horizon,
-                l0[range.end..].to_vec(),
-            )
-        })
+        if range.is_empty() || range.end > l0.len() {
+            return None;
+        }
+        let (start, end) = expand_l0_same_ts(l0, range.start, range.end);
+        Some(CompactionPlan::new(
+            levels,
+            CompactionKind::IntraL0,
+            0,
+            l0[start..end].to_vec(),
+            Vec::new(),
+            horizon,
+            l0[end..].to_vec(),
+        ))
     }
 
     /// The compaction of every level-0 run into level 1 whatever the score (a merge, or a
@@ -816,9 +822,14 @@ impl Picker {
         let runs = levels.level(level);
         let first = runs.iter().position(|r| include(r))?;
         let last = runs.iter().rposition(|r| include(r))?;
-        let inputs = runs[first..=last].to_vec();
+        let (start, end) = if level == 0 {
+            expand_l0_same_ts(runs, first, last + 1)
+        } else {
+            (first, last + 1)
+        };
+        let inputs = runs[start..end].to_vec();
         let older_l0 = if level == 0 {
-            runs[last + 1..].to_vec()
+            runs[end..].to_vec()
         } else {
             Vec::new()
         };
@@ -832,6 +843,23 @@ impl Picker {
             older_l0,
         ))
     }
+}
+
+/// Expands an L0 half-open range `start..end` across adjacent runs that share a boundary timestamp
+/// (`ADR-0081` single-timestamp chunked runs) so no in-place L0 merge leaves `[older, ts]`
+/// adjacent to `[ts, ts]`.
+fn expand_l0_same_ts(
+    l0: &[std::sync::Arc<RunHandle>],
+    mut start: usize,
+    mut end: usize,
+) -> (usize, usize) {
+    while start > 0 && l0[start - 1].props().min_ts == l0[start].props().max_ts {
+        start -= 1;
+    }
+    while end < l0.len() && l0[end - 1].props().min_ts == l0[end].props().max_ts {
+        end += 1;
+    }
+    (start, end)
 }
 
 /// What a finished compaction installs.

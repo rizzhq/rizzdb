@@ -409,11 +409,6 @@ impl FtsStore {
         self.memory_bytes()
     }
 
-    /// Whether there are zero live FTS indexes.
-    pub(crate) fn is_empty(&self) -> bool {
-        read(&self.registry).by_id.is_empty()
-    }
-
     fn track_reader(&self, reader: &Arc<FtsSegmentReader>) {
         let mut map = engine_lock(&self.open_readers);
         map.insert(reader.file_id(), Arc::downgrade(reader));

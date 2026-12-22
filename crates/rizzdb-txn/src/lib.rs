@@ -1170,10 +1170,9 @@ impl EngineInner {
                 break;
             };
             if pending.chunked.is_some() {
-                let has_consumers = !section.subscriptions.is_empty()
-                    || !self.fts.is_empty()
-                    || !self.json_bitmaps.is_empty()
-                    || !self.bitmap_segments.all_indexes().is_empty();
+                // Derived indexes (bitmap, JSON bitmap, FTS) apply via `apply_prepared` and do
+                // not consume `consumer_batches`; only live commit-stream subscriptions need them.
+                let has_consumers = !section.subscriptions.is_empty();
                 *self
                     .commit
                     .chunked_publish
@@ -1673,29 +1672,13 @@ impl EngineInner {
         })
     }
 
-    /// Reads `ch`'s mutations in bounded batches outside the commit section for downstream
-    /// synchronous representations, sidecars, and subscriptions.
+    /// Reads `ch`'s mutations outside the commit section into one `Record::Commit` for active
+    /// commit-stream subscribers (preserving dense-timestamp delivery).
     fn collect_chunked_consumer_batches(
         ch: &pipeline::PendingChunked,
     ) -> Result<Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>> {
-        const REP_BATCH_ROWS: usize = 4096;
-        let mut out = Vec::new();
         let mut mutations: Vec<rizzdb_log::RowMutation> = Vec::new();
         let mut images: Vec<Option<rizzdb_core::Row>> = Vec::new();
-        let flush_batch = |out: &mut Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
-                           mutations: &mut Vec<rizzdb_log::RowMutation>,
-                           images: &mut Vec<Option<rizzdb_core::Row>>| {
-            if mutations.is_empty() {
-                return;
-            }
-            let rec = rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
-                commit_ts: ch.commit_ts,
-                txn_id: ch.txn_id,
-                catalog_version: ch.catalog_version,
-                mutations: std::mem::take(mutations),
-            });
-            out.push((rec, std::mem::take(images)));
-        };
         let mut push_consumer = |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| {
             if matches!(op, crate::txn::WriteOp::Cancelled) {
                 return;
@@ -1714,9 +1697,6 @@ impl EngineInner {
             .expect("build_deltas=false never reads blobs");
             mutations.push(m);
             images.push(image);
-            if mutations.len() >= REP_BATCH_ROWS {
-                flush_batch(&mut out, &mut mutations, &mut images);
-            }
         };
         if let Some(spilled) = &ch.spilled {
             let mut iter = spilled.merged_iter(&ch.writes)?;
@@ -1728,13 +1708,21 @@ impl EngineInner {
                 push_consumer(t, id, op.clone());
             }
         }
-        flush_batch(&mut out, &mut mutations, &mut images);
-        Ok(out)
+        if mutations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rec = rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
+            commit_ts: ch.commit_ts,
+            txn_id: ch.txn_id,
+            catalog_version: ch.catalog_version,
+            mutations,
+        });
+        Ok(vec![(rec, images)])
     }
 
-    /// Streams `ch`'s write set into `tables` in bounded batches (`CommitGuard` not held),
-    /// flushing frozen memtables after every batch and performing one final manifest-installing
-    /// flush per touched LSM table at the end (`ADR-0081`).
+    /// Streams `ch`'s write set directly into sorted L0 runs per touched LSM table
+    /// (`CommitGuard` not held), draining any pre-commit memtable (`< commit_ts`) and installing
+    /// each table's single-timestamp L0 runs atomically (`ADR-0081`).
     fn apply_chunked_to_authorities(
         &self,
         tables: &[std::sync::Arc<Table>],
@@ -1744,19 +1732,18 @@ impl EngineInner {
         let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
         let mut cur_table: Option<TableId> = None;
+        let mut cur_builder: Option<rizzdb_store::ChunkedL0Builder> = None;
         let mut mutations: Vec<rizzdb_log::RowMutation> = Vec::new();
         let mut prevs: Vec<Option<rizzdb_log::recovery::OwnedPrev>> = Vec::new();
         let mut images: Vec<Option<rizzdb_core::Row>> = Vec::new();
         let mut deltas: Vec<Vec<crate::authority::IndexDelta>> = Vec::new();
-        let mut touched_lsm: std::collections::BTreeSet<TableId> =
-            std::collections::BTreeSet::new();
 
         let flush_batch = |table_id: TableId,
+                           cur_builder: &mut Option<rizzdb_store::ChunkedL0Builder>,
                            mutations: &mut Vec<rizzdb_log::RowMutation>,
                            prevs: &mut Vec<Option<rizzdb_log::recovery::OwnedPrev>>,
                            images: &mut Vec<Option<rizzdb_core::Row>>,
-                           deltas: &mut Vec<Vec<crate::authority::IndexDelta>>,
-                           touched_lsm: &mut std::collections::BTreeSet<TableId>|
+                           deltas: &mut Vec<Vec<crate::authority::IndexDelta>>|
          -> Result<()> {
             if mutations.is_empty() {
                 return Ok(());
@@ -1777,18 +1764,11 @@ impl EngineInner {
                     crate::authority::Applied::new(m, image.as_ref(), prev).with_index(index)
                 })
                 .collect();
+            table.note_mutation(ch.commit_ts);
             if let Some(lsm) = table.storage() {
-                lsm.apply_chunk(ch.commit_ts, &applied, false);
-                touched_lsm.insert(table_id);
-                if lsm.has_frozen() {
-                    let mut flushed = false;
-                    while lsm.flush_oldest(&self.checkpoint.manifest)? {
-                        flushed = true;
-                    }
-                    if flushed {
-                        self.reconcile_memory_budget();
-                    }
-                }
+                let b =
+                    cur_builder.get_or_insert_with(|| lsm.begin_chunked_l0(ch.commit_ts, false));
+                b.push(&applied, &self.checkpoint.manifest)?;
             } else {
                 table.sink.apply(ch.commit_ts, &applied);
             }
@@ -1799,6 +1779,15 @@ impl EngineInner {
             Ok(())
         };
 
+        let finish_table =
+            |cur_builder: &mut Option<rizzdb_store::ChunkedL0Builder>| -> Result<()> {
+                if let Some(b) = cur_builder.take() {
+                    b.finish(&self.checkpoint.manifest)?;
+                    self.reconcile_memory_budget();
+                }
+                Ok(())
+            };
+
         let mut push_entry =
             |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| -> Result<()> {
                 if matches!(op, crate::txn::WriteOp::Cancelled) {
@@ -1808,12 +1797,13 @@ impl EngineInner {
                     let prev_t = cur_table.expect("checked Some");
                     flush_batch(
                         prev_t,
+                        &mut cur_builder,
                         &mut mutations,
                         &mut prevs,
                         &mut images,
                         &mut deltas,
-                        &mut touched_lsm,
                     )?;
+                    finish_table(&mut cur_builder)?;
                 }
                 cur_table = Some(t);
                 let def = ch
@@ -1838,11 +1828,11 @@ impl EngineInner {
                 if mutations.len() >= APPLY_BATCH_ROWS {
                     flush_batch(
                         t,
+                        &mut cur_builder,
                         &mut mutations,
                         &mut prevs,
                         &mut images,
                         &mut deltas,
-                        &mut touched_lsm,
                     )?;
                 }
                 Ok(())
@@ -1861,21 +1851,13 @@ impl EngineInner {
         if let Some(last_t) = cur_table {
             flush_batch(
                 last_t,
+                &mut cur_builder,
                 &mut mutations,
                 &mut prevs,
                 &mut images,
                 &mut deltas,
-                &mut touched_lsm,
             )?;
-        }
-        // Finalize every touched LSM table: advance `applied` to `commit_ts`, freeze if any
-        // intermediate chunks spilled, and install all L0 runs in one atomic manifest edit.
-        for t in touched_lsm {
-            let table = table_map[&t];
-            if let Some(lsm) = table.storage() {
-                lsm.apply_chunk(ch.commit_ts, &[], true);
-                while lsm.flush_oldest(&self.checkpoint.manifest)? {}
-            }
+            finish_table(&mut cur_builder)?;
         }
         Ok(())
     }

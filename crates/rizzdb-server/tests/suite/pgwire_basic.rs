@@ -4601,3 +4601,70 @@ fn pgwire_sequences_schemas_uuid_timestamptz_copy_and_reopen_durability() {
         handle.shutdown().unwrap();
     }
 }
+
+#[test]
+fn pgwire_large_dml_exceeds_16mib_under_statement_savepoints() {
+    let dir = tempdir().unwrap();
+    let cfg = DatabaseConfig::embedded();
+    let db = Database::create_with(dir.path(), cfg).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+    c.stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("set read timeout");
+
+    assert!(
+        c.query("CREATE TABLE big (id BIGINT PRIMARY KEY, body TEXT)")
+            .errors
+            .is_empty()
+    );
+    // 5,000 rows * ~3,800 inline bytes = ~19 MiB > 16 MiB MAX_RECORD in a single INSERT ... SELECT.
+    let r = c.query("INSERT INTO big SELECT g, repeat('a', 3800) FROM generate_series(1, 5000) g");
+    assert!(
+        r.errors.is_empty(),
+        "19 MiB INSERT SELECT failed: {:?}",
+        r.errors
+    );
+    assert_eq!(
+        c.query("SELECT count(*) FROM big").rows,
+        vec![vec![Some("5000".to_owned())]]
+    );
+
+    // 19 MiB UPDATE in a single statement under statement savepoint.
+    let r = c.query("UPDATE big SET body = repeat('b', 3800)");
+    assert!(r.errors.is_empty(), "19 MiB UPDATE failed: {:?}", r.errors);
+
+    // Explicit BEGIN + SAVEPOINT + large INSERT exceeding spill + ROLLBACK TO SAVEPOINT + COMMIT.
+    assert!(c.query("BEGIN").errors.is_empty());
+    assert!(
+        c.query("INSERT INTO big VALUES (100001, repeat('k', 3800))")
+            .errors
+            .is_empty()
+    );
+    assert!(c.query("SAVEPOINT sp1").errors.is_empty());
+    let r = c.query(
+        "INSERT INTO big SELECT 200000 + g, repeat('z', 3800) FROM generate_series(1, 1500) g",
+    );
+    assert!(
+        r.errors.is_empty(),
+        "spilled INSERT inside SAVEPOINT failed: {:?}",
+        r.errors
+    );
+    assert!(c.query("ROLLBACK TO SAVEPOINT sp1").errors.is_empty());
+    assert!(c.query("COMMIT").errors.is_empty());
+
+    assert_eq!(
+        c.query("SELECT count(*) FROM big").rows,
+        vec![vec![Some("5001".to_owned())]]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

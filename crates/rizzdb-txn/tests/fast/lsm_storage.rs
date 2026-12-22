@@ -73,11 +73,16 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 }
 
 fn insert(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>) {
-    let mut tx = e.begin();
-    for k in keys {
-        tx.insert(t, row(k)).unwrap();
+    let mut cur = keys.start;
+    while cur < keys.end {
+        let end = (cur + 100).min(keys.end);
+        let mut tx = e.begin();
+        for k in cur..end {
+            tx.insert(t, row(k)).unwrap();
+        }
+        tx.commit().unwrap();
+        cur = end;
     }
-    tx.commit().unwrap();
 }
 
 fn keys_of(e: &EngineInner, t: TableId) -> Vec<i64> {

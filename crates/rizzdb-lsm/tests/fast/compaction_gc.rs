@@ -63,14 +63,20 @@ fn write_key_run(
 fn apply_edit(levels: &Levels, edit: &LevelEdit, added: Vec<Arc<RunHandle>>) -> Levels {
     let mut vecs: Vec<Vec<Arc<RunHandle>>> =
         (0..LEVELS).map(|l| levels.level(l).to_vec()).collect();
+    let l0_insert_at = if edit.level == 0 {
+        vecs[0]
+            .iter()
+            .position(|r| edit.removed.iter().any(|&(l, id)| l == 0 && id == r.id()))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     for &(l, id) in &edit.removed {
         vecs[l].retain(|r| r.id() != id);
     }
     if edit.level == 0 {
-        // Level 0 is newest-first; prepend newly installed runs.
-        for run in added.into_iter().rev() {
-            vecs[0].insert(0, run);
-        }
+        // Level 0 is newest-first; splice replacement runs at the removed span position.
+        vecs[0].splice(l0_insert_at..l0_insert_at, added);
     } else {
         vecs[edit.level].extend(added);
         vecs[edit.level].sort_by(|a, b| a.props().min_key.cmp(&b.props().min_key));
@@ -477,4 +483,74 @@ fn picker_rewrite_non_contiguous_l1_and_l0_preserves_shape_and_tombstones() {
         point_read_value(&[], &after_l0, &k(30), Timestamp::new(10)).unwrap(),
         Some(Some(RunValue::Owner(30)))
     );
+}
+
+#[test]
+fn intra_l0_never_splits_same_ts_chunked_runs() {
+    let vfs = SimVfs::new(42);
+    let mut next_id = 100u64;
+    let config = CompactionConfig {
+        l0_trigger: 2,
+        l0_stop: 12,
+        level_base_bytes: 1 << 30,
+        ..CompactionConfig::default()
+    };
+
+    // Build L0 newest-first: [ts=12..12, ts=11..11 (part B), ts=11..11 (part A), ts=10..10].
+    let r10 = write_key_run(&vfs, 10, &[(k(1), 10, Some(1)), (k(2), 10, Some(2))]);
+    let r11_a = write_key_run(&vfs, 11, &[(k(3), 11, Some(3)), (k(4), 11, Some(4))]);
+    let r11_b = write_key_run(&vfs, 12, &[(k(5), 11, Some(5)), (k(6), 11, Some(6))]);
+    let r12 = write_key_run(&vfs, 13, &[(k(7), 12, Some(7)), (k(8), 12, Some(8))]);
+
+    let mut levels = Levels::empty(IDX, TABLE);
+    levels = add_run(&levels, 0, r10);
+    levels = add_run(&levels, 0, r11_a);
+    levels = add_run(&levels, 0, r11_b);
+    levels = add_run(&levels, 0, r12);
+    let to_lsm_tree = |levels: &Levels| rizzdb_log::manifest::LsmTree {
+        levels: (0..LEVELS)
+            .map(|l| levels.level(l).iter().map(|r| r.run().clone()).collect())
+            .collect(),
+    };
+    let base_tree = to_lsm_tree(&levels);
+
+    // Both `0..2` (cut between 11_b and 11_a) and `2..4` (cut between 11_b and 11_a) must expand
+    // across the ts=11 group so the merged run does not sit next to a sibling ts=11 run.
+    for range in [0..2, 2..4] {
+        let plan =
+            Picker::intra_l0(&levels, range.clone(), Timestamp::new(15)).expect("IntraL0 plan");
+        assert_eq!(
+            plan.inputs.len(),
+            3,
+            "range {range:?} must expand to include both ts=11 runs"
+        );
+        let (after, out, _added) =
+            run_compaction_to_completion(&vfs, &levels, plan, &config, &mut next_id);
+        let _updated = out
+            .edit
+            .apply(&base_tree)
+            .expect("expanded IntraL0 edit preserves L0 timestamp order");
+        for id in 1..=8u32 {
+            assert_eq!(
+                point_read_value(&[], &after, &k(id), Timestamp::new(15)).unwrap(),
+                Some(Some(RunValue::Owner(u64::from(id)))),
+                "range {range:?} key {id}"
+            );
+        }
+    }
+
+    // L0 rewrite selecting only one ts=11 run must also expand to include its same-ts sibling.
+    let plan = Picker::rewrite(&levels, 0, Timestamp::new(15), |r| r.id() == FileId(11))
+        .expect("L0 rewrite plan");
+    assert_eq!(
+        plan.inputs.len(),
+        2,
+        "L0 rewrite of one ts=11 run must include both ts=11 runs"
+    );
+    let (_after_rw, out_rw, _added) =
+        run_compaction_to_completion(&vfs, &levels, plan, &config, &mut next_id);
+    out_rw
+        .edit
+        .apply(&base_tree)
+        .expect("expanded L0 rewrite edit preserves L0 timestamp order");
 }

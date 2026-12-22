@@ -400,23 +400,25 @@ impl LsmAuthority {
             self.installed_locked(&entry, &handles, Some(f.token));
         } else {
             // Step 0: in memory only; the runs join the `Version` in front of level 0.
-            d.uninstalled.push(Uninstalled {
-                freeze_ts: f.freeze_ts,
-                runs: out.runs.clone(),
-            });
-            let uninstalled = d.uninstalled.len();
-            drop(d);
             let cur = self.load();
             let mut trees = Vec::new();
             for levels in cur.version.trees() {
                 let tree = levels.tree();
                 let mut runs: Vec<Vec<Handle>> =
                     (0..LEVELS).map(|l| levels.level(l).to_vec()).collect();
-                runs[0].splice(0..0, handles.iter().filter(|h| h.tree() == tree).cloned());
-                trees.push(
-                    Levels::new(tree, id, runs).expect("engine bug: a flush breaks L0 order"),
+                runs[0].splice(
+                    0..0,
+                    handles.iter().filter(|h| h.tree() == tree).rev().cloned(),
                 );
+                trees.push(Levels::new(tree, id, runs)?);
             }
+            drop(cur);
+            d.uninstalled.push(Uninstalled {
+                freeze_ts: f.freeze_ts,
+                runs: out.runs.clone(),
+            });
+            let uninstalled = d.uninstalled.len();
+            drop(d);
             self.swap_version(Version::from_trees(trees), Some(f.token), uninstalled);
         }
         drop(m);
@@ -448,7 +450,7 @@ impl LsmAuthority {
     /// Publishes `version` (built under the manifest mutex) with the frozen memtable `token`
     /// removed: O(frozen) under `install`, the old root dropped after it; then bumps the
     /// storage progress generation (stalled committers re-check).
-    fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
+    pub(super) fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
         // Keep any index tree added (`index_added`) after `version` was built, and retain
         // only attached index trees (a drop meanwhile removes one).
         let mut new_meta = 0;
@@ -517,7 +519,7 @@ impl LsmAuthority {
             let extra = uninstalled
                 .iter()
                 .rev()
-                .filter_map(|u| u.run(tree).cloned());
+                .flat_map(|u| u.runs_of(tree).rev().cloned());
             t.levels[0].splice(0..0, extra);
             Levels::from_tree(tree, id, &t, |r| {
                 if let Some(h) = cur.version.find(r.file.id) {
@@ -712,7 +714,10 @@ impl DurableComponent for LsmAuthority {
             .take_while(|u| u.freeze_ts <= c)
             .collect();
         let oldest_first = |tree: Tree| -> Vec<RunRef> {
-            named.iter().filter_map(|u| u.run(tree).cloned()).collect()
+            named
+                .iter()
+                .flat_map(|u| u.runs_of(tree).cloned())
+                .collect()
         };
         Ok(match &d.component {
             Some(e) if named.is_empty() && e.index_states() == indexes => {

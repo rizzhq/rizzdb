@@ -24,9 +24,12 @@ pub(super) struct Uninstalled {
 }
 
 impl Uninstalled {
-    /// The run of `tree`, if the flush wrote one.
-    pub(super) fn run(&self, tree: Tree) -> Option<&RunRef> {
-        self.runs.iter().find(|(t, _)| *t == tree).map(|(_, r)| r)
+    /// All runs of `tree` written by this flush/chunked install, oldest first.
+    pub(super) fn runs_of(&self, tree: Tree) -> impl DoubleEndedIterator<Item = &RunRef> {
+        self.runs
+            .iter()
+            .filter(move |(t, _)| *t == tree)
+            .map(|(_, r)| r)
     }
 }
 

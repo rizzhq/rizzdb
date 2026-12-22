@@ -282,11 +282,6 @@ impl JsonBitmapStore {
         self.memory_bytes()
     }
 
-    /// Whether there are zero live JSON bitmap indexes.
-    pub(crate) fn is_empty(&self) -> bool {
-        read(&self.registry).by_id.is_empty()
-    }
-
     /// Registers a newly opened reader for deferred retirement tracking.
     fn track_reader(&self, reader: &Arc<JsonBitmapSegmentReader>) {
         let mut map = engine_lock(&self.open_readers);
