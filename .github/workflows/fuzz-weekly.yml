@@ -87,8 +87,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cargo +nightly fuzz coverage "$TARGET"
-          COV_BIN=$(find fuzz/target -type f -path "*/coverage/*/${TARGET}" | head -n 1)
+          cargo +nightly fuzz coverage "$TARGET" --target x86_64-unknown-linux-gnu
+          COV_BIN=$(find target fuzz/target 2>/dev/null -type f -path "*/coverage/*/${TARGET}" | head -n 1)
           LLVM_COV=$(rustc +nightly --print target-libdir)/../bin/llvm-cov
           if [ -n "$COV_BIN" ] && [ -x "$LLVM_COV" ]; then
             "$LLVM_COV" report "$COV_BIN" \

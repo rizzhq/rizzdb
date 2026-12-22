@@ -120,9 +120,7 @@ impl TypeCoercer {
                         .map(|ub| crate::ir::bound_select_col_type(&ub.select, col_idx)),
                 );
                 let common = rizzdb_core::select_common_type_opt(branch_dts);
-                if let Some(c) = common {
-                    *col_dt = c;
-                }
+                *col_dt = common.unwrap_or(DataType::Text);
                 col_common.push(common);
             }
             apply_union_target_types(&mut select, &col_common);

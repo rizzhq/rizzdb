@@ -467,12 +467,15 @@ def run_pg_isolation_suite(
                         column_layout=False,
                     )
                     for (sn, pg_out), (_, rz_out) in zip(pg_steps, rz_steps, strict=True):
-                        diff = compare_fn(pg_out, rz_out, ordered=True, check_sqlstate=False)
+                        step_sql = sp.sessions[sp.step_to_session[sn]].steps[sn]
+                        diff = compare_fn(
+                            pg_out, rz_out, ordered=True, check_sqlstate=False, sql=step_sql
+                        )
                         if diff is not None:
                             suite_result.fail(
                                 f"{label}/{sn}",
                                 f"PG16 vs RizzDB step mismatch: {diff}",
-                                sp.sessions[sp.step_to_session[sn]].steps[sn],
+                                step_sql,
                             )
                             so.failed += 1
                             perm_ok = False
@@ -482,12 +485,12 @@ def run_pg_isolation_suite(
                                 suite_result.fail(
                                     f"{label}/{sn}",
                                     f"expected {'|'.join(allowed)}, got {rz_out}",
-                                    sp.sessions[sp.step_to_session[sn]].steps[sn],
+                                    step_sql,
                                 )
                                 so.failed += 1
                                 perm_ok = False
                     for (vsql, pg_v), (_, rz_v) in zip(pg_verifies, rz_verifies, strict=True):
-                        diff = compare_fn(pg_v, rz_v, ordered=True, check_sqlstate=False)
+                        diff = compare_fn(pg_v, rz_v, ordered=True, check_sqlstate=False, sql=vsql)
                         if diff is not None:
                             suite_result.fail(
                                 f"{label}/verify",
