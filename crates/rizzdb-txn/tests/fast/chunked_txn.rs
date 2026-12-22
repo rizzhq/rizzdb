@@ -738,3 +738,708 @@ fn savepoint_spill_nested_rollback_and_spilled_remove_write_undo() {
             .is_some()
     );
 }
+
+#[test]
+fn chunked_fk_orphans_prevented_all_commit_orders() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(8301));
+        let mut cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+        cfg.row_storage = storage;
+        cfg.test.skip_dml_row_locks = true;
+        let e = Engine::create(vfs.clone(), cfg).unwrap();
+
+        let (parent, _) = e
+            .create_table(TableDefInput {
+                name: "parent".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "code".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "pad".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (parent_code_idx, _) = e
+            .create_ordered_index("parent_code_uq", parent, vec![ColumnId::new(1)], true)
+            .unwrap();
+        e.wait_index_ready(parent_code_idx, std::time::Duration::from_secs(10))
+            .unwrap();
+
+        let (child, _) = e.create_table(kv_table("child")).unwrap();
+
+        // Seed parent rows (1..=4 plus extra rows so chunked parent delete can spill).
+        let pad = "p".repeat(120);
+        let mut seed = e.begin();
+        let mut parent_rids = Vec::new();
+        for i in 1..=80i64 {
+            let rid = seed
+                .insert(
+                    parent,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::Int64(i * 10),
+                        Value::text(&pad),
+                    ]),
+                )
+                .unwrap();
+            parent_rids.push(rid);
+        }
+        seed.commit().unwrap();
+
+        // Case A: Chunked child asserts parent PK(1) & commits FIRST -> concurrent normal parent
+        // delete of PK(1) MUST abort with WriteConflict (no orphan).
+        let mut child_a = e.begin();
+        let mut parent_a = e.begin();
+        assert!(
+            child_a
+                .assert_pk_exists(parent, &[Value::Int64(1)])
+                .unwrap()
+        );
+        for i in 0..80i64 {
+            child_a
+                .insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+        parent_a.delete(parent, parent_rids[0]).unwrap();
+        child_a.commit().unwrap().unwrap();
+        assert!(
+            matches!(parent_a.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] normal parent delete must conflict with earlier chunked child key_ref"
+        );
+
+        // Case B: Normal parent delete of PK(2) commits FIRST -> concurrent chunked child
+        // asserting parent PK(2) MUST abort with WriteConflict.
+        let mut child_b = e.begin();
+        let mut parent_b = e.begin();
+        assert!(
+            child_b
+                .assert_pk_exists(parent, &[Value::Int64(2)])
+                .unwrap()
+        );
+        for i in 100..180i64 {
+            child_b
+                .insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+        parent_b.delete(parent, parent_rids[1]).unwrap();
+        parent_b.commit().unwrap().unwrap();
+        assert!(
+            matches!(child_b.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] chunked child must conflict with earlier normal parent delete"
+        );
+
+        // Case C: Chunked child asserts parent PK(3) & commits FIRST -> concurrent chunked parent
+        // delete (spilled across 40 rows including PK(3)) MUST abort with WriteConflict.
+        let mut child_c = e.begin();
+        let mut parent_c = e.begin();
+        assert!(
+            child_c
+                .assert_pk_exists(parent, &[Value::Int64(3)])
+                .unwrap()
+        );
+        for i in 200..280i64 {
+            child_c
+                .insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+        for &rid in &parent_rids[2..45] {
+            parent_c.delete(parent, rid).unwrap();
+        }
+        child_c.commit().unwrap().unwrap();
+        assert!(
+            matches!(parent_c.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] chunked parent delete must conflict with earlier chunked child"
+        );
+
+        // Case D: Chunked parent delete (including PK(4)) commits FIRST -> concurrent chunked
+        // child asserting PK(4) MUST abort with WriteConflict.
+        let mut child_d = e.begin();
+        let mut parent_d = e.begin();
+        assert!(
+            child_d
+                .assert_pk_exists(parent, &[Value::Int64(4)])
+                .unwrap()
+        );
+        for i in 300..380i64 {
+            child_d
+                .insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+        for &rid in &parent_rids[3..50] {
+            parent_d.delete(parent, rid).unwrap();
+        }
+        parent_d.commit().unwrap().unwrap();
+        assert!(
+            matches!(child_d.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] chunked child must conflict with earlier chunked parent delete"
+        );
+
+        // Case E: Unique-index parent reference in chunked child vs concurrent normal parent
+        // update moving unique key away.
+        let mut child_e = e.begin();
+        let mut parent_e = e.begin();
+        let probe_row = Row::new(vec![Value::Int64(0), Value::Int64(600), Value::text("")]);
+        assert!(
+            child_e
+                .assert_unique_index_exists(parent, parent_code_idx, &probe_row)
+                .unwrap()
+        );
+        for i in 400..480i64 {
+            child_e
+                .insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+        parent_e
+            .update(
+                parent,
+                parent_rids[59],
+                Row::new(vec![
+                    Value::Int64(60),
+                    Value::Int64(9999),
+                    Value::text(&pad),
+                ]),
+            )
+            .unwrap();
+        child_e.commit().unwrap().unwrap();
+        assert!(
+            matches!(parent_e.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] normal parent unique-key update must conflict with earlier chunked child key_ref"
+        );
+    }
+}
+
+#[test]
+fn chunked_child_rejects_concurrent_parent_drop_table_and_drop_index() {
+    let vfs = Arc::new(SimVfs::new(8302));
+    let cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+    let e = Engine::create(vfs, cfg).unwrap();
+
+    let (parent, _) = e
+        .create_table(TableDefInput {
+            name: "parent".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "code".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (uq_idx, _) = e
+        .create_ordered_index("parent_code_uq", parent, vec![ColumnId::new(1)], true)
+        .unwrap();
+    e.wait_index_ready(uq_idx, std::time::Duration::from_secs(10))
+        .unwrap();
+    let (child, _) = e.create_table(kv_table("child")).unwrap();
+
+    let mut seed = e.begin();
+    seed.insert(parent, Row::new(vec![Value::Int64(1), Value::Int64(10)]))
+        .unwrap();
+    seed.commit().unwrap();
+
+    let pad = "d".repeat(120);
+
+    // 1. Concurrent DROP INDEX on referenced unique parent index -> SchemaChanged.
+    let mut tx1 = e.begin();
+    assert!(
+        tx1.assert_unique_index_exists(
+            parent,
+            uq_idx,
+            &Row::new(vec![Value::Int64(0), Value::Int64(10)]),
+        )
+        .unwrap()
+    );
+    for i in 0..80i64 {
+        tx1.insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+            .unwrap();
+    }
+    let mut ddl1 = e.begin();
+    ddl1.drop_index(uq_idx).unwrap();
+    ddl1.commit().unwrap();
+    assert_eq!(
+        tx1.commit().unwrap_err(),
+        Error::SchemaChanged { table: parent }
+    );
+
+    // 2. Concurrent DROP TABLE on referenced parent table -> UnknownTable.
+    let mut tx2 = e.begin();
+    assert!(tx2.assert_pk_exists(parent, &[Value::Int64(1)]).unwrap());
+    for i in 100..180i64 {
+        tx2.insert(child, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+            .unwrap();
+    }
+    let mut ddl2 = e.begin();
+    ddl2.drop_table(parent).unwrap();
+    ddl2.commit().unwrap();
+    assert!(matches!(tx2.commit(), Err(Error::UnknownTable { .. })));
+}
+
+#[test]
+fn chunked_commit_enforces_adr0030_online_unique_index_completion() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(8303));
+        let mut cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+        cfg.row_storage = storage;
+        cfg.maintenance = rizzdb_txn::Maintenance::Manual;
+        let e = Engine::create(vfs, cfg).unwrap();
+
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "t_online_chunked".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "u".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "pad".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+
+        let pad = "u".repeat(150);
+        let mut init = e.begin();
+        let existing_rid = init
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(1), Value::Int64(10), Value::text(&pad)]),
+            )
+            .unwrap();
+        init.commit().unwrap();
+
+        let (u_idx, _) = e
+            .create_ordered_index("t_online_chunked_u", t, vec![ColumnId::new(1)], true)
+            .unwrap();
+
+        // Transaction begins before `index_complete` flips, inserts rows that spill (taking
+        // `commit_chunked`), recording `complete = false` on `u_idx`.
+        let mut tx_unprobed = e.begin();
+        // Second transaction also begins before `index_complete` flips, but only updates a
+        // non-unique column on an existing row + inserts into an unrelated table to trigger spill.
+        let (other, _) = e.create_table(kv_table("other")).unwrap();
+        let mut tx_unchanged = e.begin();
+
+        for i in 2..80i64 {
+            tx_unprobed
+                .insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::Int64(i * 10),
+                        Value::text(&pad),
+                    ]),
+                )
+                .unwrap();
+        }
+        tx_unchanged
+            .update(
+                t,
+                existing_rid,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(10),
+                    Value::text("updated-pad"),
+                ]),
+            )
+            .unwrap();
+        for i in 0..80i64 {
+            tx_unchanged
+                .insert(other, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+                .unwrap();
+        }
+
+        // Advance online unique-index build past phase 4 (`index_complete = true`) before IndexReady.
+        for _ in 0..1_000 {
+            if e.index_build_state(u_idx).is_none_or(|s| s.phase >= 4) {
+                break;
+            }
+            e.build_step(u_idx);
+        }
+
+        assert_eq!(
+            tx_unprobed.commit().unwrap_err(),
+            Error::SchemaChanged { table: t },
+            "[{storage:?}] chunked commit with unprobed unique tuple must abort after index_complete flips"
+        );
+        // Updating a non-unique column (keeping existing unique tuple) must NOT falsely fail.
+        tx_unchanged.commit().unwrap().unwrap();
+        e.wait_index_ready(u_idx, std::time::Duration::from_secs(10))
+            .unwrap();
+    }
+}
+
+#[test]
+fn chunked_commit_non_indexed_patch_emits_no_spurious_secondary_index_entries() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(8304));
+        let mut cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+        cfg.row_storage = storage;
+        let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "patched".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "k".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "val".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (k_idx, _) = e
+            .create_ordered_index("patched_k", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        e.wait_index_ready(k_idx, std::time::Duration::from_secs(10))
+            .unwrap();
+
+        let mut seed = e.begin();
+        let mut rids = Vec::new();
+        for i in 0..80i64 {
+            let rid = seed
+                .insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::Int64(i % 10),
+                        Value::text(&format!("init-{i}")),
+                    ]),
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        seed.commit().unwrap();
+
+        // Patch ONLY the non-indexed `val` column across all 80 rows with large text so it spills
+        // and commits via `commit_chunked`, taking the `skip_index` fast path.
+        let big_val = "v".repeat(200);
+        let mut tx = e.begin();
+        for (i, &rid) in rids.iter().enumerate() {
+            tx.update_columns(
+                t,
+                rid,
+                &[(ColumnId::new(2), Value::text(&format!("{i}-{big_val}")))],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap().unwrap();
+
+        let rtx = e.begin_read_only();
+        assert_eq!(
+            rtx.index_range_count(k_idx, &rizzdb_core::KeyRange::all())
+                .unwrap(),
+            80,
+            "[{storage:?}] secondary index must have exact row count after non-indexed chunked patch"
+        );
+        drop(rtx);
+
+        let report = e.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
+        assert!(
+            report.is_ok(),
+            "[{storage:?}] verify must pass cleanly after non-indexed chunked patch: {report:?}"
+        );
+        e.close().unwrap();
+
+        let e2 = Engine::open(vfs, cfg).unwrap();
+        let rtx2 = e2.begin_read_only();
+        let k_idx2 = rtx2.index("patched_k").unwrap();
+        assert_eq!(
+            rtx2.index_range_count(k_idx2, &rizzdb_core::KeyRange::all())
+                .unwrap(),
+            80
+        );
+    }
+}
+
+#[test]
+fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
+    let vfs = Arc::new(SimVfs::new(8305));
+    let cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+    let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+    let (tid, _) = e.create_table(kv_table("base")).unwrap();
+    let payload = "m".repeat(200);
+
+    // Case A: Spilled writes <= MAX_RECORD without active savepoints -> DDL cleanly unspills
+    // and commits all spilled rows atomically with the staged DDL (including CREATE INDEX &
+    // ADD COLUMN on the spilled table itself!).
+    let mut tx_a = e.begin();
+    for i in 0..80i64 {
+        tx_a.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::text(&format!("row-{i}-{payload}")),
+            ]),
+        )
+        .unwrap();
+    }
+    assert!(tx_a.has_writes());
+    assert!(tx_a.has_changes());
+    let tid_extra = tx_a
+        .create_table_with_unique_indexes(
+            kv_table("extra"),
+            None,
+            Default::default(),
+            Vec::new(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    tx_a.insert(
+        tid_extra,
+        Row::new(vec![Value::Int64(1), Value::text("extra-row")]),
+    )
+    .unwrap();
+    let _idx_id = tx_a
+        .create_index_def(
+            "base_val_idx",
+            tid,
+            rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: true,
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let _new_col = tx_a
+        .add_column(
+            tid,
+            ColumnDef {
+                name: "tag".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Value::Int64(7),
+        )
+        .unwrap();
+    tx_a.commit().unwrap().unwrap();
+
+    let rtx = e.begin_read_only();
+    let base_rows = rtx.scan(tid).unwrap();
+    assert_eq!(base_rows.len(), 80, "zero spilled rows may be dropped");
+    assert_eq!(base_rows[0].1.values()[2], Value::Int64(7));
+    assert_eq!(rtx.scan(tid_extra).unwrap().len(), 1);
+    let base_val_idx = rtx.index("base_val_idx").unwrap();
+    assert_eq!(
+        rtx.index_range_count(base_val_idx, &rizzdb_core::KeyRange::all())
+            .unwrap(),
+        80
+    );
+    drop(rtx);
+
+    // Case B: Spilled writes WITH an active savepoint -> staging DDL rejects with
+    // TransactionTooLarge, leaving all spilled writes intact to commit normally.
+    let mut tx_b = e.begin();
+    let sp = tx_b.savepoint();
+    for i in 100..180i64 {
+        tx_b.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::text(&format!("sp-{i}-{payload}")),
+                Value::Int64(8),
+            ]),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        tx_b.create_table_with_unique_indexes(
+            kv_table("rejected_sp"),
+            None,
+            Default::default(),
+            Vec::new(),
+            false,
+        ),
+        Err(Error::TransactionTooLarge { .. })
+    ));
+    tx_b.release_savepoint(sp);
+    tx_b.commit().unwrap().unwrap();
+    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 160);
+    e.close().unwrap();
+
+    let e2 = Engine::open(vfs, cfg).unwrap();
+    let rtx2 = e2.begin_read_only();
+    let tid2 = rtx2.table("base").unwrap();
+    assert_eq!(rtx2.scan(tid2).unwrap().len(), 160);
+    assert!(rtx2.table("rejected_sp").is_err());
+    drop(rtx2);
+    e2.close().unwrap();
+
+    // Case C: Spilled writes > MAX_RECORD (16 MiB) without savepoints -> staging DDL rejects
+    // with TransactionTooLarge, leaving all spilled writes intact to commit via chunked path.
+    let vfs_c = Arc::new(SimVfs::new(8306));
+    let mut cfg_c = spill_config(512 * 1024, 1024 * 1024, 4 * 1024 * 1024);
+    cfg_c.inline_value_threshold = 64 * 1024;
+    let ec = Engine::create(vfs_c.clone(), cfg_c.clone()).unwrap();
+    let (tid_c, _) = ec.create_table(kv_table("big_tbl")).unwrap();
+    let big = "x".repeat(45_000);
+    let mut tx_c = ec.begin();
+    for i in 0..400i64 {
+        tx_c.insert(
+            tid_c,
+            Row::new(vec![Value::Int64(i), Value::text(&format!("{i:04}-{big}"))]),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        tx_c.create_table_with_unique_indexes(
+            kv_table("rejected_big"),
+            None,
+            Default::default(),
+            Vec::new(),
+            false,
+        ),
+        Err(Error::TransactionTooLarge { .. })
+    ));
+    tx_c.commit().unwrap().unwrap();
+    ec.close().unwrap();
+
+    let ec2 = Engine::open(vfs_c, cfg_c).unwrap();
+    let rtx_c = ec2.begin_read_only();
+    let tid_c2 = rtx_c.table("big_tbl").unwrap();
+    assert_eq!(rtx_c.scan(tid_c2).unwrap().len(), 400);
+    assert!(rtx_c.table("rejected_big").is_err());
+    drop(rtx_c);
+
+    // Case D: `add_column` as the VERY FIRST DDL operation directly after spilling writes
+    // (must unspill before opening its internal savepoint).
+    let mut tx_d = ec2.begin();
+    for i in 10_000..10_020i64 {
+        tx_d.insert(
+            tid_c2,
+            Row::new(vec![Value::Int64(i), Value::text(&format!("{i:05}-{big}"))]),
+        )
+        .unwrap();
+    }
+    tx_d.add_column(
+        tid_c2,
+        ColumnDef {
+            name: "flag".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        Value::Int64(42),
+    )
+    .unwrap();
+    tx_d.commit().unwrap().unwrap();
+    let rtx_d = ec2.begin_read_only();
+    let rows_d = rtx_d.scan(tid_c2).unwrap();
+    assert_eq!(rows_d.len(), 420);
+    assert_eq!(
+        rtx_d
+            .get_by_pk(tid_c2, &[Value::Int64(10_000)])
+            .unwrap()
+            .unwrap()
+            .1
+            .values()[2],
+        Value::Int64(42)
+    );
+}
+
+#[test]
+fn chunked_commit_cancelled_only_table_with_derived_index_does_not_deadlock() {
+    let vfs = Arc::new(SimVfs::new(8307));
+    let cfg = spill_config(4 * 1024, 64 * 1024, 128 * 1024);
+    let e = Engine::create(vfs, cfg).unwrap();
+
+    let (t_live, _) = e.create_table(kv_table("live_tbl")).unwrap();
+    let (t_cancelled, _) = e
+        .create_table(TableDefInput {
+            name: "cancelled_tbl".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "pad".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (_bm_idx, _) = e
+        .create_index("cancelled_cat_bm", t_cancelled, ColumnId::new(1))
+        .unwrap();
+
+    let pad = "c".repeat(200);
+    let mut tx = e.begin();
+    // Spill inserts on `t_cancelled`, then delete every own insert on `t_cancelled` so it has
+    // only `WriteOp::Cancelled`, while writing live rows to `t_live`.
+    let mut cancelled_rids = Vec::new();
+    for i in 0..40i64 {
+        cancelled_rids.push(
+            tx.insert(
+                t_cancelled,
+                Row::new(vec![Value::Int64(i), Value::text("a"), Value::text(&pad)]),
+            )
+            .unwrap(),
+        );
+    }
+    for rid in cancelled_rids {
+        tx.delete(t_cancelled, rid).unwrap();
+    }
+    for i in 0..40i64 {
+        tx.insert(
+            t_live,
+            Row::new(vec![Value::Int64(i), Value::text(&format!("{i}-{pad}"))]),
+        )
+        .unwrap();
+    }
+    // Must complete cleanly without hanging in `publish_chunked_unlocked`.
+    tx.commit().unwrap().unwrap();
+    let rtx = e.begin_read_only();
+    assert_eq!(rtx.scan(t_live).unwrap().len(), 40);
+    assert_eq!(rtx.scan(t_cancelled).unwrap().len(), 0);
+}

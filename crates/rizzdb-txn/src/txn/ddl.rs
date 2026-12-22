@@ -128,9 +128,9 @@ impl<'e> Txn<'e> {
         self.staged_ddl.as_ref().is_some_and(|s| !s.ops.is_empty())
     }
 
-    /// Whether this transaction has any buffered DML writes or staged DDL operations.
+    /// Whether this transaction has any buffered or spilled DML writes or staged DDL operations.
     pub fn has_changes(&self) -> bool {
-        !self.writes.is_empty() || self.has_staged_ddl()
+        self.has_any_writes() || self.has_staged_ddl()
     }
 
     /// Whether `index` was staged inside this transaction (virtual `IndexId` not yet published to
@@ -151,7 +151,32 @@ impl<'e> Txn<'e> {
             .copied()
     }
 
-    fn ensure_staged_ddl(&mut self) -> &mut StagedCatalog {
+    /// Ensures any spilled DML writes are either materialized back into `self.writes`/`self.own_keys`
+    /// (when no savepoints are active and the total size fits in `MAX_RECORD`) or rejected with
+    /// `Error::TransactionTooLarge` before inspecting `self.writes` or staging DDL (`ADR-0060`,
+    /// `ADR-0081`). Never silently drops spilled rows.
+    fn prepare_for_staged_ddl(&mut self) -> Result<()> {
+        let Some(spilled) = self.spilled.as_ref() else {
+            return Ok(());
+        };
+        let max_bytes = rizzdb_log::wal::MAX_RECORD;
+        if !self.savepoints.is_empty() || self.total_write_bytes > max_bytes as u64 {
+            return Err(Error::TransactionTooLarge {
+                size: usize::try_from(self.total_write_bytes).unwrap_or(usize::MAX),
+            });
+        }
+        let materialized_bytes =
+            spilled.materialize_into(&mut self.writes, &mut self.own_keys, max_bytes)?;
+        self.writes_bytes = materialized_bytes;
+        self.total_write_bytes = materialized_bytes as u64;
+        self.write_mem_guard
+            .resize_tracked(materialized_bytes as u64);
+        self.spilled = None;
+        Ok(())
+    }
+
+    fn ensure_staged_ddl(&mut self) -> Result<&mut StagedCatalog> {
+        self.prepare_for_staged_ddl()?;
         if self.staged_ddl.is_none() {
             let base_version = self.snapshot.catalog_version;
             let mut overlay = (*self.catalog).clone();
@@ -208,7 +233,7 @@ impl<'e> Txn<'e> {
                 )),
             }));
         }
-        self.staged_ddl.as_deref_mut().expect("initialized above")
+        Ok(self.staged_ddl.as_deref_mut().expect("initialized above"))
     }
 
     fn check_staged_ddl_op_limit(&self) -> Result<()> {
@@ -540,7 +565,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -599,6 +624,7 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<IndexId>> {
         self.writable()?;
         self.enter()?;
+        self.prepare_for_staged_ddl()?;
         let (table_def, idx_def, is_created_in_txn) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
@@ -868,7 +894,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
 
@@ -999,7 +1025,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1023,6 +1049,9 @@ impl<'e> Txn<'e> {
     /// Any uncommitted writes buffered for `table` in this transaction are discarded with undo
     /// entries so `ROLLBACK TO SAVEPOINT` restores them completely.
     pub fn drop_table(&mut self, table: TableId) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.drop_table_inner(table) {
             Ok(()) => {
@@ -1108,7 +1137,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1176,7 +1205,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1215,7 +1244,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1261,7 +1290,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1372,7 +1401,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1419,7 +1448,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1453,7 +1482,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1498,7 +1527,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1554,6 +1583,9 @@ impl<'e> Txn<'e> {
     /// live columns, preserved constraints/defaults/self-FKs, and recreated non-failed indexes.
     /// Returns the replacement [`TableId`].
     pub fn truncate_table(&mut self, table: TableId) -> Result<TableId> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.truncate_table_inner(table) {
             Ok(new_id) => {
@@ -1833,7 +1865,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -1921,17 +1953,7 @@ impl<'e> Txn<'e> {
         column: ColumnDef,
         default: Value,
     ) -> Result<ColumnId> {
-        let sp = self.savepoint();
-        match self.add_column_inner(table, column, default, None) {
-            Ok(cid) => {
-                self.release_savepoint(sp);
-                Ok(cid)
-            }
-            Err(e) => {
-                self.rollback_to(sp);
-                Err(e)
-            }
-        }
+        self.add_column_with_bound(table, column, default, None)
     }
 
     /// Stages `ALTER TABLE ADD COLUMN` with an optional persisted [`rizzdb_core::ColumnTypeBound`]
@@ -1943,6 +1965,9 @@ impl<'e> Txn<'e> {
         default: Value,
         type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<ColumnId> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.add_column_inner(table, column, default, type_bound) {
             Ok(cid) => {
@@ -2096,6 +2121,9 @@ impl<'e> Txn<'e> {
     /// buffered uncommitted writes on `table` so dropped slots hold `Value::Null` and are removed
     /// from `Patch` slot lists (with undo entries for savepoint rollback).
     pub fn drop_column(&mut self, table: TableId, column: ColumnId) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.drop_column_inner(table, column) {
             Ok(()) => {
@@ -2266,7 +2294,7 @@ impl<'e> Txn<'e> {
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
-        let _ = self.ensure_staged_ddl();
+        let _ = self.ensure_staged_ddl()?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
         let next_ver = s.version.next();
@@ -2291,6 +2319,14 @@ impl<'e> Txn<'e> {
         }
         if let Err(e) = self.enter() {
             return (Err(e), None);
+        }
+        if self.spilled.is_some() {
+            return (
+                Err(Error::TransactionTooLarge {
+                    size: usize::try_from(self.total_write_bytes).unwrap_or(usize::MAX),
+                }),
+                None,
+            );
         }
         if let Err(e) = self.finish_staged_blobs() {
             return (Err(e), None);
@@ -2342,11 +2378,20 @@ impl<'e> Txn<'e> {
         };
 
         // Prune conflicts and verify transaction liveness inside the drained section.
-        let base_batch = engine.config.test_conflict_prune_batch();
+        let (taken_len, freed_len) = dml_prep
+            .as_ref()
+            .map_or((0, 0), |p| (p.tuples.taken.len(), p.tuples.freed.len()));
+        let recorded = crate::conflict::ConflictTable::entries_of(
+            self.writes.len(),
+            taken_len,
+            freed_len,
+            self.key_refs.len(),
+        );
+        let budget = super::commit::pressure_scaled_prune_budget(engine, recorded);
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
-            crate::conflict::ConflictTable::prune_budget(base_batch, self.writes.len()),
+            budget,
             || self.enter(),
         );
         engine
@@ -3309,9 +3354,9 @@ impl<'e> Txn<'e> {
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(self.writes.len());
+        let skip_tombstones = self.engine.config.test_skip_index_tombstones();
         for ((t, id), op) in &self.writes {
             let def = store.catalog.table_def(ver, *t)?;
-            let pk_delta = super::commit::pk_index_delta(def, *id, op, Some(&mut tuples));
             if !ordered.contains_key(t) {
                 ordered.insert(
                     *t,
@@ -3319,52 +3364,17 @@ impl<'e> Txn<'e> {
                 );
             }
             let ixs = &ordered[t];
-            if ixs.is_empty() {
-                deltas.push(pk_delta.into_iter().collect());
-                continue;
-            }
-            // A non-indexed patch took the `skip_index` fast path (no pre-image recorded in
-            // `self.indexes`): emit zero secondary index deltas rather than synthesizing spurious adds.
-            if let WriteOp::Patch(_, changed, _, _) = op
-                && !self.indexes.has_old(*t, *id)
-                && ixs
-                    .iter()
-                    .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
-            {
-                deltas.push(pk_delta.into_iter().collect());
-                continue;
-            }
-            let after = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    Some(row)
-                }
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
-            };
-            let resolved_after = match after {
-                Some(row) if row.has_blobs() => {
-                    let ix_cols: Vec<ColumnId> = ixs
-                        .iter()
-                        .flat_map(|ix| ix.columns().iter().copied())
-                        .collect();
-                    Some(crate::blobs::resolve_row_slots(
-                        row,
-                        &ix_cols,
-                        self.engine.blob_reader.as_ref(),
-                    )?)
-                }
-                _ => None,
-            };
-            let mut row_deltas = self.indexes.deltas(
-                ixs,
-                def,
+            deltas.push(super::commit::row_ordered_index_deltas(
+                *t,
                 *id,
-                resolved_after.as_deref().or(after),
-                &mut tuples,
-            );
-            if let Some(d) = pk_delta {
-                row_deltas.insert(0, d);
-            }
-            deltas.push(row_deltas);
+                op,
+                def,
+                ixs,
+                &self.indexes,
+                Some(self.engine.blob_reader.as_ref()),
+                Some(&mut tuples),
+                skip_tombstones,
+            )?);
         }
         let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
             &self.writes,
