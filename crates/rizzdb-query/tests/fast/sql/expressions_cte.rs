@@ -3799,8 +3799,11 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
             "CREATE TABLE qe (id BIGINT PRIMARY KEY, a BIGINT DEFAULT 99, b TEXT DEFAULT 'def')",
         )
         .unwrap();
-        // Short INSERT pads omitted trailing columns with DEFAULTs / NULL.
-        execute_sql(&engine, "INSERT INTO qe VALUES (1), (2, 10)").unwrap();
+        // Short INSERT pads omitted trailing columns with DEFAULTs / NULL; ragged multi-row VALUES
+        // lists with mismatched tuple lengths are rejected like PostgreSQL (42601).
+        assert!(execute_sql(&engine, "INSERT INTO qe VALUES (1), (2, 10)").is_err());
+        execute_sql(&engine, "INSERT INTO qe VALUES (1)").unwrap();
+        execute_sql(&engine, "INSERT INTO qe VALUES (2, 10)").unwrap();
         execute_sql(&engine, "INSERT INTO qe VALUES (3, 10, 'x')").unwrap();
         // Explicit column list with mismatched arity still errors.
         assert!(execute_sql(&engine, "INSERT INTO qe (id, a) VALUES (4)").is_err());

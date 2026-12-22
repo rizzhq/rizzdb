@@ -3662,3 +3662,59 @@ fn pgwire_cross_width_param_pk_point_lookup_and_copy_validation() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_catalog_dependency_and_binder_sqlstates() {
+    let db = Database::in_memory().expect("db");
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".to_owned(),
+        ..ServerConfig::default()
+    };
+    let handle = Server::start(db, cfg).expect("start");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "postgres", None).expect("connect");
+
+    let run_expect_sqlstate = |client: &mut ExtClient, sql: &str, expected: &str| {
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        client.send_msg(b'Q', &q);
+        client.flush();
+        let (msgs, status) = client.read_until_ready();
+        assert_eq!(status, b'I', "expected idle after `{sql}`");
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body));
+        assert!(
+            err.as_deref().is_some_and(|e| e.starts_with(expected)),
+            "`{sql}` expected SQLSTATE {expected}, got {err:?}"
+        );
+    };
+
+    for setup in [
+        "CREATE TABLE dep_t (id SERIAL PRIMARY KEY, v INT)",
+        "CREATE VIEW dep_v AS SELECT id, v FROM dep_t",
+        "CREATE SCHEMA dep_s",
+        "CREATE TABLE dep_s.x (k INT PRIMARY KEY)",
+    ] {
+        let mut q = setup.as_bytes().to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "setup `{setup}` failed: {msgs:?}"
+        );
+    }
+
+    run_expect_sqlstate(&mut c, "DROP TABLE dep_t", "2BP01");
+    run_expect_sqlstate(&mut c, "ALTER TABLE dep_t DROP COLUMN v", "2BP01");
+    run_expect_sqlstate(&mut c, "DROP SEQUENCE dep_t_id_seq", "2BP01");
+    run_expect_sqlstate(&mut c, "DROP SCHEMA dep_s", "2BP01");
+    run_expect_sqlstate(&mut c, "ALTER TABLE dep_t ADD COLUMN s SERIAL", "0A000");
+    run_expect_sqlstate(&mut c, "VALUES (1), (2, 3)", "42601");
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

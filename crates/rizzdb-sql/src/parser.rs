@@ -313,10 +313,10 @@ pub struct ColRef {
 /// One item in a `SELECT` list.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SelectItem {
-    /// `*` (all columns from all tables in `FROM`/`JOIN`).
-    Wildcard,
-    /// `table.*` / `alias.*` (all columns from one named/aliased relation in `FROM`/`JOIN`).
-    QualifiedWildcard(String),
+    /// `*` (all columns from all tables in `FROM`/`JOIN`), with optional source byte span.
+    Wildcard(Option<(usize, usize)>),
+    /// `table.*` / `alias.*` (all columns from one named/aliased relation), with optional byte span.
+    QualifiedWildcard(String, Option<(usize, usize)>),
     /// `[table.]col [AS alias]`
     Column {
         /// Column reference.
@@ -1601,6 +1601,12 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            if let Some(first) = tuples.first() {
+                let expected = first.len();
+                if tuples.iter().any(|r| r.len() != expected) {
+                    return Err(self.err("VALUES lists must all be the same length"));
+                }
+            }
             let make_row_stmt = |row: Vec<SqlExpr>| SelectStmt {
                 ctes: Vec::new(),
                 recursive: false,
@@ -1783,18 +1789,21 @@ impl<'a> Parser<'a> {
 
     fn parse_select_item(&mut self) -> Result<SelectItem> {
         if self.consume_if(&Token::Star) {
-            return Ok(SelectItem::Wildcard);
+            let span = self.spans.get(self.pos.saturating_sub(1)).copied();
+            return Ok(SelectItem::Wildcard(span));
         }
         if matches!(self.peek(), Some(Token::Ident(_) | Token::QuotedIdent(_)))
             && self.peek_next() == Some(&Token::Dot)
             && self.tokens.get(self.pos + 2) == Some(&Token::Star)
         {
+            let start = self.spans.get(self.pos).map(|(s, _)| *s);
             let qual = self.parse_ident()?;
             self.pos += 2; // consume `.` and `*`
-            return Ok(SelectItem::QualifiedWildcard(qual));
+            let end = self.spans.get(self.pos.saturating_sub(1)).map(|(_, e)| *e);
+            return Ok(SelectItem::QualifiedWildcard(qual, start.zip(end)));
         }
         let expr = self.parse_expr()?;
-        let alias = self.parse_optional_alias()?;
+        let alias = self.parse_optional_column_alias()?;
         match &expr {
             SqlExpr::Column(col) => Ok(SelectItem::Column {
                 col: col.clone(),
@@ -1831,16 +1840,26 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_optional_alias(&mut self) -> Result<Option<String>> {
+    fn parse_optional_column_alias(&mut self) -> Result<Option<String>> {
         if self.eat_kw("AS") {
             return Ok(Some(self.parse_ident()?));
         }
-        if let Some(Token::Ident(s)) = self.peek()
-            && !is_clause_keyword(s)
-        {
+        match self.peek() {
+            Some(Token::QuotedIdent(_)) => Ok(Some(self.parse_ident()?)),
+            Some(Token::Ident(s)) if !is_reserved_column_alias(s) => Ok(Some(self.parse_ident()?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_optional_table_alias(&mut self) -> Result<Option<String>> {
+        if self.eat_kw("AS") {
             return Ok(Some(self.parse_ident()?));
         }
-        Ok(None)
+        match self.peek() {
+            Some(Token::QuotedIdent(_)) => Ok(Some(self.parse_ident()?)),
+            Some(Token::Ident(s)) if !is_reserved_table_alias(s) => Ok(Some(self.parse_ident()?)),
+            _ => Ok(None),
+        }
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
@@ -1848,7 +1867,7 @@ impl<'a> Parser<'a> {
         if self.consume_if(&Token::LParen) {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
-            let alias = self.parse_optional_alias()?;
+            let alias = self.parse_optional_table_alias()?;
             let mut column_aliases = Vec::new();
             if alias.is_some() && self.consume_if(&Token::LParen) {
                 loop {
@@ -1889,7 +1908,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let alias = self.parse_optional_alias()?;
+            let alias = self.parse_optional_table_alias()?;
             let mut column_aliases = Vec::new();
             if alias.is_some() && self.consume_if(&Token::LParen) {
                 loop {
@@ -1912,7 +1931,7 @@ impl<'a> Parser<'a> {
                 column_aliases,
             });
         }
-        let alias = self.parse_optional_alias()?;
+        let alias = self.parse_optional_table_alias()?;
         Ok(TableRef {
             name,
             alias,
@@ -2698,8 +2717,17 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_table_name()?;
-            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            return Ok(Statement::Utility(Utility::DropTable { name, if_exists }));
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
+            return Ok(Statement::Utility(Utility::DropTable {
+                name,
+                if_exists,
+                cascade,
+            }));
         }
         if self.eat_kw("VIEW") {
             let if_exists = if self.eat_kw("IF") {
@@ -2925,6 +2953,18 @@ impl<'a> Parser<'a> {
         if self.eat_kw("ADD") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
+            if let Some(Token::Ident(s)) = self.peek()
+                && (s.eq_ignore_ascii_case("SERIAL")
+                    || s.eq_ignore_ascii_case("BIGSERIAL")
+                    || s.eq_ignore_ascii_case("SMALLSERIAL"))
+            {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "ALTER TABLE ADD COLUMN with {} is not supported; add an integer column with an explicit sequence instead",
+                        s.to_ascii_uppercase()
+                    ),
+                });
+            }
             let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
             let mut nullable = true;
             let mut default = Value::Null;
@@ -2934,6 +2974,12 @@ impl<'a> Parser<'a> {
                     nullable = false;
                 } else if self.eat_kw("NULL") {
                     nullable = true;
+                } else if self.eat_kw("GENERATED") {
+                    return Err(Error::Unsupported {
+                        message:
+                            "ALTER TABLE ADD COLUMN ... GENERATED AS IDENTITY is not supported"
+                                .to_owned(),
+                    });
                 } else if self.eat_kw("DEFAULT") {
                     default = if let Some(dec) = self.try_take_decimal_text() {
                         match data_type.parse_decimal_literal(&dec)? {
@@ -2963,9 +3009,15 @@ impl<'a> Parser<'a> {
         if self.eat_kw("DROP") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
             return Ok(Statement::Utility(Utility::AlterTable {
                 table,
-                op: AlterTableOp::DropColumn { name },
+                op: AlterTableOp::DropColumn { name, cascade },
             }));
         }
         if self.eat_kw("RENAME") {
@@ -2994,10 +3046,16 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("CONTINUE") {
             self.expect_kw("IDENTITY")?;
         }
-        let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+        let cascade = if self.eat_kw("CASCADE") {
+            true
+        } else {
+            let _ = self.eat_kw("RESTRICT");
+            false
+        };
         Ok(Statement::Utility(Utility::Truncate {
             table,
             restart_identity,
+            cascade,
         }))
     }
 
@@ -3299,6 +3357,8 @@ impl<'a> Parser<'a> {
             ) => true,
             Some(Token::Ident(s)) => {
                 s.eq_ignore_ascii_case("IS")
+                    || s.eq_ignore_ascii_case("ISNULL")
+                    || s.eq_ignore_ascii_case("NOTNULL")
                     || s.eq_ignore_ascii_case("NOT")
                     || s.eq_ignore_ascii_case("BETWEEN")
                     || s.eq_ignore_ascii_case("IN")
@@ -3317,6 +3377,16 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_cmp_tail(&mut self, lhs: SqlExpr) -> Result<SqlExpr> {
         let lhs_h = self.last_height;
+        if self.eat_kw("ISNULL") {
+            self.bump_nodes(1)?;
+            self.check_height(lhs_h + 1)?;
+            return Ok(SqlExpr::IsNull(Box::new(lhs)));
+        }
+        if self.eat_kw("NOTNULL") {
+            self.bump_nodes(1)?;
+            self.check_height(lhs_h + 2)?;
+            return Ok(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(lhs)))));
+        }
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
@@ -5180,7 +5250,7 @@ fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
         ctes: Vec::new(),
         recursive: false,
         distinct: false,
-        items: vec![SelectItem::Wildcard],
+        items: vec![SelectItem::Wildcard(None)],
         from: Some(TableRef {
             name: "__set_branch".to_owned(),
             alias: Some("__set_branch".to_owned()),
@@ -5204,55 +5274,210 @@ fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
     }
 }
 
-fn is_clause_keyword(s: &str) -> bool {
-    [
-        "FROM",
-        "WHERE",
-        "GROUP",
-        "HAVING",
-        "WINDOW",
-        "ORDER",
-        "LIMIT",
-        "OFFSET",
-        "DISTINCT",
-        "JOIN",
-        "NATURAL",
-        "INNER",
-        "LEFT",
-        "RIGHT",
-        "FULL",
-        "OUTER",
-        "CROSS",
-        "SEMI",
-        "ANTI",
-        "ON",
+/// Keywords that cannot be used as bare (unquoted, `AS`-less) table aliases (PG / `sqlparser-rs`,
+/// `ADR-0099`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
+/// (`JOIN (...) USING (id)`), `FETCH`, `INTO`, `LATERAL`, `TABLESAMPLE`, `ISNULL`/`NOTNULL`, and
+/// core reserved keywords from being swallowed as table aliases.
+fn is_reserved_table_alias(s: &str) -> bool {
+    const RESERVED_FOR_TABLE_ALIAS: &[&str] = &[
+        "ALL",
+        "ANALYSE",
+        "ANALYZE",
         "AND",
-        "OR",
-        "ASC",
-        "DESC",
+        "ANTI",
+        "ANY",
+        "ARRAY",
         "AS",
-        "SET",
-        "VALUES",
-        "IN",
-        "LIKE",
+        "ASC",
+        "ASYMMETRIC",
         "BETWEEN",
+        "BOTH",
         "CASE",
-        "WHEN",
-        "THEN",
+        "CAST",
+        "CHECK",
+        "COLLATE",
+        "CONFLICT",
+        "CONSTRAINT",
+        "CREATE",
+        "CROSS",
+        "DEFAULT",
+        "DEFERRABLE",
+        "DELETE",
+        "DESC",
+        "DISTINCT",
+        "DO",
+        "DROP",
         "ELSE",
         "END",
-        "WITH",
-        "EXISTS",
-        "RETURNING",
-        "COLLATE",
-        "OPERATOR",
-        "ILIKE",
-        "UNION",
-        "INTERSECT",
         "EXCEPT",
-    ]
-    .iter()
-    .any(|kw| s.eq_ignore_ascii_case(kw))
+        "EXISTS",
+        "FALSE",
+        "FETCH",
+        "FOR",
+        "FOREIGN",
+        "FROM",
+        "FULL",
+        "GRANT",
+        "GROUP",
+        "HAVING",
+        "ILIKE",
+        "IN",
+        "INITIALLY",
+        "INNER",
+        "INSERT",
+        "INTERSECT",
+        "INTO",
+        "IS",
+        "ISNULL",
+        "JOIN",
+        "LATERAL",
+        "LEADING",
+        "LEFT",
+        "LIKE",
+        "LIMIT",
+        "NATURAL",
+        "NOT",
+        "NOTNULL",
+        "NULL",
+        "OFFSET",
+        "ON",
+        "ONLY",
+        "OPERATOR",
+        "OR",
+        "ORDER",
+        "OUTER",
+        "OVER",
+        "PLACING",
+        "PRIMARY",
+        "REFERENCES",
+        "RETURNING",
+        "RIGHT",
+        "SELECT",
+        "SEMI",
+        "SET",
+        "SOME",
+        "SYMMETRIC",
+        "TABLE",
+        "TABLESAMPLE",
+        "THEN",
+        "TO",
+        "TRAILING",
+        "TRUE",
+        "UNION",
+        "UNIQUE",
+        "UPDATE",
+        "USING",
+        "VALUES",
+        "VARIADIC",
+        "WHEN",
+        "WHERE",
+        "WINDOW",
+        "WITH",
+    ];
+    RESERVED_FOR_TABLE_ALIAS
+        .iter()
+        .any(|kw| s.eq_ignore_ascii_case(kw))
+}
+
+/// Keywords that cannot be used as bare (unquoted, `AS`-less) column aliases (PG `AS_LABEL`,
+/// `ADR-0099`): permits common unquoted labels like `SELECT 1 key`, `SELECT 1 value`, `SELECT 1
+/// count`, while rejecting clause starters and operators (`FROM`, `WHERE`, `FOR`, `FETCH`,
+/// `ISNULL`, `NOTNULL`, `UNION`, `RETURNING`, `USING`, etc.).
+fn is_reserved_column_alias(s: &str) -> bool {
+    const RESERVED_FOR_COLUMN_ALIAS: &[&str] = &[
+        "ALL",
+        "ANALYSE",
+        "ANALYZE",
+        "AND",
+        "ANY",
+        "ARRAY",
+        "AS",
+        "ASC",
+        "ASYMMETRIC",
+        "BETWEEN",
+        "BOTH",
+        "CASE",
+        "CAST",
+        "CHECK",
+        "COLLATE",
+        "CONSTRAINT",
+        "CREATE",
+        "CROSS",
+        "DEFAULT",
+        "DEFERRABLE",
+        "DESC",
+        "DISTINCT",
+        "DO",
+        "ELSE",
+        "END",
+        "EXCEPT",
+        "EXISTS",
+        "FALSE",
+        "FETCH",
+        "FILTER",
+        "FOR",
+        "FOREIGN",
+        "FROM",
+        "FULL",
+        "GRANT",
+        "GROUP",
+        "HAVING",
+        "ILIKE",
+        "IN",
+        "INITIALLY",
+        "INNER",
+        "INTERSECT",
+        "INTO",
+        "IS",
+        "ISNULL",
+        "JOIN",
+        "LATERAL",
+        "LEADING",
+        "LEFT",
+        "LIKE",
+        "LIMIT",
+        "NATURAL",
+        "NOT",
+        "NOTNULL",
+        "NULL",
+        "OFFSET",
+        "ON",
+        "ONLY",
+        "OPERATOR",
+        "OR",
+        "ORDER",
+        "OUTER",
+        "OVER",
+        "PLACING",
+        "PRECISION",
+        "PRIMARY",
+        "REFERENCES",
+        "RETURNING",
+        "RIGHT",
+        "SELECT",
+        "SEMI",
+        "SET",
+        "SOME",
+        "SYMMETRIC",
+        "TABLE",
+        "THEN",
+        "TO",
+        "TRAILING",
+        "TRUE",
+        "UNION",
+        "UNIQUE",
+        "USING",
+        "VALUES",
+        "VARIADIC",
+        "WHEN",
+        "WHERE",
+        "WINDOW",
+        "WITH",
+        "WITHIN",
+    ];
+    RESERVED_FOR_COLUMN_ALIAS
+        .iter()
+        .any(|kw| s.eq_ignore_ascii_case(kw))
 }
 
 #[cfg(test)]

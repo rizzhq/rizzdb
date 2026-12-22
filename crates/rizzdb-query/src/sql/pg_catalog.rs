@@ -936,7 +936,16 @@ impl CatalogFnSnapshot {
             snap.rel_schemas
                 .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
             snap.seq_keys.insert(seq.name.to_ascii_lowercase());
-            if let Some((tbl, col)) = &seq.owned_by {
+            let resolved_owner = if let Some((tid, cid)) = seq.owned_by_id {
+                tables.iter().find(|t| t.id == tid).and_then(|t| {
+                    t.live_columns()
+                        .find(|(c, _)| *c == cid)
+                        .map(|(_, col)| (t.name.as_str(), col.name.as_str()))
+                })
+            } else {
+                seq.owned_by.as_ref().map(|(t, c)| (t.as_str(), c.as_str()))
+            };
+            if let Some((tbl, col)) = resolved_owner {
                 snap.serial_sequences.insert(
                     (tbl.to_ascii_lowercase(), col.to_ascii_lowercase()),
                     seq.name.clone(),
@@ -1421,10 +1430,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         let identity_code = sequences
                             .iter()
                             .find_map(|seq| {
-                                let (tbl, cname) = seq.owned_by.as_ref()?;
-                                (tbl.eq_ignore_ascii_case(&def.name)
-                                    && cname.eq_ignore_ascii_case(&col.name))
-                                .then_some(seq.identity?)
+                                seq.is_owned_by(def.id, cid, &def.name, &col.name)
+                                    .then_some(seq.identity?)
                             })
                             .map_or("", rizzdb_core::IdentityKind::pg_code);
                         let has_def = identity_code.is_empty()
@@ -1685,10 +1692,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let is_identity = sequences.iter().any(|seq| {
                             seq.identity.is_some()
-                                && seq.owned_by.as_ref().is_some_and(|(tbl, cname)| {
-                                    tbl.eq_ignore_ascii_case(&def.name)
-                                        && cname.eq_ignore_ascii_case(&col.name)
-                                })
+                                && seq.is_owned_by(def.id, cid, &def.name, &col.name)
                         });
                         if is_identity {
                             continue;
@@ -1856,10 +1860,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let is_identity = sequences.iter().any(|seq| {
                             seq.identity.is_some()
-                                && seq.owned_by.as_ref().is_some_and(|(tbl, cname)| {
-                                    tbl.eq_ignore_ascii_case(&def.name)
-                                        && cname.eq_ignore_ascii_case(&col.name)
-                                })
+                                && seq.is_owned_by(def.id, cid, &def.name, &col.name)
                         });
                         let col_default = if is_identity {
                             Value::Null

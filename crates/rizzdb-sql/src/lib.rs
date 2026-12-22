@@ -22,8 +22,8 @@ use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use bound::{
     BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundOnConflict, BoundQuery,
-    BoundStatement, BoundUpdate, Parsed, StatementKind, bind, check_final_types, parse,
-    parse_with_token_limit,
+    BoundStatement, BoundUpdate, Parsed, StatementKind, bind, bind_view_definition,
+    check_final_types, parse, parse_with_token_limit,
 };
 pub use coercion::TypeCoercer;
 pub use decorrelate::{

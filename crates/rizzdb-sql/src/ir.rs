@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
-    BinaryTypeCoercer, CastTarget, DataType, Error, Result, TableDef, TableId, Value,
+    BinaryTypeCoercer, CastTarget, ColumnId, DataType, Error, Result, TableDef, TableId, Value,
+    ViewDep,
 };
 
 use crate::CatalogLookup;
@@ -195,9 +196,21 @@ pub struct ScopeEntry {
     /// Extra common-column bindings merged via `COALESCE` for unqualified and `*` references to a
     /// `NATURAL FULL JOIN` common column.
     pub coalesce_with: Vec<ColumnBinding>,
+    /// Base catalog `(TableId, ColumnId)` when this slot originates directly from a base table
+    /// (`ADR-0099`).
+    pub origin: Option<(TableId, ColumnId)>,
+    /// Base catalog origins of merged `NATURAL FULL JOIN` partner columns (`ADR-0099`).
+    pub coalesce_origins: Vec<(TableId, ColumnId)>,
 }
 
 impl ScopeEntry {
+    /// Iterates all base catalog `(TableId, ColumnId)` origins referenced by this entry.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = (TableId, ColumnId)> + '_ {
+        self.origin
+            .into_iter()
+            .chain(self.coalesce_origins.iter().copied())
+    }
+
     /// Builds the typed expression for this entry at lexical `depth` (`COALESCE` when merged by a
     /// `NATURAL FULL JOIN`, otherwise a direct column reference).
     #[must_use]
@@ -264,6 +277,8 @@ impl BindScope {
                 },
                 natural_shadow: false,
                 coalesce_with: Vec::new(),
+                origin: None,
+                coalesce_origins: Vec::new(),
             })
             .collect();
         let star_order = (0..entries.len()).collect();
@@ -280,7 +295,7 @@ impl BindScope {
         let entries: Vec<ScopeEntry> = def
             .live_columns()
             .enumerate()
-            .map(|(slot, (_, col))| ScopeEntry {
+            .map(|(slot, (cid, col))| ScopeEntry {
                 qualifier: Some(qualifier.clone()),
                 name: col.name.clone(),
                 binding: ColumnBinding {
@@ -291,6 +306,8 @@ impl BindScope {
                 },
                 natural_shadow: false,
                 coalesce_with: Vec::new(),
+                origin: Some((def.id, cid)),
+                coalesce_origins: Vec::new(),
             })
             .collect();
         let star_order = (0..entries.len()).collect();
@@ -453,7 +470,25 @@ impl BindScope {
         } else if kind == crate::JoinKind::Full && !item.natural_pairs.is_empty() {
             for &(l, r) in &item.natural_pairs {
                 let rb = self.entries[r].binding;
+                let r_origin = self.entries[r].origin;
                 self.entries[l].coalesce_with.push(rb);
+                if let Some(orig) = r_origin {
+                    self.entries[l].coalesce_origins.push(orig);
+                }
+            }
+        }
+    }
+
+    /// Stamps base catalog `(TableId, ColumnId)` origins onto `slots` from `def`'s live columns.
+    pub(crate) fn stamp_origins(
+        &mut self,
+        slots: std::ops::Range<usize>,
+        table_id: TableId,
+        def: &TableDef,
+    ) {
+        for (slot, (cid, _)) in slots.zip(def.live_columns()) {
+            if let Some(entry) = self.entries.get_mut(slot) {
+                entry.origin = Some((table_id, cid));
             }
         }
     }
@@ -495,6 +530,8 @@ impl BindScope {
                 },
                 natural_shadow: shadow(i),
                 coalesce_with: Vec::new(),
+                origin: None,
+                coalesce_origins: Vec::new(),
             });
         }
         Ok(start..self.entries.len())
@@ -1607,6 +1644,12 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     view_stack: Vec<String>,
     window_defs: HashMap<String, SqlWindowSpec>,
     in_window: bool,
+    /// When enabled for `CREATE VIEW` (`ADR-0099`), collects direct catalog dependencies of the
+    /// view definition (entries inside nested views are excluded via `view_stack.is_empty()`).
+    dep_sink: Option<Vec<ViewDep>>,
+    /// When enabled for `CREATE VIEW` (`ADR-0099`), collects `(start, end, expanded_sql)` byte
+    /// spans replacing `*` / `qual.*` with explicit qualified column references.
+    star_expansions: Option<Vec<(usize, usize, String)>>,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -1623,6 +1666,57 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             view_stack: Vec::new(),
             window_defs: HashMap::new(),
             in_window: false,
+            dep_sink: None,
+            star_expansions: None,
+        }
+    }
+
+    /// Enables capturing direct [`ViewDep`]s and wildcard expansions for `CREATE VIEW`
+    /// (`ADR-0099`).
+    pub(crate) fn enable_view_capture(&mut self) {
+        self.dep_sink = Some(Vec::new());
+        self.star_expansions = Some(Vec::new());
+    }
+
+    /// Consumes captured `(deps, star_expansions)` after binding a view definition.
+    pub(crate) fn take_view_capture(&mut self) -> (Vec<ViewDep>, Vec<(usize, usize, String)>) {
+        (
+            self.dep_sink.take().unwrap_or_default(),
+            self.star_expansions.take().unwrap_or_default(),
+        )
+    }
+
+    fn capturing_view(&self) -> bool {
+        self.dep_sink.is_some() && self.view_stack.is_empty()
+    }
+
+    fn record_dep(&mut self, dep: ViewDep) {
+        if self.view_stack.is_empty()
+            && let Some(sink) = &mut self.dep_sink
+            && !sink.contains(&dep)
+        {
+            sink.push(dep);
+        }
+    }
+
+    fn record_origins(&mut self, origins: impl IntoIterator<Item = (TableId, ColumnId)>) {
+        if !self.capturing_view() {
+            return;
+        }
+        for (table_id, column_id) in origins {
+            self.record_dep(ViewDep::Table {
+                table_id,
+                column_id: Some(column_id),
+            });
+        }
+    }
+
+    fn record_star_expansion(&mut self, span: Option<(usize, usize)>, expanded: String) {
+        if self.view_stack.is_empty()
+            && let Some((start, end)) = span
+            && let Some(exps) = &mut self.star_expansions
+        {
+            exps.push((start, end, expanded));
         }
     }
 
@@ -1728,21 +1822,34 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     /// Resolves `r` across the lexical scope stack (`depth == 0` is active scope, `depth > 0`
     /// walks outer scopes and records correlated references in `outer_ref_stack`).
     fn resolve_col(&mut self, r: &ColRef) -> Result<Option<ColumnBinding>> {
-        let stack_len = self.scope_stack.len();
+        let capture = self.capturing_view();
+        let mut matched: Option<(ColumnBinding, Vec<(TableId, ColumnId)>)> = None;
         for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
-            if let Some(mut binding) = scope.resolve_local(r)? {
+            if let Some(entry) = scope.resolve_local_entry(r)? {
+                let mut binding = entry.binding;
                 let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
                 binding.depth = depth;
-                if depth > 0
-                    && let Some(outer_refs) = self.outer_ref_stack.last_mut()
-                    && !outer_refs.contains(&binding)
-                {
-                    outer_refs.push(binding);
-                }
-                return Ok(Some(binding));
+                let origins = if capture {
+                    entry.origins().collect()
+                } else {
+                    Vec::new()
+                };
+                matched = Some((binding, origins));
+                break;
             }
         }
-        let _ = stack_len;
+        if let Some((binding, origins)) = matched {
+            if binding.depth > 0
+                && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                && !outer_refs.contains(&binding)
+            {
+                outer_refs.push(binding);
+            }
+            if !origins.is_empty() {
+                self.record_origins(origins);
+            }
+            return Ok(Some(binding));
+        }
         if self.mode == BindMode::Permissive {
             return Ok(None);
         }
@@ -1757,35 +1864,54 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     /// Like [`Self::resolve_col`], returning a `COALESCE` expression for unqualified references
     /// to common columns merged by a `NATURAL FULL JOIN`.
     fn resolve_col_expr(&mut self, r: &ColRef) -> Result<Option<TypedExpr>> {
+        let capture = self.capturing_view();
+        type ResolvedColMatch = (TypedExpr, Vec<ColumnBinding>, Vec<(TableId, ColumnId)>);
+        let mut matched: Option<ResolvedColMatch> = None;
         for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
             if let Some(entry) = scope.resolve_local_entry(r)? {
                 let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+                let origins = if capture {
+                    entry.origins().collect()
+                } else {
+                    Vec::new()
+                };
                 if r.table.is_none() && !entry.coalesce_with.is_empty() {
                     let expr = entry.to_expr(depth);
-                    if depth > 0
-                        && let Some(outer_refs) = self.outer_ref_stack.last_mut()
-                    {
-                        for mut b in std::iter::once(entry.binding)
+                    let outer = if depth > 0 {
+                        std::iter::once(entry.binding)
                             .chain(entry.coalesce_with.iter().copied())
-                        {
-                            b.depth = depth;
-                            if !outer_refs.contains(&b) {
-                                outer_refs.push(b);
-                            }
-                        }
-                    }
-                    return Ok(Some(expr));
+                            .map(|mut b| {
+                                b.depth = depth;
+                                b
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    matched = Some((expr, outer, origins));
+                } else {
+                    let mut binding = entry.binding;
+                    binding.depth = depth;
+                    let outer = if depth > 0 { vec![binding] } else { Vec::new() };
+                    matched = Some((TypedExpr::Column(binding), outer, origins));
                 }
-                let mut binding = entry.binding;
-                binding.depth = depth;
-                if depth > 0
-                    && let Some(outer_refs) = self.outer_ref_stack.last_mut()
-                    && !outer_refs.contains(&binding)
-                {
-                    outer_refs.push(binding);
-                }
-                return Ok(Some(TypedExpr::Column(binding)));
+                break;
             }
+        }
+        if let Some((expr, outer, origins)) = matched {
+            if !outer.is_empty()
+                && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+            {
+                for b in outer {
+                    if !outer_refs.contains(&b) {
+                        outer_refs.push(b);
+                    }
+                }
+            }
+            if !origins.is_empty() {
+                self.record_origins(origins);
+            }
+            return Ok(Some(expr));
         }
         if self.mode == BindMode::Permissive {
             return Ok(None);
@@ -1867,7 +1993,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             Some(tr) => {
                 let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
                 seen_quals.push(qual.clone());
-                let _ = scope.push_item(Some(qual), cols)?;
+                let slots = scope.push_item(Some(qual), cols)?;
+                if let BoundFrom::Table { table_id, def, .. } = &bf {
+                    scope.stamp_origins(slots, *table_id, def);
+                }
                 Some(bf)
             }
             None => None,
@@ -1890,6 +2019,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 seen_quals.push(qual.clone());
             }
             let joined = scope.push_join(Some(qual), cols, join.natural)?;
+            if let BoundFrom::Table { table_id, def, .. } = &right {
+                scope.stamp_origins(joined.slots.clone(), *table_id, def);
+            }
+            if join.natural && self.capturing_view() {
+                let nat_origins: Vec<(TableId, ColumnId)> = joined
+                    .natural_pairs
+                    .iter()
+                    .flat_map(|&(l, r)| {
+                        scope.entries[l].origins().chain(scope.entries[r].origins())
+                    })
+                    .collect();
+                self.record_origins(nat_origins);
+            }
             let bound_on = match &join.on {
                 Some(on_expr) => {
                     if let Some(top) = self.scope_stack.last_mut() {
@@ -2142,54 +2284,98 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let mut projections = Vec::new();
         for item in &select.items {
             match item {
-                SelectItem::Wildcard => {
+                SelectItem::Wildcard(span) => {
                     if select.from.is_none() && self.mode == BindMode::Strict {
                         if let Some(prev) = saved_windows {
                             self.window_defs = prev;
                         }
                         return Err(invalid("SELECT * with no tables specified is not valid"));
                     }
-                    let Some(scope) = self.scope_stack.last() else {
-                        continue;
-                    };
-                    for entry in scope.star() {
-                        if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
+                    let capture = self.capturing_view();
+                    let mut star_origins = Vec::new();
+                    let mut star_sql = Vec::new();
+                    let mut star_expandable = span.is_some();
+                    {
+                        let Some(scope) = self.scope_stack.last() else {
+                            continue;
+                        };
+                        for entry in scope.star() {
+                            if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                                if let Some(prev) = saved_windows {
+                                    self.window_defs = prev;
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
+                            if capture {
+                                star_origins.extend(entry.origins());
+                                if star_expandable {
+                                    if let Some(rendered) = format_expanded_entry(scope, entry) {
+                                        star_sql.push(rendered);
+                                    } else {
+                                        star_expandable = false;
+                                    }
+                                }
+                            }
+                            projections.push(BoundProjection {
+                                name: entry.name.clone(),
+                                expr: entry.to_expr(0),
+                                data_type: entry.binding.data_type,
+                            });
                         }
-                        projections.push(BoundProjection {
-                            name: entry.name.clone(),
-                            expr: entry.to_expr(0),
-                            data_type: entry.binding.data_type,
-                        });
+                    }
+                    if !star_origins.is_empty() {
+                        self.record_origins(star_origins);
+                    }
+                    if star_expandable && !star_sql.is_empty() {
+                        self.record_star_expansion(*span, star_sql.join(", "));
                     }
                 }
-                SelectItem::QualifiedWildcard(qual) => {
+                SelectItem::QualifiedWildcard(qual, span) => {
                     let mut matched = false;
-                    let Some(scope) = self.scope_stack.last() else {
-                        continue;
-                    };
-                    for entry in scope.qualified_star(qual) {
-                        matched = true;
-                        if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
+                    let capture = self.capturing_view();
+                    let mut star_origins = Vec::new();
+                    let mut star_sql = Vec::new();
+                    let mut star_expandable = span.is_some();
+                    {
+                        let Some(scope) = self.scope_stack.last() else {
+                            continue;
+                        };
+                        for entry in scope.qualified_star(qual) {
+                            matched = true;
+                            if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                                if let Some(prev) = saved_windows {
+                                    self.window_defs = prev;
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
+                            if capture {
+                                star_origins.extend(entry.origins());
+                                if star_expandable {
+                                    if entry_ref_is_unambiguous(scope, entry) {
+                                        star_sql.push(format_qualified_entry(entry));
+                                    } else {
+                                        star_expandable = false;
+                                    }
+                                }
+                            }
+                            projections.push(BoundProjection {
+                                name: entry.name.clone(),
+                                expr: TypedExpr::Column(entry.binding),
+                                data_type: entry.binding.data_type,
+                            });
                         }
-                        projections.push(BoundProjection {
-                            name: entry.name.clone(),
-                            expr: TypedExpr::Column(entry.binding),
-                            data_type: entry.binding.data_type,
-                        });
                     }
                     if !matched && self.mode == BindMode::Strict {
                         if let Some(prev) = saved_windows {
                             self.window_defs = prev;
                         }
                         return Err(Error::UnknownTableName { name: qual.clone() });
+                    }
+                    if !star_origins.is_empty() {
+                        self.record_origins(star_origins);
+                    }
+                    if star_expandable && !star_sql.is_empty() {
+                        self.record_star_expansion(*span, star_sql.join(", "));
                     }
                 }
                 SelectItem::Column { col, alias } => {
@@ -2457,6 +2643,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             for (op, all, branch) in &select.unions {
                 match self.bind_select(branch, params) {
                     Ok(bound_branch) => {
+                        if bound_branch.output_schema.len() != projections.len() {
+                            let op_name = match op {
+                                SetOp::Union => "UNION",
+                                SetOp::Intersect => "INTERSECT",
+                                SetOp::Except => "EXCEPT",
+                            };
+                            branch_res = Err(invalid(format!(
+                                "each {op_name} query must have the same number of columns (left has {}, right has {})",
+                                projections.len(),
+                                bound_branch.output_schema.len()
+                            )));
+                            break;
+                        }
                         unions.push(BoundUnionBranch {
                             op: *op,
                             all: *all,
@@ -2646,10 +2845,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             locking,
             output_schema,
             outer_refs,
-            wildcard: select
-                .items
-                .iter()
-                .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))),
+            wildcard: select.items.iter().any(|it| {
+                matches!(
+                    it,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                )
+            }),
         }))
     }
 
@@ -2711,6 +2912,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         match self.catalog.table_id(&tr.name) {
             Ok(tid) => {
                 let def = self.catalog.table_def(tid)?;
+                self.record_dep(ViewDep::Table {
+                    table_id: tid,
+                    column_id: None,
+                });
                 let mut cols: Vec<(String, DataType)> = def
                     .live_columns()
                     .map(|(_, c)| (c.name.clone(), c.data_type))
@@ -2739,6 +2944,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if self.view_stack.len() >= 16 {
                     return Err(invalid("view nesting depth limit exceeded"));
                 }
+                self.record_dep(ViewDep::View {
+                    name: view.name.clone(),
+                });
                 let view_stmt = crate::parser::parse_select_only(&view.sql)?;
                 // Views bind in an isolated lexical scope: outer CTEs and outer query
                 // columns must never leak into a persisted view definition.
@@ -2993,7 +3201,18 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     propagate_binary_param_types(op, &mut bw, params);
                     coerce_untyped_cmp_pair(op, &mut bw)?;
                 }
-                None => param_as(&mut bw, DataType::Bool, params),
+                None => {
+                    param_as(&mut bw, DataType::Bool, params);
+                    if self.mode == BindMode::Strict
+                        && let ExprType::Known(dt) = bw.expr_type()
+                        && dt != DataType::Bool
+                    {
+                        return Err(invalid(format!(
+                            "CASE WHEN condition must be boolean, found {:?}",
+                            Some(dt)
+                        )));
+                    }
+                }
             }
             let bt = self.bind_expr_inner(t, params)?;
             bound_branches.push((bw, bt));
@@ -3043,6 +3262,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             .collect::<Result<_>>()?;
         infer_func_params(name, &mut bound_args, params);
         coerce_untyped_func_cmp_literals(name, &mut bound_args)?;
+        if matches!(name, "NEXTVAL" | "CURRVAL" | "SETVAL")
+            && self.capturing_view()
+            && let Some(seq_name) = extract_sequence_arg_name(bound_args.first())
+        {
+            self.record_dep(ViewDep::Sequence { name: seq_name });
+        }
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
             check_branch_types(name, &bound_args)?;
         }
@@ -3668,6 +3893,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<TypedExpr> {
         let mut lhs = self.bind_expr_inner(expr, params)?;
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
         if let Some((_, sub_dt)) = bound_sub.output_schema.first() {
             if let TypedExpr::Param { index, ty } = &mut lhs {
                 set_param(params, *index, *sub_dt);
@@ -3692,6 +3923,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
         let ty = bound_sub
             .output_schema
             .first()
@@ -3709,6 +3946,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
         let ty = bound_sub
             .output_schema
             .first()
@@ -4483,8 +4726,8 @@ fn select_references_table(select: &SelectStmt, target: &str) -> bool {
     }
     if select.items.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => expr_references_table(expr, target),
-        SelectItem::Wildcard
-        | SelectItem::QualifiedWildcard(_)
+        SelectItem::Wildcard(_)
+        | SelectItem::QualifiedWildcard(_, _)
         | SelectItem::Column { .. }
         | SelectItem::Agg { .. } => false,
     }) {
@@ -4551,4 +4794,95 @@ fn expr_references_table(e: &SqlExpr, target: &str) -> bool {
             found
         }
     }
+}
+
+/// Extracts a literal sequence name from the first argument of `NEXTVAL`/`CURRVAL`/`SETVAL`
+/// (accepting both `'seq'` and `'seq'::regclass`).
+fn extract_sequence_arg_name(arg: Option<&TypedExpr>) -> Option<String> {
+    match arg? {
+        TypedExpr::Literal(Value::Text(s), _) => Some(s.to_string()),
+        TypedExpr::Func { name, args, .. } if name == "PG_REGCLASS" => {
+            extract_sequence_arg_name(args.first())
+        }
+        TypedExpr::Cast { expr, .. } => extract_sequence_arg_name(Some(expr)),
+        _ => None,
+    }
+}
+
+fn quote_sql_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn is_synthetic_qualifier(q: &str) -> bool {
+    q.is_empty() || q.starts_with("__derived_") || q.starts_with("__set_branch")
+}
+
+fn format_qualified_entry(entry: &ScopeEntry) -> String {
+    match entry
+        .qualifier
+        .as_deref()
+        .filter(|q| !is_synthetic_qualifier(q))
+    {
+        Some(q) => format!("{}.{}", quote_sql_ident(q), quote_sql_ident(&entry.name)),
+        None => quote_sql_ident(&entry.name),
+    }
+}
+
+/// Returns `true` when `entry` can be safely referenced by name in expanded view SQL without
+/// triggering ambiguity on re-bind (e.g., an unaliased derived table whose unqualified column
+/// collides with another column in scope, or duplicate column names inside a derived table).
+fn entry_ref_is_unambiguous(scope: &BindScope, entry: &ScopeEntry) -> bool {
+    let name_lower = entry.name.to_ascii_lowercase();
+    let qual = entry
+        .qualifier
+        .as_deref()
+        .filter(|q| !is_synthetic_qualifier(q));
+    match qual {
+        Some(q) => {
+            let q_lower = q.to_ascii_lowercase();
+            let count = scope
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.name.eq_ignore_ascii_case(&name_lower)
+                        && e.qualifier
+                            .as_deref()
+                            .is_some_and(|eq| eq.eq_ignore_ascii_case(&q_lower))
+                })
+                .count();
+            count == 1
+        }
+        None => {
+            let count = scope
+                .entries
+                .iter()
+                .filter(|e| e.name.eq_ignore_ascii_case(&name_lower))
+                .count();
+            count == 1
+        }
+    }
+}
+
+fn format_expanded_entry(scope: &BindScope, entry: &ScopeEntry) -> Option<String> {
+    if !entry_ref_is_unambiguous(scope, entry) {
+        return None;
+    }
+    if entry.coalesce_with.is_empty() {
+        return Some(format_qualified_entry(entry));
+    }
+    let mut parts = Vec::with_capacity(1 + entry.coalesce_with.len());
+    parts.push(format_qualified_entry(entry));
+    for b in &entry.coalesce_with {
+        if let Some(partner) = scope.entries.get(b.slot.0) {
+            if !entry_ref_is_unambiguous(scope, partner) {
+                return None;
+            }
+            parts.push(format_qualified_entry(partner));
+        }
+    }
+    Some(format!(
+        "COALESCE({}) AS {}",
+        parts.join(", "),
+        quote_sql_ident(&entry.name)
+    ))
 }

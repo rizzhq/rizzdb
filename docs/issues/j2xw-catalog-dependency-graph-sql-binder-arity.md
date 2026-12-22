@@ -1,11 +1,13 @@
 ---
 id: ISS-j2xw
 title: "Catalog dependency graph, SQL binder arity enforcement, and PG alias keyword grammar"
-status: planned
+status: done
 priority: P1
 milestone: MS-0042
 depends: []
 created: 2026-12-22
+adrs: [ADR-0099]
+closed: 2026-12-22
 ---
 
 # ISS-j2xw — Catalog dependency graph, SQL binder arity enforcement, and PG alias keyword grammar
@@ -61,3 +63,33 @@ Reproducers: [`SQL-setop-arity.sql`](../reviews/2026-12-21-claude/SQL-setop-arit
 When this closes: all reproducers pass, DDL dependency operations enforce `RESTRICT`/`CASCADE`
 consistently across tables, columns, views, sequences, and schemas, binder arity checks reject
 mismatched shapes even on 0-row queries, and bare table/column alias parsing matches PostgreSQL.
+
+## Outcome
+
+- **ID-based catalog dependency graph & `CREATE VIEW` wildcard expansion (`ADR-0099`, WAL/manifest
+  catalog format v11):**
+  - Added `Error::DependentObjectsStillExist` (`2BP01`), `ViewDep::{Table, View, Sequence}` on
+    `ViewDef.deps`, `SequenceDef.owned_by_id` + `is_owned_by`/`is_owned_by_table`, and
+    `SchemaChange::{DropForeignKeysReferencing, DropColumnDefault}` (keeping `evolution.defaults`
+    intact so pre-existing short rows retain backfill values) with v11 codec round-trip and v10
+    version-gate unit tests.
+  - Added `rizzdb_sql::bind_view_definition` with `ScopeEntry` column-origin tracking and
+    unambiguous `SELECT *` / `qual.*` byte-span expansion (omitting synthetic derived-table
+    qualifiers and skipping ambiguous duplicate-name derived splices).
+  - Replaced ad-hoc name re-parsing in DDL with two-phase `RESTRICT`/`CASCADE` graph checks across
+    `DROP TABLE`, `ALTER TABLE DROP COLUMN`, `ALTER TABLE RENAME COLUMN`, `DROP VIEW`,
+    `DROP SEQUENCE`, `DROP SCHEMA`, and `TRUNCATE ... CASCADE` (including owned-sequence views and
+    cross-table column `DEFAULT` references, plus canonicalized `public.`/quoted regclass lookup
+    via `parse_qualified_ident`, and `owned_by_id`-backed `pg_get_serial_sequence`).
+- **Bind-time arity, condition & grammar hardening:**
+  - Enforced bind-time arity across `UNION`/`INTERSECT`/`EXCEPT`, multi-row `VALUES` tuples,
+    `INSERT ... VALUES`/`SELECT`, `IN`/scalar/`ARRAY` subqueries, and strict boolean searched
+    `CASE WHEN`.
+  - Split alias keyword rules into `RESERVED_FOR_TABLE_ALIAS` and `RESERVED_FOR_COLUMN_ALIAS`,
+    enabled bare double-quoted column aliases, added postfix `ISNULL`/`NOTNULL`, clamped
+    `NumericOp::Mul` scale accumulation, and rejected `ALTER TABLE ADD COLUMN SERIAL/IDENTITY`
+    with `0A000`.
+- **Verification:** New `catalog_deps_and_binder_arity` suite (5/5 tests), v11 codec & WAL
+  version-gate tests, `pgwire_catalog_dependency_and_binder_sqlstates` (`2BP01`/`0A000`/`42601`),
+  independent review (all 7 findings resolved), and full `check-closeout.py --pre-push` green.
+

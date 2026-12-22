@@ -105,8 +105,8 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
 fn estimate_select_item_bytes(item: &SelectItem) -> usize {
     let base = std::mem::size_of::<SelectItem>();
     let extra = match item {
-        SelectItem::Wildcard => 0,
-        SelectItem::QualifiedWildcard(t) => estimate_str_bytes(t),
+        SelectItem::Wildcard(_) => 0,
+        SelectItem::QualifiedWildcard(t, _) => estimate_str_bytes(t),
         SelectItem::Column { col, alias } => col
             .table
             .as_deref()

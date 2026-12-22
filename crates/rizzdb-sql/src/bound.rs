@@ -444,6 +444,46 @@ pub fn bind(
     })))
 }
 
+/// Binds a view's `SELECT` SQL against `catalog`, expanding `*` and `qual.*` wildcards into
+/// explicit qualified column references and extracting direct ID-based [`rizzdb_core::ViewDep`]
+/// entries (`ADR-0099`).
+pub fn bind_view_definition(
+    sql: &str,
+    catalog: &impl CatalogLookup,
+) -> Result<(BoundSelect, String, Vec<rizzdb_core::ViewDep>)> {
+    let stmt = crate::parser::parse_select_only(sql)?;
+    let mut binder = crate::SqlBinder::new(catalog, BindMode::Strict);
+    binder.enable_view_capture();
+    let bound = binder.bind_select(&stmt, &mut [])?;
+    let mut bound = crate::TypeCoercer::coerce_select(bound);
+    finalize_select(&mut bound);
+    check_final_types(&bound)?;
+    let (deps, raw_expansions) = binder.take_view_capture();
+    // Deduplicate identical spans (e.g., recursive CTE re-binding after widening), keeping last.
+    let mut expansions: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, text) in raw_expansions {
+        if let Some(existing) = expansions
+            .iter_mut()
+            .find(|(s, e, _)| *s == start && *e == end)
+        {
+            existing.2 = text;
+        } else {
+            expansions.push((start, end, text));
+        }
+    }
+    // Splice right-to-left so earlier byte offsets stay valid.
+    expansions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut expanded_sql = sql.to_owned();
+    let mut last_start = usize::MAX;
+    for (start, end, replacement) in expansions {
+        if start <= end && end <= expanded_sql.len() && end <= last_start {
+            expanded_sql.replace_range(start..end, &replacement);
+            last_start = start;
+        }
+    }
+    Ok((bound, expanded_sql, deps))
+}
+
 /// `SELECT * FROM table [WHERE filter]`: the rows a `DELETE` or `UPDATE` of `table` targets.
 fn target_select(
     table: &str,
@@ -453,7 +493,7 @@ fn target_select(
         ctes: Vec::new(),
         recursive: false,
         distinct: false,
-        items: vec![crate::parser::SelectItem::Wildcard],
+        items: vec![crate::parser::SelectItem::Wildcard(None)],
         from: Some(crate::parser::TableRef {
             name: table.to_owned(),
             alias: None,
@@ -784,6 +824,14 @@ fn bind_insert(
     let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
         let source = match source {
             InsertSource::Values(rows) => {
+                if let Some(first) = rows.first() {
+                    let expected_len = first.len();
+                    if rows.iter().any(|r| r.len() != expected_len) {
+                        return Err(Error::InvalidQuery {
+                            message: "VALUES lists must all be the same length".to_owned(),
+                        });
+                    }
+                }
                 let mut out = Vec::with_capacity(rows.len());
                 for row in rows {
                     if row.len() > slots.len() || (columns.is_some() && row.len() != slots.len()) {
@@ -837,6 +885,23 @@ fn bind_insert(
             }
             InsertSource::Select(sel) => {
                 let mut bound = bind_and_coerce_select(catalog, sel, BindMode::Strict, params)?;
+                let got_cols = bound.output_schema.len();
+                if got_cols > slots.len() {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "INSERT has more expressions than target columns (expected {}, got {got_cols})",
+                            slots.len()
+                        ),
+                    });
+                }
+                if columns.is_some() && got_cols < slots.len() {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "INSERT has more target columns than expressions (expected {}, got {got_cols})",
+                            slots.len()
+                        ),
+                    });
+                }
                 finalize_select(&mut bound);
                 BoundInsertSource::Select(Box::new(bound))
             }

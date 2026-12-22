@@ -276,7 +276,7 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
     for item in items {
         let wildcard = matches!(
             item,
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
         );
         // Each wildcard adds the whole table: check the width before expanding it.
         let add = if wildcard { binder.ids.len() } else { 1 };
@@ -284,8 +284,8 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
             "RETURNING projection".into()
         })?;
         match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                if let SelectItem::QualifiedWildcard(qual) = item
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                if let SelectItem::QualifiedWildcard(qual, _) = item
                     && !table_qual_matches(qual, &def.name)
                 {
                     return Err(qualifier_mismatch(qual, &def.name, "", clause));

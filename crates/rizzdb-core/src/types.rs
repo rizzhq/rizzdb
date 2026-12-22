@@ -2663,7 +2663,11 @@ impl DataType {
         match op {
             NumericOp::Add | NumericOp::Sub | NumericOp::Rem => Some(common),
             NumericOp::Mul => {
-                let scale = s1.saturating_add(s2).min(MAX_DECIMAL_PRECISION);
+                // Keep exact `s1 + s2` through `MIN_DIV_SCALE` (16), then cap at
+                // `max(s1, s2, MIN_DIV_SCALE)` so chained divisions/multiplications like
+                // `(10.0/4)^3` or `numeric(38,20) * numeric(38,20)` keep integer headroom
+                // instead of collapsing to `Decimal(38, 38)` (ADR-0026, ADR-0099).
+                let scale = s1.saturating_add(s2).min(s1.max(s2).max(MIN_DIV_SCALE));
                 let precision = p1
                     .saturating_add(p2)
                     .clamp(scale.max(1), MAX_DECIMAL_PRECISION);

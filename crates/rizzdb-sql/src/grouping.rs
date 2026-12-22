@@ -71,7 +71,7 @@ pub(crate) fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Opt
         .ok_or_else(out_of_range)?;
     for item in &select.items {
         match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
                 return Err(invalid("SELECT * cannot be used with aggregates"));
             }
             _ if left > 0 => left -= 1,
@@ -189,7 +189,7 @@ pub(crate) fn resolve_having_aliases(
                         order_by: None,
                     },
                     SelectItem::Expr { expr, .. } => expr.clone(),
-                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return,
                 };
             }
             return;
