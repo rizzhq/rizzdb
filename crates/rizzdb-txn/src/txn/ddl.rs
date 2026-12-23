@@ -1420,11 +1420,7 @@ impl<'e> Txn<'e> {
                 .collect()
         };
         for (rid, key) in table_rows {
-            if self.remove_write(table, rid)?
-                && let Some(k) = &key
-            {
-                self.remove_own_key(table, k, rid)?;
-            }
+            self.remove_write_and_own_key(table, rid, key.as_ref())?;
             self.state
                 .indexes
                 .forget_with_undo(table, rid, !self.state.savepoints.is_empty());
@@ -2422,11 +2418,7 @@ impl<'e> Txn<'e> {
                     .collect()
             };
             for (rid, key) in table_rows {
-                if self.remove_write(old_tid, rid)?
-                    && let Some(k) = &key
-                {
-                    self.remove_own_key(old_tid, k, rid)?;
-                }
+                self.remove_write_and_own_key(old_tid, rid, key.as_ref())?;
                 self.state.indexes.forget_with_undo(
                     old_tid,
                     rid,

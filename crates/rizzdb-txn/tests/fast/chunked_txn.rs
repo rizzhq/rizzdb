@@ -1954,9 +1954,18 @@ fn spilled_write_and_own_key_read_faults_propagate_without_resurrection_or_panic
         "expected Io error when deleting spilled-only row under spill read fault, got {err2:?}"
     );
 
-    // Clear the injected read fault and roll back to savepoint: row 1 and row 2 must remain
-    // cleanly readable and deletable with zero corrupted own_keys state.
+    // Clear the injected read fault WITHOUT rolling back the savepoint first: both rows and
+    // their PK lookups must still be completely consistent (no overlay/own_keys desync).
     vfs.clear_faults();
+    assert!(
+        tx.get_by_pk(tid, &[Value::Int64(1)]).unwrap().is_some(),
+        "row 1 must remain intact in both overlay and own_keys after failed delete"
+    );
+    assert!(
+        tx.get_by_pk(tid, &[Value::Int64(2)]).unwrap().is_some(),
+        "row 2 must remain intact in both overlay and own_keys after failed delete"
+    );
+
     tx.rollback_to(sp);
     tx.delete(tid, rids[0].1).unwrap();
     tx.delete(tid, rids[1].1).unwrap();
