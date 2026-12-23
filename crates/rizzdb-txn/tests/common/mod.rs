@@ -276,6 +276,18 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         match (&rows, &streamed) {
             (Ok(a), Ok(b)) => assert_eq!(b, a, "the row stream equals the scan"),
             (a, b) if a == b => {} // the same error
+            (
+                Err(Error::Io {
+                    file: f1,
+                    message: m1,
+                    ..
+                }),
+                Err(Error::Io {
+                    file: f2,
+                    message: m2,
+                    ..
+                }),
+            ) if f1 == f2 && m1 == m2 => {} // same VFS fault via cached vs freshly opened handle
             _ => {
                 // A guarded read reports whether the pin is still live.
                 let live = !matches!(txn.table_def(table), Err(Error::SnapshotTooOld { .. }));

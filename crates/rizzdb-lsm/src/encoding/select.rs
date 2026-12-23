@@ -293,7 +293,7 @@ impl ValueChunk {
         fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         self.select_text_pred(r, TextPred::Like(filter), dict_pass, fused, kept, out)
     }
 
@@ -316,7 +316,7 @@ impl ValueChunk {
         fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         self.select_text_pred(r, TextPred::Range(range), None, fused, kept, out)
     }
 
@@ -329,7 +329,7 @@ impl ValueChunk {
         mut fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         assert!(
             r.start <= r.end && r.end <= self.puts,
             "slots {r:?} of {}",
@@ -360,7 +360,7 @@ impl ValueChunk {
             return Ok(0);
         }
 
-        let res: Result<(), String> = match &self.data {
+        let res: Result<(), rizzdb_core::DecodeError> = match &self.data {
             Data::DictText {
                 k,
                 fsst,
@@ -369,7 +369,7 @@ impl ValueChunk {
                 width,
                 codes,
                 ..
-            } => (|| {
+            } => (|| -> Result<(), String> {
                 let owned_pass;
                 let entry_pass: &[bool] = match dict_pass {
                     Some(p) => p,
@@ -489,8 +489,9 @@ impl ValueChunk {
                     }
                 }
                 Ok(())
-            })(),
-            Data::Plain { offsets, bytes } => (|| {
+            })()
+            .map_err(rizzdb_core::DecodeError::from),
+            Data::Plain { offsets, bytes } => (|| -> Result<(), String> {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let start_byte = offsets.get(b, p_start, "PLAIN offsets")?;
@@ -672,12 +673,13 @@ impl ValueChunk {
                     })?;
                 }
                 Ok(())
-            })(),
+            })()
+            .map_err(rizzdb_core::DecodeError::from),
             Data::Fsst {
                 table,
                 offsets,
                 bytes,
-            } => (|| {
+            } => (|| -> Result<(), String> {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let mut prev_off = offsets.get(b, p_start, "FSST offsets")?;
@@ -758,7 +760,8 @@ impl ValueChunk {
                     })?;
                 }
                 Ok(())
-            })(),
+            })()
+            .map_err(rizzdb_core::DecodeError::from),
             Data::BlobMixed { .. } => (|| {
                 let mut slot = r.start;
                 for _ in p_start..p_end {
@@ -767,7 +770,9 @@ impl ValueChunk {
                     }
                     let v = self.get(slot)?;
                     let Value::Text(s) = &v else {
-                        return Err("G12: expected Text in BlobMixed select_text".to_owned());
+                        return Err("G12: expected Text in BlobMixed select_text"
+                            .to_owned()
+                            .into());
                     };
                     if filter.matches_str(s) {
                         kept.push(slot - r.start);
@@ -803,7 +808,7 @@ impl ValueChunk {
         filter: &TextFilter,
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         self.select_text_pred_candidates(sel, TextPred::Like(filter), kept, out)
     }
 
@@ -821,7 +826,7 @@ impl ValueChunk {
         range: &ValueRange,
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         self.select_text_pred_candidates(sel, TextPred::Range(range), kept, out)
     }
 
@@ -831,7 +836,7 @@ impl ValueChunk {
         filter: TextPred<'_>,
         kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Text);
         if sel.is_empty() {
             return Ok(0);
@@ -960,9 +965,9 @@ impl ValueChunk {
                     evaluated += 1;
                     let v = self.get(i)?;
                     let Value::Text(s) = &v else {
-                        return Err(
-                            "G12: expected Text in BlobMixed select_text_candidates".to_owned()
-                        );
+                        return Err("G12: expected Text in BlobMixed select_text_candidates"
+                            .to_owned()
+                            .into());
                     };
                     if filter.matches_str(s) {
                         kept.push(x);
@@ -1000,7 +1005,9 @@ impl ValueChunk {
         out: &mut Column,
     ) -> Result<u64, String> {
         if !self.codes_into(dict, out) {
-            return self.select_text(r, filter, dict_pass, fused, kept, Some(out));
+            return self
+                .select_text(r, filter, dict_pass, fused, kept, Some(out))
+                .map_err(|e| e.to_string());
         }
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -1148,7 +1155,9 @@ impl ValueChunk {
         out: &mut Column,
     ) -> Result<u64, String> {
         if !self.codes_into(dict, out) {
-            return self.select_text_candidates(sel, filter, kept, Some(out));
+            return self
+                .select_text_candidates(sel, filter, kept, Some(out))
+                .map_err(|e| e.to_string());
         }
         if sel.is_empty() {
             return Ok(0);

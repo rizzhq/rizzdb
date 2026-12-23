@@ -1450,13 +1450,13 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
     assert_eq!(h.f.env.cache.stats().misses, misses);
 
-    // The room is a quarter of the cache (a multiple of 4 bytes: 16 shards): with room for
-    // one column but not both, the scan of one is kept and the scan of both is not. (A cache
-    // that small holds no chunk: only the choice of the read shows.)
-    assert!(k >= 8 && v >= 8, "{k} {v}");
-    let room = (k + v - 1) / 4 * 4;
+    // The room is a quarter of the block cache (which gets 3/8 of total `memory_budget` per
+    // ADR-0088 amendment, so `budget = room * 4 * 8 / 3 = room * 32 / 3` for `room % 12 == 0`):
+    // with room for one column but not both, the scan of one is kept and the scan of both is not.
+    assert!(k >= 12 && v >= 12, "{k} {v}");
+    let room = (k + v - 1) / 12 * 12;
     assert!(room >= k.max(v) && room < k + v);
-    let h = kept_table(room * 4 * 2);
+    let h = kept_table(room * 32 / 3);
     assert_eq!(h.f.env.cache.scan_chunk_room(), room);
     for (columns, bytes, kept) in [
         (&K[..], k, true),
@@ -1473,8 +1473,9 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
         );
     }
     // Exactly the room: kept.
-    let room = (k + v).div_ceil(4) * 4;
-    let h = kept_table(room * 4 * 2);
+    let room = (k + v).div_ceil(12) * 12;
+    let h = kept_table(room * 32 / 3);
+    assert_eq!(h.f.env.cache.scan_chunk_room(), room);
     let (_, s) = chunk_results(&h, &KV, &[]);
     assert_eq!(s.chunks_checked_structural, 0);
     // No columnar scan is kept where the cache says so (the tests of the scan's own checks).

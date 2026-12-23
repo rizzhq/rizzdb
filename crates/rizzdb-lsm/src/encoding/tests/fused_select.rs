@@ -70,7 +70,7 @@ fn a_block_of_codes_with_one_out_of_range_fails_as_the_values_do() {
     assert_eq!(
         c.decode_codes(0..400, &dict, &mut col, Some(&mut f))
             .unwrap_err(),
-        by_value
+        by_value.to_string()
     );
     assert!(!f.alive());
 }
@@ -90,6 +90,7 @@ fn a_failed_slice_abandons_the_fused_check() {
     assert!(
         c.decode_range(0..2, &mut col, Some(&mut f))
             .unwrap_err()
+            .to_string()
             .starts_with("G7")
     );
     assert!(!f.complete(&c) && !f.alive());
@@ -156,10 +157,12 @@ fn fold(
         };
         if select {
             let mut sel = Vec::new();
-            c.select(&everything, r.clone(), &mut sel, Some(&mut f))?;
+            c.select(&everything, r.clone(), &mut sel, Some(&mut f))
+                .map_err(|e| e.to_string())?;
             // NULL never matches: the selection is the slice's non-NULL slots.
             let mut part = Column::with_capacity(c.spec.data_type, r.len());
-            c.decode_range(r.clone(), &mut part, None)?;
+            c.decode_range(r.clone(), &mut part, None)
+                .map_err(|e| e.to_string())?;
             let want: Vec<u32> = r
                 .clone()
                 .filter(|j| part.validity()[j - r.start])
@@ -170,7 +173,8 @@ fn fold(
                 col.push(&part.get(j));
             }
         } else {
-            c.decode_range(r.clone(), &mut col, Some(&mut f))?;
+            c.decode_range(r.clone(), &mut col, Some(&mut f))
+                .map_err(|e| e.to_string())?;
         }
         at = r.end;
         slice += 1;
@@ -699,7 +703,9 @@ fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
         let mut kept = vec![usize::MAX];
         let got = c.select_i64(r.clone(), (lo, hi), Some(&mut fa), &mut kept, &mut out);
         let mut dec = Column::empty(t);
-        let expected = c.decode_range(r.clone(), &mut dec, Some(&mut fb));
+        let expected = c
+            .decode_range(r.clone(), &mut dec, Some(&mut fb))
+            .map_err(|e| e.to_string());
         assert_eq!(got, expected, "{r:?} {lo} {hi}");
         let ColumnVec::Int64(v) = dec.data() else {
             panic!("an I64 column")

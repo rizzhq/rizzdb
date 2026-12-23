@@ -830,7 +830,7 @@ impl LsmColumnScan {
                                         )
                                         .map_err(|r| {
                                             e.runs[e.run]
-                                                .corrupt_block(e.block.saturating_sub(1), r)
+                                                .decode_err_block(e.block.saturating_sub(1), r)
                                         })?
                                         .expect("a put of the row tree");
                                     self.stats.values_decoded += self.slots.len() as u64;
@@ -865,7 +865,7 @@ impl LsmColumnScan {
                                         )
                                         .map_err(
                                             |reason| {
-                                                e.runs[e.run].corrupt_block(
+                                                e.runs[e.run].decode_err_block(
                                                     e.block.saturating_sub(1),
                                                     reason,
                                                 )
@@ -995,7 +995,7 @@ impl LsmColumnScan {
                     chunk
                         .slot()
                         .gather(&[put], &mut col)
-                        .map_err(|r| self.corrupt_in(i, &r))?;
+                        .map_err(|r| r.into_error(|m| self.corrupt_in(i, &m)))?;
                     self.stats.values_decoded += 1;
                 }
             }
@@ -1098,7 +1098,7 @@ impl LsmColumnScan {
                             let p = put as usize;
                             self.stats.scan.filter_evaluations += vc
                                 .select(range, p..p + 1, &mut sel, None)
-                                .map_err(|r| self.corrupt_in(src, &r))?;
+                                .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
                         }
                     };
@@ -1119,7 +1119,7 @@ impl LsmColumnScan {
                             self.stats.values_decoded += 1;
                             self.stats.scan.filter_evaluations += vc
                                 .select_text_candidates(&[put], tf, &mut sel, None)
-                                .map_err(|r| self.corrupt_in(src, &r))?;
+                                .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
                         }
                     };
@@ -1147,7 +1147,7 @@ impl LsmColumnScan {
                                     &mut sel,
                                     None,
                                 )
-                                .map_err(|r| self.corrupt_in(src, &r))?;
+                                .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
                         }
                     };

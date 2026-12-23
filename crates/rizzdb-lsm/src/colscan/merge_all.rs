@@ -429,7 +429,7 @@ impl MergeAllScan {
                     // error naming the run and the block (`block` is already the next one).
                     let values = rows
                         .value_columns_with_blobs(*pos, slots, blobs.as_deref())
-                        .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
+                        .map_err(|r| runs[*run].decode_err_block(block.saturating_sub(1), r))?
                         .expect("a put of the row tree");
                     stats.values_decoded += slots.len() as u64;
                     stats.scan.values_boxed += slots.len() as u64;

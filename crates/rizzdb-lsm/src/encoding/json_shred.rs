@@ -82,7 +82,7 @@ impl ValueChunk {
         target: DataType,
         r: Range<usize>,
         out: &mut Column,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Json);
         assert_eq!(out.data_type(), target);
         if r.is_empty() {
@@ -180,7 +180,7 @@ impl ValueChunk {
         target: DataType,
         sel: &[u32],
         out: &mut Column,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Json);
         assert_eq!(out.data_type(), target);
         if sel.is_empty() {
@@ -284,7 +284,7 @@ impl ValueChunk {
         r: Range<usize>,
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         if r.is_empty() {
             return Ok(0);
         }
@@ -341,7 +341,7 @@ impl ValueChunk {
         sel: &[u32],
         kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         if sel.is_empty() || !self.json_subcolumn_may_match(path, target, range) {
             return Ok(0);
         }

@@ -1446,8 +1446,19 @@ mod slow {
         // contributes at most one trailing partial row group.
         let lsm = rizzdb_txn::LsmConfig::default();
         let [shallow_entries, deep_entries] = lsm.group_entries;
-        let [shallow_bytes, deep_bytes] = lsm.group_bytes;
-        let group_ratio = (deep_entries / shallow_entries).min(deep_bytes / shallow_bytes) as u64;
+        let [shallow_bytes, raw_deep_bytes] = lsm.group_bytes;
+        // `LsmAuthority::group_bounds` caps deep groups at a quarter of a block-cache shard
+        // (ADR-0034, ADR-0088).
+        let fits = match lsm.block_cache_bytes() {
+            0 => usize::MAX,
+            bytes => usize::try_from(bytes / 16 / 4)
+                .unwrap_or(usize::MAX)
+                .max(shallow_bytes),
+        };
+        let deep_bytes = raw_deep_bytes.min(fits).max(1);
+        let group_ratio = (deep_entries / shallow_entries)
+            .min(deep_bytes / shallow_bytes)
+            .max(1) as u64;
         let run_splits = compaction_bytes_written / lsm.run_target_bytes;
         let deep_levels = 6u64; // L1..=L6 (ADR-0014)
         let max_chunks_after = chunks_before.div_ceil(group_ratio) + run_splits + deep_levels;
@@ -1457,10 +1468,11 @@ mod slow {
              (bound {max_chunks_after}, ratio {group_ratio}, run_splits {run_splits}, \
              compaction_bytes_written {compaction_bytes_written})"
         );
-        // When 32 000 rows (~40 B raw) fit inside a single deep group (`65 536` entries, `2 MiB`)
-        // and a single target run (`8 MiB`), compaction produces exactly one group and one chunk.
-        if 32_000 <= deep_entries && compaction_bytes_written < deep_bytes as u64 && run_splits == 0
-        {
+        // `group_bytes` bounds uncompressed raw row bytes (~56 B/row for this schema, ~1.8 MiB
+        // total), not compressed `compaction_bytes_written`. Assert a single deep group only when
+        // the uncompressed input fits inside `deep_bytes`.
+        let raw_bytes_est = 32_000usize * 56;
+        if 32_000 <= deep_entries && raw_bytes_est <= deep_bytes && run_splits == 0 {
             assert_eq!(chunks_after, 1, "{storage:?}");
         }
         assert!(db.compact_table("missing").is_err());

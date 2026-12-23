@@ -831,6 +831,10 @@ impl RunHandle {
         }
     }
 
+    pub(super) fn decode_err_at(&self, offset: u64, err: rizzdb_core::DecodeError) -> Error {
+        err.into_error(|reason| self.corrupt_at(offset, reason))
+    }
+
     /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
     /// returns that cluster's group index range `first..end`.
     ///

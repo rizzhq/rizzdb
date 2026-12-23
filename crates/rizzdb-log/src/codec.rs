@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rizzdb_core::{
     BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, CatalogVersion, CheckConstraint, Column,
-    ColumnDef, ColumnId, ColumnTypeBound, DataType, Date, Decimal, F32, F64, IndexDef, IndexId,
-    IndexKind, Json, MAX_KEY_COLUMNS, MAX_VALUE_BYTES, Physical, Row, RowId, SchemaChange,
+    ColumnDef, ColumnId, ColumnTypeBound, DataType, Date, Decimal, DecodeError, F32, F64, IndexDef,
+    IndexId, IndexKind, Json, MAX_KEY_COLUMNS, MAX_VALUE_BYTES, Physical, Row, RowId, SchemaChange,
     TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp, TimestampMicros,
     TxnId, Value, ValueRange,
 };
@@ -503,20 +503,20 @@ pub fn get_blob_ref(r: &mut Reader<'_>) -> DecodeResult<BlobRef> {
 pub fn get_value_or_blob(
     r: &mut Reader<'_>,
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<Value> {
+) -> std::result::Result<Value, DecodeError> {
     if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
         r.pos += 1;
         let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
         let bref = get_blob_ref(r)?;
         let reader = blobs.ok_or_else(|| {
-            format!(
+            DecodeError::Corrupt(format!(
                 "out-of-row blob ref (file {}, offset {}) encountered without a BlobReader",
                 bref.file_id, bref.offset
-            )
+            ))
         })?;
-        return reader.read_blob(kind, bref).map_err(|e| e.to_string());
+        return reader.read_blob(kind, bref).map_err(DecodeError::from);
     }
-    get_value(r)
+    get_value(r).map_err(DecodeError::from)
 }
 
 /// Scans an encoded row and appends every referenced out-of-row `.blb` `file_id` into `out`.
@@ -919,7 +919,7 @@ pub fn get_walked_row_slots(
     r: &mut Reader<'_>,
     slots: &[usize],
 ) -> DecodeResult<Vec<Option<Value>>> {
-    get_walked_row_slots_with_blobs(r, slots, None)
+    get_walked_row_slots_with_blobs(r, slots, None).map_err(|e| e.to_string())
 }
 
 /// Like [`get_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
@@ -928,7 +928,7 @@ pub fn get_walked_row_slots_with_blobs(
     r: &mut Reader<'_>,
     slots: &[usize],
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<Vec<Option<Value>>> {
+) -> std::result::Result<Vec<Option<Value>>, DecodeError> {
     let mut out = Vec::with_capacity(slots.len());
     get_walked_row_slots_into_with_blobs(r, slots, &mut out, blobs)?;
     Ok(out)
@@ -944,7 +944,7 @@ pub fn get_walked_row_slots_into(
     slots: &[usize],
     out: &mut Vec<Option<Value>>,
 ) -> DecodeResult<()> {
-    get_walked_row_slots_into_with_blobs(r, slots, out, None)
+    get_walked_row_slots_into_with_blobs(r, slots, out, None).map_err(|e| e.to_string())
 }
 
 /// Like [`get_walked_row_slots_into`], resolving out-of-row blob references via `blobs` only for
@@ -954,7 +954,7 @@ pub fn get_walked_row_slots_into_with_blobs(
     slots: &[usize],
     out: &mut Vec<Option<Value>>,
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<()> {
+) -> std::result::Result<(), DecodeError> {
     let n = r.count(1)?;
     out.clear();
     out.resize(slots.len(), None);
@@ -985,7 +985,7 @@ fn push_walked_value(
     first: usize,
     dups: &[(usize, usize)],
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<usize> {
+) -> std::result::Result<usize, DecodeError> {
     let data = r.data;
     let p = r.pos;
     let rest = data.len() - p;
@@ -1001,9 +1001,9 @@ fn push_walked_value(
         }
         Some(1) if rest >= 2 && data[p + 1] <= 1 => {
             if expected_type != DataType::Bool {
-                return Err(format!(
+                return Err(DecodeError::Corrupt(format!(
                     "row slot Bool does not match column type {expected_type:?}"
-                ));
+                )));
             }
             let b = data[p + 1] != 0;
             r.pos = p + 2;
@@ -1015,9 +1015,9 @@ fn push_walked_value(
         }
         Some(2) if rest >= 9 => {
             if expected_type != DataType::Int64 {
-                return Err(format!(
+                return Err(DecodeError::Corrupt(format!(
                     "row slot Int64 does not match column type {expected_type:?}"
-                ));
+                )));
             }
             let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
             r.pos = p + 9;
@@ -1029,14 +1029,14 @@ fn push_walked_value(
         }
         Some(3) if rest >= 9 => {
             if expected_type != DataType::Float64 {
-                return Err(format!(
+                return Err(DecodeError::Corrupt(format!(
                     "row slot Float64 does not match column type {expected_type:?}"
-                ));
+                )));
             }
             let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
             let f = F64::new(f64::from_bits(bits));
             if f.get().to_bits() != bits {
-                return Err("non-canonical float".to_owned());
+                return Err(DecodeError::Corrupt("non-canonical float".to_owned()));
             }
             r.pos = p + 9;
             cols[first].push_f64(f);
@@ -1049,7 +1049,7 @@ fn push_walked_value(
             let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
             if len <= rest - 5 {
                 let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
-                    .map_err(|_| "invalid UTF-8".to_owned())?;
+                    .map_err(|_| DecodeError::Corrupt("invalid UTF-8".to_owned()))?;
                 r.pos = p + 5 + len;
                 cols[first].push_str(s);
                 for &(_, c) in dups {
@@ -1134,7 +1134,7 @@ pub fn eval_walked_row_filters(
     filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
     evals: &mut u64,
 ) -> DecodeResult<bool> {
-    eval_walked_row_filters_with_blobs(r, filters, evals, None)
+    eval_walked_row_filters_with_blobs(r, filters, evals, None).map_err(|e| e.to_string())
 }
 
 /// Like [`eval_walked_row_filters`], resolving out-of-row blob references via `blobs` only for
@@ -1144,7 +1144,7 @@ pub fn eval_walked_row_filters_with_blobs(
     filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
     evals: &mut u64,
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<bool> {
+) -> std::result::Result<bool, DecodeError> {
     let n = r.count(1)?;
     let mut slot = 0usize;
     let mut f = 0usize;
@@ -1182,9 +1182,9 @@ pub fn eval_walked_row_filters_with_blobs(
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
                     if expected != DataType::Bool {
-                        return Err(format!(
+                        return Err(DecodeError::Corrupt(format!(
                             "row slot Bool does not match column type {expected:?}"
-                        ));
+                        )));
                     }
                 }
                 let b = data[p + 1] != 0;
@@ -1203,9 +1203,9 @@ pub fn eval_walked_row_filters_with_blobs(
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
                     if expected != DataType::Int64 {
-                        return Err(format!(
+                        return Err(DecodeError::Corrupt(format!(
                             "row slot Int64 does not match column type {expected:?}"
-                        ));
+                        )));
                     }
                 }
                 let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
@@ -1224,15 +1224,15 @@ pub fn eval_walked_row_filters_with_blobs(
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
                     if expected != DataType::Float64 {
-                        return Err(format!(
+                        return Err(DecodeError::Corrupt(format!(
                             "row slot Float64 does not match column type {expected:?}"
-                        ));
+                        )));
                     }
                 }
                 let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
                 let fl = F64::new(f64::from_bits(bits));
                 if fl.get().to_bits() != bits {
-                    return Err("non-canonical float".to_owned());
+                    return Err(DecodeError::Corrupt("non-canonical float".to_owned()));
                 }
                 r.pos = p + 9;
                 let mut ok = true;
@@ -1255,7 +1255,7 @@ pub fn eval_walked_row_filters_with_blobs(
                     u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
                 if len <= rest - 5 {
                     let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
-                        .map_err(|_| "invalid UTF-8".to_owned())?;
+                        .map_err(|_| DecodeError::Corrupt("invalid UTF-8".to_owned()))?;
                     r.pos = p + 5 + len;
                     let mut ok = true;
                     for item in &filters[f..end] {
@@ -1271,9 +1271,9 @@ pub fn eval_walked_row_filters_with_blobs(
                     for item in &filters[f..end] {
                         let expected = item.1.expected_type();
                         if v != Value::Null && !expected.admits(&v) {
-                            return Err(format!(
+                            return Err(DecodeError::Corrupt(format!(
                                 "row slot value {v:?} does not match column type {expected:?}"
-                            ));
+                            )));
                         }
                     }
                     let mut ok = true;
@@ -1292,9 +1292,9 @@ pub fn eval_walked_row_filters_with_blobs(
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
                     if v != Value::Null && !expected.admits(&v) {
-                        return Err(format!(
+                        return Err(DecodeError::Corrupt(format!(
                             "row slot value {v:?} does not match column type {expected:?}"
-                        ));
+                        )));
                     }
                 }
                 let mut ok = true;
@@ -1331,7 +1331,9 @@ pub fn append_walked_row_slots(
     cols: &mut [Column],
     missing: &mut Vec<usize>,
 ) -> DecodeResult<()> {
-    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None).map(|_| ())
+    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Like [`append_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
@@ -1343,7 +1345,7 @@ pub fn append_walked_row_slots_with_blobs(
     cols: &mut [Column],
     missing: &mut Vec<usize>,
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<usize> {
+) -> std::result::Result<usize, DecodeError> {
     let n = r.count(1)?;
     let mut slot = 0;
     let mut w = 0;

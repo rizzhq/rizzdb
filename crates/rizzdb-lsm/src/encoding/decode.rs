@@ -80,7 +80,7 @@ impl ValueChunk {
         r: Range<usize>,
         out: &mut Column,
         mut fused: Option<&mut FusedCheck>,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         assert!(
             r.start <= r.end && r.end <= self.puts,
             "slots {r:?} of {}",
@@ -110,7 +110,7 @@ impl ValueChunk {
                 f.folded(end, result.is_ok());
             }
             out.debug_assert_parts();
-            return result;
+            return result.map_err(rizzdb_core::DecodeError::from);
         }
         // A BOOL or FLOAT slot without NULLs: its bits or bytes read in one loop, as the
         // values one by one (G12 a float, the fold of the extremes or of the two values).
@@ -163,7 +163,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::Float32(at), ColumnVec::Float32(v)) => {
                     let before = v.len();
@@ -192,7 +192,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::Float(at), ColumnVec::Float64(v)) => {
                     let before = v.len();
@@ -219,7 +219,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
                     let before = v.len();
@@ -275,7 +275,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::FloatXor { offsets, bytes }, ColumnVec::Float64(v)) => {
                     let before = v.len();
@@ -325,7 +325,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
                     let before = v.len();
@@ -379,7 +379,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
                     let before = v.len();
@@ -421,7 +421,7 @@ impl ValueChunk {
                         f.folded(end, result.is_ok());
                     }
                     out.debug_assert_parts();
-                    return result;
+                    return result.map_err(rizzdb_core::DecodeError::from);
                 }
                 _ => {}
             }
@@ -470,7 +470,7 @@ impl ValueChunk {
                 f.folded(end, result.is_ok());
             }
             out.debug_assert_parts();
-            return result;
+            return result.map_err(rizzdb_core::DecodeError::from);
         }
         if let Data::JsonShredded { subcols, residual } = &self.data {
             const TILE: usize = 1_024;
@@ -497,7 +497,7 @@ impl ValueChunk {
             let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
             let mut min_sink =
                 crate::decode_sink::BoundedDecodeSink::new("G12: JsonShredded reconstructed bytes");
-            let mut result = Ok(());
+            let mut result: Result<(), rizzdb_core::DecodeError> = Ok(());
             let mut tile_r_start = r.start;
             while tile_r_start < r.end && result.is_ok() {
                 let tile_r_end = (tile_r_start + TILE).min(r.end);
@@ -515,7 +515,7 @@ impl ValueChunk {
                 let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
                 if dense_len > 0 {
                     if let Err(e) = min_sink.charge(dense_len.saturating_mul(2)) {
-                        result = Err(e);
+                        result = Err(e.into());
                     }
                     if result.is_ok() {
                         for sc in subcols.iter() {
@@ -540,7 +540,7 @@ impl ValueChunk {
                                     .saturating_mul(key_min),
                             };
                             if let Err(e) = min_sink.charge(val_bytes) {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                             decoded_subs.push(c);
@@ -561,7 +561,7 @@ impl ValueChunk {
                                             .map(|(j, _)| j.as_str().len().saturating_sub(2))
                                             .sum();
                                         if let Err(e) = min_sink.charge(res_bytes) {
-                                            result = Err(e);
+                                            result = Err(e.into());
                                         }
                                     }
                                     Some(c)
@@ -606,14 +606,14 @@ impl ValueChunk {
                         {
                             Ok(json) => {
                                 if let Err(e) = sink.charge_at_least_one(json.as_str().len()) {
-                                    result = Err(e);
+                                    result = Err(e.into());
                                     break;
                                 }
                                 validity.push(data.push_value(&Value::Json(json)));
                                 local_j += 1;
                             }
                             Err(e) => {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                         }
@@ -695,7 +695,7 @@ impl ValueChunk {
                 f.folded(end, result.is_ok());
             }
             out.debug_assert_parts();
-            return result;
+            return result.map_err(rizzdb_core::DecodeError::from);
         }
         // A DICT Int64 slot over at least as many slots as entries: each entry used is decoded
         // and checked (G12) once, its value shared by the slots holding it.
@@ -757,7 +757,7 @@ impl ValueChunk {
                 f.folded(end, result.is_ok());
             }
             out.debug_assert_parts();
-            return result;
+            return result.map_err(rizzdb_core::DecodeError::from);
         }
         let mut sink = crate::decode_sink::BoundedDecodeSink::new("G12: decoded column bytes");
         let mut result = Ok(());
@@ -891,14 +891,18 @@ impl ValueChunk {
     /// # Panics
     ///
     /// If a slot is out of range.
-    pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), String> {
+    pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), rizzdb_core::DecodeError> {
         if let Data::DictText { k, .. } = &self.data {
-            return self.gather_dict_text(sel, *k, out);
+            return self
+                .gather_dict_text(sel, *k, out)
+                .map_err(rizzdb_core::DecodeError::from);
         }
         if self.validity.is_none()
             && let (Data::For(h), ColumnVec::Int64(_)) = (&self.data, out.data())
         {
-            return self.gather_for(h, sel, out);
+            return self
+                .gather_for(h, sel, out)
+                .map_err(rizzdb_core::DecodeError::from);
         }
         if let Data::JsonShredded { subcols, residual } = &self.data {
             const TILE: usize = 1_024;
@@ -927,7 +931,7 @@ impl ValueChunk {
             let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
             let mut min_sink =
                 crate::decode_sink::BoundedDecodeSink::new("G12: JsonShredded gathered bytes");
-            let mut result = Ok(());
+            let mut result: Result<(), rizzdb_core::DecodeError> = Ok(());
             for sel_tile in sel.chunks(TILE) {
                 data_sel.clear();
                 for &slot in sel_tile {
@@ -939,7 +943,7 @@ impl ValueChunk {
                 let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
                 if !data_sel.is_empty() {
                     if let Err(e) = min_sink.charge(data_sel.len().saturating_mul(2)) {
-                        result = Err(e);
+                        result = Err(e.into());
                         break;
                     }
                     for sc in subcols.iter() {
@@ -964,7 +968,7 @@ impl ValueChunk {
                                 .saturating_mul(key_min),
                         };
                         if let Err(e) = min_sink.charge(val_bytes) {
-                            result = Err(e);
+                            result = Err(e.into());
                             break;
                         }
                         decoded_subs.push(c);
@@ -987,7 +991,7 @@ impl ValueChunk {
                                             .map(|(j, _)| j.as_str().len().saturating_sub(2))
                                             .sum();
                                         if let Err(e) = min_sink.charge(res_bytes) {
-                                            result = Err(e);
+                                            result = Err(e.into());
                                         }
                                     }
                                     Some(c)
@@ -1032,14 +1036,14 @@ impl ValueChunk {
                     {
                         Ok(json) => {
                             if let Err(e) = sink.charge_at_least_one(json.as_str().len()) {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                             validity.push(data.push_value(&Value::Json(json)));
                             local_j += 1;
                         }
                         Err(e) => {
-                            result = Err(e);
+                            result = Err(e.into());
                             break;
                         }
                     }
@@ -1229,7 +1233,7 @@ impl ValueChunk {
         mut fused: Option<&mut FusedCheck>,
     ) -> Result<(), String> {
         if !self.codes_into(dict, out) {
-            return self.decode_range(r, out, fused);
+            return self.decode_range(r, out, fused).map_err(|e| e.to_string());
         }
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -1344,7 +1348,7 @@ impl ValueChunk {
         out: &mut Column,
     ) -> Result<(), String> {
         if !self.codes_into(dict, out) {
-            return self.gather(sel, out);
+            return self.gather(sel, out).map_err(|e| e.to_string());
         }
         let Data::DictText {
             k, width, codes, ..
@@ -1456,7 +1460,7 @@ impl ValueChunk {
         within: Range<usize>,
         sel: &mut Vec<u32>,
         fused: Option<&mut FusedCheck>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         let mut col = Column::with_capacity(self.spec.data_type, within.len());
         let start = within.start;
         self.decode_range(within, &mut col, fused)?;

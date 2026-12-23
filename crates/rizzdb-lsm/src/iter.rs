@@ -1601,18 +1601,22 @@ pub fn multi_point_read_columns(
                 let outs = if in_order { &mut columns } else { &mut part };
                 if let Some((_, map)) = prefetched.iter().find(|(id, _)| *id == run.id()) {
                     for ((out, &c), &cid) in outs.iter_mut().zip(slots).zip(&ids) {
-                        map[&(*g, cid)]
-                            .slot()
-                            .gather(positions, out)
-                            .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+                        map[&(*g, cid)].slot().gather(positions, out).map_err(|r| {
+                            run.decode_err_block(
+                                *g,
+                                r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")),
+                            )
+                        })?;
                     }
                 } else {
                     let chunks = run.chunks(*g, &ids)?;
                     for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
-                        chunk
-                            .slot()
-                            .gather(positions, out)
-                            .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+                        chunk.slot().gather(positions, out).map_err(|r| {
+                            run.decode_err_block(
+                                *g,
+                                r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")),
+                            )
+                        })?;
                     }
                 }
                 run.count_column_values((positions.len() * slots.len()) as u64);
@@ -1647,10 +1651,9 @@ pub fn multi_point_read_columns(
             let outs = if in_order { &mut columns } else { &mut part };
             let chunks = run.chunks(*g, &ids)?;
             for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
-                chunk
-                    .slot()
-                    .gather(positions, out)
-                    .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+                chunk.slot().gather(positions, out).map_err(|r| {
+                    run.decode_err_block(*g, r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")))
+                })?;
             }
             run.count_column_values((positions.len() * slots.len()) as u64);
             if !in_order {
