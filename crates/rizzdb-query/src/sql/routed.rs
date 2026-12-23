@@ -1,7 +1,7 @@
 //! The statements the query engine (`rizzdb-exec`) runs: a `SELECT` through its plan cache,
 //! an `INSERT`, `UPDATE` or `DELETE` planned once per prepared statement, and `EXPLAIN`.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
@@ -11,12 +11,26 @@ use super::{SqlResult, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
 use rizzdb_sql::{Parsed, StatementKind};
 
-/// Plans the route keeps.
+/// Plans each engine instance keeps in its plan cache.
 const PLAN_CACHE_ENTRIES: usize = 4096;
 
-fn cache() -> &'static PlanCache {
-    static CACHE: OnceLock<PlanCache> = OnceLock::new();
-    CACHE.get_or_init(|| PlanCache::new(PLAN_CACHE_ENTRIES))
+/// Per-engine SQL plan and write-shape caches (`ADR-0103`).
+struct EngineSqlCaches {
+    plans: PlanCache,
+    write_shapes: super::write_template::WriteShapeCache,
+}
+
+impl EngineSqlCaches {
+    fn new() -> Self {
+        Self {
+            plans: PlanCache::new(PLAN_CACHE_ENTRIES),
+            write_shapes: super::write_template::WriteShapeCache::new(),
+        }
+    }
+}
+
+fn caches_of<'a>(txn: &'a rizzdb_txn::Txn<'_>) -> Option<&'a EngineSqlCaches> {
+    txn.sql_caches(EngineSqlCaches::new)
 }
 
 /// A prepared statement's last plan with what it was planned under, so running the statement
@@ -25,6 +39,7 @@ fn cache() -> &'static PlanCache {
 pub(super) struct Memo(Arc<Mutex<Option<Memoized>>>);
 
 struct Memoized {
+    engine_id: u64,
     version: CatalogVersion,
     params: Vec<DataType>,
     plan: Cached,
@@ -37,22 +52,27 @@ impl std::fmt::Debug for Memo {
 }
 
 impl Memo {
-    /// `f` over the memoized plan when it is the plan of `version` and `params`' types.
+    /// `f` over the memoized plan when it is the plan of `engine_id`, `version`, and `params`'
+    /// types.
     fn with<R>(
         &self,
+        engine_id: u64,
         version: CatalogVersion,
         params: &[Value],
         f: impl FnOnce(&Cached) -> R,
     ) -> Option<R> {
         let memo = self.0.try_lock().ok()?;
         let m = memo.as_ref()?;
-        (m.version == version && m.params.iter().copied().eq(params.iter().map(key_type)))
-            .then(|| f(&m.plan))
+        (m.engine_id == engine_id
+            && m.version == version
+            && m.params.iter().copied().eq(params.iter().map(key_type)))
+        .then(|| f(&m.plan))
     }
 
-    fn set(&self, version: CatalogVersion, params: Vec<DataType>, plan: Cached) {
+    fn set(&self, engine_id: u64, version: CatalogVersion, params: Vec<DataType>, plan: Cached) {
         if let Ok(mut memo) = self.0.try_lock() {
             *memo = Some(Memoized {
+                engine_id,
                 version,
                 params,
                 plan,
@@ -94,15 +114,18 @@ pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
 
 /// The catalog version plans of `txn` are kept under; `None` while it holds uncommitted DDL
 /// or when a non-default `search_path` / multi-schema environment is active, when a plan is
-/// made for the one run.
+/// made for the one run (`ADR-0103`).
 fn version_of(txn: &rizzdb_txn::Txn<'_>) -> Option<CatalogVersion> {
     let ver = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
+    if txn.live_schemas().len() > 1 {
+        return None;
+    }
     let shared = txn.statement();
     if let Some(stmt) = crate::Statement::of(&shared) {
         let sp = stmt.search_path();
         let is_default_sp = matches!(sp, [s] if s == "public")
             || matches!(sp, [u, p] if u == "$user" && p == "public");
-        if !is_default_sp || txn.live_schemas().len() > 1 {
+        if !is_default_sp {
             return None;
         }
     }
@@ -119,22 +142,24 @@ pub(super) fn select(
     params: &[Value],
 ) -> Result<ResultSet> {
     let txn = txn_of(reader)?;
+    let engine_id = txn.engine_id();
     let version = version_of(txn);
     // The memoized plan runs under the memo's lock: no reference count per execution.
     let run = |plan: &Cached| match plan.as_deref() {
         Some(p) => execute(reader, txn, p, params),
         None => Err(not_covered()),
     };
-    if let Some(out) = version.and_then(|v| memo.and_then(|m| m.with(v, params, run))) {
+    if let Some(out) = version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, run))) {
         return out;
     }
-    let plan = plan_of(reader, memo, text, stmt, params, version)?;
+    let plan = plan_of(reader, txn, memo, text, stmt, params, version)?;
     run(&plan)
 }
 
-/// The plan of `stmt`, from the plan cache, planned on a miss and kept in `memo`.
+/// The plan of `stmt`, from the engine's plan cache, planned on a miss and kept in `memo`.
 fn plan_of(
     reader: &impl Reader,
+    txn: &rizzdb_txn::Txn<'_>,
     memo: Option<&Memo>,
     text: &Arc<str>,
     stmt: &Parsed,
@@ -147,10 +172,15 @@ fn plan_of(
         });
     };
     let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-        lookup(reader, text, stmt, params, version)
+        lookup(reader, txn, text, stmt, params, version)
     })?;
     if let Some(m) = memo {
-        m.set(version, params.iter().map(key_type).collect(), plan.clone());
+        m.set(
+            txn.engine_id(),
+            version,
+            params.iter().map(key_type).collect(),
+            plan.clone(),
+        );
     }
     Ok(plan)
 }
@@ -166,11 +196,13 @@ pub(super) fn stream(
     mut sink: impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<usize> {
     let txn = txn_of(reader)?;
+    let engine_id = txn.engine_id();
     let version = version_of(txn);
-    let plan = match version.and_then(|v| memo.and_then(|m| m.with(v, params, Clone::clone))) {
-        Some(plan) => plan,
-        None => plan_of(reader, memo, text, stmt, params, version)?,
-    };
+    let plan =
+        match version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, Clone::clone))) {
+            Some(plan) => plan,
+            None => plan_of(reader, txn, memo, text, stmt, params, version)?,
+        };
     let plan = plan.ok_or_else(not_covered)?;
     let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
@@ -238,9 +270,10 @@ pub(super) fn explain(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> 
     })
 }
 
-/// The plan of `stmt` from the plan cache, planned and cached on a miss.
+/// The plan of `stmt` from the engine's plan cache, planned and cached on a miss.
 fn lookup(
     reader: &impl Reader,
+    txn: &rizzdb_txn::Txn<'_>,
     text: &Arc<str>,
     stmt: &Parsed,
     params: &[Value],
@@ -251,11 +284,14 @@ fn lookup(
         params: params.iter().map(key_type).collect(),
         version,
     };
-    if let Some(plan) = cache().get(&key) {
+    let caches = caches_of(txn);
+    if let Some(plan) = caches.and_then(|c| c.plans.get(&key)) {
         return Ok(plan);
     }
     let prepared = prepare(reader, stmt, params)?;
-    cache().insert(key, prepared.clone());
+    if let Some(c) = caches {
+        c.plans.insert(key, prepared.clone());
+    }
     Ok(prepared)
 }
 
@@ -268,12 +304,13 @@ fn prepare(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<Cach
     Ok(rizzdb_exec::prepare(&bound)?.map(Arc::new))
 }
 
-/// A prepared write's last plan (`None`: not covered) with the catalog version and parameter
-/// types it was planned under.
+/// A prepared write's last plan (`None`: not covered) with the engine, catalog version, and
+/// parameter types it was planned under.
 #[derive(Clone, Default)]
 pub(super) struct WriteMemo(Arc<Mutex<Option<WriteMemoized>>>);
 
 struct WriteMemoized {
+    engine_id: u64,
     version: CatalogVersion,
     params: Vec<DataType>,
     plan: Option<Arc<rizzdb_exec::PreparedWrite>>,
@@ -293,6 +330,7 @@ pub(super) fn write(
     params: &[Value],
     memo: Option<&WriteMemo>,
 ) -> Result<SqlResult> {
+    let engine_id = txn.engine_id();
     let Some(version) = version_of(txn) else {
         let plan = plan_write(txn, stmt, params)?.ok_or_else(not_covered)?;
         return run_write(&plan, params, txn);
@@ -301,11 +339,14 @@ pub(super) fn write(
     let cached = memo.as_ref().and_then(|m| {
         let m = m.0.try_lock().ok()?;
         let m = m.as_ref()?;
-        (m.version == version && m.params == key).then(|| m.plan.clone())
+        (m.engine_id == engine_id && m.version == version && m.params == key)
+            .then(|| m.plan.clone())
     });
     if memo.is_none()
-        && let Some((plan, all)) =
-            super::write_template::plan(txn, stmt, params, version, hint, admitted)
+        && let Some((plan, all)) = caches_of(txn).and_then(|c| {
+            c.write_shapes
+                .plan(txn, stmt, params, version, hint, admitted)
+        })
     {
         return run_write(&plan, &all, txn);
     }
@@ -320,6 +361,7 @@ pub(super) fn write(
                 && let Ok(mut m) = m.0.try_lock()
             {
                 *m = Some(WriteMemoized {
+                    engine_id,
                     version,
                     params: key,
                     plan: plan.clone(),

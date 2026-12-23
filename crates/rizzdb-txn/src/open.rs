@@ -502,6 +502,12 @@ impl EngineInner {
             blobs,
             blob_reader,
             row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),
+            engine_id: {
+                static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            sql_caches: std::sync::OnceLock::new(),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }
