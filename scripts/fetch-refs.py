@@ -41,6 +41,10 @@ REPOS = [
     ("fsst", "https://github.com/cwida/fsst.git"),
     ("lucene", "https://github.com/apache/lucene.git"),
     ("victoriametrics", "https://github.com/VictoriaMetrics/VictoriaMetrics.git"),
+    ("pebble", "https://github.com/cockroachdb/pebble.git"),
+    ("cockroach", "https://github.com/cockroachdb/cockroach.git"),
+    ("sqlancer", "https://github.com/sqlancer/sqlancer.git"),
+    ("foundationdb", "https://github.com/apple/foundationdb.git"),
 ]
 
 # Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
@@ -50,6 +54,15 @@ SPARSE_PATHS: dict[str, tuple[str, ...]] = {
     "mysql": ("storage/innobase", "sql/range_optimizer", "sql/join_optimizer"),
     "lucene": ("lucene/core/src/java",),
     "victoriametrics": ("lib/storage", "lib/mergeset", "lib/encoding"),
+    "cockroach": (
+        "pkg/sql/pgwire",
+        "pkg/sql/opt",
+        "pkg/sql/catalog",
+        "pkg/sql/sem",
+        "pkg/sql/querycache",
+        "pkg/internal/sqlsmith",
+    ),
+    "foundationdb": ("fdbclient", "flow", "design"),
 }
 
 
