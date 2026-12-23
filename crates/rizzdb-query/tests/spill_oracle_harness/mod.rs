@@ -39,7 +39,7 @@ pub struct SpillScale {
 
 #[allow(dead_code)]
 impl SpillScale {
-    /// Fast deterministic CI smoke (`< 1 s` debug per storage) that still spills every operator
+    /// Fast deterministic CI smoke (`< 2 s` debug per storage) that still spills every operator
     /// family.
     pub const SMOKE: Self = Self {
         main_rows: 480,
@@ -47,7 +47,7 @@ impl SpillScale {
         third_rows: 80,
         blob_bytes: 640,
         tight_pool_bytes: 256 * 1024,
-        query_count: 8,
+        query_count: 15,
     };
 
     /// Deeper differential sweep for `tests/diff/` and `[profile.differentials]`.
@@ -57,7 +57,7 @@ impl SpillScale {
         third_rows: 400,
         blob_bytes: 320,
         tight_pool_bytes: 448 * 1024,
-        query_count: 20,
+        query_count: 26,
     };
 }
 
@@ -67,8 +67,14 @@ enum OpFamily {
     GroupBy,
     Distinct,
     Union,
+    SetOp,
     Join2Way,
+    RightFullJoin,
     Join3Way,
+    Window,
+    WithRecursive,
+    Correlated,
+    StringAggDistinct,
     Combined,
 }
 
@@ -391,6 +397,46 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
             ordered: true,
             sql: "SELECT DISTINCT l.grp, l.amt, l.body FROM t_main l LEFT JOIN t_right r ON l.grp = r.k ORDER BY l.amt ASC NULLS LAST, l.body DESC NULLS FIRST, l.grp ASC NULLS LAST LIMIT 120 OFFSET 15".to_owned(),
         },
+        GeneratedQuery {
+            family: OpFamily::Window,
+            ordered: true,
+            sql: "SELECT id, grp, body, ROW_NUMBER() OVER (ORDER BY body DESC NULLS LAST, id ASC) AS rn, SUM(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS win_sum FROM t_main ORDER BY id ASC".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::Window,
+            ordered: true,
+            sql: "SELECT id, grp, body, AVG(amt) OVER (PARTITION BY grp ORDER BY amt ASC NULLS FIRST, id ASC) AS grp_avg FROM t_main ORDER BY id ASC".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::WithRecursive,
+            ordered: true,
+            sql: "WITH RECURSIVE r(n, payload) AS (SELECT 1, body FROM t_main WHERE id = 1 UNION ALL SELECT n + 1, payload FROM r WHERE n < 450) SELECT n, length(payload) FROM r ORDER BY n ASC".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::SetOp,
+            ordered: false,
+            sql: "SELECT grp, tag, body FROM t_main INTERSECT SELECT k, label, payload FROM t_right".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::SetOp,
+            ordered: false,
+            sql: "SELECT grp, tag, body FROM t_main EXCEPT SELECT k, label, payload FROM t_right".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::RightFullJoin,
+            ordered: false,
+            sql: "SELECT l.id, r.id, l.body, r.payload FROM t_main l FULL OUTER JOIN t_right r ON l.grp = r.k".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::Correlated,
+            ordered: true,
+            sql: "SELECT l.id, l.grp, (SELECT COUNT(*) FROM t_right r WHERE r.k = l.grp) AS match_cnt, length(l.body) FROM t_main l ORDER BY l.body DESC NULLS LAST, l.id ASC".to_owned(),
+        },
+        GeneratedQuery {
+            family: OpFamily::StringAggDistinct,
+            ordered: false,
+            sql: "SELECT grp, STRING_AGG(DISTINCT body, '|' ORDER BY body) FROM t_main GROUP BY grp".to_owned(),
+        },
     ];
 
     let order_cols = ["grp", "tag", "amt", "body", "flag"];
@@ -497,6 +543,7 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
 fn verify_cancel_and_error_cleanup(
     vfs: &SimVfs,
     engine: &Engine,
+    generous_pool: &Arc<QueryMemoryPool>,
     tight_pool: &Arc<QueryMemoryPool>,
     seed: u64,
 ) {
@@ -540,6 +587,39 @@ fn verify_cancel_and_error_cleanup(
         "seed={seed}: expected division-by-zero error on spilling join+sort"
     );
     assert_no_leaks(vfs, engine, tight_pool, seed, "errored spilling join+sort");
+
+    // 3. Live Reservation retention: while consuming an in-memory window stream, `generous_pool.used()`
+    //    must remain > 0 across batches (proving `PartitionOut::InMem` retains its `Reservation`
+    //    until the iterator finishes) and drop to 0 once the stream completes.
+    let st_live = Arc::new(Statement::new().metered(Some(generous_pool)));
+    let win_prep = prepare_sql(
+        "SELECT id, body, SUM(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC) FROM t_main",
+    )
+    .unwrap();
+    let ro3 = engine.begin_read_only();
+    let mut saw_live_reservation = false;
+    st_live
+        .run(&ro3, || {
+            win_prep.stream_query(&ro3, &[], |item| {
+                if matches!(item, StreamItem::Batch(_)) && generous_pool.used() > 0 {
+                    saw_live_reservation = true;
+                }
+                Ok(())
+            })
+        })
+        .expect("live reservation window query");
+    drop(ro3);
+    assert!(
+        saw_live_reservation,
+        "seed={seed}: expected live QueryMemoryPool reservation (> 0 bytes) during window stream"
+    );
+    assert_no_leaks(
+        vfs,
+        engine,
+        generous_pool,
+        seed,
+        "live reservation window stream",
+    );
 }
 
 /// Runs one seeded spill-equivalence and `MemoryManager` differential pass on `storage`.
@@ -578,7 +658,17 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
         }
     }
 
-    for required in ["OrderBy", "GroupBy", "Distinct", "Union", "Join2Way"] {
+    for required in [
+        "OrderBy",
+        "GroupBy",
+        "Distinct",
+        "Union",
+        "SetOp",
+        "Join2Way",
+        "RightFullJoin",
+        "Window",
+        "WithRecursive",
+    ] {
         assert!(
             spilled_families.contains(required),
             "seed={seed} ({storage:?}): tight pool ({} B) failed to force spill for operator family `{required}` (spilled={spilled_families:?})",
@@ -586,5 +676,5 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
         );
     }
 
-    verify_cancel_and_error_cleanup(&vfs, &engine, &tight_pool, seed);
+    verify_cancel_and_error_cleanup(&vfs, &engine, &generous_pool, &tight_pool, seed);
 }

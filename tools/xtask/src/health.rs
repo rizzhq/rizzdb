@@ -259,10 +259,10 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
             OracleSpec::Na,
             OracleSpec::Na,
             OracleSpec::Na,
-            OracleSpec::Gap, // Blind spot: SQLancer/SQLsmith omit windows, recursive CTEs, CTE DAGs
+            OracleSpec::Evidence(&["scripts/sqlancer_oracles.py"]),
             OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Gap, // Blind spot: structured fuzzer omits CTE DAGs & windows
-            OracleSpec::Gap, // Blind spot: spill_oracle_harness omits Window/WithRecursive/Correlated
+            OracleSpec::Evidence(&["fuzz/fuzz_targets/sql_structured.rs"]),
+            OracleSpec::Evidence(&["crates/rizzdb-query/tests/spill_oracle_harness"]),
         ],
     },
     SubsystemDef {

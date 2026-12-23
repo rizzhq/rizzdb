@@ -222,6 +222,23 @@ enum QueryOp {
         term_idx: u8,
         limit: u8,
     },
+    CteDag {
+        pred: PredExpr,
+        materialized: bool,
+        reuse: bool,
+    },
+    WithRecursive {
+        depth: u8,
+        union_all: bool,
+    },
+    Window {
+        pred: Option<PredExpr>,
+        sliding: bool,
+        single_partition: bool,
+    },
+    SetOp {
+        kind: u8,
+    },
 }
 
 /// Complete structure-aware SQL program derived via [`arbitrary::Arbitrary`].
@@ -477,6 +494,78 @@ fn render_query(op: &QueryOp, has_fts: bool) -> Option<(String, bool)> {
             );
             Some((sql, true))
         }
+        QueryOp::CteDag {
+            pred,
+            materialized,
+            reuse,
+        } => {
+            let cond = pred.render("");
+            let mat = if *materialized {
+                "MATERIALIZED "
+            } else {
+                "NOT MATERIALIZED "
+            };
+            let sql = if *reuse {
+                format!(
+                    "WITH c1 AS {mat}(SELECT id, grp, COALESCE(val, 0) AS v FROM t1 WHERE {cond}), \
+                     c2 AS (SELECT id, v * 2 AS v2 FROM c1) \
+                     SELECT a.id, a.v, b.v2 FROM c1 a INNER JOIN c2 b ON a.id = b.id ORDER BY a.id ASC"
+                )
+            } else {
+                format!(
+                    "WITH c1 AS {mat}(SELECT id, grp, COALESCE(val, 0) AS v FROM t1 WHERE {cond}) \
+                     SELECT id, grp, v FROM c1 ORDER BY id ASC"
+                )
+            };
+            Some((sql, true))
+        }
+        QueryOp::WithRecursive { depth, union_all } => {
+            let max_d = i64::from(*depth % 8) + 2;
+            let op = if *union_all { "UNION ALL" } else { "UNION" };
+            let sql = format!(
+                "WITH RECURSIVE r(n, acc) AS (\
+                 SELECT 1, 1 {op} SELECT n + 1, acc + n + 1 FROM r WHERE n < {max_d}\
+                 ) SELECT n, acc FROM r ORDER BY n ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::Window {
+            pred,
+            sliding,
+            single_partition,
+        } => {
+            let where_clause = pred
+                .as_ref()
+                .map_or(String::new(), |p| format!(" WHERE {}", p.render("")));
+            let part = if *single_partition {
+                ""
+            } else {
+                "PARTITION BY grp "
+            };
+            let frame = if *sliding {
+                " ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT id, ROW_NUMBER() OVER ({part}ORDER BY val ASC NULLS LAST, id ASC) AS rn, \
+                 SUM(val) OVER ({part}ORDER BY val ASC NULLS LAST, id ASC{frame}) AS wsum \
+                 FROM t1{where_clause} ORDER BY id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::SetOp { kind } => {
+            let op = match *kind % 4 {
+                0 => "INTERSECT",
+                1 => "EXCEPT",
+                2 => "INTERSECT ALL",
+                _ => "EXCEPT ALL",
+            };
+            let sql = format!(
+                "SELECT grp AS k FROM t1 {op} SELECT t1_id AS k FROM t2 ORDER BY k ASC NULLS LAST"
+            );
+            Some((sql, true))
+        }
     }
 }
 
@@ -610,6 +699,13 @@ pub fn seed_corpus_sql_structured() -> Vec<(&'static str, Vec<u8>)> {
             vec![
                 0, 1, 1, 0, 7, 0, 0, 0, 0, 4, 1, 1, 1, 0, 1, 0, 1, 5, 5, 0, 2, 0, 0, 2, 1, 1, 30,
                 4, 1, 0, 1, 2, 0, 1, 0, 0, 2, 3, 0, 0, 1, 5, 4, 4, 0, 1, 1, 1, 0, 5, 4, 8,
+            ],
+        ),
+        (
+            "sql_structured_seed_cte_dag_recursive_window",
+            vec![
+                1, 1, 0, 1, 4, 0, 1, 1, 1, 12, 0, 1, 0, 0, 2, 1, 1, 24, 1, 0, 1, 0, 3, 2, 1, 36, 2,
+                1, 0, 1, 4, 1, 1, 15, 0, 4, 6, 0, 1, 1, 7, 5, 1, 8, 0, 1, 0, 9, 0, 9, 1,
             ],
         ),
     ]

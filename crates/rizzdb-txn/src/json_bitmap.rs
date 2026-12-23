@@ -301,24 +301,10 @@ impl SegmentFamily for JsonBitmapFamily {
                         new: Some(new_ks),
                     });
                 }
-                WriteOp::Update(row, _) => {
-                    let idx = col_idx.expect("json bitmap column in projection");
-                    let old_val = old_by_row
-                        .get(&rid)
-                        .map(|vals| &vals[idx])
-                        .unwrap_or(&Value::Null);
-                    let new_val = row.slot(table_def, col);
-                    if old_val == new_val {
-                        continue;
-                    }
-                    changes.push(JsonRowChange {
-                        row_id: rid.sequence,
-                        old: Some(PreparedJsonKeySet::from_value(old_val)),
-                        new: Some(PreparedJsonKeySet::from_value(new_val)),
-                    });
-                }
-                WriteOp::Patch(row, patch_cols, ..) => {
-                    if !patch_cols.contains(&col) {
+                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    if let WriteOp::Patch(_, patch_cols, ..) = op
+                        && !patch_cols.contains(&col)
+                    {
                         continue;
                     }
                     let idx = col_idx.expect("json bitmap column in projection");
