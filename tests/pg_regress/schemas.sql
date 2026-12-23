@@ -64,6 +64,18 @@ SELECT table_schema, table_name
   FROM information_schema.tables
   WHERE table_name = 'auto_placed';
 
+-- Schema-first search_path: a view in s_alpha shadows a base table in s_beta
+CREATE TABLE s_beta.mix_rel (id INT PRIMARY KEY, src TEXT);
+INSERT INTO s_beta.mix_rel VALUES (1, 'table-in-beta');
+CREATE VIEW s_alpha.mix_rel AS SELECT 1 AS id, 'view-in-alpha' AS src;
+SET search_path TO s_alpha, s_beta, public;
+SELECT id, src FROM mix_rel;
+
+-- Canonical schema-qualified CREATE VIEW is invariant to later search_path changes
+CREATE VIEW v_pinned AS SELECT id, src FROM shadow_t;
+SET search_path TO s_beta, public;
+SELECT id, src FROM s_alpha.v_pinned ORDER BY id;
+
 RESET search_path;
 SELECT current_schema();
 SELECT src FROM shadow_t ORDER BY id;

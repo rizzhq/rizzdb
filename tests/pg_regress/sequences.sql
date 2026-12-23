@@ -95,12 +95,18 @@ INSERT INTO seq_id_always (id, name) VALUES (99, 'bad');
 -- OVERRIDING SYSTEM VALUE allows explicit value
 INSERT INTO seq_id_always (id, name) OVERRIDING SYSTEM VALUE VALUES (99, 'override-sys') RETURNING id, name;
 
--- OVERRIDING USER VALUE ignores explicit value and uses sequence
+-- OVERRIDING USER VALUE ignores explicit value and uses sequence (VALUES and SELECT)
 INSERT INTO seq_id_always (id, name) OVERRIDING USER VALUE VALUES (777, 'override-usr') RETURNING id, name;
+INSERT INTO seq_id_always (id, name) OVERRIDING USER VALUE SELECT 888, 'override-usr-sel' RETURNING id, name;
 
 -- UPDATE of GENERATED ALWAYS column to non-DEFAULT fails with 428C9
 -- @sqlstate
 UPDATE seq_id_always SET id = 123 WHERE name = 'a';
+
+-- ON CONFLICT DO UPDATE of GENERATED ALWAYS column to non-DEFAULT also fails with 428C9
+-- @sqlstate
+INSERT INTO seq_id_always (id, name) OVERRIDING SYSTEM VALUE VALUES (1, 'conflict')
+  ON CONFLICT (id) DO UPDATE SET id = 456;
 
 SELECT id, name FROM seq_id_always ORDER BY id;
 

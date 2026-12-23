@@ -1,11 +1,12 @@
 ---
 id: ISS-w9m1
 title: "Fix transactional DDL snapshot isolation, schema-first search_path, qualified views, and GENERATED ALWAYS rules"
-status: planned
+status: done
 priority: P1
 milestone: MS-0044
 depends: []
 created: 2026-12-23
+closed: 2026-12-23
 ---
 
 # ISS-w9m1 — Fix transactional DDL snapshot isolation, schema-first search_path, qualified views, and GENERATED ALWAYS rules
@@ -38,3 +39,32 @@ and CockroachDB (`refs/cockroach/pkg/sql/catalog/resolver/resolver.go`, `optbuil
 5. **Live PostgreSQL 19 & view-invariance tests:** Add tests covering concurrent transactional DDL
    for views/schemas/sequences, view `search_path`-invariance oracle, schema-first shadowing, and
    `GENERATED ALWAYS` `INSERT ... OVERRIDING USER VALUE SELECT` + `ON CONFLICT DO UPDATE`.
+
+## Outcome
+
+- **Transactional DDL snapshot isolation (`crates/rizzdb-txn/src/txn/ddl.rs`):** Extended
+  `ensure_staged_ddl` to truncate `overlay.catalog.views`, `schemas`, and `sequences` to
+  `<= base_version` alongside `tables`, `indexes`, and `lifecycle`, preventing concurrent committed
+  DDL from leaking into a transaction's staged overlay or shadowing its own newly staged objects.
+- **Schema-first `search_path` resolution (`crates/rizzdb-sql/src/{lib,ir}.rs`,
+  `crates/rizzdb-query/src/{reader,sql/pg_catalog}.rs`):** Added `ResolvedRelation` and
+  `CatalogLookup::resolve_relation` / `Reader::resolve_relation`, overridden in `CatalogReader` to
+  probe base tables and user views within each schema of `search_path` before advancing to the next
+  schema (matching PostgreSQL `RelnameGetRelid`).
+- **Canonical schema-qualified `CREATE VIEW` (`crates/rizzdb-sql/src/{parser,ir,bound}.rs`):**
+  Recorded `TableRef.name_span` during parsing and spliced canonical `"schema"."name"` qualifiers
+  for unqualified base tables, user views, and system catalog views during `bind_view_definition`
+  so persisted view definitions are invariant to subsequent `search_path` changes.
+- **`GENERATED ALWAYS AS IDENTITY` rules (`crates/rizzdb-sql/src/bound.rs`,
+  `crates/rizzdb-exec/src/dml.rs`, `crates/rizzdb-query/src/sql/routed.rs`):** Propagated
+  `overridden_slots` through `BoundInsert` / `Insert` so `INSERT ... OVERRIDING USER VALUE SELECT`
+  replaces overridden identity columns with their sequence `DEFAULT` after evaluating the `SELECT`,
+  and enforced the same `GENERATED ALWAYS` non-`DEFAULT` rejection on `ON CONFLICT DO UPDATE`
+  assignments regardless of any `OVERRIDING` clause.
+- **Verification:** Added `staged_ddl_truncates_future_views_schemas_and_sequences`
+  (`rizzdb-txn::fast`), `schema_first_search_path_qualified_views_and_generated_always_rules`
+  (`rizzdb-query::fast`), and live PostgreSQL 19 differential regressions in
+  `tests/pg_regress/{schemas,sequences}.sql` (plus fixed testing-only `agreement` check in
+  `sql/mod.rs` to attach `Statement::search_path`). Verified with full
+  `scripts/check-closeout.py --pre-push`.
+

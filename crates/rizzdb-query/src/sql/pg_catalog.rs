@@ -300,6 +300,20 @@ impl CatalogView {
         }
     }
 
+    fn schema_name(self) -> &'static str {
+        match self {
+            Self::InfoSchemata
+            | Self::InfoTables
+            | Self::InfoColumns
+            | Self::InfoTableConstraints
+            | Self::InfoKeyColumnUsage
+            | Self::InfoReferentialConstraints
+            | Self::InfoCheckConstraints
+            | Self::InfoViews => "information_schema",
+            _ => "pg_catalog",
+        }
+    }
+
     fn schema_cols(self) -> &'static [(&'static str, DataType)] {
         use DataType::{Bool, Int64, Text};
         match self {
@@ -2447,6 +2461,77 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn live_tables(&self) -> Vec<TableDef> {
         self.inner.live_tables()
+    }
+
+    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+        if name.contains('.') {
+            if let Some(view) = CatalogView::from_name(name) {
+                return Ok(rizzdb_sql::ResolvedRelation::Table {
+                    id: view.table_id(),
+                    schema: view.schema_name().to_owned(),
+                });
+            }
+            if let Ok(id) = self.inner.table_id(name) {
+                let def = self.inner.table_def(id)?;
+                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+                return Ok(rizzdb_sql::ResolvedRelation::Table {
+                    id,
+                    schema: schema.to_owned(),
+                });
+            }
+            if let Some(def) = self.inner.view_def(name) {
+                let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                return Ok(rizzdb_sql::ResolvedRelation::View { def, schema });
+            }
+            return Err(rizzdb_core::Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        let shared = self.inner.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        for entry in &search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if sch.eq_ignore_ascii_case("pg_catalog") {
+                if let Some(view) = CatalogView::from_name(name) {
+                    return Ok(rizzdb_sql::ResolvedRelation::Table {
+                        id: view.table_id(),
+                        schema: view.schema_name().to_owned(),
+                    });
+                }
+                continue;
+            }
+            if !self.inner.schema_exists(sch) {
+                continue;
+            }
+            let key = rizzdb_core::make_schema_key(sch, name);
+            if let Ok(id) = self.inner.table_id(&key) {
+                return Ok(rizzdb_sql::ResolvedRelation::Table {
+                    id,
+                    schema: sch.to_ascii_lowercase(),
+                });
+            }
+            if let Some(def) = self.inner.view_def(&key) {
+                return Ok(rizzdb_sql::ResolvedRelation::View {
+                    def,
+                    schema: sch.to_ascii_lowercase(),
+                });
+            }
+        }
+        if let Some(view) = CatalogView::from_name(name) {
+            return Ok(rizzdb_sql::ResolvedRelation::Table {
+                id: view.table_id(),
+                schema: view.schema_name().to_owned(),
+            });
+        }
+        Err(rizzdb_core::Error::UnknownTableName {
+            name: name.to_owned(),
+        })
     }
 
     fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {

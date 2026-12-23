@@ -30,6 +30,9 @@ pub(crate) struct Insert {
     def: Arc<TableDef>,
     /// The columns the source fills, in order.
     slots: Vec<ColumnId>,
+    /// Identity columns whose `SELECT` source values are replaced with their `DEFAULT`
+    /// (`OVERRIDING USER VALUE`).
+    overridden_slots: Vec<ColumnId>,
     source: InsertSource,
     /// The default expression of each column that has one.
     defaults: std::collections::HashMap<ColumnId, (String, TypedExpr)>,
@@ -429,6 +432,7 @@ fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write
         table: i.table,
         def: def.clone(),
         slots: i.slots.clone(),
+        overridden_slots: i.overridden_slots.clone(),
         source,
         defaults,
         checks,
@@ -1233,12 +1237,20 @@ impl Insert {
                         ),
                     });
                 }
+                let provided_slots: Vec<ColumnId> = self
+                    .slots
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.overridden_slots.contains(id))
+                    .collect();
                 row_buf.for_each_row(|row| {
                     env.rc.check_cancel()?;
-                    let mut values = self.defaults_row(&self.slots, &env)?;
+                    let mut values = self.defaults_row(&provided_slots, &env)?;
                     for (id, v) in self.slots.iter().zip(row) {
-                        values[id.index()] =
-                            v.coerce_for_assignment(def.columns[id.index()].data_type)?;
+                        if !self.overridden_slots.contains(id) {
+                            values[id.index()] =
+                                v.coerce_for_assignment(def.columns[id.index()].data_type)?;
+                        }
                     }
                     write(values, writer)
                 })?;

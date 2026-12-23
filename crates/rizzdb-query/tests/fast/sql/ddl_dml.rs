@@ -5609,3 +5609,143 @@ fn multi_engine_plan_cache_and_write_template_isolation_oracle() {
         vec![vec![Value::text("from_s2")]]
     );
 }
+
+#[test]
+fn schema_first_search_path_qualified_views_and_generated_always_rules() {
+    use rizzdb_query::{Statement, execute_sql_with};
+
+    let unwrap_rows = |res: SqlResult| match res {
+        SqlResult::Query(rs) => rs.rows().map(|r| r.to_vec()).collect::<Vec<Vec<Value>>>(),
+        other => panic!("expected query result, got {other:?}"),
+    };
+
+    let e = Engine::create(Arc::new(SimVfs::new(9201)), EngineConfig::default()).unwrap();
+    execute_sql(&e, "CREATE SCHEMA s1").unwrap();
+    execute_sql(&e, "CREATE SCHEMA s2").unwrap();
+    execute_sql(&e, "CREATE TABLE s1.t (id BIGINT PRIMARY KEY, src TEXT)").unwrap();
+    execute_sql(&e, "CREATE TABLE s2.t (id BIGINT PRIMARY KEY, src TEXT)").unwrap();
+    execute_sql(&e, "INSERT INTO s1.t VALUES (1, 'from_s1')").unwrap();
+    execute_sql(&e, "INSERT INTO s2.t VALUES (1, 'from_s2')").unwrap();
+
+    // 1. Canonical schema-qualified CREATE VIEW (base table + nested view + wildcard expansion)
+    //    must remain invariant across arbitrary later search_path changes.
+    let sp_s1 =
+        Arc::new(Statement::new().with_search_path(vec!["s1".to_owned(), "public".to_owned()]));
+    let sp_s2 =
+        Arc::new(Statement::new().with_search_path(vec!["s2".to_owned(), "public".to_owned()]));
+    execute_sql_with(&e, "CREATE VIEW v_base AS SELECT * FROM t", &sp_s1).unwrap();
+    execute_sql_with(
+        &e,
+        "CREATE VIEW v_nested AS SELECT id, src FROM v_base",
+        &sp_s1,
+    )
+    .unwrap();
+
+    // Querying both views under search_path = s2, public must still read s1.t!
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT id, src FROM s1.v_base", &sp_s2).unwrap()),
+        vec![vec![Value::Int64(1), Value::text("from_s1")]]
+    );
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT id, src FROM s1.v_nested", &sp_s2).unwrap()),
+        vec![vec![Value::Int64(1), Value::text("from_s1")]]
+    );
+
+    // 2. Schema-first search_path resolution: view in s1 shadows base table in s2 under (s1, s2),
+    //    while base table in s2 wins under (s2, s1).
+    execute_sql(
+        &e,
+        "CREATE TABLE s2.rel (id BIGINT PRIMARY KEY, origin TEXT)",
+    )
+    .unwrap();
+    execute_sql(&e, "INSERT INTO s2.rel VALUES (1, 'table_s2')").unwrap();
+    execute_sql(
+        &e,
+        "CREATE VIEW s1.rel AS SELECT 1 AS id, 'view_s1' AS origin",
+    )
+    .unwrap();
+
+    let sp_12 = Arc::new(Statement::new().with_search_path(vec!["s1".to_owned(), "s2".to_owned()]));
+    let sp_21 = Arc::new(Statement::new().with_search_path(vec!["s2".to_owned(), "s1".to_owned()]));
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT origin FROM rel", &sp_12).unwrap()),
+        vec![vec![Value::text("view_s1")]]
+    );
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT origin FROM rel", &sp_21).unwrap()),
+        vec![vec![Value::text("table_s2")]]
+    );
+
+    // 3. GENERATED ALWAYS AS IDENTITY: OVERRIDING USER VALUE SELECT + ON CONFLICT DO UPDATE.
+    execute_sql(
+        &e,
+        "CREATE TABLE id_always (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            label TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE src_rows (k BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "INSERT INTO src_rows VALUES (900, 'alpha'), (901, 'beta')",
+    )
+    .unwrap();
+
+    // Without OVERRIDING, INSERT ... SELECT targeting GENERATED ALWAYS column must fail.
+    let err = execute_sql(
+        &e,
+        "INSERT INTO id_always (id, label) SELECT k, label FROM src_rows ORDER BY k",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot insert a non-DEFAULT value"),
+        "unexpected error: {err}"
+    );
+
+    // With OVERRIDING USER VALUE, selected identity values (900, 901) are ignored and generated.
+    execute_sql(
+        &e,
+        "INSERT INTO id_always (id, label) OVERRIDING USER VALUE SELECT k, label FROM src_rows ORDER BY k",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&e, "SELECT id, label FROM id_always ORDER BY id"),
+        vec![
+            vec![Value::Int64(1), Value::text("alpha")],
+            vec![Value::Int64(2), Value::text("beta")],
+        ]
+    );
+
+    // ON CONFLICT DO UPDATE assigning non-DEFAULT to GENERATED ALWAYS column must fail.
+    let err = execute_sql(
+        &e,
+        "INSERT INTO id_always (id, label) OVERRIDING SYSTEM VALUE VALUES (1, 'new')
+         ON CONFLICT (id) DO UPDATE SET id = 42, label = EXCLUDED.label",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("can only be updated to DEFAULT"),
+        "unexpected error: {err}"
+    );
+
+    // ON CONFLICT DO UPDATE updating non-identity column succeeds cleanly.
+    execute_sql(
+        &e,
+        "INSERT INTO id_always (id, label) OVERRIDING SYSTEM VALUE VALUES (1, 'alpha_upd')
+         ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&e, "SELECT id, label FROM id_always ORDER BY id"),
+        vec![
+            vec![Value::Int64(1), Value::text("alpha_upd")],
+            vec![Value::Int64(2), Value::text("beta")],
+        ]
+    );
+}
