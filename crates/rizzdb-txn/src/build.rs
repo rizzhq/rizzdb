@@ -941,6 +941,10 @@ impl EngineInner {
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);
         loop {
+            // Sample progress generation BEFORE reading `catalog_snapshot` / `visible_ts` so a
+            // concurrent `index_ready` (`swap_for_ddl` -> `visible_ts.store(Release)` ->
+            // `progress.bump()`) can never race with our wait.
+            let seen = self.lsm_env.progress.generation();
             if let Some(e) = self.builds.failure(i) {
                 return Err(e);
             }
@@ -964,9 +968,14 @@ impl EngineInner {
                     message: format!("index {:?} is not an ordered index", def.name),
                 });
             }
-            if let Some(t1) = store.catalog.index_ready(version, i) {
-                return Ok(t1);
-            }
+            let awaiting_visible_ts = if let Some(t1) = store.catalog.index_ready(version, i) {
+                if self.visible_ts() >= t1 {
+                    return Ok(t1);
+                }
+                true
+            } else {
+                false
+            };
             if let Some(e) = self.builds.failure(i) {
                 return Err(e);
             }
@@ -992,17 +1001,17 @@ impl EngineInner {
                     coverage: None,
                 });
             }
-            // Review of 6b/7a (3): sleep on the progress generation (bumped by builds, drops
-            // and `IndexReady`) instead of spinning. When backed by a real concurrent worker pool
-            // (not a deterministic single-threaded test executor), also help step this build on
-            // the waiting thread so multi-index builds saturate caller + worker cores.
-            let seen = self.lsm_env.progress.generation();
-            let can_help = !self.tasks.background.load(Ordering::Acquire)
-                || self
-                    .tasks
-                    .executor
-                    .as_deref()
-                    .is_some_and(|e| e.concurrent_workers() > 0);
+            // Sleep on the progress generation (bumped by builds, drops and `IndexReady` after
+            // `visible_ts` advances) instead of spinning. When backed by a real concurrent worker
+            // pool (not a deterministic single-threaded test executor), also help step this build
+            // on the waiting thread so multi-index builds saturate caller + worker cores.
+            let can_help = !awaiting_visible_ts
+                && (!self.tasks.background.load(Ordering::Acquire)
+                    || self
+                        .tasks
+                        .executor
+                        .as_deref()
+                        .is_some_and(|e| e.concurrent_workers() > 0));
             let step = if can_help {
                 let s = self.build_step(i);
                 if s != Step::Idle {
