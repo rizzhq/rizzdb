@@ -822,6 +822,7 @@ impl SelectPlan {
                 )?;
             }
             let sorted = sorter.finish()?;
+            let mut held = Reservation::new(env.rc);
             let mut cols: Vec<Column> = visible_types
                 .iter()
                 .map(|dt| Column::with_capacity(*dt, OUT_BATCH_ROWS))
@@ -846,6 +847,14 @@ impl SelectPlan {
                             skipped_offset += 1;
                             continue;
                         }
+                        if env.rc.metered() {
+                            let row_b: usize = row
+                                .iter()
+                                .take(self.visible)
+                                .map(rizzdb_core::query_memory::value_bytes)
+                                .sum();
+                            held.grow(row_b.max(8))?;
+                        }
                         for (c, v) in cols.iter_mut().zip(row.iter().take(self.visible)) {
                             c.push(v);
                         }
@@ -853,12 +862,15 @@ impl SelectPlan {
                     }
                 }
             }
-            let out = if emitted == 0 {
-                None
+            let out: Vec<ResultBatch> = if emitted == 0 {
+                Vec::new()
             } else {
-                Some(ResultBatch::new(cols))
+                vec![ResultBatch::new(cols)]
             };
-            return Ok(Box::new(out.map(Ok).into_iter()));
+            return Ok(Box::new(HeldLockingBatches {
+                rows: out.into_iter(),
+                _held: held,
+            }));
         }
 
         // Unsorted streaming locking scan: filter each batch, lock rows in scan order, apply
@@ -928,7 +940,10 @@ impl SelectPlan {
                 break 'batches;
             }
         }
-        Ok(Box::new(out_batches.into_iter().map(Ok)))
+        Ok(Box::new(HeldLockingBatches {
+            rows: out_batches.into_iter(),
+            _held: held,
+        }))
     }
 
     /// The filtered and projected rows of the source, before sort, offset and limit (in the
@@ -2665,4 +2680,19 @@ fn charged<'a>(batches: Batches<'a>, rc: &'a dyn rizzdb_core::ctx::Resources) ->
         Reservation::new(rc).grow(bytes)?;
         Ok(b)
     }))
+}
+
+/// Iterator over materialized `SELECT ... FOR UPDATE/SHARE` batches that keeps its
+/// `QueryMemoryPool` reservation alive until the batches are consumed.
+struct HeldLockingBatches<'a> {
+    rows: std::vec::IntoIter<ResultBatch>,
+    _held: Reservation<'a>,
+}
+
+impl Iterator for HeldLockingBatches<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(Ok)
+    }
 }

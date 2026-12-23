@@ -145,6 +145,19 @@ SELECT (SELECT COUNT(*) FROM (SELECT 1 AS id) d WHERE id = 1) AS inner_shadow
   FROM pg_sub_a
   WHERE id = 1;
 
+-- Correlated EXISTS / NOT EXISTS with target-list SRFs (unnest, generate_series)
+CREATE TABLE pg_sub_srf (id INT PRIMARY KEY, n INT NOT NULL, arr INT[]);
+INSERT INTO pg_sub_srf VALUES
+    (1, 0, '{}'),
+    (2, 2, '{10,20}'),
+    (3, 0, NULL),
+    (4, 1, '{30}');
+SELECT id FROM pg_sub_srf s WHERE EXISTS (SELECT unnest(s.arr)) ORDER BY id;
+SELECT id FROM pg_sub_srf s WHERE NOT EXISTS (SELECT unnest(s.arr)) ORDER BY id;
+SELECT id FROM pg_sub_srf s WHERE EXISTS (SELECT generate_series(1, s.n)) ORDER BY id;
+SELECT id FROM pg_sub_srf s WHERE NOT EXISTS (SELECT generate_series(1, s.n)) ORDER BY id;
+DROP TABLE pg_sub_srf;
+
 DROP TABLE pg_sub_b;
 DROP TABLE pg_sub_a;
 

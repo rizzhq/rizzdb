@@ -356,6 +356,13 @@ pub fn eval_row(
                     .unwrap_or(DataType::Text);
                 return rizzdb_core::array::array_subscript_1d(raw, elem_dt, idx);
             }
+            if name == "ARRAY_POSITION" {
+                let elem_dt = args
+                    .first()
+                    .and_then(TypedExpr::describe_data_type)
+                    .and_then(DataType::array_elem);
+                return crate::funcs::eval_array_position(&vals, elem_dt, env.rc);
+            }
             if let Some(hook) = env.catalog_funcs
                 && let Some(out) = hook(name, &vals)
             {

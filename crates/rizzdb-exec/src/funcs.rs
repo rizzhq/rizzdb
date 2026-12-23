@@ -1865,52 +1865,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 _ => Err(invalid("ARRAY_CAT expects array arguments")),
             }
         }
-        "ARRAY_POSITION" => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(invalid("ARRAY_POSITION requires 2 or 3 arguments"));
-            }
-            let arr = eval(&args[0])?;
-            let target = eval(&args[1])?;
-            let start = match args.get(2) {
-                Some(a) => match eval(a)?.as_i64() {
-                    Some(v) => Some(v),
-                    None => return Ok(Value::Null),
-                },
-                None => None,
-            };
-            let Value::Text(raw) = arr else {
-                return Ok(Value::Null);
-            };
-            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-            if parsed.dims.is_empty() {
-                return Ok(Value::Null);
-            }
-            if parsed.dims.len() != 1 {
-                return Err(invalid(
-                    "searching for elements in multidimensional arrays is not supported",
-                ));
-            }
-            let lb = i64::from(parsed.lower_bounds[0]);
-            let start_idx = match start {
-                Some(s) if s > lb => (s - lb) as usize,
-                _ => 0,
-            };
-            let target_opt = match &target {
-                Value::Null => None,
-                Value::Text(s) => Some(s.to_string()),
-                other => other.pg_text(),
-            };
-            for (i, elem) in parsed.elems.iter().enumerate().skip(start_idx) {
-                if (i & 0x3ff) == 0 {
-                    rc.check_cancel()?;
-                }
-                if elem == &target_opt {
-                    let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
-                    return Ok(Value::Int32(pos));
-                }
-            }
-            Ok(Value::Null)
-        }
+        "ARRAY_POSITION" => eval_array_position(args, None, rc),
         "PG_ARRAY_INDEX" => {
             if args.len() != 2 {
                 return Err(invalid("array subscript requires 2 operands"));
@@ -1931,6 +1886,93 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
         )),
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
+}
+
+/// Evaluates `ARRAY_POSITION(arr, target [, start])` using typed SQL equality when `elem_dt` is
+/// known (handling `TIMESTAMPTZ[]`, mixed-scale `NUMERIC[]`, and cross-numeric matches) and
+/// checked start-bound arithmetic.
+pub(crate) fn eval_array_position(
+    args: &[Value],
+    elem_dt: Option<DataType>,
+    rc: &dyn Resources,
+) -> Result<Value> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(invalid("ARRAY_POSITION requires 2 or 3 arguments"));
+    }
+    let start = match args.get(2) {
+        Some(a) => match a.as_i64() {
+            Some(v) => Some(v),
+            None => return Ok(Value::Null),
+        },
+        None => None,
+    };
+    let Value::Text(raw) = &args[0] else {
+        return Ok(Value::Null);
+    };
+    let (parsed, _guard) = parse_pg_array_metered(rc, raw)?;
+    if parsed.dims.is_empty() {
+        return Ok(Value::Null);
+    }
+    if parsed.dims.len() != 1 {
+        return Err(invalid(
+            "searching for elements in multidimensional arrays is not supported",
+        ));
+    }
+    let lb = i64::from(parsed.lower_bounds[0]);
+    let start_idx = match start {
+        Some(s) if s > lb => match s.checked_sub(lb).and_then(|d| usize::try_from(d).ok()) {
+            Some(idx) => idx,
+            None => return Ok(Value::Null),
+        },
+        _ => 0,
+    };
+    let target = &args[1];
+    if *target == Value::Null {
+        for (i, elem) in parsed.elems.iter().enumerate().skip(start_idx) {
+            if (i & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
+            if elem.is_none() {
+                let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+                return Ok(Value::Int32(pos));
+            }
+        }
+        return Ok(Value::Null);
+    }
+    if let Some(dt) = elem_dt {
+        let target_val = match target {
+            Value::Text(s) if dt != DataType::Text => dt.parse_array_element(s)?,
+            other => other.clone(),
+        };
+        for (i, elem) in parsed.elems.iter().enumerate().skip(start_idx) {
+            if (i & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
+            if let Some(s) = elem {
+                let elem_val = dt.parse_array_element(s)?;
+                if safe_sql_cmp(&elem_val, &target_val)? == Some(Ordering::Equal) {
+                    let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+                    return Ok(Value::Int32(pos));
+                }
+            }
+        }
+        return Ok(Value::Null);
+    }
+    let target_opt = match target {
+        Value::Null => None,
+        Value::Text(s) => Some(s.to_string()),
+        other => other.pg_text(),
+    };
+    for (i, elem) in parsed.elems.iter().enumerate().skip(start_idx) {
+        if (i & 0x3ff) == 0 {
+            rc.check_cancel()?;
+        }
+        if elem == &target_opt {
+            let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+            return Ok(Value::Int32(pos));
+        }
+    }
+    Ok(Value::Null)
 }
 
 /// Hard ceiling on a single dynamically constructed scalar string/array/JSON result.

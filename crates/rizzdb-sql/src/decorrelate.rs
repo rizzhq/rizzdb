@@ -501,11 +501,11 @@ fn extract_decorrelatable_filter(
 pub fn try_decorrelate_filter(expr: &TypedExpr) -> Option<DecorrelatedFilter> {
     match expr {
         TypedExpr::Exists { subquery, negated } => {
-            if subquery
-                .projections
-                .iter()
-                .any(|p| expr_contains_agg(&p.expr) || expr_has_outer_refs(&p.expr))
-                || order_by_has_agg_or_outer(&subquery.order_by)
+            if subquery.projections.iter().any(|p| {
+                expr_contains_agg(&p.expr)
+                    || expr_has_outer_refs(&p.expr)
+                    || crate::contains_srf(&p.expr)
+            }) || order_by_has_agg_or_outer(&subquery.order_by)
             {
                 return None;
             }
@@ -529,7 +529,10 @@ pub fn try_decorrelate_filter(expr: &TypedExpr) -> Option<DecorrelatedFilter> {
                 return None;
             }
             let inner_val = &subquery.projections[0].expr;
-            if expr_contains_agg(inner_val) || !is_pure_local_scalar(inner_val) {
+            if expr_contains_agg(inner_val)
+                || crate::contains_srf(inner_val)
+                || !is_pure_local_scalar(inner_val)
+            {
                 return None;
             }
             let (keys, residual_filter) = extract_decorrelatable_filter(subquery)?;

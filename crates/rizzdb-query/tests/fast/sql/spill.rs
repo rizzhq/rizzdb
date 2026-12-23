@@ -696,3 +696,197 @@ fn window_operator_respects_memory_budget_and_cancellation() {
     assert_eq!(rows.len(), 5);
     assert_eq!(ok_pool.used(), 0);
 }
+
+#[test]
+fn volatile_aggregate_spill_and_overflow_evaluate_nextval_once() {
+    use rizzdb_query::SqlResult;
+
+    let vfs = Arc::new(SimVfs::new(4921));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_vol (id INT PRIMARY KEY, grp INT NOT NULL)",
+    )
+    .unwrap();
+    let vals: Vec<String> = (1..=400_i64)
+        .map(|i| format!("({i}, {})", i % 100))
+        .collect();
+    insert_chunked(&engine, "t_vol", &vals);
+    execute_sql(&engine, "CREATE SEQUENCE seq_vol_spill").unwrap();
+    execute_sql(&engine, "CREATE SEQUENCE seq_vol_ovf").unwrap();
+
+    // 1. Grouped aggregate under a metered tight pool: must spill cleanly and invoke nextval()
+    //    EXACTLY ONCE per input row (400 times, sum = 400*401/2 = 80200).
+    let pool = Arc::new(QueryMemoryPool::new(256 * 1024));
+    let st = Arc::new(Statement::new().metered(Some(&pool)));
+    let mut tx = engine.begin();
+    let res = {
+        let _g = st.enter(&tx).unwrap();
+        rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "SELECT grp, SUM(nextval('seq_vol_spill')) FROM t_vol GROUP BY grp",
+        )
+        .unwrap()
+    };
+    let SqlResult::Query(rs) = res else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs.row_count(), 100);
+    let total_sum: i128 = rs
+        .rows()
+        .map(|r| match r.get(1) {
+            Value::Int64(v) => i128::from(v),
+            Value::Decimal(d) => d.units() / 10_i128.pow(u32::from(d.scale())),
+            other => panic!("unexpected sum value {other:?}"),
+        })
+        .sum();
+    assert_eq!(
+        total_sum,
+        400 * 401 / 2,
+        "volatile aggregate sum mismatch (double evaluation?)"
+    );
+    let SqlResult::Query(nv) =
+        rizzdb_query::execute_sql_in_txn(&mut tx, "SELECT nextval('seq_vol_spill')").unwrap()
+    else {
+        panic!("expected nextval query");
+    };
+    assert_eq!(
+        nv.rows().next().unwrap().get(0),
+        Value::Int64(401),
+        "expected sequence to advance exactly 400 times during spilled aggregate"
+    );
+    tx.commit().unwrap();
+    assert_eq!(pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "volatile aggregate spill");
+
+    // 2. Ungrouped aggregate whose SUM overflows i64 (would previously trigger kernel Overflow
+    //    fallback and re-scan nextval()): must fail with NumericOverflow after ONE pass (never
+    //    advancing seq_vol_ovf twice).
+    execute_sql(&engine, "CREATE TABLE t_ovf (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO t_ovf VALUES (1), (2), (3), (4)").unwrap();
+    let mut tx = engine.begin();
+    let err = rizzdb_query::execute_sql_in_txn(
+        &mut tx,
+        "SELECT SUM(nextval('seq_vol_ovf') + 5000000000000000000) FROM t_ovf",
+    )
+    .expect_err("i64 sum overflow should return NumericOverflow");
+    assert!(matches!(err, Error::NumericOverflow), "got {err:?}");
+    let SqlResult::Query(nv) =
+        rizzdb_query::execute_sql_in_txn(&mut tx, "SELECT nextval('seq_vol_ovf')").unwrap()
+    else {
+        panic!("expected nextval query");
+    };
+    assert_eq!(
+        nv.rows().next().unwrap().get(0),
+        Value::Int64(5),
+        "expected sequence to advance exactly 4 times during overflowing aggregate (no re-scan)"
+    );
+    tx.commit().unwrap();
+}
+
+#[test]
+fn sorted_select_for_update_enforces_query_memory_pool_and_exists_srf_norec_and_array_pos() {
+    use rizzdb_query::SqlResult;
+
+    let vfs = Arc::new(SimVfs::new(4922));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // 1. Sorted SELECT ... FOR UPDATE must charge materialized output rows to QueryMemoryPool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE lock_mem (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "x".repeat(256);
+    let vals: Vec<String> = (0..1500_i64)
+        .map(|i| format!("({i}, 'row-{i:04}-{pad}')"))
+        .collect();
+    insert_chunked(&engine, "lock_mem", &vals);
+
+    let tight_pool = Arc::new(QueryMemoryPool::new(64 * 1024));
+    let st_tight = Arc::new(Statement::new().metered(Some(&tight_pool)));
+    {
+        let mut tx = engine.begin();
+        let err = {
+            let _g = st_tight.enter(&tx).unwrap();
+            rizzdb_query::execute_sql_in_txn(
+                &mut tx,
+                "SELECT id, payload FROM lock_mem ORDER BY id DESC FOR UPDATE",
+            )
+            .expect_err("sorted FOR UPDATE over 1500 wide rows must hit 64 KiB QueryMemoryPool")
+        };
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+    }
+    assert_eq!(tight_pool.used(), 0, "sorted FOR UPDATE leaked pool bytes");
+
+    let ok_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+    let st_ok = Arc::new(Statement::new().metered(Some(&ok_pool)));
+    {
+        let mut tx = engine.begin();
+        let res = {
+            let _g = st_ok.enter(&tx).unwrap();
+            rizzdb_query::execute_sql_in_txn(
+                &mut tx,
+                "SELECT id, payload FROM lock_mem ORDER BY id DESC LIMIT 5 FOR UPDATE",
+            )
+            .unwrap()
+        };
+        let SqlResult::Query(rs) = res else {
+            panic!("expected query result");
+        };
+        assert_eq!(rs.row_count(), 5);
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        ok_pool.used(),
+        0,
+        "sorted FOR UPDATE leaked pool bytes on ok path"
+    );
+
+    // 2. SQLancer NoREC oracle for correlated EXISTS / NOT EXISTS + target-list SRFs.
+    execute_sql(
+        &engine,
+        "CREATE TABLE srf_outer (id INT PRIMARY KEY, n INT NOT NULL, arr INT[])",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO srf_outer VALUES (1, 0, '{}'), (2, 2, '{10,20}'), (3, 0, NULL), (4, 1, '{30}')",
+    )
+    .unwrap();
+    for pred in [
+        "EXISTS (SELECT unnest(s.arr))",
+        "NOT EXISTS (SELECT unnest(s.arr))",
+        "EXISTS (SELECT generate_series(1, s.n))",
+        "NOT EXISTS (SELECT generate_series(1, s.n))",
+    ] {
+        let opt_cnt = query_rows(
+            &engine,
+            &format!("SELECT COUNT(*) FROM srf_outer s WHERE {pred}"),
+        );
+        let norec_cnt = query_rows(
+            &engine,
+            &format!("SELECT SUM(CASE WHEN {pred} THEN 1 ELSE 0 END) FROM srf_outer s"),
+        );
+        assert_eq!(opt_cnt, norec_cnt, "NoREC mismatch for `{pred}`");
+    }
+
+    // 3. ARRAY_POSITION checked bounds with i64::MAX / i64::MIN on negative lower bound.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT array_position('[-5:-4]={10,20}'::int4[], 20, 9223372036854775807)"
+        ),
+        vec![vec![Value::Null]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT array_position('[-5:-4]={10,20}'::int4[], 20, -9223372036854775808)"
+        ),
+        vec![vec![Value::Int32(-4)]]
+    );
+}
