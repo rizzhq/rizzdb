@@ -1,14 +1,36 @@
 # Reference implementations
 
-Open-source databases we study when designing an issue. They are shallow clones in `refs/`
-(gitignored), fetched or updated with:
+Open-source databases we study when designing an issue or milestone. They are shallow clones in
+`refs/` (gitignored), fetched or updated with:
 
 ```bash
-./scripts/fetch-refs.py
+./scripts/fetch-refs.py                 # clone or update every reference repo
+./scripts/fetch-refs.py cockroach pgbouncer  # update only selected repo(s)
 ```
 
-**Study, don't copy.** Read these for ideas and failure modes we need to handle. Do not paste
-their code; if a design is adapted closely, cite the source file in the spec or ADR.
+**Study, don't copy.** Read these for ideas, invariants, and failure modes we need to handle. Do
+not paste their code; if a design is adapted closely, cite the verified source file in the spec or
+ADR.
+
+## How to study references
+
+Run this workflow before activating a milestone, planning a rewrite, or designing any non-trivial
+subsystem:
+
+1. **Map & sync:** find relevant repositories below and refresh them with
+   `./scripts/fetch-refs.py [name ...]`. If the domain lacks a strong clone or a monorepo's sparse
+   checkout omits the relevant directory, add it to [`scripts/fetch-refs.py`](../scripts/fetch-refs.py)
+   first and fetch it.
+2. **Compare 2–4 references in parallel:** for multi-area work, split by architectural domain
+   (one read-only `research` subagent per area) and inspect multiple engines side by side so we
+   catch where mature databases disagree and why.
+3. **Stress-test against RizzDB:** compare our proposed design against the reference code for edge
+   cases, concurrency/crash/OOM failure modes, and RizzDB constraints (`ADR-0011` deterministic
+   seams, `ADR-0050` minimal deps, `unsafe_code = "deny"`).
+4. **Verdict + verified paths:** produce an explicit `Confirmed` / `Refine` / `Rethink` verdict
+   for each area with file paths and symbols verified directly in `refs/` (never cite from memory).
+5. **Persist the map:** fold refinements into the milestone/issue spec or ADR, and append newly
+   verified `Topic → Where to look` rows below so future sessions do not re-search from scratch.
 
 ## What to read, by RizzDB topic
 
@@ -52,11 +74,11 @@ their code; if a design is adapted closely, cite the source file in the spec or 
 | Transactional catalog, schema-first `search_path`, canonical views & `GENERATED ALWAYS` | `cockroach/pkg/sql/catalog/resolver/resolver.go` (`ResolveExisting`, `ResolveTarget`), `cockroach/pkg/sql/catalog/descs/collection.go`, `uncommitted_descriptors.go`, `cockroach/pkg/sql/opt/optbuilder/create_view.go`, `util.go` (`resolveDataSource`), `insert.go`, `update.go` (`addUpdateCols`) |
 | Cascades decorrelation (`EXISTS` + SRFs), volatility guards & typed array builtins | `cockroach/pkg/sql/opt/norm/rules/decorrelate.opt`, `scalar.opt` (`EliminateExists*`), `project_set.opt`, `join.opt`, `cockroach/pkg/sql/opt/props/volatility.go`, `cockroach/pkg/sql/opt/memo/logical_props_builder.go`, `cockroach/pkg/sql/sem/builtins/builtins.go` (`array_position`) |
 | Automated SQL logic-bug oracles (TLP, NoREC, PQS, DQE) & query fuzzing | `sqlancer/src/sqlancer/common/oracle/NoRECOracle.java`, `TLPWhereOracle.java`, `DQEBase.java`; `sqlancer/src/sqlancer/postgres/PostgresOracleFactory.java`, `oracle/PostgresPivotedQuerySynthesisOracle.java`, `oracle/tlp/PostgresTLPAggregateOracle.java`, `gen/PostgresExpressionGenerator.java`, `gen/PostgresInsertGenerator.java`; `cockroach/pkg/internal/sqlsmith/tlp.go`, `scalar.go` (`makeExists`, `makeUseSequence`) |
-| Native SQL arrays, inner-NULL ordering, order-preserving list keys & `int2vector` | `postgres/src/include/utils/array.h`, `postgres/src/backend/utils/adt/arrayfuncs.c` (`array_cmp`, `array_eq`, `hash_array`, `array_in`), `int.c` (`int2vectorin`), `oid.c` (`oidvectorin`), `numeric.c` (`cmp_numerics`, `hash_numeric`); `duckdb/src/common/vector_operations/comparison_operators.cpp` (`DistinctNullComparator`); `arrow-rs/arrow-row/src/list.rs` (`encode_one`), `variable.rs`, `lib.rs`; `cockroach/pkg/sql/sem/tree/parse_array.go`, `datum.go` (`DTimestampTZ`) |
+| Native SQL arrays, inner-NULL ordering, order-preserving list keys & `int2vector` | `postgres/src/include/utils/array.h`, `postgres/src/backend/utils/adt/arrayfuncs.c` (`array_cmp`, `array_eq`, `hash_array`, `array_in`), `int.c` (`int2vectorin`), `oid.c` (`oidvectorin`), `numeric.c` (`cmp_numerics`, `hash_numeric`); `duckdb/src/common/vector_operations/comparison_operators.cpp` (`DistinctNullComparator`); `arrow-rs/arrow-row/src/list.rs` (`encode_one`), `variable.rs`, `lib.rs`; `cockroach/pkg/sql/sem/tree/parse_array.go`, `datum.go` (`DTimestampTZ`), `pkg/sql/rowenc/encoded_datum.go`, `index_encoding.go`, `pkg/util/encoding/decimal.go`, `encoding.go` |
 | Unified FD file cache, singleflight reopen & generic segment lifecycle | `pebble/file_cache.go` (`FileCache`), `pebble/internal/genericcache/shard.go` (`findOrCreateValue`), `pebble/commit.go` (`commitPipeline.publish`); `rocksdb/db/table_cache.cc`, `db/blob/blob_file_cache.cc`, `cache/lru_cache.cc`; `tantivy/src/index/segment_reader.rs`, `src/plugin.rs` (`SegmentPlugin`), `src/indexer/segment_manager.rs`, `src/indexer/segment_updater.rs`, `src/reader/mod.rs` |
 | CTE DAG/inlining, spilling `Window`/`SetOp`, RAII memory reservations & volatility | `postgres/src/backend/optimizer/plan/subselect.c` (`SS_process_ctes`), `executor/nodeCtescan.c`, `executor/nodeWindowAgg.c` (`tuplestore_trim`, `invtransfn`), `executor/nodeSetOp.c` (`setop_retrieve_sorted`), `optimizer/path/joinpath.c` (`get_memoize_path`); `duckdb/src/optimizer/cte_inlining.cpp`, `execution/operator/aggregate/physical_window.cpp`, `function/window/window_aggregate_function.cpp`, `execution/physical_plan/plan_set_operation.cpp`; `datafusion/datafusion/execution/src/memory_pool/mod.rs` (`MemoryReservation`), `pool.rs`, `drift.rs`; `cockroach/pkg/sql/opt/optbuilder/with.go`, `norm/with_funcs.go` |
-| Drift-free sharded memory accounting & scalable deadlock detection | `duckdb/src/include/duckdb/storage/buffer/buffer_pool.hpp`, `src/storage/buffer/buffer_pool.cpp` (`MemoryUsageCounters` signed `int64_t` + `TOTAL_MEMORY_USAGE_INDEX`); `rocksdb/cache/clock_cache.cc`, `cache_reservation_manager.h`; `postgres/src/backend/storage/lmgr/deadlock.c`, `proc.c` (`deadlock_timeout`); `mysql/storage/innobase/lock/lock0wait.cc`; `tikv/src/server/lock_manager/deadlock.rs` (`DetectTable`) |
-| Transactional GUCs (`GucStack`), `SIGTERM` drain, `CancelRequest`, `SCRAM-PLUS` & streaming portals | `postgres/src/backend/utils/misc/guc.c` (`GucStack`, `push_old_value`, `AtEOXact_GUC`, `ReportChangedGUCOptions`), `utils/misc/README`, `libpq/auth-scram.c` (`mock_scram_secret`, channel binding), `tcop/pquery.c` (`PORTAL_ONE_SELECT`, `FillPortalStore`), `postmaster/postmaster.c`, `storage/ipc/latch.c`; `cockroach/pkg/sql/pgwire/server.go` (`WaitForSQLConnsToClose`, `drainImpl`), `pre_serve.go`, `conn.go`, `conn_executor_exec.go`; `pgwire/src/api/auth/sasl/scram.rs`, `api/portal.rs` |
+| Drift-free sharded memory accounting & scalable deadlock detection | `duckdb/src/include/duckdb/storage/buffer/buffer_pool.hpp`, `src/storage/buffer/buffer_pool.cpp` (`MemoryUsageCounters` signed `int64_t` + `TOTAL_MEMORY_USAGE_INDEX`); `rocksdb/cache/clock_cache.cc`, `cache_reservation_manager.h`; `postgres/src/backend/storage/lmgr/deadlock.c`, `proc.c` (`deadlock_timeout`); `mysql/storage/innobase/lock/lock0wait.cc`; `tikv/src/server/lock_manager/deadlock.rs` (`DetectTable`); `cockroach/pkg/kv/kvserver/concurrency/lock_table.go`, `lock_table_waiter.go` |
+| Transactional GUCs (`GucStack`), `SIGTERM` drain, `CancelRequest`, `SCRAM-PLUS` & streaming portals | `postgres/src/backend/utils/misc/guc.c` (`GucStack`, `push_old_value`, `AtEOXact_GUC`, `ReportChangedGUCOptions`), `utils/misc/README`, `libpq/auth-scram.c` (`mock_scram_secret`, channel binding), `tcop/pquery.c` (`PORTAL_ONE_SELECT`, `FillPortalStore`), `postmaster/postmaster.c`, `storage/ipc/latch.c`; `cockroach/pkg/sql/pgwire/server.go` (`WaitForSQLConnsToClose`, `drainImpl`), `pre_serve.go`, `conn.go`, `conn_executor_exec.go`; `pgwire/src/api/auth/sasl/scram.rs`, `api/portal.rs`; `pgbouncer/src/client.c`, `scram.c`, `sbuf.c`, `pooler.c`, `varcache.c` |
 | Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
 
 ## Repositories
@@ -87,9 +109,10 @@ their code; if a design is adapted closely, cite the source file in the spec or 
 | lucene | github.com/apache/lucene | Java | Apache-2.0 | Core search algorithms behind Elasticsearch: WANDScorer, BM25, BKD point trees; sparse checkout (`lucene/core/src/java`) |
 | victoriametrics | github.com/VictoriaMetrics/VictoriaMetrics | Go | Apache-2.0 | High-compression time-series/OTel merge-tree storage and delta/zstd encodings; sparse checkout (`lib/storage`, `lib/mergeset`, `lib/encoding`) |
 | pebble | github.com/cockroachdb/pebble | Go | Apache-2.0 / BSD-3-Clause | Go LSM with strict refcounted file/obsolete-file lifecycle, zombie reader pinning, manifest/WAL recovery, and `internal/metamorphic` randomized equivalence testing |
-| cockroach | github.com/cockroachdb/cockroach | Go | BSL-1.1 (study only) | Memory-safe PG v3 wire protocol (`pgwire`), Cascades optimizer (`opt`), transactional catalog/views/`search_path`, query cache, and `sqlsmith`; sparse checkout (`pkg/sql/pgwire`, `pkg/sql/opt`, `pkg/sql/catalog`, `pkg/sql/sem`, `pkg/sql/querycache`, `pkg/internal/sqlsmith`) |
+| cockroach | github.com/cockroachdb/cockroach | Go | BSL-1.1 (study only) | Memory-safe PG v3 wire protocol (`pgwire`), Cascades optimizer (`opt`), transactional catalog/views/`search_path`, query cache, datum/decimal key encoding (`rowenc`, `util/encoding`), concurrency lock table (`kvserver/concurrency`), and `sqlsmith`; sparse checkout (`pkg/sql/pgwire`, `pkg/sql/opt`, `pkg/sql/catalog`, `pkg/sql/sem`, `pkg/sql/rowenc`, `pkg/sql/querycache`, `pkg/internal/sqlsmith`, `pkg/util/encoding`, `pkg/kv/kvserver/concurrency`) |
 | sqlancer | github.com/sqlancer/sqlancer | Java | MIT | Automated SQL logic-bug oracles (TLP, NoREC, PQS, DQE, CERT) and PostgreSQL dialect query generator |
 | foundationdb | github.com/apple/foundationdb | C++ | Apache-2.0 | Deterministic simulation at scale (`BUGGIFY`), unified read-your-writes transaction buffer (`ReadYourWritesTransaction` / `RYWIterator`), and design docs; sparse checkout (`fdbclient`, `flow`, `design`) |
+| pgbouncer | github.com/pgbouncer/pgbouncer | C | ISC | Lightweight event-driven PostgreSQL connection multiplexer, non-blocking pre-auth/`CancelRequest` demux, SCRAM verifier handling, and session GUC tracking (`varcache.c`) |
 
 Candidates for later, not cloned yet: Lance (versioned columnar format).
 

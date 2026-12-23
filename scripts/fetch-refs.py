@@ -45,6 +45,7 @@ REPOS = [
     ("cockroach", "https://github.com/cockroachdb/cockroach.git"),
     ("sqlancer", "https://github.com/sqlancer/sqlancer.git"),
     ("foundationdb", "https://github.com/apple/foundationdb.git"),
+    ("pgbouncer", "https://github.com/pgbouncer/pgbouncer.git"),
 ]
 
 # Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
@@ -59,8 +60,11 @@ SPARSE_PATHS: dict[str, tuple[str, ...]] = {
         "pkg/sql/opt",
         "pkg/sql/catalog",
         "pkg/sql/sem",
+        "pkg/sql/rowenc",
         "pkg/sql/querycache",
         "pkg/internal/sqlsmith",
+        "pkg/util/encoding",
+        "pkg/kv/kvserver/concurrency",
     ),
     "foundationdb": ("fdbclient", "flow", "design"),
 }
@@ -100,11 +104,31 @@ def sync_repo(refs: Path, name: str, url: str) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "names",
+        nargs="*",
+        help="Optional subset of repository names to clone or update (default: all).",
+    )
+    args = parser.parse_args(argv)
+    by_name = dict(REPOS)
+    if args.names:
+        unknown = [n for n in args.names if n not in by_name]
+        if unknown:
+            print(
+                f"fetch-refs: unknown repository name(s): {' '.join(unknown)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        selected = [(n, by_name[n]) for n in dict.fromkeys(args.names)]
+    else:
+        selected = list(REPOS)
+
     refs = ROOT / "refs"
     refs.mkdir(exist_ok=True)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = [(name, pool.submit(sync_repo, refs, name, url)) for name, url in REPOS]
+        futures = [(name, pool.submit(sync_repo, refs, name, url)) for name, url in selected]
         failed = [name for name, fut in futures if not fut.result()]
     if failed:
         print(f"not fetched: {' '.join(failed)}", file=sys.stderr, flush=True)

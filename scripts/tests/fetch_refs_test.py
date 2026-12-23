@@ -141,6 +141,26 @@ class Usage(unittest.TestCase):
             fetch_refs.main(["--bogus"])
         self.assertEqual(exit_.exception.code, 2)
 
+    def test_selective_repo_filter_and_unknown_name(self):
+        seen: list[str] = []
+
+        def fake_sync(_refs: Path, name: str, _url: str) -> bool:
+            seen.append(name)
+            return True
+
+        with (
+            mock.patch.object(fetch_refs, "sync_repo", side_effect=fake_sync),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            rc_bad = fetch_refs.main(["does-not-exist"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("unknown repository name(s): does-not-exist", err.getvalue())
+            self.assertEqual(seen, [])
+
+            rc_ok = fetch_refs.main(["pgbouncer", "cockroach", "pgbouncer"])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(sorted(seen), ["cockroach", "pgbouncer"])
+
 
 if __name__ == "__main__":
     unittest.main()
