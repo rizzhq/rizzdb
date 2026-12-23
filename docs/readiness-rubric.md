@@ -46,7 +46,12 @@ subsystem therefore carries **three distinct numbers**:
 1. **Correctness & Invariant Enforcement** — Are invariants enforced by types, single entry gates,
    and RAII guards, or by caller discipline across parallel call sites?
 2. **Robustness & Failure Modes** — Behavior under crashes, torn I/O, `ENOSPC`, partial failures,
-   hostile wire/SQL inputs, engine poisoning, cooperative cancellation, and unwind/panics.
+   hostile wire/SQL inputs, engine poisoning, cooperative cancellation, unwind/panics, and
+   trust-boundary security invariants ([ADR-0105](adr/0105-security-invariants-trust-boundaries-pre-auth.md)):
+   pre-auth lock/timeout isolation, version-gated cache coherence across DDL and savepoints,
+   centralized SQL quoting/deparsing, zero SQL-to-host-filesystem escape, single authorization
+   gates on privileged surfaces, and adversarial security review for new or rewritten trust
+   boundaries.
 3. **Resource Bounds & Predictability** — Strict adherence to `MemoryManager` / `QueryMemoryPool`,
    bounded open file descriptors (`RunFiles` / FD pools), spill completeness, and absence of
    super-linear / exponential CPU or RAM traps.

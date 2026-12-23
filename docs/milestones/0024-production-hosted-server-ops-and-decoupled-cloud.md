@@ -20,7 +20,10 @@ zero-sidecar binary"):
     `signal-hook`):** one reactor thread polling signal pipe, shutdown pipe, pgwire/metrics
     listeners, and non-blocking pre-auth / `CancelRequest` demux (immune to `max_connections` and
     pre-auth slowloris saturation); replace per-session 100 ms `SO_RCVTIMEO` busy-polling with
-    `poll([tcp_fd, shutdown_pipe_rd], exact_deadline)`.
+    `poll([tcp_fd, shutdown_pipe_rd], exact_deadline)`. Enforce `ADR-0105` pre-auth isolation (no
+    shared/engine locks held across pre-auth I/O or timeouts, bounded pre-auth memory/concurrency,
+    adversarial pre-auth tests covering slowloris and timed `CancelRequest` during handshake, and
+    a dedicated adversarial trust-boundary review before close).
   - **Cockroach-style two-phase bounded `SIGTERM` drain:** flip `/readyz` to `503`, reject new
     logins with `57P01`, close idle connections immediately, allow active queries/txns up to
     `--shutdown-drain-secs`, then cancel/rollback remaining sessions (including cooperative
