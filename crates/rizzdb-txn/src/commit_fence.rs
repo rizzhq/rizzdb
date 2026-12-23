@@ -110,30 +110,45 @@ impl CommitFence {
     pub(crate) fn enter_exclusive_manifest(
         engine: &EngineInner,
     ) -> Result<(ExclusiveCommitFence<'_>, ExclusiveFenceSnapshot)> {
-        let bulk_rank = ranked(locks::rank::BULK_GATE);
-        let bulk_write = write(&engine.commit.bulk_gate);
-        let snapshot = {
-            let Some(mut section) = engine.commit_section_under_bulk_gate() else {
-                return Err(Error::Poisoned);
-            };
-            if engine.close.is_poisoned() || section.durable.poisoned() {
-                return Err(Error::Poisoned);
+        loop {
+            let bulk_rank = ranked(locks::rank::BULK_GATE);
+            let bulk_write = write(&engine.commit.bulk_gate);
+            match engine.try_commit_section_under_bulk_gate() {
+                crate::BulkDrain::Drained(mut section) => {
+                    if engine.close.is_poisoned() || section.durable.poisoned() {
+                        return Err(Error::Poisoned);
+                    }
+                    engine.close.check()?;
+                    section.subscriptions.retain(|sub| !sub.disconnected());
+                    let snapshot = ExclusiveFenceSnapshot {
+                        has_live_subs: !section.subscriptions.is_empty(),
+                        catalog_version: section.durable.meta().catalog_version,
+                    };
+                    drop(section);
+                    return Ok((
+                        ExclusiveCommitFence {
+                            engine,
+                            _bulk_write: bulk_write,
+                            _bulk_rank: bulk_rank,
+                        },
+                        snapshot,
+                    ));
+                }
+                crate::BulkDrain::PublishChunked(pending, has_consumers) => {
+                    drop(bulk_write);
+                    drop(bulk_rank);
+                    rizzdb_log::probe::code_probe("commit_fence.bulk_gate_yield_publish_chunked");
+                    engine.publish_chunked_unlocked(*pending, has_consumers);
+                }
+                crate::BulkDrain::WaitChunked => {
+                    drop(bulk_write);
+                    drop(bulk_rank);
+                    rizzdb_log::probe::code_probe("commit_fence.bulk_gate_yield_wait_chunked");
+                    engine.wait_chunked_publish_done();
+                }
+                crate::BulkDrain::Poisoned => return Err(Error::Poisoned),
             }
-            engine.close.check()?;
-            section.subscriptions.retain(|sub| !sub.disconnected());
-            ExclusiveFenceSnapshot {
-                has_live_subs: !section.subscriptions.is_empty(),
-                catalog_version: section.durable.meta().catalog_version,
-            }
-        };
-        Ok((
-            ExclusiveCommitFence {
-                engine,
-                _bulk_write: bulk_write,
-                _bulk_rank: bulk_rank,
-            },
-            snapshot,
-        ))
+        }
     }
 }
 

@@ -205,17 +205,26 @@ impl StagedBlobs {
         bytes: &[u8],
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<BlobRef> {
-        let needs_roll = self
-            .active
-            .get(&table)
-            .is_some_and(|w| w.bytes_written() >= BLOB_FILE_TARGET_BYTES);
+        let needs_roll = self.active.get(&table).is_some_and(|w| {
+            w.bytes_written() >= BLOB_FILE_TARGET_BYTES
+                || (w.blob_count() > 0 && rizzdb_log::probe::buggify("blobs.force_rollover"))
+        });
         if needs_roll && let Some(writer) = self.active.remove(&table) {
-            let file_ref = writer.finish()?;
-            self.finished.push(BlobEntry {
-                table,
-                file: file_ref,
-                created_ts: Timestamp::ZERO,
-            });
+            let fid = writer.id();
+            match writer.finish() {
+                Ok(file_ref) => {
+                    self.finished.push(BlobEntry {
+                        table,
+                        file: file_ref,
+                        created_ts: Timestamp::ZERO,
+                    });
+                }
+                Err(e) => {
+                    rizzdb_log::probe::code_probe("blobs.rollover_finish_error");
+                    self.torn_errors.push((fid, e.clone()));
+                    return Err(e);
+                }
+            }
         }
         let mut writer = match self.active.remove(&table) {
             Some(w) => w,
@@ -256,12 +265,21 @@ impl StagedBlobs {
         }
         let active = std::mem::take(&mut self.active);
         for (table, writer) in active {
-            let file_ref = writer.finish()?;
-            self.finished.push(BlobEntry {
-                table,
-                file: file_ref,
-                created_ts: Timestamp::ZERO,
-            });
+            let fid = writer.id();
+            match writer.finish() {
+                Ok(file_ref) => {
+                    self.finished.push(BlobEntry {
+                        table,
+                        file: file_ref,
+                        created_ts: Timestamp::ZERO,
+                    });
+                }
+                Err(e) => {
+                    rizzdb_log::probe::code_probe("blobs.finish_sync_error");
+                    self.torn_errors.push((fid, e.clone()));
+                    return Err(e);
+                }
+            }
         }
         if !self.finished.is_empty() {
             self.vfs.sync_dir()?;

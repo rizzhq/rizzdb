@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0034, ADR-0035, ADR-0041]
 note: "(Phase 10); (Phase 29c: the lock classes and the commit-section flag in `rizzdb-base`)"
-issues: [ISS-qxqz]
+issues: [ISS-qxqz, ISS-9s41]
 ---
 
 # ADR-0019 — Lock-hold invariant
@@ -164,3 +164,14 @@ engine crates (`rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-index`, `rizzd
 `rizzdb-query`) must either use `rizzdb_base::sync` or carry an explicit `// lock: <rank or leaf
 justification>` marker on the line itself or the line above. Existing engine locks were audited
 and annotated (flagging `bulk_gate` explicitly as a temporary unranked gate under `ADR-0051`).
+
+### 2026-12-23, ISS-9s41
+
+Split storage-layer LSM flush and per-tree compaction serializers out of `rank::MAINTENANCE` (3)
+into a dedicated `rank::STORAGE_MAINT` (6, strictly between `COMMIT` (5) and `MANIFEST` (7),
+shifting `MANIFEST..LEAF` to 7..11). Representation maintenance and online index builds
+(`rank::MAINTENANCE`, 3) legitimately enter `commit_section()` (`BULK_GATE` (4) -> `COMMIT` (5))
+and drain queued chunked commits via `publish_chunked_unlocked`, which finishes `ChunkedL0Builder`
+under the LSM flush serializer (`STORAGE_MAINT` (6) -> `MANIFEST` (7)). Storage serializers never
+acquire `MAINTENANCE`, `BULK_GATE`, or `COMMIT` and assert `!in_commit_section()`, making the
+entire lock graph strictly acyclic.

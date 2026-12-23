@@ -986,6 +986,13 @@ enum DrainResult {
     Poisoned,
 }
 
+pub(crate) enum BulkDrain<'a> {
+    Drained(Box<CommitGuard<'a>>),
+    PublishChunked(Box<pipeline::Pending>, bool),
+    WaitChunked,
+    Poisoned,
+}
+
 impl EngineInner {
     /// What the recovery that opened the engine found and did (default after `create`):
     /// replayed records, torn tail, re-persist, orphans, and the loss of a
@@ -1064,6 +1071,27 @@ impl EngineInner {
         self.commit_section_mode(false)
     }
 
+    /// Single-attempt drain under an already-held `bulk_gate` write lock: yields any queued or
+    /// active chunked commit so the caller can release `bulk_gate` before running heavy chunked
+    /// L0 flush I/O or waiting on `chunked_publish`.
+    pub(crate) fn try_commit_section_under_bulk_gate(&self) -> BulkDrain<'_> {
+        let Some(mut section) = self.lock_section_mode(false) else {
+            return BulkDrain::Poisoned;
+        };
+        match self.drain_or_chunked(&mut section) {
+            DrainResult::Drained => BulkDrain::Drained(Box::new(section)),
+            DrainResult::PublishChunked(pending, has_consumers) => {
+                drop(section);
+                BulkDrain::PublishChunked(pending, has_consumers)
+            }
+            DrainResult::WaitChunked => {
+                drop(section);
+                BulkDrain::WaitChunked
+            }
+            DrainResult::Poisoned => BulkDrain::Poisoned,
+        }
+    }
+
     fn is_chunked_publishing(&self) -> bool {
         *self
             .commit
@@ -1073,7 +1101,7 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn wait_chunked_publish_done(&self) {
+    pub(crate) fn wait_chunked_publish_done(&self) {
         let mut guard = self
             .commit
             .chunked_publish
@@ -1221,7 +1249,7 @@ impl EngineInner {
     /// Publishes a chunked commit (`ADR-0081`) with `CommitGuard` NOT held during the streaming
     /// authority apply + `flush_oldest` passes, then re-acquires `CommitGuard` to apply
     /// synchronous representations, sidecars, subscriptions, and advance `visible_ts`.
-    fn publish_chunked_unlocked(&self, pending: pipeline::Pending, has_consumers: bool) {
+    pub(crate) fn publish_chunked_unlocked(&self, pending: pipeline::Pending, has_consumers: bool) {
         struct ClearChunkedPublish<'a>(&'a EngineInner);
         impl Drop for ClearChunkedPublish<'_> {
             fn drop(&mut self) {

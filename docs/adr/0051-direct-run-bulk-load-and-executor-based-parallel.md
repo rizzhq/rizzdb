@@ -3,7 +3,7 @@ id: ADR-0051
 title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
 status: accepted
 created: 2026-12-09
-issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w, ISS-t4bf, ISS-xzwx]
+issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w, ISS-t4bf, ISS-xzwx, ISS-9s41]
 ---
 
 # ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
@@ -116,3 +116,18 @@ Added all-or-nothing atomic fallback mode for `COPY FROM STDIN` and unified cons
    `Database::insert_rows_with_durability` enforce table `CHECK` and `FOREIGN KEY` constraints
    identically to SQL `INSERT` and `COPY` (rejecting `DirectOnly` on tables with foreign keys).
 
+### 2026-12-23, ISS-9s41
+
+Hardened coordination between direct `bulk_load` (`ExclusiveCommitFence`) and chunked commits
+(`ADR-0081`):
+
+1. **Non-blocking `bulk_gate` yield during chunked drain:** `CommitFence::enter_exclusive_manifest`
+   calls `EngineInner::try_commit_section_under_bulk_gate`; whenever a chunked commit is queued or
+   publishing, it releases `bulk_gate` before running `publish_chunked_unlocked` or waiting on
+   `chunked_publish` and retries, avoiding holding `bulk_gate` across heavy chunked L0 flush I/O.
+2. **In-flight chunked `WalHold` exclusion:** `commit_chunked` takes a short shared `bulk_gate`
+   guard while sampling `wal_pin_ts` and registering its in-flight `WalHold` (`release_at: None`),
+   and direct `bulk_load` requires `!manifest.has_in_flight_wal_holds()` under both `bulk_gate`
+   and `manifest`. This prevents a direct `bulk_load` from advancing WAL across a timestamp gap in
+   the middle of an in-flight `KIND_TXN_CHUNK..KIND_TXN_COMMIT` span while keeping post-commit
+   `WalHold`s (`release_at: Some(ts)`) non-blocking.

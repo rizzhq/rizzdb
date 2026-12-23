@@ -645,6 +645,7 @@ impl EngineInner {
                                 .values()
                                 .all(|e| e.table != table && e.replay_from == t0)
                             && !manifest.has_active_holds()
+                            && !manifest.has_in_flight_wal_holds()
                             && previous
                                 .tables
                                 .iter()

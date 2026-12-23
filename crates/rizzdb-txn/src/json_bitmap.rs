@@ -2225,6 +2225,7 @@ impl EngineInner {
         live: &Arc<LiveJsonBitmap>,
     ) -> Result<()> {
         let Ok(_gate) = self.close.enter() else {
+            self.json_bitmaps.remove(def.id);
             return Ok(());
         };
         let cat = self.catalog_snapshot();
@@ -2273,7 +2274,9 @@ impl EngineInner {
                     .finish_building(live, base_reader, commit_ts);
                 self.add_rep(RepId::Index(def.id));
                 self.spawn_task(RepId::Index(def.id));
+                drop(_gate);
                 if self.json_bitmaps.get(def.id).is_none() {
+                    rizzdb_log::probe::code_probe("jbm.finish_build_dropped_race");
                     self.remove_rep(RepId::Index(def.id));
                 }
                 self.reconcile_memory_budget();

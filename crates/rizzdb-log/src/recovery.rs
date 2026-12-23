@@ -983,9 +983,16 @@ pub fn replay(
             plan.manifest
                 .persisted_derived()
                 .map(|(k, e)| (format!("{k:?}"), e.replay_from)),
+        )
+        .chain(
+            plan.manifest
+                .index_segments
+                .iter()
+                .map(|(id, e)| (format!("index segment {id}"), e.replay_from)),
         );
     for (component, replay_from) in components {
         if replay_from > end {
+            crate::probe::code_probe("recovery.wal_end_before_component");
             return Err(Error::WalCorrupted {
                 file: last_file.unwrap_or_default(),
                 offset: 0,

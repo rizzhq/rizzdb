@@ -624,9 +624,10 @@ impl ChunkedL0Builder {
             self.lsm.env.vfs.sync_dir()?;
         }
 
-        // Acquire the table's flush serializer (`rank::MAINTENANCE`) so no background flush can
+        // Acquire the table's flush serializer (`rank::STORAGE_MAINT`) so no background flush can
         // race while we drain pre-commit memtables and install our chunked L0 runs.
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        crate::assert_outside_commit_section();
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let mut flush_state = std_lock(&self.lsm.flush);
 
         // 1. Freeze and flush any pre-commit memtable (`< commit_ts`) BEFORE installing our

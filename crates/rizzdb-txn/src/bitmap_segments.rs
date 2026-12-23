@@ -1077,16 +1077,18 @@ impl BitmapSegmentStore {
                 Ok(outcome) => {
                     self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
                     c.cleanup();
-                    Ok(())
+                    Ok(reader)
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    drop(reader);
+                    rizzdb_log::probe::code_probe("bitmap_segments.install_edit_retire_queue");
+                    c.retire_queue().retire(file_id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
             }
         };
-        if let Err(e) = installed {
-            drop(reader);
-            let _ = vfs.remove(&file_name(file_id, FileKind::IndexSegment));
-            return Err(e);
-        }
+        let reader = installed?;
 
         self.track_reader(&reader);
         let old_snap = {
@@ -1204,16 +1206,18 @@ impl BitmapSegmentStore {
                 Ok(outcome) => {
                     self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
                     c.cleanup();
-                    Ok(())
+                    Ok(reader)
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    drop(reader);
+                    rizzdb_log::probe::code_probe("bitmap_segments.install_edit_retire_queue");
+                    c.retire_queue().retire(file_id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
             }
         };
-        if let Err(e) = installed {
-            drop(reader);
-            let _ = vfs.remove(&file_name(file_id, FileKind::IndexSegment));
-            return Err(e);
-        }
+        let reader = installed?;
 
         self.track_reader(&reader);
         let old_snap = {
@@ -1886,6 +1890,7 @@ impl BitmapSegmentStore {
             }
             return Err(e);
         }
+        let mut staged = staged;
         let installed = {
             let (mut c, _rank) = lock_manifest(manifest);
             match c.install_edit(&ManifestEdit::new(ops)) {
@@ -1894,15 +1899,22 @@ impl BitmapSegmentStore {
                     c.cleanup();
                     Ok(())
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    let mut ids = Vec::new();
+                    for s in staged.drain(..) {
+                        for (_, seg_ref, reader) in s.flushed_frozen {
+                            drop(reader);
+                            ids.push((seg_ref.file.id, FileKind::IndexSegment));
+                        }
+                    }
+                    rizzdb_log::probe::code_probe("bitmap_segments.install_edit_retire_queue");
+                    c.retire_queue().retire_all(ids);
+                    c.cleanup();
+                    Err(e)
+                }
             }
         };
-        if let Err(e) = installed {
-            for s in staged {
-                s.abort_files(vfs);
-            }
-            return Err(e);
-        }
+        installed?;
         for s in staged {
             s.commit_in_memory(self, close_ts);
         }

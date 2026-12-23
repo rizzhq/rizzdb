@@ -160,7 +160,7 @@ pub mod rank {
     pub const CHECKPOINT_RUN: u8 = 1;
     /// The GC mutex.
     pub const GC: u8 = 2;
-    /// A representation's maintenance mutex (and the compaction and `flush` mutexes).
+    /// A representation's maintenance mutex (and online index builds).
     pub const MAINTENANCE: u8 = 3;
     /// The bulk-load gate (`CommitPipeline::bulk_gate`, ADR-0051): shared by commit sections,
     /// exclusive while direct `bulk_load` installs its manifest edit and advances commit
@@ -168,19 +168,22 @@ pub mod rank {
     pub const BULK_GATE: u8 = 4;
     /// The commit mutex.
     pub const COMMIT: u8 = 5;
+    /// Storage-layer LSM flush and per-tree compaction serializers (`rizzdb-store`): never taken
+    /// inside a commit section, and never acquires `MAINTENANCE`, `BULK_GATE`, or `COMMIT`.
+    pub const STORAGE_MAINT: u8 = 6;
     /// The manifest mutex (`EngineInner::manifest`): never taken while a commit or authority
     /// lock is held.
-    pub const MANIFEST: u8 = 6;
+    pub const MANIFEST: u8 = 7;
     /// An authority's lock (and its component cell).
-    pub const AUTHORITY: u8 = 7;
+    pub const AUTHORITY: u8 = 8;
     /// An LSM authority's `install` mutex (`LockClass::Lsm`).
-    pub const LSM: u8 = 8;
+    pub const LSM: u8 = 9;
     /// Root cells of the representations, and the LSM root cells (timed as `LockClass::Lsm`,
     /// ranked here because they are taken under `install`).
-    pub const ROOT: u8 = 9;
+    pub const ROOT: u8 = 10;
     /// Leaves: registry, subscription queues, retire queue, representation map locks, the
     /// durability leader.
-    pub const LEAF: u8 = 10;
+    pub const LEAF: u8 = 11;
 }
 
 impl LockClass {

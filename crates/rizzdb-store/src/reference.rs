@@ -1080,13 +1080,17 @@ impl DurableComponent for RefAuthority {
         self.durable.installed(entry);
     }
 
-    fn end_replay(&self, visible_ts: Timestamp) {
+    fn end_replay_at(&self, visible_ts: Timestamp, prune_horizon: Timestamp) {
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         debug_assert!(
             v.applied_through <= visible_ts,
             "replay ends at the last record"
         );
-        v.lower = visible_ts;
+        debug_assert!(
+            prune_horizon <= visible_ts,
+            "prune_horizon must not exceed visible_ts"
+        );
+        v.lower = prune_horizon;
         v.applied_through = visible_ts;
     }
 }

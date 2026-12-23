@@ -321,9 +321,7 @@ impl EngineInner {
                     }
                 }
                 TableComponent::Lsm(lsm) => {
-                    let row_format = cat_snap
-                        .catalog
-                        .table_def(latest_ver, tid)
+                    let row_format = latest_table_def(&cat_snap.catalog, tid)
                         .map(crate::lsm::block_format)
                         .unwrap_or(BlockFormat::Entries);
                     for run in lsm.rows.levels.iter().flatten() {
@@ -1426,27 +1424,12 @@ impl Engine {
                     }
                 }
                 TableComponent::Lsm(lsm) => {
-                    if let Some(tmeta) = plan_meta.tables.get(&tid) {
-                        let row_format = crate::lsm::block_format(&tmeta.def);
-                        for run in lsm.rows.levels.iter().flatten() {
-                            known_ids.insert(run.file.id);
-                            verify_run_file_on_vfs(
-                                ro_vfs.as_ref(),
-                                tid,
-                                Tree::Rows,
-                                run,
-                                &row_format,
-                                &mut report,
-                            );
-                        }
-                    } else {
-                        let runs: Vec<_> = lsm.rows.levels.iter().flatten().cloned().collect();
-                        for run in &runs {
-                            known_ids.insert(run.file.id);
-                        }
-                        if !runs.is_empty() {
-                            deferred_lsm_runs.push((tid, runs));
-                        }
+                    let runs: Vec<_> = lsm.rows.levels.iter().flatten().cloned().collect();
+                    for run in &runs {
+                        known_ids.insert(run.file.id);
+                    }
+                    if !runs.is_empty() {
+                        deferred_lsm_runs.push((tid, runs));
                     }
                     for ix_entry in &lsm.indexes {
                         for run in ix_entry.tree.levels.iter().flatten() {
@@ -1519,13 +1502,12 @@ impl Engine {
             Ok(overlay) => {
                 let rec = overlay.recovery_report().clone();
                 let cat_snap = overlay.inner.catalog_snapshot();
-                let latest_ver = cat_snap.catalog.latest_catalog_version();
 
-                // Complete verification of any table runs or index segments created after `.sys`.
+                // Complete verification of LSM row runs (including post-`.sys` `ADD COLUMN` and
+                // `DROP TABLE` history) and any index segments created after `.sys`.
                 for (tid, runs) in deferred_lsm_runs {
-                    let row_format = cat_snap
-                        .catalog
-                        .table_def(latest_ver, tid)
+                    let row_format = latest_table_def(&cat_snap.catalog, tid)
+                        .or_else(|| plan_meta.tables.get(&tid).map(|m| &m.def))
                         .map(crate::lsm::block_format)
                         .unwrap_or(BlockFormat::Entries);
                     for run in &runs {
@@ -1540,10 +1522,10 @@ impl Engine {
                     }
                 }
                 for (idx_id, family, seg) in deferred_index_segs {
-                    let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
+                    let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
                     let tdef = idx_def
                         .as_ref()
-                        .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                        .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                         .cloned();
                     verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
@@ -1616,13 +1598,18 @@ impl Engine {
             Err(e) => {
                 // Verify deferred runs/segments with fallback envelope check so findings are complete.
                 for (tid, runs) in deferred_lsm_runs {
+                    let row_format = plan_meta
+                        .tables
+                        .get(&tid)
+                        .map(|m| crate::lsm::block_format(&m.def))
+                        .unwrap_or(BlockFormat::Entries);
                     for run in &runs {
                         verify_run_file_on_vfs(
                             ro_vfs.as_ref(),
                             tid,
                             Tree::Rows,
                             run,
-                            &BlockFormat::Entries,
+                            &row_format,
                             &mut report,
                         );
                     }
@@ -1793,6 +1780,28 @@ fn verify_small_file_on_vfs(
             });
         }
     }
+}
+
+/// Returns the latest historical `TableDef` recorded for `tid` in `catalog`, even if the table
+/// was subsequently dropped (so `verify` still opens column-primary `.run` files with the right
+/// `BlockFormat` until GC/compaction retires them).
+fn latest_table_def(catalog: &crate::catalog::Catalog, tid: TableId) -> Option<&TableDef> {
+    catalog
+        .tables
+        .iter()
+        .rev()
+        .find(|e| e.def.id == tid)
+        .map(|e| e.def.as_ref())
+}
+
+/// Returns the latest historical `IndexDef` recorded for `idx_id` in `catalog`, even if dropped.
+fn latest_index_def(catalog: &crate::catalog::Catalog, idx_id: IndexId) -> Option<&IndexDef> {
+    catalog
+        .indexes
+        .iter()
+        .rev()
+        .find(|e| e.def.id == idx_id)
+        .map(|e| &e.def)
 }
 
 fn verify_run_file_on_vfs(
