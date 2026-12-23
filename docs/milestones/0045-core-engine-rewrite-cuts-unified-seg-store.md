@@ -1,7 +1,7 @@
 ---
 id: MS-0045
 title: "Core engine rewrite cuts: unified .seg store, streaming CTE/window executor, native arrays, and memory/FD bounds"
-status: active
+status: in-review
 created: 2026-12-23
 activated: 2026-12-23
 ---
@@ -163,3 +163,81 @@ Target structural baseline movement (`cargo xtask health`):
   [MS-0024](0024-production-hosted-server-ops-and-decoupled-cloud.md). New analytical scaling
   (`MS-0010`), native vectors (`MS-0043`), and replication (`MS-0025`) remain deferred until core
   readiness is met.
+
+## Outcome
+
+Closing commit: `fede008`.
+
+1. **All 8 rewrite & hardening issues closed (`MET`):** All 8 issues are `status: done` on `main`
+   with lasting architectural decisions recorded in ADRs:
+   - `ISS-6tzv` (`e4ad824`, `ADR-0088` amended): drift-free signed `AtomicI64` `MemoryManager`,
+     hard global cap, 37.5% block-cache share, blob metering.
+   - `ISS-qma1` (`a4a8961`, `ADR-0104`): native binary `ArrayVal` (`Value::Array`,
+     `ColumnVec::Array`, `BlobKind::Array`, prefix-free key encoder with PG NULLs-last) and
+     distinct `Value::Timestamptz`.
+   - `ISS-ra8m` (`359318d`, `3d16def`, `ADR-0106`): unified bounded `FilePool` in `rizzdb-log`
+     shared across `.run` and `.seg` files.
+   - `ISS-y2gr` (`9b2d7b4`, `ADR-0107`): unified `SegmentedIndexStore<F>` + retryable lifecycle +
+     3-family `ENOSPC` fallback + Shuttle concurrency tests + modular `verify/{mod,cross,offline}.rs`.
+   - `ISS-4tk4` (`f5ddae7`, `ADR-0082` amended): chunked-publish waits & leader drain, lazy
+     `WaitGraph` deadlock detection, `Txn::lock_row` routing, `ConflictTable` suffix scan, CRC-32C
+     spill framing, unified bitmap segment error prefix.
+   - `ISS-3bhe` (`d2dc4f0`, `ADR-0108`): modular streaming/spilling `exec-subq` (`subquery/`,
+     `window/`, `set_op.rs`, `post_proj.rs`) with RAII `Reservation` ownership and CTE DAG/spool.
+   - `ISS-ha3f` (`01a35d0`, `ADR-0109`): PostgreSQL 4-state transactional `GucStack`, unified
+     FK/DML constraint checking, bind-time view sequence qualification, `public.<table>` preservation
+     in parser and `COPY`, RAII `StmtSavepointGuard`.
+   - `ISS-kgwn` (`198ba44`, `fede008`): SQLancer/PG19 differential expansion, 9-family
+     `spill_oracle_harness`, structured SQL fuzzer seed corpus, `DecodeError` propagation so blob
+     `MemoryBudgetExceeded`/`Io` errors are never misclassified as `StorageCorrupted`.
+2. **Deterministic structural health targets met (`MET`):** `cargo xtask health` on `fede008`:
+   - `seg-orch`: `Det-Struct` **6.8** (`>= 6.5`, baseline `0.8`), intra duplication **14.4%**
+     (`< 15%`, baseline `46.1%`), oracle gaps **0** (baseline `3`), `0` files `> 1.5k`.
+   - `exec-subq`: `Det-Struct` **8.0** (`>= 7.0`, baseline `3.8`/`4.3`), oracle gaps **0**
+     (baseline `3`), `0` files `> 1.5k`.
+   - `core`: oracle gaps **0** (baseline `1`).
+   - Total non-`server-ops` core oracle gaps: **0** (only `server-ops` retains 1 gap, out of scope).
+3. **All 12 non-server core subsystems reach v1 production readiness (`MET`):** Re-evaluated in
+   [`docs/readiness-rubric.md`](../readiness-rubric.md) — all 12 non-server core subsystems are at
+   BARS `Readiness >= 7.5` (`>= 7.0` target) with zero open structural P0/P1 defects.
+4. **Full verification green (`MET`):** Local `scripts/check-closeout.py --pre-push` passed
+   (19/19 steps), push `CI` run `51449574271` (including live PostgreSQL 19 `compat-smoke` with
+   zero skips), `Records` run `51449574368`, `Deploy demo` run `51450432144`, and hosted
+   `nightly.yml` run `51449574402` all passed **100% green** (16/16 jobs: `miri`, `sim`,
+   `fuzz-smoke`, `differentials`, `ltm-oracle`, `sanitizers-asan`, `sanitizers-tsan`,
+   `build-artifacts`, `lsm-tiny`, `full` incl. `loom` + `shuttle`, `blackbox` incl. tmpfs
+   `ENOSPC`, `storage-column`, `pg-drivers`, `real-fs-crash`, `orm-compat`, `pg-compat`).
+5. **SQL- and server-visible behavior verified over `pgwire` (`MET`):** Verified end-to-end against
+   `rizzdb-server` over `pgwire` in `pg-compat` (live PG19 differentials, SQLancer/SQLsmith,
+   isolation), `pg-drivers` (`psycopg`, `tokio-postgres`, `sqlx`), `orm-compat`, `blackbox`, and
+   `rizzdb-server` integration tests.
+
+## Retrospective
+
+### Structural Health Delta (`cargo xtask health`: before → after)
+
+| Subsystem | Prod LOC | Files (>1.5k) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `seg-orch` | `12,813` → `10,122` | `8 (5)` → `14 (0)` | `46.1%/2.3%` → `14.4%/2.1%` | `3` → `0` | `0.8` → **6.8** | `4.0` → **7.5** | `3.5` → **7.2** |
+| `exec-subq` | `4,289` → `6,517` | `3 (1)` → `14 (0)` | `13.4%/6.7%` → `14.5%/2.7%` | `3` → `0` | `3.8` → **8.0** | `3.5` → **7.5** | `4.2` → **7.8** |
+| `core` | `15,777` → `17,225` | `24 (2)` → `25 (2)` | `20.0%/3.3%` → `21.0%/3.4%` | `0` → `0` | `5.8` → **5.7** | `4.0` → **7.5** | `6.2` → **7.2** |
+| `txn-core` | `30,121` → `30,322` | `43 (7)` → `43 (7)` | `18.3%/2.0%` → `18.3%/2.0%` | `0` → `0` | `5.6` → **5.0** | `5.5` → **7.5** | `6.8` → **7.0** |
+| `query` | `12,662` → `12,948` | `22 (1)` → `21 (1)` | `20.6%/3.7%` → `21.1%/3.2%` | `0` → `0` | `6.7` → **6.6** | `5.0` → **7.5** | `5.8` → **7.2** |
+| `log` | `15,355` → `15,886` | `21 (2)` → `22 (2)` | `13.1%/1.8%` → `13.2%/1.9%` | `0` → `0` | `7.3` → **7.3** | `8.5` → **8.5** | `8.0` → **8.2** |
+| **Core total (non-`server-ops`)** | `185,635` → `187,745` | `255 (30)` → `273 (30)` | — | `6` → **0** | — | `min 3.5` → **min 7.5** | — |
+
+### What Worked Well & Lessons Learned
+
+- **Delete-and-rewrite cuts paid off immediately:** Replacing the 3× copy-pasted `.seg` stores with
+  `SegmentedIndexStore<F>` cut `seg-orch` production LOC by 2,691 lines, eliminated all 5 monolith
+  files, and dropped intra-duplication from `46.1%` to `14.4%`. Splitting `exec-subq` into modular
+  `subquery/`, `window/`, `set_op.rs`, and `post_proj.rs` raised `Det-Struct` to `8.0` while adding
+  true spilling and RAII memory reservations.
+- **New oracles caught real bugs on first run:** Extending `spill_oracle_harness` immediately
+  surfaced two real spill defects (`PartitionSpool` headroom and Decimal/Float64 sliding `ROWS`
+  frames), and running `nightly.yml` caught a real `DecodeError` misclassification where blob
+  `MemoryBudgetExceeded` under `AllocFailure` was wrapped into `StorageCorrupted` in column storage.
+- **Process friction logged for triage (4 open entries in `docs/suggestions.md`):** Local
+  `compat-smoke` skip without PG19, `colscan_tests` hardcoded cache share only running in nightly
+  differentials, `WideRows case 263` transient CPU-contention timeout under parallel nextest, and
+  column-mode `whole_engine_sim_smoke` only running in nightly `storage-column`.
