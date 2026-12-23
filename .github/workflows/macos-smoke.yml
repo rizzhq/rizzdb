@@ -1,0 +1,54 @@
+name: macOS Smoke
+
+# Cross-OS Darwin/BSD socket, TLS, directory flock, and POSIX VFS smoke (`macos-latest`) to catch
+# Linux-only assumptions (e.g. BSD inherited `O_NONBLOCK` on accepted sockets or `SO_RCVTIMEO`).
+# Decoupled from `nightly.yml` so GitHub macOS runner shortages never fail the Linux closeout gate.
+on:
+  schedule:
+    # Off the hour, staggered away from `nightly.yml`.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest
+      - name: Run pgwire server and embedded DB socket/VFS smoke on macOS
+        run: cargo nextest run -p rizzdb-server -p rizzdb --profile ci
+
+  # GitHub cancels `macos-smoke` before any step when no macOS runner is free; try once more.
+  macos-smoke-retry:
+    needs: macos-smoke
+    # `always()`, not `!cancelled()`: a dependency GitHub cancelled for want of a runner makes
+    # `cancelled()` true in this job too, which would skip the retry it exists for.
+    if: ${{ always() && needs.macos-smoke.result == 'cancelled' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest
+      - name: Run pgwire server and embedded DB socket/VFS smoke on macOS
+        run: cargo nextest run -p rizzdb-server -p rizzdb --profile ci

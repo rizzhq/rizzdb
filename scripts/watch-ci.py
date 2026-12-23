@@ -233,7 +233,8 @@ def match_follow_up_run(
 
 
 def nightly_verdict(jobs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """Split a nightly run's jobs into failures and warnings.
+    """Split a scheduled/dispatch workflow run's jobs (e.g. `nightly.yml` or `macos-smoke.yml`)
+    into failures and warnings.
 
     A job GitHub cancelled before any step ran had no runner (e.g. no free macOS runner): that is a
     warning, not a failure of the code. A job cancelled after it started (e.g. `timeout-minutes`)
