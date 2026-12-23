@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 ## Open
 
 - 2026-12-23 (ISS-919z): CI fast failed on write_overlay_metamorphic_spill_equivalence_all_access_paths with NotCovered because create_ordered_index builds asynchronously and wait_index_ready(ord_ix) was omitted (masked on fast local devbox). Also add a lint or test-helper guard so tests creating ordered indexes wait for readiness deterministically.
+- 2026-12-23 (ISS-svf9): CPU-speed-sensitive test flake: rizzdb-query::fast sql::json_facets::json_path_operators_typed_extractors_cast_and_expr_group_by failed once during pre-push with WriteConflict { table: TableId(1), target: Row(RowId(0)) } on CREATE TABLE categories (line 32), because execute_sql does not retry DDL WriteConflict when a concurrent background index/jbm catalog publish from the preceding CREATE TABLE products (with JSON column) / CREATE INDEX advances the catalog version.

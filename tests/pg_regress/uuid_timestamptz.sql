@@ -85,13 +85,17 @@ CREATE TABLE uuid_auto (
 INSERT INTO uuid_auto (label) VALUES ('a'), ('b'), ('c');
 SELECT count(*) AS total, count(DISTINCT id) AS unique_ids FROM uuid_auto;
 
--- Invalid UUID syntax returns 22P02
+-- Invalid UUID syntax (including multi-byte UTF-8) returns 22P02
 -- @sqlstate
 SELECT 'not-a-valid-uuid'::uuid;
+-- @sqlstate
+SELECT 'aaaaaaaaé'::uuid;
 
--- Invalid TIMESTAMPTZ syntax returns 22007
+-- Invalid TIMESTAMPTZ syntax (including multi-byte UTF-8) returns 22007
 -- @sqlstate
 SELECT 'not-a-timestamp'::timestamptz;
+-- @sqlstate
+SELECT '2026-01-01 00:00:00+éé'::timestamptz;
 
 DROP TABLE uuid_auto;
 DROP TABLE tz_uuid_items;

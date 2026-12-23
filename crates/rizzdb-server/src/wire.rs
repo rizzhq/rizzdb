@@ -1281,7 +1281,9 @@ pub(crate) fn write_row_view(
         let present = if fmt == 0 {
             row.column_type(idx).write_pg_text_value(&val, scratch)
         } else {
-            row.column_type(idx).write_pg_binary_value(&val, scratch)
+            row.column_type(idx)
+                .write_pg_binary_value(&val, scratch)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         };
         if present {
             let cell_len = i32::try_from(scratch.len() - (len_at + 4)).map_err(|_| {
