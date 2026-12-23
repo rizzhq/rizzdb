@@ -352,6 +352,17 @@ fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
 pub type ProjectedRow = (RowId, Vec<Value>);
 
 impl<'e> Txn<'e> {
+    /// Process-unique monotonic identity of the engine this transaction belongs to (`ADR-0103`).
+    #[must_use]
+    pub fn engine_id(&self) -> u64 {
+        self.engine.engine_id()
+    }
+
+    /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
+    pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.engine.sql_caches(init)
+    }
+
     pub(crate) fn new(engine: EngineRef<'e>, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
         let kind = match pin.kind() {

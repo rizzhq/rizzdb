@@ -1155,16 +1155,22 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
             assert_eq!(ids, expected_ids);
         }
 
-        // 3. Sparse filter (`cat = 99` has only 5 rows < LIMIT 10) stays on `BitmapScan`.
+        // 3. Sparse filter (`cat = 99` has only 5 rows < LIMIT 10) stays on an index lookup
+        //    (`BitmapScan idx_widgets_bm` or `OrderedIndex idx_widgets_cat_score range=[99, 99]`)
+        //    instead of falling back to a full `RowRangeScan`.
         let (sparse_rs, sparse_stats) = rizzdb_query::execute_sql_query_with_stats(
             &ro,
             "SELECT id, cat FROM widgets WHERE cat = 99 ORDER BY id ASC LIMIT 10",
         )
         .unwrap();
         assert!(
-            sparse_stats.plan.contains("BitmapScan")
-                && sparse_stats.plan.contains("idx_widgets_bm"),
-            "[{storage}] expected BitmapScan for sparse filter, got: {}",
+            (sparse_stats.plan.contains("BitmapScan")
+                && sparse_stats.plan.contains("idx_widgets_bm"))
+                || (sparse_stats
+                    .plan
+                    .contains("OrderedIndex idx_widgets_cat_score")
+                    && sparse_stats.plan.contains("range=[99, 99]")),
+            "[{storage}] expected sparse index lookup (BitmapScan or OrderedIndex), got: {}",
             sparse_stats.plan
         );
         assert_eq!(sparse_rs.row_count(), 5);

@@ -646,6 +646,10 @@ pub struct EngineInner {
     pub(crate) blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     /// Sharded in-memory row-lock table (`ADR-0082`).
     pub(crate) row_locks: std::sync::Arc<lock_table::RowLockTable>,
+    /// Process-unique monotonic engine instance identity (`ADR-0103`).
+    engine_id: u64,
+    /// Per-engine SQL plan and write-template caches owned by this engine instance (`ADR-0103`).
+    sql_caches: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
     pub(crate) close: close::CloseState,
     /// The directory's lock (ADR-0038 and ADR-0039 decision 4), taken before any other file
@@ -994,6 +998,19 @@ pub(crate) enum BulkDrain<'a> {
 }
 
 impl EngineInner {
+    /// Process-unique monotonic engine instance identity (`ADR-0103`).
+    #[must_use]
+    pub fn engine_id(&self) -> u64 {
+        self.engine_id
+    }
+
+    /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
+    pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.sql_caches
+            .get_or_init(|| Box::new(init()))
+            .downcast_ref::<T>()
+    }
+
     /// What the recovery that opened the engine found and did (default after `create`):
     /// replayed records, torn tail, re-persist, orphans, and the loss of a
     /// `StopBefore` recovery ([`RecoveryReport::truncated`]).

@@ -5416,3 +5416,196 @@ fn persisted_views_survive_wal_replay_and_checkpoint_reopen() {
         );
     }
 }
+
+#[test]
+fn multi_engine_plan_cache_and_write_template_isolation_oracle() {
+    use rizzdb_query::{Statement, execute_sql_with, prepare_sql};
+
+    let unwrap_rows = |res: SqlResult| match res {
+        SqlResult::Query(rs) => rs.rows().map(|r| r.to_vec()).collect::<Vec<Vec<Value>>>(),
+        other => panic!("expected query result, got {other:?}"),
+    };
+
+    // 1. Two simultaneous engines in the same process with IDENTICAL catalog versions but
+    //    swapped TableIds and incompatible column schemas for table `t`.
+    let e1 = Engine::create(Arc::new(SimVfs::new(9101)), EngineConfig::default()).unwrap();
+    let e2 = Engine::create(Arc::new(SimVfs::new(9102)), EngineConfig::default()).unwrap();
+    assert_ne!(e1.engine_id(), e2.engine_id());
+
+    // Both engines advance to CatalogVersion(2):
+    // - e1: `t` is TableId(0) with (id BIGINT, a TEXT, b BIGINT), `other` is TableId(1).
+    // - e2: `other` is TableId(0), `t` is TableId(1) with (id BIGINT, b BIGINT, a TEXT).
+    execute_sql(
+        &e1,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a TEXT, b BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&e1, "CREATE TABLE other (id BIGINT PRIMARY KEY, x TEXT)").unwrap();
+
+    execute_sql(&e2, "CREATE TABLE other (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
+    execute_sql(
+        &e2,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, b BIGINT, a TEXT)",
+    )
+    .unwrap();
+    assert_eq!(e1.catalog_version(), e2.catalog_version());
+
+    // Interleaved INSERT, SELECT, UPDATE (hits write_template), and DELETE across both engines.
+    execute_sql(
+        &e1,
+        "INSERT INTO t (id, a, b) VALUES (1, 'e1_one', 10), (2, 'e1_two', 20)",
+    )
+    .unwrap();
+    execute_sql(
+        &e2,
+        "INSERT INTO t (id, a, b) VALUES (1, 'e2_one', 100), (2, 'e2_two', 200)",
+    )
+    .unwrap();
+
+    let sel_sql = "SELECT id, a, b FROM t WHERE id = 1";
+    assert_eq!(
+        query_rows(&e1, sel_sql),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e1_one"),
+            Value::Int64(10)
+        ]]
+    );
+    assert_eq!(
+        query_rows(&e2, sel_sql),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e2_one"),
+            Value::Int64(100)
+        ]]
+    );
+
+    // Unprepared UPDATE / DELETE with literals exercise WriteShapeCache on identical shapes.
+    execute_sql(&e1, "UPDATE t SET b = 11 WHERE id = 1").unwrap();
+    execute_sql(&e2, "UPDATE t SET b = 111 WHERE id = 1").unwrap();
+    execute_sql(&e1, "DELETE FROM t WHERE id = 2").unwrap();
+    execute_sql(&e2, "DELETE FROM t WHERE id = 2").unwrap();
+
+    assert_eq!(
+        query_rows(&e1, "SELECT id, a, b FROM t ORDER BY id"),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e1_one"),
+            Value::Int64(11)
+        ]]
+    );
+    assert_eq!(
+        query_rows(&e2, "SELECT id, a, b FROM t ORDER BY id"),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e2_one"),
+            Value::Int64(111)
+        ]]
+    );
+    // Ensure e2's TableId(0) (`other`) was never corrupted by e1's TableId(0) (`t`) writes.
+    assert!(query_rows(&e2, "SELECT * FROM other").is_empty());
+
+    // 2. A single PreparedSql handle reused across both engines must never hit a cross-engine Memo.
+    let prep_sel = prepare_sql("SELECT id, a, b FROM t WHERE id = $1").unwrap();
+    let prep_upd = prepare_sql("UPDATE t SET b = $1 WHERE id = $2").unwrap();
+    assert_eq!(
+        unwrap_rows(prep_sel.execute(&e1, &[Value::Int64(1)]).unwrap()),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e1_one"),
+            Value::Int64(11)
+        ]]
+    );
+    assert_eq!(
+        unwrap_rows(prep_sel.execute(&e2, &[Value::Int64(1)]).unwrap()),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("e2_one"),
+            Value::Int64(111)
+        ]]
+    );
+    prep_upd
+        .execute(&e1, &[Value::Int64(12), Value::Int64(1)])
+        .unwrap();
+    prep_upd
+        .execute(&e2, &[Value::Int64(112), Value::Int64(1)])
+        .unwrap();
+    assert_eq!(
+        query_rows(&e1, "SELECT b FROM t WHERE id = 1"),
+        vec![vec![Value::Int64(12)]]
+    );
+    assert_eq!(
+        query_rows(&e2, "SELECT b FROM t WHERE id = 1"),
+        vec![vec![Value::Int64(112)]]
+    );
+
+    // 3. Drop-and-recreate cycle reusing the exact same seed & CatalogVersion(1) with a new schema.
+    let old_id = e1.engine_id();
+    drop(e1);
+    let e1_recreated =
+        Engine::create(Arc::new(SimVfs::new(9101)), EngineConfig::default()).unwrap();
+    assert_ne!(e1_recreated.engine_id(), old_id);
+    execute_sql(
+        &e1_recreated,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, b BIGINT, a TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &e1_recreated,
+        "INSERT INTO t (id, b, a) VALUES (1, 777, 'fresh')",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&e1_recreated, sel_sql),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("fresh"),
+            Value::Int64(777)
+        ]]
+    );
+    execute_sql(&e1_recreated, "UPDATE t SET b = 778 WHERE id = 1").unwrap();
+    assert_eq!(
+        query_rows(&e1_recreated, "SELECT id, a, b FROM t"),
+        vec![vec![
+            Value::Int64(1),
+            Value::text("fresh"),
+            Value::Int64(778)
+        ]]
+    );
+    execute_sql(&e1_recreated, "DELETE FROM t WHERE id = 1").unwrap();
+    assert!(query_rows(&e1_recreated, "SELECT * FROM t").is_empty());
+
+    // 4. Multi-schema engine without Statement attached (`execute_sql_in_txn` directly on Txn)
+    //    must unconditionally bypass the plan cache so search_path queries never collide.
+    let e3 = Engine::create(Arc::new(SimVfs::new(9103)), EngineConfig::default()).unwrap();
+    execute_sql(&e3, "CREATE SCHEMA s2").unwrap();
+    execute_sql(
+        &e3,
+        "CREATE TABLE public.items (id BIGINT PRIMARY KEY, src TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &e3,
+        "CREATE TABLE s2.items (id BIGINT PRIMARY KEY, src TEXT)",
+    )
+    .unwrap();
+    execute_sql(&e3, "INSERT INTO public.items VALUES (1, 'from_public')").unwrap();
+    execute_sql(&e3, "INSERT INTO s2.items VALUES (1, 'from_s2')").unwrap();
+
+    // Direct Txn call without Statement attached.
+    {
+        let mut tx = e3.begin();
+        assert_eq!(
+            unwrap_rows(execute_sql_in_txn(&mut tx, "SELECT src FROM items").unwrap()),
+            vec![vec![Value::text("from_public")]]
+        );
+        tx.commit().unwrap();
+    }
+    // Now query with search_path = s2, public via Statement.
+    let stmt_s2 =
+        Arc::new(Statement::new().with_search_path(vec!["s2".to_owned(), "public".to_owned()]));
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e3, "SELECT src FROM items", &stmt_s2).unwrap()),
+        vec![vec![Value::text("from_s2")]]
+    );
+}
