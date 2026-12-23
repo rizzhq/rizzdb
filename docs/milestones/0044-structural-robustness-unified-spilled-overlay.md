@@ -1,9 +1,10 @@
 ---
 id: MS-0044
 title: "Structural robustness: unified spilled overlay, recovery lifecycle, hostile wire, and engine-scoped SQL"
-status: in-review
+status: done
 created: 2026-12-23
 activated: 2026-12-23
+closed: 2026-12-23
 ---
 
 # MS-0044 — Structural robustness: unified spilled overlay, recovery lifecycle, hostile wire, and engine-scoped SQL
