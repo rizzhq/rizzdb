@@ -46,6 +46,7 @@ REPOS = [
     ("sqlancer", "https://github.com/sqlancer/sqlancer.git"),
     ("foundationdb", "https://github.com/apple/foundationdb.git"),
     ("pgbouncer", "https://github.com/pgbouncer/pgbouncer.git"),
+    ("cloudnative-pg", "https://github.com/cloudnative-pg/cloudnative-pg.git"),
 ]
 
 # Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
@@ -67,6 +68,7 @@ SPARSE_PATHS: dict[str, tuple[str, ...]] = {
         "pkg/kv/kvserver/concurrency",
     ),
     "foundationdb": ("fdbclient", "flow", "design"),
+    "cloudnative-pg": ("pkg/specs", "pkg/management/postgres/webserver", "docs/src/samples"),
 }
 
 

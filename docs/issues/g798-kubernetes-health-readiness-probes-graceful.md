@@ -4,7 +4,7 @@ title: "Kubernetes health/readiness probes, graceful SIGTERM shutdown, and GCS b
 status: planned
 priority: P1
 milestone: MS-0024
-depends: []
+depends: [ISS-r141]
 created: 2026-12-11
 ---
 

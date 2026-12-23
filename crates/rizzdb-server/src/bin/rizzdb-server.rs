@@ -345,6 +345,18 @@ fn main() {
                     }
                 }
             }
+            "--shutdown-drain-secs" => {
+                let raw = args.next();
+                match raw.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+                    Some(n) => server_cfg.shutdown_drain_timeout = Duration::from_secs(n),
+                    None => {
+                        eprintln!(
+                            "invalid --shutdown-drain-secs value: {raw:?} (expected non-negative integer)"
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
@@ -356,7 +368,7 @@ fn main() {
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
                      [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>] \
-                     [--write-set-spill-bytes <n>]\n  \
+                     [--write-set-spill-bytes <n>] [--shutdown-drain-secs <n>]\n  \
                      rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
@@ -469,6 +481,109 @@ fn main() {
     if let Some(maddr) = handle.metrics_addr() {
         println!("rizzdb-server metrics on http://{maddr}/metrics");
     }
+    wait_for_shutdown_signal(handle);
+}
+
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // OS signal self-pipe at binary entry point (ADR-0011, ADR-0110)
+fn wait_for_shutdown_signal(handle: rizzdb_server::ServerHandle) {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    use signal_hook::consts::signal::{SIGINT, SIGTERM};
+
+    let (mut term_rx, term_tx) = match UnixStream::pair() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("failed to create SIGTERM signal pipe: {e}");
+            let _ = handle.shutdown_fast();
+            process::exit(1);
+        }
+    };
+    let (mut int_rx, int_tx) = match UnixStream::pair() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("failed to create SIGINT signal pipe: {e}");
+            let _ = handle.shutdown_fast();
+            process::exit(1);
+        }
+    };
+    if let Err(e) = signal_hook::low_level::pipe::register(SIGTERM, term_tx) {
+        eprintln!("failed to register SIGTERM handler: {e}");
+        let _ = handle.shutdown_fast();
+        process::exit(1);
+    }
+    if let Err(e) = signal_hook::low_level::pipe::register(SIGINT, int_tx) {
+        eprintln!("failed to register SIGINT handler: {e}");
+        let _ = handle.shutdown_fast();
+        process::exit(1);
+    }
+
+    let mut fds = [
+        rustix::event::PollFd::new(&term_rx, rustix::event::PollFlags::IN),
+        rustix::event::PollFd::new(&int_rx, rustix::event::PollFlags::IN),
+    ];
+    let got_sigint = loop {
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => {
+                if !fds[1].revents().is_empty() {
+                    let mut b = [0u8; 1];
+                    let _ = int_rx.read(&mut b);
+                    break true;
+                }
+                if !fds[0].revents().is_empty() {
+                    let mut b = [0u8; 1];
+                    let _ = term_rx.read(&mut b);
+                    break false;
+                }
+            }
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(_) => break true,
+        }
+    };
+
+    let res = if got_sigint {
+        eprintln!("rizzdb-server event=shutdown_signal signal=SIGINT phase=fast");
+        handle.shutdown_fast()
+    } else {
+        eprintln!("rizzdb-server event=shutdown_signal signal=SIGTERM phase=drain");
+        if let Some(ctrl) = handle.shutdown_controller() {
+            // Watch for a second SIGTERM or SIGINT during drain to escalate immediately.
+            let _ = thread::Builder::new()
+                .name("rizzdb-sig-escalate".to_owned())
+                .spawn(move || {
+                    let mut efds = [
+                        rustix::event::PollFd::new(&term_rx, rustix::event::PollFlags::IN),
+                        rustix::event::PollFd::new(&int_rx, rustix::event::PollFlags::IN),
+                    ];
+                    loop {
+                        match rustix::event::poll(&mut efds, None) {
+                            Ok(_)
+                                if !efds[0].revents().is_empty()
+                                    || !efds[1].revents().is_empty() =>
+                            {
+                                eprintln!("rizzdb-server event=shutdown_escalate phase=fast");
+                                ctrl.escalate_fast_shutdown();
+                                break;
+                            }
+                            Err(e) if e == rustix::io::Errno::INTR => continue,
+                            _ => break,
+                        }
+                    }
+                });
+        }
+        handle.shutdown()
+    };
+
+    if let Err(e) = res {
+        eprintln!("rizzdb-server event=shutdown_error error={e}");
+        process::exit(1);
+    }
+    eprintln!("rizzdb-server event=shutdown_complete");
+}
+
+#[cfg(not(unix))]
+fn wait_for_shutdown_signal(_handle: rizzdb_server::ServerHandle) {
     loop {
         thread::sleep(Duration::from_secs(60));
     }

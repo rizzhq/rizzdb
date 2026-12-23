@@ -1,0 +1,772 @@
+//! Connection lifecycle, event-driven idle/timeout polling, and connection-boundary panic
+//! teardown (`ADR-0110`, `ADR-0105`).
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rizzdb_core::Error;
+use rizzdb_query::{SessionGucs, SqlSession};
+
+use crate::scram::{constant_time_eq, random_cancel_key};
+use crate::wire::{
+    ClientStream, MAX_MESSAGE_LEN, StartupPacket, format_wire_tag, read_startup_packet, sqlstate,
+    try_read_message_poll, write_auth_ok, write_backend_key, write_bind_complete,
+    write_close_complete, write_error, write_fatal, write_param_status, write_parse_complete,
+    write_ready,
+};
+use crate::{DEFAULT_AUTH_TIMEOUT, PreAuthGuard, ServerRuntime, ShutdownPhase};
+
+use super::auth::authenticate;
+use super::extended::{handle_bind, handle_close, handle_describe, handle_execute, handle_parse};
+use super::session::{DEFAULT_FRAME_AND_WRITE_TIMEOUT, SessionState};
+use super::simple::{aborted_sqlstate, flush_param_statuses, handle_simple_query};
+
+/// Pre-authentication state handed off from the non-blocking reactor to a connection worker.
+pub(crate) enum PreAuthHandoff {
+    /// Reactor received `SSLRequest` and TLS is enabled; worker must send `'S'`, complete the TLS
+    /// handshake, and read the post-TLS startup/cancel packet.
+    SslUpgrade,
+    /// Reactor already parsed the cleartext `Startup` packet.
+    Startup { params: Vec<(String, String)> },
+}
+
+/// Entry point for a TCP connection handed off by [`crate::reactor`].
+#[allow(clippy::disallowed_methods)] // OS socket setup at network boundary (ADR-0011)
+pub(crate) fn handle_client_handoff(
+    tcp: TcpStream,
+    runtime: Arc<ServerRuntime>,
+    pid: u32,
+    pre_auth_guard: Option<PreAuthGuard>,
+    handoff: PreAuthHandoff,
+) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tcp.set_nonblocking(false);
+        let _ = tcp.set_nodelay(true);
+        // Defensive fallback for partial TLS records; idle waits sleep in `poll` with exact
+        // deadlines and zero 100 ms ticks (`ADR-0110`).
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        let frame_timeout = runtime
+            .connection_timeout
+            .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+            .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+        let _ = tcp.set_write_timeout(Some(frame_timeout));
+
+        let mut stream = ClientStream::plain(tcp);
+        stream.set_wake_latch(Arc::clone(&runtime.shutdown_wake));
+        let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
+        stream.set_write_control(Arc::clone(&runtime.shutdown), None, auth_timeout);
+        let startup_deadline = Some(Instant::now() + auth_timeout);
+
+        let startup_params = match handoff {
+            PreAuthHandoff::Startup { params } => params,
+            PreAuthHandoff::SslUpgrade => {
+                #[cfg(feature = "tls")]
+                if let Some(tls_cfg) = &runtime.tls_config {
+                    if stream.write_all(b"S").is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                    match stream.upgrade_tls(
+                        Arc::clone(tls_cfg),
+                        &runtime.shutdown,
+                        startup_deadline,
+                        auth_timeout,
+                    ) {
+                        Ok(tls_stream) => stream = tls_stream,
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            runtime
+                                .metrics
+                                .connection_timeouts
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    if stream.write_all(b"N").is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(feature = "tls"))]
+                {
+                    if stream.write_all(b"N").is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                match read_startup_after_upgrade(&mut stream, &runtime, startup_deadline)? {
+                    Some(params) => params,
+                    None => return Ok(()),
+                }
+            }
+        };
+
+        stream.set_write_control(Arc::clone(&runtime.shutdown), None, frame_timeout);
+        handle_post_startup(
+            &mut stream,
+            startup_params,
+            startup_deadline,
+            runtime,
+            pid,
+            false,
+            pre_auth_guard,
+        )
+    }));
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) => {}
+        Ok(Err(err)) => {
+            eprintln!("rizzdb-server event=client_disconnect pid={pid} error={err:?}");
+        }
+        Err(payload) => {
+            eprintln!(
+                "rizzdb-server event=connection_panic pid={pid} payload={:?}",
+                panic_payload_str(&payload)
+            );
+        }
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read_startup_after_upgrade(
+    stream: &mut ClientStream,
+    runtime: &ServerRuntime,
+    deadline: Option<Instant>,
+) -> io::Result<Option<Vec<(String, String)>>> {
+    loop {
+        match read_startup_packet(stream, &runtime.shutdown, deadline) {
+            Ok(StartupPacket::SslRequest | StartupPacket::GssEncRequest) => {
+                // Reject nested SSLRequest inside TLS (`refs/pgbouncer/src/client.c`).
+                if stream.is_tls() {
+                    return Ok(None);
+                }
+                stream.write_all(b"N")?;
+                stream.flush()?;
+            }
+            Ok(StartupPacket::CancelRequest {
+                pid: target_pid,
+                secret_key: target_key,
+            }) => {
+                handle_cancel_request(stream, runtime, target_pid, target_key);
+                return Ok(None);
+            }
+            Ok(StartupPacket::InvalidEncoding(msg)) => {
+                let _ = write_fatal(stream, "22021", &msg);
+                let _ = stream.flush();
+                return Ok(None);
+            }
+            Ok(StartupPacket::Closed) => return Ok(None),
+            Ok(StartupPacket::Startup { params }) => return Ok(Some(params)),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                runtime
+                    .metrics
+                    .connection_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// Deterministic in-memory entrypoint used by the `pgwire` fuzz harness.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn handle_client_stream(
+    stream: &mut ClientStream,
+    runtime: Arc<ServerRuntime>,
+    pid: u32,
+) -> io::Result<()> {
+    let frame_timeout = runtime
+        .connection_timeout
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+        .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+    let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
+    let startup_deadline = Some(Instant::now() + auth_timeout);
+
+    let Some(startup_params) = read_startup_after_upgrade(stream, &runtime, startup_deadline)?
+    else {
+        return Ok(());
+    };
+
+    handle_post_startup(
+        stream,
+        startup_params,
+        startup_deadline,
+        runtime,
+        pid,
+        true,
+        None,
+    )
+}
+
+/// Services a `CancelRequest` after checking `require_tls` against `stream`.
+pub(crate) fn handle_cancel_request(
+    stream: &ClientStream,
+    runtime: &ServerRuntime,
+    target_pid: u32,
+    target_key: u32,
+) {
+    if runtime.require_tls && !stream.is_tls() {
+        return;
+    }
+    handle_cancel_request_inline(runtime, target_pid, target_key);
+}
+
+/// O(1) inline `CancelRequest` dispatch (called directly from the pre-auth reactor or post-TLS).
+pub(crate) fn handle_cancel_request_inline(
+    runtime: &ServerRuntime,
+    target_pid: u32,
+    target_key: u32,
+) {
+    if let Ok(map) = runtime.active_cancels.lock()
+        && let Some((expected_key, flag)) = map.get(&target_pid)
+        && constant_time_eq(&expected_key.to_be_bytes(), &target_key.to_be_bytes())
+    {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn handle_post_startup(
+    stream: &mut ClientStream,
+    startup_params: Vec<(String, String)>,
+    startup_deadline: Option<Instant>,
+    runtime: Arc<ServerRuntime>,
+    pid: u32,
+    propagate_panics: bool,
+    pre_auth_guard: Option<PreAuthGuard>,
+) -> io::Result<()> {
+    let frame_timeout = runtime
+        .connection_timeout
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+        .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+
+    // Reject new logins immediately once two-phase drain starts (`ADR-0110`).
+    if runtime.phase() != ShutdownPhase::Running {
+        drop(pre_auth_guard);
+        runtime
+            .metrics
+            .connections_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(
+            stream,
+            "57P01",
+            "terminating connection due to administrator command",
+        );
+        let _ = stream.flush();
+        return Ok(());
+    }
+
+    // Enforce require_tls if configured.
+    if runtime.require_tls && !stream.is_tls() {
+        eprintln!("rizzdb-server event=tls_required_rejected pid={pid}");
+        runtime
+            .metrics
+            .auth_failures
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(stream, "28000", "TLS connection is required");
+        let _ = stream.flush();
+        return Ok(());
+    }
+
+    // 2. Authentication.
+    if let Some(auth) = &runtime.auth
+        && !authenticate(
+            stream,
+            auth,
+            &startup_params,
+            &runtime.shutdown,
+            startup_deadline,
+        )?
+    {
+        runtime
+            .metrics
+            .auth_failures
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    // Release the pre-auth handshake slot and atomically acquire an authenticated session slot.
+    drop(pre_auth_guard);
+    if runtime.phase() != ShutdownPhase::Running {
+        runtime
+            .metrics
+            .connections_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(
+            stream,
+            "57P01",
+            "terminating connection due to administrator command",
+        );
+        let _ = stream.flush();
+        return Ok(());
+    }
+    let Some(_active_guard) = runtime.try_acquire_active() else {
+        eprintln!("rizzdb-server event=connection_saturated reason=max_connections pid={pid}");
+        runtime
+            .metrics
+            .connections_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(stream, "53300", "too many connections");
+        let _ = stream.flush();
+        return Ok(());
+    };
+
+    // 3. Startup completion.
+    let secret_key = random_cancel_key();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = runtime.active_cancels.lock() {
+        map.insert(pid, (secret_key, Arc::clone(&cancel_flag)));
+    }
+    struct CancelRegGuard {
+        runtime: Arc<ServerRuntime>,
+        pid: u32,
+    }
+    impl Drop for CancelRegGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.runtime.active_cancels.lock() {
+                map.remove(&self.pid);
+            }
+        }
+    }
+    let _cancel_guard = CancelRegGuard {
+        runtime: Arc::clone(&runtime),
+        pid,
+    };
+
+    let gucs = match SessionGucs::try_from_startup(&startup_params) {
+        Ok(g) => g,
+        Err(err) => {
+            let code = sqlstate(&err);
+            write_fatal(stream, code, &err.to_string())?;
+            stream.flush()?;
+            return Ok(());
+        }
+    };
+    write_auth_ok(stream)?;
+    write_param_status(stream, "server_version", "19.0 (RizzDB)")?;
+    write_param_status(stream, "server_encoding", "UTF8")?;
+    write_param_status(stream, "client_encoding", &gucs.cur().client_encoding)?;
+    write_param_status(stream, "application_name", &gucs.cur().application_name)?;
+    write_param_status(stream, "standard_conforming_strings", "on")?;
+    write_param_status(stream, "DateStyle", &gucs.cur().date_style)?;
+    write_param_status(stream, "IntervalStyle", &gucs.cur().interval_style)?;
+    write_param_status(stream, "integer_datetimes", "on")?;
+    write_param_status(stream, "TimeZone", &gucs.cur().time_zone)?;
+    write_backend_key(stream, pid, secret_key)?;
+    write_ready(stream, b'I')?;
+    stream.flush()?;
+
+    let disconnect_tcp = stream.try_clone_tcp().map(Arc::new);
+    let state = SessionState {
+        session: runtime.engine.session(),
+        engine: Arc::clone(&runtime.engine),
+        query_pool: runtime.query_pool.clone(),
+        sql: SqlSession::new(Arc::downgrade(&runtime.engine), gucs),
+        statements: HashMap::new(),
+        statements_bytes: 0,
+        portals: HashMap::new(),
+        row_scratch: Vec::with_capacity(256),
+        skip_until_sync: false,
+        cancel_flag,
+        shutdown: Arc::clone(&runtime.shutdown),
+        statement_timeout: runtime.statement_timeout,
+        frame_timeout,
+        allow_maintenance: runtime.allow_maintenance,
+        disconnect_tcp,
+    };
+
+    if propagate_panics {
+        run_session_loop(stream, state, &runtime, pid, frame_timeout)
+    } else {
+        // Connection-boundary panic teardown (`ADR-0110`): `state` is moved into the closure so
+        // any unwind immediately drops `SessionState` (rolling back `OwnedTxn` and releasing
+        // snapshot pins / memory reservations). Never reuse `&mut SessionState` after a panic.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_session_loop(stream, state, &runtime, pid, frame_timeout)
+        })) {
+            Ok(res) => res,
+            Err(payload) => {
+                eprintln!(
+                    "rizzdb-server event=connection_panic pid={pid} payload={:?}",
+                    panic_payload_str(&payload)
+                );
+                if !stream.is_broken() {
+                    let _ =
+                        write_fatal(stream, "XX000", "internal error during statement execution");
+                    let _ = stream.flush();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn run_session_loop(
+    stream: &mut ClientStream,
+    mut state: SessionState,
+    runtime: &ServerRuntime,
+    pid: u32,
+    frame_timeout: Duration,
+) -> io::Result<()> {
+    let mut last_activity = Instant::now();
+
+    loop {
+        if runtime.is_shutting_down() {
+            break;
+        }
+        // During two-phase drain, close idle connections (no active explicit/implicit txn)
+        // immediately while allowing active transactions to finish up to `shutdown_drain_timeout`.
+        if runtime.phase() == ShutdownPhase::Draining && !state.in_transaction() {
+            let _ = write_fatal(
+                stream,
+                "57P01",
+                "terminating connection due to administrator command",
+            );
+            let _ = stream.flush();
+            break;
+        }
+
+        let idle_deadline = compute_idle_deadline(last_activity, &state, runtime);
+        // Poll `drain_wake` only when idle so active explicit transactions do not busy-wake
+        // while finishing during `ShutdownPhase::Draining` (`ADR-0110`).
+        let drain_wake = (!state.in_transaction()).then_some(runtime.drain_wake.as_ref());
+
+        let msg = match try_read_message_poll(
+            stream,
+            &runtime.shutdown,
+            drain_wake,
+            idle_deadline,
+            MAX_MESSAGE_LEN,
+            frame_timeout,
+        ) {
+            Ok(Some(m)) => {
+                last_activity = Instant::now();
+                m
+            }
+            Ok(None) => {
+                if handle_idle_wakeup(stream, &mut state, runtime, last_activity) {
+                    break;
+                }
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                state.sql.rollback_explicit();
+                state.portals.clear();
+                runtime
+                    .metrics
+                    .connection_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = write_fatal(
+                    stream,
+                    "57P01",
+                    "terminating connection due to frame read timeout",
+                );
+                let _ = stream.flush();
+                break;
+            }
+            Err(_) => break,
+        };
+
+        let (tag, body) = msg;
+        if tag == b'X' {
+            break;
+        }
+        if !dispatch_message(stream, &mut state, runtime, pid, tag, &body)? {
+            break;
+        }
+    }
+
+    // Dropping `state` rolls back any active `OwnedTxn` and releases pins / `MemoryReservation`s.
+    Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn compute_idle_deadline(
+    last_activity: Instant,
+    state: &SessionState,
+    runtime: &ServerRuntime,
+) -> Option<Instant> {
+    let txn_dl = if state.in_transaction() {
+        runtime
+            .idle_in_transaction_timeout
+            .map(|d| last_activity + d)
+    } else {
+        None
+    };
+    let conn_dl = runtime.connection_timeout.map(|d| last_activity + d);
+    match (txn_dl, conn_dl) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Handles a non-message wakeup (drain, shutdown, or idle timeout). Returns `true` to close the
+/// connection.
+#[allow(clippy::disallowed_methods)]
+fn handle_idle_wakeup(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    runtime: &ServerRuntime,
+    last_activity: Instant,
+) -> bool {
+    if runtime.is_shutting_down() {
+        return true;
+    }
+    if runtime.phase() == ShutdownPhase::Draining && !state.in_transaction() {
+        let _ = write_fatal(
+            stream,
+            "57P01",
+            "terminating connection due to administrator command",
+        );
+        let _ = stream.flush();
+        return true;
+    }
+    let idle = last_activity.elapsed();
+    if let Some(txn_timeout) = runtime.idle_in_transaction_timeout
+        && state.in_transaction()
+        && idle >= txn_timeout
+    {
+        state.sql.rollback_explicit();
+        state.portals.clear();
+        runtime
+            .metrics
+            .idle_txn_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(
+            stream,
+            "25P03",
+            "terminating connection due to idle-in-transaction timeout",
+        );
+        let _ = stream.flush();
+        return true;
+    }
+    if let Some(conn_timeout) = runtime.connection_timeout
+        && idle >= conn_timeout
+    {
+        state.sql.rollback_explicit();
+        state.portals.clear();
+        runtime
+            .metrics
+            .connection_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(
+            stream,
+            "57P01",
+            "terminating connection due to idle connection timeout",
+        );
+        let _ = stream.flush();
+        return true;
+    }
+    false
+}
+
+/// Dispatches a single authenticated pgwire message. Returns `Ok(true)` to continue the session.
+fn dispatch_message(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    runtime: &ServerRuntime,
+    pid: u32,
+    tag: u8,
+    body: &[u8],
+) -> io::Result<bool> {
+    if state.skip_until_sync {
+        if tag == b'S' {
+            state.skip_until_sync = false;
+            state.cancel_flag.store(false, Ordering::Release);
+            if !state.in_explicit_block() {
+                state.portals.clear();
+            }
+            write_ready(stream, state.ready_status())?;
+            stream.flush()?;
+        } else if tag == b'H' {
+            stream.flush()?;
+        }
+        return Ok(true);
+    }
+
+    if !state.in_implicit_transaction() {
+        state.cancel_flag.store(false, Ordering::Release);
+    }
+
+    match tag {
+        b'Q' => dispatch_simple_query(stream, state, runtime, body)?,
+        b'P' => match handle_parse(state, body) {
+            Ok(()) => write_parse_complete(stream)?,
+            Err(err) => send_extended_error(stream, state, &err)?,
+        },
+        b'B' => match handle_bind(state, body) {
+            Ok(()) => write_bind_complete(stream)?,
+            Err(err) => send_extended_error(stream, state, &err)?,
+        },
+        b'D' => {
+            if let Err(err) = handle_describe(stream, state, body) {
+                if is_fatal_write_err(&err) || stream.is_broken() {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                }
+                send_extended_error(stream, state, &err)?;
+            }
+        }
+        b'E' => {
+            if let Err(err) = handle_execute(stream, state, runtime, body) {
+                if is_fatal_write_err(&err) || stream.is_broken() {
+                    if let Error::Io { message, .. } = &err
+                        && message.contains("statement timeout")
+                    {
+                        eprintln!(
+                            "rizzdb-server event=statement_timeout pid={pid} reason={message:?}"
+                        );
+                    }
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                }
+                if matches!(
+                    err,
+                    Error::Io {
+                        op: "copy_read" | "copy_desync",
+                        ..
+                    }
+                ) {
+                    let code = aborted_sqlstate(state, &err);
+                    let _ = write_fatal(stream, code, &err.to_string());
+                    let _ = stream.flush();
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                }
+                log_statement_timeout(&err);
+                send_extended_error(stream, state, &err)?;
+            }
+        }
+        b'C' => match handle_close(state, body) {
+            Ok(()) => write_close_complete(stream)?,
+            Err(err) => send_extended_error(stream, state, &err)?,
+        },
+        b'H' => stream.flush()?,
+        b'S' => match state.finish_implicit_txn() {
+            Ok(()) => {
+                state.cancel_flag.store(false, Ordering::Release);
+                flush_param_statuses(stream, state)?;
+                write_ready(stream, state.ready_status())?;
+                stream.flush()?;
+            }
+            Err(err) => {
+                let code = aborted_sqlstate(state, &err);
+                state.cancel_flag.store(false, Ordering::Release);
+                write_error(stream, code, &err.to_string())?;
+                flush_param_statuses(stream, state)?;
+                write_ready(stream, state.ready_status())?;
+                stream.flush()?;
+            }
+        },
+        // Stray COPY sub-protocol messages outside an active COPY are silently ignored,
+        // matching PostgreSQL (`PostgresMain` in `postgres.c`).
+        b'd' | b'c' | b'f' => {}
+        other => {
+            state.mark_error();
+            state.skip_until_sync = true;
+            write_error(
+                stream,
+                "0A000",
+                &format!(
+                    "unsupported PostgreSQL wire message {}",
+                    format_wire_tag(other)
+                ),
+            )?;
+            flush_param_statuses(stream, state)?;
+            stream.flush()?;
+        }
+    }
+    Ok(true)
+}
+
+fn dispatch_simple_query(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    runtime: &ServerRuntime,
+    body: &[u8],
+) -> io::Result<()> {
+    let raw_sql = body.strip_suffix(b"\0").unwrap_or(body);
+    if raw_sql.contains(&0) {
+        state.mark_error();
+        state.cancel_flag.store(false, Ordering::Release);
+        write_error(
+            stream,
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00",
+        )?;
+        flush_param_statuses(stream, state)?;
+        write_ready(stream, state.ready_status())?;
+        stream.flush()?;
+        return Ok(());
+    }
+    match std::str::from_utf8(raw_sql) {
+        Ok(sql) => {
+            handle_simple_query(stream, state, runtime, sql)?;
+            state.cancel_flag.store(false, Ordering::Release);
+            flush_param_statuses(stream, state)?;
+            write_ready(stream, state.ready_status())?;
+            stream.flush()?;
+        }
+        Err(e) => {
+            state.mark_error();
+            state.cancel_flag.store(false, Ordering::Release);
+            write_error(
+                stream,
+                "22021",
+                &format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+            )?;
+            flush_param_statuses(stream, state)?;
+            write_ready(stream, state.ready_status())?;
+            stream.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn send_extended_error(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    err: &Error,
+) -> io::Result<()> {
+    let code = aborted_sqlstate(state, err);
+    state.mark_error();
+    state.skip_until_sync = true;
+    write_error(stream, code, &err.to_string())?;
+    flush_param_statuses(stream, state)?;
+    stream.flush()
+}
+
+/// Returns `true` when `err` represents an outbound pgwire write failure (including `COPY TO
+/// STDOUT`) that may have left the wire stream mid-frame and must terminate the connection
+/// (`ADR-0100`).
+pub(super) fn is_fatal_write_err(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io { op, .. } if *op == "pgwire_write" || op.starts_with("copy_out_")
+    )
+}
+
+pub(super) fn log_statement_timeout(err: &Error) {
+    if let Error::QueryCancelled { reason } = err
+        && reason.contains("timeout")
+    {
+        eprintln!("rizzdb-server event=statement_timeout reason={reason:?}");
+    }
+}

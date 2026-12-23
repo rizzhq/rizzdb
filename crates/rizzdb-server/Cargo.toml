@@ -27,6 +27,10 @@ rizzdb-txn.workspace = true
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "net"] }
+signal-hook.workspace = true
+
 [dev-dependencies]
 # Tests run with the type oracle and storage test hooks on, alone as under `--workspace`.
 rizzdb = { workspace = true, features = ["testing"] }

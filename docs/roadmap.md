@@ -14,10 +14,13 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-No active milestone — **[MS-0045](milestones/0045-core-engine-rewrite-cuts-unified-seg-store.md)**
-closed on 2026-12-23, bringing all 12 non-server core subsystems to `Readiness >= 7.5` with `0`
-core oracle gaps. Next candidate for activation is **[MS-0024](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md)**
-(`server-ops`).
+**[MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md)**
+is active: rewrite `rizzdb-server` runtime & `protocol.rs` (`SIGTERM`/event-driven accept,
+cancellable maintenance, `CancelRequest` fast-path, pre-derived `SCRAM-SHA-256-PLUS`, streaming
+`max_rows > 0` portals, fatal-on-panic teardown, embedded `rizzdb` parity — bringing the final core
+subsystem `server-ops` to `Readiness >= 7.0`), Kubernetes `/healthz`/`/readyz` probes, production
+container image, GCS/S3 backup/restore, strict isolation-level/read-only enforcement, and
+decoupling `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire`.
 
 ## Next
 
@@ -25,14 +28,7 @@ Upcoming milestones in priority order (high-level scope; refined at activation �
 milestones activate while core subsystems in [readiness-rubric.md](readiness-rubric.md) remain
 below v1 readiness, excluding `experimental/`):
 
-1. **[MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):**
-   Rewrite `rizzdb-server` runtime & `protocol.rs` (`SIGTERM`/event-driven accept, cancellable
-   maintenance, `CancelRequest` fast-path, pre-derived SCRAM, streaming `max_rows > 0` portals,
-   fatal-on-panic teardown, embedded `rizzdb` parity — bringing the final core subsystem
-   `server-ops` to `Readiness >= 7.0`), Kubernetes `/healthz`/`/readyz` probes, production
-   container image, GCS backup/restore, strict isolation-level/read-only enforcement, and decoupling
-   `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire`.
-2. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
+1. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
    multi-way join reordering, SIMD `LIKE`, zero-copy high-cardinality text `GROUP BY`, flat join
    hash tables, PK `LIMIT` early-stop, and idle regrouping of insert-only runs.

@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::poll_io::{PollOutcome, WakeLatch, poll_socket};
 use rizzdb_core::{DataType, Error, Result, Value};
 #[cfg(feature = "tls")]
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection};
 
 pub(crate) const PG_PROTOCOL_V3: i32 = 196_608; // 3 << 16
 pub(crate) const PG_SSL_REQUEST: i32 = 80_877_103; // (1234 << 16) | 5679
+pub(crate) const PG_GSSENC_REQUEST: i32 = 80_877_104; // (1234 << 16) | 5680
 pub(crate) const PG_CANCEL_REQUEST: i32 = 80_877_102; // (1234 << 16) | 5678
 /// Pre-auth / startup packet cap (64 KiB) to prevent unauthenticated memory exhaustion.
 pub(crate) const MAX_STARTUP_MESSAGE_LEN: usize = 64 * 1024;
@@ -100,6 +102,7 @@ pub(crate) struct ClientStream {
     read_end: usize,
     write_buf: Vec<u8>,
     shutdown: Option<Arc<AtomicBool>>,
+    wake_latch: Option<Arc<WakeLatch>>,
     cancel: Option<Arc<AtomicBool>>,
     statement_deadline: Option<Instant>,
     write_timeout: Duration,
@@ -115,6 +118,7 @@ impl ClientStream {
             read_end: 0,
             write_buf: Vec::with_capacity(WRITE_BUF_CAP),
             shutdown: None,
+            wake_latch: None,
             cancel: None,
             statement_deadline: None,
             write_timeout: Duration::from_secs(30),
@@ -133,6 +137,7 @@ impl ClientStream {
             read_end: 0,
             write_buf: Vec::with_capacity(1024),
             shutdown: None,
+            wake_latch: None,
             cancel: None,
             statement_deadline: None,
             write_timeout: Duration::from_secs(30),
@@ -144,6 +149,12 @@ impl ClientStream {
     /// mid-frame and must be closed without emitting further messages (`ADR-0100`).
     pub(crate) fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Attaches the server's shutdown broadcast latch so idle and mid-frame reads wake
+    /// immediately on shutdown without 100 ms `SO_RCVTIMEO` ticks (`ADR-0110`).
+    pub(crate) fn set_wake_latch(&mut self, latch: Arc<WakeLatch>) {
+        self.wake_latch = Some(latch);
     }
 
     /// Configures cooperative write polling so a stalled/wedged peer cannot block server shutdown
@@ -178,6 +189,33 @@ impl ClientStream {
         self.statement_deadline = deadline;
     }
 
+    /// Waits via `poll` until buffered or socket input is ready, `extra_wake` or `self.wake_latch`
+    /// signals, or `deadline` elapses (`ADR-0110`).
+    pub(crate) fn poll_readable(
+        &mut self,
+        extra_wake: Option<&WakeLatch>,
+        deadline: Option<Instant>,
+    ) -> io::Result<PollOutcome> {
+        if self.read_pos < self.read_end {
+            return Ok(PollOutcome::Ready);
+        }
+        let wake_a = self.wake_latch.as_deref();
+        match &mut self.inner {
+            Transport::Plain(sock) => poll_socket(sock, wake_a, extra_wake, false, deadline),
+            #[cfg(feature = "tls")]
+            Transport::Tls { conn, sock } => {
+                if conn
+                    .process_new_packets()
+                    .is_ok_and(|st| st.plaintext_bytes_to_read() > 0)
+                {
+                    return Ok(PollOutcome::Ready);
+                }
+                poll_socket(sock, wake_a, extra_wake, false, deadline)
+            }
+            Transport::Memory { .. } => Ok(PollOutcome::Ready),
+        }
+    }
+
     pub(crate) fn into_memory_output(mut self) -> Vec<u8> {
         let _ = self.flush();
         match self.inner {
@@ -187,8 +225,7 @@ impl ClientStream {
     }
 
     /// Clones the underlying `TcpStream` (if available) so a long-running query can perform
-    /// disconnect checks without consuming buffered bytes. Callers must not leave `O_NONBLOCK`
-    /// enabled on the clone, because `dup()` shares file status flags with `ClientStream`.
+    /// non-mutating disconnect checks (`ADR-0110`).
     pub(crate) fn try_clone_tcp(&self) -> Option<TcpStream> {
         let tcp = match &self.inner {
             Transport::Plain(s) => s,
@@ -226,6 +263,7 @@ impl ClientStream {
                 // Single-step TLS handshake: check `shutdown` and `deadline` before every
                 // `read_tls` / `write_tls` syscall so slow-drip ClientHello peers cannot keep
                 // a connection alive past `auth_timeout` or stall `ServerHandle::shutdown()`.
+                let wake = self.wake_latch.as_deref();
                 let tick = Duration::from_millis(100);
                 let _ = tcp.set_read_timeout(Some(tick));
                 let _ = tcp.set_write_timeout(Some(tick));
@@ -243,6 +281,21 @@ impl ClientStream {
                         ));
                     }
                     if conn.wants_write() {
+                        match poll_socket(&tcp, wake, None, true, deadline)? {
+                            PollOutcome::Woken => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "server shutting down during TLS handshake",
+                                ));
+                            }
+                            PollOutcome::TimedOut => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "TLS handshake timed out",
+                                ));
+                            }
+                            PollOutcome::Ready => {}
+                        }
                         match conn.write_tls(&mut tcp) {
                             Ok(0) => {
                                 return Err(io::Error::new(
@@ -265,6 +318,21 @@ impl ClientStream {
                         }
                     }
                     if conn.wants_read() {
+                        match poll_socket(&tcp, wake, None, false, deadline)? {
+                            PollOutcome::Woken => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "server shutting down during TLS handshake",
+                                ));
+                            }
+                            PollOutcome::TimedOut => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "TLS handshake timed out",
+                                ));
+                            }
+                            PollOutcome::Ready => {}
+                        }
                         match conn.read_tls(&mut tcp) {
                             Ok(0) => {
                                 return Err(io::Error::new(
@@ -302,6 +370,21 @@ impl ClientStream {
                             io::ErrorKind::TimedOut,
                             "TLS handshake timed out",
                         ));
+                    }
+                    match poll_socket(&tcp, wake, None, true, deadline)? {
+                        PollOutcome::Woken => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "server shutting down during TLS handshake",
+                            ));
+                        }
+                        PollOutcome::TimedOut => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "TLS handshake timed out",
+                            ));
+                        }
+                        PollOutcome::Ready => {}
                     }
                     match conn.write_tls(&mut tcp) {
                         Ok(0) => {
@@ -341,6 +424,7 @@ impl ClientStream {
                     read_end: 0,
                     write_buf: self.write_buf,
                     shutdown: self.shutdown,
+                    wake_latch: self.wake_latch,
                     cancel: self.cancel,
                     statement_deadline: self.statement_deadline,
                     write_timeout,
@@ -671,14 +755,67 @@ impl Write for ClientStream {
 /// Outcome of reading a startup packet on a newly accepted connection.
 pub(crate) enum StartupPacket {
     SslRequest,
+    GssEncRequest,
     CancelRequest { pid: u32, secret_key: u32 },
     Startup { params: Vec<(String, String)> },
     InvalidEncoding(String),
     Closed,
 }
 
-/// Reads the next startup packet, preserving partial 4-byte length prefixes across `SO_RCVTIMEO`
-/// ticks and capping pre-auth payload allocation to [`MAX_STARTUP_MESSAGE_LEN`].
+/// Parses the body (everything after the 4-byte length prefix) of a startup/SSL/GSS/Cancel packet.
+/// Shared between the non-blocking pre-auth reactor and blocking/TLS post-upgrade reads (`ADR-0110`).
+pub(crate) fn parse_startup_packet_body(rest: &[u8]) -> StartupPacket {
+    if rest.len() < 4 {
+        return StartupPacket::Closed;
+    }
+    let code = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    if code == PG_SSL_REQUEST {
+        return StartupPacket::SslRequest;
+    }
+    if code == PG_GSSENC_REQUEST {
+        return StartupPacket::GssEncRequest;
+    }
+    if code == PG_CANCEL_REQUEST {
+        if rest.len() >= 12 {
+            let pid = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+            let secret_key = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+            return StartupPacket::CancelRequest { pid, secret_key };
+        }
+        return StartupPacket::Closed;
+    }
+    if code != PG_PROTOCOL_V3 {
+        return StartupPacket::Closed;
+    }
+    let mut params = Vec::new();
+    let mut i = 4;
+    while i < rest.len() && rest[i] != 0 {
+        let Some(k_end) = rest[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let Ok(key) = std::str::from_utf8(&rest[i..i + k_end]) else {
+            return StartupPacket::InvalidEncoding(
+                "invalid byte sequence for encoding \"UTF8\" in startup parameter name".to_owned(),
+            );
+        };
+        let key = key.to_owned();
+        i += k_end + 1;
+        let Some(v_end) = rest[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let Ok(val) = std::str::from_utf8(&rest[i..i + v_end]) else {
+            return StartupPacket::InvalidEncoding(
+                "invalid byte sequence for encoding \"UTF8\" in startup parameter value".to_owned(),
+            );
+        };
+        let val = val.to_owned();
+        i += v_end + 1;
+        params.push((key, val));
+    }
+    StartupPacket::Startup { params }
+}
+
+/// Reads the next startup packet, waiting via `poll_readable` and capping pre-auth payload
+/// allocation to [`MAX_STARTUP_MESSAGE_LEN`].
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn read_startup_packet(
@@ -698,50 +835,11 @@ pub(crate) fn read_startup_packet(
     }
     let body_len = (len as usize) - 4;
     let rest = read_incremental_polling(stream, body_len, shutdown, deadline)?;
-    let code = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-    if code == PG_SSL_REQUEST {
-        return Ok(StartupPacket::SslRequest);
-    }
-    if code == PG_CANCEL_REQUEST {
-        if rest.len() >= 12 {
-            let pid = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
-            let secret_key = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
-            return Ok(StartupPacket::CancelRequest { pid, secret_key });
-        }
-        return Ok(StartupPacket::Closed);
-    }
-    if code != PG_PROTOCOL_V3 {
-        return Ok(StartupPacket::Closed);
-    }
-    let mut params = Vec::new();
-    let mut i = 4;
-    while i < rest.len() && rest[i] != 0 {
-        let Some(k_end) = rest[i..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let Ok(key) = std::str::from_utf8(&rest[i..i + k_end]) else {
-            return Ok(StartupPacket::InvalidEncoding(
-                "invalid byte sequence for encoding \"UTF8\" in startup parameter name".to_owned(),
-            ));
-        };
-        let key = key.to_owned();
-        i += k_end + 1;
-        let Some(v_end) = rest[i..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let Ok(val) = std::str::from_utf8(&rest[i..i + v_end]) else {
-            return Ok(StartupPacket::InvalidEncoding(
-                "invalid byte sequence for encoding \"UTF8\" in startup parameter value".to_owned(),
-            ));
-        };
-        let val = val.to_owned();
-        i += v_end + 1;
-        params.push((key, val));
-    }
-    Ok(StartupPacket::Startup { params })
+    Ok(parse_startup_packet_body(&rest))
 }
 
-/// Reads `buf.len()` bytes while preserving partial reads across short `SO_RCVTIMEO` poll ticks.
+/// Reads `buf.len()` bytes using event-driven `poll_readable` so reads wake immediately on data,
+/// exact `deadline`, or shutdown without 100 ms busy-polling (`ADR-0110`).
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn read_exact_polling(
@@ -762,6 +860,21 @@ pub(crate) fn read_exact_polling(
             && Instant::now() >= d
         {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "read timeout"));
+        }
+        match stream.poll_readable(None, deadline)? {
+            PollOutcome::Woken => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "server shutting down",
+                    ));
+                }
+                continue;
+            }
+            PollOutcome::TimedOut => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "read timeout"));
+            }
+            PollOutcome::Ready => {}
         }
         match stream.read(&mut buf[filled..]) {
             Ok(0) => {
@@ -806,17 +919,25 @@ fn read_incremental_polling(
     Ok(out)
 }
 
-/// Reads a single regular frontend message `(tag, body)`. Returns `Ok(None)` on an idle poll
-/// timeout before any byte of the frame arrives. Once the tag byte arrives, the remaining header
-/// and body must complete before `body_deadline` (preventing stalled-byte timeout bypass) and
-/// must not exceed `max_len`.
+/// Reads a single regular frontend message `(tag, body)`, waiting via `poll_readable` until
+/// socket input, `extra_wake` (drain latch when idle), shutdown, or `idle_deadline`.
+///
+/// Returns `Ok(None)` when `idle_deadline` expires or a wake latch fires before any byte of the
+/// frame arrives. Once the tag byte arrives, the remaining header and body must complete before
+/// `body_timeout` and must not exceed `max_len` (`ADR-0110`).
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn try_read_message(
+pub(crate) fn try_read_message_poll(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
+    extra_wake: Option<&WakeLatch>,
+    idle_deadline: Option<Instant>,
     max_len: usize,
     body_timeout: Duration,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
+    match stream.poll_readable(extra_wake, idle_deadline)? {
+        PollOutcome::Woken | PollOutcome::TimedOut => return Ok(None),
+        PollOutcome::Ready => {}
+    }
     let mut tag = [0u8; 1];
     match stream.read(&mut tag) {
         Ok(0) => {

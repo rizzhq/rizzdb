@@ -1093,17 +1093,19 @@ pub(super) fn exec_stmt_on_engine(
             }
         }
         Utility::Checkpoint => {
-            engine.checkpoint_flushing()?;
+            let cancel = statement.cancel_flag().map(std::sync::Arc::as_ref);
+            engine.checkpoint_flushing_cancellable(cancel)?;
             Ok(SqlResult::Ddl)
         }
         Utility::CompactTable { table } => {
+            let cancel = statement.cancel_flag().map(std::sync::Arc::as_ref);
             let ro = engine.begin_read_only();
             let entered = ro.enter_statement(statement.shared());
             let table_id = resolve_table(&ro, table)?;
             drop(entered);
             drop(ro);
-            engine.checkpoint_flushing()?;
-            match engine.lsm_compact_all(table_id) {
+            engine.checkpoint_flushing_cancellable(cancel)?;
+            match engine.lsm_compact_all_cancellable(table_id, cancel) {
                 Ok(()) => Ok(SqlResult::Ddl),
                 // The internal Reference test authority has no LSM runs; treating COMPACT as a
                 // post-checkpoint no-op lets sqllogictest suites run unchanged across Reference,

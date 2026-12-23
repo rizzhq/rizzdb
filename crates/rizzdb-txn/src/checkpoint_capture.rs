@@ -124,18 +124,38 @@ impl EngineInner {
     /// `Poisoned` if the engine is poisoned; `Closed` after the engine's close (a checkpoint
     /// entry point); the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
+        self.checkpoint_flushing_cancellable(None)
+    }
+
+    /// Like [`Self::checkpoint_flushing`], but checks `cancel` cooperatively before and between
+    /// table freezes (`ADR-0110`).
+    pub fn checkpoint_flushing_cancellable(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let check_cancel = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(Error::QueryCancelled {
+                    reason: "checkpoint cancelled".to_owned(),
+                });
+            }
+            Ok(())
+        };
+        check_cancel()?;
         self.close.check()?;
         if !self.close.is_held_here() {
             self.reap_dropped_tables();
         }
         let _gate = self.close.enter()?;
         for lsm in self.storage_tables() {
+            check_cancel()?;
             let Some(section) = self.maintenance_section() else {
                 return Err(Error::Poisoned);
             };
             // Drained: the freeze point is the section's `visible_ts`.
             lsm.freeze_at(self.drained_visible_ts(&section));
         }
+        check_cancel()?;
         self.checkpoint_run_with(true)?;
         // ADR-0037 rule 4: an explicit flushing checkpoint marks the quiet trees idle, so the
         // next storage step may push their tombstone-heavy level 0 down (its own flushes just

@@ -1,0 +1,987 @@
+//! PostgreSQL Extended Query protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`) (`ADR-0110`).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use rizzdb_core::{DataType, Error, Result};
+use rizzdb_query::{PreparedDescription, estimate_result_set_bytes, strip_leading_sql_comments};
+
+use super::control::{execute_control, parse_control_command, verify_result_columns};
+use super::session::{
+    BoundStatement, ControlCommand, MAX_PORTAL_PARAMS_BYTES_PER_CONN,
+    MAX_PORTAL_RESULT_BYTES_PER_CONN, MAX_PORTALS_PER_CONN, MAX_PREPARED_BYTES_PER_CONN,
+    MAX_STATEMENTS_PER_CONN, PortalResult, RESULT_SHAPE_CHANGED, SessionState, StatementDesc,
+    StatementKind, StoredPortal, StoredStatement,
+};
+use super::simple::{
+    CancelFlagGuard, check_described_shape, check_frame_cancel_or_timeout, check_not_aborted,
+    execute_prepared_sql, resolve_result_formats, run_copy_from_stdin, session_statement,
+    stream_prepared_select,
+};
+use crate::ServerRuntime;
+use crate::wire::{
+    ClientStream, decode_param, format_wire_tag, read_cstr, read_i16, read_i32,
+    write_command_complete, write_empty_query, write_no_data, write_notice,
+    write_param_description, write_param_status, write_portal_suspended, write_row_description,
+    write_row_view,
+};
+
+pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
+    let mut off = 0;
+    let stmt_name = read_cstr(body, &mut off)?;
+    let query = read_cstr(body, &mut off)?;
+    let num_oids = usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+        message: "negative parameter OID count in Parse".to_owned(),
+    })?;
+    let mut declared_param_oids = Vec::with_capacity(num_oids);
+    for _ in 0..num_oids {
+        declared_param_oids.push(read_i32(body, &mut off)?);
+    }
+
+    let trimmed = query.trim().trim_end_matches(';').trim();
+    // Enforce 25P02 in aborted transactions, permitting only ROLLBACK/COMMIT/ABORT/END so
+    // Extended Query clients can terminate the failed transaction block.
+    if state.sql.is_aborted() {
+        let allowed_end = matches!(
+            parse_control_command(trimmed),
+            Ok(Some(ref cmd)) if cmd.is_txn_end()
+        );
+        check_not_aborted(state, allowed_end)?;
+    }
+
+    if !stmt_name.is_empty() && state.statements.contains_key(&stmt_name) {
+        return Err(Error::InvalidQuery {
+            message: format!("prepared statement \"{stmt_name}\" already exists"),
+        });
+    }
+
+    if !stmt_name.is_empty() && state.statements.len() >= MAX_STATEMENTS_PER_CONN {
+        return Err(Error::InvalidQuery {
+            message: format!("too many prepared statements (limit {MAX_STATEMENTS_PER_CONN})"),
+        });
+    }
+
+    let base_approx_bytes = stmt_name
+        .len()
+        .saturating_add(trimmed.len().saturating_mul(8))
+        .saturating_add(declared_param_oids.len().saturating_mul(4))
+        .saturating_add(256);
+    let old_bytes = state
+        .statements
+        .get(&stmt_name)
+        .map_or(0, |s| s.approx_bytes);
+    let pre_next_bytes = state
+        .statements_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(base_approx_bytes);
+    if pre_next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+        return Err(Error::MemoryBudgetExceeded {
+            used: pre_next_bytes,
+            budget: MAX_PREPARED_BYTES_PER_CONN,
+        });
+    }
+
+    let mut approx_bytes = base_approx_bytes;
+    let stripped = strip_leading_sql_comments(trimmed);
+    let kind = if stripped.is_empty() {
+        StatementKind::Empty
+    } else if let Some(cmd) = parse_control_command(stripped)? {
+        StatementKind::Control(cmd)
+    } else {
+        let prepared = match &state.query_pool {
+            Some(pool) => rizzdb_query::prepare_sql_with(
+                trimmed,
+                &rizzdb_query::Statement::new().metered(Some(pool)),
+            )?,
+            None => rizzdb_query::prepare_sql(trimmed)?,
+        };
+        let param_bytes = prepared
+            .param_count()
+            .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
+        approx_bytes = approx_bytes
+            .max(prepared.estimated_ast_bytes())
+            .saturating_add(param_bytes);
+        let next_bytes = state
+            .statements_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(approx_bytes);
+        if next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_bytes,
+                budget: MAX_PREPARED_BYTES_PER_CONN,
+            });
+        }
+        StatementKind::Sql {
+            prepared: Arc::new(prepared),
+            declared_param_oids,
+            cached_desc: None,
+            result_shape: None,
+        }
+    };
+
+    let stmt_mem = if let Some(prev) = state.statements.get_mut(&stmt_name) {
+        if let Some(mem) = prev.stmt_mem.as_mut() {
+            mem.resize(approx_bytes)?;
+            prev.stmt_mem.take()
+        } else {
+            state
+                .query_pool
+                .as_ref()
+                .map(|pool| pool.reserve(approx_bytes))
+                .transpose()?
+        }
+    } else {
+        state
+            .query_pool
+            .as_ref()
+            .map(|pool| pool.reserve(approx_bytes))
+            .transpose()?
+    };
+
+    state.insert_statement(
+        stmt_name,
+        StoredStatement {
+            kind,
+            approx_bytes,
+            cached_desc_bytes: 0,
+            stmt_mem,
+        },
+    );
+    Ok(())
+}
+
+fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Result<StatementDesc> {
+    Ok(describe_statement_with_params(state, stmt_name)?.0)
+}
+
+fn describe_bound_statement(
+    state: &SessionState,
+    bound: &BoundStatement,
+) -> Result<Option<Vec<(String, DataType)>>> {
+    match bound {
+        BoundStatement::Empty => Ok(None),
+        BoundStatement::Control(ControlCommand::Show(what)) => {
+            Ok(Some(vec![(what.to_ascii_lowercase(), DataType::Text)]))
+        }
+        BoundStatement::Control(ControlCommand::ShowAll) => Ok(Some(vec![
+            ("name".to_owned(), DataType::Text),
+            ("setting".to_owned(), DataType::Text),
+            ("description".to_owned(), DataType::Text),
+        ])),
+        BoundStatement::Control(ControlCommand::Backup(_)) => Ok(Some(vec![
+            ("backup_ts".to_owned(), DataType::Int64),
+            ("files".to_owned(), DataType::Int64),
+            ("wal_segments".to_owned(), DataType::Int64),
+            ("copied_bytes".to_owned(), DataType::Int64),
+        ])),
+        BoundStatement::Control(ControlCommand::Verify) => Ok(Some(verify_result_columns())),
+        BoundStatement::Control(_) => Ok(None),
+        BoundStatement::Sql {
+            prepared,
+            declared_param_oids,
+        } => {
+            let pre_desc_bytes = prepared
+                .param_count()
+                .max(declared_param_oids.len())
+                .saturating_mul(std::mem::size_of::<Option<DataType>>().saturating_mul(2));
+            let _pre_desc_mem = match &state.query_pool {
+                Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
+                _ => None,
+            };
+            let param_hints: Vec<Option<DataType>> = declared_param_oids
+                .iter()
+                .map(|&oid| {
+                    if oid == 0 {
+                        None
+                    } else {
+                        DataType::from_pg_oid(oid)
+                    }
+                })
+                .collect();
+            let stmt_ctx = session_statement(state, None);
+            let desc = if let Some(tx) = state.sql.txn() {
+                stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
+            } else {
+                let ro = state.engine.begin_read_only();
+                stmt_ctx.run(&ro, || {
+                    prepared.describe_with_param_hints(&ro, &param_hints)
+                })?
+            };
+            Ok(desc.columns)
+        }
+    }
+}
+
+fn describe_statement_with_params(
+    state: &mut SessionState,
+    stmt_name: &str,
+) -> Result<(StatementDesc, Vec<Option<DataType>>)> {
+    let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
+    let cat_ver = state.current_catalog_version();
+    if let Some(stmt) = state.statements.get(stmt_name) {
+        match &stmt.kind {
+            StatementKind::Empty => return Ok(((Vec::new(), None), Vec::new())),
+            StatementKind::Control(ControlCommand::Show(what)) => {
+                return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![(what.to_ascii_lowercase(), DataType::Text)]),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            StatementKind::Control(ControlCommand::ShowAll) => {
+                return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![
+                            ("name".to_owned(), DataType::Text),
+                            ("setting".to_owned(), DataType::Text),
+                            ("description".to_owned(), DataType::Text),
+                        ]),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            StatementKind::Control(ControlCommand::Backup(_)) => {
+                return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![
+                            ("backup_ts".to_owned(), DataType::Int64),
+                            ("files".to_owned(), DataType::Int64),
+                            ("wal_segments".to_owned(), DataType::Int64),
+                            ("copied_bytes".to_owned(), DataType::Int64),
+                        ]),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            StatementKind::Control(ControlCommand::Verify) => {
+                return Ok(((Vec::new(), Some(verify_result_columns())), Vec::new()));
+            }
+            StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
+            StatementKind::Sql {
+                cached_desc: Some((v, sp, param_types, desc)),
+                ..
+            } if !staged_ddl && *v == cat_ver && sp == state.sql.gucs().search_path() => {
+                return Ok((desc.clone(), param_types.clone()));
+            }
+            StatementKind::Sql { .. } => {}
+        }
+    } else {
+        return Err(Error::InvalidQuery {
+            message: format!("prepared statement {stmt_name:?} does not exist"),
+        });
+    }
+
+    let (prepared, declared_param_oids) = match &state.statements[stmt_name].kind {
+        StatementKind::Sql {
+            prepared,
+            declared_param_oids,
+            ..
+        } => (Arc::clone(prepared), declared_param_oids.clone()),
+        _ => unreachable!("handled above"),
+    };
+
+    let pre_desc_bytes = prepared
+        .param_count()
+        .max(declared_param_oids.len())
+        .saturating_mul(
+            std::mem::size_of::<Option<DataType>>()
+                .saturating_mul(2)
+                .saturating_add(std::mem::size_of::<u32>()),
+        );
+    let _pre_desc_mem = match &state.query_pool {
+        Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
+        _ => None,
+    };
+
+    let param_hints: Vec<Option<DataType>> = declared_param_oids
+        .iter()
+        .map(|&oid| {
+            if oid == 0 {
+                None
+            } else {
+                DataType::from_pg_oid(oid)
+            }
+        })
+        .collect();
+    let stmt_ctx = session_statement(state, None);
+    let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
+        stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
+    } else {
+        let ro = state.engine.begin_read_only();
+        stmt_ctx.run(&ro, || {
+            prepared.describe_with_param_hints(&ro, &param_hints)
+        })?
+    };
+    let n = desc.param_types.len().max(declared_param_oids.len());
+    let mut oids = Vec::with_capacity(n);
+    for idx in 0..n {
+        let decl = declared_param_oids.get(idx).copied().unwrap_or(0);
+        let oid = if decl != 0 {
+            decl
+        } else {
+            desc.param_types
+                .get(idx)
+                .copied()
+                .flatten()
+                .map_or(25, DataType::pg_oid)
+        };
+        oids.push(oid);
+    }
+    let result: StatementDesc = (oids, desc.columns);
+    if let Some(StoredStatement {
+        kind: StatementKind::Sql { result_shape, .. },
+        ..
+    }) = state.statements.get_mut(stmt_name)
+    {
+        let shape: Vec<DataType> = result.1.iter().flatten().map(|(_, t)| *t).collect();
+        match result_shape {
+            Some(first) if *first != shape => {
+                return Err(Error::Unsupported {
+                    message: RESULT_SHAPE_CHANGED.to_owned(),
+                });
+            }
+            Some(_) => {}
+            None => *result_shape = Some(shape),
+        }
+    }
+    let cur_search_path = state.sql.gucs().search_path().to_owned();
+    let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
+        cols.iter()
+            .map(|(name, _)| {
+                name.len()
+                    .saturating_add(std::mem::size_of::<(String, DataType)>())
+            })
+            .sum()
+    });
+    let desc_bytes = result
+        .0
+        .len()
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(
+            desc.param_types
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<DataType>>()),
+        )
+        .saturating_add(col_bytes)
+        .saturating_add(cur_search_path.len());
+    let _post_desc_mem = match &state.query_pool {
+        Some(pool) if desc_bytes > pre_desc_bytes => {
+            Some(pool.reserve(desc_bytes - pre_desc_bytes)?)
+        }
+        _ => None,
+    };
+
+    if !staged_ddl && let Some(stmt) = state.statements.get_mut(stmt_name) {
+        let base_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
+        let new_stmt_bytes = base_bytes.saturating_add(desc_bytes);
+        let next_total = state
+            .statements_bytes
+            .saturating_sub(stmt.cached_desc_bytes)
+            .saturating_add(desc_bytes);
+        if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
+            let can_cache = next_total <= MAX_PREPARED_BYTES_PER_CONN
+                && stmt
+                    .stmt_mem
+                    .as_mut()
+                    .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
+            if can_cache {
+                *cached_desc = Some((
+                    cat_ver,
+                    cur_search_path,
+                    desc.param_types.clone(),
+                    result.clone(),
+                ));
+                stmt.approx_bytes = new_stmt_bytes;
+                stmt.cached_desc_bytes = desc_bytes;
+                state.statements_bytes = next_total;
+            } else if stmt.cached_desc_bytes > 0 {
+                *cached_desc = None;
+                stmt.approx_bytes = base_bytes;
+                state.statements_bytes = state
+                    .statements_bytes
+                    .saturating_sub(stmt.cached_desc_bytes);
+                stmt.cached_desc_bytes = 0;
+                if let Some(mem) = stmt.stmt_mem.as_mut() {
+                    let _ = mem.resize(base_bytes);
+                }
+            }
+        }
+    }
+    Ok((result, desc.param_types))
+}
+
+pub(super) fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
+    let mut off = 0;
+    let portal_name = read_cstr(body, &mut off)?;
+    let stmt_name = read_cstr(body, &mut off)?;
+
+    // Enforce 25P02 across Bind (allowing only ROLLBACK/COMMIT statements).
+    if state.sql.is_aborted() {
+        let allowed_end = state
+            .statements
+            .get(&stmt_name)
+            .is_some_and(|s| s.kind.is_txn_end());
+        check_not_aborted(state, allowed_end)?;
+    }
+
+    let num_param_fmts =
+        usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            message: "negative param format count in Bind".to_owned(),
+        })?;
+    let mut param_fmts = Vec::with_capacity(num_param_fmts);
+    for _ in 0..num_param_fmts {
+        param_fmts.push(read_i16(body, &mut off)?);
+    }
+
+    let num_params =
+        usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            message: "negative param count in Bind".to_owned(),
+        })?;
+    let mut raw_params: Vec<Option<&[u8]>> = Vec::with_capacity(num_params);
+    for _ in 0..num_params {
+        let len = read_i32(body, &mut off)?;
+        if len < 0 {
+            raw_params.push(None);
+        } else {
+            let len = len as usize;
+            let end = off + len;
+            let slice = body.get(off..end).ok_or_else(|| Error::InvalidQuery {
+                message: "truncated parameter bytes in Bind".to_owned(),
+            })?;
+            off = end;
+            raw_params.push(Some(slice));
+        }
+    }
+
+    for &fmt in &param_fmts {
+        if fmt != 0 && fmt != 1 {
+            return Err(Error::InvalidParameterValue {
+                message: format!("unsupported format code: {fmt}"),
+            });
+        }
+    }
+    if num_param_fmts > 1 && num_param_fmts != num_params {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "bind message has {num_param_fmts} parameter formats but {num_params} parameters"
+            ),
+        });
+    }
+
+    let num_result_fmts =
+        usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            message: "negative result format count in Bind".to_owned(),
+        })?;
+    let mut result_formats = Vec::with_capacity(num_result_fmts);
+    for _ in 0..num_result_fmts {
+        let fmt = read_i16(body, &mut off)?;
+        if fmt != 0 && fmt != 1 {
+            return Err(Error::InvalidParameterValue {
+                message: format!("unsupported format code: {fmt}"),
+            });
+        }
+        result_formats.push(fmt);
+    }
+
+    if !portal_name.is_empty() && state.portals.contains_key(&portal_name) {
+        return Err(Error::InvalidQuery {
+            message: format!("cursor \"{portal_name}\" already exists"),
+        });
+    }
+
+    if !portal_name.is_empty() && state.portals.len() >= MAX_PORTALS_PER_CONN {
+        return Err(Error::InvalidQuery {
+            message: format!("too many open portals (limit {MAX_PORTALS_PER_CONN})"),
+        });
+    }
+
+    if !state.statements.contains_key(&stmt_name) {
+        return Err(Error::InvalidQuery {
+            message: format!("prepared statement {stmt_name:?} does not exist"),
+        });
+    }
+
+    let expected_params = match &state.statements[&stmt_name].kind {
+        StatementKind::Sql { prepared, .. } => prepared.param_count(),
+        StatementKind::Empty | StatementKind::Control(_) => 0,
+    };
+    if num_params != expected_params {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "bind message supplies {num_params} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}"
+            ),
+        });
+    }
+
+    if num_result_fmts > 1 {
+        let bound_preview = BoundStatement::from_kind(&state.statements[&stmt_name].kind);
+        let ncols = describe_bound_statement(state, &bound_preview)?.map_or(0, |cols| cols.len());
+        if num_result_fmts != ncols {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "bind message has {num_result_fmts} result formats but query has {ncols} columns"
+                ),
+            });
+        }
+    }
+
+    // A described statement whose catalog or search_path changed is described again: a result
+    // that differs from its first description fails the Bind.
+    {
+        let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
+        let cat_ver = state.current_catalog_version();
+        let cur_search_path = state.sql.gucs().search_path();
+        let stale = matches!(
+            state.statements.get(&stmt_name),
+            Some(StoredStatement {
+                kind: StatementKind::Sql {
+                    cached_desc,
+                    result_shape: Some(_),
+                    ..
+                },
+                ..
+            }) if staged_ddl
+                || !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
+        );
+        if stale
+            && let Err(Error::Unsupported { message }) =
+                describe_statement_with_params(state, &stmt_name)
+            && message == RESULT_SHAPE_CHANGED
+        {
+            return Err(Error::Unsupported { message });
+        }
+    }
+
+    let mut params = Vec::with_capacity(raw_params.len());
+    if !raw_params.is_empty() {
+        let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
+        let cat_ver = state.current_catalog_version();
+        let cur_search_path = state.sql.gucs().search_path();
+        let need_describe = staged_ddl
+            || matches!(
+                state.statements.get(&stmt_name),
+                Some(StoredStatement {
+                    kind: StatementKind::Sql { cached_desc, .. },
+                    ..
+                }) if !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
+            );
+        let fresh_inferred: Option<Vec<Option<DataType>>> = if need_describe {
+            match describe_statement_with_params(state, &stmt_name) {
+                Ok((_, p)) => Some(p),
+                Err(Error::Unsupported { message }) if message == RESULT_SHAPE_CHANGED => {
+                    return Err(Error::Unsupported { message });
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let cur_search_path = state.sql.gucs().search_path();
+        let (declared_oids, inferred_types): (&[i32], &[Option<DataType>]) =
+            match &state.statements[&stmt_name].kind {
+                StatementKind::Sql {
+                    declared_param_oids,
+                    cached_desc: Some((v, sp, param_types, _)),
+                    ..
+                } if !staged_ddl && *v == cat_ver && sp == cur_search_path => {
+                    (declared_param_oids.as_slice(), param_types.as_slice())
+                }
+                StatementKind::Sql {
+                    declared_param_oids,
+                    ..
+                } => (
+                    declared_param_oids.as_slice(),
+                    fresh_inferred.as_deref().unwrap_or(&[]),
+                ),
+                _ => (&[], &[]),
+            };
+        for (idx, raw) in raw_params.iter().enumerate() {
+            let fmt = match param_fmts.as_slice() {
+                [] => 0,
+                [single] => *single,
+                many => many.get(idx).copied().unwrap_or(0),
+            };
+            let oid = declared_oids.get(idx).copied().unwrap_or(0);
+            let inferred = inferred_types.get(idx).copied().flatten();
+            params.push(decode_param(*raw, fmt, oid, inferred)?);
+        }
+    }
+
+    let stored_stmt = &state.statements[&stmt_name];
+    let bound_stmt = BoundStatement::from_kind(&stored_stmt.kind);
+    let described = match &stored_stmt.kind {
+        StatementKind::Sql { result_shape, .. } => result_shape.clone(),
+        _ => None,
+    };
+    let stmt_bytes = stored_stmt.approx_bytes;
+    let params_bytes: usize = params
+        .iter()
+        .map(crate::copy::estimate_value_bytes)
+        .sum::<usize>()
+        .saturating_add(stmt_bytes)
+        .saturating_add(portal_name.len())
+        .saturating_add(stmt_name.len())
+        .saturating_add(result_formats.len() * std::mem::size_of::<i16>());
+    let existing_params_bytes: usize = state
+        .portals
+        .iter()
+        .filter(|(k, _)| k.as_str() != portal_name.as_str())
+        .map(|(_, p)| p.params_bytes)
+        .sum();
+    let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
+    if total_params_bytes > MAX_PORTAL_PARAMS_BYTES_PER_CONN {
+        return Err(Error::MemoryBudgetExceeded {
+            used: total_params_bytes,
+            budget: MAX_PORTAL_PARAMS_BYTES_PER_CONN,
+        });
+    }
+    // Drop any previous portal with the same name before reserving for the replacement so
+    // replacing the unnamed portal does not temporarily double-charge the pool.
+    state.portals.remove(&portal_name);
+    let param_mem = match &state.query_pool {
+        Some(pool) if params_bytes > 0 => Some(pool.reserve(params_bytes)?),
+        _ => None,
+    };
+
+    state.portals.insert(
+        portal_name,
+        StoredPortal {
+            bound_stmt,
+            params,
+            params_bytes,
+            result_bytes: 0,
+            result_formats,
+            executed: None,
+            described,
+            _param_mem: param_mem,
+        },
+    );
+    Ok(())
+}
+
+pub(super) fn handle_describe(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    body: &[u8],
+) -> Result<()> {
+    let kind = *body.first().ok_or_else(|| Error::InvalidQuery {
+        message: "empty Describe message".to_owned(),
+    })?;
+    let mut off = 1;
+    let name = read_cstr(body, &mut off)?;
+    match kind {
+        b'S' => {
+            if state.sql.is_aborted() {
+                let allowed_end = state
+                    .statements
+                    .get(&name)
+                    .is_some_and(|s| s.kind.is_txn_end());
+                check_not_aborted(state, allowed_end)?;
+            }
+            let (param_oids, columns) = describe_statement_cached(state, &name)?;
+            write_param_description(stream, &param_oids)
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
+            match columns {
+                Some(cols) => {
+                    let text_fmts = vec![0i16; cols.len()];
+                    write_row_description(stream, &cols, &text_fmts)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                }
+                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
+            }
+            Ok(())
+        }
+        b'P' => {
+            let (bound_stmt, result_formats) = state
+                .portals
+                .get(&name)
+                .map(|p| (p.bound_stmt.clone(), p.result_formats.clone()))
+                .ok_or_else(|| {
+                    if state.sql.is_aborted() {
+                        Error::InvalidQuery {
+                            message: "current transaction is aborted, commands ignored until end of transaction block".to_owned(),
+                        }
+                    } else {
+                        Error::InvalidQuery {
+                            message: format!("portal {name:?} does not exist"),
+                        }
+                    }
+                })?;
+            if state.sql.is_aborted() {
+                check_not_aborted(state, bound_stmt.is_txn_end())?;
+            }
+            let columns = describe_bound_statement(state, &bound_stmt)?;
+            if let Some(p) = state.portals.get_mut(&name) {
+                p.described = columns
+                    .as_ref()
+                    .map(|cols| cols.iter().map(|(_, t)| *t).collect());
+            }
+            match columns {
+                Some(cols) => {
+                    let fmts = resolve_result_formats(&cols, &result_formats);
+                    write_row_description(stream, &cols, &fmts)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                }
+                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
+            }
+            Ok(())
+        }
+        other => Err(Error::InvalidQuery {
+            message: format!("invalid Describe target {}", format_wire_tag(other)),
+        }),
+    }
+}
+
+pub(super) fn handle_execute(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    runtime: &ServerRuntime,
+    body: &[u8],
+) -> Result<()> {
+    let mut off = 0;
+    let portal_name = read_cstr(body, &mut off)?;
+    let max_rows = read_i32(body, &mut off)?;
+    let max_rows = if max_rows <= 0 {
+        usize::MAX
+    } else {
+        max_rows as usize
+    };
+
+    runtime
+        .metrics
+        .queries_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    if state.in_implicit_transaction() && state.cancel_flag.load(Ordering::Acquire) {
+        return Err(Error::QueryCancelled {
+            reason: "canceling statement due to user request".to_owned(),
+        });
+    }
+
+    // Take portal out temporarily so we can mutate `state` cleanly, then re-insert if suspended.
+    let mut portal = state.portals.remove(&portal_name).ok_or_else(|| {
+        if state.sql.is_aborted() {
+            Error::InvalidQuery {
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .to_owned(),
+            }
+        } else {
+            Error::InvalidQuery {
+                message: format!("portal {portal_name:?} does not exist"),
+            }
+        }
+    })?;
+
+    #[allow(clippy::disallowed_methods)]
+    let stmt_deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    if portal.executed.is_none() {
+        // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
+        // batches directly to the wire without materializing the full result set in RAM.
+        if max_rows == usize::MAX
+            && let BoundStatement::Sql { prepared, .. } = &portal.bound_stmt
+            && prepared.is_select()
+            && !prepared.is_locking_select()
+        {
+            let prepared = Arc::clone(prepared);
+            let res = stream_prepared_select(
+                stream,
+                state,
+                &prepared,
+                &portal.params,
+                &portal.result_formats,
+                false,
+                portal.described.as_deref(),
+                true,
+            );
+            if res.is_ok() {
+                portal.executed = Some(PortalResult::Completed { is_query: true });
+                portal.result_bytes = 0;
+                state.portals.insert(portal_name, portal);
+            }
+            return res;
+        }
+        if let BoundStatement::Control(ControlCommand::Copy(spec)) = &portal.bound_stmt {
+            let spec = spec.clone();
+            check_not_aborted(state, false)?;
+            state.sql.ensure_implicit(true)?;
+            let res = run_copy_from_stdin(stream, state, &spec, stmt_deadline);
+            if res.is_ok() {
+                portal.executed = Some(PortalResult::Completed { is_query: false });
+                portal.result_bytes = 0;
+                state.portals.insert(portal_name, portal);
+            }
+            return res;
+        }
+        let exec_res = match &portal.bound_stmt {
+            BoundStatement::Empty => Ok(PortalResult::Empty),
+            BoundStatement::Control(cmd) => {
+                let cmd = cmd.clone();
+                execute_control(state, runtime, &cmd, &portal.result_formats, false)
+            }
+            BoundStatement::Sql { prepared, .. } => {
+                let prepared = Arc::clone(prepared);
+                execute_prepared_sql(
+                    state,
+                    &prepared,
+                    &portal.params,
+                    &portal.result_formats,
+                    true,
+                    false,
+                    stmt_deadline,
+                )
+            }
+        };
+        if let (Ok(PortalResult::Rows { rs, .. }), described) = (&exec_res, &portal.described) {
+            check_described_shape(described.as_deref(), rs.columns())?;
+        }
+        match exec_res {
+            Ok(res) => portal.executed = Some(res),
+            Err(err) => {
+                // Only re-insert unexecuted portal if transaction didn't clear portals.
+                if !state.sql.is_aborted() {
+                    state.portals.insert(portal_name, portal);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let write_deadline = stmt_deadline;
+    let mut done = true;
+    let mut completed_is_query = false;
+    {
+        let StoredPortal {
+            executed,
+            result_bytes,
+            ..
+        } = &mut portal;
+        match executed.as_mut().expect("populated above") {
+            PortalResult::Completed { is_query: true } => {
+                write_command_complete(stream, "SELECT 0")
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+                completed_is_query = true;
+            }
+            PortalResult::Completed { is_query: false } => {
+                state.portals.insert(portal_name.clone(), portal);
+                return Err(Error::InvalidQuery {
+                    message: format!("portal \"{portal_name}\" cannot be run"),
+                });
+            }
+            PortalResult::Empty => {
+                write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::Command {
+                tag,
+                param_statuses,
+            } => {
+                for (k, v) in param_statuses.iter() {
+                    write_param_status(stream, k, v)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                }
+                write_command_complete(stream, tag)
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::NoticeAndCommand { code, notice, tag } => {
+                write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
+                write_command_complete(stream, tag)
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::Rows {
+                rs,
+                formats,
+                cursor,
+                tag,
+                mem,
+            } => {
+                let total = rs.row_count();
+                let remaining = total.saturating_sub(*cursor);
+                let take = remaining.min(max_rows);
+                let will_suspend = *cursor + take < total;
+                if will_suspend {
+                    let suspended_bytes = estimate_result_set_bytes(rs);
+                    let existing_result_bytes: usize =
+                        state.portals.values().map(|p| p.result_bytes).sum();
+                    let total_result_bytes = existing_result_bytes.saturating_add(suspended_bytes);
+                    if total_result_bytes > MAX_PORTAL_RESULT_BYTES_PER_CONN {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: total_result_bytes,
+                            budget: MAX_PORTAL_RESULT_BYTES_PER_CONN,
+                        });
+                    }
+                    // SQL results already retain their `QueryMemoryPool` reservation in `mem` via
+                    // `Statement::keep`; reserve here only for non-SQL control results that suspend.
+                    if mem.is_none()
+                        && let Some(pool) = &state.query_pool
+                    {
+                        *mem = Some(pool.reserve(suspended_bytes)?);
+                    }
+                    *result_bytes = suspended_bytes;
+                }
+                {
+                    let mut guarded = CancelFlagGuard::new(
+                        stream,
+                        Arc::clone(&state.cancel_flag),
+                        write_deadline,
+                    );
+                    for (idx, row) in rs.rows().skip(*cursor).take(take).enumerate() {
+                        check_frame_cancel_or_timeout(&state.cancel_flag, write_deadline, idx)?;
+                        write_row_view(&mut *guarded, row, formats, &mut state.row_scratch)
+                            .map_err(|e| crate::io_err("pgwire_write", e))?;
+                    }
+                }
+                *cursor += take;
+                if will_suspend {
+                    done = false;
+                } else {
+                    write_command_complete(stream, tag)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                    completed_is_query = true;
+                }
+            }
+        }
+    }
+
+    if !done {
+        write_portal_suspended(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
+        state.portals.insert(portal_name, portal);
+    } else if !matches!(
+        portal.bound_stmt,
+        BoundStatement::Control(ControlCommand::Commit | ControlCommand::Rollback)
+    ) {
+        // Retain completed portal (releasing materialized rows/memory) until Close, re-Bind of
+        // the unnamed portal, or transaction end — matching PostgreSQL extended-query semantics.
+        portal.executed = Some(PortalResult::Completed {
+            is_query: completed_is_query,
+        });
+        portal.result_bytes = 0;
+        state.portals.insert(portal_name, portal);
+    }
+    Ok(())
+}
+
+pub(super) fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
+    let kind = *body.first().ok_or_else(|| Error::InvalidQuery {
+        message: "empty Close message".to_owned(),
+    })?;
+    let mut off = 1;
+    let name = read_cstr(body, &mut off)?;
+    match kind {
+        b'S' => {
+            state.remove_statement(&name);
+            Ok(())
+        }
+        b'P' => {
+            state.portals.remove(&name);
+            Ok(())
+        }
+        other => Err(Error::InvalidQuery {
+            message: format!("invalid Close target {}", format_wire_tag(other)),
+        }),
+    }
+}
