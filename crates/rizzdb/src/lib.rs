@@ -92,6 +92,9 @@ pub struct DatabaseConfig {
     pub statement_timeout: Option<Duration>,
     /// Rate-limited background checksum scrubbing configuration (disabled by default).
     pub scrub: ScrubConfig,
+    /// Per-transaction write-set spill threshold in bytes (`None` uses the engine default,
+    /// `4 MiB`; lower values exercise chunked WAL commits and direct-L0 publishing).
+    pub write_set_spill_bytes: Option<usize>,
 }
 
 impl Default for DatabaseConfig {
@@ -105,6 +108,7 @@ impl Default for DatabaseConfig {
             query_memory_limit: None,
             statement_timeout: None,
             scrub: ScrubConfig::default(),
+            write_set_spill_bytes: None,
         }
     }
 }
@@ -122,6 +126,7 @@ impl DatabaseConfig {
             query_memory_limit: None,
             statement_timeout: None,
             scrub: ScrubConfig::default(),
+            write_set_spill_bytes: None,
         }
     }
 
@@ -152,6 +157,9 @@ impl DatabaseConfig {
         }
         if let Some(limit) = self.query_memory_limit {
             cfg.memory_shares = Some(cfg.lsm.memory_shares().with_query(limit as u64));
+        }
+        if let Some(spill) = self.write_set_spill_bytes {
+            cfg.write_set_spill_bytes = spill;
         }
         cfg
     }
