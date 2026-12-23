@@ -44,14 +44,27 @@ pub(crate) const DEFAULT_MAX_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum allowed delta cap (used under tiny memtable settings / tests).
 const MIN_MAX_DELTA_BYTES: u64 = 64 * 1024;
 
-/// Bridges `rizzdb_lsm::BlockCache` to `rizzdb_index::segment::cache::SegmentCache` without
-/// introducing a crate edge between `rizzdb-index` and `rizzdb-lsm`.
+/// Bridges `rizzdb_lsm::BlockCache` and the shared `rizzdb_log::FilePool` (`ADR-0105`) to
+/// `rizzdb_index::segment::cache::SegmentCache` without introducing a crate edge between
+/// `rizzdb-index` and `rizzdb-lsm`.
 #[derive(Debug)]
-pub(crate) struct BlockCacheAdapter(pub Arc<rizzdb_lsm::BlockCache>);
+pub(crate) struct BlockCacheAdapter {
+    cache: Arc<rizzdb_lsm::BlockCache>,
+    file_pool: Arc<rizzdb_log::FilePool>,
+}
+
+impl BlockCacheAdapter {
+    pub(crate) fn new(
+        cache: Arc<rizzdb_lsm::BlockCache>,
+        file_pool: Arc<rizzdb_log::FilePool>,
+    ) -> Self {
+        Self { cache, file_pool }
+    }
+}
 
 impl SegmentCache for BlockCacheAdapter {
     fn get_any(&self, file: FileId, offset: u64, part: u32) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.0.get_custom_any(file, offset, part)
+        self.cache.get_custom_any(file, offset, part)
     }
 
     fn insert_any(
@@ -62,11 +75,16 @@ impl SegmentCache for BlockCacheAdapter {
         value: Arc<dyn Any + Send + Sync>,
         charge: u64,
     ) {
-        self.0.insert_custom_any(file, offset, part, value, charge);
+        self.cache
+            .insert_custom_any(file, offset, part, value, charge);
     }
 
     fn evict_file(&self, file: FileId, keys: &[(u64, u32)]) {
-        self.0.evict_file(file, keys.iter().copied());
+        self.cache.evict_file(file, keys.iter().copied());
+    }
+
+    fn file_pool(&self) -> Option<Arc<rizzdb_log::FilePool>> {
+        Some(Arc::clone(&self.file_pool))
     }
 }
 
@@ -277,6 +295,7 @@ impl BitmapSegmentStore {
     /// derived from `memtable_bytes` and optional `MemoryManager` write-buffer slot.
     pub(crate) fn new(
         cache: Arc<rizzdb_lsm::BlockCache>,
+        file_pool: Arc<rizzdb_log::FilePool>,
         memtable_bytes: u64,
         memory_slot: Option<rizzdb_core::MemorySlot>,
     ) -> Self {
@@ -284,7 +303,7 @@ impl BitmapSegmentStore {
             (memtable_bytes / 2).clamp(MIN_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES);
         Self {
             registry: RwLock::new(BitmapRegistry::default()),
-            cache: Arc::new(BlockCacheAdapter(cache)),
+            cache: Arc::new(BlockCacheAdapter::new(cache, file_pool)),
             max_delta_bytes,
             total_delta_bytes: AtomicU64::new(0),
             bytes_mu: EngineMutex::new(0),

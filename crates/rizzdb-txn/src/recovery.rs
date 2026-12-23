@@ -414,7 +414,10 @@ impl<'a> EngineReplay<'a> {
         // Recovery step 2: open manifest-registered bitmap index segments (`ADR-0083`, P3: a
         // corrupt or missing `.seg` falls back to rebuilding that index from its table rather than
         // failing open).
-        let seg_cache: Arc<dyn SegmentCache> = Arc::new(BlockCacheAdapter(env.cache.clone()));
+        let seg_cache: Arc<dyn SegmentCache> = Arc::new(BlockCacheAdapter::new(
+            env.cache.clone(),
+            env.files.pool().clone(),
+        ));
         let max_delta_bytes =
             ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
         let replay_spill_bytes =

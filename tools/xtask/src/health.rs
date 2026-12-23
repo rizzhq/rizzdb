@@ -200,7 +200,7 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
                 "fuzz/fuzz_targets/jbm_decoder.rs",
                 "fuzz/fuzz_targets/fts_decoder.rs",
             ]),
-            OracleSpec::Gap, // Blind spot: .seg FD caps omitted from open_run_files.rs
+            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/open_run_files.rs"]),
         ],
     },
     SubsystemDef {

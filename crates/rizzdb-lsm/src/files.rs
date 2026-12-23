@@ -19,50 +19,34 @@
 //! [`RunHandle`]: crate::RunHandle
 //! [`RunHandle::with_files`]: crate::RunHandle::with_files
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
-use rizzdb_core::{BlobReader, Error, Result};
+use rizzdb_core::{BlobReader, Result};
 use rizzdb_log::blob::VfsBlobReader;
-use rizzdb_log::files::{FileId, FileKind, file_name};
-use rizzdb_log::{Vfs, VfsReadFile};
+use rizzdb_log::files::{FileId, FileKind};
+use rizzdb_log::{FilePool, Vfs, VfsReadFile};
 
-/// The default bound on open run files: well below the usual soft `ulimit -n` of 1024, which the
-/// WAL, the manifest and the server's sockets share.
+/// The default bound on open run and segment files: well below the usual soft `ulimit -n` of
+/// 1024, which the WAL, the manifest and the server's sockets share.
 pub const DEFAULT_MAX_OPEN_RUNS: usize = 512;
 
-/// The open run files of an environment, at most `capacity` of them ([module docs](self)).
+/// The open run files of an environment, backed by the engine-wide [`FilePool`] (`ADR-0043`,
+/// `ADR-0105`).
 pub struct RunFiles {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<FilePool>,
     blob_reader: Arc<dyn BlobReader>,
-    capacity: usize,
-    state: Mutex<State>,
-    opens: AtomicU64,
-    closes: AtomicU64,
-}
-
-#[derive(Default)]
-struct State {
-    open: HashMap<FileId, Slot>,
-    tick: u64,
-}
-
-struct Slot {
-    file: Arc<dyn VfsReadFile>,
-    used: u64,
 }
 
 /// [`RunFiles`] counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunFilesStats {
-    /// Run files open in the cache now.
+    /// Files open in the shared pool now.
     pub open: usize,
     /// The bound.
     pub capacity: usize,
-    /// Reopens of a run the cache had closed.
+    /// Reopens of a file the pool had closed.
     pub reopens: u64,
-    /// Files the cache closed to stay within its bound.
+    /// Files the pool closed to stay within its bound.
     pub evictions: u64,
 }
 
@@ -75,13 +59,10 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
-    /// A cache over `vfs` keeping at most `capacity` (at least 1) run files open.
+    /// A cache over `vfs` keeping at most `capacity` (at least 1) files open.
     pub fn new(vfs: Arc<dyn Vfs>, capacity: usize) -> Self {
-        Self::with_blob_reader(
-            Arc::clone(&vfs),
-            capacity,
-            Arc::new(VfsBlobReader::new(vfs)),
-        )
+        let blob_reader: Arc<dyn BlobReader> = Arc::new(VfsBlobReader::new(Arc::clone(&vfs)));
+        Self::with_pool(Arc::new(FilePool::new(vfs, capacity)), blob_reader)
     }
 
     /// A cache over `vfs` whose out-of-row [`BlobReader`] meters decode buffers through `memory`.
@@ -90,27 +71,21 @@ impl RunFiles {
         capacity: usize,
         memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
-        Self::with_blob_reader(
-            Arc::clone(&vfs),
-            capacity,
-            Arc::new(VfsBlobReader::with_memory(vfs, memory)),
-        )
+        let blob_reader: Arc<dyn BlobReader> =
+            Arc::new(VfsBlobReader::with_memory(Arc::clone(&vfs), memory));
+        Self::with_pool(Arc::new(FilePool::new(vfs, capacity)), blob_reader)
     }
 
-    fn with_blob_reader(
-        vfs: Arc<dyn Vfs>,
-        capacity: usize,
-        blob_reader: Arc<dyn BlobReader>,
-    ) -> Self {
-        Self {
-            vfs,
-            blob_reader,
-            capacity: capacity.max(1),
-            // lock: leaf (RunFiles open-FD cache)
-            state: Mutex::default(),
-            opens: AtomicU64::new(0),
-            closes: AtomicU64::new(0),
-        }
+    /// Wraps a shared [`FilePool`] so `.run` and `.seg` readers share one global FD cap
+    /// (`ADR-0105`).
+    pub fn with_pool(pool: Arc<FilePool>, blob_reader: Arc<dyn BlobReader>) -> Self {
+        Self { pool, blob_reader }
+    }
+
+    /// The underlying shared [`FilePool`] (`ADR-0105`).
+    #[must_use]
+    pub fn pool(&self) -> &Arc<FilePool> {
+        &self.pool
     }
 
     /// Returns a shared [`BlobReader`] backed by this environment's VFS (`ADR-0089`).
@@ -119,113 +94,39 @@ impl RunFiles {
         Arc::clone(&self.blob_reader)
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The counters.
     pub fn stats(&self) -> RunFilesStats {
+        let s = self.pool.stats();
         RunFilesStats {
-            open: self.state().open.len(),
-            capacity: self.capacity,
-            reopens: self.opens.load(Ordering::Relaxed),
-            evictions: self.closes.load(Ordering::Relaxed),
+            open: s.open,
+            capacity: s.capacity,
+            reopens: s.reopens,
+            evictions: s.evictions,
         }
     }
 
     /// Adds `file`, just opened and checked by its handle, as run `id`'s file.
     pub(crate) fn insert(&self, id: FileId, file: Arc<dyn VfsReadFile>) {
-        let evicted = {
-            let mut s = self.state();
-            s.tick += 1;
-            let used = s.tick;
-            s.open.insert(id, Slot { file, used });
-            self.evict(&mut s, id)
-        };
-        drop(evicted);
+        self.pool.insert(id, FileKind::Run, file);
     }
 
-    /// Run `id`'s file, reopened (and checked to be `len` bytes) if the cache closed it.
+    /// Run `id`'s file, reopened (and checked to be `len` bytes) if the pool closed it.
     pub(crate) fn get(&self, id: FileId, len: u64) -> Result<Arc<dyn VfsReadFile>> {
-        {
-            let mut s = self.state();
-            s.tick += 1;
-            let tick = s.tick;
-            if let Some(slot) = s.open.get_mut(&id) {
-                slot.used = tick;
-                return Ok(slot.file.clone());
-            }
-        }
-        let name = file_name(id, FileKind::Run);
-        let file: Arc<dyn VfsReadFile> = Arc::from(self.vfs.open_read(&name)?);
-        let found = file.len()?;
-        if found != len {
-            return Err(Error::StorageCorrupted {
-                file: name,
-                offset: 0,
-                reason: format!("reopened with length {found}, manifest {len}"),
-            });
-        }
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        let (file, evicted) = {
-            let mut s = self.state();
-            s.tick += 1;
-            let used = s.tick;
-            let file = match s.open.get_mut(&id) {
-                // Another reader reopened it meanwhile: keep theirs (this one closes here).
-                Some(slot) => {
-                    slot.used = used;
-                    slot.file.clone()
-                }
-                None => {
-                    s.open.insert(
-                        id,
-                        Slot {
-                            file: file.clone(),
-                            used,
-                        },
-                    );
-                    file
-                }
-            };
-            let evicted = self.evict(&mut s, id);
-            (file, evicted)
-        };
-        drop(evicted);
-        Ok(file)
+        self.pool.get(id, FileKind::Run, len)
     }
 
     /// Removes run `id`'s file (its handle dropped).
     pub(crate) fn forget(&self, id: FileId) {
-        let slot = self.state().open.remove(&id);
-        drop(slot);
-    }
-
-    /// Takes the least recently used files other than `keep` out until the cache is within its
-    /// bound; the caller drops them after the lock (closing a file is a system call).
-    fn evict(&self, s: &mut State, keep: FileId) -> Vec<Slot> {
-        let mut out = Vec::new();
-        while s.open.len() > self.capacity {
-            let Some(victim) = s
-                .open
-                .iter()
-                .filter(|(id, _)| **id != keep)
-                .min_by_key(|(_, slot)| slot.used)
-                .map(|(id, _)| *id)
-            else {
-                break;
-            };
-            out.extend(s.open.remove(&victim));
-            self.closes.fetch_add(1, Ordering::Relaxed);
-        }
-        out
+        self.pool.forget(id, FileKind::Run);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rizzdb_core::Error;
     use rizzdb_log::SimVfs;
+    use rizzdb_log::files::file_name;
 
     fn files(n: u64) -> (Arc<dyn Vfs>, Vec<FileId>) {
         let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));

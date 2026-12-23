@@ -10,7 +10,7 @@ use rizzdb_core::{ColumnId, Error, IndexId, Result, TableId, Timestamp};
 use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
+use rizzdb_log::{Vfs, VfsFile, crc32c};
 
 use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
 use crate::fts::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
@@ -677,7 +677,7 @@ impl FtsSegmentWriter {
 pub struct FtsSegmentReader {
     file_name: String,
     file_ref: FileRef,
-    file: Option<Box<dyn VfsReadFile>>,
+    file: Option<crate::segment::cache::SegmentFile>,
     meta: FtsSegmentMeta,
     cache: Arc<dyn SegmentCache>,
     retire: OnceLock<RetireQueue>,
@@ -697,9 +697,11 @@ impl std::fmt::Debug for FtsSegmentReader {
 
 impl Drop for FtsSegmentReader {
     fn drop(&mut self) {
-        // Close the VFS file handle first (`ADR-0036`), evict directory-known cache entries,
-        // then queue deferred file deletion if retired.
-        let _ = self.file.take();
+        // Close/forget the VFS file handle first (`ADR-0036`, `ADR-0105`), evict directory-known
+        // cache entries, then queue deferred file deletion if retired.
+        if let Some(f) = self.file.take() {
+            f.close();
+        }
         if !self.meta.dict_dir.is_empty() || !self.meta.doc_len_dir.is_empty() {
             let mut keys =
                 Vec::with_capacity(self.meta.dict_dir.len() + self.meta.doc_len_dir.len());
@@ -797,10 +799,16 @@ impl FtsSegmentReader {
             return Err(corrupted(&name, "segment metadata identity mismatch"));
         }
 
+        let seg_file = crate::segment::cache::SegmentFile::from_open(
+            cache.as_ref(),
+            seg_ref.file.id,
+            seg_ref.file.len,
+            file,
+        );
         Ok(Self {
             file_name: name,
             file_ref: seg_ref.file,
-            file: Some(file),
+            file: Some(seg_file),
             meta,
             cache,
             retire: OnceLock::new(),
@@ -851,9 +859,9 @@ impl FtsSegmentReader {
     }
 
     #[inline]
-    fn file_handle(&self) -> Result<&dyn VfsReadFile> {
+    fn file_handle(&self) -> Result<&crate::segment::cache::SegmentFile> {
         self.file
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| corrupted(&self.file_name, "segment file closed"))
     }
 

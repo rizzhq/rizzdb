@@ -106,3 +106,156 @@ fn reads_stay_correct_within_the_open_run_bound() {
     point_reads(&e, &tables);
     assert!(e.lsm_stats().open_run_files <= BOUND);
 }
+
+#[test]
+fn run_and_seg_files_share_unified_fd_cap_across_all_index_families() {
+    let vfs = SimVfs::new(0xFA8E);
+    let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let e = Engine::create(shared.clone(), config()).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "items".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "title".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    // Seed initial rows, then create Bitmap, JsonBitmap, and Fulltext indexes.
+    {
+        let mut tx = e.begin();
+        for id in 0..300i64 {
+            let j = rizzdb_core::Json::parse(&format!(
+                r#"{{"tier":"t{}","score":{}}}"#,
+                id % 4,
+                id % 10
+            ))
+            .unwrap();
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(&format!("cat{}", id % 5)),
+                    Value::Json(j),
+                    Value::text(&format!("alpha{id}")),
+                    Value::text(&format!("common needle{}", id % 6)),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    e.maintain_storage();
+    let (bm_idx, _) = e.create_index("items_cat_bm", t, ColumnId::new(1)).unwrap();
+    let (jbm_idx, _) = e
+        .create_json_bitmap_index("items_meta_jbm", t, ColumnId::new(2))
+        .unwrap();
+    let (_fts_idx, _) = e
+        .create_fulltext_index("items_fts", t, vec![ColumnId::new(3), ColumnId::new(4)])
+        .unwrap();
+
+    // Write 3 small rounds (1 row each, < 2% of base so deltas stay unmerged) and checkpoint so
+    // each of the 3 index families has 1 base + 3 delta `.seg` files (= 12 `.seg` files > 2*BOUND)
+    // alongside multiple `.run` files.
+    for round in 1..=3i64 {
+        let mut tx = e.begin();
+        let id = 1000 + round;
+        let j =
+            rizzdb_core::Json::parse(&format!(r#"{{"tier":"t{}","score":{}}}"#, id % 4, id % 10))
+                .unwrap();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text(&format!("cat{}", id % 5)),
+                Value::Json(j),
+                Value::text(&format!("round{round} item")),
+                Value::text(&format!("common needle{}", id % 6)),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        e.maintain_storage();
+        e.checkpoint().unwrap();
+    }
+
+    let names = vfs.list().unwrap();
+    let runs = names.iter().filter(|n| n.ends_with(".run")).count();
+    let segs = names.iter().filter(|n| n.ends_with(".seg")).count();
+    assert!(runs >= 1, "expected >= 1 .run file, got {runs}");
+    assert!(
+        segs >= 2 * BOUND,
+        "expected >= {} .seg files across 3 families, got {segs}",
+        2 * BOUND
+    );
+
+    let check_reads = |eng: &Engine| {
+        let ro = eng.begin_read_only();
+        let bm_facets = ro.facet_counts(bm_idx).unwrap();
+        assert!(!bm_facets.is_empty(), "bitmap index must return facets");
+        let tier_val = [Value::text("t0")];
+        let jbm_hits = ro
+            .json_bitmap_eval(
+                jbm_idx,
+                &[rizzdb_txn::JsonBitmapPred::Values {
+                    path: "tier",
+                    values: &tier_val,
+                }],
+            )
+            .unwrap();
+        assert!(
+            !jbm_hits.is_empty(),
+            "json bitmap index must return matches"
+        );
+        let fts_hits = ro.fts_search("items_fts", "needle0", None, 100).unwrap();
+        assert!(fts_hits.total_hits > 0, "fts index must return matches");
+        for k in [0i64, 50, 299, 1001, 1003] {
+            let (_, row) = ro.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+            assert_eq!(row.values()[0], Value::Int64(k));
+        }
+        let s = eng.lsm_stats();
+        assert!(
+            s.open_run_files <= BOUND,
+            "shared FilePool must keep open .run + .seg FDs <= {BOUND}: {s:?}"
+        );
+    };
+
+    check_reads(&e);
+    let stats_before = e.lsm_stats();
+    assert!(
+        stats_before.run_file_evictions > 0,
+        "expected FilePool evictions across .run and .seg: {stats_before:?}"
+    );
+    drop(e);
+
+    // Reopen and verify every .run and .seg family stays readable within the same FD cap.
+    let reopened = Engine::open(shared, config()).unwrap();
+    check_reads(&reopened);
+    let stats_after = reopened.lsm_stats();
+    assert!(stats_after.open_run_files <= BOUND, "{stats_after:?}");
+}
