@@ -14,13 +14,31 @@ and a **reusable production deployment blueprint** ("CloudNativePG guarantees an
 zero-sidecar binary"):
 
 - Rewrite the `rizzdb-server` connection runtime and `protocol.rs` monolith (`server-ops` cut in
-  [`readiness-rubric.md`](../readiness-rubric.md)): real `SIGTERM`/`SIGINT` signal handling with
-  event-driven/non-blocking accept wakeup (replacing self-connect and 100 ms `SO_RCVTIMEO`
-  polling), cooperative cancellation across `BACKUP`/`VERIFY`/`CHECKPOINT`/`COMPACT`, dedicated
-  `CancelRequest` fast-path + pre-derived SCRAM verifier + metered wire frames/`Bind` parameters
-  and timed `Parse`/`Describe`, pull-based streaming portals for `Execute(max_rows > 0)`,
-  fatal-on-panic connection teardown (no post-panic `&mut SessionState` reuse), and full
-  `QueryMemoryPool`/`statement_timeout`/`SessionGucs` parity in the embedded `rizzdb` facade;
+  [`readiness-rubric.md`](../readiness-rubric.md)), grounded in `refs/postgres`, `refs/cockroach`,
+  and `refs/pgwire` (preserving `ADR-0050` minimal deps / zero `tokio` and `unsafe_code = "deny"`):
+  - **Event-driven accept, signal, & idle wakeup (`rustix::event::poll` + self-pipe +
+    `signal-hook`):** one reactor thread polling signal pipe, shutdown pipe, pgwire/metrics
+    listeners, and non-blocking pre-auth / `CancelRequest` demux (immune to `max_connections` and
+    pre-auth slowloris saturation); replace per-session 100 ms `SO_RCVTIMEO` busy-polling with
+    `poll([tcp_fd, shutdown_pipe_rd], exact_deadline)`.
+  - **Cockroach-style two-phase bounded `SIGTERM` drain:** flip `/readyz` to `503`, reject new
+    logins with `57P01`, close idle connections immediately, allow active queries/txns up to
+    `--shutdown-drain-secs`, then cancel/rollback remaining sessions (including cooperative
+    cancellation in `BACKUP`/`VERIFY`/`CHECKPOINT`/`COMPACT`) and close `Database`; escalate to
+    immediate fast shutdown on second `SIGTERM` or `SIGINT`.
+  - **Hardened `SCRAM-SHA-256` & `SCRAM-SHA-256-PLUS`:** pre-derive `(salt, iterations, StoredKey,
+    ServerKey)` once at startup (no per-login PBKDF2 DoS), deterministic anti-enumeration mock salt
+    for unknown users, RFC 5929 `tls-server-end-point` channel binding with GS2 `y` downgrade
+    rejection over TLS, metered wire frames/`Bind` params, and timed `Parse`/`Describe`.
+  - **Pull-based resumable portals (`Execute(max_rows > 0)`):** owned `'static` snapshot (+ frozen
+    write-overlay) reader in `rizzdb-exec` so `StoredPortal` holds `Output<'static>` directly for
+    `PORTAL_ONE_SELECT` (matching PG `nprocessed == max_rows => PortalSuspended` without premature
+    peek, bounded open streaming portals per conn), while `DML ... RETURNING` and locking `SELECT`
+    complete into a spillable batch store (`FillPortalStore` pattern).
+  - **Connection-boundary panic teardown & embedded parity:** catch panics at connection teardown
+    (drop `SessionState` to roll back `OwnedTxn`, emit `FATAL` `XX000` if not mid-frame, close
+    socket — never reuse `&mut SessionState`), and bring embedded `rizzdb` facade to full
+    `QueryMemoryPool`/`statement_timeout`/`SessionGucs` parity with `rizzdb-server`;
 - Native server ops in `rizzdb-server`: HTTP `/healthz`/`/readyz` probes, Prometheus `/metrics`,
   graceful `SIGTERM` drain, production non-root `Dockerfile`, and object-storage-first GCS/S3
   backup + bootstrap/restore (`ISS-g798`);

@@ -5,7 +5,7 @@ status: planned
 created: 2026-12-23
 ---
 
-# MS-0045 — Core engine rewrite cuts: unified .seg store, streaming CTE/window executor, native arrays, and memory/FD bounds
+# MS-0045 — Core engine rewrite cuts: unified `.seg` store, streaming CTE/window executor, native arrays, and memory/FD bounds
 
 ## Goal
 
@@ -13,57 +13,99 @@ Raise every non-server core engine subsystem in [`docs/readiness-rubric.md`](../
 above the v1 production-readiness bar (`Readiness >= 7.0`, zero core oracle blind spots, sharp
 reduction in `Det-Struct` duplication) by **deleting and rewriting** the three structurally broken
 engine areas identified by the 4-domain architecture audit and `cargo xtask health` baseline,
-plus closing the remaining targeted transactional/session hardening gaps (server runtime,
-`protocol.rs`, graceful shutdown, and embedded facade parity are folded into [MS-0024](0024-production-hosted-server-ops-and-decoupled-cloud.md)):
+grounded in verified reference designs in [`docs/references.md`](../references.md) (server runtime,
+`protocol.rs`, graceful shutdown, and embedded facade parity live in
+[MS-0024](0024-production-hosted-server-ops-and-decoupled-cloud.md)):
 
-1. **Rewrite Cut 1 — Native `Array(T)` & `Timestamptz` values + lock-free `MemorySlot` (`core`):**
-   - Replace `Value::Text("{...}")` storage for `DataType::Array(T)` with a typed/canonical
-     order-preserving representation supporting element-wise SQL comparison (`<`, `=`, `ORDER BY`,
-     `GROUP BY`, `DISTINCT`, `JOIN`, and `USING ORDERED` indexes), isolate `int2vector`/`oidvector`
-     whitespace fallback from SQL array literals, and give `Timestamptz` a distinct `Value` variant
-     so `+00` formatting never leaks across `&Value` formatters.
-   - Replace `MemorySlot::set`'s swap-then-saturating-`sub_bytes` race with signed/delta atomic
-     accounting (plus a concurrent/Loom test), align `MemoryShares` to a real total budget, and
-     meter `read_blob` / `ReadOnlyOverlayVfs` allocations against `MemoryManager`.
-2. **Rewrite Cut 2 — Unified `SegmentedIndexStore<F>` & FD-bounded `.seg` lifecycle (`seg-orch` + `txn-core`):**
-   - Delete the three copy-pasted `.seg` orchestration stores (`bitmap_segments.rs`,
-     `json_bitmap.rs`, `fts.rs` — 46.1% intra-duplication, `Det-Struct 0.8/10`) and their 3×
-     duplicated `recovery.rs` / `txn/ddl.rs` paths; replace them with one generic
-     `SegmentedIndexStore<F: SegmentFamily>` backed by a shared bounded `SegmentFiles` FD pool
-     (matching `RunFiles`), unified `ResidentMeta` accounting, tiered base-build spill compaction,
-     `close.enter()` gating, a retryable post-commit build state machine (parallel to `build.rs`),
-     and a unified Step 5b `ENOSPC` fallback across all three families (plus `BitmapSnapshot::covers`
-     and dropped-column-table `scrub_step` fixes).
-   - Harden `txn-core` concurrency and spill integrity: wait on `wait_chunked_publish_done()` in
-     `EngineInner::await_visible` (eliminating 100% busy-spin behind chunked commits), replace
-     `RowLockTable`'s global 80-shard stop-the-world deadlock scan, route `Txn::lock_row` through
-     `sequence_section()` + `assigned_ts` with `SkipLocked` cleanup, add CRC-32C framing to chunked
-     spill files (`SpillRun`, `KeySpillRun`, `IdSpillBuffer`, `RowSpillBuffer`, `IndexSpillFile`),
-     and bound spilled-txn auxiliary state (`TxnIndexes`, `key_refs`, `delete_preimages`,
-     subscription batches).
-3. **Rewrite Cut 3 — Streaming/spilling CTE, Subquery, `Window` & Set-op execution + transactional GUCs & unified FK/DML (`exec-subq`, `exec-core`, `query`, `wire-copy`):**
+1. **Rewrite Cut 1 — Native `Array(T)` & `Timestamptz` values + drift-free `MemoryManager` (`core`):**
+   - **Separate compact binary storage from order-preserving index keys** (PG `ArrayType` in
+     `refs/postgres/src/include/utils/array.h` + `refs/arrow-rs/arrow-row/src/list.rs`): replace
+     `Value::Text("{...}")` for `DataType::Array(T)` with a contiguous binary `ArrayVal(Arc<[u8]>)`
+     (`Value::Array`, `ColumnVec::Array`, `BlobKind::Array`, keeping `size_of::<Value>() == 24` and
+     zero-copy out-of-row `.blb` storage), paired with a dedicated prefix-free `key.rs` encoder
+     (`0x01` non-null elem, `0x02` null elem, `0x00` end-of-elements, followed by `(ndim, dims,
+     lbounds)` tie-breaker *after* `0x00`, invertible via `!b` for `DESC`).
+   - **Exact PG array semantics** (`refs/postgres/src/backend/utils/adt/arrayfuncs.c`): inner `NULL`
+     sorts **LAST** (`NULL > non-NULL`, never reusing `Value::Ord` / Cockroach NULLs-first),
+     `Decimal::cmp_mixed` / `Decimal::canonical_key()` for mixed-scale `NUMERIC[]` (`{1.0} = {1.00}`),
+     exclude `Array(Json)` from `is_orderable()`, and hard-split `int2vector`/`oidvector`
+     whitespace parsing (OID 22/30 only, 0-based, 1D, no NULLs) out of `parse_pg_array`.
+   - **Distinct `Value::Timestamptz(TimestampMicros)`** keeping `PhysicalType::I64` (zero changes
+     to `ColumnVec`/`colblock.rs`/`key.rs`, fixing all `&Value` formatter leaks; cross-temporal
+     `sql_set_eq`/`sql_set_hash` + WAL codec tag).
+   - **Drift-free `MemoryManager` & hard global cap** (DuckDB `refs/duckdb/src/storage/buffer/buffer_pool.cpp`
+     + DataFusion `memory_pool/`): store `used[COUNT]` and `total_used` as signed `AtomicI64`
+     clamped to `>= 0` only on read (eliminating `MemorySlot::set` swap-then-saturating-sub drift;
+     add delta methods on `MemorySlot` + Loom/concurrent test), partition `MemoryShares::from_budget`
+     to `<= 100%` (amending `ADR-0088`), enforce `total_used <= total_budget` in
+     `try_claim_bounded`, and meter `read_blob` / `ReadOnlyOverlayVfs`.
+2. **Rewrite Cut 2 — Unified `SegmentedIndexStore<F>`, single `FilePool`, & `txn-core` concurrency (`seg-orch` + `txn-core`):**
+   - **One unified bounded FD pool (`FilePool` in `rizzdb-log`)** shared across both `.run` and
+     `.seg` files (Pebble `refs/pebble/file_cache.go` + RocksDB `refs/rocksdb/db/table_cache.cc`
+     pattern — not two separate pools), replacing `RunFiles`'s O(N) scan with O(1) sharded
+     LRU/CLOCK-Pro + singleflight reopen, evicting OS FDs while keeping `SegmentMeta` in
+     `ResidentMeta`.
+   - **Delete the 3× copy-pasted `.seg` stores** (`bitmap_segments.rs`, `json_bitmap.rs`, `fts.rs`
+     — 46.1% intra-duplication, `Det-Struct 0.8/10`) and their 3× duplicated `recovery.rs` /
+     `txn/ddl.rs` paths; replace with `SegmentedIndexStore<F: SegmentFamily>` + object-safe
+     `dyn DerivedIndexStore` (Tantivy `SegmentPlugin`/`SegmentManager` split) featuring tiered
+     base-build spill compaction, `close.enter()` gating + chunk-boundary close checks, retryable
+     post-commit build state machine (releasing `SnapshotPin` & buffered deltas during backoff;
+     spilling concurrent `> S` deltas during active scans into staged temp `.seg` files; `st.dropped`
+     before manifest `Remove`), unified Step 5b `ENOSPC` fallback across all 3 families for both
+     delta flushes and base-rebuild-on-reopen, and `BitmapSnapshot::covers` / dropped-column-table
+     `scrub_step` fixes.
+   - **Scalable `txn-core` concurrency & spill integrity:**
+     - Wait on `wait_chunked_publish_done()` in `EngineInner::await_visible` and leader-drain newly
+       publishable ordinary commits at the end of `publish_chunked_unlocked` before `notify_all()`
+       (Pebble `refs/pebble/commit.go` pattern).
+     - Replace `RowLockTable`'s 80-shard stop-the-world deadlock scan with a **lazy-registered
+       `WaitGraph`** (`shard < wait_graph`, 1-bit `in_wait_graph` flag) triggered after
+       `deadlock_timeout` on the `Clock` seam (`Duration::ZERO` under `#[cfg(loom)]` — zero
+       background threads, zero multi-shard locks, 100% Loom/Shuttle/`SimClock` deterministic).
+     - Route `Txn::lock_row` through `sequence_section()` + `assigned_ts` with `SkipLocked` cleanup;
+       replace `ConflictTable::find_chunked_conflict`'s full `rows`/`keys` scan with a
+       `self.by_ts.iter().rev().take_while(|(ts, _)| *ts > read_ts)` suffix scan; add CRC-32C
+       framing to chunked spill files (`SpillRun`, `KeySpillRun`, `IdSpillBuffer`, `RowSpillBuffer`,
+       `IndexSpillFile`); and bound spilled-txn auxiliary state (`TxnIndexes`, `key_refs`,
+       `delete_preimages`, subscription batches).
+3. **Rewrite Cut 3 — Streaming/spilling CTE, Subquery, `Window` & Set-ops + PG `GucStack` & unified FK/DML (`exec-subq`, `exec-core`, `query`, `wire-copy`):**
    - Delete `crates/rizzdb-exec/src/subquery.rs`, `crates/rizzdb-exec/src/window.rs`,
      `open_set_op_rows`, dead `crates/rizzdb-sql/src/decorrelate.rs`, and duplicate
      `rizzdb-query/src/sql/{fk,dml}.rs`.
-   - Rewrite non-recursive CTEs as bounded DAG/spilled-spool plan nodes (eliminating the $2^{28}$
-     clone OOM bomb) with bind-time schema-qualified view references; rewrite `WithRecursive`,
-     `WithSubqueries`, `CorrelatedJoin`, `Window` (partition-streaming/spilling over `RunSorter`,
-     sharing batch projection with `project_set`), and `INTERSECT`/`EXCEPT` as `BatchStream`
-     operators that own their `Reservation` for the lifetime of the iterator; disable memoization
-     for volatile correlated subqueries (`nextval`/`random`); fix `SortedAggIter`
-     `STRING_AGG(DISTINCT)` spill dedup; and consolidate FK/`CompiledTableConstraints` into one
-     shared module.
-   - Make `SqlSession` GUCs (`search_path`, `lock_timeout`) transactional across `ROLLBACK`,
-     aborted transactions, and `ROLLBACK TO SAVEPOINT` (plus `SET LOCAL` and list-aware quoting),
-     fix `COPY public.<table>` schema-qualification stripping, and add an RAII rollback guard to
-     `with_stmt_savepoint`.
+   - **Bounded CTE DAG & spool** (PG `subselect.c`/`nodeCtescan.c`, DuckDB `cte_inlining.cpp`,
+     Cockroach `optbuilder/with.go`): bind CTEs as a DAG, inline by move only when `ref_count == 1
+     && !recursive && !volatile` (never inlining volatile CTEs; cap total expanded nodes under
+     `NOT MATERIALIZED`), and back materialized CTEs with a shared spillable `SpillFile` spool.
+   - **Partition-streaming & single-partition spilling `Window`** (PG `nodeWindowAgg.c` +
+     `tuplestore_trim` + DuckDB `physical_window.cpp`): sort externally via `RunSorter`, back each
+     partition with a spillable partition spool + prefix trimming for monotonic frames, add $O(m)$
+     sliding evaluation (invertible retract for `COUNT`/`SUM`/`AVG`, monotonic deque for `MIN`/`MAX`),
+     and share batch projection helpers with `project_set`.
+   - **Strict RAII `Reservation`-owning `BatchStream`s & spilling set-ops** (DataFusion
+     `MemoryReservation` in `memory_pool/mod.rs` + PG `nodeSetOp.c`): every streaming operator
+     (`CteScan`, `WithRecursive`, `WithSubqueries`, `Apply`, `CorrelatedLeftJoin`, `Window`,
+     `SetOp`) owns its `Reservation` for the lifetime of the iterator; route `UNION` distinct
+     through `SpilledDistinctIter` and `INTERSECT [ALL]`/`EXCEPT [ALL]` through `RunSorter` +
+     $O(1)$-RAM sorted merge matching `SqlSetKey`; unify recursive `is_volatile` across
+     `TypedExpr`/`BoundSelect` to guard memoization/inlining/hoisting; fix `SortedAggIter`
+     `STRING_AGG(DISTINCT)` spill dedup; qualify tables, nested views, AND sequence literals at
+     `CREATE VIEW` bind time; and consolidate FK/`CompiledTableConstraints` into one shared module.
+   - **PostgreSQL 4-state transactional `GucStack`** (`refs/postgres/src/backend/utils/misc/guc.c:2042-2446`):
+     implement per-GUC `SET`/`LOCAL`/`SET_LOCAL` stack (`prior` + `masked` slots, `RELEASE SAVEPOINT`
+     merge rules, transactional `RESET`/`RESET ALL`, immediate rollback on error-abort, `25P01`
+     warning for `SET LOCAL` outside txn, `ReportChangedGUCOptions` `ParameterStatus` sync on
+     rollback/`SET LOCAL` commit, list-aware quoting), fix `COPY public.<table>` qualification
+     stripping, and add an RAII rollback guard to `with_stmt_savepoint`.
 4. **Close all core oracle blind spots:**
-   - Extend SQLancer/PG19 differentials to `ARRAY`, `UUID`, `TIMESTAMPTZ`, `Window`, `WITH
-     RECURSIVE`, `INTERSECT`/`EXCEPT`, `RIGHT`/`FULL` joins, volatile correlated subqueries, and
-     multi-CTE DAGs; extend `spill_oracle_harness` to `Window`, `WithRecursive`, `CorrelatedJoin`,
-     `RIGHT`/`FULL`/`CROSS` joins, `STRING_AGG(DISTINCT)`, and live reservation retention; add
-     concurrent `MemorySlot` tests, `.seg` FD-cap tests, 3-family `ENOSPC` crash tests, and
-     chunked-publish committer interleaving tests in Shuttle/Loom.
+   - Extend SQLancer/PG19 differentials to `ARRAY` (comparisons, inner NULLs, mixed-scale
+     `NUMERIC[]`, `USING ORDERED`), `UUID`, `TIMESTAMPTZ`, `Window`, `WITH RECURSIVE`,
+     `INTERSECT`/`EXCEPT`, `RIGHT`/`FULL` joins, volatile correlated subqueries, and multi-CTE DAGs;
+     extend `spill_oracle_harness` to `Window` (including single huge partition), `WithRecursive`,
+     `CorrelatedJoin`, `RIGHT`/`FULL`/`CROSS` joins, `UNION`/`INTERSECT`/`EXCEPT`,
+     `STRING_AGG(DISTINCT)`, and live reservation retention; add concurrent `MemorySlot` Loom/stress
+     tests, unified `FilePool` `.run`+`.seg` FD-cap tests, 3-family `ENOSPC` crash tests (delta +
+     base rebuild), and chunked-publish committer interleaving tests in Shuttle/Loom.
 
 Target structural baseline movement (`cargo xtask health`):
 - `seg-orch`: `Det-Struct` `0.8` → `>= 6.5`, intra duplication `46.1%` → `< 15%`, oracle gaps `3` → `0`.
@@ -72,4 +114,3 @@ Target structural baseline movement (`cargo xtask health`):
 
 Full issue breakdown, exit criteria, ADRs, and execution protocol are finalized with the user at
 activation.
-
