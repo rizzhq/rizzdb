@@ -1,19 +1,21 @@
 //! `cargo xtask health`: deterministic subsystem structural health & oracle telemetry.
 //!
 //! Partitions every tracked production Rust file across the 12 core crates (excluding
-//! `experimental/`, `rizzdb-bench`, and `rizzdb-demo-shop`) into 13 disjoint subsystems,
-//! strips inline `#[cfg(test|loom|shuttle)]` modules via [`crate::count::test_modules`],
-//! and reports modularity, 60-token normalized DRY clone rates, static panic/FD hygiene,
-//! a file-verified 7-column oracle matrix, and the scale-invariant `Det-Struct` index.
+//! `experimental/`, `rizzdb-bench`, and `rizzdb-demo-shop`) into 13 disjoint subsystems.
+//! Uses a full Rust AST parser (`syn`) for exact item-level `#[cfg(test|loom|shuttle)]`
+//! exclusion, function length & SonarSource cognitive complexity, panic/unsafe hygiene,
+//! and struct-field/call-site `VfsReadFile` tracking, paired with `proc-macro2` 60-token
+//! normalized shingling for DRY clone detection.
 //!
 //! See `docs/readiness-rubric.md` for the BARS 1–10 rubric paired with this telemetry.
 
-use crate::count::{SUPPORT_FILES, test_files, test_modules, tracked_rust_files};
+use crate::count::{SUPPORT_FILES, test_files, tracked_rust_files};
 use crate::tokens::{Kind, Tok, lex};
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use syn::visit::{self, Visit};
 
 const CORE_CRATES: &[&str] = &[
     "rizzdb-sync",
@@ -75,6 +77,7 @@ const RUST_KEYWORDS: &[&str] = &[
 const SHINGLE_LEN: usize = 60;
 const BIG_FILE_THRESHOLD: usize = 1500;
 const LONG_FN_THRESHOLD: usize = 100;
+const HIGH_COG_THRESHOLD: usize = 25;
 
 #[derive(Clone, Copy)]
 enum OracleSpec {
@@ -404,13 +407,27 @@ fn collect_prod_files(root: &Path) -> Result<Vec<(String, &'static str)>, String
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Full Rust AST (`syn`) analysis: test-cfg filtering, cognitive complexity,
+// function LOC, panic/unsafe/disallowed hygiene, and VFS handle fields/opens.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct FnMetrics {
+    name: String,
+    start_line: usize,
+    loc: usize,
+    cog_complexity: usize,
+    max_ctrl_depth: usize,
+}
+
 #[derive(Debug)]
 struct FileMetrics {
     rel: String,
     subsystem: &'static str,
     prod_loc: usize,
-    fn_locs: Vec<(String, usize, usize)>,
-    max_nesting: usize,
+    fns: Vec<FnMetrics>,
+    max_ctrl_depth: usize,
     panics: usize,
     unsafe_cnt: usize,
     disallowed_allows: usize,
@@ -423,8 +440,521 @@ fn is_code_line(line: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with("//")
 }
 
-/// Returns `true` if `toks[i..]` is a `#[doc = ...]` or `#![doc = ...]` attribute and returns
-/// the index after its closing `]`.
+/// Evaluates whether a `#[cfg(...)]` predicate gates an item solely under `test`, `loom`, or `shuttle`.
+fn cfg_meta_is_test_only(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path
+            .get_ident()
+            .is_some_and(|id| matches!(id.to_string().as_str(), "test" | "loom" | "shuttle")),
+        syn::Meta::NameValue(_) => false,
+        syn::Meta::List(list) => {
+            if list.path.is_ident("not") {
+                return false;
+            }
+            let Ok(args) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                args.iter().any(cfg_meta_is_test_only)
+            } else if list.path.is_ident("any") {
+                !args.is_empty() && args.iter().all(cfg_meta_is_test_only)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Returns `true` if any attribute on an item gates it solely under `test`, `loom`, or `shuttle`.
+fn has_test_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let Ok(nested) = attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        ) else {
+            return false;
+        };
+        nested.iter().any(cfg_meta_is_test_only)
+    })
+}
+
+fn count_disallowed_allows(attrs: &[syn::Attribute]) -> usize {
+    let mut count = 0usize;
+    for attr in attrs {
+        if !attr.path().is_ident("allow") {
+            continue;
+        }
+        let mut hit = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta
+                .path
+                .segments
+                .iter()
+                .any(|seg| seg.ident.to_string().starts_with("disallowed_"))
+            {
+                hit = true;
+            }
+            if meta.input.peek(syn::token::Paren) {
+                let _ = meta.parse_nested_meta(|_| Ok(()));
+            }
+            Ok(())
+        });
+        if hit {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn attrs_start_line(attrs: &[syn::Attribute], fallback: usize) -> usize {
+    attrs
+        .first()
+        .map_or(fallback, |a| a.pound_token.span.start().line)
+}
+
+fn type_mentions_ident(ty: &syn::Type, needle: &str) -> bool {
+    struct TypeIdentFinder<'a> {
+        needle: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for TypeIdentFinder<'_> {
+        fn visit_path_segment(&mut self, seg: &'ast syn::PathSegment) {
+            if seg.ident == self.needle {
+                self.found = true;
+            }
+            if !self.found {
+                visit::visit_path_segment(self, seg);
+            }
+        }
+    }
+    let mut finder = TypeIdentFinder {
+        needle,
+        found: false,
+    };
+    finder.visit_type(ty);
+    finder.found
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogicalOp {
+    And,
+    Or,
+}
+
+/// Visits a single function body to compute SonarSource cognitive complexity, control-flow
+/// nesting depth, panic/unsafe/allow/VFS-open counts, while delegating nested items back to
+/// the parent [`FileAstVisitor`].
+struct FnBodyVisitor<'a, 'b> {
+    parent: &'a mut FileAstVisitor<'b>,
+    nesting: usize,
+    max_ctrl_depth: usize,
+    cog: usize,
+    logical_op: Option<LogicalOp>,
+}
+
+impl<'a, 'b> FnBodyVisitor<'a, 'b> {
+    fn new(parent: &'a mut FileAstVisitor<'b>) -> Self {
+        Self {
+            parent,
+            nesting: 0,
+            max_ctrl_depth: 0,
+            cog: 0,
+            logical_op: None,
+        }
+    }
+
+    fn enter_nested(&mut self, f: impl FnOnce(&mut Self)) {
+        self.nesting += 1;
+        if self.nesting > self.max_ctrl_depth {
+            self.max_ctrl_depth = self.nesting;
+        }
+        let saved_logic = self.logical_op;
+        self.logical_op = None;
+        f(self);
+        self.logical_op = saved_logic;
+        self.nesting -= 1;
+    }
+
+    fn visit_if_chain(&mut self, expr_if: &syn::ExprIf, is_else_if: bool) {
+        self.parent.disallowed_allows += count_disallowed_allows(&expr_if.attrs);
+        if is_else_if {
+            // `else if` adds +1 without an extra nesting increment (SonarSource rule).
+            self.cog += 1;
+        } else {
+            self.cog += 1 + self.nesting;
+        }
+        let saved_logic = self.logical_op;
+        self.logical_op = None;
+        self.visit_expr(&expr_if.cond);
+        self.logical_op = saved_logic;
+
+        self.enter_nested(|v| v.visit_block(&expr_if.then_branch));
+
+        if let Some((_, else_expr)) = &expr_if.else_branch {
+            match else_expr.as_ref() {
+                syn::Expr::If(nested_if) => self.visit_if_chain(nested_if, true),
+                other => {
+                    self.cog += 1;
+                    self.enter_nested(|v| v.visit_expr(other));
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for FnBodyVisitor<'_, '_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        // Delegate nested `fn` / `impl` / `mod` / `struct` items to the file-level visitor so
+        // their own complexity and test-cfg gates are accounted independently.
+        self.parent.visit_item(item);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if let syn::Stmt::Local(local) = stmt {
+            self.parent.disallowed_allows += count_disallowed_allows(&local.attrs);
+            if let Some(init) = &local.init
+                && let Some((_, diverge)) = &init.diverge
+            {
+                self.cog += 1 + self.nesting;
+                let saved_logic = self.logical_op;
+                self.logical_op = None;
+                self.visit_expr(&init.expr);
+                self.logical_op = saved_logic;
+                self.enter_nested(|v| v.visit_expr(diverge));
+                return;
+            }
+        } else if let syn::Stmt::Macro(stmt_mac) = stmt {
+            self.parent.disallowed_allows += count_disallowed_allows(&stmt_mac.attrs);
+            if stmt_mac.mac.path.segments.last().is_some_and(|s| {
+                matches!(
+                    s.ident.to_string().as_str(),
+                    "panic" | "todo" | "unimplemented"
+                )
+            }) {
+                self.parent.panics += 1;
+            }
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
+        self.visit_if_chain(expr_if, false);
+    }
+
+    fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
+        self.parent.disallowed_allows += count_disallowed_allows(&expr_match.attrs);
+        self.cog += 1 + self.nesting;
+        let saved_logic = self.logical_op;
+        self.logical_op = None;
+        self.visit_expr(&expr_match.expr);
+        self.logical_op = saved_logic;
+        self.enter_nested(|v| {
+            for arm in &expr_match.arms {
+                v.parent.disallowed_allows += count_disallowed_allows(&arm.attrs);
+                if let Some((_, guard)) = &arm.guard {
+                    v.cog += 1 + v.nesting;
+                    v.logical_op = None;
+                    v.visit_expr(guard);
+                }
+                v.logical_op = None;
+                v.visit_expr(&arm.body);
+            }
+        });
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        self.cog += 1 + self.nesting;
+        self.visit_expr(&node.expr);
+        self.enter_nested(|v| v.visit_block(&node.body));
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        self.cog += 1 + self.nesting;
+        let saved_logic = self.logical_op;
+        self.logical_op = None;
+        self.visit_expr(&node.cond);
+        self.logical_op = saved_logic;
+        self.enter_nested(|v| v.visit_block(&node.body));
+    }
+
+    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        self.cog += 1 + self.nesting;
+        self.enter_nested(|v| v.visit_block(&node.body));
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        self.enter_nested(|v| v.visit_expr(&node.body));
+    }
+
+    fn visit_expr_break(&mut self, node: &'ast syn::ExprBreak) {
+        if node.label.is_some() {
+            self.cog += 1;
+        }
+        visit::visit_expr_break(self, node);
+    }
+
+    fn visit_expr_continue(&mut self, node: &'ast syn::ExprContinue) {
+        if node.label.is_some() {
+            self.cog += 1;
+        }
+        visit::visit_expr_continue(self, node);
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        let op = match node.op {
+            syn::BinOp::And(_) => Some(LogicalOp::And),
+            syn::BinOp::Or(_) => Some(LogicalOp::Or),
+            _ => None,
+        };
+        if let Some(cur_op) = op {
+            let prev = self.logical_op;
+            if prev != Some(cur_op) {
+                self.cog += 1;
+            }
+            self.logical_op = Some(cur_op);
+            self.visit_expr(&node.left);
+            self.logical_op = Some(cur_op);
+            self.visit_expr(&node.right);
+            self.logical_op = prev;
+        } else {
+            let prev = self.logical_op;
+            self.logical_op = None;
+            self.visit_expr(&node.left);
+            self.visit_expr(&node.right);
+            self.logical_op = prev;
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        self.parent.disallowed_allows += count_disallowed_allows(&call.attrs);
+        let prev = self.logical_op;
+        self.logical_op = None;
+        visit::visit_expr_call(self, call);
+        self.logical_op = prev;
+    }
+
+    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+        self.parent.unsafe_cnt += 1;
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        visit::visit_expr_unsafe(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.parent.disallowed_allows += count_disallowed_allows(&call.attrs);
+        let name = call.method.to_string();
+        if name == "unwrap" || name == "expect" {
+            self.parent.panics += 1;
+        } else if self.parent.count_vfs && name == "open_read" {
+            self.parent.direct_vfs_handles += 1;
+        }
+        let prev = self.logical_op;
+        self.logical_op = None;
+        visit::visit_expr_method_call(self, call);
+        self.logical_op = prev;
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        self.parent.disallowed_allows += count_disallowed_allows(&node.attrs);
+        if node.mac.path.segments.last().is_some_and(|s| {
+            matches!(
+                s.ident.to_string().as_str(),
+                "panic" | "todo" | "unimplemented"
+            )
+        }) {
+            self.parent.panics += 1;
+        }
+        visit::visit_expr_macro(self, node);
+    }
+}
+
+struct FileAstVisitor<'a> {
+    code_lines: &'a [bool],
+    count_vfs: bool,
+    excluded_line_ranges: Vec<(usize, usize)>,
+    fns: Vec<FnMetrics>,
+    panics: usize,
+    unsafe_cnt: usize,
+    disallowed_allows: usize,
+    direct_vfs_handles: usize,
+}
+
+impl<'a> FileAstVisitor<'a> {
+    fn count_lines_in_range(&self, start_line: usize, end_line: usize) -> usize {
+        let lo = start_line.min(self.code_lines.len().saturating_sub(1));
+        let hi = end_line.min(self.code_lines.len().saturating_sub(1));
+        if lo > hi {
+            return 0;
+        }
+        self.code_lines[lo..=hi].iter().filter(|&&b| b).count()
+    }
+
+    fn visit_fn_body(
+        &mut self,
+        attrs: &[syn::Attribute],
+        sig: &syn::Signature,
+        block: &syn::Block,
+    ) {
+        let start = attrs_start_line(attrs, sig.fn_token.span.start().line);
+        let end = block.brace_token.span.close().end().line;
+        if has_test_cfg_attr(attrs) {
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(attrs);
+        if sig.unsafety.is_some() {
+            self.unsafe_cnt += 1;
+        }
+        let fn_start = sig.fn_token.span.start().line;
+        let loc = self.count_lines_in_range(fn_start, end);
+        let mut body_v = FnBodyVisitor::new(self);
+        body_v.visit_block(block);
+        let cog_complexity = body_v.cog;
+        let max_ctrl_depth = body_v.max_ctrl_depth;
+        self.fns.push(FnMetrics {
+            name: sig.ident.to_string(),
+            start_line: fn_start,
+            loc,
+            cog_complexity,
+            max_ctrl_depth,
+        });
+    }
+}
+
+impl<'ast> Visit<'ast> for FileAstVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.disallowed_allows += count_disallowed_allows(&file.attrs);
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.mod_token.span.start().line);
+            let end = item
+                .content
+                .as_ref()
+                .map(|(brace, _)| brace.span.close().end().line)
+                .or_else(|| item.semi.as_ref().map(|s| s.span.end().line))
+                .unwrap_or(start);
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.visit_fn_body(&item.attrs, &item.sig, &item.block);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.impl_token.span.start().line);
+            let end = item.brace_token.span.close().end().line;
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        if item.unsafety.is_some() {
+            self.unsafe_cnt += 1;
+        }
+        visit::visit_item_impl(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.visit_fn_body(&item.attrs, &item.sig, &item.block);
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.trait_token.span.start().line);
+            let end = item.brace_token.span.close().end().line;
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        if item.unsafety.is_some() {
+            self.unsafe_cnt += 1;
+        }
+        visit::visit_item_trait(self, item);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        if let Some(block) = &item.default {
+            self.visit_fn_body(&item.attrs, &item.sig, block);
+        }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.struct_token.span.start().line);
+            let end = match &item.fields {
+                syn::Fields::Named(f) => f.brace_token.span.close().end().line,
+                syn::Fields::Unnamed(f) => item.semi_token.as_ref().map_or_else(
+                    || f.paren_token.span.close().end().line,
+                    |s| s.span.end().line,
+                ),
+                syn::Fields::Unit => item
+                    .semi_token
+                    .as_ref()
+                    .map_or(start, |s| s.span.end().line),
+            };
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.enum_token.span.start().line);
+            let end = item.brace_token.span.close().end().line;
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.const_token.span.start().line);
+            let end = item.semi_token.span.end().line;
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        visit::visit_item_const(self, item);
+    }
+
+    fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+        if has_test_cfg_attr(&item.attrs) {
+            let start = attrs_start_line(&item.attrs, item.static_token.span.start().line);
+            let end = item.semi_token.span.end().line;
+            self.excluded_line_ranges.push((start, end));
+            return;
+        }
+        self.disallowed_allows += count_disallowed_allows(&item.attrs);
+        visit::visit_item_static(self, item);
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if self.count_vfs && type_mentions_ident(&field.ty, "VfsReadFile") {
+            self.direct_vfs_handles += 1;
+        }
+        visit::visit_field(self, field);
+    }
+}
+
+/// Returns the index after a `#[doc = ...]` or `#![doc = ...]` attribute, if present at `toks[i..]`.
 fn skip_doc_attr(toks: &[Tok], i: usize) -> Option<usize> {
     if !toks[i].is_punct('#') {
         return None;
@@ -441,34 +971,21 @@ fn skip_doc_attr(toks: &[Tok], i: usize) -> Option<usize> {
     None
 }
 
-fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<FileMetrics, String> {
+fn extract_norm_tokens(
+    text: &str,
+    excluded_ranges: &[(usize, usize)],
+) -> Result<Vec<String>, String> {
     let toks = lex(text)?;
-    let mut test_ranges = Vec::new();
-    test_modules(&toks, 0..toks.len(), &mut test_ranges);
-
-    let in_test = |line: usize| {
-        test_ranges
+    let in_excluded = |line: usize| {
+        excluded_ranges
             .iter()
             .any(|&(first, last)| (first..=last).contains(&line))
     };
 
-    // 1-based code-line bitmap (matches `count.rs::count_file` line-for-line).
-    let mut code_line_flags = vec![false];
-    let mut prod_loc = 0usize;
-    for (idx, line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let is_code = is_code_line(line) && !in_test(line_no);
-        code_line_flags.push(is_code);
-        if is_code {
-            prod_loc += 1;
-        }
-    }
-
-    // Collect production tokens (excluding inline test modules and `#[doc = ...]`).
     let mut prod_toks: Vec<&Tok> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if in_test(toks[i].line) {
+        if in_excluded(toks[i].line) {
             i += 1;
             continue;
         }
@@ -480,7 +997,6 @@ fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<File
         i += 1;
     }
 
-    // Build matched-delimiter index map for `prod_toks`.
     let mut close_of: Vec<Option<usize>> = vec![None; prod_toks.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (idx, tok) in prod_toks.iter().enumerate() {
@@ -495,115 +1011,7 @@ fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<File
         }
     }
 
-    let mut fn_locs = Vec::new();
-    let mut max_nesting = 0usize;
-    let mut cur_depth = 0usize;
-    let mut panics = 0usize;
-    let mut unsafe_cnt = 0usize;
-    let mut disallowed_allows = 0usize;
-    let mut direct_vfs_handles = 0usize;
-    let count_vfs = subsystem != "log" && rel != "crates/rizzdb-lsm/src/files.rs";
-
     let n = prod_toks.len();
-    for idx in 0..n {
-        let tok = prod_toks[idx];
-        match &tok.kind {
-            Kind::Open('{', _) => {
-                cur_depth += 1;
-                if cur_depth > max_nesting {
-                    max_nesting = cur_depth;
-                }
-            }
-            Kind::Close('}') => cur_depth = cur_depth.saturating_sub(1),
-            Kind::Punct('#') => {
-                let bracket = if idx + 1 < n && prod_toks[idx + 1].is_punct('!') {
-                    idx + 2
-                } else {
-                    idx + 1
-                };
-                if bracket < n
-                    && prod_toks[bracket].opens('[').is_some()
-                    && let Some(close) = close_of[bracket]
-                    && bracket + 1 < close
-                    && prod_toks[bracket + 1].is_ident("allow")
-                {
-                    let has_disallowed = prod_toks[bracket + 2..close].iter().any(|t| {
-                        t.ident()
-                            .is_some_and(|name| name.starts_with("disallowed_"))
-                    });
-                    if has_disallowed {
-                        disallowed_allows += 1;
-                    }
-                }
-            }
-            Kind::Ident(ident) => {
-                let s = ident.as_str();
-                if s == "unsafe" {
-                    unsafe_cnt += 1;
-                } else if ((s == "unwrap" || s == "expect")
-                    && idx > 0
-                    && prod_toks[idx - 1].is_punct('.')
-                    && idx + 1 < n
-                    && prod_toks[idx + 1].opens('(').is_some())
-                    || ((s == "panic" || s == "todo" || s == "unimplemented")
-                        && idx + 1 < n
-                        && prod_toks[idx + 1].is_punct('!'))
-                {
-                    panics += 1;
-                } else if count_vfs
-                    && (s == "VfsReadFile"
-                        || (s == "open_read"
-                            && idx > 0
-                            && prod_toks[idx - 1].is_punct('.')
-                            && idx + 1 < n
-                            && prod_toks[idx + 1].opens('(').is_some()))
-                {
-                    direct_vfs_handles += 1;
-                } else if s == "fn"
-                    && idx + 1 < n
-                    && let Some(fn_name) = prod_toks[idx + 1].ident()
-                {
-                    // Walk forward over generics/params/return type/where clause until body `{` or `;`.
-                    let mut j = idx + 2;
-                    let mut angle = 0usize;
-                    let mut body_open = None;
-                    while j < n {
-                        let tj = prod_toks[j];
-                        if let Some(close) = close_of[j] {
-                            if tj.opens('{').is_some() && angle == 0 {
-                                body_open = Some(j);
-                                break;
-                            }
-                            j = close + 1;
-                            continue;
-                        }
-                        if tj.is_punct('<') {
-                            angle += 1;
-                        } else if tj.is_punct('>') {
-                            angle = angle.saturating_sub(1);
-                        } else if tj.is_punct(';') && angle == 0 {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(open_idx) = body_open
-                        && let Some(close_idx) = close_of[open_idx]
-                    {
-                        let start_line = tok.line;
-                        let end_line = prod_toks[close_idx].line.min(code_line_flags.len() - 1);
-                        let lines = code_line_flags[start_line..=end_line]
-                            .iter()
-                            .filter(|&&b| b)
-                            .count();
-                        fn_locs.push((fn_name.to_owned(), start_line, lines));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Build normalized token stream (excluding `use ...;` statements) for 60-token DRY shingling.
     let mut norm_tokens = Vec::with_capacity(n);
     let mut k = 0;
     while k < n {
@@ -645,17 +1053,61 @@ fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<File
         norm_tokens.push(norm);
         k += 1;
     }
+    Ok(norm_tokens)
+}
+
+fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<FileMetrics, String> {
+    let ast = syn::parse_file(text).map_err(|e| format!("syn parse failed: {e}"))?;
+
+    let mut code_lines = vec![false];
+    for line in text.lines() {
+        code_lines.push(is_code_line(line));
+    }
+
+    let count_vfs = subsystem != "log" && rel != "crates/rizzdb-lsm/src/files.rs";
+    let mut visitor = FileAstVisitor {
+        code_lines: &code_lines,
+        count_vfs,
+        excluded_line_ranges: Vec::new(),
+        fns: Vec::new(),
+        panics: 0,
+        unsafe_cnt: 0,
+        disallowed_allows: 0,
+        direct_vfs_handles: 0,
+    };
+    visitor.visit_file(&ast);
+
+    let in_excluded = |line: usize| {
+        visitor
+            .excluded_line_ranges
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&line))
+    };
+    let prod_loc = code_lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(line_no, &is_code)| is_code && !in_excluded(line_no))
+        .count();
+
+    let norm_tokens = extract_norm_tokens(text, &visitor.excluded_line_ranges)?;
+    let max_ctrl_depth = visitor
+        .fns
+        .iter()
+        .map(|f| f.max_ctrl_depth)
+        .max()
+        .unwrap_or(0);
 
     Ok(FileMetrics {
         rel: rel.to_owned(),
         subsystem,
         prod_loc,
-        fn_locs,
-        max_nesting,
-        panics,
-        unsafe_cnt,
-        disallowed_allows,
-        direct_vfs_handles,
+        fns: visitor.fns,
+        max_ctrl_depth,
+        panics: visitor.panics,
+        unsafe_cnt: visitor.unsafe_cnt,
+        disallowed_allows: visitor.disallowed_allows,
+        direct_vfs_handles: visitor.direct_vfs_handles,
         norm_tokens,
     })
 }
@@ -829,34 +1281,36 @@ fn compute_det_struct_score(
     max_file_loc: usize,
     fn_count: usize,
     p95_fn_loc: usize,
-    fns_gt_100: usize,
+    p95_cog: usize,
+    fns_high_cog: usize,
     dup_intra_pct: f64,
     dup_cross_pct: f64,
     panics: usize,
     oracle_gaps: usize,
 ) -> f64 {
     let mut score = 10.0;
-    // 1. File modularity
+    // 1. File modularity (max -2.5)
     score -= (2.0 * big_file_loc_share).min(2.0);
     if max_file_loc > 3000 {
         score -= 0.5;
     }
-    // 2. Function size distribution
-    score -= (0.02 * p95_fn_loc.saturating_sub(60) as f64).min(1.5);
-    if fn_count > 0 && (fns_gt_100 as f64 / fn_count as f64) > 0.08 {
+    // 2. Function cognitive complexity & size (max -2.0)
+    score -= (0.04 * p95_cog.saturating_sub(15) as f64).min(1.0);
+    score -= (0.01 * p95_fn_loc.saturating_sub(60) as f64).min(0.5);
+    if fn_count > 0 && (fns_high_cog as f64 / fn_count as f64) > 0.05 {
         score -= 0.5;
     }
-    // 3. DRY-ness (60-token normalized clones; 3% baseline tolerance)
+    // 3. DRY-ness (60-token normalized clones; 3% baseline tolerance; max -3.0)
     let dup_eff = dup_intra_pct + 0.5 * dup_cross_pct;
     score -= (0.08 * (dup_eff - 3.0).max(0.0)).min(3.0);
-    // 4. Static panic/unwrap surface density (per 10k prod LOC)
+    // 4. Static panic/unwrap surface density (per 10k prod LOC; max -1.0)
     let density = if prod_loc > 0 {
         10_000.0 * panics as f64 / prod_loc as f64
     } else {
         0.0
     };
     score -= (0.18 * (1.0 + density).log2()).min(1.0);
-    // 5. Applicable oracle blind spots
+    // 5. Applicable oracle blind spots (max -1.5)
     score -= (0.50 * oracle_gaps as f64).min(1.5);
     (score.clamp(0.0, 10.0) * 10.0).round() / 10.0
 }
@@ -889,7 +1343,9 @@ struct SubsystemReport {
     fns: usize,
     p95_fn_loc: usize,
     fns_gt_100: usize,
-    max_nesting: usize,
+    p95_cog: usize,
+    fns_high_cog: usize,
+    max_ctrl_depth: usize,
     dup_intra_pct: f64,
     dup_cross_pct: f64,
     panics: usize,
@@ -900,7 +1356,8 @@ struct SubsystemReport {
     oracle_gaps: usize,
     det_struct: f64,
     top_files: Vec<(String, usize, usize)>,
-    top_fns: Vec<(String, String, usize, usize)>,
+    top_fns_loc: Vec<(String, String, usize, usize, usize)>,
+    top_fns_cog: Vec<(String, String, usize, usize, usize)>,
 }
 
 struct FullReport {
@@ -944,19 +1401,26 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             0.0
         };
         let max_fm = fms.iter().max_by_key(|f| f.prod_loc).copied();
-        let mut all_fns: Vec<(String, String, usize, usize)> = Vec::new();
+
+        let mut all_fns: Vec<(String, String, usize, usize, usize)> = Vec::new();
         for f in fms {
-            for (name, line, loc) in &f.fn_locs {
-                all_fns.push((f.rel.clone(), name.clone(), *line, *loc));
+            for fm in &f.fns {
+                all_fns.push((
+                    f.rel.clone(),
+                    fm.name.clone(),
+                    fm.start_line,
+                    fm.loc,
+                    fm.cog_complexity,
+                ));
             }
         }
-        let fn_lengths: Vec<usize> = all_fns.iter().map(|(_, _, _, loc)| *loc).collect();
+        let fn_lengths: Vec<usize> = all_fns.iter().map(|x| x.3).collect();
+        let fn_cogs: Vec<usize> = all_fns.iter().map(|x| x.4).collect();
         let p95_fn_loc = percentile(fn_lengths, 95.0);
-        let fns_gt_100 = all_fns
-            .iter()
-            .filter(|(_, _, _, loc)| *loc > LONG_FN_THRESHOLD)
-            .count();
-        let max_nesting = fms.iter().map(|f| f.max_nesting).max().unwrap_or(0);
+        let p95_cog = percentile(fn_cogs, 95.0);
+        let fns_gt_100 = all_fns.iter().filter(|x| x.3 > LONG_FN_THRESHOLD).count();
+        let fns_high_cog = all_fns.iter().filter(|x| x.4 > HIGH_COG_THRESHOLD).count();
+        let max_ctrl_depth = fms.iter().map(|f| f.max_ctrl_depth).max().unwrap_or(0);
         let panics: usize = fms.iter().map(|f| f.panics).sum();
         let unsafe_cnt: usize = fms.iter().map(|f| f.unsafe_cnt).sum();
         let disallowed_allows: usize = fms.iter().map(|f| f.disallowed_allows).sum();
@@ -971,7 +1435,8 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             max_fm.map_or(0, |f| f.prod_loc),
             all_fns.len(),
             p95_fn_loc,
-            fns_gt_100,
+            p95_cog,
+            fns_high_cog,
             dup_intra,
             dup_cross,
             panics,
@@ -985,8 +1450,16 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
         top_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top_files.truncate(5);
 
-        all_fns.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-        let top_fns = all_fns.into_iter().take(5).collect();
+        let mut by_loc = all_fns.clone();
+        by_loc.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let top_fns_loc = by_loc.into_iter().take(5).collect();
+
+        all_fns.sort_by(|a, b| {
+            b.4.cmp(&a.4)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let top_fns_cog = all_fns.into_iter().take(5).collect();
 
         subsystems.push(SubsystemReport {
             slug: sub.slug,
@@ -996,10 +1469,12 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             big_files,
             max_file_loc: max_fm.map_or(0, |f| f.prod_loc),
             max_file_rel: max_fm.map_or_else(String::new, |f| f.rel.clone()),
-            fns: fms.iter().map(|f| f.fn_locs.len()).sum(),
+            fns: fms.iter().map(|f| f.fns.len()).sum(),
             p95_fn_loc,
             fns_gt_100,
-            max_nesting,
+            p95_cog,
+            fns_high_cog,
+            max_ctrl_depth,
             dup_intra_pct: round1(dup_intra),
             dup_cross_pct: round1(dup_cross),
             panics,
@@ -1010,7 +1485,8 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             oracle_gaps,
             det_struct,
             top_files,
-            top_fns,
+            top_fns_loc,
+            top_fns_cog,
         });
     }
 
@@ -1041,14 +1517,17 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
     };
 
     let mut out = String::new();
-    let _ = writeln!(out, "### Subsystem Deterministic Health Report\n");
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Dup intra/cross % | Panics | VFS Hdl | Oracle gaps | Det-Struct |"
+        "### Subsystem Deterministic Health Report (syn AST + 60-token DRY)\n"
     );
     let _ = writeln!(
         out,
-        "| --- | ---: | :---: | --- | :---: | :---: | ---: | ---: | :---: | :---: |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | Panics | VFS Hdl | Oracle gaps | Det-Struct |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | ---: | :---: | --- | :---: | :---: | :---: | ---: | ---: | :---: | :---: |"
     );
     for r in &rows {
         let max_name = Path::new(&r.max_file_rel)
@@ -1057,7 +1536,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             .unwrap_or("-");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {:.1}% / {:.1}% | {} | {} | {} | **{:.1}** |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | {} | **{:.1}** |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -1067,6 +1546,8 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             max_name,
             r.p95_fn_loc,
             r.fns_gt_100,
+            r.p95_cog,
+            r.fns_high_cog,
             r.dup_intra_pct,
             r.dup_cross_pct,
             r.panics,
@@ -1081,16 +1562,18 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         let tot_files: usize = rows.iter().map(|r| r.files).sum();
         let tot_big: usize = rows.iter().map(|r| r.big_files).sum();
         let tot_fns100: usize = rows.iter().map(|r| r.fns_gt_100).sum();
+        let tot_high_cog: usize = rows.iter().map(|r| r.fns_high_cog).sum();
         let tot_panics: usize = rows.iter().map(|r| r.panics).sum();
         let tot_vfs: usize = rows.iter().map(|r| r.direct_vfs_handles).sum();
         let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL (12 core crates)** | **{}** | **{} ({})** | — | **— ({})** | — | **{}** | **{}** | **{}** | — |",
+            "| **TOTAL (12 core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | — |",
             fmt_commas(tot_loc),
             tot_files,
             tot_big,
             tot_fns100,
+            tot_high_cog,
             tot_panics,
             tot_vfs,
             tot_gaps,
@@ -1127,9 +1610,17 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
                 fmt_commas(*loc)
             );
         }
+        let _ = writeln!(
+            out,
+            "\n#### Highest cognitive-complexity functions in `{}`",
+            r.slug
+        );
+        for (rel, name, line, loc, cog) in &r.top_fns_cog {
+            let _ = writeln!(out, "- `{rel}:{line}` `{name}` — cog={cog}, {loc} LOC");
+        }
         let _ = writeln!(out, "\n#### Longest production functions in `{}`", r.slug);
-        for (rel, name, line, loc) in &r.top_fns {
-            let _ = writeln!(out, "- `{rel}:{line}` `{name}` — {loc} LOC");
+        for (rel, name, line, loc, cog) in &r.top_fns_loc {
+            let _ = writeln!(out, "- `{rel}:{line}` `{name}` — {loc} LOC (cog={cog})");
         }
     }
     Ok(out)
@@ -1155,7 +1646,9 @@ fn format_json(report: &FullReport) -> Result<String, String> {
                 "fns": r.fns,
                 "p95_fn_loc": r.p95_fn_loc,
                 "fns_gt_100": r.fns_gt_100,
-                "max_nesting": r.max_nesting,
+                "p95_cog": r.p95_cog,
+                "fns_high_cog": r.fns_high_cog,
+                "max_ctrl_depth": r.max_ctrl_depth,
                 "dup_intra_pct": r.dup_intra_pct,
                 "dup_cross_pct": r.dup_cross_pct,
                 "panics": r.panics,
@@ -1182,6 +1675,7 @@ fn format_json(report: &FullReport) -> Result<String, String> {
             "big_files": report.subsystems.iter().map(|r| r.big_files).sum::<usize>(),
             "fns": report.subsystems.iter().map(|r| r.fns).sum::<usize>(),
             "fns_gt_100": report.subsystems.iter().map(|r| r.fns_gt_100).sum::<usize>(),
+            "fns_high_cog": report.subsystems.iter().map(|r| r.fns_high_cog).sum::<usize>(),
             "panics": report.subsystems.iter().map(|r| r.panics).sum::<usize>(),
             "unsafe": report.subsystems.iter().map(|r| r.unsafe_cnt).sum::<usize>(),
             "disallowed_allows": report.subsystems.iter().map(|r| r.disallowed_allows).sum::<usize>(),
@@ -1234,20 +1728,26 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn inline_test_modules_doc_comments_and_hygiene_are_counted_accurately() {
+    fn ast_filters_test_mods_and_standalone_test_fns_and_counts_vfs_fields_accurately() {
         let src = r##"
 use std::collections::HashMap;
+use rizzdb_log::VfsReadFile;
 
 trait Tr {
-    fn sig_only(&self) -> usize;
+    fn sig_only(&self, f: &dyn VfsReadFile) -> usize;
+}
+
+struct Holder {
+    file: Box<dyn VfsReadFile>,
 }
 
 /// Doc comments mentioning `.unwrap()` or `panic!()` must be ignored.
-pub fn prod_fn<'a>(s: &'a str) -> usize {
+pub fn prod_fn<'a>(s: &'a str, vfs: &Vfs) -> usize {
     let raw = r#"panic!("not real") .unwrap()"#;
     let ch = 'a';
     let _ = (s, raw, ch);
     /* nested /* comment .expect("ignored") */ still comment */
+    let _f = vfs.open_read("x");
     let x = Some(1).unwrap();
     #[allow(clippy::disallowed_methods)]
     let y = x + 1;
@@ -1261,6 +1761,20 @@ mod prod_mod {
     }
 }
 
+#[cfg(any(test, feature = "bench"))]
+fn bench_or_test_kept() {}
+
+#[cfg(all(test, not(loom)))]
+fn non_loom_test_only() {
+    panic!("excluded");
+}
+
+#[cfg(test)]
+fn standalone_test_helper() {
+    Some(1).unwrap();
+    panic!("standalone test panic");
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1271,12 +1785,77 @@ mod tests {
 }
 "##;
         let fm = analyze_source("crates/rizzdb-core/src/sample.rs", "core", src).unwrap();
-        assert_eq!(fm.panics, 2);
+        assert_eq!(fm.panics, 2, "only prod unwrap + cfg(not(test)) panic");
         assert_eq!(fm.disallowed_allows, 1);
         assert_eq!(fm.unsafe_cnt, 0);
-        let names: Vec<&str> = fm.fn_locs.iter().map(|(n, _, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["prod_fn", "kept"]);
-        assert!(fm.prod_loc > 10);
+        // Only the struct field `file: Box<dyn VfsReadFile>` and `vfs.open_read(...)` count;
+        // `use rizzdb_log::VfsReadFile` and the trait parameter `&dyn VfsReadFile` do not.
+        assert_eq!(fm.direct_vfs_handles, 2);
+        let names: Vec<&str> = fm.fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["prod_fn", "kept", "bench_or_test_kept"]);
+    }
+
+    #[test]
+    fn cognitive_complexity_distinguishes_flat_match_from_nested_spaghetti() {
+        let src = r#"
+pub fn flat_match(x: u8) -> u8 {
+    match x {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        _ => 5,
+    }
+}
+
+pub fn else_if_chain(a: bool, b: bool, c: bool) -> u8 {
+    if a && b && c {
+        1
+    } else if a && b || c {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn nested_spaghetti(xs: &[i32]) -> i32 {
+    let mut sum = 0;
+    for &x in xs {
+        if x > 0 {
+            match x {
+                1 => {
+                    while sum < 10 {
+                        sum += 1;
+                    }
+                }
+                _ => sum += x,
+            }
+        }
+    }
+    sum
+}
+
+pub fn let_else_branch(opt: Option<i32>) -> i32 {
+    let Some(v) = opt else {
+        return 0;
+    };
+    v
+}
+"#;
+        let fm = analyze_source("crates/rizzdb-core/src/cog.rs", "core", src).unwrap();
+        let by_name: HashMap<&str, &FnMetrics> =
+            fm.fns.iter().map(|f| (f.name.as_str(), f)).collect();
+        // Flat match = 1 (not 5!)
+        assert_eq!(by_name["flat_match"].cog_complexity, 1);
+        assert_eq!(by_name["flat_match"].max_ctrl_depth, 1);
+        // `if` (+1) + `a && b && c` (+1) + `else if` (+1) + `a && b || c` (+2) + `else` (+1) = 6
+        assert_eq!(by_name["else_if_chain"].cog_complexity, 6);
+        assert_eq!(by_name["else_if_chain"].max_ctrl_depth, 1);
+        // `for` (+1, nest 0) -> `if` (+2, nest 1) -> `match` (+3, nest 2) -> `while` (+4, nest 3) = 10
+        assert_eq!(by_name["nested_spaghetti"].cog_complexity, 10);
+        assert_eq!(by_name["nested_spaghetti"].max_ctrl_depth, 4);
+        assert_eq!(by_name["let_else_branch"].cog_complexity, 1);
+        assert_eq!(by_name["let_else_branch"].max_ctrl_depth, 1);
     }
 
     #[test]
@@ -1322,8 +1901,8 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
 
     #[test]
     fn det_struct_score_is_monotonic_and_bounded() {
-        let clean = compute_det_struct_score(1500, 0.0, 600, 80, 40, 0, 0.0, 0.0, 0, 0);
-        let messy = compute_det_struct_score(12000, 0.85, 3500, 200, 160, 40, 35.0, 5.0, 30, 3);
+        let clean = compute_det_struct_score(1500, 0.0, 600, 80, 40, 8, 0, 0.0, 0.0, 0, 0);
+        let messy = compute_det_struct_score(12000, 0.85, 3500, 200, 160, 45, 30, 35.0, 5.0, 30, 3);
         assert_eq!(clean, 10.0);
         assert!(messy < 4.0, "messy={messy}");
         assert!(messy >= 0.0);
