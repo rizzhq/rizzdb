@@ -1,4 +1,4 @@
-//! Unified bounded file-descriptor pool shared across `.run` and `.seg` files (`ADR-0105`).
+//! Unified bounded file-descriptor pool shared across `.run` and `.seg` files (`ADR-0106`).
 //!
 //! Modeled on Pebble's `fileCache` (`refs/pebble/file_cache.go`) and RocksDB's `TableCache`
 //! (`refs/rocksdb/db/table_cache.cc`):
@@ -330,7 +330,7 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
-/// Unified bounded pool of open immutable read files (`.run`, `.seg`, etc.; `ADR-0105`).
+/// Unified bounded pool of open immutable read files (`.run`, `.seg`, etc.; `ADR-0106`).
 pub struct FilePool {
     vfs: Arc<dyn Vfs>,
     capacity: usize,

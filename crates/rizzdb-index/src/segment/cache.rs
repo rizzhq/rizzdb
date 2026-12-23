@@ -31,13 +31,13 @@ pub trait SegmentCache: Send + Sync + fmt::Debug {
     /// Evicts all listed `(offset, part)` keys of `file` when a retired segment is dropped.
     fn evict_file(&self, file: FileId, keys: &[(u64, u32)]);
 
-    /// Optional shared [`FilePool`] bounding open `.run` and `.seg` OS file handles (`ADR-0105`).
+    /// Optional shared [`FilePool`] bounding open `.run` and `.seg` OS file handles (`ADR-0106`).
     fn file_pool(&self) -> Option<Arc<FilePool>> {
         None
     }
 }
 
-/// File-handle source for an immutable `.seg` reader (`ADR-0105`).
+/// File-handle source for an immutable `.seg` reader (`ADR-0106`).
 ///
 /// When a shared [`FilePool`] is attached via [`SegmentCache::file_pool`], the reader keeps its
 /// compact metadata resident and borrows its OS handle from the pool on demand (so `.run` and

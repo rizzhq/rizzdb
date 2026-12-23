@@ -697,7 +697,7 @@ impl std::fmt::Debug for FtsSegmentReader {
 
 impl Drop for FtsSegmentReader {
     fn drop(&mut self) {
-        // Close/forget the VFS file handle first (`ADR-0036`, `ADR-0105`), evict directory-known
+        // Close/forget the VFS file handle first (`ADR-0036`, `ADR-0106`), evict directory-known
         // cache entries, then queue deferred file deletion if retired.
         if let Some(f) = self.file.take() {
             f.close();

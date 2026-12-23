@@ -44,7 +44,7 @@ pub(crate) const DEFAULT_MAX_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum allowed delta cap (used under tiny memtable settings / tests).
 const MIN_MAX_DELTA_BYTES: u64 = 64 * 1024;
 
-/// Bridges `rizzdb_lsm::BlockCache` and the shared `rizzdb_log::FilePool` (`ADR-0105`) to
+/// Bridges `rizzdb_lsm::BlockCache` and the shared `rizzdb_log::FilePool` (`ADR-0106`) to
 /// `rizzdb_index::segment::cache::SegmentCache` without introducing a crate edge between
 /// `rizzdb-index` and `rizzdb-lsm`.
 #[derive(Debug)]
