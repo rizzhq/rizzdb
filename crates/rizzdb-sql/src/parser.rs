@@ -197,13 +197,15 @@ pub(crate) enum ConflictAction {
     },
 }
 
-/// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`).
+/// One Common Table Expression (`name [(c1, c2)] AS [[NOT] MATERIALIZED] (SELECT ...)`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CteDef {
     /// CTE name.
     pub name: String,
     /// Optional explicit column rename list.
     pub columns: Option<Vec<String>>,
+    /// Explicit materialization hint (`[NOT] MATERIALIZED`), if any.
+    pub materialized: crate::ir::CteMaterialized,
     /// CTE body query.
     pub query: SelectStmt,
 }
@@ -1296,17 +1298,21 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kw("AS")?;
                 // Optional PostgreSQL CTE materialization hint (`[NOT] MATERIALIZED`).
-                if self.eat_kw("NOT") {
+                let materialized = if self.eat_kw("NOT") {
                     self.expect_kw("MATERIALIZED")?;
+                    crate::ir::CteMaterialized::NotMaterialized
+                } else if self.eat_kw("MATERIALIZED") {
+                    crate::ir::CteMaterialized::Materialized
                 } else {
-                    let _ = self.eat_kw("MATERIALIZED");
-                }
+                    crate::ir::CteMaterialized::Default
+                };
                 self.expect(&Token::LParen)?;
                 let query = self.parse_select()?;
                 self.expect(&Token::RParen)?;
                 ctes.push(CteDef {
                     name,
                     columns,
+                    materialized,
                     query,
                 });
                 if !self.consume_if(&Token::Comma) {

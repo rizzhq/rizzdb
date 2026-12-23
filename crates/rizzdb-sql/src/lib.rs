@@ -6,7 +6,6 @@
 
 pub mod bound;
 pub mod coercion;
-pub mod decorrelate;
 pub mod describe;
 mod estimate;
 pub mod grouping;
@@ -27,18 +26,15 @@ pub use bound::{
     check_final_types, parse, parse_with_token_limit,
 };
 pub use coercion::TypeCoercer;
-pub use decorrelate::{
-    CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg, expr_has_outer_refs,
-    try_decorrelate_filter, try_decorrelate_scalar_agg,
-};
 pub use describe::{PreparedDescription, agg_output_type};
 pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
     BindMode, BindScope, BoundCte, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget,
     BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, BoundWindowOrder,
-    BoundWindowSpec, ColumnBinding, ExprType, JoinKind, JoinedItem, ScopeEntry, ScopeId, SetOp,
-    SlotId, SqlBinder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc,
-    contains_srf, contains_window, is_srf_func, resolve_flat, resolve_named,
+    BoundWindowSpec, ColumnBinding, CteMaterialized, ExprType, JoinKind, JoinedItem, ScopeEntry,
+    ScopeId, SetOp, SlotId, SqlBinder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunc, contains_srf, contains_window, is_srf_func, is_volatile_func, resolve_flat,
+    resolve_named,
 };
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].

@@ -50,8 +50,19 @@ const SEG_ORCH_FILES: &[&str] = &[
 ];
 
 const EXEC_SUBQ_FILES: &[&str] = &[
-    "crates/rizzdb-exec/src/subquery.rs",
-    "crates/rizzdb-exec/src/window.rs",
+    "crates/rizzdb-exec/src/subquery/mod.rs",
+    "crates/rizzdb-exec/src/subquery/apply.rs",
+    "crates/rizzdb-exec/src/subquery/cte.rs",
+    "crates/rizzdb-exec/src/subquery/cte_spool.rs",
+    "crates/rizzdb-exec/src/subquery/row_subs.rs",
+    "crates/rizzdb-exec/src/subquery/split.rs",
+    "crates/rizzdb-exec/src/subquery/table_func.rs",
+    "crates/rizzdb-exec/src/window/mod.rs",
+    "crates/rizzdb-exec/src/window/eval.rs",
+    "crates/rizzdb-exec/src/window/frame.rs",
+    "crates/rizzdb-exec/src/window/sliding.rs",
+    "crates/rizzdb-exec/src/window/spool.rs",
+    "crates/rizzdb-exec/src/set_op.rs",
     "crates/rizzdb-exec/src/decorrelate.rs",
 ];
 
