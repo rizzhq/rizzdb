@@ -16,6 +16,9 @@ type-oracle = []
 [dependencies]
 serde_json.workspace = true
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [dev-dependencies]
 # The RIZZDB_SEED proptest config (ADR-0011).
 rizzdb-seed.workspace = true

@@ -60,7 +60,14 @@ DIFFERENTIALS_ARCHIVE = "target/differentials-tests.tar.zst"
 PRE_NIGHTLY_ARCHIVE = "target/pre-nightly-tests.tar.zst"
 
 # Crates whose `loom_` tests `nightly.yml` runs under `--cfg loom`.
-LOOM_CRATES = ("rizzdb-log", "rizzdb-store", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
+LOOM_CRATES = (
+    "rizzdb-core",
+    "rizzdb-log",
+    "rizzdb-store",
+    "rizzdb-txn",
+    "rizzdb-lsm",
+    "rizzdb-index",
+)
 
 PER_CRATE_CHECKS = (
     "rizzdb-sync",

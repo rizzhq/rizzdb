@@ -1502,7 +1502,12 @@ impl Engine {
         // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
         config.maintenance = Maintenance::Manual;
         config.scrub.enabled = false;
-        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::new(Arc::clone(&ro_vfs)));
+        let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
+        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::with_memory(
+            Arc::clone(&ro_vfs),
+            &overlay_memory,
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+        ));
         match Engine::open(overlay_vfs, config) {
             Ok(overlay) => {
                 let rec = overlay.recovery_report().clone();

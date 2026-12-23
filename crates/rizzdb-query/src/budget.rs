@@ -1001,9 +1001,10 @@ mod tests {
         assert_eq!(mgr.used(MemoryClass::Cache), 18_000);
         assert_eq!(mgr.snapshot().reclaims, 0);
 
-        // Filling WriteBuffer and ResidentMeta does not steal Query's remaining 1_000 bytes.
+        // Filling WriteBuffer and ResidentMeta within total_budget (18k + 5k + 10k + 5k = 38k <= 40k)
+        // does not steal Query's remaining 1_000 bytes.
         let wb = mgr.reserve_tracked(MemoryClass::WriteBuffer, 10_000);
-        let meta = mgr.reserve_tracked(MemoryClass::ResidentMeta, 20_000);
+        let meta = mgr.reserve_tracked(MemoryClass::ResidentMeta, 5_000);
         st.reserve(1_000).unwrap();
         assert_eq!(pool.used(), 6_000);
         assert_eq!(mgr.used(MemoryClass::Query), 6_000);

@@ -136,7 +136,11 @@ impl LsmEnv {
                 .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache)),
         );
         let env = std::sync::Arc::new(Self {
-            files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
+            files: std::sync::Arc::new(RunFiles::with_memory(
+                vfs.clone(),
+                config.lsm.max_open_runs,
+                memory.clone(),
+            )),
             blobs: std::sync::Arc::default(),
             vfs,
             retire,

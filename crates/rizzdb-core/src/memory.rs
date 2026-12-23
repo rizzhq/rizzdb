@@ -19,7 +19,10 @@
 //! All accounting uses lock-free atomics so any layer (including inside `CommitSection`, `Drop`,
 //! and `loom`/`shuttle` schedules) can update counters in O(1) without introducing lock ranks.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::{Error, Result};
@@ -85,26 +88,24 @@ impl MemoryClass {
 
 /// Fixed per-class byte caps for one engine [`MemoryManager`] (`ADR-0088`).
 ///
-/// The four primary shares (`cache`, `write_buffer`, `index_delta`, `query`) partition
-/// `total_budget` cleanly (`50% + 25% + 12.5% + 12.5% = 100%`) so no component shrinks another's
-/// share. Auxiliary classes (`resident_meta`, `txn_spill`, `maintenance_recovery`) carry explicit
-/// caps for metrics, back-pressure, and bounded reservations.
+/// All seven shares partition `total_budget` cleanly (`6/16 + 3/16 + 2/16 + 2/16 + 1/16 + 1/16 +
+/// 1/16 = 16/16 <= 100%`) so their sum never exceeds `total_budget`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryShares {
-    /// Evictable read caches (`BlockCache` + `RowCache`). Default: `total / 2` (50%).
+    /// Evictable read caches (`BlockCache` + `RowCache`). Default: `6/16` (37.5%).
     pub cache: u64,
-    /// LSM active/frozen memtables, `KeyLog`, and backfill sort buffers. Default: `total / 4` (25%).
+    /// LSM active/frozen memtables, `KeyLog`, and backfill sort buffers. Default: `3/16` (18.75%).
     pub write_buffer: u64,
-    /// Active and frozen derived index deltas. Default: `total / 8` (12.5%).
+    /// Active and frozen derived index deltas. Default: `2/16` (12.5%).
     pub index_delta: u64,
-    /// SQL `QueryMemoryPool` share. Default: `total / 8` (12.5%).
+    /// SQL `QueryMemoryPool` share. Default: `2/16` (12.5%).
     pub query: u64,
     /// Pinned metadata (`ConflictTable`, segment descriptors, non-evictable run metadata).
-    /// Default: `total / 8` (12.5%).
+    /// Default: `1/16` (6.25%).
     pub resident_meta: u64,
-    /// Transaction write-set and spill buffers. Default: `total / 8` (12.5%).
+    /// Transaction write-set and spill buffers. Default: `1/16` (6.25%).
     pub txn_spill: u64,
-    /// Transient flush, compaction, and recovery working buffers. Default: `total / 4` (25%).
+    /// Transient flush, compaction, and recovery working buffers. Default: `1/16` (6.25%).
     pub maintenance_recovery: u64,
 }
 
@@ -115,14 +116,15 @@ impl MemoryShares {
         if total_budget == u64::MAX {
             return Self::unlimited();
         }
+        let sixteenth = total_budget / 16;
         Self {
-            cache: total_budget / 2,
-            write_buffer: total_budget / 4,
-            index_delta: total_budget / 8,
-            query: total_budget / 8,
-            resident_meta: total_budget / 8,
-            txn_spill: total_budget / 8,
-            maintenance_recovery: total_budget / 4,
+            cache: sixteenth * 6,
+            write_buffer: sixteenth * 3,
+            index_delta: sixteenth * 2,
+            query: sixteenth * 2,
+            resident_meta: sixteenth,
+            txn_spill: sixteenth,
+            maintenance_recovery: sixteenth,
         }
     }
 
@@ -275,7 +277,8 @@ pub type ReclaimHook = Arc<dyn Fn() + Send + Sync>;
 pub struct MemoryManager {
     total_budget: u64,
     shares: MemoryShares,
-    used: [AtomicU64; MemoryClass::COUNT],
+    used: [AtomicI64; MemoryClass::COUNT],
+    total_used: AtomicI64,
     peak: [AtomicU64; MemoryClass::COUNT],
     peak_total: AtomicU64,
     reclaims: AtomicU64,
@@ -300,6 +303,11 @@ impl Drop for ReclaimReset<'_> {
     }
 }
 
+#[inline]
+fn clamp_non_neg(v: i64) -> u64 {
+    if v <= 0 { 0 } else { v as u64 }
+}
+
 impl MemoryManager {
     /// Creates a new manager deriving default fixed [`MemoryShares`] from `total_budget`.
     #[must_use]
@@ -313,7 +321,8 @@ impl MemoryManager {
         Arc::new(Self {
             total_budget,
             shares,
-            used: std::array::from_fn(|_| AtomicU64::new(0)),
+            used: std::array::from_fn(|_| AtomicI64::new(0)),
+            total_used: AtomicI64::new(0),
             peak: std::array::from_fn(|_| AtomicU64::new(0)),
             peak_total: AtomicU64::new(0),
             reclaims: AtomicU64::new(0),
@@ -371,20 +380,18 @@ impl MemoryManager {
         let _ = self.reclaim_hook.set(hook);
     }
 
-    /// Live accounted bytes in `class`.
+    /// Live accounted bytes in `class` (clamped to `>= 0` on read).
     #[inline]
     #[must_use]
     pub fn used(&self, class: MemoryClass) -> u64 {
-        self.used[class.index()].load(Ordering::Relaxed)
+        clamp_non_neg(self.used[class.index()].load(Ordering::Relaxed))
     }
 
-    /// Live accounted bytes across all classes.
+    /// Live accounted bytes across all classes (clamped to `>= 0` on read).
     #[inline]
     #[must_use]
     pub fn total_used(&self) -> u64 {
-        self.used
-            .iter()
-            .fold(0u64, |acc, a| acc.saturating_add(a.load(Ordering::Relaxed)))
+        clamp_non_neg(self.total_used.load(Ordering::Relaxed))
     }
 
     /// Live accounted bytes across all non-cache classes.
@@ -414,7 +421,7 @@ impl MemoryManager {
         MemorySnapshot {
             total_budget: self.total_budget,
             shares: self.shares.as_array(),
-            used: std::array::from_fn(|i| self.used[i].load(Ordering::Relaxed)),
+            used: std::array::from_fn(|i| clamp_non_neg(self.used[i].load(Ordering::Relaxed))),
             peak: std::array::from_fn(|i| self.peak[i].load(Ordering::Relaxed)),
             peak_total: self.peak_total.load(Ordering::Relaxed),
             reclaims: self.reclaims.load(Ordering::Relaxed),
@@ -497,34 +504,47 @@ impl MemoryManager {
         }
     }
 
-    /// Atomically adds `bytes` to `class` and updates peak watermarks.
+    /// Atomically adds `bytes` to `class` and `total_used`, updating peak watermarks.
     #[inline]
     pub fn add_bytes(&self, class: MemoryClass, bytes: u64) {
         if bytes == 0 {
             return;
         }
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
         let after = self.used[class.index()]
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
-        self.peak[class.index()].fetch_max(after, Ordering::Relaxed);
-        let total = self.total_used();
-        self.peak_total.fetch_max(total, Ordering::Relaxed);
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        let total = self
+            .total_used
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        if after > 0 {
+            self.peak[class.index()].fetch_max(after as u64, Ordering::Relaxed);
+        }
+        if total > 0 {
+            self.peak_total.fetch_max(total as u64, Ordering::Relaxed);
+        }
     }
 
-    /// Atomically subtracts `bytes` from `class` (saturating at 0).
+    /// Atomically subtracts `bytes` from `class` and `total_used` using signed arithmetic
+    /// (clamped to `>= 0` only on read) so concurrent add/sub reorderings never drift.
     #[inline]
     pub fn sub_bytes(&self, class: MemoryClass, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let slot = &self.used[class.index()];
-        let mut cur = slot.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(bytes);
-            match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.used[class.index()].fetch_sub(delta, Ordering::Relaxed);
+        self.total_used.fetch_sub(delta, Ordering::Relaxed);
+    }
+
+    /// Atomically applies a signed byte `delta` to `class` and `total_used`.
+    #[inline]
+    pub fn adjust_bytes(&self, class: MemoryClass, delta: i64) {
+        if delta > 0 {
+            self.add_bytes(class, delta as u64);
+        } else if delta < 0 {
+            self.sub_bytes(class, delta.unsigned_abs());
         }
     }
 
@@ -555,15 +575,16 @@ impl MemoryManager {
         self.fail_allocations.load(Ordering::Acquire)
     }
 
-    /// Attempts to reserve `bytes` in `class` within `class`'s fixed share
-    /// (`used(class) + bytes <= share(class)`). Returns `None` without charging if `class`'s
-    /// share would be exceeded.
+    /// Attempts to reserve `bytes` in `class` within both `class`'s fixed share
+    /// (`used(class) + bytes <= share(class)`) and the global cap
+    /// (`total_used + bytes <= total_budget`). Returns `None` without charging if either cap
+    /// would be exceeded.
     #[must_use]
     pub fn try_reserve(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> Option<MemoryGuard> {
         if bytes > 0 && self.fail_allocations.load(Ordering::Acquire) {
             return None;
         }
-        if bytes == 0 || self.share(class) == u64::MAX {
+        if bytes == 0 || (self.share(class) == u64::MAX && self.total_budget == u64::MAX) {
             return Some(self.reserve_tracked(class, bytes));
         }
         if self.try_claim_bounded(class, bytes) {
@@ -586,23 +607,39 @@ impl MemoryManager {
         None
     }
 
-    /// Reserves `bytes` in `class` against `class`'s fixed share, failing with
-    /// [`Error::MemoryBudgetExceeded`] if `used(class) + bytes > share(class)`.
+    /// Reserves `bytes` in `class` against `class`'s fixed share and `total_budget`, failing with
+    /// [`Error::MemoryBudgetExceeded`] if either cap would be exceeded.
     ///
     /// # Errors
     ///
-    /// `MemoryBudgetExceeded` when `used(class) + bytes > share(class)`.
+    /// `MemoryBudgetExceeded` when `used(class) + bytes > share(class)` or
+    /// `total_used + bytes > total_budget`.
     pub fn reserve_hard(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> Result<MemoryGuard> {
         if let Some(guard) = self.try_reserve(class, bytes) {
             return Ok(guard);
         }
-        let used = usize::try_from(self.used(class).saturating_add(bytes)).unwrap_or(usize::MAX);
-        let budget = usize::try_from(self.share(class)).unwrap_or(usize::MAX);
-        Err(Error::MemoryBudgetExceeded { used, budget })
+        let class_used = self.used(class).saturating_add(bytes);
+        let class_cap = self.share(class);
+        if class_cap != u64::MAX && class_used > class_cap {
+            return Err(Error::MemoryBudgetExceeded {
+                used: usize::try_from(class_used).unwrap_or(usize::MAX),
+                budget: usize::try_from(class_cap).unwrap_or(usize::MAX),
+            });
+        }
+        let total_used = self.total_used().saturating_add(bytes);
+        let total_cap = if self.total_budget == u64::MAX {
+            class_cap
+        } else {
+            self.total_budget
+        };
+        Err(Error::MemoryBudgetExceeded {
+            used: usize::try_from(total_used).unwrap_or(usize::MAX),
+            budget: usize::try_from(total_cap).unwrap_or(usize::MAX),
+        })
     }
 
-    /// Atomically claims `bytes` in `class` iff `used(class) + bytes <= share(class)`.
-    /// Enforces `class`'s own fixed share via CAS without touching or shrinking any other class.
+    /// Atomically claims `bytes` in `class` iff `used(class) + bytes <= share(class)` AND
+    /// `total_used + bytes <= total_budget`.
     pub fn try_claim_bounded(&self, class: MemoryClass, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -611,39 +648,81 @@ impl MemoryManager {
             return false;
         }
         let cap = self.share(class);
-        if cap == u64::MAX {
+        let total_cap = self.total_budget;
+        if cap == u64::MAX && total_cap == u64::MAX {
             self.add_bytes(class, bytes);
             return true;
         }
+        let Ok(delta) = i64::try_from(bytes) else {
+            return false;
+        };
+
         let slot = &self.used[class.index()];
-        let mut cur = slot.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            if next > cap {
-                return false;
-            }
-            match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => {
-                    self.peak[class.index()].fetch_max(next, Ordering::Relaxed);
-                    let total = self.total_used();
-                    self.peak_total.fetch_max(total, Ordering::Relaxed);
-                    return true;
+        let after_class = if cap == u64::MAX {
+            slot.fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+        } else {
+            let mut cur = slot.load(Ordering::Relaxed);
+            loop {
+                if clamp_non_neg(cur).saturating_add(bytes) > cap {
+                    return false;
                 }
-                Err(actual) => cur = actual,
+                let Some(next) = cur.checked_add(delta) else {
+                    return false;
+                };
+                match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
             }
+        };
+
+        let after_total = if total_cap == u64::MAX {
+            self.total_used
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+        } else {
+            let mut cur = self.total_used.load(Ordering::Relaxed);
+            loop {
+                if clamp_non_neg(cur).saturating_add(bytes) > total_cap {
+                    slot.fetch_sub(delta, Ordering::Relaxed);
+                    return false;
+                }
+                let Some(next) = cur.checked_add(delta) else {
+                    slot.fetch_sub(delta, Ordering::Relaxed);
+                    return false;
+                };
+                match self.total_used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+
+        if after_class > 0 {
+            self.peak[class.index()].fetch_max(after_class as u64, Ordering::Relaxed);
         }
+        if after_total > 0 {
+            self.peak_total
+                .fetch_max(after_total as u64, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Creates a live gauge slot within `class` (initially 0 bytes) that updates the manager by
-    /// atomic delta on every [`MemorySlot::set`] and subtracts its remaining balance on drop.
+    /// atomic delta on every [`MemorySlot::set`], [`MemorySlot::add`], [`MemorySlot::sub`], or
+    /// [`MemorySlot::adjust`] and subtracts its remaining balance on drop.
     #[must_use]
     pub fn slot(self: &Arc<Self>, class: MemoryClass) -> MemorySlot {
         MemorySlot {
             manager: Arc::clone(self),
             class,
-            current: AtomicU64::new(0),
+            current: AtomicI64::new(0),
         }
     }
 }
@@ -734,40 +813,68 @@ impl Drop for MemoryGuard {
 pub struct MemorySlot {
     manager: Arc<MemoryManager>,
     class: MemoryClass,
-    current: AtomicU64,
+    current: AtomicI64,
 }
 
 impl MemorySlot {
     /// Atomically replaces the slot's recorded byte count with `new_bytes`, updating the owning
-    /// [`MemoryManager`] by the exact delta.
+    /// [`MemoryManager`] by the exact signed delta.
     #[inline]
     pub fn set(&self, new_bytes: u64) {
-        let prev = self.current.swap(new_bytes, Ordering::Relaxed);
-        if new_bytes > prev {
-            self.manager.add_bytes(self.class, new_bytes - prev);
-        } else if prev > new_bytes {
-            self.manager.sub_bytes(self.class, prev - new_bytes);
+        let next = i64::try_from(new_bytes).unwrap_or(i64::MAX);
+        let prev = self.current.swap(next, Ordering::Relaxed);
+        let delta = next.saturating_sub(prev);
+        self.manager.adjust_bytes(self.class, delta);
+    }
+
+    /// Atomically adds `bytes` to this slot and the owning [`MemoryManager`].
+    #[inline]
+    pub fn add(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.current.fetch_add(delta, Ordering::Relaxed);
+        self.manager.add_bytes(self.class, bytes);
+    }
+
+    /// Atomically subtracts `bytes` from this slot and the owning [`MemoryManager`].
+    #[inline]
+    pub fn sub(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.current.fetch_sub(delta, Ordering::Relaxed);
+        self.manager.sub_bytes(self.class, bytes);
+    }
+
+    /// Atomically adjusts this slot and the owning [`MemoryManager`] by a signed `delta`.
+    #[inline]
+    pub fn adjust(&self, delta: i64) {
+        if delta > 0 {
+            self.add(delta as u64);
+        } else if delta < 0 {
+            self.sub(delta.unsigned_abs());
         }
     }
 
-    /// Current value recorded in this slot.
+    /// Current value recorded in this slot (clamped to `>= 0` on read).
     #[inline]
     #[must_use]
     pub fn get(&self) -> u64 {
-        self.current.load(Ordering::Relaxed)
+        clamp_non_neg(self.current.load(Ordering::Relaxed))
     }
 }
 
 impl Drop for MemorySlot {
     fn drop(&mut self) {
         let prev = self.current.swap(0, Ordering::Relaxed);
-        if prev > 0 {
-            self.manager.sub_bytes(self.class, prev);
-        }
+        self.manager.adjust_bytes(self.class, prev.saturating_neg());
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
@@ -779,6 +886,7 @@ mod tests {
         {
             let mut g = mgr.reserve_tracked(MemoryClass::TxnSpill, 200);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 200);
+            assert_eq!(mgr.total_used(), 200);
             g.grow_tracked(150);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 350);
             g.shrink(100);
@@ -789,6 +897,7 @@ mod tests {
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 100);
         }
         assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+        assert_eq!(mgr.total_used(), 0);
         assert_eq!(mgr.snapshot().peak(MemoryClass::TxnSpill), 400);
     }
 
@@ -800,25 +909,45 @@ mod tests {
         meta.set(300);
         conflict.set(500);
         assert_eq!(mgr.used(MemoryClass::ResidentMeta), 800);
+        assert_eq!(mgr.total_used(), 800);
         meta.set(100);
         assert_eq!(mgr.used(MemoryClass::ResidentMeta), 600);
+        meta.add(50);
+        meta.sub(25);
+        assert_eq!(meta.get(), 125);
+        assert_eq!(mgr.used(MemoryClass::ResidentMeta), 625);
         drop(conflict);
-        assert_eq!(mgr.used(MemoryClass::ResidentMeta), 100);
+        assert_eq!(mgr.used(MemoryClass::ResidentMeta), 125);
         drop(meta);
         assert_eq!(mgr.used(MemoryClass::ResidentMeta), 0);
+        assert_eq!(mgr.total_used(), 0);
+    }
+
+    #[test]
+    fn shares_from_budget_partition_at_most_100_percent() {
+        for budget in [0u64, 1, 15, 16, 100, 1024, 1 << 20, u64::MAX - 1] {
+            let s = MemoryShares::from_budget(budget);
+            let sum: u64 = s.as_array().iter().copied().sum();
+            assert!(
+                sum <= budget,
+                "shares sum {sum} exceeds total_budget {budget}"
+            );
+        }
     }
 
     #[test]
     fn fixed_shares_never_shrink_cache_or_write_buffer() {
         let mgr = MemoryManager::new(1024);
-        assert_eq!(mgr.share(MemoryClass::Cache), 512);
-        assert_eq!(mgr.share(MemoryClass::WriteBuffer), 256);
+        assert_eq!(mgr.share(MemoryClass::Cache), 384);
+        assert_eq!(mgr.share(MemoryClass::WriteBuffer), 192);
         assert_eq!(mgr.share(MemoryClass::IndexDelta), 128);
         assert_eq!(mgr.share(MemoryClass::Query), 128);
-        assert_eq!(mgr.share(MemoryClass::ResidentMeta), 128);
+        assert_eq!(mgr.share(MemoryClass::ResidentMeta), 64);
+        assert_eq!(mgr.share(MemoryClass::TxnSpill), 64);
+        assert_eq!(mgr.share(MemoryClass::MaintenanceRecovery), 64);
 
         let cache = mgr.slot(MemoryClass::Cache);
-        cache.set(512);
+        cache.set(384);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&calls);
         mgr.set_reclaim_hook(Arc::new(move || {
@@ -830,8 +959,8 @@ mod tests {
         let _g1 = mgr.reserve_tracked(MemoryClass::MaintenanceRecovery, 400);
         let _g2 = mgr.reserve_tracked(MemoryClass::ResidentMeta, 800);
         let _g3 = mgr.reserve_tracked(MemoryClass::IndexDelta, 200);
-        assert_eq!(mgr.cache_target(512, 256), 512);
-        assert_eq!(mgr.effective_write_buffer(512, 256, 64), 256);
+        assert_eq!(mgr.cache_target(384, 192), 384);
+        assert_eq!(mgr.effective_write_buffer(384, 192, 64), 192);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(mgr.is_over_share(MemoryClass::ResidentMeta));
         assert!(mgr.is_over_share(MemoryClass::IndexDelta));
@@ -843,11 +972,11 @@ mod tests {
     }
 
     #[test]
-    fn hard_reserve_enforces_each_class_share_independently() {
+    fn hard_reserve_enforces_class_share_and_global_budget() {
         let shares = MemoryShares::from_budget(4000).with_query(500);
         let mgr = MemoryManager::with_shares(4000, shares);
 
-        // Filling WriteBuffer and ResidentMeta does not steal Query's fixed 500-byte share.
+        // Filling WriteBuffer and ResidentMeta within total_budget does not steal Query's share.
         let _wb = mgr.reserve_tracked(MemoryClass::WriteBuffer, 1000);
         let _meta = mgr.reserve_tracked(MemoryClass::ResidentMeta, 2000);
 
@@ -863,7 +992,23 @@ mod tests {
         assert_eq!(mgr.used(MemoryClass::Query), 300);
         drop(g1);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
-        assert_eq!(mgr.snapshot().share(MemoryClass::Query), 500);
+
+        // Exceeding total_budget blocks bounded reservations even when class share has headroom.
+        let _extra = mgr.reserve_tracked(MemoryClass::Cache, 800);
+        assert_eq!(mgr.total_used(), 3800);
+        assert!(matches!(
+            mgr.reserve_hard(MemoryClass::Query, 300),
+            Err(Error::MemoryBudgetExceeded {
+                used: 4100,
+                budget: 4000
+            })
+        ));
+        assert_eq!(mgr.used(MemoryClass::Query), 0);
+        assert_eq!(mgr.total_used(), 3800);
+        let g2 = mgr.reserve_hard(MemoryClass::Query, 200).unwrap();
+        assert_eq!(mgr.total_used(), 4000);
+        drop(g2);
+        assert_eq!(mgr.total_used(), 3800);
     }
 
     #[test]
@@ -878,5 +1023,119 @@ mod tests {
         }));
         mgr.reclaim();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // multi-threaded atomic stress test in leaf crate
+    fn concurrent_slot_set_and_deltas_have_zero_drift() {
+        let mgr = MemoryManager::new(1 << 20);
+        let shared_slot = Arc::new(mgr.slot(MemoryClass::Cache));
+        let delta_slot = Arc::new(mgr.slot(MemoryClass::WriteBuffer));
+
+        std::thread::scope(|s| {
+            for tid in 0..4u64 {
+                let ss = Arc::clone(&shared_slot);
+                let ds = Arc::clone(&delta_slot);
+                s.spawn(move || {
+                    for i in 0..5_000u64 {
+                        ss.set(((i + tid) % 17) * 64);
+                        ds.add(128);
+                        ds.sub(128);
+                    }
+                });
+            }
+        });
+
+        let expected_cache = shared_slot.get();
+        assert_eq!(mgr.used(MemoryClass::Cache), expected_cache);
+        assert_eq!(delta_slot.get(), 0);
+        assert_eq!(mgr.used(MemoryClass::WriteBuffer), 0);
+        drop(shared_slot);
+        drop(delta_slot);
+        assert_eq!(mgr.used(MemoryClass::Cache), 0);
+        assert_eq!(mgr.used(MemoryClass::WriteBuffer), 0);
+        assert_eq!(mgr.total_used(), 0);
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_memory_slot_concurrent_set_zero_drift() {
+        loom::model(|| {
+            let mgr = MemoryManager::new(1024);
+            let slot = Arc::new(mgr.slot(MemoryClass::Cache));
+            let s1 = Arc::clone(&slot);
+            let s2 = Arc::clone(&slot);
+            let t1 = loom::thread::spawn(move || {
+                s1.set(100);
+            });
+            let t2 = loom::thread::spawn(move || {
+                s2.set(0);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let final_slot = slot.get();
+            assert_eq!(mgr.used(MemoryClass::Cache), final_slot);
+            assert_eq!(mgr.total_used(), final_slot);
+            drop(slot);
+            assert_eq!(mgr.used(MemoryClass::Cache), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_memory_slot_concurrent_add_sub_zero_drift() {
+        loom::model(|| {
+            let mgr = MemoryManager::new(1024);
+            let slot = Arc::new(mgr.slot(MemoryClass::IndexDelta));
+            let s1 = Arc::clone(&slot);
+            let s2 = Arc::clone(&slot);
+            let t1 = loom::thread::spawn(move || {
+                s1.add(64);
+                s1.sub(64);
+            });
+            let t2 = loom::thread::spawn(move || {
+                s2.add(32);
+                s2.sub(32);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(slot.get(), 0);
+            assert_eq!(mgr.used(MemoryClass::IndexDelta), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_try_claim_bounded_enforces_global_cap() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(160)
+                .with_query(100)
+                .with_cache(100);
+            let mgr = MemoryManager::with_shares(160, shares);
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || m1.try_claim_bounded(MemoryClass::Query, 100));
+            let t2 = loom::thread::spawn(move || m2.try_claim_bounded(MemoryClass::Cache, 100));
+            let ok1 = t1.join().unwrap();
+            let ok2 = t2.join().unwrap();
+            // At most one of the two 100-byte claims can succeed under the 160-byte global cap.
+            assert!(!(ok1 && ok2), "both claims succeeded past global budget");
+            assert!(mgr.total_used() <= 160);
+            assert_eq!(mgr.used(MemoryClass::Query), if ok1 { 100 } else { 0 });
+            assert_eq!(mgr.used(MemoryClass::Cache), if ok2 { 100 } else { 0 });
+            if ok1 {
+                mgr.sub_bytes(MemoryClass::Query, 100);
+            }
+            if ok2 {
+                mgr.sub_bytes(MemoryClass::Cache, 100);
+            }
+            assert_eq!(mgr.used(MemoryClass::Query), 0);
+            assert_eq!(mgr.used(MemoryClass::Cache), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
     }
 }
