@@ -68,10 +68,8 @@ pub struct BatchStream<'t> {
     /// Projected JSON subcolumns appended after `columns`.
     json_projs: &'t [rizzdb_core::JsonPathProj],
     cursor: Box<dyn ChunkedRead + 't>,
-    /// The table's entries of the write set, ascending.
-    own: Vec<(RowId, &'t WriteOp)>,
-    /// The first entry of `own` not yet merged.
-    next_own: usize,
+    /// The table's active (non-`Cancelled`) entries across in-memory and spilled writes, ascending.
+    own: crate::txn::TableWriteIter<'t>,
     /// Full batches not yet returned (the carry-over).
     ready: VecDeque<Batch>,
     /// The batch being filled.
@@ -190,7 +188,7 @@ impl<'t> BatchStream<'t> {
                 )
             }
         };
-        Ok(Self::over(
+        Self::over(
             txn,
             t,
             def,
@@ -200,10 +198,11 @@ impl<'t> BatchStream<'t> {
             json_filters,
             json_projs,
             cursor,
-        ))
+        )
     }
 
-    /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` overlaid.
+    /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` (both
+    /// in-memory and spilled, `ADR-0102`) overlaid.
     #[allow(clippy::too_many_arguments)]
     fn over(
         txn: &'t Txn<'t>,
@@ -215,16 +214,10 @@ impl<'t> BatchStream<'t> {
         json_filters: &'t [rizzdb_core::JsonPathFilter],
         json_projs: &'t [rizzdb_core::JsonPathProj],
         cursor: Box<dyn ChunkedRead + 't>,
-    ) -> Self {
-        let own = txn
-            .state
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == t)
-            .map(|((_, id), op)| (*id, op))
-            .collect();
+    ) -> Result<Self> {
+        let own = txn.state.overlay.table_iter(t)?;
         let current = empty_batch(def, &columns, json_projs);
-        Self {
+        Ok(Self {
             txn,
             table: t,
             def,
@@ -235,7 +228,6 @@ impl<'t> BatchStream<'t> {
             json_projs,
             cursor,
             own,
-            next_own: 0,
             ready: VecDeque::new(),
             current,
             current_bytes: 0,
@@ -246,7 +238,7 @@ impl<'t> BatchStream<'t> {
             yielded: false,
             batches: 0,
             stats: crate::ScanStats::default(),
-        }
+        })
     }
 
     /// **Measurement only:** a stream of `columns` of `t` whose cursor hands out `chunks` as
@@ -296,7 +288,7 @@ impl<'t> BatchStream<'t> {
             .catalog
             .table_def(txn.effective_catalog_version(), t)?;
         crate::chunked::column_positions(def, columns, &[])?;
-        Ok(Self::over(
+        Self::over(
             txn,
             t,
             def,
@@ -306,7 +298,7 @@ impl<'t> BatchStream<'t> {
             &[],
             &[],
             Box::new(Replay(chunks.into())),
-        ))
+        )
     }
 
     /// The batches returned so far.
@@ -336,7 +328,7 @@ impl<'t> BatchStream<'t> {
     /// Adds the own rows with `RowId` below `id` (`Some`) or all remaining (`None`); `through`:
     /// at or below.
     fn merge_own(&mut self, bound: Option<RowId>, through: bool) -> Result<()> {
-        while let Some((id, op)) = self.own.get(self.next_own).copied() {
+        while let Some(id) = self.own.peek_id() {
             let below = match bound {
                 None => true,
                 Some(b) if through => id <= b,
@@ -345,8 +337,11 @@ impl<'t> BatchStream<'t> {
             if !below {
                 return Ok(());
             }
-            self.next_own += 1;
-            let (WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) = op
+            let Some((_, op)) = self.own.next_entry()? else {
+                break;
+            };
+            let (WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) =
+                op.as_ref()
             else {
                 continue;
             };
@@ -387,7 +382,11 @@ impl<'t> BatchStream<'t> {
     }
 
     fn written(&self, id: RowId) -> bool {
-        self.own.binary_search_by_key(&id, |(w, _)| *w).is_ok()
+        debug_assert!(
+            self.own.peek_id().is_none_or(|p| p >= id),
+            "merge_own(Some(id), false) must run before written(id)"
+        );
+        self.own.peek_id() == Some(id)
     }
 
     fn push_row(&mut self, id: RowId, row: &Row) -> Result<()> {
@@ -412,9 +411,9 @@ impl<'t> BatchStream<'t> {
     /// Whether no unmerged own write falls at or below `through` (a chunk's `examined_through`;
     /// `None`: nothing examined, so only a write set with nothing left qualifies).
     fn no_own_write_through(&self, through: Option<RowId>) -> bool {
-        match self.own.get(self.next_own) {
+        match self.own.peek_id() {
             None => true,
-            Some((id, _)) => through.is_some_and(|t| *id > t),
+            Some(id) => through.is_some_and(|t| id > t),
         }
     }
 

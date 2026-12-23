@@ -1376,28 +1376,9 @@ impl crate::Txn<'_> {
         table: TableId,
         mut visit: impl FnMut(RowId, &crate::txn::WriteOp) -> rizzdb_core::Result<()>,
     ) -> rizzdb_core::Result<()> {
-        if let Some(spilled) = &self.state.spilled
-            && spilled.has_table(table)
-        {
-            let mut iter = spilled.merged_iter(&self.state.writes)?;
-            while let Some((wt, id, op)) = iter.next_entry()? {
-                if wt < table {
-                    continue;
-                }
-                if wt > table {
-                    break;
-                }
-                visit(id, &op)?;
-            }
-        } else {
-            for ((_, id), op) in self
-                .state
-                .writes
-                .range((table, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == table)
-            {
-                visit(*id, op)?;
-            }
+        let mut iter = self.state.overlay.table_iter(table)?;
+        while let Some((id, op)) = iter.next_entry()? {
+            visit(id, &op)?;
         }
         Ok(())
     }

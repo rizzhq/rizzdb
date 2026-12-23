@@ -101,14 +101,14 @@ impl<'e> Txn<'e> {
         Ok((next_mem, next_total))
     }
 
-    /// Checks write-set bounds, then stores `op` in `self.state.writes` and updates `self.state.writes_bytes`.
+    /// Checks write-set bounds, then stores `op` in `self.state.overlay` and updates `self.state.writes_bytes`.
     /// Returns `true` if `(t, id)` already had an uncommitted write (in memory or spilled).
     pub(super) fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<bool> {
         let new_op = estimate_write_op_bytes(&op);
         let old_op = self
             .state
-            .writes
-            .get(&(t, id))
+            .overlay
+            .mem_get(t, id)
             .map_or(0, estimate_write_op_bytes);
         let (next_bytes, next_total) = self.check_write_budget(new_op, old_op)?;
         if !self.state.savepoints.is_empty()
@@ -121,14 +121,11 @@ impl<'e> Txn<'e> {
                 return Err(Error::TransactionTooLarge { size: next_undo });
             }
         }
-        let had_spilled = !self.state.writes.contains_key(&(t, id))
-            && self.state.spilled.as_ref().is_some_and(|s| {
-                s.has_table(t)
-                    && matches!(s.get_write(t, id), Ok(Some(o)) if !matches!(o, WriteOp::Cancelled))
-            });
+        let had_spilled =
+            !self.state.overlay.mem_contains(t, id) && self.state.overlay.spilled_has_active(t, id);
         self.state.writes_bytes = next_bytes;
         self.state.total_write_bytes = next_total;
-        let prev = self.state.writes.insert((t, id), op);
+        let prev = self.state.overlay.insert_mem(t, id, op);
         let had_prev = prev
             .as_ref()
             .is_some_and(|o| !matches!(o, WriteOp::Cancelled))
@@ -142,17 +139,14 @@ impl<'e> Txn<'e> {
         Ok(had_prev)
     }
 
-    /// Removes `(t, id)` from `self.state.writes` (or inserts `WriteOp::Cancelled` if spilled) and
+    /// Removes `(t, id)` from `self.state.overlay` (or inserts `WriteOp::Cancelled` if spilled) and
     /// refunds its estimated bytes from `self.state.writes_bytes`. Returns `Ok(true)` if `(t, id)` was
     /// present.
     pub(super) fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
-        let in_spilled = self.state.spilled.as_ref().is_some_and(|s| {
-            s.has_table(t)
-                && matches!(s.get_write(t, id), Ok(Some(o)) if !matches!(o, WriteOp::Cancelled))
-        });
-        let Some(existing) = self.state.writes.get(&(t, id)) else {
+        let in_spilled = self.state.overlay.spilled_has_active(t, id);
+        let Some(existing) = self.state.overlay.mem_get(t, id) else {
             if in_spilled {
-                self.state.writes.insert((t, id), WriteOp::Cancelled);
+                self.state.overlay.insert_mem(t, id, WriteOp::Cancelled);
                 if !self.state.savepoints.is_empty() {
                     self.state.undo.push(UndoEntry::Write {
                         table: t,
@@ -179,13 +173,13 @@ impl<'e> Txn<'e> {
         }
         let removed = if in_spilled {
             self.state
-                .writes
-                .insert((t, id), WriteOp::Cancelled)
+                .overlay
+                .insert_mem(t, id, WriteOp::Cancelled)
                 .expect("key verified present above")
         } else {
             self.state
-                .writes
-                .remove(&(t, id))
+                .overlay
+                .remove_mem(t, id)
                 .expect("key verified present above")
         };
         self.state.writes_bytes = self.state.writes_bytes.saturating_sub(removed_bytes);
@@ -207,7 +201,7 @@ impl<'e> Txn<'e> {
         Ok(true)
     }
 
-    /// Buffers a freshly allocated `Insert` write (which never has a prior entry in `self.state.writes`).
+    /// Buffers a freshly allocated `Insert` write (which never has a prior entry in `self.state.overlay`).
     fn record_fresh_insert_write(
         &mut self,
         t: TableId,
@@ -218,7 +212,7 @@ impl<'e> Txn<'e> {
     ) {
         self.state.writes_bytes = next_bytes;
         self.state.total_write_bytes = next_total;
-        self.state.writes.insert((t, id), op);
+        self.state.overlay.insert_mem(t, id, op);
         if !self.state.savepoints.is_empty() {
             self.state.undo.push(UndoEntry::Write {
                 table: t,
@@ -426,9 +420,10 @@ impl<'e> Txn<'e> {
                 // (count 0 = tombstone masking the spilled key).
                 let spilled = self
                     .state
-                    .spilled
-                    .as_ref()
-                    .and_then(|s| s.get_own_key(t, key).ok().flatten())
+                    .overlay
+                    .spilled_get_own_key(t, key)
+                    .ok()
+                    .flatten()
                     .expect("engine bug: a write without its key");
                 if !self.state.savepoints.is_empty() {
                     self.state.undo.push(UndoEntry::OwnKey {
@@ -453,9 +448,10 @@ impl<'e> Txn<'e> {
                 prev: Some(prev),
             });
         }
-        let has_spilled_key = self.state.spilled.as_ref().is_some_and(|s| {
-            s.has_table(t) && matches!(s.get_own_key(t, key), Ok(Some((c, _))) if c > 0)
-        });
+        let has_spilled_key = matches!(
+            self.state.overlay.spilled_get_own_key(t, key),
+            Ok(Some((c, _))) if c > 0
+        );
         let keys = self
             .state
             .own_keys
@@ -474,26 +470,34 @@ impl<'e> Txn<'e> {
             }
         } else if *lowest == id {
             // Several own rows held the key (only where uniqueness is not enforced): the
-            // lowest of the others, found among the table's writes.
+            // lowest of the others, found across the table's overlay.
             let def = self
                 .catalog_view()
                 .catalog
                 .table_def(self.effective_catalog_version(), t)
                 .expect("engine bug: a write to a table outside the snapshot");
-            let next_lowest = self
+            let mut next_lowest = None;
+            let mut iter = self
                 .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-                .find_map(|((_, other), op)| match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
-                        if *other != id && def.key_of(row).as_ref() == Some(key) =>
-                    {
-                        Some(*other)
-                    }
-                    _ => None,
-                })
-                .expect("engine bug: a counted key without its row");
+                .overlay
+                .table_iter(t)
+                .expect("engine bug: spill read during remove_own_key");
+            while let Some((other, op)) = iter
+                .next_entry()
+                .expect("engine bug: spill read during remove_own_key")
+            {
+                if other == id {
+                    continue;
+                }
+                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                    op.as_ref()
+                    && def.key_of(row).as_ref() == Some(key)
+                {
+                    next_lowest = Some(other);
+                    break;
+                }
+            }
+            let next_lowest = next_lowest.expect("engine bug: a counted key without its row");
             self.state
                 .own_keys
                 .get_mut(&t)
@@ -1081,11 +1085,12 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let cache = if self.state.spilled.is_some() || self.state.writes.len() >= 4096 {
-                    crate::table::ReadCache::NoFill
-                } else {
-                    crate::table::ReadCache::Fill
-                };
+                let cache =
+                    if self.state.overlay.is_spilled() || self.state.overlay.mem_len() >= 4096 {
+                        crate::table::ReadCache::NoFill
+                    } else {
+                        crate::table::ReadCache::Fill
+                    };
                 let fetched = plan.authority.reader.multi_get(
                     self.snapshot.read_ts,
                     &committed_ids,
@@ -1150,7 +1155,7 @@ impl<'e> Txn<'e> {
         let ids = sorted_ids(ids);
         let ixs = self.ordered_of(t)?;
         let cache_preimages =
-            self.state.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t);
+            !self.state.overlay.is_spilled() && self.engine.bitmap_segments.has_table_indexes(t);
         let conform = Conformer::of(&def);
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
@@ -1170,11 +1175,12 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let cache = if self.state.spilled.is_some() || self.state.writes.len() >= 4096 {
-                    crate::table::ReadCache::NoFill
-                } else {
-                    crate::table::ReadCache::Fill
-                };
+                let cache =
+                    if self.state.overlay.is_spilled() || self.state.overlay.mem_len() >= 4096 {
+                        crate::table::ReadCache::NoFill
+                    } else {
+                        crate::table::ReadCache::Fill
+                    };
                 let fetched = authority.reader.multi_get(
                     self.snapshot.read_ts,
                     &committed_ids,
@@ -1205,7 +1211,7 @@ impl<'e> Txn<'e> {
                     }
                 };
                 self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
-                if from_committed && cache_preimages && self.state.spilled.is_none() {
+                if from_committed && cache_preimages && !self.state.overlay.is_spilled() {
                     self.state.delete_preimages.insert((t, id), current);
                 }
                 affected += 1;
@@ -1237,28 +1243,10 @@ impl<'e> Txn<'e> {
         let plan = self.prepare_batch_update(t, changed, "update_rows_where")?;
         let conform = Conformer::of(&plan.def);
         let had_own: BTreeSet<RowId> = {
-            let mut set: BTreeSet<RowId> = self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-                .map(|((_, id), _)| *id)
-                .collect();
-            if let Some(spilled) = &self.state.spilled
-                && spilled.has_table(t)
-            {
-                let mut iter = spilled.merged_iter(&self.state.writes)?;
-                while let Some((wt, id, op)) = iter.next_entry()? {
-                    if wt < t {
-                        continue;
-                    }
-                    if wt > t {
-                        break;
-                    }
-                    if !matches!(op, WriteOp::Cancelled) {
-                        set.insert(id);
-                    }
-                }
+            let mut set: BTreeSet<RowId> = BTreeSet::new();
+            let mut iter = self.state.overlay.table_iter(t)?;
+            while let Some((id, _)) = iter.next_entry()? {
+                set.insert(id);
             }
             set
         };
@@ -1367,28 +1355,10 @@ impl<'e> Txn<'e> {
         let ixs = self.ordered_of(t)?;
         let conform = Conformer::of(&def);
         let had_own: BTreeSet<RowId> = {
-            let mut set: BTreeSet<RowId> = self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-                .map(|((_, id), _)| *id)
-                .collect();
-            if let Some(spilled) = &self.state.spilled
-                && spilled.has_table(t)
-            {
-                let mut iter = spilled.merged_iter(&self.state.writes)?;
-                while let Some((wt, id, op)) = iter.next_entry()? {
-                    if wt < t {
-                        continue;
-                    }
-                    if wt > t {
-                        break;
-                    }
-                    if !matches!(op, WriteOp::Cancelled) {
-                        set.insert(id);
-                    }
-                }
+            let mut set: BTreeSet<RowId> = BTreeSet::new();
+            let mut iter = self.state.overlay.table_iter(t)?;
+            while let Some((id, _)) = iter.next_entry()? {
+                set.insert(id);
             }
             set
         };
@@ -1423,7 +1393,8 @@ impl<'e> Txn<'e> {
                     write_checked = true;
                 }
                 self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs)?;
-                if self.state.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t)
+                if !self.state.overlay.is_spilled()
+                    && self.engine.bitmap_segments.has_table_indexes(t)
                 {
                     self.state.delete_preimages.insert((t, id), current);
                 }

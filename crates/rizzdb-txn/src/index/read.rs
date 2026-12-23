@@ -220,7 +220,7 @@ impl Txn<'_> {
         let mut dirty = Vec::new();
         for seq in bits.iter() {
             let id = RowId::new(seq);
-            if self.state.writes.contains_key(&(def.table, id)) {
+            if self.state.overlay.contains(def.table, id)? {
                 continue;
             }
             let is_dirty = dirty_set.contains(seq);
@@ -295,26 +295,32 @@ impl Txn<'_> {
             .fetch_add(false_positives, Ordering::Relaxed);
     }
 
-    /// The transaction's own inserted and updated rows of `def`'s table whose code at its
-    /// position is `value` (or the band of a banded position), in `RowId` order.
-    fn own_matches(&self, def: &IndexDef, value: &Value) -> Result<Vec<(RowId, &Row)>> {
+    /// The transaction's own inserted and updated rows of `def`'s table (in-memory and spilled,
+    /// `ADR-0102`) whose code at its position is `value` (or the band of a banded position), in
+    /// `RowId` order.
+    fn own_matches(
+        &self,
+        def: &IndexDef,
+        value: &Value,
+    ) -> Result<Vec<(RowId, std::borrow::Cow<'_, Row>)>> {
         let table = def.table;
         let table_def = self.table_def(table)?;
         let position = def.bitmap_positions().first().expect(BITMAP);
+        let mut iter = self.state.overlay.table_iter(table)?;
         let mut out = Vec::new();
-        for ((_, id), op) in self
-            .state
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-        {
+        while let Some((id, op)) = iter.next_entry()? {
             let row = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
+                std::borrow::Cow::Borrowed(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => std::borrow::Cow::Borrowed(row),
+                std::borrow::Cow::Owned(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => std::borrow::Cow::Owned(row),
                 _ => continue,
             };
-            let slot_val = self.resolve_slot(row, &table_def, position.column)?;
+            let slot_val = self.resolve_slot(row.as_ref(), &table_def, position.column)?;
             if position.code_of(slot_val.as_ref()) == *value {
-                out.push((*id, row));
+                out.push((id, row));
             }
         }
         Ok(out)
@@ -349,7 +355,7 @@ impl Txn<'_> {
         }
         let mut own_resolved = Vec::new();
         for (id, r) in self.own_matches(&def, value)? {
-            own_resolved.push((id, self.resolve_row(r.clone())?));
+            own_resolved.push((id, self.resolve_row(r.into_owned())?));
         }
         Ok(merge_by_id(committed, own_resolved.into_iter()))
     }
@@ -372,7 +378,8 @@ impl Txn<'_> {
         // No columns: the exact ids are the answer.
         let committed = self.fetch_from_store(&*authority, &table, &ids, columns)?;
         debug_assert_eq!(committed.row_ids, ids);
-        let own = self.own_matches(&def, value)?;
+        let own_buf = self.own_matches(&def, value)?;
+        let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
         merge_batch(
             committed,
             &own,
@@ -473,15 +480,16 @@ impl Txn<'_> {
             sorted.sort_unstable();
             sorted.dedup();
             let mut committed_ids = Vec::with_capacity(sorted.len());
-            let mut own: Vec<(RowId, &Row)> = Vec::new();
+            let mut own_buf: Vec<(RowId, std::borrow::Cow<'_, Row>)> = Vec::new();
             for id in sorted {
-                match self.state.writes.get(&(table, id)) {
-                    Some(
-                        crate::txn::WriteOp::Insert(row)
-                        | crate::txn::WriteOp::Update(row, _)
-                        | crate::txn::WriteOp::Patch(row, ..),
-                    ) => own.push((id, row)),
-                    Some(crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled) => {}
+                match self.state.overlay.get(table, id)? {
+                    Some(std::borrow::Cow::Borrowed(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    )) => own_buf.push((id, std::borrow::Cow::Borrowed(row))),
+                    Some(std::borrow::Cow::Owned(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    )) => own_buf.push((id, std::borrow::Cow::Owned(row))),
+                    Some(_) => {}
                     None => committed_ids.push(id),
                 }
             }
@@ -504,6 +512,7 @@ impl Txn<'_> {
                     .into_batch()
                     .expect("a projected read")
             };
+            let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
             merge_batch(
                 committed,
                 &own,
@@ -550,13 +559,9 @@ impl Txn<'_> {
             }
         }
         let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
-        for ((wt, rid), op) in self
-            .state
-            .writes
-            .range((def.table, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == def.table)
-        {
-            let next_op = match op {
+        let mut iter = self.state.overlay.table_iter(def.table)?;
+        while let Some((rid, op)) = iter.next_entry()? {
+            let next_op = match op.as_ref() {
                 WriteOp::Insert(r) => WriteOp::Insert(self.resolve_row(r.clone())?),
                 WriteOp::Update(r, l) => WriteOp::Update(self.resolve_row(r.clone())?, *l),
                 WriteOp::Patch(r, c, l, b) => {
@@ -564,7 +569,7 @@ impl Txn<'_> {
                 }
                 other => other.clone(),
             };
-            resolved_writes.insert((*wt, *rid), next_op);
+            resolved_writes.insert((def.table, rid), next_op);
         }
         let column = position.column.index();
         Ok(overlay(committed, &resolved_writes, def.table, |row| {
@@ -585,13 +590,9 @@ impl Txn<'_> {
             committed.push((rid, resolved));
         }
         let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
-        for ((wt, rid), op) in self
-            .state
-            .writes
-            .range((def.table, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == def.table)
-        {
-            let next_op = match op {
+        let mut iter = self.state.overlay.table_iter(def.table)?;
+        while let Some((rid, op)) = iter.next_entry()? {
+            let next_op = match op.as_ref() {
                 WriteOp::Insert(r) => {
                     WriteOp::Insert(crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned())
                 }
@@ -607,7 +608,7 @@ impl Txn<'_> {
                 ),
                 other => other.clone(),
             };
-            resolved_writes.insert((*wt, *rid), next_op);
+            resolved_writes.insert((def.table, rid), next_op);
         }
         let rows = overlay(committed, &resolved_writes, def.table, |_| true);
         Ok(facets(&rows, &position))

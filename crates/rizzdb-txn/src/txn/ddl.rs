@@ -163,26 +163,26 @@ impl<'e> Txn<'e> {
     /// `Error::TransactionTooLarge` before inspecting `self.state.writes` or staging DDL (`ADR-0060`,
     /// `ADR-0081`). Never silently drops spilled rows.
     fn prepare_for_staged_ddl(&mut self) -> Result<()> {
-        let Some(spilled) = self.state.spilled.as_ref() else {
+        if !self.state.overlay.is_spilled() {
             return Ok(());
-        };
+        }
         let max_bytes = rizzdb_log::wal::MAX_RECORD;
         if !self.state.savepoints.is_empty() || self.state.total_write_bytes > max_bytes as u64 {
             return Err(Error::TransactionTooLarge {
                 size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
             });
         }
-        let materialized_bytes = spilled.materialize_into(
-            &mut self.state.writes,
-            &mut self.state.own_keys,
-            max_bytes,
-        )?;
-        self.state.writes_bytes = materialized_bytes;
-        self.state.total_write_bytes = materialized_bytes as u64;
-        self.state
-            .write_mem_guard
-            .resize_tracked(materialized_bytes as u64);
-        self.state.spilled = None;
+        if let Some(materialized_bytes) = self
+            .state
+            .overlay
+            .materialize_into_mem(&mut self.state.own_keys, max_bytes)?
+        {
+            self.state.writes_bytes = materialized_bytes;
+            self.state.total_write_bytes = materialized_bytes as u64;
+            self.state
+                .write_mem_guard
+                .resize_tracked(materialized_bytes as u64);
+        }
         Ok(())
     }
 
@@ -790,7 +790,12 @@ impl<'e> Txn<'e> {
                             .into_batch()
                             .expect("a projected scan returns a batch");
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
-                            if self.state.writes.contains_key(&(table, rid)) {
+                            if self
+                                .state
+                                .overlay
+                                .unspilled_writes()
+                                .contains_key(&(table, rid))
+                            {
                                 continue;
                             }
                             tuple.clear();
@@ -831,7 +836,8 @@ impl<'e> Txn<'e> {
 
                 for ((_, _), op) in self
                     .state
-                    .writes
+                    .overlay
+                    .unspilled_writes()
                     .range((table, RowId::new(0))..)
                     .take_while(|((wt, _), _)| *wt == table)
                 {
@@ -880,7 +886,8 @@ impl<'e> Txn<'e> {
             let mut out = Vec::new();
             for ((_, rid), op) in self
                 .state
-                .writes
+                .overlay
+                .unspilled_writes()
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
             {
@@ -914,7 +921,8 @@ impl<'e> Txn<'e> {
             let mut entries = Vec::new();
             for ((_, rid), op) in self
                 .state
-                .writes
+                .overlay
+                .unspilled_writes()
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
             {
@@ -1381,7 +1389,8 @@ impl<'e> Txn<'e> {
         let table_rows: Vec<(RowId, Option<Key>)> = {
             let def = self.def_of(table)?.clone();
             self.state
-                .writes
+                .overlay
+                .unspilled_writes()
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
                 .map(|((_, rid), op)| {
@@ -2382,7 +2391,8 @@ impl<'e> Txn<'e> {
             let table_rows: Vec<(RowId, Option<Key>)> = {
                 let def = self.def_of(old_tid)?.clone();
                 self.state
-                    .writes
+                    .overlay
+                    .unspilled_writes()
                     .range((old_tid, RowId::new(0))..)
                     .take_while(|((wt, _), _)| *wt == old_tid)
                     .map(|((_, rid), op)| {
@@ -2686,7 +2696,8 @@ impl<'e> Txn<'e> {
         };
         let raw_rows: Vec<(RowId, WriteOp)> = self
             .state
-            .writes
+            .overlay
+            .unspilled_writes()
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
             .filter_map(|((_, rid), op)| match op {
@@ -2952,7 +2963,8 @@ impl<'e> Txn<'e> {
         let mut rows: Vec<(RowId, WriteOp)> = Vec::new();
         for ((_, rid), op) in self
             .state
-            .writes
+            .overlay
+            .unspilled_writes()
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
         {
@@ -3115,7 +3127,7 @@ impl<'e> Txn<'e> {
         if let Err(e) = self.enter() {
             return (Err(e), None);
         }
-        if self.state.spilled.is_some() {
+        if self.state.overlay.is_spilled() {
             return (
                 Err(Error::TransactionTooLarge {
                     size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
@@ -3136,7 +3148,8 @@ impl<'e> Txn<'e> {
         // Admit existing written tables before acquiring the drained section.
         let existing_written_ids: BTreeSet<TableId> = self
             .state
-            .writes
+            .overlay
+            .unspilled_writes()
             .keys()
             .map(|(t, _)| *t)
             .filter(|t| t.get() < staged.base_table_count)
@@ -3156,7 +3169,7 @@ impl<'e> Txn<'e> {
         }
 
         // Prepare DML payloads against the post-DDL staged catalog overlay before locking.
-        let dml_prep = if self.state.writes.is_empty() {
+        let dml_prep = if self.state.overlay.mem_is_empty() {
             None
         } else {
             match self.prepare_dml_for_ddl_commit() {
@@ -3179,7 +3192,7 @@ impl<'e> Txn<'e> {
             .as_ref()
             .map_or((0, 0), |p| (p.tuples.taken.len(), p.tuples.freed.len()));
         let recorded = crate::conflict::ConflictTable::entries_of(
-            self.state.writes.len(),
+            self.state.overlay.mem_len(),
             taken_len,
             freed_len,
             self.state.key_refs.len(),
@@ -3284,7 +3297,7 @@ impl<'e> Txn<'e> {
         // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
         // (ADR-0030 decision 4), and `key_refs` against `section.conflicts`.
         if !section.staged_unique_building.is_empty() {
-            for &(t, _) in self.state.writes.keys() {
+            for &(t, _) in self.state.overlay.unspilled_writes().keys() {
                 if section.staged_unique_building.contains_key(&t) {
                     return (Err(Error::SchemaChanged { table: t }), Some(trace));
                 }
@@ -3446,7 +3459,7 @@ impl<'e> Txn<'e> {
         for op in cat_rec.change.ops() {
             match op {
                 CatalogChange::CreateTable(def) => {
-                    let next_seq = max_written_seq(&self.state.writes, def.id);
+                    let next_seq = max_written_seq(self.state.overlay.unspilled_writes(), def.id);
                     let table = EngineInner::new_authority(
                         &engine.config,
                         &engine.locks,
@@ -3474,7 +3487,7 @@ impl<'e> Txn<'e> {
                     table: def,
                     indexes,
                 } => {
-                    let next_seq = max_written_seq(&self.state.writes, def.id);
+                    let next_seq = max_written_seq(self.state.overlay.unspilled_writes(), def.id);
                     let table = EngineInner::new_authority(
                         &engine.config,
                         &engine.locks,
@@ -3546,12 +3559,7 @@ impl<'e> Txn<'e> {
                                 rizzdb_index::segment::bitmap::PositionHeader::positions_of(
                                     idx_def, &table_def,
                                 );
-                            let has_table_writes = self
-                                .state
-                                .writes
-                                .range((idx_def.table, RowId::new(0))..)
-                                .next()
-                                .is_some_and(|((t, _), _)| *t == idx_def.table);
+                            let has_table_writes = self.state.overlay.has_table(idx_def.table);
                             let live = engine.bitmap_segments.register_building(
                                 idx_def.clone(),
                                 positions,
@@ -3564,12 +3572,7 @@ impl<'e> Txn<'e> {
                             }
                         }
                         IndexKind::Fulltext { columns } => {
-                            let has_table_writes = self
-                                .state
-                                .writes
-                                .range((idx_def.table, RowId::new(0))..)
-                                .next()
-                                .is_some_and(|((t, _), _)| *t == idx_def.table);
+                            let has_table_writes = self.state.overlay.has_table(idx_def.table);
                             let live = engine.fts.register_building(
                                 idx_def.clone(),
                                 columns.clone(),
@@ -3587,12 +3590,7 @@ impl<'e> Txn<'e> {
                             }
                         }
                         IndexKind::JsonBitmap { column } => {
-                            let has_table_writes = self
-                                .state
-                                .writes
-                                .range((idx_def.table, RowId::new(0))..)
-                                .next()
-                                .is_some_and(|((t, _), _)| *t == idx_def.table);
+                            let has_table_writes = self.state.overlay.has_table(idx_def.table);
                             let live = engine.json_bitmaps.register_building(
                                 idx_def.clone(),
                                 *column,
@@ -3795,7 +3793,7 @@ impl<'e> Txn<'e> {
             bitmap_needs_maint |= mf;
             section.conflicts.record_with_refs(
                 commit_ts,
-                self.state.writes.keys().copied(),
+                self.state.overlay.unspilled_writes().keys().copied(),
                 tuples
                     .taken
                     .into_iter()
@@ -4096,9 +4094,8 @@ impl<'e> Txn<'e> {
     fn prepare_dml_for_ddl_commit(&self) -> Result<PreparedDdlDml> {
         let store = self.catalog_view();
         let ver = self.effective_catalog_version();
-        let keys: Vec<Option<Key>> = self
-            .state
-            .writes
+        let writes = self.state.overlay.unspilled_writes();
+        let keys: Vec<Option<Key>> = writes
             .iter()
             .map(|((t, _), op)| match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
@@ -4109,9 +4106,7 @@ impl<'e> Txn<'e> {
                 WriteOp::Cancelled => None,
             })
             .collect();
-        let mutations: Vec<RowMutation> = self
-            .state
-            .writes
+        let mutations: Vec<RowMutation> = writes
             .iter()
             .map(|((t, id), op)| RowMutation {
                 table: *t,
@@ -4132,9 +4127,7 @@ impl<'e> Txn<'e> {
                 },
             })
             .collect();
-        let prevs = self
-            .state
-            .writes
+        let prevs = writes
             .values()
             .zip(&keys)
             .map(|(op, key)| {
@@ -4146,9 +4139,7 @@ impl<'e> Txn<'e> {
                 })
             })
             .collect();
-        let images = self
-            .state
-            .writes
+        let images = writes
             .values()
             .map(|op| match op {
                 WriteOp::Patch(row, ..) => Some(row.clone()),
@@ -4157,9 +4148,9 @@ impl<'e> Txn<'e> {
             .collect();
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
-        let mut deltas = Vec::with_capacity(self.state.writes.len());
+        let mut deltas = Vec::with_capacity(writes.len());
         let skip_tombstones = self.engine.config.test_skip_index_tombstones();
-        for ((t, id), op) in &self.state.writes {
+        for ((t, id), op) in writes {
             let def = store.catalog.table_def(ver, *t)?;
             if !ordered.contains_key(t) {
                 ordered.insert(
@@ -4181,7 +4172,7 @@ impl<'e> Txn<'e> {
             )?);
         }
         let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
-            &self.state.writes,
+            writes,
             |tid| {
                 let mut cols = Vec::new();
                 for live in self.engine.bitmap_segments.indexes_of_table(tid) {
@@ -4199,7 +4190,7 @@ impl<'e> Txn<'e> {
             },
             self.engine.blob_reader.as_ref(),
         )?;
-        let derived_writes = resolved_derived.as_ref().unwrap_or(&self.state.writes);
+        let derived_writes = resolved_derived.as_ref().unwrap_or(writes);
         let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
             derived_writes,
             self.snapshot.read_ts,

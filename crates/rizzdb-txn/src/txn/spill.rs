@@ -259,6 +259,38 @@ impl SpillRun {
             run: self,
             rf,
             next_block: 0,
+            stop_table: None,
+            buf: Vec::new(),
+            pos: 0,
+        })
+    }
+
+    fn cursor_for_table<'a>(
+        &'a self,
+        vfs: &'a dyn Vfs,
+        table: TableId,
+    ) -> Result<SpillRunCursor<'a>> {
+        if self.blocks.is_empty() || !self.tables.contains(&table) {
+            return Ok(SpillRunCursor {
+                run: self,
+                rf: None,
+                next_block: self.blocks.len(),
+                stop_table: Some(table),
+                buf: Vec::new(),
+                pos: 0,
+            });
+        }
+        let target = (table, RowId::new(0));
+        let start_block = match self.blocks.binary_search_by_key(&target, |b| b.0) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let rf = Some(vfs.open_read(&self.file)?);
+        Ok(SpillRunCursor {
+            run: self,
+            rf,
+            next_block: start_block,
+            stop_table: Some(table),
             buf: Vec::new(),
             pos: 0,
         })
@@ -269,6 +301,7 @@ struct SpillRunCursor<'a> {
     run: &'a SpillRun,
     rf: Option<Box<dyn rizzdb_log::VfsReadFile>>,
     next_block: usize,
+    stop_table: Option<TableId>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -283,12 +316,28 @@ impl SpillRunCursor<'_> {
                     .map_err(|e| spill_corrupt(&self.run.file, self.pos as u64, e))?;
                 let consumed = slice.len() - r.remaining();
                 self.pos += consumed;
+                if let Some(want) = self.stop_table {
+                    if item.0 < want {
+                        continue;
+                    }
+                    if item.0 > want {
+                        self.pos = self.buf.len();
+                        self.next_block = self.run.blocks.len();
+                        return Ok(None);
+                    }
+                }
                 return Ok(Some(item));
             }
             if self.next_block >= self.run.blocks.len() {
                 return Ok(None);
             }
-            let (_, offset, len) = self.run.blocks[self.next_block];
+            let (first_key, offset, len) = self.run.blocks[self.next_block];
+            if let Some(want) = self.stop_table
+                && first_key.0 > want
+            {
+                self.next_block = self.run.blocks.len();
+                return Ok(None);
+            }
             self.next_block += 1;
             let rf = self.rf.as_ref().expect("open spill reader");
             self.buf = rf.read_at(offset, len as usize)?;
@@ -498,7 +547,8 @@ impl PartialOrd for WriteMergeItem {
 /// `(TableId, RowId)` once with its newest [`WriteOp`] in strict ascending `(TableId, RowId)`
 /// order.
 pub(crate) struct MergedWriteIter<'a> {
-    mem: std::collections::btree_map::Iter<'a, (TableId, RowId), WriteOp>,
+    mem: std::collections::btree_map::Range<'a, (TableId, RowId), WriteOp>,
+    stop_table: Option<TableId>,
     cursors: Vec<SpillRunCursor<'a>>,
     heap: BinaryHeap<WriteMergeItem>,
 }
@@ -523,7 +573,7 @@ impl<'a> MergedWriteIter<'a> {
             }
             cursors.push(c);
         }
-        let mut mem_iter = mem.iter();
+        let mut mem_iter = mem.range(..);
         if let Some((&(table, row_id), op)) = mem_iter.next() {
             heap.push(WriteMergeItem {
                 table,
@@ -534,6 +584,46 @@ impl<'a> MergedWriteIter<'a> {
         }
         Ok(Self {
             mem: mem_iter,
+            stop_table: None,
+            cursors,
+            heap,
+        })
+    }
+
+    fn for_table(
+        vfs: &'a dyn Vfs,
+        runs: &'a [SpillRun],
+        mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
+        table: TableId,
+    ) -> Result<Self> {
+        let mut cursors = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
+        for (idx, run) in runs.iter().enumerate() {
+            let mut c = run.cursor_for_table(vfs, table)?;
+            if let Some((wt, row_id, op)) = c.next_item()? {
+                heap.push(WriteMergeItem {
+                    table: wt,
+                    row_id,
+                    priority: idx,
+                    op,
+                });
+            }
+            cursors.push(c);
+        }
+        let mut mem_iter = mem.range((table, RowId::new(0))..);
+        if let Some((&(wt, row_id), op)) = mem_iter.next()
+            && wt == table
+        {
+            heap.push(WriteMergeItem {
+                table: wt,
+                row_id,
+                priority: usize::MAX,
+                op: op.clone(),
+            });
+        }
+        Ok(Self {
+            mem: mem_iter,
+            stop_table: Some(table),
             cursors,
             heap,
         })
@@ -541,7 +631,9 @@ impl<'a> MergedWriteIter<'a> {
 
     fn advance_source(&mut self, priority: usize) -> Result<()> {
         if priority == usize::MAX {
-            if let Some((&(table, row_id), op)) = self.mem.next() {
+            if let Some((&(table, row_id), op)) = self.mem.next()
+                && self.stop_table.is_none_or(|want| table == want)
+            {
                 self.heap.push(WriteMergeItem {
                     table,
                     row_id,
@@ -947,6 +1039,16 @@ impl SpilledWriteSet {
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
     ) -> Result<MergedWriteIter<'a>> {
         MergedWriteIter::new(self.vfs.as_ref(), &self.runs, mem)
+    }
+
+    /// Returns a streaming merged iterator scoped to table `table` in strict ascending `RowId`
+    /// order, seeking directly to `table`'s blocks in each spill run (`ADR-0102`).
+    pub(crate) fn table_merged_iter<'a>(
+        &'a self,
+        table: TableId,
+        mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
+    ) -> Result<MergedWriteIter<'a>> {
+        MergedWriteIter::for_table(self.vfs.as_ref(), &self.runs, mem, table)
     }
 }
 

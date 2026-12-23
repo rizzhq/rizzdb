@@ -2,9 +2,11 @@
 
 pub(crate) mod commit;
 mod ddl;
+mod overlay;
 mod read;
 pub(crate) mod spill;
 mod write;
+pub(crate) use overlay::TableWriteIter;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -149,23 +151,21 @@ struct SavepointMark {
 /// sub-struct guarantees that a fresh-snapshot retry can never leave stale per-field state behind.
 #[derive(Debug)]
 pub(crate) struct TxnMutableState {
-    pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
-    /// Conservative lower bound on the encoded WAL commit-record payload size of `writes`
+    /// Unified in-memory + disk-spilled write overlay (`ADR-0102`, `ADR-0081`).
+    pub(crate) overlay: overlay::WriteOverlay,
+    /// Conservative lower bound on the encoded WAL commit-record payload size of buffered writes
     /// currently resident in memory (initialized to the 31-byte commit record header).
     pub(crate) writes_bytes: usize,
-    /// Cumulative estimated WAL payload bytes across both in-memory `writes` and `spilled` runs,
+    /// Cumulative estimated WAL payload bytes across both in-memory and spilled runs,
     /// used to enforce `EngineConfig::max_transaction_bytes` (`ADR-0081`).
     pub(crate) total_write_bytes: u64,
-    /// Private disk-backed write set spilled when `writes_bytes` exceeds
-    /// `EngineConfig::write_set_spill_bytes` (`ADR-0081`).
-    pub(crate) spilled: Option<Box<spill::SpilledWriteSet>>,
     /// Committed row pre-images already read during `Txn::delete` on tables with bitmap or JSON
     /// bitmap indexes, avoiding a redundant `multi_get` in `Txn::prepare_derived_indexes`.
     /// Cleared on spill and on `rollback_to_fresh_snapshot`.
     pub(crate) delete_preimages: BTreeMap<(TableId, RowId), Row>,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows and
-    /// lowest `RowId`. Changed with `writes`, by `insert`, `update`, `update_columns` and
+    /// lowest `RowId`. Changed with `overlay`, by `insert`, `update`, `update_columns` and
     /// `delete` only.
     pub(crate) own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
     /// Ordered-index bookkeeping of the write set (`crate::ordered`).
@@ -199,10 +199,9 @@ pub(crate) struct TxnMutableState {
 impl TxnMutableState {
     fn new(memory: Arc<rizzdb_core::MemoryManager>) -> Self {
         Self {
-            writes: BTreeMap::new(),
+            overlay: overlay::WriteOverlay::new(),
             writes_bytes: 31,
             total_write_bytes: 31,
-            spilled: None,
             delete_preimages: BTreeMap::new(),
             own_keys: HashMap::new(),
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
@@ -327,6 +326,9 @@ pub(crate) fn overlay(
     for ((t, id), op) in writes.range((table, RowId::new(0))..) {
         if *t != table {
             break;
+        }
+        if matches!(op, WriteOp::Cancelled) {
+            continue;
         }
         rows.remove(id);
         if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
@@ -809,47 +811,28 @@ impl<'e> Txn<'e> {
     /// Whether this transaction has any buffered or spilled writes.
     #[inline]
     pub(super) fn has_any_writes(&self) -> bool {
-        !self.state.writes.is_empty() || self.state.spilled.is_some()
+        !self.state.overlay.is_empty()
     }
 
     /// Whether this transaction has any buffered or spilled writes for `t`.
     #[inline]
     pub(crate) fn has_writes_for_table(&self, t: TableId) -> bool {
-        self.state.writes.keys().any(|(wt, _)| *wt == t)
-            || self.state.spilled.as_ref().is_some_and(|s| s.has_table(t))
+        self.state.overlay.has_table(t)
     }
 
     /// Looks up `(t, id)` in the in-memory write set first, then in private spill runs.
     /// Returns `Ok(None)` if unwritten or masked by `WriteOp::Cancelled`.
     pub(super) fn get_write(&self, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
-        if let Some(op) = self.state.writes.get(&(t, id)) {
-            return Ok((!matches!(op, WriteOp::Cancelled)).then(|| op.clone()));
-        }
-        let Some(spilled) = &self.state.spilled else {
-            return Ok(None);
-        };
-        if !spilled.has_table(t) {
-            return Ok(None);
-        }
-        Ok(spilled
-            .get_write(t, id)?
-            .filter(|op| !matches!(op, WriteOp::Cancelled)))
+        Ok(self
+            .state
+            .overlay
+            .get(t, id)?
+            .map(std::borrow::Cow::into_owned))
     }
 
     /// Whether `(t, id)` has an active (non-cancelled) write in memory or on disk.
     pub(crate) fn has_write(&self, t: TableId, id: RowId) -> Result<bool> {
-        if let Some(op) = self.state.writes.get(&(t, id)) {
-            return Ok(!matches!(op, WriteOp::Cancelled));
-        }
-        let Some(spilled) = &self.state.spilled else {
-            return Ok(false);
-        };
-        if !spilled.has_table(t) {
-            return Ok(false);
-        }
-        Ok(spilled
-            .get_write(t, id)?
-            .is_some_and(|op| !matches!(op, WriteOp::Cancelled)))
+        self.state.overlay.contains(t, id)
     }
 
     /// Looks up primary key `(t, key)` in `own_keys` first, then in spilled key runs.
@@ -858,22 +841,20 @@ impl<'e> Txn<'e> {
         if let Some(&(cnt, id)) = self.state.own_keys.get(&t).and_then(|keys| keys.get(key)) {
             return Ok((cnt > 0).then_some((cnt, id)));
         }
-        let Some(spilled) = &self.state.spilled else {
-            return Ok(None);
-        };
-        if !spilled.has_table(t) {
-            return Ok(None);
-        }
-        Ok(spilled.get_own_key(t, key)?.filter(|(cnt, _)| *cnt > 0))
+        Ok(self
+            .state
+            .overlay
+            .spilled_get_own_key(t, key)?
+            .filter(|(cnt, _)| *cnt > 0))
     }
 
     /// Spills existing in-memory writes and `own_keys` to private disk runs **before** buffering
     /// a new write of `additional_bytes` when approximate in-memory heap bytes would reach the
-    /// effective spill budget and no staged DDL or savepoint is active (`ADR-0081`).
+    /// effective spill budget and no staged DDL is active (`ADR-0081`).
     ///
-    /// Running the spill before mutating `self.state.writes` / `self.state.own_keys` / `self.state.indexes` ensures
+    /// Running the spill before mutating `self.state.overlay` / `self.state.own_keys` / `self.state.indexes` ensures
     /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) leaves the failing DML
-    /// call completely unapplied rather than half-buffered in `self.state.writes`.
+    /// call completely unapplied rather than half-buffered.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
         // bucket overhead alongside encoded payload bytes so the spill trigger reflects actual RAM
@@ -885,14 +866,19 @@ impl<'e> Txn<'e> {
         let approx_heap = self
             .state
             .writes_bytes
-            .saturating_add(self.state.writes.len().saturating_mul(WRITE_ENTRY_OVERHEAD))
+            .saturating_add(
+                self.state
+                    .overlay
+                    .mem_len()
+                    .saturating_mul(WRITE_ENTRY_OVERHEAD),
+            )
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD));
         if approx_heap.abs_diff(self.state.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
             self.state
                 .write_mem_guard
                 .resize_tracked(approx_heap as u64);
         }
-        if self.state.writes.is_empty() {
+        if self.state.overlay.mem_is_empty() {
             return Ok(());
         }
         let projected = approx_heap
@@ -909,11 +895,9 @@ impl<'e> Txn<'e> {
         }
         let vfs = self.engine.vfs.clone();
         let txn_id = self.txn_id;
-        let spilled = self
-            .state
-            .spilled
-            .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
-        spilled.spill(&mut self.state.writes, &mut self.state.own_keys)?;
+        self.state
+            .overlay
+            .spill_mem(vfs, txn_id, &mut self.state.own_keys)?;
         self.state.delete_preimages.clear();
         self.state.writes_bytes = 31;
         self.state.write_mem_guard.clear();
@@ -937,12 +921,9 @@ impl<'e> Txn<'e> {
             let top = *self.state.savepoints.last().expect("savepoints non-empty");
             let vfs = self.engine.vfs.clone();
             let txn_id = self.txn_id;
-            let spilled = self
-                .state
-                .spilled
-                .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
-            spilled.spill_above(
-                &mut self.state.writes,
+            self.state.overlay.spill_mem_above(
+                vfs,
+                txn_id,
                 &mut self.state.own_keys,
                 top.spilled_write_runs,
                 top.spilled_key_runs,
@@ -967,7 +948,7 @@ impl<'e> Txn<'e> {
         type KeyEndEntry = ((TableId, Key), Option<(u32, RowId)>);
         let k = self.state.savepoints.len();
         let m = k - first_unpinned;
-        let mut cur_writes = self.state.writes.clone();
+        let mut cur_writes = self.state.overlay.clone_mem();
         let mut cur_keys = self.state.own_keys.clone();
         let mut level_writes: Vec<BTreeMap<(TableId, RowId), WriteOp>> =
             (0..=m).map(|_| BTreeMap::new()).collect();
@@ -1046,18 +1027,8 @@ impl<'e> Txn<'e> {
                         level_writes[j].insert((t, id), op);
                     }
                     None => {
-                        let existed_before = if cur_writes.contains_key(&(t, id)) {
-                            true
-                        } else if let Some(s) =
-                            self.state.spilled.as_ref().filter(|s| s.has_table(t))
-                        {
-                            matches!(
-                                s.get_write(t, id)?,
-                                Some(o) if !matches!(o, WriteOp::Cancelled)
-                            )
-                        } else {
-                            false
-                        };
+                        let existed_before = cur_writes.contains_key(&(t, id))
+                            || self.state.overlay.spilled_has_active_checked(t, id)?;
                         if existed_before {
                             level_writes[j].insert((t, id), WriteOp::Cancelled);
                         }
@@ -1073,10 +1044,11 @@ impl<'e> Txn<'e> {
                         let before_val =
                             if let Some(v) = cur_keys.get(&t).and_then(|m| m.get(&key)).copied() {
                                 Some(v)
-                            } else if let Some(s) = self.state.spilled.as_ref() {
-                                s.get_own_key(t, &key)?.filter(|(c, _)| *c > 0)
                             } else {
-                                None
+                                self.state
+                                    .overlay
+                                    .spilled_get_own_key(t, &key)?
+                                    .filter(|(c, _)| *c > 0)
                             };
                         if let Some((_, rid)) = before_val {
                             level_keys[j].entry(t).or_default().insert(key, (0, rid));
@@ -1088,13 +1060,10 @@ impl<'e> Txn<'e> {
         level_writes[0] = cur_writes;
         level_keys[0] = cur_keys;
 
-        let had_spilled = self.state.spilled.is_some();
+        let had_spilled = self.state.overlay.is_spilled();
         let vfs = self.engine.vfs.clone();
         let txn_id = self.txn_id;
-        let spilled = self
-            .state
-            .spilled
-            .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
+        let spilled = self.state.overlay.ensure_spilled(vfs, txn_id);
         let orig_w = spilled.write_run_count();
         let orig_k = spilled.key_run_count();
         let mut new_marks: Vec<(usize, usize)> = Vec::with_capacity(m);
@@ -1102,8 +1071,8 @@ impl<'e> Txn<'e> {
         for b in 0..=m {
             if let Err(e) = spilled.spill_no_compact(&mut level_writes[b], &mut level_keys[b]) {
                 spilled.truncate_to(orig_w, orig_k);
-                if !had_spilled && spilled.is_empty() {
-                    self.state.spilled = None;
+                if !had_spilled {
+                    self.state.overlay.clear_spilled_if_empty();
                 }
                 return Err(e);
             }
@@ -1116,7 +1085,7 @@ impl<'e> Txn<'e> {
         }
 
         // All level runs succeeded: clear in-memory maps and compact undo/savepoint marks.
-        self.state.writes.clear();
+        self.state.overlay.clear_mem();
         self.state.own_keys.clear();
         self.state.delete_preimages.clear();
         self.state.writes_bytes = 31;
@@ -1173,26 +1142,20 @@ impl<'e> Txn<'e> {
         table: TableId,
         keep: impl Fn(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        let Some(spilled) = &self.state.spilled else {
-            return Ok(overlay(committed, &self.state.writes, table, keep));
-        };
-        if !spilled.has_table(table) {
-            return Ok(overlay(committed, &self.state.writes, table, keep));
+        if !self.state.overlay.has_table(table) {
+            return Ok(committed);
         }
         let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
-        let mut iter = spilled.merged_iter(&self.state.writes)?;
-        while let Some((t, id, op)) = iter.next_entry()? {
-            if t < table {
-                continue;
-            }
-            if t > table {
-                break;
-            }
+        let mut iter = self.state.overlay.table_iter(table)?;
+        while let Some((id, op)) = iter.next_entry()? {
             rows.remove(&id);
-            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
-                && keep(&row)
-            {
-                rows.insert(id, row);
+            match op.into_owned() {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
+                    if keep(&row) =>
+                {
+                    rows.insert(id, row);
+                }
+                _ => {}
             }
         }
         Ok(rows.into_iter().collect())
@@ -1326,8 +1289,8 @@ impl<'e> Txn<'e> {
         self.state.next_savepoint_gen += 1;
         let (spilled_write_runs, spilled_key_runs) = self
             .state
-            .spilled
-            .as_ref()
+            .overlay
+            .spilled_ref()
             .map_or((0, 0), |s| (s.write_run_count(), s.key_run_count()));
         // Maintain the monotonic prefix invariant: a savepoint is pinned only if every outer
         // savepoint is also pinned and no uncommitted writes/keys currently sit in memory.
@@ -1337,7 +1300,7 @@ impl<'e> Txn<'e> {
             .last()
             .is_none_or(|m| m.pinned_to_spill);
         let pinned_to_spill =
-            parent_pinned && self.state.writes.is_empty() && self.state.own_keys.is_empty();
+            parent_pinned && self.state.overlay.mem_is_empty() && self.state.own_keys.is_empty();
         self.state.savepoints.push(SavepointMark {
             generation,
             undo_len: self.state.undo.len(),
@@ -1368,7 +1331,7 @@ impl<'e> Txn<'e> {
                 .is_some_and(|m| m.generation == sp.generation)
         {
             self.state.savepoints.truncate(sp.depth);
-            if let Some(spilled) = self.state.spilled.as_mut() {
+            if let Some(spilled) = self.state.overlay.spilled_mut() {
                 let (min_w, min_k) = self
                     .state
                     .savepoints
@@ -1404,10 +1367,10 @@ impl<'e> Txn<'e> {
                     if !mark.pinned_to_spill {
                         match prev {
                             Some(op) => {
-                                self.state.writes.insert((table, id), op);
+                                self.state.overlay.insert_mem(table, id, op);
                             }
                             None => {
-                                self.state.writes.remove(&(table, id));
+                                self.state.overlay.remove_mem(table, id);
                             }
                         }
                     }
@@ -1442,15 +1405,13 @@ impl<'e> Txn<'e> {
             }
         }
         if mark.pinned_to_spill {
-            self.state.writes.clear();
+            self.state.overlay.clear_mem();
             self.state.own_keys.clear();
             self.state.write_mem_guard.clear();
-            if let Some(spilled) = self.state.spilled.as_mut() {
+            if let Some(spilled) = self.state.overlay.spilled_mut() {
                 spilled.truncate_to(mark.spilled_write_runs, mark.spilled_key_runs);
-                if spilled.is_empty() {
-                    self.state.spilled = None;
-                }
             }
+            self.state.overlay.clear_spilled_if_empty();
         }
         self.state.delete_preimages.clear();
         self.state.undo_bytes = mark.undo_bytes;
@@ -1489,7 +1450,7 @@ impl<'e> Txn<'e> {
             match entry {
                 UndoEntry::Write { table, id, prev } => {
                     if seen_writes.insert((table, id)) {
-                        if prev.is_none() && !self.state.writes.contains_key(&(table, id)) {
+                        if prev.is_none() && !self.state.overlay.mem_contains(table, id) {
                             continue;
                         }
                         if let Some(op) = &prev {
