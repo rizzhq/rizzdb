@@ -28,7 +28,14 @@ class RealFsCrashTest(unittest.TestCase):
         self.assertEqual(args.mode, "kill9")
         self.assertEqual(args.cycles, 10)
         self.assertEqual(args.storage, "column")
+        self.assertEqual(args.write_set_spill_bytes, 8192)
         self.assertTrue(args.json)
+
+        args2 = mod.parse_args(["--write-set-spill-bytes", "0"])
+        self.assertEqual(args2.write_set_spill_bytes, 0)
+
+        with self.assertRaises(SystemExit):
+            mod.parse_args(["--write-set-spill-bytes", "512"])
 
         with self.assertRaises(SystemExit):
             mod.parse_args(["--mode", "lazyfs"])

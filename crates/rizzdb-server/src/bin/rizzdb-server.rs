@@ -6,7 +6,8 @@
 //!   [--require-tls] [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>]
 //!   [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>]
 //!   [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
-//!   [--statement-timeout-secs <n>] [--max-connections <n>]`
+//!   [--statement-timeout-secs <n>] [--max-connections <n>]
+//!   [--write-set-spill-bytes <n>]`
 //! - Verify: `rizzdb-server verify --data <dir> [--storage row|column] [--json]`
 //!
 //! Environment variable `RIZZDB_PASSWORD` is used when `--password-file` and `--password` are
@@ -29,6 +30,23 @@ fn parse_u64_flag(flag: &str, val: Option<String>) -> u64 {
             process::exit(2);
         }
     }
+}
+
+/// Lower bound for `--write-set-spill-bytes` (1 KiB).
+const MIN_WRITE_SET_SPILL_BYTES: usize = 1024;
+/// Upper bound for `--write-set-spill-bytes` (1 GiB).
+const MAX_WRITE_SET_SPILL_BYTES: usize = 1024 * 1024 * 1024;
+
+fn parse_write_set_spill_bytes(val: Option<&str>) -> Result<usize, String> {
+    let n = val.and_then(|s| s.parse::<usize>().ok()).ok_or_else(|| {
+        format!("invalid --write-set-spill-bytes value: {val:?} (expected integer)")
+    })?;
+    if !(MIN_WRITE_SET_SPILL_BYTES..=MAX_WRITE_SET_SPILL_BYTES).contains(&n) {
+        return Err(format!(
+            "invalid --write-set-spill-bytes value: {n} (expected {MIN_WRITE_SET_SPILL_BYTES}..={MAX_WRITE_SET_SPILL_BYTES})"
+        ));
+    }
+    Ok(n)
 }
 
 #[allow(clippy::disallowed_methods)] // CLI reads secret file once at process startup (ADR-0011)
@@ -225,6 +243,7 @@ fn main() {
     let mut tls_key: Option<String> = None;
     let mut require_tls = false;
     let mut scrub = ScrubConfig::default();
+    let mut write_set_spill_bytes: Option<usize> = None;
     let mut server_cfg = ServerConfig::default();
 
     while let Some(arg) = args.next() {
@@ -316,6 +335,16 @@ fn main() {
                     .unwrap_or(usize::MAX);
                 server_cfg.query_memory_limit = Some(bytes);
             }
+            "--write-set-spill-bytes" => {
+                let raw = args.next();
+                match parse_write_set_spill_bytes(raw.as_deref()) {
+                    Ok(bytes) => write_set_spill_bytes = Some(bytes),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        process::exit(2);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
@@ -326,7 +355,8 @@ fn main() {
                      [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>] \
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
-                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>]\n  \
+                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>] \
+                     [--write-set-spill-bytes <n>]\n  \
                      rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
@@ -412,6 +442,7 @@ fn main() {
         storage,
         query_memory_limit: server_cfg.query_memory_limit,
         scrub,
+        write_set_spill_bytes,
         ..Default::default()
     };
     let db = match data_dir {
@@ -440,5 +471,28 @@ fn main() {
     }
     loop {
         thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_set_spill_bytes_bounds() {
+        assert_eq!(parse_write_set_spill_bytes(Some("1024")), Ok(1024));
+        assert_eq!(parse_write_set_spill_bytes(Some("8192")), Ok(8192));
+        assert_eq!(
+            parse_write_set_spill_bytes(Some(&MAX_WRITE_SET_SPILL_BYTES.to_string())),
+            Ok(MAX_WRITE_SET_SPILL_BYTES)
+        );
+        assert!(parse_write_set_spill_bytes(None).is_err());
+        assert!(parse_write_set_spill_bytes(Some("0")).is_err());
+        assert!(parse_write_set_spill_bytes(Some("1023")).is_err());
+        assert!(
+            parse_write_set_spill_bytes(Some(&(MAX_WRITE_SET_SPILL_BYTES + 1).to_string()))
+                .is_err()
+        );
+        assert!(parse_write_set_spill_bytes(Some("abc")).is_err());
     }
 }

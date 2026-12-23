@@ -290,6 +290,7 @@ def run_campaign(
     seed: int,
     verify_every: int,
     lazyfs_bin: Path | None,
+    write_set_spill_bytes: int = 8192,
 ) -> CrashSummary:
     if not server_bin.is_file():
         raise FileNotFoundError(f"rizzdb-server binary not found: {server_bin}")
@@ -323,20 +324,23 @@ def run_campaign(
 
         def spawn_server() -> tuple[subprocess.Popen[bytes], int]:
             port = free_port()
+            cmd = [
+                str(server_bin),
+                "--data",
+                str(data_dir),
+                "--listen",
+                f"127.0.0.1:{port}",
+                "--storage",
+                storage,
+                "--allow-maintenance",
+                "--backup-root",
+                str(backup_dir),
+            ]
+            if write_set_spill_bytes > 0:
+                cmd.extend(["--write-set-spill-bytes", str(write_set_spill_bytes)])
             with open(log_path, "ab") as log:
                 proc = subprocess.Popen(
-                    [
-                        str(server_bin),
-                        "--data",
-                        str(data_dir),
-                        "--listen",
-                        f"127.0.0.1:{port}",
-                        "--storage",
-                        storage,
-                        "--allow-maintenance",
-                        "--backup-root",
-                        str(backup_dir),
-                    ],
+                    cmd,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
@@ -481,14 +485,27 @@ def run_campaign(
                             acked_children[cid] = parent_id
                         ack_commits += 1
 
-                    # Periodic multi-row out-of-row `.blb` transaction (12 x 4.3 KiB payloads).
+                    # Periodic chunked multi-row transaction: 16 x 1 KiB inline rows (> 8 KiB
+                    # spill threshold -> `KIND_TXN_CHUNK` WAL chunks + direct-L0 publish) plus
+                    # 6 x 4.3 KiB out-of-row `.blb` rows in one atomic commit.
                     if cycle % 5 == 0:
                         cli.query("BEGIN")
                         batch_updates: dict[int, tuple[int, str]] = {}
-                        for j in range(12):
+                        for j in range(16):
                             seq += 1
                             ck = 100 + j
-                            cpayload = f"chunk-c{cycle}-{j}-" + ("C" * 4300)
+                            cpayload = f"inline-chunk-c{cycle}-{j}-" + ("I" * 1000)
+                            cesc = sql_escape(cpayload)
+                            cli.query(
+                                f"INSERT INTO crash_kv (id, ver, payload) "
+                                f"VALUES ({ck}, {seq}, '{cesc}') "
+                                f"ON CONFLICT (id) DO UPDATE SET ver = {seq}, payload = '{cesc}'"
+                            )
+                            batch_updates[ck] = (seq, cpayload)
+                        for j in range(6):
+                            seq += 1
+                            ck = 120 + j
+                            cpayload = f"blob-chunk-c{cycle}-{j}-" + ("C" * 4300)
                             cesc = sql_escape(cpayload)
                             cli.query(
                                 f"INSERT INTO crash_kv (id, ver, payload) "
@@ -706,10 +723,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=100,
         help="Run online `VERIFY DATABASE` every N cycles (default: 100).",
     )
+    p.add_argument(
+        "--write-set-spill-bytes",
+        type=int,
+        default=8192,
+        help=(
+            "Per-transaction write-set spill threshold passed to `rizzdb-server` "
+            "(default: 8192 to exercise KIND_TXN_CHUNK; 0 uses server default)."
+        ),
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
     args = p.parse_args(argv)
     if args.cycles < 1:
         p.error("--cycles must be >= 1")
+    if args.write_set_spill_bytes < 0 or (0 < args.write_set_spill_bytes < 1024):
+        p.error("--write-set-spill-bytes must be 0 or >= 1024")
     if args.mode == "lazyfs" and args.lazyfs_bin is None:
         p.error("--mode lazyfs requires --lazyfs-bin")
     return args
@@ -725,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         verify_every=args.verify_every,
         lazyfs_bin=args.lazyfs_bin,
+        write_set_spill_bytes=args.write_set_spill_bytes,
     )
     if args.json:
         print(json.dumps(summary.__dict__, sort_keys=True))
