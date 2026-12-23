@@ -137,47 +137,15 @@ impl EngineInner {
                 (Err(e), Some(ev), Some(at))
             }
         };
-        if let Some(live) = self.bitmap_segments.get(i) {
-            let version_horizon = Timestamp::new(
-                self.snapshots
-                    .version_horizon
-                    .load(std::sync::atomic::Ordering::Acquire),
-            );
-            return finish(self.bitmap_segments.maintain_one(
-                &live,
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                version_horizon,
-            ));
-        }
-        if let Some(live) = self.json_bitmaps.get(i) {
-            let version_horizon = Timestamp::new(
-                self.snapshots
-                    .version_horizon
-                    .load(std::sync::atomic::Ordering::Acquire),
-            );
-            return finish(self.json_bitmaps.maintain_one(
-                &live,
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                version_horizon,
-            ));
-        }
-        if let Some(live) = self.fts.get(i) {
-            let version_horizon = Timestamp::new(
-                self.snapshots
-                    .version_horizon
-                    .load(std::sync::atomic::Ordering::Acquire),
-            );
-            return finish(self.fts.maintain_one(
-                &live,
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                version_horizon,
-            ));
+        let version_horizon = Timestamp::new(
+            self.snapshots
+                .version_horizon
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        for store in self.derived_stores() {
+            if store.contains(i) {
+                return finish(store.maintain_one_by_id(i, self, version_horizon));
+            }
         }
         (Ok(Step::Idle), None, None)
     }

@@ -43,18 +43,6 @@ impl EngineInner {
         CommitFence::enter_ddl(self)
     }
 
-    /// Removes a dropped FTS index from memory (its `.seg` files are retired through the manifest
-    /// at the next checkpoint, `ADR-0083`).
-    pub(crate) fn remove_fts_index(&self, id: IndexId) {
-        self.fts.remove(id);
-    }
-
-    /// Removes a dropped JSON bitmap index from memory (its `.seg` files are retired through the
-    /// manifest at the next checkpoint, `ADR-0083`).
-    pub(crate) fn remove_jbm_index(&self, id: IndexId) {
-        self.json_bitmaps.remove(id);
-    }
-
     /// Appends a DDL record durably in a drained section via [`CommitFence::durable_commit`],
     /// advancing durable watermarks on success and poisoning on ambiguous sync (`ADR-0003`).
     pub(crate) fn ddl_append(

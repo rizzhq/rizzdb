@@ -1,0 +1,757 @@
+//! Flush, merge, GC-horizon unblocking, checkpoint staging, and clean-close orchestration for
+//! [`SegmentedIndexStore`] (`ADR-0107`, `ADR-0083`).
+
+use std::sync::Arc;
+
+use rizzdb_core::{Result, Timestamp};
+use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::merge::{MergePlan, plan_merge};
+use rizzdb_log::Vfs;
+use rizzdb_log::checkpoint::Checkpointer;
+use rizzdb_log::files::{FileId, FileKind, file_name};
+use rizzdb_log::manifest::{
+    EditOp, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry, ManifestEdit,
+};
+use rizzdb_sync::sync::{EngineMutex, engine_lock};
+
+use crate::authority::lock_manifest;
+use crate::lsm::LsmEnv;
+
+use super::{
+    LiveSegmentIndex, SegmentFamily, SegmentedIndexStore, alloc_segment_file_id, remove_seg_file,
+};
+
+/// Snapshot of one segmented index captured inside `capture_checkpoint` (`O(1)`).
+pub(crate) struct CapturedSegmentIndex<F: SegmentFamily> {
+    pub(crate) live: Arc<LiveSegmentIndex<F>>,
+    pub(crate) frozen_up_to: Vec<Arc<F::Delta>>,
+    pub(crate) has_base: bool,
+    pub(crate) lower: Timestamp,
+}
+
+/// One flushed frozen delta awaiting manifest commit.
+pub(crate) type FlushedFrozen<F> = (
+    Arc<<F as SegmentFamily>::Delta>,
+    IndexSegmentRef,
+    Arc<<F as SegmentFamily>::Reader>,
+);
+
+/// Result of writing checkpoint `.seg` files for one captured segmented index (before manifest
+/// install).
+pub(crate) struct StagedSegmentCheckpoint<F: SegmentFamily> {
+    pub(crate) live: Arc<LiveSegmentIndex<F>>,
+    pub(crate) flushed_frozen: Vec<FlushedFrozen<F>>,
+    pub(crate) ops: Vec<EditOp>,
+}
+
+impl<F: SegmentFamily> SegmentedIndexStore<F> {
+    /// Syncs the directory, opens the newly written segment reader, and installs `edit` into the
+    /// manifest. Returns `Ok(None)` if the index was dropped concurrently before installation.
+    #[allow(clippy::too_many_arguments)]
+    fn install_segment_edit(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        file_id: FileId,
+        seg_ref: &IndexSegmentRef,
+        edit: &ManifestEdit,
+    ) -> Result<Option<Arc<F::Reader>>> {
+        if let Err(e) = vfs.sync_dir() {
+            remove_seg_file(vfs, file_id);
+            return Err(e);
+        }
+        let reader = match F::open_reader(vfs, &live.def, &live.spec, seg_ref, self.cache()) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                remove_seg_file(vfs, file_id);
+                return Err(e);
+            }
+        };
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            if engine_lock(&live.state).dropped {
+                drop(reader);
+                remove_seg_file(vfs, file_id);
+                return Ok(None);
+            }
+            match c.install_edit(edit) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(reader)
+                }
+                Err(e) => {
+                    drop(reader);
+                    rizzdb_log::probe::code_probe(F::INSTALL_ERR_PROBE);
+                    c.retire_queue().retire(file_id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        }?;
+        self.track_reader(&installed);
+        Ok(Some(installed))
+    }
+
+    /// Flushes the oldest frozen delta of `live` to a `.seg` file and installs it in the manifest.
+    /// Returns `Ok(true)` if a frozen delta was flushed.
+    pub(crate) fn flush_oldest_frozen(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
+        let (delta, as_base, prev_lower) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.is_building() {
+                return Ok(false);
+            }
+            let Some(oldest) = st.frozen.first().cloned() else {
+                return Ok(false);
+            };
+            let as_base =
+                st.base.is_none() && st.deltas.is_empty() && F::delta_can_flush_as_base(&oldest);
+            (oldest, as_base, st.lower)
+        };
+
+        // Ensure WAL durability reaches `delta.max_ts` before registering this segment in the
+        // manifest so an unsynced async commit can never become durable only in the index.
+        lsm_env.make_durable(F::delta_max_ts(&delta))?;
+
+        let file_id = alloc_segment_file_id(manifest)?;
+        let seg_ref = match F::flush_delta(
+            vfs,
+            file_id,
+            &live.def,
+            &live.spec,
+            &delta,
+            as_base,
+            prev_lower,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                remove_seg_file(vfs, file_id);
+                return Err(e);
+            }
+        };
+        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+            index: live.def.id,
+            edit: IndexSegmentsEdit::Flush {
+                table: live.def.table,
+                family: F::FAMILY,
+                segment: seg_ref,
+                replay_from: seg_ref.max_ts,
+            },
+        }]);
+        let Some(reader) =
+            self.install_segment_edit(live, vfs, manifest, file_id, &seg_ref, &edit)?
+        else {
+            return Ok(false);
+        };
+        let seg_lower = F::reader_lower_ts(&reader);
+
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            if !st.frozen.is_empty() && Arc::ptr_eq(&st.frozen[0], &delta) {
+                st.frozen.remove(0);
+            }
+            if seg_ref.is_base {
+                st.base = Some(reader);
+            } else {
+                st.deltas.push(reader);
+            }
+            st.replay_from = st.replay_from.max(seg_ref.max_ts);
+            st.lower = st.lower.max(seg_lower);
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            self.adjust_bytes(old_bytes, new_bytes);
+            live.publish_locked(&st)
+        };
+        drop(old_snap);
+        Ok(true)
+    }
+
+    /// Runs one `ADR-0083` merge step for `live` when `plan_merge` requests a delta or base merge.
+    /// Returns `Ok(true)` if a merge was installed.
+    pub(crate) fn merge_if_needed(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        _lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
+        let (plan, base_reader, delta_readers) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.is_building() {
+                return Ok(false);
+            }
+            let base_ref = st.base.as_ref().map(|b| F::reader_segment_ref(b));
+            let delta_refs: Vec<IndexSegmentRef> =
+                st.deltas.iter().map(|d| F::reader_segment_ref(d)).collect();
+            let Some(plan) = plan_merge(base_ref.as_ref(), &delta_refs) else {
+                return Ok(false);
+            };
+            (plan, st.base.clone(), st.deltas.clone())
+        };
+
+        let as_base = plan == MergePlan::BaseMerge;
+        let merge_base = if as_base {
+            base_reader.as_deref()
+        } else {
+            None
+        };
+        let mut removed_ids: Vec<FileId> = Vec::with_capacity(1 + delta_readers.len());
+        if let Some(b) = merge_base {
+            removed_ids.push(F::reader_file_id(b));
+        }
+        for d in &delta_readers {
+            removed_ids.push(F::reader_file_id(d));
+        }
+
+        let file_id = alloc_segment_file_id(manifest)?;
+        let (seg_ref, new_lower) = match F::merge_segments(
+            vfs,
+            file_id,
+            &live.def,
+            &live.spec,
+            merge_base,
+            &delta_readers,
+            as_base,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                remove_seg_file(vfs, file_id);
+                return Err(e);
+            }
+        };
+        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+            index: live.def.id,
+            edit: IndexSegmentsEdit::Merge {
+                removed: removed_ids.clone(),
+                added: seg_ref,
+            },
+        }]);
+        let Some(reader) =
+            self.install_segment_edit(live, vfs, manifest, file_id, &seg_ref, &edit)?
+        else {
+            return Ok(false);
+        };
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            if as_base {
+                st.base = Some(reader);
+                st.deltas
+                    .retain(|d| !removed_ids.contains(&F::reader_file_id(d)));
+            } else {
+                st.deltas
+                    .retain(|d| !removed_ids.contains(&F::reader_file_id(d)));
+                st.deltas.push(reader);
+                st.deltas.sort_by_key(|d| F::reader_min_ts(d));
+            }
+            st.lower = st.lower.max(new_lower);
+            live.publish_locked(&st)
+        };
+        drop(base_reader);
+        drop(delta_readers);
+        drop(old_snap);
+        lock_manifest(manifest).0.cleanup();
+        Ok(true)
+    }
+
+    /// Raises `replay_from` to `version_horizon` (or freezes a non-empty active delta blocking GC)
+    /// when a derived index lags behind `version_horizon` so LSM compaction is never pinned
+    /// indefinitely (`ADR-0083`).
+    fn unblock_gc_horizon(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
+        let target = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.is_building() || st.replay_from >= version_horizon {
+                None
+            } else if !F::delta_is_empty(&st.active) {
+                if F::delta_max_ts(&st.active) <= version_horizon {
+                    let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
+                    st.frozen.push(Arc::new(frozen));
+                    let old = live.publish_locked(&st);
+                    drop(st);
+                    drop(old);
+                    return Ok(true);
+                }
+                None
+            } else if st.frozen.is_empty() {
+                Some(version_horizon)
+            } else {
+                None
+            }
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+
+        lsm_env.make_durable(target)?;
+        let raised = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            let st = engine_lock(&live.state);
+            if st.dropped
+                || st.is_building()
+                || !st.frozen.is_empty()
+                || !F::delta_is_empty(&st.active)
+                || st.replay_from >= target
+            {
+                false
+            } else if let Some(entry) = c.current().index_segments.get(&live.def.id) {
+                if entry.replay_from >= target {
+                    drop(st);
+                    let mut st = engine_lock(&live.state);
+                    if !st.dropped {
+                        st.replay_from = st.replay_from.max(entry.replay_from);
+                    }
+                    false
+                } else {
+                    drop(st);
+                    let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                        index: live.def.id,
+                        edit: IndexSegmentsEdit::RaiseReplayFrom {
+                            replay_from: target,
+                        },
+                    }]);
+                    let outcome = c.install_edit(&edit)?;
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if raised {
+            let mut st = engine_lock(&live.state);
+            if !st.dropped {
+                st.replay_from = st.replay_from.max(target);
+            }
+        }
+        Ok(raised)
+    }
+
+    /// Runs one maintenance pass for a single live index: unblocks GC horizons, flushes frozen
+    /// deltas, and merges segments when `plan_merge` triggers.
+    pub(crate) fn maintain_one(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        if self.unblock_gc_horizon(live, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        if self.merge_if_needed(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        Ok(did_work)
+    }
+
+    /// Installs `EditOp::IndexSegments::Set` in the manifest for a newly created (or rebuilt)
+    /// derived index, including any staged delta segments spilled during `ActiveScan` (`ADR-0107`).
+    /// Returns `Ok(true)` if installed, `Ok(false)` if the index was already dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_created_manifest(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        base: Option<IndexSegmentRef>,
+        staged_deltas: Vec<IndexSegmentRef>,
+        at_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+    ) -> Result<bool> {
+        let replay_from = staged_deltas
+            .iter()
+            .map(|d| d.max_ts)
+            .fold(at_ts, Timestamp::max);
+        lsm_env.make_durable(replay_from)?;
+        let _io = live.lock_io();
+        let entry = IndexSegmentsEntry {
+            index: live.def.id,
+            table: live.def.table,
+            family: F::FAMILY,
+            replay_from,
+            base,
+            deltas: staged_deltas.clone(),
+        };
+        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+            index: live.def.id,
+            edit: IndexSegmentsEdit::Set(entry),
+        }]);
+        let (mut c, _rank) = lock_manifest(manifest);
+        if engine_lock(&live.state).dropped {
+            if let Some(b) = base {
+                remove_seg_file(vfs, b.file.id);
+            }
+            for d in staged_deltas {
+                remove_seg_file(vfs, d.file.id);
+            }
+            return Ok(false);
+        }
+        let outcome = c.install_edit(&edit)?;
+        self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+        c.cleanup();
+        Ok(true)
+    }
+
+    /// Freezes active non-empty deltas of all live non-building indexes inside `capture_checkpoint`
+    /// (`O(indexes)`, zero I/O, exact at `checkpoint_ts`).
+    pub(crate) fn freeze_for_checkpoint(
+        &self,
+        checkpoint_ts: Timestamp,
+        freeze_deltas: bool,
+    ) -> Vec<CapturedSegmentIndex<F>> {
+        let all = self.all_indexes();
+        let mut out = Vec::with_capacity(all.len());
+        let mut retired = Vec::new();
+        for live in all {
+            let entry = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped || st.is_building() {
+                    continue;
+                }
+                if freeze_deltas && !F::delta_is_empty(&st.active) {
+                    let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
+                    st.frozen.push(Arc::new(frozen));
+                    if let Some(old) = live.publish_locked(&st) {
+                        retired.push(old);
+                    }
+                }
+                let frozen_up_to: Vec<Arc<F::Delta>> = st
+                    .frozen
+                    .iter()
+                    .filter(|f| F::delta_max_ts(f) <= checkpoint_ts)
+                    .cloned()
+                    .collect();
+                CapturedSegmentIndex {
+                    live: Arc::clone(&live),
+                    frozen_up_to,
+                    has_base: st.base.is_some(),
+                    lower: st.lower,
+                }
+            };
+            out.push(entry);
+        }
+        drop(retired);
+        out
+    }
+
+    /// Clean-shutdown flush: freezes and flushes any non-empty deltas into `.seg` files and
+    /// installs one manifest edit advancing `replay_from` to `close_ts`.
+    pub(crate) fn flush_all_for_close(
+        &self,
+        close_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<()> {
+        let captured = self.freeze_for_checkpoint(close_ts, true);
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let _io_guards: Vec<_> = captured.iter().map(|b| b.live.lock_io()).collect();
+        let mut staged = Vec::new();
+        let mut ops = Vec::new();
+        let mut any_file = false;
+        for b in &captured {
+            if b.frozen_up_to.is_empty() {
+                continue;
+            }
+            match b.stage_for_checkpoint(
+                close_ts,
+                false,
+                vfs,
+                manifest,
+                &self.cache(),
+                version_horizon,
+            ) {
+                Ok(s) => {
+                    if !s.flushed_frozen.is_empty() {
+                        any_file = true;
+                    }
+                    ops.extend(s.ops.iter().cloned());
+                    staged.push(s);
+                }
+                Err(e) => {
+                    for s in staged {
+                        s.abort_files(vfs);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if any_file && let Err(e) = vfs.sync_dir() {
+            for s in staged {
+                s.abort_files(vfs);
+            }
+            return Err(e);
+        }
+        let mut staged = staged;
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            match c.install_edit(&ManifestEdit::new(ops)) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(())
+                }
+                Err(e) => {
+                    let mut ids = Vec::new();
+                    for s in staged.drain(..) {
+                        for (_, seg_ref, reader) in s.flushed_frozen {
+                            drop(reader);
+                            ids.push((seg_ref.file.id, FileKind::IndexSegment));
+                        }
+                    }
+                    rizzdb_log::probe::code_probe(F::INSTALL_ERR_PROBE);
+                    c.retire_queue().retire_all(ids);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        };
+        installed?;
+        for s in staged {
+            s.commit_in_memory(self, close_ts);
+        }
+        drop(_io_guards);
+        Ok(())
+    }
+}
+
+impl<F: SegmentFamily> CapturedSegmentIndex<F> {
+    /// Writes any frozen deltas covering `<= checkpoint_ts` to `.seg` files and builds the
+    /// manifest edit ops (`Flush`, `RaiseReplayFrom`, or `Set`), without installing yet.
+    ///
+    /// **Precondition:** caller MUST hold `self.live.lock_io()` until after manifest install and
+    /// `commit_in_memory` complete.
+    pub(crate) fn stage_for_checkpoint(
+        &self,
+        checkpoint_ts: Timestamp,
+        _is_help: bool,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        cache: &Arc<dyn SegmentCache>,
+        version_horizon: Timestamp,
+    ) -> Result<StagedSegmentCheckpoint<F>> {
+        let (in_manifest, manifest_rf, manifest_has_base, manifest_has_deltas) = {
+            let (c, _rank) = lock_manifest(manifest);
+            match c.current().index_segments.get(&self.live.def.id) {
+                Some(e) => (true, e.replay_from, e.base.is_some(), !e.deltas.is_empty()),
+                None => (false, Timestamp::ZERO, false, false),
+            }
+        };
+        let (live_frozen, live_has_base, live_lower, dropped) = {
+            let st = engine_lock(&self.live.state);
+            (
+                st.frozen
+                    .iter()
+                    .filter(|f| F::delta_max_ts(f) <= checkpoint_ts)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                st.base.is_some(),
+                st.lower,
+                st.dropped,
+            )
+        };
+        if dropped {
+            return Ok(StagedSegmentCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen: Vec::new(),
+                ops: Vec::new(),
+            });
+        }
+
+        let mut ops = Vec::new();
+        let mut flushed_frozen = Vec::new();
+        let to_flush: Vec<Arc<F::Delta>> = live_frozen
+            .into_iter()
+            .filter(|f| {
+                let mts = F::delta_max_ts(f);
+                mts > manifest_rf && mts <= checkpoint_ts
+            })
+            .collect();
+
+        if to_flush.is_empty() {
+            if !in_manifest {
+                ops.push(EditOp::IndexSegments {
+                    index: self.live.def.id,
+                    edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
+                        index: self.live.def.id,
+                        table: self.live.def.table,
+                        family: F::FAMILY,
+                        replay_from: checkpoint_ts,
+                        base: None,
+                        deltas: Vec::new(),
+                    }),
+                });
+            } else if manifest_rf < checkpoint_ts {
+                ops.push(EditOp::IndexSegments {
+                    index: self.live.def.id,
+                    edit: IndexSegmentsEdit::RaiseReplayFrom {
+                        replay_from: checkpoint_ts,
+                    },
+                });
+            }
+            return Ok(StagedSegmentCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen,
+                ops,
+            });
+        }
+
+        let mut has_base = manifest_has_base || live_has_base || self.has_base;
+        let mut has_deltas = manifest_has_deltas;
+        let lower = live_lower.max(self.lower);
+        let last_idx = to_flush.len() - 1;
+
+        for (i, delta) in to_flush.into_iter().enumerate() {
+            let fid = alloc_segment_file_id(manifest)?;
+            let as_base = !has_base && !has_deltas && F::delta_can_flush_as_base(&delta);
+            let seg_ref = match F::flush_delta(
+                vfs,
+                fid,
+                &self.live.def,
+                &self.live.spec,
+                &delta,
+                as_base,
+                lower,
+                version_horizon,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    remove_seg_file(vfs, fid);
+                    for (_, sr, r) in flushed_frozen {
+                        drop(r);
+                        remove_seg_file(vfs, sr.file.id);
+                    }
+                    return Err(e);
+                }
+            };
+            let reader = match F::open_reader(
+                vfs,
+                &self.live.def,
+                &self.live.spec,
+                &seg_ref,
+                Arc::clone(cache),
+            ) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    remove_seg_file(vfs, fid);
+                    for (_, sr, r) in flushed_frozen {
+                        drop(r);
+                        remove_seg_file(vfs, sr.file.id);
+                    }
+                    return Err(e);
+                }
+            };
+            if seg_ref.is_base {
+                has_base = true;
+            } else {
+                has_deltas = true;
+            }
+            let rf = if i == last_idx {
+                checkpoint_ts.max(seg_ref.max_ts)
+            } else {
+                seg_ref.max_ts
+            };
+            ops.push(EditOp::IndexSegments {
+                index: self.live.def.id,
+                edit: IndexSegmentsEdit::Flush {
+                    table: self.live.def.table,
+                    family: F::FAMILY,
+                    segment: seg_ref,
+                    replay_from: rf,
+                },
+            });
+            flushed_frozen.push((delta, seg_ref, reader));
+        }
+
+        Ok(StagedSegmentCheckpoint {
+            live: Arc::clone(&self.live),
+            flushed_frozen,
+            ops,
+        })
+    }
+}
+
+impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
+    /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
+    pub(crate) fn commit_in_memory(self, store: &SegmentedIndexStore<F>, checkpoint_ts: Timestamp) {
+        for (_, _, reader) in &self.flushed_frozen {
+            store.track_reader(reader);
+        }
+        let old_snap = {
+            let mut st = engine_lock(&self.live.state);
+            if st.dropped {
+                return;
+            }
+            for (delta, seg_ref, reader) in self.flushed_frozen {
+                let seg_lower = F::reader_lower_ts(&reader);
+                if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
+                    st.frozen.remove(pos);
+                }
+                if seg_ref.is_base {
+                    st.base = Some(reader);
+                } else {
+                    st.deltas.push(reader);
+                }
+                st.lower = st.lower.max(seg_lower);
+            }
+            st.replay_from = st.replay_from.max(checkpoint_ts);
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            store.adjust_bytes(old_bytes, new_bytes);
+            self.live.publish_locked(&st)
+        };
+        drop(old_snap);
+    }
+
+    /// Cleans up newly written `.seg` files if the checkpoint manifest install failed.
+    pub(crate) fn abort_files(self, vfs: &dyn Vfs) {
+        for (_, seg_ref, reader) in self.flushed_frozen {
+            drop(reader);
+            let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
+        }
+    }
+}

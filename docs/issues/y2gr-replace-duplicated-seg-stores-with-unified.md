@@ -1,11 +1,13 @@
 ---
 id: ISS-y2gr
 title: "Replace duplicated .seg stores with unified SegmentedIndexStore and retryable lifecycle"
-status: planned
+status: done
 priority: P1
 milestone: MS-0045
 depends: [ISS-ra8m]
 created: 2026-12-23
+adrs: [ADR-0107]
+closed: 2026-12-23
 ---
 
 # ISS-y2gr — Replace duplicated .seg stores with unified SegmentedIndexStore and retryable lifecycle
@@ -41,3 +43,29 @@ object-safe `dyn DerivedIndexStore` (Tantivy `SegmentPlugin`/`SegmentManager` sp
   and `0` oracle gaps.
 - All 3 families pass `ENOSPC` crash/rebuild tests, Shuttle/fault build/close tests, and recovery /
   scrub tests.
+
+## Outcome
+
+Replaced the 3× copy-pasted `.seg` orchestration stores and recovery paths with a unified generic
+`SegmentedIndexStore<F: SegmentFamily>` + object-safe `dyn DerivedIndexStore` (`ADR-0107`):
+
+- Added `crates/rizzdb-txn/src/seg_store/{mod,lifecycle,build,recovery,shuttle_tests}.rs`
+  unifying tiered base-build spill compaction (`TempSegSpill`), `close.enter()` + chunk-boundary
+  close checks, retryable post-commit builds (`BuildState::{Live, ActiveScan, PendingRetry}`
+  releasing `SnapshotPin` and buffered deltas during backoff, spilling concurrent `> S` deltas
+  into staged temp `.seg` files, setting `st.dropped` before manifest removal), and unified
+  Step 5b `ENOSPC` fallback across all 3 families (both delta flushes and base-rebuild-on-reopen).
+- Rewrote `bitmap_segments.rs`, `json_bitmap.rs`, and `fts.rs` as lean `SegmentFamily` adapters
+  and collapsed `recovery.rs` from 3,232 → 1,236 LOC via `RecoveredSegMap<F>`.
+- Split `verify.rs` (1,811 LOC) into `verify/{mod,cross,offline}.rs`, fixed
+  `BitmapSnapshot::covers` (`self.lower <= read_ts`), and fixed `scrub_step` for dropped-column
+  tables.
+- Added 3-family `ENOSPC` crash/reopen/rebuild oracle tests (`tests/fast/seg_enospc.rs`) and
+  Shuttle concurrency tests (`seg_store/shuttle_tests.rs`), closing both `seg-orch` oracle gaps
+  in `tools/xtask/src/health.rs`.
+- `cargo xtask health --subsystem seg-orch`: `Det-Struct` `0.8 → 6.7` (`>= 6.5`), intra
+  duplication `46.0% → 14.9%` (`< 15%`), files `> 1.5k` `5 → 0`, oracle gaps `2 → 0`.
+- Fresh-agent concurrency/durability review found and resolved two edge cases
+  (`install_created_manifest` stale entry guard on `PendingRetry` empty rebuild, and `RepId`
+  cleanup on concurrent `DROP INDEX` during `PendingRetry` transition).
+

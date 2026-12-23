@@ -268,7 +268,8 @@ impl EngineInner {
     pub fn index_dirty_inserts(&self, i: IndexId) -> Option<u64> {
         let live = self.bitmap_segments.get(i)?;
         Some(
-            live.dirty_inserts
+            live.metrics
+                .dirty_inserts
                 .iter()
                 .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
                 .sum(),
@@ -280,7 +281,8 @@ impl EngineInner {
     pub fn index_dirty_inserts_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         let live = self.bitmap_segments.get(i)?;
         Some(
-            live.dirty_inserts
+            live.metrics
+                .dirty_inserts
                 .iter()
                 .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
                 .collect(),
@@ -292,7 +294,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn index_prunes_by_position(&self, i: IndexId) -> Option<Vec<[u64; 2]>> {
         let live = self.bitmap_segments.get(i)?;
-        Some(vec![[0, 0]; live.positions.len()])
+        Some(vec![[0, 0]; live.spec.len()])
     }
 
     /// **Measurement only:** [`Self::index_unchanged_skips`] per position.
@@ -300,7 +302,8 @@ impl EngineInner {
     pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         let live = self.bitmap_segments.get(i)?;
         Some(
-            live.unchanged_skips
+            live.metrics
+                .unchanged_skips
                 .iter()
                 .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
                 .collect(),
@@ -313,7 +316,8 @@ impl EngineInner {
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
         let live = self.bitmap_segments.get(i)?;
         Some(
-            live.unchanged_skips
+            live.metrics
+                .unchanged_skips
                 .iter()
                 .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
                 .sum(),
