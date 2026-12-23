@@ -75,6 +75,12 @@ fn uncorrelated_in(
     e: &mut TypedExpr,
     f: &mut dyn FnMut(&mut TypedExpr) -> Result<()>,
 ) -> Result<()> {
+    if let TypedExpr::InSubquery { expr, subquery, .. } = e
+        && subquery.outer_refs.is_empty()
+    {
+        uncorrelated_in(expr, f)?;
+        return f(e);
+    }
     if let Some(sub) = subquery_of(e) {
         if sub.outer_refs.is_empty() {
             return f(e);

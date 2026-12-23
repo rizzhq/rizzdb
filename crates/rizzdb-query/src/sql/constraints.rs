@@ -1,10 +1,317 @@
-//! SQL DML execution (`INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `RETURNING`, constraints; `ADR-0061`, `ADR-0062`).
+//! Table constraint DDL validation, DDL dependency guards, and compiled `DEFAULT`/`CHECK`/FK
+//! row validation helpers shared by SQL DDL, `COPY FROM STDIN`, and embedded Rust callers
+//! (`ADR-0056`).
+//!
+//! Runtime SQL DML execution and row-level foreign-key enforcement live in `rizzdb-exec`
+//! (`rizzdb_exec::check_row_foreign_keys`, `rizzdb_exec::fk_display_name`).
+
+use rizzdb_core::{
+    CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, IndexId, Result,
+    Row, TableConstraints, TableDef, TableId, Value,
+};
+use rizzdb_exec::{check_row_foreign_keys, fk_display_name};
+use rizzdb_sql::utility::ParsedForeignKey;
+use rizzdb_txn::Txn;
 
 use super::row_expr::{LazyRowBinder, RowClause, RowEval, RowExpr, RowScope};
 use super::*;
 
-fn check_finite_float(v: Value) -> Result<Value> {
-    Ok(v)
+fn sorted_cols(cols: &[ColumnId]) -> Vec<ColumnId> {
+    let mut out = cols.to_vec();
+    out.sort();
+    out
+}
+
+/// Validates and resolves all `FOREIGN KEY` clauses of a `CREATE TABLE` statement against the
+/// transaction's effective catalog (or the new table itself for self-referencing constraints).
+pub(super) fn resolve_create_table_fks(
+    ro: &Txn<'_>,
+    table_name: &str,
+    columns: &[ColumnDef],
+    pk_ids: &[ColumnId],
+    resolved_uniques: &[(String, Vec<ColumnId>)],
+    parsed_fks: &[ParsedForeignKey],
+) -> Result<Vec<ForeignKeyConstraint>> {
+    if parsed_fks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pk_sorted = sorted_cols(pk_ids);
+    let mut out = Vec::with_capacity(parsed_fks.len());
+
+    for pfk in parsed_fks {
+        if pfk.columns.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "FOREIGN KEY must reference at least one child column".to_owned(),
+            });
+        }
+        let mut child_cols = Vec::with_capacity(pfk.columns.len());
+        for col_name in &pfk.columns {
+            let pos = columns
+                .iter()
+                .position(|c| c.name == *col_name)
+                .ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
+            let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+                message: format!("table {table_name:?} has too many columns"),
+            })?);
+            if child_cols.contains(&cid) {
+                return Err(Error::InvalidQuery {
+                    message: format!("column {col_name:?} specified more than once in FOREIGN KEY"),
+                });
+            }
+            child_cols.push(cid);
+        }
+
+        let (tbl_sch, _) = rizzdb_core::split_schema_name(table_name);
+        let parent_canonical_if_same_schema = if pfk.parent_table.contains('.') {
+            let (ps, pb) = rizzdb_core::split_schema_name(&pfk.parent_table);
+            rizzdb_core::make_schema_key(ps, pb)
+        } else {
+            rizzdb_core::make_schema_key(tbl_sch, &pfk.parent_table)
+        };
+        let is_self_ref = pfk.parent_table.eq_ignore_ascii_case(table_name)
+            || parent_canonical_if_same_schema.eq_ignore_ascii_case(table_name);
+        let (parent_table, parent_cols, parent_types) = if is_self_ref {
+            let pcols = match &pfk.parent_columns {
+                None => {
+                    if pk_ids.is_empty() {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "there is no primary key for referenced table {table_name:?}"
+                            ),
+                        });
+                    }
+                    pk_ids.to_vec()
+                }
+                Some(names) => {
+                    if names.is_empty() {
+                        return Err(Error::InvalidQuery {
+                            message: "FOREIGN KEY REFERENCES column list cannot be empty"
+                                .to_owned(),
+                        });
+                    }
+                    let mut ids = Vec::with_capacity(names.len());
+                    for pname in names {
+                        let pos =
+                            columns
+                                .iter()
+                                .position(|c| c.name == *pname)
+                                .ok_or_else(|| Error::UnknownColumnName {
+                                    name: pname.clone(),
+                                })?;
+                        let cid = ColumnId::new(u16::try_from(pos).map_err(|_| {
+                            Error::InvalidSchema {
+                                message: format!("table {table_name:?} has too many columns"),
+                            }
+                        })?);
+                        if ids.contains(&cid) {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "referenced column {pname:?} specified more than once in FOREIGN KEY"
+                                ),
+                            });
+                        }
+                        ids.push(cid);
+                    }
+                    ids
+                }
+            };
+            let p_sorted = sorted_cols(&pcols);
+            let matches_unique = (!pk_sorted.is_empty() && p_sorted == pk_sorted)
+                || resolved_uniques
+                    .iter()
+                    .any(|(_, ucols)| sorted_cols(ucols) == p_sorted);
+            if !matches_unique {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "there is no unique constraint matching given keys for referenced table {:?}",
+                        table_name
+                    ),
+                });
+            }
+            let ptypes = pcols
+                .iter()
+                .map(|cid| columns[cid.index()].data_type)
+                .collect::<Vec<_>>();
+            (ForeignKeyConstraint::SELF_TABLE_SENTINEL, pcols, ptypes)
+        } else {
+            let parent_tid = super::ddl::resolve_table(ro, &pfk.parent_table)?;
+            let parent_def = ro.table_def(parent_tid)?;
+            let pcols = match &pfk.parent_columns {
+                None => {
+                    if !parent_def.has_primary_key() {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "there is no primary key for referenced table {:?}",
+                                parent_def.name
+                            ),
+                        });
+                    }
+                    parent_def.primary_key.clone()
+                }
+                Some(names) => {
+                    if names.is_empty() {
+                        return Err(Error::InvalidQuery {
+                            message: "FOREIGN KEY REFERENCES column list cannot be empty"
+                                .to_owned(),
+                        });
+                    }
+                    let mut ids = Vec::with_capacity(names.len());
+                    for pname in names {
+                        let cid = live_col_ci(&parent_def, pname).ok_or_else(|| {
+                            Error::UnknownColumnName {
+                                name: pname.clone(),
+                            }
+                        })?;
+                        if ids.contains(&cid) {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "referenced column {pname:?} specified more than once in FOREIGN KEY"
+                                ),
+                            });
+                        }
+                        ids.push(cid);
+                    }
+                    ids
+                }
+            };
+            let p_sorted = sorted_cols(&pcols);
+            let parent_pk_sorted = sorted_cols(&parent_def.primary_key);
+            let matches_unique = (!parent_pk_sorted.is_empty() && p_sorted == parent_pk_sorted)
+                || ro
+                    .ready_unique_indexes_of(parent_tid)
+                    .iter()
+                    .any(|ix| sorted_cols(&ix.columns()) == p_sorted);
+            if !matches_unique {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "there is no unique constraint matching given keys for referenced table {:?}",
+                        parent_def.name
+                    ),
+                });
+            }
+            let ptypes = pcols
+                .iter()
+                .map(|cid| parent_def.columns[cid.index()].data_type)
+                .collect::<Vec<_>>();
+            (parent_tid, pcols, ptypes)
+        };
+
+        if child_cols.len() != parent_cols.len() {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "FOREIGN KEY column count ({}) does not match referenced column count ({})",
+                    child_cols.len(),
+                    parent_cols.len()
+                ),
+            });
+        }
+        for (&ccid, &ptype) in child_cols.iter().zip(&parent_types) {
+            let ctype = columns[ccid.index()].data_type;
+            if ctype != ptype && !(ctype.is_integer() && ptype.is_integer()) {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "FOREIGN KEY column {:?} type {:?} does not match referenced column type {:?}",
+                        columns[ccid.index()].name,
+                        ctype,
+                        ptype
+                    ),
+                });
+            }
+        }
+
+        out.push(ForeignKeyConstraint {
+            name: pfk.name.clone(),
+            columns: child_cols,
+            parent_table,
+            parent_columns: parent_cols,
+            on_delete: pfk.on_delete,
+            on_update: pfk.on_update,
+        });
+    }
+    Ok(out)
+}
+
+/// Rejects `ALTER TABLE ... DROP COLUMN` when any live foreign key (own or external) depends on
+/// `(table_id, cid)`.
+pub(super) fn check_drop_column_fks(
+    txn: &Txn<'_>,
+    table_id: TableId,
+    def: &TableDef,
+    cid: ColumnId,
+) -> Result<()> {
+    for fk in &def.constraints.foreign_keys {
+        if fk.columns.contains(&cid)
+            || (fk.parent_table == table_id && fk.parent_columns.contains(&cid))
+        {
+            return Err(Error::ForeignKeyViolation {
+                table: def.name.clone(),
+                constraint: fk_display_name(def, fk),
+            });
+        }
+    }
+    for other in txn.live_tables() {
+        if other.id == table_id {
+            continue;
+        }
+        for fk in &other.constraints.foreign_keys {
+            if fk.parent_table == table_id && fk.parent_columns.contains(&cid) {
+                return Err(Error::ForeignKeyViolation {
+                    table: other.name.clone(),
+                    constraint: fk_display_name(&other, fk),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects `DROP INDEX` when the dropped unique index is the sole unique backing for a live
+/// foreign key.
+pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()> {
+    let tables = txn.live_tables();
+    let mut found = None;
+    for t in &tables {
+        for ix in txn.indexes_of(t.id) {
+            if ix.id == idx_id {
+                found = Some((t.clone(), ix));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((parent_def, idx)) = found else {
+        return Ok(());
+    };
+    if !idx.is_unique() {
+        return Ok(());
+    }
+    let target_sorted = sorted_cols(&idx.columns());
+    if parent_def.has_primary_key() && sorted_cols(&parent_def.primary_key) == target_sorted {
+        return Ok(());
+    }
+    let other_unique_exists = txn
+        .ready_unique_indexes_of(parent_def.id)
+        .iter()
+        .any(|other| other.id != idx_id && sorted_cols(&other.columns()) == target_sorted);
+    if other_unique_exists {
+        return Ok(());
+    }
+    for t in &tables {
+        for fk in &t.constraints.foreign_keys {
+            if fk.parent_table == parent_def.id && sorted_cols(&fk.parent_columns) == target_sorted
+            {
+                return Err(Error::ForeignKeyViolation {
+                    table: t.name.clone(),
+                    constraint: fk_display_name(t, fk),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 const DEFAULT_CLAUSE: RowClause<'static> = RowClause {
@@ -123,7 +430,7 @@ impl CompiledTableConstraints {
                     Some(cf) => expr.eval_constant_with_catalog(res, cf)?,
                     None => expr.eval_constant(res)?,
                 };
-                check_finite_float(raw)?.coerce_for_assignment(dt)?
+                raw.coerce_for_assignment(dt)?
             };
             if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
                 return bound.enforce_assignment(raw_val);
@@ -266,7 +573,7 @@ impl InsertFkValidator {
         pool: Option<&std::sync::Arc<crate::QueryMemoryPool>>,
     ) -> Result<rizzdb_core::RowId> {
         if self.has_fks && !self.has_self_ref_fk {
-            fk::check_row_foreign_keys(txn, def, &row)?;
+            check_row_foreign_keys(txn, def, &row)?;
         }
         let rid = txn.insert(table_id, row)?;
         if self.has_self_ref_fk {
@@ -293,7 +600,7 @@ impl InsertFkValidator {
         for rid in self.deferred_row_ids {
             statement.check_cancel()?;
             if let Some(row) = txn.get(table_id, rid)? {
-                fk::check_row_foreign_keys(txn, def, &row)?;
+                check_row_foreign_keys(txn, def, &row)?;
             }
         }
         Ok(())
@@ -388,7 +695,8 @@ pub(super) fn build_table_constraints(
                         ),
                     });
                 }
-                check_finite_float(bound.eval_constant(&statement)?)?
+                bound
+                    .eval_constant(&statement)?
                     .coerce_for_assignment(col.data_type)?
             };
             if sample != Value::Null && !col.data_type.admits(&sample) {

@@ -62,6 +62,11 @@ pub trait Reader {
             Err(e) => Err(e),
         }
     }
+    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
+    /// `(schema, bare_name)` pair if it names a live sequence.
+    fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
     /// All live (not dropped) user views in the snapshot, ordered by lowercased name.
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Vec::new()
@@ -1425,6 +1430,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
 
     fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
         self.0.resolve_relation(name)
+    }
+
+    fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
+        self.0.resolve_sequence(name)
     }
 }
 

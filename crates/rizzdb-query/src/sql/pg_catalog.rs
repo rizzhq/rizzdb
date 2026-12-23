@@ -10,7 +10,7 @@ use rizzdb_core::{
 
 use crate::reader::{Batches, Reader};
 
-use super::fk::fk_display_name;
+use rizzdb_exec::fk_display_name;
 
 /// Reserved `TableId` range for virtual catalog views (below `VirtualReader`'s `u32::MAX`
 /// downward CTE/subquery allocation so IDs never collide; ADR-0057).
@@ -2555,6 +2555,44 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         Err(rizzdb_core::Error::UnknownTableName {
             name: name.to_owned(),
         })
+    }
+
+    fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
+        let txn = self.inner.as_txn()?;
+        let shared = self.inner.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        if name.contains('.') {
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence {
+                name: seq_name,
+                schema,
+            }) = txn.resolve_catalog_object(name, &[])
+            {
+                let (_, bare) = rizzdb_core::split_schema_name(&seq_name);
+                return Some((schema, bare.to_owned()));
+            }
+            return None;
+        }
+        for entry in &search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if !self.inner.schema_exists(sch) {
+                continue;
+            }
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence {
+                name: seq_name,
+                schema,
+            }) = txn.resolve_catalog_object_in_schema(sch, name)
+            {
+                let (_, bare) = rizzdb_core::split_schema_name(&seq_name);
+                return Some((schema, bare.to_owned()));
+            }
+        }
+        None
     }
 
     fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {

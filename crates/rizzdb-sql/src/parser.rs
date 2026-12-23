@@ -1116,17 +1116,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parses `[schema.]table`, normalizing `public.<table>` to `<table>` while preserving the
-    /// exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
+    /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
+    /// and the exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
     fn parse_table_name(&mut self) -> Result<String> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
             let second = self.parse_ident()?;
-            if first == "public" {
-                Ok(second)
-            } else {
-                Ok(format!("{first}.{second}"))
-            }
+            Ok(format!("{first}.{second}"))
         } else {
             Ok(first)
         }

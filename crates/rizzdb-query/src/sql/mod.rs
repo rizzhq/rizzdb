@@ -4,25 +4,23 @@
 
 #[cfg(feature = "testing")]
 mod agreement;
+mod constraints;
 mod ddl;
-mod dml;
 mod expr_eval;
 mod routed;
 mod write_template;
 
+pub use constraints::{CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator};
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
-pub use dml::{CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator};
 mod catalog_funcs;
 mod catalog_storage;
-mod fk;
 mod pg_catalog;
 mod row_expr;
 
 use std::collections::{BTreeMap, HashMap};
 
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Result, Row,
-    TableConstraints, TableDef, TableDefInput, Value,
+    CheckConstraint, ColumnId, DataType, Error, Result, TableDef, TableDefInput, Value,
 };
 pub(crate) use rizzdb_sql::describe;
 use rizzdb_txn::{Engine, Txn};
@@ -30,7 +28,7 @@ use rizzdb_txn::{Engine, Txn};
 use crate::ResultSet;
 use crate::reader::{Reader, ReaderCatalog};
 
-pub use fk::check_row_foreign_keys;
+pub use rizzdb_exec::check_row_foreign_keys;
 use rizzdb_sql::utility::Utility;
 pub use rizzdb_sql::{Parsed, PreparedDescription, StatementKind, parse};
 

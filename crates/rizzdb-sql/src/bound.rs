@@ -460,7 +460,37 @@ pub fn bind_view_definition(
     let mut bound = crate::TypeCoercer::coerce_select(bound);
     finalize_select(&mut bound);
     check_final_types(&bound)?;
-    let (deps, raw_expansions) = binder.take_view_capture();
+    let (deps, mut raw_expansions) = binder.take_view_capture();
+    // Qualify unqualified sequence-name string literals in `nextval('seq')` / `currval('seq')` /
+    // `setval('seq', ...)` (including `'seq'::regclass`) at bind time so later `search_path`
+    // changes cannot redirect view evaluation to a different schema.
+    if let Ok(tokens) = crate::lexer::tokenize_spanned(sql) {
+        for win in tokens.windows(3) {
+            let (crate::lexer::Token::Ident(fn_name), _, _) = &win[0] else {
+                continue;
+            };
+            if !(fn_name.eq_ignore_ascii_case("nextval")
+                || fn_name.eq_ignore_ascii_case("currval")
+                || fn_name.eq_ignore_ascii_case("setval"))
+            {
+                continue;
+            }
+            if !matches!(win[1].0, crate::lexer::Token::LParen) {
+                continue;
+            }
+            if let (crate::lexer::Token::Str(seq_raw), start, end) = &win[2]
+                && !seq_raw.contains('.')
+                && let Some((schema, bare)) = catalog.resolve_sequence(seq_raw)
+            {
+                let qualified = format!(
+                    "'{}.{}'",
+                    schema.replace('\'', "''"),
+                    bare.replace('\'', "''")
+                );
+                raw_expansions.push((*start, *end, qualified));
+            }
+        }
+    }
     // Deduplicate identical spans (e.g., recursive CTE re-binding after widening), keeping last.
     let mut expansions: Vec<(usize, usize, String)> = Vec::new();
     for (start, end, text) in raw_expansions {

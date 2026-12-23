@@ -18,7 +18,7 @@ const MAX_CASCADE_DEPTH: usize = 64;
 
 /// The constraint name a violation reports: its own, else PostgreSQL's
 /// `{table}_{col1}_{col2}_fkey`.
-fn display_name(def: &TableDef, fk: &ForeignKeyConstraint) -> String {
+pub fn display_name(def: &TableDef, fk: &ForeignKeyConstraint) -> String {
     if let Some(name) = &fk.name {
         return name.clone();
     }
@@ -99,7 +99,7 @@ fn parent_key_exists(
 }
 
 /// Checks the outgoing foreign keys of `row` of `def`.
-pub(crate) fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
+pub fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
     for fk in &def.constraints.foreign_keys {
         let Some(vals) = tuple(def, row, &fk.columns) else {
             continue;
