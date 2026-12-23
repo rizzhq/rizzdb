@@ -1295,6 +1295,11 @@ impl TypedExpr {
                 Some(elem) => ExprType::Known(elem),
                 None => ExprType::Known(DataType::Text),
             },
+            "GENERATE_SERIES" => {
+                let arg_types: Vec<Option<DataType>> =
+                    args.iter().map(Self::describe_data_type).collect();
+                ExprType::Known(DataType::generate_series_type(&arg_types))
+            }
             "GENERATE_SUBSCRIPTS"
             | "ARRAY_LENGTH"
             | "ARRAY_LOWER"

@@ -366,6 +366,27 @@ impl Aggregate {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        const VOLATILE_FUNCS: &[&str] = &[
+            "NEXTVAL",
+            "SETVAL",
+            "CURRVAL",
+            "LASTVAL",
+            "RANDOM",
+            "GEN_RANDOM_UUID",
+        ];
+        let volatile = self.input.calls(VOLATILE_FUNCS);
+        let can_spill = storage.create_spill_file().is_some();
+        if volatile {
+            // Volatile inputs (e.g. `nextval()`) must be scanned exactly once: never risk a
+            // kernel `Overflow` or `Spill` retry that would re-evaluate input expressions.
+            if can_spill && env.rc.metered() {
+                return self.fold_spilled(env, storage);
+            }
+            return match self.fold_rows(env, storage, false)? {
+                RowsOutcome::Done(iter) => Ok(iter),
+                RowsOutcome::Spill => unreachable!("can_spill is false for non-spilling fold_rows"),
+            };
+        }
         if let Some((t, ends)) = self.extremes(&env, storage)? {
             let row = self.read_extremes(t, &ends, env, storage)?;
             return Ok(Box::new(std::iter::once(Ok(row))));
@@ -383,7 +404,6 @@ impl Aggregate {
             }
             return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
         }
-        let can_spill = storage.create_spill_file().is_some();
         if let Some(q) = &self.kernel {
             match self.fold_kernel(q, env, storage, can_spill)? {
                 KernelOutcome::Done(batches, held) => {

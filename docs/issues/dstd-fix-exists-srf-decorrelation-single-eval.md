@@ -1,11 +1,12 @@
 ---
 id: ISS-dstd
 title: "Fix EXISTS+SRF decorrelation, single-eval volatile aggregate spill, typed ARRAY_POSITION, and metered sorted FOR UPDATE"
-status: planned
+status: done
 priority: P0
 milestone: MS-0044
 depends: []
 created: 2026-12-23
+closed: 2026-12-23
 ---
 
 # ISS-dstd — Fix EXISTS+SRF decorrelation, single-eval volatile aggregate spill, typed ARRAY_POSITION, and metered sorted FOR UPDATE
@@ -40,3 +41,29 @@ CockroachDB (`refs/cockroach/pkg/sql/opt/norm/rules/scalar.opt`, `decorrelate.op
    `UNNEST`/`GENERATE_SERIES`, a forced-spill `nextval()` / `currval()` delta oracle for
    aggregates, typed `ARRAY_POSITION` PG19 tests, and a `QueryMemoryPool` cap test for sorted
    `SELECT ... FOR UPDATE`.
+
+## Outcome
+
+- **Correlated `EXISTS` / `NOT EXISTS` + target-list SRFs (`crates/rizzdb-exec/src/decorrelate.rs`,
+  `crates/rizzdb-sql/src/{decorrelate,ir}.rs`):** Guarded both the executor `semi_join` decorrelator
+  (`project_set::has_srfs(sub)`) and the binder filter decorrelator (`contains_srf`) so subqueries
+  containing target-list set-returning functions (`UNNEST`, `GENERATE_SERIES`,
+  `GENERATE_SUBSCRIPTS`) are never decorrelated into a semi-join that drops the SRF. Also wired
+  target-list `GENERATE_SERIES` type inference via `DataType::generate_series_type` in `ir.rs`.
+- **Single-pass volatile `Aggregate::fold` (`crates/rizzdb-exec/src/aggregate.rs`):** Detected
+  volatile function calls (`NEXTVAL`, `SETVAL`, `CURRVAL`, `LASTVAL`, `RANDOM`, `GEN_RANDOM_UUID`)
+  on `self.input` and routed directly to single-pass `fold_spilled` (when metered and spillable) or
+  non-spilling `fold_rows`, eliminating double evaluation on kernel `Overflow` or `Spill` retries.
+- **Typed `ARRAY_POSITION` & checked bounds (`crates/rizzdb-exec/src/{expr,funcs}.rs`):** Passed
+  the array's element `DataType` from `expr.rs` into `eval_array_position`, comparing elements via
+  `DataType::parse_array_element` + `safe_sql_cmp` (fixing `TIMESTAMPTZ[]`, mixed-scale `NUMERIC[]`,
+  and cross-numeric lookups) and using `s.checked_sub(lb)` so extreme start bounds never overflow.
+- **Metered sorted `SELECT ... FOR UPDATE/SHARE` (`crates/rizzdb-exec/src/select.rs`):** Charged
+  materialized output rows in the sorted `run_locking` branch against `QueryMemoryPool` via
+  `Reservation` and retained the reservation in `HeldLockingBatches` until emitted batches are
+  consumed (for both sorted and unsorted locking branches).
+- **Verification:** Added `volatile_aggregate_spill_and_overflow_evaluate_nextval_once` and
+  `sorted_select_for_update_enforces_query_memory_pool_and_exists_srf_norec_and_array_pos`
+  (`rizzdb-query::fast`), plus live PostgreSQL 19 regressions in `tests/pg_regress/{subselect,arrays}.sql`.
+  Verified with full `scripts/check-closeout.py --pre-push`.
+

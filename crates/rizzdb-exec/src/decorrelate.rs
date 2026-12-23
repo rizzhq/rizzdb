@@ -137,6 +137,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         || sub.limit_expr.is_some()
         || sub.offset_expr.is_some()
         || crate::aggregate::aggregates(sub)
+        || crate::project_set::has_srfs(sub)
         || sub
             .joins
             .iter()

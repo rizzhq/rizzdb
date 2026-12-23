@@ -100,4 +100,12 @@ SELECT s FROM generate_subscripts(ARRAY[100, 200, 300], 1) AS g(s) ORDER BY s;
 SELECT '{0.12345678901234567890,-99999999999999999999.123456789012,NULL}'::numeric[];
 SELECT ('{0.12345678901234567890,1.5}'::numeric[])[1]::text;
 
+-- Typed ARRAY_POSITION: TIMESTAMPTZ[], mixed-scale NUMERIC[], cross-numeric, extreme bounds
+SELECT array_position(ARRAY['2025-06-15 10:00:00+00'::timestamptz, '2025-06-16 00:00:00+00'::timestamptz], '2025-06-15 12:00:00+02'::timestamptz);
+SELECT array_position(ARRAY[1.0, 2.50]::numeric[], 1.00::numeric);
+SELECT array_position(ARRAY[1.0, 2.50]::numeric[], 2.5);
+SELECT array_position(ARRAY[10, 20, 30], 10, 2147483647);
+SELECT array_position(ARRAY[10, 20, 30], 10, -2147483648);
+SELECT array_position('[-5:-4]={10,20}'::int4[], 20, 2147483647);
+
 DROP TABLE pg_arr_tbl;
