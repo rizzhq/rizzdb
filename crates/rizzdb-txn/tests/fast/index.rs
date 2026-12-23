@@ -653,7 +653,13 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
         })
         .unwrap();
     let (_, _) = e
-        .create_ordered_index("idx_items_cat", tid, vec![ColumnId::new(1)], false)
+        .create_ordered_index_ready(
+            "idx_items_cat",
+            tid,
+            vec![ColumnId::new(1)],
+            false,
+            std::time::Duration::from_secs(30),
+        )
         .unwrap();
     let _ = e
         .create_fulltext_index("idx_items_fts", tid, vec![ColumnId::new(2)])

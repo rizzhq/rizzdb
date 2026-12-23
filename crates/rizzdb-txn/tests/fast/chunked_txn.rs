@@ -458,7 +458,13 @@ fn chunked_commit_into_table_with_unflushed_older_commits_row_and_column() {
         let (tid, _) = e.create_table(kv_table("docs")).unwrap();
         // Add a secondary ordered index and a bitmap index to exercise all trees + derived deltas.
         let _ = e
-            .create_ordered_index("idx_val", tid, vec![ColumnId::new(1)], false)
+            .create_ordered_index_ready(
+                "idx_val",
+                tid,
+                vec![ColumnId::new(1)],
+                false,
+                std::time::Duration::from_secs(30),
+            )
             .unwrap();
         let _ = e.create_index("bm_val", tid, ColumnId::new(1)).unwrap();
         e.checkpoint().unwrap();
