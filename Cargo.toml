@@ -99,6 +99,10 @@ debug = false
 opt-level = 2
 debug = false
 
+[profile.dev.package.syn]
+opt-level = 2
+debug = false
+
 # Optimize the workspace lint runner once so `cargo xtask check-disallowed` stays ~1-3 s.
 [profile.dev.package.xtask]
 opt-level = 2
