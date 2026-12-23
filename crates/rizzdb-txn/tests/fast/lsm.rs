@@ -1051,3 +1051,53 @@ fn lsm_holds_are_recorded() {
     assert!(lsm.count > 0);
     assert!(lsm.max_work <= 1_024);
 }
+
+/// Fast push-CI smoke for direct-L0 chunked publish followed by L0->L1 and intra-L0 merge
+/// compactions (`ADR-0081`), catching compaction-assumption breaks before `nightly.yml`.
+#[test]
+fn direct_l0_and_intra_l0_compaction_smoke() {
+    let vfs = SimVfs::new(34);
+    let mut cfg = config(RowStorage::Lsm, 1 << 20);
+    cfg.lsm.l0_trigger = 3;
+    cfg.lsm.level_base_bytes = 1 << 30;
+    cfg.write_set_spill_bytes = 2_048;
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    insert(&e, t, 0..600);
+    if e.lsm_freeze(t).unwrap() {
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    assert!(e.lsm_status(t).unwrap().row_runs[0] >= 1);
+    assert!(e.lsm_compact(t).unwrap(), "compact L0 into level 1");
+    for round in 0..3i64 {
+        let mut tx = e.begin();
+        for k in round * 10..round * 10 + 6 {
+            let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+            tx.update(
+                t,
+                id,
+                Row::new(vec![
+                    Value::Int64(k),
+                    Value::text(&format!("v{}", round + 1)),
+                ]),
+            )
+            .unwrap();
+        }
+        for k in round * 10 + 6..round * 10 + 9 {
+            let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+            tx.delete(t, id).unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 3);
+    assert!(e.lsm_compact(t).unwrap(), "intra-L0 merge");
+    assert_eq!(e.lsm_stats().compactions_by_kind[4], 1);
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 1);
+    let expected = keys_of(&e, t);
+    e.close().unwrap();
+    let reopened = Engine::open(shared(&vfs), cfg).unwrap();
+    assert_eq!(keys_of(&reopened, t), expected);
+}

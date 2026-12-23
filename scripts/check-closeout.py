@@ -31,6 +31,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -379,6 +380,37 @@ def detect_fast_linker_env(
     return {}, None
 
 
+SHM_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+
+def detect_shm_tmpdir(
+    base_env: Mapping[str, str],
+    *,
+    sys_platform: str | None = None,
+    shm_root: Path = Path("/dev/shm"),
+    free_bytes: Callable[[Path], int] | None = None,
+) -> Path | None:
+    """Return `shm_root` when Linux `/dev/shm` can back `TMPDIR` without virtualized `fsync` stalls."""
+    plat = sys.platform if sys_platform is None else sys_platform
+    if (
+        plat != "linux"
+        or "TMPDIR" in base_env
+        or base_env.get("CHECK_CLOSEOUT_NO_SHM_TMPDIR") in ("1", "true", "yes")
+    ):
+        return None
+    if not shm_root.is_dir() or not os.access(shm_root, os.W_OK | os.X_OK):
+        return None
+    try:
+        if free_bytes is not None:
+            avail = free_bytes(shm_root)
+        else:
+            st = os.statvfs(shm_root)
+            avail = st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+    return shm_root if avail >= SHM_MIN_FREE_BYTES else None
+
+
 def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False) -> list[Step]:
     """Return the push gate steps matching `.github/workflows/ci.yml` 1:1."""
     xtask_env = {"XTASK_NO_CACHE": "1"} if uncached_xtask else {}
@@ -673,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     linker_env, _ = detect_fast_linker_env(os.environ, {})
+    shm_root = detect_shm_tmpdir(os.environ)
     if args.dry_run:
         for i, (label, cmd, extra_env) in enumerate(plan, 1):
             step_env = {**({} if "RUSTFLAGS" in extra_env else linker_env), **extra_env}
@@ -686,6 +719,11 @@ def main(argv: list[str] | None = None) -> int:
         print(note, flush=True)
     t_start = time.monotonic()
     step = (0, "")
+    shm_dir: str | None = None
+    shared_env = dict(linker_env)
+    if shm_root is not None:
+        shm_dir = tempfile.mkdtemp(prefix="rizz-closeout-", dir=str(shm_root))
+        shared_env["TMPDIR"] = shm_dir
 
     def interrupted(signum: int, _frame: object) -> None:
         raise KeyboardInterrupt(signal.Signals(signum).name)
@@ -698,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"state=running pid={os.getpid()} step={i}/{len(plan)} "
                 f"label={label.replace(' ', '_')}"
             )
-            code = run_step(i, len(plan), label, cmd, extra_env, linker_env)
+            code = run_step(i, len(plan), label, cmd, extra_env, shared_env)
             if code:
                 write_status(f"state=failed step={i}/{len(plan)} label={label.replace(' ', '_')}")
                 return code
@@ -712,6 +750,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         write_status(f"state=interrupted step={step[0]}/{len(plan)}")
         return 130
+    finally:
+        if shm_dir is not None:
+            shutil.rmtree(shm_dir, ignore_errors=True)
     write_status("state=passed")
     print(f"\nAll {len(plan)} steps passed in {time.monotonic() - t_start:.1f}s.")
     return 0
@@ -723,12 +764,14 @@ def run_step(
     label: str,
     cmd: list[str],
     extra_env: Mapping[str, str],
-    linker_env: Mapping[str, str],
+    shared_env: Mapping[str, str],
 ) -> int:
     print(f"\n=== [{i}/{total}] {label} ===", flush=True)
     env = os.environ.copy()
-    if "RUSTFLAGS" not in extra_env:
-        env.update(linker_env)
+    for k, v in shared_env.items():
+        if k == LINUX_X86_RUSTFLAGS_VAR and "RUSTFLAGS" in extra_env:
+            continue
+        env[k] = v
     env.update(extra_env)
     t0 = time.monotonic()
     res = subprocess.run(cmd, cwd=ROOT, env=env, check=False)

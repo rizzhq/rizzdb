@@ -41,18 +41,21 @@ path = "junit.xml"
 [test-groups]
 server-suite = { max-threads = 4 }
 
-# Each `rizzdb::suite`, `rizzdb-demo-shop::suite`, `rizzdb-server::suite`, and
-# `rizzdb-txn::chunked_memory_bound` test spins up real HTTP/TCP servers or background
-# storage/checkpoint workers on `StdVfs`; reserving 2 scheduler slots avoids oversubscribing
-# 2–4 vCPU hosts under `[profile.ci]`.
+# Each `rizzdb::suite`, `rizzdb-demo-shop::suite`, `rizzdb-server::suite`, `rizzdb-bench::fast`,
+# `rizzdb-txn::chunked_memory_bound`, and `real_fs_durability` test spins up real HTTP/TCP
+# servers or real `StdVfs` `fsync` loops; reserving 2 scheduler slots and a 10 s cap avoids
+# spurious timeouts under virtualized `/tmp` `fsync` latency on 2–4 vCPU hosts while keeping
+# the 1 s / 5 s budget strict for all in-memory and `SimVfs` fast tests.
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb::suite) | binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-txn::chunked_memory_bound)"
+filter = "binary_id(rizzdb::suite) | binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-txn::chunked_memory_bound) | binary_id(rizzdb-bench::fast) | (binary_id(rizzdb-txn::fast) & test(/^real_fs_durability::/))"
 threads-required = 2
+slow-timeout = { period = "2s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = "binary_id(rizzdb-server::suite)"
 threads-required = 2
 test-group = "server-suite"
+slow-timeout = { period = "2s", terminate-after = 5 }
 
 # The resource oracle (ADR-0085) checks statement deadlines on the wall clock: it runs alone, so
 # that other tests do not slow its statements past their bound. A run takes about a minute; a

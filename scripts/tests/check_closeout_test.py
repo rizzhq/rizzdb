@@ -22,7 +22,7 @@ SPEC.loader.exec_module(mod)
 class CheckCloseoutTests(unittest.TestCase):
     def test_script_stays_minimal(self) -> None:
         line_count = len(SCRIPT.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(line_count, 760, f"check-closeout.py grew to {line_count} lines")
+        self.assertLessEqual(line_count, 800, f"check-closeout.py grew to {line_count} lines")
 
     def test_a_run_that_stopped_mid_step_is_noted(self) -> None:
         import tempfile
@@ -266,6 +266,53 @@ class CheckCloseoutTests(unittest.TestCase):
             mod.detect_fast_linker_env({}, {}, sys_platform="darwin", machine="arm64"),
             ({}, None),
         )
+
+    def test_detect_shm_tmpdir(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(
+                mod.detect_shm_tmpdir(
+                    {},
+                    sys_platform="linux",
+                    shm_root=root,
+                    free_bytes=lambda _: mod.SHM_MIN_FREE_BYTES,
+                ),
+                root,
+            )
+            self.assertIsNone(
+                mod.detect_shm_tmpdir(
+                    {},
+                    sys_platform="linux",
+                    shm_root=root,
+                    free_bytes=lambda _: mod.SHM_MIN_FREE_BYTES - 1,
+                )
+            )
+            self.assertIsNone(
+                mod.detect_shm_tmpdir(
+                    {"TMPDIR": "/custom"},
+                    sys_platform="linux",
+                    shm_root=root,
+                    free_bytes=lambda _: mod.SHM_MIN_FREE_BYTES * 2,
+                )
+            )
+            self.assertIsNone(
+                mod.detect_shm_tmpdir(
+                    {"CHECK_CLOSEOUT_NO_SHM_TMPDIR": "1"},
+                    sys_platform="linux",
+                    shm_root=root,
+                    free_bytes=lambda _: mod.SHM_MIN_FREE_BYTES * 2,
+                )
+            )
+            self.assertIsNone(
+                mod.detect_shm_tmpdir(
+                    {},
+                    sys_platform="darwin",
+                    shm_root=root,
+                    free_bytes=lambda _: mod.SHM_MIN_FREE_BYTES * 2,
+                )
+            )
 
     def test_dry_run_exits_zero(self) -> None:
         out = io.StringIO()
