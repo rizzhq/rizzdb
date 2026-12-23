@@ -686,61 +686,15 @@ struct ResolvedCopyTarget {
     statement: Arc<rizzdb_query::Statement>,
 }
 
-enum CopyRelation {
-    Table(TableId),
-    View,
-    Sequence,
-}
-
-fn resolve_copy_relation_in_schema(txn: &rizzdb_txn::Txn<'_>, key: &str) -> Option<CopyRelation> {
-    if let Ok(tid) = txn.table(key) {
-        return Some(CopyRelation::Table(tid));
-    }
-    if txn.view(key).is_some() {
-        return Some(CopyRelation::View);
-    }
-    if txn.sequence_def(key).is_some() {
-        return Some(CopyRelation::Sequence);
-    }
-    None
-}
-
-fn resolve_copy_relation(
-    txn: &rizzdb_txn::Txn<'_>,
-    table: &str,
-    search_path: &[String],
-) -> Option<CopyRelation> {
-    let (sch, bare) = rizzdb_core::parse_qualified_ident(table);
-    if let Some(sch) = sch {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        return resolve_copy_relation_in_schema(txn, &key);
-    }
-    for entry in search_path {
-        let sch = if entry == "$user" {
-            "rizzdb"
-        } else {
-            entry.as_str()
-        };
-        if !txn.schema_exists(sch) {
-            continue;
-        }
-        let key = rizzdb_core::make_schema_key(sch, &bare);
-        if let Some(rel) = resolve_copy_relation_in_schema(txn, &key) {
-            return Some(rel);
-        }
-    }
-    None
-}
-
 fn resolve_copy_table_id(
     txn: &rizzdb_txn::Txn<'_>,
     table: &str,
     search_path: &[String],
     for_copy_to: bool,
 ) -> Result<TableId> {
-    match resolve_copy_relation(txn, table, search_path) {
-        Some(CopyRelation::Table(tid)) => Ok(tid),
-        Some(CopyRelation::View) => Err(Error::InvalidQuery {
+    match txn.resolve_catalog_object(table, search_path) {
+        Some(rizzdb_txn::ResolvedCatalogObject::Table { id, .. }) => Ok(id),
+        Some(rizzdb_txn::ResolvedCatalogObject::View { .. }) => Err(Error::InvalidQuery {
             message: if for_copy_to {
                 format!(
                     "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
@@ -749,7 +703,7 @@ fn resolve_copy_table_id(
                 format!("cannot copy to view {table:?}")
             },
         }),
-        Some(CopyRelation::Sequence) => Err(Error::InvalidQuery {
+        Some(rizzdb_txn::ResolvedCatalogObject::Sequence { .. }) => Err(Error::InvalidQuery {
             message: if for_copy_to {
                 format!("cannot copy from sequence {table:?}")
             } else {

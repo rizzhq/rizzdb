@@ -165,8 +165,8 @@ pub use table::{
 };
 pub use txn::spill::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader};
 pub use txn::{
-    CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, SequenceAccessor, StatementGuard, Txn, TxnKind,
-    TxnSavepoint,
+    CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, ResolvedCatalogObject, SequenceAccessor,
+    StatementGuard, Txn, TxnKind, TxnSavepoint,
 };
 pub use verify::{ScrubReport, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport};
 

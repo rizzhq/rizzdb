@@ -80,6 +80,33 @@ pub enum TxnKind {
     ReadOnly,
 }
 
+/// A catalog object resolved schema-first across `search_path` (tables, views, and sequences share
+/// a single namespace per schema).
+#[derive(Clone, Debug)]
+pub enum ResolvedCatalogObject {
+    /// A base table.
+    Table {
+        /// The resolved table identifier.
+        id: TableId,
+        /// The lowercased schema name containing the table.
+        schema: String,
+    },
+    /// A persisted SQL view.
+    View {
+        /// The resolved view definition.
+        def: Arc<rizzdb_core::ViewDef>,
+        /// The lowercased schema name containing the view.
+        schema: String,
+    },
+    /// A persisted SQL sequence.
+    Sequence {
+        /// The canonical sequence catalog key.
+        name: String,
+        /// The lowercased schema name containing the sequence.
+        schema: String,
+    },
+}
+
 /// How a transaction reaches the engine (ADR-0039 decision 1): borrowed
 /// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
 /// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
@@ -1620,6 +1647,65 @@ impl<'e> Txn<'e> {
             .catalog
             .sequence_by_name(self.effective_catalog_version(), name)
             .cloned()
+    }
+
+    /// Resolves `bare` within a single `schema` across tables, views, and sequences (shared
+    /// per-schema namespace).
+    pub fn resolve_catalog_object_in_schema(
+        &self,
+        schema: &str,
+        bare: &str,
+    ) -> Option<ResolvedCatalogObject> {
+        let key = rizzdb_core::make_schema_key(schema, bare);
+        let schema_lower = schema.to_ascii_lowercase();
+        if let Ok(id) = self.table(&key) {
+            return Some(ResolvedCatalogObject::Table {
+                id,
+                schema: schema_lower,
+            });
+        }
+        if let Some(def) = self.view(&key) {
+            return Some(ResolvedCatalogObject::View {
+                def,
+                schema: schema_lower,
+            });
+        }
+        if let Some(seq) = self.sequence_def(&key) {
+            return Some(ResolvedCatalogObject::Sequence {
+                name: seq.name.clone(),
+                schema: schema_lower,
+            });
+        }
+        None
+    }
+
+    /// Resolves a qualified or unqualified catalog object name schema-first across `search_path`
+    /// (expanding `"$user"` to `"rizzdb"` and skipping non-existent schemas). Tables, views, and
+    /// sequences are checked together per schema so an object in an earlier schema shadows
+    /// objects of any kind in later schemas.
+    pub fn resolve_catalog_object(
+        &self,
+        raw: &str,
+        search_path: &[String],
+    ) -> Option<ResolvedCatalogObject> {
+        let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
+        if let Some(sch) = sch {
+            return self.resolve_catalog_object_in_schema(&sch, &bare);
+        }
+        for entry in search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if !self.schema_exists(sch) {
+                continue;
+            }
+            if let Some(obj) = self.resolve_catalog_object_in_schema(sch, &bare) {
+                return Some(obj);
+            }
+        }
+        None
     }
 
     /// All live (not dropped) persisted SQL sequences in the transaction's effective catalog.
