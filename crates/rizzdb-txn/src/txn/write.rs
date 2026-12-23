@@ -17,6 +17,18 @@ use crate::table::Table;
 /// Return tuple of `Txn::delete_check`: `(pk_key, prev_encoded_len, ordered_index_write, optional_preimage)`.
 type DeleteCheck = (Option<Key>, Option<u32>, IndexWrite, Option<Row>);
 
+/// Precomputed in-memory update for `Txn::apply_remove_own_key`.
+enum PreparedOwnKeyRemove {
+    FromSpilled {
+        spilled: (u32, RowId),
+    },
+    InMem {
+        prev: (u32, RowId),
+        has_spilled_key: bool,
+        next_lowest: Option<RowId>,
+    },
+}
+
 /// Pre-validated schema and ordered-index metadata shared by batch and predicate column updates.
 struct BatchUpdatePlan<'a> {
     t: TableId,
@@ -406,38 +418,28 @@ impl<'e> Txn<'e> {
     /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
     ///
     /// Called after `writes` changed: row `id` is no longer among the rows counted.
-    pub(super) fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) -> Result<()> {
+    /// Precomputed in-memory transition for removing `key` of row `id` from `own_keys`, computed
+    /// before mutating `self.state.overlay` so any spill read I/O failure leaves both `overlay`
+    /// and `own_keys` untouched even when no savepoint is active.
+    fn prepare_remove_own_key(
+        &self,
+        t: TableId,
+        key: &Key,
+        id: RowId,
+    ) -> Result<PreparedOwnKeyRemove> {
         let in_mem = self
             .state
             .own_keys
             .get(&t)
             .and_then(|keys| keys.get(key))
             .copied();
-        let prev = match in_mem {
-            Some(p) => p,
-            None => {
-                // Key was spilled to disk: look up its count and insert a decremented entry
-                // (count 0 = tombstone masking the spilled key).
-                let spilled = self
-                    .state
-                    .overlay
-                    .spilled_get_own_key(t, key)?
-                    .expect("engine bug: a write without its key");
-                if !self.state.savepoints.is_empty() {
-                    self.state.undo.push(UndoEntry::OwnKey {
-                        table: t,
-                        key: key.clone(),
-                        prev: None,
-                    });
-                }
-                let new_cnt = spilled.0.saturating_sub(1);
-                self.state
-                    .own_keys
-                    .entry(t)
-                    .or_default()
-                    .insert(key.clone(), (new_cnt, spilled.1));
-                return Ok(());
-            }
+        let Some(prev) = in_mem else {
+            let spilled = self
+                .state
+                .overlay
+                .spilled_get_own_key(t, key)?
+                .expect("engine bug: a write without its key");
+            return Ok(PreparedOwnKeyRemove::FromSpilled { spilled });
         };
         let has_spilled_key = if prev.0 == 1 {
             matches!(
@@ -448,8 +450,8 @@ impl<'e> Txn<'e> {
             false
         };
         let next_lowest = if prev.0 > 1 && prev.1 == id {
-            // Several own rows held the key (only where uniqueness is not enforced): the
-            // lowest of the others, found across the table's overlay before mutating state.
+            // Several own rows held the key (only where uniqueness is not enforced): find the
+            // lowest of the other rows (skipping `id`) before mutating either `overlay` or `own_keys`.
             let def = self
                 .catalog_view()
                 .catalog
@@ -473,31 +475,115 @@ impl<'e> Txn<'e> {
         } else {
             None
         };
-        if !self.state.savepoints.is_empty() {
-            self.state.undo.push(UndoEntry::OwnKey {
-                table: t,
-                key: key.clone(),
-                prev: Some(prev),
-            });
-        }
-        let keys = self
-            .state
-            .own_keys
-            .get_mut(&t)
-            .expect("engine bug: a write without its key");
-        let (n, lowest) = keys
-            .get_mut(key)
-            .expect("engine bug: a write without its key");
-        *n -= 1;
-        if *n == 0 {
-            if has_spilled_key {
-                // Keep tombstone `(0, _)` so `get_own_key` masks the spilled entry.
-                *lowest = RowId::new(0);
-            } else {
-                keys.remove(key);
+        Ok(PreparedOwnKeyRemove::InMem {
+            prev,
+            has_spilled_key,
+            next_lowest,
+        })
+    }
+
+    fn apply_remove_own_key(&mut self, t: TableId, key: &Key, prepared: PreparedOwnKeyRemove) {
+        match prepared {
+            PreparedOwnKeyRemove::FromSpilled { spilled } => {
+                if !self.state.savepoints.is_empty() {
+                    self.state.undo.push(UndoEntry::OwnKey {
+                        table: t,
+                        key: key.clone(),
+                        prev: None,
+                    });
+                }
+                let new_cnt = spilled.0.saturating_sub(1);
+                self.state
+                    .own_keys
+                    .entry(t)
+                    .or_default()
+                    .insert(key.clone(), (new_cnt, spilled.1));
             }
-        } else if let Some(next_lowest) = next_lowest {
-            *lowest = next_lowest;
+            PreparedOwnKeyRemove::InMem {
+                prev,
+                has_spilled_key,
+                next_lowest,
+            } => {
+                if !self.state.savepoints.is_empty() {
+                    self.state.undo.push(UndoEntry::OwnKey {
+                        table: t,
+                        key: key.clone(),
+                        prev: Some(prev),
+                    });
+                }
+                let keys = self
+                    .state
+                    .own_keys
+                    .get_mut(&t)
+                    .expect("engine bug: a write without its key");
+                let (n, lowest) = keys
+                    .get_mut(key)
+                    .expect("engine bug: a write without its key");
+                *n -= 1;
+                if *n == 0 {
+                    if has_spilled_key {
+                        // Keep tombstone `(0, _)` so `get_own_key` masks the spilled entry.
+                        *lowest = RowId::new(0);
+                    } else {
+                        keys.remove(key);
+                    }
+                } else if let Some(next_lowest) = next_lowest {
+                    *lowest = next_lowest;
+                }
+            }
+        }
+    }
+
+    /// Returns whether `(t, id)` currently has an active (non-`Cancelled`) write in memory or spill.
+    fn has_active_own_write(&self, t: TableId, id: RowId) -> Result<bool> {
+        match self.state.overlay.mem_get(t, id) {
+            Some(op) => Ok(!matches!(op, WriteOp::Cancelled)),
+            None => self.state.overlay.spilled_has_active_checked(t, id),
+        }
+    }
+
+    /// Atomically removes own write `(t, id)` and updates `own_keys` (when `key` is `Some`),
+    /// performing all fallible spill reads before mutating either `overlay` or `own_keys`.
+    pub(super) fn remove_write_and_own_key(
+        &mut self,
+        t: TableId,
+        id: RowId,
+        key: Option<&Key>,
+    ) -> Result<()> {
+        let prepared = match key {
+            Some(k) if self.has_active_own_write(t, id)? => {
+                Some((k, self.prepare_remove_own_key(t, k, id)?))
+            }
+            _ => None,
+        };
+        if self.remove_write(t, id)?
+            && let Some((k, p)) = prepared
+        {
+            self.apply_remove_own_key(t, k, p);
+        }
+        Ok(())
+    }
+
+    /// Atomically records `WriteOp::Delete(key, len)` for `(t, id)` and uncounts `key` in
+    /// `own_keys` when `(t, id)` previously had an active own write, performing all fallible spill
+    /// reads before mutating either `overlay` or `own_keys`.
+    pub(super) fn insert_delete_and_remove_own_key(
+        &mut self,
+        t: TableId,
+        id: RowId,
+        key: Option<&Key>,
+        len: u32,
+    ) -> Result<()> {
+        let prepared = match key {
+            Some(k) if self.has_active_own_write(t, id)? => {
+                Some((k, self.prepare_remove_own_key(t, k, id)?))
+            }
+            _ => None,
+        };
+        if self.insert_write(t, id, WriteOp::Delete(key.cloned(), len))?
+            && let Some((k, p)) = prepared
+        {
+            self.apply_remove_own_key(t, k, p);
         }
         Ok(())
     }
@@ -973,11 +1059,7 @@ impl<'e> Txn<'e> {
         match prev_len {
             None => {
                 self.maybe_spill_before(64)?;
-                if self.remove_write(t, id)?
-                    && let Some(key) = &key
-                {
-                    self.remove_own_key(t, key, id)?;
-                }
+                self.remove_write_and_own_key(t, id, key.as_ref())?;
                 self.state
                     .indexes
                     .forget_with_undo(t, id, !self.state.savepoints.is_empty());
@@ -1014,11 +1096,7 @@ impl<'e> Txn<'e> {
                     IndexWrite::default()
                 };
                 self.maybe_spill_before(64)?;
-                if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
-                    && let Some(key) = &key
-                {
-                    self.remove_own_key(t, key, id)?;
-                }
+                self.insert_delete_and_remove_own_key(t, id, key.as_ref(), len)?;
                 self.state.indexes.record_with_undo(
                     t,
                     id,
@@ -1469,11 +1547,7 @@ impl<'e> Txn<'e> {
         match checked? {
             (key, None, _, _) => {
                 self.maybe_spill_before(64)?;
-                if self.remove_write(t, id)?
-                    && let Some(key) = &key
-                {
-                    self.remove_own_key(t, key, id)?;
-                }
+                self.remove_write_and_own_key(t, id, key.as_ref())?;
                 self.state
                     .indexes
                     .forget_with_undo(t, id, !self.state.savepoints.is_empty());
@@ -1489,11 +1563,7 @@ impl<'e> Txn<'e> {
                 }
                 self.maybe_spill_before(64)?;
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
-                if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
-                    && let Some(key) = &key
-                {
-                    self.remove_own_key(t, key, id)?;
-                }
+                self.insert_delete_and_remove_own_key(t, id, key.as_ref(), len)?;
                 if let Some(row) = preimage {
                     self.state.delete_preimages.insert((t, id), row);
                 }

@@ -686,56 +686,80 @@ struct ResolvedCopyTarget {
     statement: Arc<rizzdb_query::Statement>,
 }
 
+enum CopyRelation {
+    Table(TableId),
+    View,
+    Sequence,
+}
+
+fn resolve_copy_relation_in_schema(txn: &rizzdb_txn::Txn<'_>, key: &str) -> Option<CopyRelation> {
+    if let Ok(tid) = txn.table(key) {
+        return Some(CopyRelation::Table(tid));
+    }
+    if txn.view(key).is_some() {
+        return Some(CopyRelation::View);
+    }
+    if txn.sequence_def(key).is_some() {
+        return Some(CopyRelation::Sequence);
+    }
+    None
+}
+
+fn resolve_copy_relation(
+    txn: &rizzdb_txn::Txn<'_>,
+    table: &str,
+    search_path: &[String],
+) -> Option<CopyRelation> {
+    let (sch, bare) = rizzdb_core::parse_qualified_ident(table);
+    if let Some(sch) = sch {
+        let key = rizzdb_core::make_schema_key(&sch, &bare);
+        return resolve_copy_relation_in_schema(txn, &key);
+    }
+    for entry in search_path {
+        let sch = if entry == "$user" {
+            "rizzdb"
+        } else {
+            entry.as_str()
+        };
+        if !txn.schema_exists(sch) {
+            continue;
+        }
+        let key = rizzdb_core::make_schema_key(sch, &bare);
+        if let Some(rel) = resolve_copy_relation_in_schema(txn, &key) {
+            return Some(rel);
+        }
+    }
+    None
+}
+
 fn resolve_copy_table_id(
     txn: &rizzdb_txn::Txn<'_>,
     table: &str,
     search_path: &[String],
+    for_copy_to: bool,
 ) -> Result<TableId> {
-    if table.contains('.') {
-        return txn.table(table);
+    match resolve_copy_relation(txn, table, search_path) {
+        Some(CopyRelation::Table(tid)) => Ok(tid),
+        Some(CopyRelation::View) => Err(Error::InvalidQuery {
+            message: if for_copy_to {
+                format!(
+                    "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
+                )
+            } else {
+                format!("cannot copy to view {table:?}")
+            },
+        }),
+        Some(CopyRelation::Sequence) => Err(Error::InvalidQuery {
+            message: if for_copy_to {
+                format!("cannot copy from sequence {table:?}")
+            } else {
+                format!("cannot copy to sequence {table:?}")
+            },
+        }),
+        None => Err(Error::UnknownTableName {
+            name: table.to_owned(),
+        }),
     }
-    for entry in search_path {
-        let sch = if entry == "$user" {
-            "rizzdb"
-        } else {
-            entry.as_str()
-        };
-        if !txn.schema_exists(sch) {
-            continue;
-        }
-        let key = rizzdb_core::make_schema_key(sch, table);
-        if let Ok(tid) = txn.table(&key) {
-            return Ok(tid);
-        }
-    }
-    Err(Error::UnknownTableName {
-        name: table.to_owned(),
-    })
-}
-
-fn resolve_copy_view_exists(
-    txn: &rizzdb_txn::Txn<'_>,
-    table: &str,
-    search_path: &[String],
-) -> bool {
-    if table.contains('.') {
-        return txn.view(table).is_some();
-    }
-    for entry in search_path {
-        let sch = if entry == "$user" {
-            "rizzdb"
-        } else {
-            entry.as_str()
-        };
-        if !txn.schema_exists(sch) {
-            continue;
-        }
-        let key = rizzdb_core::make_schema_key(sch, table);
-        if txn.view(&key).is_some() {
-            return true;
-        }
-    }
-    false
 }
 
 fn resolve_copy_target(
@@ -750,14 +774,14 @@ fn resolve_copy_target(
         });
     };
     let (table_id, catalog_version, def, default_ctx) = if let Some(tx) = txn {
-        let tid = resolve_copy_table_id(tx, table, statement.search_path())?;
+        let tid = resolve_copy_table_id(tx, table, statement.search_path(), false)?;
         let def = tx.table_def(tid)?;
         let ctx = rizzdb_query::CatalogDefaultContext::from_txn(tx);
         (tid, tx.snapshot().catalog_version, def, ctx)
     } else {
         let ro = engine.begin_read_only();
         let entered = ro.enter_statement(statement.shared());
-        let tid = resolve_copy_table_id(&ro, table, statement.search_path())?;
+        let tid = resolve_copy_table_id(&ro, table, statement.search_path(), false)?;
         let def = ro.table_def(tid)?;
         let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);
         drop(entered);
@@ -944,34 +968,12 @@ pub(crate) fn handle_copy_to_stdout(
         CopySource::Table { table, columns } => {
             let sp = statement.search_path();
             let def = if let Some(tx) = txn {
-                match resolve_copy_table_id(tx, table, sp) {
-                    Ok(tid) => tx.table_def(tid)?,
-                    Err(Error::UnknownTableName { .. })
-                        if resolve_copy_view_exists(tx, table, sp) =>
-                    {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
-                            ),
-                        });
-                    }
-                    Err(e) => return Err(e),
-                }
+                let tid = resolve_copy_table_id(tx, table, sp, true)?;
+                tx.table_def(tid)?
             } else {
                 let ro = engine.begin_read_only();
-                match resolve_copy_table_id(&ro, table, sp) {
-                    Ok(tid) => ro.table_def(tid)?,
-                    Err(Error::UnknownTableName { .. })
-                        if resolve_copy_view_exists(&ro, table, sp) =>
-                    {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
-                            ),
-                        });
-                    }
-                    Err(e) => return Err(e),
-                }
+                let tid = resolve_copy_table_id(&ro, table, sp, true)?;
+                ro.table_def(tid)?
             };
             let col_names: Vec<String> = match columns {
                 None => def

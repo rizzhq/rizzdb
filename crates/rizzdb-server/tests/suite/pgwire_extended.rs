@@ -4388,6 +4388,36 @@ fn pgwire_hostile_binary_array_utf8_numeric_float_and_ddl_desync() {
         "mismatched TEXT element OID inside binary INT4[] must fail cleanly"
     );
 
+    // 7. Schema-first search_path shadowing for COPY TO STDOUT and COPY FROM STDIN:
+    //    view `s_copy.cp_rel` shadows base table `public.cp_rel`.
+    c.simple_query("CREATE SCHEMA s_copy");
+    c.simple_query("CREATE TABLE public.cp_rel (a INT PRIMARY KEY)");
+    c.simple_query("INSERT INTO public.cp_rel VALUES (1)");
+    c.simple_query("CREATE VIEW s_copy.cp_rel AS SELECT 2 AS a");
+    c.simple_query("SET search_path TO s_copy, public");
+
+    let (msgs, status) = c.simple_query("COPY cp_rel TO STDOUT");
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().any(|m| m.tag == b'E') && !msgs.iter().any(|m| m.tag == b'H'),
+        "COPY TO STDOUT must fail when view s_copy.cp_rel shadows public.cp_rel"
+    );
+
+    let (msgs, status) = c.simple_query("COPY cp_rel FROM STDIN");
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().any(|m| m.tag == b'E') && !msgs.iter().any(|m| m.tag == b'G'),
+        "COPY FROM STDIN must fail when view s_copy.cp_rel shadows public.cp_rel"
+    );
+
+    let (msgs, status) = c.simple_query("SELECT a FROM public.cp_rel");
+    assert_eq!(status, b'I');
+    assert_eq!(
+        msgs.iter().filter(|m| m.tag == b'D').count(),
+        1,
+        "public.cp_rel must remain untouched"
+    );
+
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
