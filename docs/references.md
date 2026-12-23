@@ -8,29 +8,11 @@ Open-source databases we study when designing an issue or milestone. They are sh
 ./scripts/fetch-refs.py cockroach pgbouncer  # update only selected repo(s)
 ```
 
-**Study, don't copy.** Read these for ideas, invariants, and failure modes we need to handle. Do
-not paste their code; if a design is adapted closely, cite the verified source file in the spec or
-ADR.
-
-## How to study references
-
-Run this workflow before activating a milestone, planning a rewrite, or designing any non-trivial
-subsystem:
-
-1. **Map & sync:** find relevant repositories below and refresh them with
-   `./scripts/fetch-refs.py [name ...]`. If the domain lacks a strong clone or a monorepo's sparse
-   checkout omits the relevant directory, add it to [`scripts/fetch-refs.py`](../scripts/fetch-refs.py)
-   first and fetch it.
-2. **Compare 2–4 references in parallel:** for multi-area work, split by architectural domain
-   (one read-only `research` subagent per area) and inspect multiple engines side by side so we
-   catch where mature databases disagree and why.
-3. **Stress-test against RizzDB:** compare our proposed design against the reference code for edge
-   cases, concurrency/crash/OOM failure modes, and RizzDB constraints (`ADR-0011` deterministic
-   seams, `ADR-0050` minimal deps, `unsafe_code = "deny"`).
-4. **Verdict + verified paths:** produce an explicit `Confirmed` / `Refine` / `Rethink` verdict
-   for each area with file paths and symbols verified directly in `refs/` (never cite from memory).
-5. **Persist the map:** fold refinements into the milestone/issue spec or ADR, and append newly
-   verified `Topic → Where to look` rows below so future sessions do not re-search from scratch.
+**Study, don't copy.** Compare 2–3 relevant engines for invariants, edge cases, and failure modes
+before designing a rewrite or non-trivial subsystem (see
+[Reference-first design](development-process.md#work)); add missing repos/sparse paths to
+[`scripts/fetch-refs.py`](../scripts/fetch-refs.py), verify every cited path in `refs/`, and keep
+the topic table below updated with useful pointers.
 
 ## What to read, by RizzDB topic
 

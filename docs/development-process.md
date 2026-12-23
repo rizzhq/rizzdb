@@ -145,27 +145,15 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Work
 
-- **Reference-first design ([Reference implementations](references.md)):** before designing any
-  architectural change, rewrite, new subsystem, milestone activation/decomposition, or non-trivial
-  implementation, follow the 5-step reference-study playbook in
-  [`docs/references.md`](references.md#how-to-study-references):
-  1. **Check & fetch `refs/` first:** consult [`docs/references.md`](references.md) and sync
-     needed repos (`./scripts/fetch-refs.py [name ...]`). If the domain lacks a strong open-source
-     clone or sparse path, propose and add it first.
-  2. **Study 2–4 references side by side:** for multi-area milestones or rewrites, launch parallel
-     read-only `research` subagents (one per design area) to compare multiple proven engines rather
-     than copying one project's trade-offs blindly.
-  3. **Stress-test against RizzDB's code & constraints:** explicitly check failure modes, places
-     where references *disagree* (e.g., PostgreSQL vs. CockroachDB semantics), and fit with
-     RizzDB invariants ([ADR-0011](adr/0011-deterministic-io-and-simulation.md) deterministic
-     seams, [ADR-0050](adr/0050-minimal-runtime-dependency-surface-and-optional.md) minimal deps,
-     `unsafe_code = "deny"`).
-  4. **Emit a concrete verdict with verified citations:** conclude each area with `Confirmed`,
-     `Refine`, or `Rethink`, citing only file paths and symbols verified directly on disk in
-     `refs/` (study — never copy code).
-  5. **Persist findings:** fold refinements into the milestone/issue spec or ADR, and add any
-     newly discovered `Topic → Where to look` entries to [`docs/references.md`](references.md) so
-     future sessions start warm.
+- **Reference-first design ([Reference implementations](references.md)):** before a non-trivial
+  design, rewrite, or milestone activation, inspect 2–3 relevant engines in `refs/`
+  (`./scripts/fetch-refs.py [name ...]`; add a missing repo or sparse path first) for invariants,
+  failure modes, and trade-offs against RizzDB's constraints
+  ([ADR-0011](adr/0011-deterministic-io-and-simulation.md),
+  [ADR-0050](adr/0050-minimal-runtime-dependency-surface-and-optional.md), `unsafe_code = "deny"`).
+  For multi-area milestones, split the study across parallel read-only subagents. Study — never
+  copy code; cite verified `refs/` paths in the spec/ADR and append useful new pointers to
+  [`docs/references.md`](references.md).
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests ([Testing & Verification Guide](testing.md)):** new behaviour has a test; a defect's fix has a test in
