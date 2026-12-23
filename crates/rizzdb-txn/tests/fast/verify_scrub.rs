@@ -1007,3 +1007,124 @@ fn verify_offline_preallocated_wal_discarded_tail_excludes_zero_padding() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn verify_online_accepts_checkpointed_cross_segment_chunked_commit_after_wal_cleanup() {
+    let vfs = SimVfs::new(0x50B0_5001);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        durable: DurableConfig {
+            segment_size: 1024,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            run_target_bytes: 4096,
+            l0_trigger: 2,
+            ..LsmConfig::standard()
+        }
+        .with_memtable_bytes(2048),
+        write_set_spill_bytes: 256,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+
+    // Commit chunked transactions until one spans a WAL rollover where `KIND_TXN_CHUNK` sits in
+    // an older segment and `KIND_TXN_COMMIT` lands at offset 28 of a newly rolled segment.
+    let mut rolled = false;
+    for batch in 0..8i64 {
+        let segs_before = rizzdb_log::wal::list_segments(&vfs).unwrap();
+        let mut tx = engine.begin();
+        for i in 0..10i64 {
+            let id = batch * 100 + i;
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text("alpha"),
+                    Value::text(&format!("chunked row {id} {}", "x".repeat(120))),
+                    Value::Json(Json::parse(r#"{"k":1}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let segs_after = rizzdb_log::wal::list_segments(&vfs).unwrap();
+        if segs_after.len() > segs_before.len() {
+            rolled = true;
+            // Checkpoint advances `min_replay_from` past the chunked commit and WAL cleanup
+            // deletes the earlier segment holding `KIND_TXN_CHUNK`, leaving the rolled segment
+            // whose first record is `KIND_TXN_COMMIT` (now covered by the manifest).
+            engine.checkpoint_flushing().unwrap();
+            let remaining = rizzdb_log::wal::list_segments(&vfs).unwrap();
+            assert!(
+                remaining.len() < segs_after.len(),
+                "expected WAL cleanup to delete covered chunk segment after checkpoint"
+            );
+            let report = engine.verify(VerifyOptions::default()).unwrap();
+            assert!(
+                report.is_ok(),
+                "online verify must use manifest min_replay_from (not lowered FileHold pin) for WAL replay checks; got {:?}",
+                report.findings
+            );
+            let scrub = engine.scrub_step().unwrap();
+            assert!(
+                scrub.is_ok(),
+                "scrub_step must remain clean after WAL cleanup; got {:?}",
+                scrub.findings
+            );
+        }
+    }
+    assert!(
+        rolled,
+        "expected at least one cross-segment chunked commit rollover"
+    );
+
+    // Contrast: an uncheckpointed cross-segment chunked commit still pins its earlier chunk
+    // segment, and online verify still catches bit-rot in that pinned segment.
+    let segs_pre = rizzdb_log::wal::list_segments(&vfs).unwrap();
+    let mut tx = engine.begin();
+    for i in 0..16i64 {
+        let id = 10_000 + i;
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text("beta"),
+                Value::text(&format!(
+                    "uncheckpointed chunked row {id} {}",
+                    "y".repeat(180)
+                )),
+                Value::Json(Json::parse(r#"{"k":2}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let segs_post = rizzdb_log::wal::list_segments(&vfs).unwrap();
+    assert!(
+        segs_post.len() > segs_pre.len(),
+        "expected uncheckpointed chunked commit to span multiple WAL segments"
+    );
+    let clean = engine.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        clean.is_ok(),
+        "uncheckpointed cross-segment chunked commit should verify clean: {:?}",
+        clean.findings
+    );
+
+    // Corrupt the pinned earlier segment holding chunks for the uncheckpointed commit.
+    let earlier_seg = &segs_post[segs_post.len() - 2].1;
+    let bytes = vfs.durable_content(earlier_seg).unwrap();
+    assert!(vfs.corrupt_synced_bit(earlier_seg, 32.min(bytes.len() - 1), 0));
+    let corrupt = engine.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        corrupt
+            .findings
+            .iter()
+            .any(|f| f.kind == VerifyFindingKind::WalCorrupted && f.target == *earlier_seg),
+        "expected WalCorrupted on pinned earlier chunk segment {earlier_seg}, got {:?}",
+        corrupt.findings
+    );
+}

@@ -396,9 +396,13 @@ impl EngineInner {
         }
 
         // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
-        //    active tail segment during online verification (`ADR-0101`).
+        //    active tail segment during online verification (`ADR-0101`). Replay checks start at
+        //    `hold.min_replay_from()` (commits at or below it are already durable in the manifest
+        //    and their earlier chunk segments may have been cleaned up), while per-segment CRC
+        //    checks still cover every segment pinned back to `hold.wal_min_replay_from()`.
         verify_wal_on_vfs(
             self.vfs.as_ref(),
+            hold.min_replay_from(),
             hold.wal_min_replay_from(),
             false,
             false,
@@ -1489,6 +1493,7 @@ impl Engine {
         verify_wal_on_vfs(
             ro_vfs.as_ref(),
             held.min_replay_from(),
+            held.min_replay_from(),
             true,
             true,
             &mut report,
@@ -1989,12 +1994,13 @@ fn verify_blob_file_on_vfs(
 
 fn verify_wal_on_vfs(
     vfs: &dyn Vfs,
-    min_replay_from: Timestamp,
+    replay_from: Timestamp,
+    pinned_wal_from: Timestamp,
     require_clean_tail: bool,
     check_all_segments: bool,
     report: &mut VerifyReport,
 ) {
-    match verify_wal_segments(vfs, min_replay_from, require_clean_tail) {
+    match verify_wal_segments(vfs, replay_from, require_clean_tail) {
         Ok((segs, bytes)) => {
             report.wal_segments_checked += segs;
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
@@ -2014,7 +2020,7 @@ fn verify_wal_on_vfs(
     if let Ok(all_segs) = list_segments(vfs) {
         for (i, (_, name)) in all_segs.iter().enumerate() {
             let is_last = i + 1 == all_segs.len();
-            if !check_all_segments && !is_last && all_segs[i + 1].0 <= min_replay_from.next() {
+            if !check_all_segments && !is_last && all_segs[i + 1].0 <= pinned_wal_from.next() {
                 // Online verify skips already-covered segments not pinned by `FileHold` so it
                 // never races with concurrent WAL cleanup (`ADR-0101`).
                 continue;
