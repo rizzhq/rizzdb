@@ -265,11 +265,14 @@ impl EngineInner {
         // tail replay (`ADR-0083`).
         let mut wake_bitmap_flush = false;
         for table in self.tables() {
-            let (table_horizon, needs_bm) = self.bitmap_segments.cap_gc_horizon(table.id, horizon);
-            let (table_horizon, needs_jbm) =
-                self.json_bitmaps.cap_gc_horizon(table.id, table_horizon);
-            let (table_horizon, needs_fts) = self.fts.cap_gc_horizon(table.id, table_horizon);
-            if needs_bm || needs_jbm || needs_fts {
+            let mut table_horizon = horizon;
+            let mut needs_derived = false;
+            for store in self.derived_stores() {
+                let (h, nf) = store.cap_gc_horizon(table.id, table_horizon);
+                table_horizon = h;
+                needs_derived |= nf;
+            }
+            if needs_derived {
                 wake_bitmap_flush = true;
             }
             loop {
@@ -284,9 +287,9 @@ impl EngineInner {
         self.snapshots
             .version_horizon
             .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
-        self.bitmap_segments.prune_horizon(horizon);
-        self.json_bitmaps.prune_horizon(horizon);
-        self.fts.prune_horizon(horizon);
+        for store in self.derived_stores() {
+            store.prune_horizon(horizon);
+        }
         if wake_bitmap_flush {
             self.wake_bitmap_indexes();
         }

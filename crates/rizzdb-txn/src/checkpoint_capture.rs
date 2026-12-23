@@ -96,24 +96,9 @@ impl EngineInner {
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            let _ = self.bitmap_segments.maintain_step(
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                horizon,
-            );
-            let _ = self.json_bitmaps.maintain_step(
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                horizon,
-            );
-            let _ = self.fts.maintain_step(
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                horizon,
-            );
+            for store in self.derived_stores() {
+                let _ = store.maintain_step_all(self, horizon);
+            }
         }
         self.reconcile_memory_budget();
         Ok(())
@@ -379,7 +364,7 @@ impl EngineInner {
         let mut json_bitmaps = self
             .json_bitmaps
             .freeze_for_checkpoint(header.visible_ts, true);
-        let (mut fts, retired_fts) = self.fts.freeze_for_checkpoint();
+        let mut fts = self.fts.freeze_for_checkpoint(header.visible_ts, true);
         #[cfg(feature = "testing")]
         self.checkpoint.capture_steps.store(
             u64::try_from(tables.len() + bitmaps.len() + json_bitmaps.len() + fts.len())
@@ -392,7 +377,6 @@ impl EngineInner {
             probe(false);
         }
         drop(section);
-        drop(retired_fts);
         // Drop captures for indexes/tables already dropped at `header.visible_ts` (whose
         // in-memory removal runs outside `CommitSection`) so this checkpoint never stages a
         // `Flush` in the same `ManifestEdit` as `IndexSegmentsEdit::Remove`, which would orphan
@@ -765,8 +749,14 @@ fn install_capture(
         let cache = store.cache();
         for b in &capture.json_bitmaps {
             files.before_read();
-            let s =
-                b.stage_for_checkpoint(c, vfs.as_ref(), manifest_mutex, &cache, version_horizon)?;
+            let s = b.stage_for_checkpoint(
+                c,
+                is_help,
+                vfs.as_ref(),
+                manifest_mutex,
+                &cache,
+                version_horizon,
+            )?;
             for (_, seg_ref, _) in &s.flushed_frozen {
                 files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
             }
@@ -777,8 +767,14 @@ fn install_capture(
         let cache = store.cache();
         for b in &capture.fts {
             files.before_read();
-            let s =
-                b.stage_for_checkpoint(c, vfs.as_ref(), manifest_mutex, &cache, version_horizon)?;
+            let s = b.stage_for_checkpoint(
+                c,
+                is_help,
+                vfs.as_ref(),
+                manifest_mutex,
+                &cache,
+                version_horizon,
+            )?;
             for (_, seg_ref, _) in &s.flushed_frozen {
                 files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
             }

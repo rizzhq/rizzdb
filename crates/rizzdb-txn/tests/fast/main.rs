@@ -36,6 +36,7 @@ mod read_errors;
 mod real_fs_durability;
 mod recovery_v2;
 mod row_locks;
+mod seg_enospc;
 mod stateful_sequence;
 mod storage_policy;
 mod storage_robustness;

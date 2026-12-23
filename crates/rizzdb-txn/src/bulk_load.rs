@@ -739,11 +739,13 @@ impl EngineInner {
                             self.blobs.record_manifested(built.blobs.iter().copied());
                         }
                         let q = manifest.retire_queue();
-                        let rem = self
-                            .bitmap_segments
-                            .defer_retire_owned(&q, outcome.unreferenced);
-                        let rem = self.json_bitmaps.defer_retire_owned(&q, rem);
-                        self.fts.retire_unreferenced(&q, rem);
+                        let mut rem = outcome.unreferenced;
+                        for store in self.derived_stores() {
+                            rem = store.defer_retire_owned(&q, rem);
+                        }
+                        if !rem.is_empty() {
+                            q.retire_all(rem);
+                        }
                         manifest.cleanup();
                         let snap = self.catalog_snapshot();
                         for (&other_id, t) in &snap.tables {
@@ -755,10 +757,9 @@ impl EngineInner {
                             }
                         }
                         for &idx_id in manifest.current().index_segments.keys() {
-                            self.bitmap_segments
-                                .note_replay_from_raised(idx_id, load_ts);
-                            self.json_bitmaps.note_replay_from_raised(idx_id, load_ts);
-                            self.fts.note_replay_from_raised(idx_id, load_ts);
+                            for store in self.derived_stores() {
+                                store.note_replay_from_raised(idx_id, load_ts);
+                            }
                         }
                         match manifest.current().tables.get(&table) {
                             Some(TableComponent::Lsm(e)) => e.clone(),

@@ -3640,6 +3640,11 @@ impl<'e> Txn<'e> {
                             .sink
                             .index_dropped(old_def.id, cat_ts);
                     }
+                    // Mark `st.dropped = true` inside `CommitSection` before any manifest `Remove`
+                    // so concurrent flushes/builds cannot resurrect this dropped index (`ADR-0107`).
+                    for store in engine.derived_stores() {
+                        store.mark_dropped(old_def.id);
+                    }
                     dropped_indexes.push(old_def);
                     // Cancel any earlier pending build created in this same batch if dropped later.
                     pending_ordered_builds.retain(|(d, _)| d.id != *index);
@@ -3657,6 +3662,13 @@ impl<'e> Txn<'e> {
                 }
                 CatalogChange::DropTable { table } => {
                     created_lsm_tables.retain(|t| *t != *table);
+                    for idx_entry in &next_snap.catalog.indexes {
+                        if idx_entry.def.table == *table {
+                            for store in engine.derived_stores() {
+                                store.mark_dropped(idx_entry.def.id);
+                            }
+                        }
+                    }
                     next_snap.catalog.add_lifecycle(LifecycleEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
@@ -3898,14 +3910,8 @@ impl<'e> Txn<'e> {
             engine.retire_build_job(job);
         }
         for old_idx in &dropped_indexes {
-            if matches!(old_idx.kind, IndexKind::Bitmap { .. }) {
-                engine.bitmap_segments.remove(old_idx.id);
-            }
-            if matches!(old_idx.kind, IndexKind::Fulltext { .. }) {
-                engine.remove_fts_index(old_idx.id);
-            }
-            if matches!(old_idx.kind, IndexKind::JsonBitmap { .. }) {
-                engine.remove_jbm_index(old_idx.id);
+            for store in engine.derived_stores() {
+                store.remove_index(old_idx.id, Some(engine.vfs.as_ref()));
             }
             engine.remove_rep(RepId::Index(old_idx.id));
             engine.end_dropped_build(old_idx.id);
@@ -3938,155 +3944,30 @@ impl<'e> Txn<'e> {
             engine.register_build(idx_def, table_def, cat_ts);
         }
 
-        for (idx_def, live) in pending_empty_bitmaps {
-            if let Ok(true) = engine.bitmap_segments.install_created_manifest(
-                &live,
-                None,
-                final_ts,
-                engine.vfs.as_ref(),
-                &engine.checkpoint.manifest,
-                &engine.lsm_env,
-            ) {
-                engine
-                    .bitmap_segments
-                    .finish_building(&live, None, final_ts);
-                engine.add_rep(RepId::Index(idx_def.id));
-                engine.spawn_task(RepId::Index(idx_def.id));
-                if engine.bitmap_segments.get(idx_def.id).is_none() {
-                    engine.remove_rep(RepId::Index(idx_def.id));
-                }
-            }
+        for (_idx_def, live) in pending_empty_bitmaps {
+            engine.finish_empty_seg_build(&engine.bitmap_segments, final_ts, &live);
         }
-
         // Complete ALL Bitmap / FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`.
-        for (idx_def, table_def, live) in pending_bitmap_builds {
-            let reader = engine
-                .catalog_snapshot()
-                .table(idx_def.table)
-                .reader
-                .clone();
-            match engine.bitmap_segments.build_base_segment(
-                &idx_def,
+        for (_idx_def, table_def, live) in pending_bitmap_builds {
+            let _ = engine.finish_staged_seg_build(
+                &engine.bitmap_segments,
                 &table_def,
-                reader.as_ref(),
                 final_ts,
-                engine.vfs.as_ref(),
-                &engine.checkpoint.manifest,
-                engine.config.test_work_batch().max(1),
-            ) {
-                Ok(base_reader) => {
-                    let seg_ref = base_reader.as_ref().map(|r| r.segment_ref());
-                    match engine.bitmap_segments.install_created_manifest(
-                        &live,
-                        seg_ref,
-                        final_ts,
-                        engine.vfs.as_ref(),
-                        &engine.checkpoint.manifest,
-                        &engine.lsm_env,
-                    ) {
-                        Ok(true) => {
-                            engine
-                                .bitmap_segments
-                                .finish_building(&live, base_reader, final_ts);
-                            engine
-                                .reps
-                                .index_stats
-                                .builds
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            engine.add_rep(RepId::Index(idx_def.id));
-                            engine.spawn_task(RepId::Index(idx_def.id));
-                            if engine.bitmap_segments.get(idx_def.id).is_none() {
-                                engine.remove_rep(RepId::Index(idx_def.id));
-                            }
-                        }
-                        Ok(false) => {
-                            drop(base_reader);
-                            if let Some(sr) = seg_ref {
-                                let _ = engine.vfs.remove(&rizzdb_log::files::file_name(
-                                    sr.file.id,
-                                    rizzdb_log::files::FileKind::IndexSegment,
-                                ));
-                            }
-                            engine.bitmap_segments.remove(idx_def.id);
-                        }
-                        Err(_) => {
-                            drop(base_reader);
-                            if let Some(sr) = seg_ref {
-                                let (mut c, _rank) = rizzdb_store::authority::lock_manifest(
-                                    &engine.checkpoint.manifest,
-                                );
-                                c.retire_queue()
-                                    .retire(sr.file.id, rizzdb_log::files::FileKind::IndexSegment);
-                                c.cleanup();
-                            }
-                            engine.bitmap_segments.remove(idx_def.id);
-                        }
-                    }
-                }
-                Err(_) => {
-                    engine.bitmap_segments.remove(idx_def.id);
-                }
-            }
-        }
-        for (idx_def, live) in pending_empty_jbms {
-            let Ok(_gate) = engine.close.enter() else {
-                engine.json_bitmaps.remove(idx_def.id);
-                continue;
-            };
-            match engine.json_bitmaps.install_created_manifest(
                 &live,
-                &idx_def,
-                None,
-                final_ts,
-                &engine.checkpoint.manifest,
-                &engine.lsm_env,
-            ) {
-                Ok(true) => {
-                    engine.json_bitmaps.finish_building(&live, None, final_ts);
-                    engine.add_rep(RepId::Index(idx_def.id));
-                    engine.spawn_task(RepId::Index(idx_def.id));
-                    drop(_gate);
-                    if engine.json_bitmaps.get(idx_def.id).is_none() {
-                        engine.remove_rep(RepId::Index(idx_def.id));
-                    }
-                }
-                Ok(false) | Err(_) => {
-                    engine.json_bitmaps.remove(idx_def.id);
-                }
-            }
+            );
         }
-        for (idx_def, live) in pending_empty_fts {
-            let Ok(_gate) = engine.close.enter() else {
-                engine.fts.remove(idx_def.id);
-                continue;
-            };
-            match engine.fts.install_created_manifest(
-                &live,
-                &idx_def,
-                None,
-                final_ts,
-                &engine.checkpoint.manifest,
-                &engine.lsm_env,
-            ) {
-                Ok(true) => {
-                    engine.fts.finish_building(&live, None, final_ts);
-                    engine.add_rep(RepId::Index(idx_def.id));
-                    engine.spawn_task(RepId::Index(idx_def.id));
-                    drop(_gate);
-                    if engine.fts.get(idx_def.id).is_none() {
-                        engine.remove_rep(RepId::Index(idx_def.id));
-                    }
-                }
-                Ok(false) | Err(_) => {
-                    engine.fts.remove(idx_def.id);
-                }
-            }
+        for (_idx_def, live) in pending_empty_jbms {
+            engine.finish_empty_seg_build(&engine.json_bitmaps, final_ts, &live);
         }
-        for (idx_def, table_def, columns, live) in pending_fts_builds {
-            let _ = engine.finish_staged_fts_build(&idx_def, &table_def, &columns, final_ts, &live);
+        for (_idx_def, live) in pending_empty_fts {
+            engine.finish_empty_seg_build(&engine.fts, final_ts, &live);
         }
-        for (idx_def, table_def, column, live) in pending_jbm_builds {
-            let _ = engine.finish_staged_jbm_build(&idx_def, &table_def, column, final_ts, &live);
+        for (_idx_def, table_def, _columns, live) in pending_fts_builds {
+            let _ = engine.finish_staged_seg_build(&engine.fts, &table_def, final_ts, &live);
+        }
+        for (_idx_def, table_def, _column, live) in pending_jbm_builds {
+            let _ =
+                engine.finish_staged_seg_build(&engine.json_bitmaps, &table_def, final_ts, &live);
         }
         drop(build_pin);
 
@@ -4198,10 +4079,10 @@ impl<'e> Txn<'e> {
                     cols.extend(live.def.bitmap_positions().iter().map(|p| p.column));
                 }
                 for ix in self.engine.json_bitmaps.indexes_of(tid) {
-                    cols.push(ix.column);
+                    cols.push(ix.spec);
                 }
                 for ix in self.engine.fts.indexes_of(tid) {
-                    cols.extend(ix.columns.iter().copied());
+                    cols.extend(ix.spec.iter().copied());
                 }
                 cols.sort();
                 cols.dedup();

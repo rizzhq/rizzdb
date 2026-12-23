@@ -72,10 +72,14 @@ impl BitmapSnapshot {
         }
     }
 
-    /// Whether this snapshot covers `read_ts` (`lower <= read_ts <= upper`).
+    /// Whether this snapshot covers `read_ts` (`lower <= read_ts`).
+    ///
+    /// Commits on the indexed table apply synchronously in `CommitSection` before `visible_ts`
+    /// advances, whereas commits on other tables advance `visible_ts` past `self.upper` without
+    /// invalidating this index's snapshot (`ADR-0107`).
     #[inline]
     pub fn covers(&self, read_ts: Timestamp) -> bool {
-        self.lower <= read_ts && read_ts <= self.upper
+        self.lower <= read_ts
     }
 
     /// Approximate resident memory of the in-memory deltas (active + frozen) in bytes.

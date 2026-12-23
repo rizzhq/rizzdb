@@ -48,6 +48,7 @@ pub(crate) mod blobs;
 mod build;
 mod bulk_load;
 mod catalog;
+mod seg_store;
 pub(crate) use rizzdb_store::checked_vfs;
 mod checkpoint_capture;
 pub(crate) use rizzdb_store::chunked;
@@ -435,14 +436,10 @@ impl Engine {
         assert!(fresh, "an LSM environment serves one engine");
         inner.reconcile_memory_budget();
         let _ = initial_names;
-        for live in inner.bitmap_segments.all_indexes() {
-            inner.add_rep(RepId::Index(live.def.id));
-        }
-        for live in inner.json_bitmaps.all_indexes() {
-            inner.add_rep(RepId::Index(live.def.id));
-        }
-        for live in inner.fts.all_indexes() {
-            inner.add_rep(RepId::Index(live.def.id));
+        for store in inner.derived_stores() {
+            for id in store.all_index_ids() {
+                inner.add_rep(RepId::Index(id));
+            }
         }
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
@@ -1367,10 +1364,8 @@ impl EngineInner {
                     .has_unprepared_indexes(&written_ids, &bitmap_deltas)
                     || self
                         .json_bitmaps
-                        .has_unprepared_indexes(&written_ids, &jbm_deltas.prepared_indexes)
-                    || self
-                        .fts
-                        .has_unprepared_indexes(&written_ids, &fts_deltas.prepared_indexes);
+                        .has_unprepared_indexes(&written_ids, &jbm_deltas)
+                    || self.fts.has_unprepared_indexes(&written_ids, &fts_deltas);
                 if !need_derived_retry {
                     break (section, bitmap_deltas, jbm_deltas, fts_deltas);
                 }
@@ -1566,7 +1561,7 @@ impl EngineInner {
             by_index: Vec::new(),
             prebuilt_deltas: combined
                 .into_iter()
-                .map(|(id, (delta, skips, dirty))| (id, delta, skips, dirty))
+                .map(|(id, (delta, skips, dirty))| (id, delta, (skips, dirty)))
                 .collect(),
         })
     }
@@ -1628,7 +1623,7 @@ impl EngineInner {
                             .json_bitmaps
                             .indexes_of(tid)
                             .into_iter()
-                            .map(|ix| ix.column)
+                            .map(|ix| ix.spec)
                             .collect();
                         cols.sort();
                         cols.dedup();
@@ -1654,7 +1649,7 @@ impl EngineInner {
                     },
                 )?;
                 prepared_indexes.extend(prep.prepared_indexes);
-                for (idx_id, changes) in prep.by_index {
+                for (idx_id, changes, ()) in prep.by_index {
                     let entry = combined.entry(idx_id).or_default();
                     entry.apply_batch(commit_ts, &changes);
                 }
@@ -1692,7 +1687,7 @@ impl EngineInner {
         Ok(json_bitmap::PreparedJsonCommit {
             prepared_indexes,
             by_index: Vec::new(),
-            prebuilt_deltas: combined.into_iter().collect(),
+            prebuilt_deltas: combined.into_iter().map(|(id, d)| (id, d, ())).collect(),
         })
     }
 
@@ -1744,7 +1739,7 @@ impl EngineInner {
                     |tid| {
                         let mut cols = Vec::new();
                         for ix in self.fts.indexes_of(tid) {
-                            cols.extend(ix.columns.iter().copied());
+                            cols.extend(ix.spec.iter().copied());
                         }
                         cols.sort();
                         cols.dedup();
@@ -1770,7 +1765,7 @@ impl EngineInner {
                     },
                 )?;
                 prepared_indexes.extend(prep.prepared_indexes);
-                for (idx_id, changes) in prep.by_index {
+                for (idx_id, changes, ()) in prep.by_index {
                     let entry = combined.entry(idx_id).or_default();
                     entry.apply_batch(commit_ts, &changes);
                 }
@@ -1804,7 +1799,7 @@ impl EngineInner {
         Ok(fts::PreparedFtsCommit {
             prepared_indexes,
             by_index: Vec::new(),
-            prebuilt_deltas: combined.into_iter().collect(),
+            prebuilt_deltas: combined.into_iter().map(|(id, d)| (id, d, ())).collect(),
         })
     }
 
@@ -2107,14 +2102,14 @@ impl EngineInner {
                         jbm_deltas
                             .by_index
                             .iter()
-                            .map(|(_, c)| c.len() as u64)
+                            .map(|(_, c, _)| c.len() as u64)
                             .sum(),
                     )
                     .saturating_add(
                         fts_deltas
                             .by_index
                             .iter()
-                            .map(|(_, c)| c.len() as u64)
+                            .map(|(_, c, _)| c.len() as u64)
                             .sum(),
                     );
                 let (r, m) = self
@@ -2164,16 +2159,18 @@ impl EngineInner {
         }
     }
 
+    /// All three segmented derived-index stores as object-safe [`seg_store::DerivedIndexStore`]
+    /// trait objects (`ADR-0107`).
+    pub(crate) fn derived_stores(&self) -> [&dyn seg_store::DerivedIndexStore; 3] {
+        [&self.bitmap_segments, &self.json_bitmaps, &self.fts]
+    }
+
     /// Wakes the maintenance task of every live segmented bitmap, JSON bitmap, and FTS index.
     pub(crate) fn wake_bitmap_indexes(&self) {
-        for live in self.bitmap_segments.all_indexes() {
-            self.wake_rep(RepId::Index(live.def.id), None);
-        }
-        for live in self.json_bitmaps.all_indexes() {
-            self.wake_rep(RepId::Index(live.def.id), None);
-        }
-        for live in self.fts.all_indexes() {
-            self.wake_rep(RepId::Index(live.def.id), None);
+        for store in self.derived_stores() {
+            for id in store.all_index_ids() {
+                self.wake_rep(RepId::Index(id), None);
+            }
         }
     }
 
@@ -2341,29 +2338,15 @@ impl EngineInner {
             let close_ts = self.visible_ts();
             let version_horizon =
                 Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
-            if let Err(e) = self.bitmap_segments.flush_all_for_close(
-                close_ts,
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                version_horizon,
-            ) {
-                first.get_or_insert(e);
-            }
-            if let Err(e) = self.fts.flush_all_for_close(
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                close_ts,
-                version_horizon,
-            ) {
-                first.get_or_insert(e);
-            }
-            if let Err(e) = self.json_bitmaps.flush_all_for_close(
-                close_ts,
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                version_horizon,
-            ) {
-                first.get_or_insert(e);
+            for store in self.derived_stores() {
+                if let Err(e) = store.flush_all_for_close(
+                    close_ts,
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    version_horizon,
+                ) {
+                    first.get_or_insert(e);
+                }
             }
         }
         if first.is_none() {

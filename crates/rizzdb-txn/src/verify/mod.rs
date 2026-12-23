@@ -1,0 +1,789 @@
+//! Online read-only consistency checker (`Engine::verify`) and rate-limited background checksum
+//! scrubbing (`Engine::scrub_step` / `TaskName::Scrub`).
+//!
+//! `verify` inspects the database online without mutating state, holding a [`FileHold`] and a
+//! blob-GC hold so concurrent checkpoints/compactions/GC cannot delete files while they are read:
+//! 1. Re-reads and validates the active `MANIFEST-<n>` file on disk.
+//! 2. Streams and checksum-verifies every manifest-referenced file (`.sys`, `.tbl`, `.idx`, `.run`
+//!    row/column/index runs, `.seg` bitmap/JSON/FTS index segments, `.blb` out-of-row blobs) plus
+//!    committed uncheckpointed `.blb` files in bounded memory (without polluting block caches).
+//! 3. Verifies retained WAL segments after `manifest.min_replay_from()`.
+//! 4. Detects orphan data/blob/index files on disk outside manifest/committed/transient sets.
+//! 5. Streams every live table in bounded chunks to cross-check out-of-row `.blb` references,
+//!    PK and secondary ordered indexes (forward presence + exact count + uniqueness), and ready
+//!    bitmap, JSON bitmap, and full-text indexes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use rizzdb_core::{Error, IndexId, Result, TableId};
+use rizzdb_log::RecoveryReport;
+use rizzdb_log::blob::verify_blob_file_full;
+use rizzdb_log::checkpoint::FileHold;
+use rizzdb_log::files::{FileId, FileKind, FileRef, file_name, parse_file_name};
+use rizzdb_log::manifest::{IndexSegmentFamily, TableComponent};
+use rizzdb_log::wal::{list_segments, verify_wal_segment_file};
+use rizzdb_lsm::Tree;
+use rizzdb_lsm::colblock::BlockFormat;
+
+use crate::authority::lock_manifest;
+use crate::clock::MonoTime;
+use crate::events::Event;
+use crate::stats::ScrubMetrics;
+use crate::{EngineInner, Step, StorageTask, TaskName};
+
+mod cross;
+mod offline;
+use offline::*;
+/// Options controlling [`EngineInner::verify`] and [`crate::Engine::verify_offline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyOptions {
+    /// Whether to run bounded cross-structure checks comparing live table rows against `.blb`
+    /// references, PK/secondary ordered indexes, and ready bitmap/JSON/FTS indexes.
+    pub check_cross_structures: bool,
+    /// Whether to check for unreferenced orphan files on disk outside manifest/committed/transient
+    /// file sets.
+    pub check_orphans: bool,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            check_cross_structures: true,
+            check_orphans: true,
+        }
+    }
+}
+
+/// Category of an integrity finding reported by [`EngineInner::verify`],
+/// [`crate::Engine::verify_offline`], or [`EngineInner::scrub_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerifyFindingKind {
+    /// Active manifest file on disk failed decode, CRC, or structural checks.
+    ManifestCorrupted,
+    /// A file referenced by the manifest or committed catalog is missing on disk.
+    FileMissing,
+    /// A `.sys`, `.tbl`, `.idx`, `.run`, or `.seg` file failed checksum or structural checks.
+    FileCorrupted,
+    /// A WAL segment failed header, framing, or CRC-32C verification.
+    WalCorrupted,
+    /// A live row references a `.blb` file that does not exist in the catalog or on disk.
+    BlobMissing,
+    /// A `.blb` file or referenced blob record failed chunk/payload/footer CRC or bounds checks.
+    BlobCorrupted,
+    /// An unreferenced data/index/blob file was found on disk outside known live/transient sets.
+    OrphanFile,
+    /// A secondary or primary-key index disagreed with the live table rows.
+    IndexMismatch,
+    /// An underlying VFS I/O error prevented completing a check.
+    IoError,
+}
+
+impl std::fmt::Display for VerifyFindingKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ManifestCorrupted => f.write_str("manifest_corrupted"),
+            Self::FileMissing => f.write_str("file_missing"),
+            Self::FileCorrupted => f.write_str("file_corrupted"),
+            Self::WalCorrupted => f.write_str("wal_corrupted"),
+            Self::BlobMissing => f.write_str("blob_missing"),
+            Self::BlobCorrupted => f.write_str("blob_corrupted"),
+            Self::OrphanFile => f.write_str("orphan_file"),
+            Self::IndexMismatch => f.write_str("index_mismatch"),
+            Self::IoError => f.write_str("io_error"),
+        }
+    }
+}
+
+/// One integrity finding discovered by [`EngineInner::verify`], [`crate::Engine::verify_offline`], or
+/// [`EngineInner::scrub_step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyFinding {
+    /// Failure category.
+    pub kind: VerifyFindingKind,
+    /// Affected file, table, or index identifier.
+    pub target: String,
+    /// Diagnostic detail.
+    pub detail: String,
+}
+
+impl std::fmt::Display for VerifyFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}: {}", self.kind, self.target, self.detail)
+    }
+}
+
+/// Summary report returned by [`EngineInner::verify`] and [`crate::Engine::verify_offline`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Manifest number verified.
+    pub manifest_n: u64,
+    /// Total non-WAL data/index/blob/system files verified.
+    pub files_checked: u64,
+    /// Total WAL segments verified.
+    pub wal_segments_checked: u64,
+    /// Live tables cross-checked.
+    pub tables_checked: u64,
+    /// Live indexes cross-checked.
+    pub indexes_checked: u64,
+    /// `.blb` files verified (full streaming chunk CRCs).
+    pub blobs_checked: u64,
+    /// Total on-disk bytes verified across files and WAL segments.
+    pub bytes_checked: u64,
+    /// Simulated in-memory recovery diagnostics from [`crate::Engine::verify_offline`] (`None` for
+    /// online [`EngineInner::verify`], `ADR-0101`).
+    pub recovery: Option<RecoveryReport>,
+    /// All integrity findings discovered (`empty` means clean).
+    pub findings: Vec<VerifyFinding>,
+}
+
+impl VerifyReport {
+    /// Returns `true` iff zero integrity findings were discovered.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Outcome of one incremental, rate-limited [`EngineInner::scrub_step`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    /// Number of files verified in this step.
+    pub files_scrubbed: u64,
+    /// Total bytes verified in this step.
+    pub bytes_scrubbed: u64,
+    /// Corruption findings discovered in this step.
+    pub findings: Vec<VerifyFinding>,
+}
+
+impl ScrubReport {
+    /// Returns `true` iff zero findings were discovered in this step.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// One target item in the incremental background scrub queue.
+#[derive(Clone, Debug)]
+enum ScrubTarget {
+    Small(FileKind, FileRef),
+    Run {
+        table: TableId,
+        tree: Tree,
+        run: rizzdb_log::manifest::RunRef,
+        is_row_tree: bool,
+    },
+    IndexSeg {
+        index: IndexId,
+        family: IndexSegmentFamily,
+        seg: rizzdb_log::manifest::IndexSegmentRef,
+    },
+    Blob(FileRef),
+    WalSegment(String),
+}
+
+impl ScrubTarget {
+    fn display_name(&self) -> String {
+        match self {
+            Self::Small(kind, fref) => file_name(fref.id, *kind),
+            Self::Run { run, .. } => file_name(run.file.id, FileKind::Run),
+            Self::IndexSeg { seg, .. } => file_name(seg.file.id, FileKind::IndexSegment),
+            Self::Blob(fref) => file_name(fref.id, FileKind::Blob),
+            Self::WalSegment(name) => name.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScrubCursor {
+    scrubbed_in_cycle: HashSet<String>,
+    last_end: Option<MonoTime>,
+    next_due: Option<MonoTime>,
+}
+
+/// Leaf-locked incremental background scrub state and atomic metrics on [`EngineInner`].
+pub(crate) struct ScrubState {
+    cursor: rizzdb_sync::sync::Mutex<ScrubCursor>,
+    steps: AtomicU64,
+    files_scrubbed: AtomicU64,
+    bytes_scrubbed: AtomicU64,
+    corruption_count: AtomicU64,
+    last_step_ok: AtomicBool,
+}
+
+impl Default for ScrubState {
+    fn default() -> Self {
+        Self {
+            cursor: rizzdb_sync::sync::Mutex::new(ScrubCursor::default()),
+            steps: AtomicU64::new(0),
+            files_scrubbed: AtomicU64::new(0),
+            bytes_scrubbed: AtomicU64::new(0),
+            corruption_count: AtomicU64::new(0),
+            last_step_ok: AtomicBool::new(true),
+        }
+    }
+}
+
+impl ScrubState {
+    pub(crate) fn metrics(&self) -> ScrubMetrics {
+        ScrubMetrics {
+            steps: self.steps.load(Ordering::Relaxed),
+            files_scrubbed: self.files_scrubbed.load(Ordering::Relaxed),
+            bytes_scrubbed: self.bytes_scrubbed.load(Ordering::Relaxed),
+            corruption_count: self.corruption_count.load(Ordering::Relaxed),
+            last_step_ok: self.last_step_ok.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl EngineInner {
+    /// Returns a snapshot of background scrubbing metrics.
+    pub(crate) fn scrub_metrics(&self) -> ScrubMetrics {
+        self.tasks.scrub.metrics()
+    }
+
+    /// Runs a read-only online consistency check across the manifest, every referenced data/index/
+    /// blob file, retained WAL segments, orphan files, and cross-structure table-vs-index and
+    /// row-vs-blob invariants in bounded memory.
+    ///
+    /// Never mutates database files or in-memory state. Does not poison the engine on corruption
+    /// findings; instead every finding is collected in [`VerifyReport::findings`].
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after close, or `Poisoned` if the engine is already poisoned.
+    pub fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
+        let _gate = self.close.enter()?;
+        if self.poisoned() {
+            return Err(Error::Poisoned);
+        }
+
+        let _blob_gc_hold = self.blobs.acquire_gc_hold();
+        let (hold, transient_ids) = {
+            let (mut cp, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let transient = cp.transient_file_ids();
+            let hold = cp.hold();
+            (hold, transient)
+        };
+        let held = hold.manifest();
+        // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
+        // verification and cross-structure verification inspect one consistent snapshot
+        // (`ADR-0101`).
+        let ro = options
+            .check_cross_structures
+            .then(|| self.begin_read_only());
+        let mut report = VerifyReport {
+            manifest_n: held.n,
+            ..VerifyReport::default()
+        };
+
+        // 1. Re-read and verify the active MANIFEST-<n> on disk.
+        verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report);
+
+        // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
+        let cat_snap = self.catalog_snapshot();
+        let latest_ver = cat_snap.catalog.latest_catalog_version();
+
+        // Track every known file id and verified blob file sizes for orphan & row-ref checks.
+        let mut known_ids: HashSet<FileId> = HashSet::new();
+        let mut verified_blobs: HashMap<FileId, FileRef> = HashMap::new();
+
+        // 2. Verify all manifest-referenced files + committed uncheckpointed `.blb` files.
+        // 2a. System file (.sys).
+        if let Some(fref) = held.system.file {
+            known_ids.insert(fref.id);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::System, fref, &mut report);
+        }
+
+        // 2b. Table files (.tbl full-state or LSM .run files).
+        for (&tid, comp) in &held.tables {
+            match comp {
+                TableComponent::FullState(fs) => {
+                    if let Some(fref) = fs.file {
+                        known_ids.insert(fref.id);
+                        verify_small_file_on_vfs(
+                            self.vfs.as_ref(),
+                            FileKind::Table,
+                            fref,
+                            &mut report,
+                        );
+                    }
+                }
+                TableComponent::Lsm(lsm) => {
+                    let row_format = latest_table_def(&cat_snap.catalog, tid)
+                        .map(crate::lsm::block_format)
+                        .unwrap_or(BlockFormat::Entries);
+                    for run in lsm.rows.levels.iter().flatten() {
+                        known_ids.insert(run.file.id);
+                        verify_run_file_on_vfs(
+                            self.vfs.as_ref(),
+                            tid,
+                            Tree::Rows,
+                            run,
+                            &row_format,
+                            &mut report,
+                        );
+                    }
+                    for ix_entry in &lsm.indexes {
+                        for run in ix_entry.tree.levels.iter().flatten() {
+                            known_ids.insert(run.file.id);
+                            verify_run_file_on_vfs(
+                                self.vfs.as_ref(),
+                                tid,
+                                Tree::Index(ix_entry.index),
+                                run,
+                                &BlockFormat::Entries,
+                                &mut report,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. Legacy persisted derived (.idx).
+        for (_, d) in held.persisted_derived() {
+            known_ids.insert(d.file.id);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report);
+        }
+
+        // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
+        for (&idx_id, entry) in &held.index_segments {
+            let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
+            let tdef = idx_def
+                .as_ref()
+                .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                .cloned();
+            for seg in entry.segments() {
+                known_ids.insert(seg.file.id);
+                verify_index_segment_on_vfs(
+                    self.vfs.as_ref(),
+                    entry.family,
+                    seg,
+                    idx_def.as_ref(),
+                    tdef.as_ref(),
+                    &mut report,
+                );
+            }
+        }
+
+        // 2e. Out-of-row `.blb` files (manifest + committed pending-manifest).
+        let mut all_blobs: BTreeMap<FileId, FileRef> =
+            held.blobs.iter().map(|(&fid, e)| (fid, e.file)).collect();
+        for e in self.blobs.all_entries() {
+            all_blobs.entry(e.file.id).or_insert(e.file);
+        }
+        for (fid, fref) in all_blobs {
+            known_ids.insert(fid);
+            verify_blob_file_on_vfs(
+                self.vfs.as_ref(),
+                fid,
+                fref,
+                &mut verified_blobs,
+                &mut report,
+            );
+        }
+
+        // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
+        //    active tail segment during online verification (`ADR-0101`). Replay checks start at
+        //    `hold.min_replay_from()` (commits at or below it are already durable in the manifest
+        //    and their earlier chunk segments may have been cleaned up), while per-segment CRC
+        //    checks still cover every segment pinned back to `hold.wal_min_replay_from()`.
+        verify_wal_on_vfs(
+            self.vfs.as_ref(),
+            hold.min_replay_from(),
+            hold.wal_min_replay_from(),
+            false,
+            false,
+            &mut report,
+        );
+
+        // 4. Orphan file check on disk.
+        if options.check_orphans {
+            self.verify_no_orphans(&known_ids, &transient_ids, &mut report);
+        }
+
+        drop(hold);
+        drop(_blob_gc_hold);
+
+        // 5. Cross-structure invariants in bounded memory on the unified snapshot.
+        if let Some(ro) = ro {
+            self.verify_cross_structures_with_vfs(
+                &ro,
+                self.vfs.as_ref(),
+                &verified_blobs,
+                &mut report,
+            );
+        }
+
+        Ok(report)
+    }
+
+    /// Executes one incremental, bounded-memory background scrub step over up to
+    /// `ScrubConfig::max_files_per_step` files, updating [`crate::EngineMetrics::scrub`] and emitting
+    /// [`Event::ScrubCorruption`] on any detected corruption.
+    ///
+    /// Callable directly in `Maintenance::Manual` mode or driven automatically by
+    /// `TaskName::Scrub` when `EngineConfig::scrub.enabled` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after close, or `Poisoned` if the engine is already poisoned.
+    pub fn scrub_step(&self) -> Result<ScrubReport> {
+        let _gate = self.close.enter()?;
+        if self.poisoned() {
+            return Err(Error::Poisoned);
+        }
+
+        let _blob_gc_hold = self.blobs.acquire_gc_hold();
+        let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
+        let max_files = self.config.scrub.max_files_per_step.max(1);
+        let all_targets = self.build_scrub_queue(&hold);
+
+        let batch: Vec<ScrubTarget> = {
+            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            let live_names: HashSet<String> =
+                all_targets.iter().map(ScrubTarget::display_name).collect();
+            cur.scrubbed_in_cycle
+                .retain(|name| live_names.contains(name));
+            let mut unseen: Vec<ScrubTarget> = all_targets
+                .iter()
+                .filter(|t| !cur.scrubbed_in_cycle.contains(&t.display_name()))
+                .cloned()
+                .collect();
+            if unseen.is_empty() && !all_targets.is_empty() {
+                cur.scrubbed_in_cycle.clear();
+                unseen = all_targets;
+            }
+            let take = unseen.len().min(max_files);
+            let batch: Vec<ScrubTarget> = unseen.into_iter().take(take).collect();
+            for target in &batch {
+                cur.scrubbed_in_cycle.insert(target.display_name());
+            }
+            batch
+        };
+
+        let cat_snap = self.catalog_snapshot();
+        let mut step_report = ScrubReport::default();
+
+        for target in batch {
+            let mut tmp = VerifyReport::default();
+            match &target {
+                ScrubTarget::Small(kind, fref) => {
+                    verify_small_file_on_vfs(self.vfs.as_ref(), *kind, *fref, &mut tmp);
+                }
+                ScrubTarget::Run {
+                    table,
+                    tree,
+                    run,
+                    is_row_tree,
+                } => {
+                    let format = if *is_row_tree {
+                        latest_table_def(&cat_snap.catalog, *table)
+                            .map(crate::lsm::block_format)
+                            .unwrap_or(BlockFormat::Entries)
+                    } else {
+                        BlockFormat::Entries
+                    };
+                    verify_run_file_on_vfs(
+                        self.vfs.as_ref(),
+                        *table,
+                        *tree,
+                        run,
+                        &format,
+                        &mut tmp,
+                    );
+                }
+                ScrubTarget::IndexSeg { index, family, seg } => {
+                    let idx_def = latest_index_def(&cat_snap.catalog, *index).cloned();
+                    let tdef = idx_def
+                        .as_ref()
+                        .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
+                        .cloned();
+                    verify_index_segment_on_vfs(
+                        self.vfs.as_ref(),
+                        *family,
+                        seg,
+                        idx_def.as_ref(),
+                        tdef.as_ref(),
+                        &mut tmp,
+                    );
+                }
+                ScrubTarget::Blob(fref) => {
+                    let name = file_name(fref.id, FileKind::Blob);
+                    tmp.files_checked += 1;
+                    match verify_blob_file_full(self.vfs.as_ref(), *fref) {
+                        Ok((_, bytes)) => tmp.bytes_checked += bytes,
+                        Err(e) => tmp.findings.push(VerifyFinding {
+                            kind: VerifyFindingKind::BlobCorrupted,
+                            target: name,
+                            detail: e.to_string(),
+                        }),
+                    }
+                }
+                ScrubTarget::WalSegment(name) => {
+                    tmp.files_checked += 1;
+                    match verify_wal_segment_file(self.vfs.as_ref(), name, false) {
+                        Ok(bytes) => tmp.bytes_checked += bytes,
+                        Err(e) => tmp.findings.push(VerifyFinding {
+                            kind: VerifyFindingKind::WalCorrupted,
+                            target: name.clone(),
+                            detail: e.to_string(),
+                        }),
+                    }
+                }
+            }
+            step_report.files_scrubbed += tmp.files_checked;
+            step_report.bytes_scrubbed =
+                step_report.bytes_scrubbed.saturating_add(tmp.bytes_checked);
+            if !tmp.findings.is_empty() {
+                for f in &tmp.findings {
+                    self.send_event(&Event::ScrubCorruption {
+                        file: f.target.clone(),
+                        detail: f.detail.clone(),
+                    });
+                }
+                step_report.findings.extend(tmp.findings);
+            } else if tmp.files_checked == 0 {
+                // Target may have been retired between queue build and step; ignore cleanly.
+                let _ = target.display_name();
+            }
+        }
+
+        drop(hold);
+        drop(_blob_gc_hold);
+
+        self.tasks.scrub.steps.fetch_add(1, Ordering::Relaxed);
+        self.tasks
+            .scrub
+            .files_scrubbed
+            .fetch_add(step_report.files_scrubbed, Ordering::Relaxed);
+        self.tasks
+            .scrub
+            .bytes_scrubbed
+            .fetch_add(step_report.bytes_scrubbed, Ordering::Relaxed);
+        if !step_report.findings.is_empty() {
+            self.tasks
+                .scrub
+                .corruption_count
+                .fetch_add(step_report.findings.len() as u64, Ordering::Relaxed);
+            self.tasks
+                .scrub
+                .last_step_ok
+                .store(false, Ordering::Relaxed);
+        } else {
+            self.tasks.scrub.last_step_ok.store(true, Ordering::Relaxed);
+        }
+
+        // Compute next rate-limited due timestamp.
+        let now = self.clock().now();
+        let rate_delay = if self.config.scrub.bytes_per_sec > 0 && step_report.bytes_scrubbed > 0 {
+            let nanos = u128::from(step_report.bytes_scrubbed).saturating_mul(1_000_000_000)
+                / u128::from(self.config.scrub.bytes_per_sec);
+            Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+        } else {
+            Duration::ZERO
+        };
+        let pause = self.config.scrub.interval.max(rate_delay);
+        {
+            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            cur.last_end = Some(now);
+            cur.next_due = Some(now.saturating_add(pause));
+        }
+
+        Ok(step_report)
+    }
+
+    /// Spawns the rate-limited background scrub task when `EngineConfig::scrub.enabled` is true.
+    pub(crate) fn spawn_scrub_task(&self) {
+        if !self.config.scrub.enabled {
+            return;
+        }
+        let Some(executor) = &self.tasks.executor else {
+            return;
+        };
+        {
+            let now = self.clock().now();
+            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            cur.last_end = Some(now);
+            cur.next_due = Some(now.saturating_add(self.config.scrub.interval));
+        }
+        let weak = self.tasks.weak.clone();
+        crate::spawn_into(&self.tasks.storage_tasks, StorageTask::Scrub, true, || {
+            executor.spawn(
+                TaskName::Scrub,
+                Box::new(move || {
+                    weak.upgrade().map_or(Step::Done, |e| {
+                        e.guarded_step(TaskName::Scrub, |seen| {
+                            let step = e.scrub_task_step();
+                            e.note_step(TaskName::Scrub, step, false, seen);
+                            step
+                        })
+                    })
+                }),
+            )
+        });
+    }
+
+    fn scrub_task_step(&self) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
+        if self.poisoned() {
+            return Step::Done;
+        }
+        let due = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due;
+        if let Some(due) = due
+            && self.clock().now() < due
+        {
+            self.wake_task_at(StorageTask::Scrub, Some(due));
+            return Step::Idle;
+        }
+        match self.scrub_step() {
+            Ok(_) => {
+                let next_due = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due;
+                if let Some(due) = next_due {
+                    self.wake_task_at(StorageTask::Scrub, Some(due));
+                }
+                Step::Idle
+            }
+            Err(Error::Closed | Error::Poisoned) => Step::Done,
+            Err(_) => Step::Idle,
+        }
+    }
+
+    fn build_scrub_queue(&self, hold: &FileHold) -> Vec<ScrubTarget> {
+        let held = hold.manifest();
+        let mut q = Vec::new();
+        if let Some(fref) = held.system.file {
+            q.push(ScrubTarget::Small(FileKind::System, fref));
+        }
+        for (&tid, comp) in &held.tables {
+            match comp {
+                TableComponent::FullState(fs) => {
+                    if let Some(fref) = fs.file {
+                        q.push(ScrubTarget::Small(FileKind::Table, fref));
+                    }
+                }
+                TableComponent::Lsm(lsm) => {
+                    for run in lsm.rows.levels.iter().flatten() {
+                        q.push(ScrubTarget::Run {
+                            table: tid,
+                            tree: Tree::Rows,
+                            run: run.clone(),
+                            is_row_tree: true,
+                        });
+                    }
+                    for ix in &lsm.indexes {
+                        for run in ix.tree.levels.iter().flatten() {
+                            q.push(ScrubTarget::Run {
+                                table: tid,
+                                tree: Tree::Index(ix.index),
+                                run: run.clone(),
+                                is_row_tree: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (_, d) in held.persisted_derived() {
+            q.push(ScrubTarget::Small(FileKind::Index, d.file));
+        }
+        for (&idx_id, entry) in &held.index_segments {
+            for seg in entry.segments() {
+                q.push(ScrubTarget::IndexSeg {
+                    index: idx_id,
+                    family: entry.family,
+                    seg: *seg,
+                });
+            }
+        }
+        let mut seen_blobs: HashSet<FileId> = HashSet::new();
+        for (&fid, e) in &held.blobs {
+            if seen_blobs.insert(fid) {
+                q.push(ScrubTarget::Blob(e.file));
+            }
+        }
+        for e in self.blobs.all_entries() {
+            if seen_blobs.insert(e.file.id) {
+                q.push(ScrubTarget::Blob(e.file));
+            }
+        }
+        let wal_min = hold.wal_min_replay_from();
+        if let Ok(segs) = list_segments(self.vfs.as_ref()) {
+            // Scrub only sealed (non-final) WAL segments that remain pinned by `FileHold`
+            // (never racing with WAL cleanup of already-covered segments, `ADR-0101`).
+            for (i, (_, name)) in segs.iter().enumerate() {
+                if i + 1 == segs.len() {
+                    break;
+                }
+                if segs[i + 1].0 <= wal_min.next() {
+                    continue;
+                }
+                q.push(ScrubTarget::WalSegment(name.clone()));
+            }
+        }
+        q
+    }
+
+    fn verify_no_orphans(
+        &self,
+        known_ids: &HashSet<FileId>,
+        transient_ids: &HashSet<FileId>,
+        report: &mut VerifyReport,
+    ) {
+        let names = match self.vfs.list() {
+            Ok(n) => n,
+            Err(e) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target: "vfs.list".to_owned(),
+                    detail: e.to_string(),
+                });
+                return;
+            }
+        };
+        // Snapshot the session's active allocation window and latest manifest/transient sets
+        // AFTER `vfs.list()` so concurrent background flushes/compactions allocated before or
+        // during the directory listing are never falsely flagged as orphans (`ADR-0018`, `ADR-0092`).
+        let (session_first_id, allocated_next_id, latest_transient, latest_known) = {
+            let (cp, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let latest_known: HashSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();
+            (
+                cp.session_first_id(),
+                cp.allocated_next_id(),
+                cp.transient_file_ids(),
+                latest_known,
+            )
+        };
+        for name in names {
+            let Some((fid, kind)) = parse_file_name(&name) else {
+                continue;
+            };
+            if known_ids.contains(&fid)
+                || transient_ids.contains(&fid)
+                || latest_known.contains(&fid)
+                || latest_transient.contains(&fid)
+            {
+                continue;
+            }
+            // IDs in `[session_first_id, allocated_next_id)` may belong to concurrent in-flight
+            // writes/flushes/compactions not yet installed in the manifest. Any unreferenced ID
+            // strictly below `session_first_id` or at/above `allocated_next_id` is an orphan.
+            if fid < session_first_id || fid >= allocated_next_id {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::OrphanFile,
+                    target: name,
+                    detail: format!(
+                        "unreferenced {:?} file (id={}) not in manifest, committed blobs, or retire queue",
+                        kind,
+                        fid.get()
+                    ),
+                });
+            }
+        }
+    }
+}

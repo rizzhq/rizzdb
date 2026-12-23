@@ -259,11 +259,11 @@ impl<'e> Txn<'e> {
                 || self
                     .engine
                     .json_bitmaps
-                    .has_unprepared_indexes(&written_ids, &prepared.jbm_deltas.prepared_indexes)
+                    .has_unprepared_indexes(&written_ids, &prepared.jbm_deltas)
                 || self
                     .engine
                     .fts
-                    .has_unprepared_indexes(&written_ids, &prepared.fts_deltas.prepared_indexes);
+                    .has_unprepared_indexes(&written_ids, &prepared.fts_deltas);
             if need_derived_retry {
                 drop(section);
                 match self.prepare_derived_indexes() {
@@ -541,14 +541,14 @@ impl<'e> Txn<'e> {
                 }
             }
             for (ix, _) in &ready_fts {
-                all_derived_cols.extend(ix.columns.iter().copied());
+                all_derived_cols.extend(ix.spec.iter().copied());
             }
             for ix in &fallback_fts {
-                proj_cols.extend(ix.columns.iter().copied());
-                all_derived_cols.extend(ix.columns.iter().copied());
+                proj_cols.extend(ix.spec.iter().copied());
+                all_derived_cols.extend(ix.spec.iter().copied());
             }
             for ix in &jbm_ixs {
-                all_derived_cols.push(ix.column);
+                all_derived_cols.push(ix.spec);
             }
             let has_jbm_update = !jbm_ixs.is_empty()
                 && ops
@@ -556,7 +556,7 @@ impl<'e> Txn<'e> {
                     .any(|(_, op)| matches!(op, WriteOp::Update(..) | WriteOp::Patch(..)));
             if has_jbm_update {
                 for ix in &jbm_ixs {
-                    proj_cols.push(ix.column);
+                    proj_cols.push(ix.spec);
                 }
             }
             proj_cols.sort();

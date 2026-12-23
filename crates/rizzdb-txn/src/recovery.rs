@@ -30,16 +30,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rizzdb_core::{
-    ColumnId, Error, IndexDef, IndexId, Key, Result, RowId, TableDef, TableId, Timestamp, Value,
+    ColumnId, Error, IndexDef, IndexId, Key, Result, RowId, TableDef, TableId, Timestamp,
 };
 #[cfg(feature = "testing")]
 use rizzdb_log::Phase;
-use rizzdb_log::files::{FileKind, corrupted, file_name};
-use rizzdb_log::manifest::{
-    EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry,
-    ManifestEdit, RepKey,
-};
-use rizzdb_log::record::MutationOp;
+use rizzdb_log::files::{FileKind, corrupted};
+use rizzdb_log::manifest::{EditOp, IndexSegmentFamily, IndexSegmentsEdit, ManifestEdit, RepKey};
 use rizzdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, ResolvedRows, RowLookup,
     extend_lease_before_replay, validate_commit_rows,
@@ -47,117 +43,19 @@ use rizzdb_log::recovery::{
 use rizzdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
-use crate::bitmap_segments::{
-    BlockCacheAdapter, DEFAULT_MAX_DELTA_BYTES, RecoveredBitmapLive, alloc_segment_file_id,
-    build_base_segment_with_cache,
-};
-use crate::fts::{
-    RecoveredFtsLive, RecoveredFtsSeg, build_fts_base_segment_with_cache, extract_title_body_into,
-    fts_max_delta_bytes, open_fts_entry,
-};
-use crate::json_bitmap::{
-    RecoveredJsonBitmapLive, RecoveredJsonBitmapSeg, build_json_base_segment_with_cache,
-    open_json_bitmap_entry,
-};
 use crate::lsm::LsmEnv;
-use crate::table::Projection;
+use crate::seg_store::{BlockCacheAdapter, DEFAULT_MAX_DELTA_BYTES, RecoveredSegMap};
 use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table,
     write_and_install_with_bitmaps,
 };
-use rizzdb_index::fts::{FtsInsertScratch, PreparedFtsDoc};
-use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
 use rizzdb_index::segment::cache::SegmentCache;
-use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
-use rizzdb_index::segment::fulltext::{
-    FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader, flush_fts_delta_to_segment,
-};
-use rizzdb_index::segment::json_bitmap::{
-    JsonBitmapDelta, JsonBitmapSegmentReader, JsonRowChange, JsonSegmentExpect, PreparedJsonKeySet,
-    flush_json_delta_to_segment,
-};
-use rizzdb_index::segment::merge::flush_delta_to_segment;
 use rizzdb_sync::locks::LockStats;
 
 /// Reasons any derived index was rebuilt during recovery (mid-CREATE crash or P3 corrupt file).
 #[derive(Default)]
 struct DerivedReport {
     rebuilt: Vec<(RepKey, String)>,
-}
-
-/// One recovered segmented bitmap index (`ADR-0083`) loaded from `manifest.index_segments` before
-/// WAL replay, accumulating replayed WAL tail mutations in `delta` (spilling to `.seg` if
-/// `delta.approx_bytes() >= max_delta_bytes` while the pre-replay lease has room).
-struct RecoveredBitmapSeg {
-    def: IndexDef,
-    positions: Vec<PositionHeader>,
-    base: Option<Arc<BitmapSegmentReader>>,
-    deltas: Vec<Arc<BitmapSegmentReader>>,
-    delta: BitmapDelta,
-    spilled: Vec<(IndexSegmentRef, Arc<BitmapSegmentReader>)>,
-    replay_from: Timestamp,
-    replayed: bool,
-    lower: Timestamp,
-    upper: Timestamp,
-    bytes_read: u64,
-}
-
-fn open_bitmap_entry(
-    def: &IndexDef,
-    table_def: &TableDef,
-    entry: &IndexSegmentsEntry,
-    vfs: &dyn Vfs,
-    cache: &Arc<dyn SegmentCache>,
-) -> Result<RecoveredBitmapSeg> {
-    let positions = PositionHeader::positions_of(def, table_def);
-    let expect = BitmapSegmentExpect {
-        def: def.clone(),
-        positions: positions.clone(),
-    };
-    let mut bytes_read = 0u64;
-    let mut lower = entry.replay_from;
-    let base = match entry.base {
-        Some(seg_ref) => {
-            let r = Arc::new(BitmapSegmentReader::open(
-                vfs,
-                &seg_ref,
-                &expect,
-                Arc::clone(cache),
-            )?);
-            bytes_read = bytes_read.saturating_add(seg_ref.file.len);
-            lower = r.meta().lower_ts;
-            Some(r)
-        }
-        None => None,
-    };
-    let mut deltas = Vec::with_capacity(entry.deltas.len());
-    for seg_ref in &entry.deltas {
-        let r = Arc::new(BitmapSegmentReader::open(
-            vfs,
-            seg_ref,
-            &expect,
-            Arc::clone(cache),
-        )?);
-        bytes_read = bytes_read.saturating_add(seg_ref.file.len);
-        if base.is_none() && deltas.is_empty() {
-            lower = r.meta().lower_ts;
-        }
-        deltas.push(r);
-    }
-    let num_pos = positions.len();
-    Ok(RecoveredBitmapSeg {
-        def: def.clone(),
-        positions,
-        base,
-        deltas,
-        delta: BitmapDelta::empty(num_pos),
-        spilled: Vec::new(),
-        replay_from: entry.replay_from,
-        replayed: false,
-        lower,
-        upper: entry.replay_from,
-        bytes_read,
-    })
 }
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
@@ -222,19 +120,12 @@ pub(crate) struct EngineReplay<'a> {
     /// Per table, the last replayed commit that mutated it (the engine's last-mutation
     /// timestamps start here; 0 for a table without one).
     last_mutation: BTreeMap<TableId, Timestamp>,
-    /// Segmented bitmap indexes opened from `manifest.index_segments` (`ADR-0083`).
-    bitmap_segs: BTreeMap<IndexId, RecoveredBitmapSeg>,
-    /// Manifest `index_segments` entries for bitmap indexes created after `checkpoint_ts`
-    /// (attached when WAL replay encounters their `CreateIndex`).
-    uncreated_bitmap_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
-    /// Segmented JSON bitmap indexes opened from `manifest.index_segments` (`ADR-0083`).
-    json_bitmap_segs: BTreeMap<IndexId, RecoveredJsonBitmapSeg>,
-    /// Manifest `index_segments` entries for JSON bitmap indexes created after `checkpoint_ts`.
-    uncreated_json_bitmap_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
-    /// Segmented full-text indexes opened from `manifest.index_segments` (`ADR-0083`).
-    fts_segs: BTreeMap<IndexId, RecoveredFtsSeg>,
-    /// Manifest `index_segments` entries for FTS indexes created after `checkpoint_ts`.
-    uncreated_fts_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
+    /// Segmented bitmap indexes opened from `manifest.index_segments` (`ADR-0107`).
+    bitmap_segs: RecoveredSegMap<crate::bitmap_segments::BitmapFamily>,
+    /// Segmented JSON bitmap indexes opened from `manifest.index_segments` (`ADR-0107`).
+    json_bitmap_segs: RecoveredSegMap<crate::json_bitmap::JsonBitmapFamily>,
+    /// Segmented full-text indexes opened from `manifest.index_segments` (`ADR-0107`).
+    fts_segs: RecoveredSegMap<crate::fts::FtsFamily>,
     /// Reasons any derived index was rebuilt during recovery.
     derived: DerivedReport,
     /// Out-of-row `.blb` files discovered in WAL records during replay (`ADR-0089`).
@@ -423,96 +314,47 @@ impl<'a> EngineReplay<'a> {
         let replay_spill_bytes =
             max_delta_bytes.max((config.lsm.memory_budget / 2).min(128 * 1024 * 1024));
         let mut derived = DerivedReport::default();
-        let mut bitmap_segs = BTreeMap::new();
-        let mut uncreated_bitmap_segments = BTreeMap::new();
-        let mut json_bitmap_segs = BTreeMap::new();
-        let mut uncreated_json_bitmap_segments = BTreeMap::new();
-        let mut fts_segs = BTreeMap::new();
-        let mut uncreated_fts_segments = BTreeMap::new();
+        let mut bitmap_segs = RecoveredSegMap::<crate::bitmap_segments::BitmapFamily>::default();
+        let mut json_bitmap_segs =
+            RecoveredSegMap::<crate::json_bitmap::JsonBitmapFamily>::default();
+        let mut fts_segs = RecoveredSegMap::<crate::fts::FtsFamily>::default();
         if config.test_load_representations() {
             for (&idx_id, entry) in &plan.manifest.index_segments {
+                let catalog_def = catalog.indexes.get(&idx_id).map(|(d, _)| d);
+                let is_dropped_or_failed = catalog.lifecycle.index_dropped.contains_key(&idx_id)
+                    || catalog.lifecycle.index_failed.contains_key(&idx_id);
+                let table_def = tables.get(&entry.table).map(|t| &t.def);
                 match entry.family {
-                    IndexSegmentFamily::Bitmap => {
-                        if let Some((def, _created)) = catalog.indexes.get(&idx_id) {
-                            if catalog.lifecycle.index_dropped.contains_key(&idx_id)
-                                || catalog.lifecycle.index_failed.contains_key(&idx_id)
-                                || !matches!(def.kind, rizzdb_core::IndexKind::Bitmap { .. })
-                                || def.table != entry.table
-                            {
-                                continue;
-                            }
-                            let Some(t) = tables.get(&entry.table) else {
-                                continue;
-                            };
-                            match open_bitmap_entry(def, &t.def, entry, vfs, &seg_cache) {
-                                Ok(seg) => {
-                                    bitmap_segs.insert(idx_id, seg);
-                                }
-                                Err(e) => {
-                                    derived.rebuilt.push((
-                                        RepKey::Index(idx_id),
-                                        format!("segment load failed: {e}"),
-                                    ));
-                                }
-                            }
-                        } else {
-                            uncreated_bitmap_segments.insert(idx_id, entry.clone());
-                        }
-                    }
-                    IndexSegmentFamily::JsonBitmap => {
-                        if let Some((def, _created)) = catalog.indexes.get(&idx_id) {
-                            let Some(col) = def.json_bitmap_column() else {
-                                continue;
-                            };
-                            if catalog.lifecycle.index_dropped.contains_key(&idx_id)
-                                || catalog.lifecycle.index_failed.contains_key(&idx_id)
-                                || def.table != entry.table
-                                || !tables.contains_key(&entry.table)
-                            {
-                                continue;
-                            }
-                            match open_json_bitmap_entry(def, col, entry, vfs, &seg_cache) {
-                                Ok(seg) => {
-                                    json_bitmap_segs.insert(idx_id, seg);
-                                }
-                                Err(e) => {
-                                    derived.rebuilt.push((
-                                        RepKey::Index(idx_id),
-                                        format!("json segment load failed: {e}"),
-                                    ));
-                                }
-                            }
-                        } else {
-                            uncreated_json_bitmap_segments.insert(idx_id, entry.clone());
-                        }
-                    }
-                    IndexSegmentFamily::Fulltext => {
-                        if let Some((def, _created)) = catalog.indexes.get(&idx_id) {
-                            let rizzdb_core::IndexKind::Fulltext { columns } = &def.kind else {
-                                continue;
-                            };
-                            if catalog.lifecycle.index_dropped.contains_key(&idx_id)
-                                || catalog.lifecycle.index_failed.contains_key(&idx_id)
-                                || def.table != entry.table
-                                || !tables.contains_key(&entry.table)
-                            {
-                                continue;
-                            }
-                            match open_fts_entry(def, columns.clone(), entry, vfs, &seg_cache) {
-                                Ok(seg) => {
-                                    fts_segs.insert(idx_id, seg);
-                                }
-                                Err(e) => {
-                                    derived.rebuilt.push((
-                                        RepKey::Index(idx_id),
-                                        format!("fts segment load failed: {e}"),
-                                    ));
-                                }
-                            }
-                        } else {
-                            uncreated_fts_segments.insert(idx_id, entry.clone());
-                        }
-                    }
+                    IndexSegmentFamily::Bitmap => bitmap_segs.load_manifest_entry(
+                        idx_id,
+                        entry,
+                        catalog_def,
+                        is_dropped_or_failed,
+                        table_def,
+                        vfs,
+                        &seg_cache,
+                        &mut derived.rebuilt,
+                    ),
+                    IndexSegmentFamily::JsonBitmap => json_bitmap_segs.load_manifest_entry(
+                        idx_id,
+                        entry,
+                        catalog_def,
+                        is_dropped_or_failed,
+                        table_def,
+                        vfs,
+                        &seg_cache,
+                        &mut derived.rebuilt,
+                    ),
+                    IndexSegmentFamily::Fulltext => fts_segs.load_manifest_entry(
+                        idx_id,
+                        entry,
+                        catalog_def,
+                        is_dropped_or_failed,
+                        table_def,
+                        vfs,
+                        &seg_cache,
+                        &mut derived.rebuilt,
+                    ),
                 }
             }
         }
@@ -529,11 +371,8 @@ impl<'a> EngineReplay<'a> {
             tables,
             last_mutation: BTreeMap::new(),
             bitmap_segs,
-            uncreated_bitmap_segments,
             json_bitmap_segs,
-            uncreated_json_bitmap_segments,
             fts_segs,
-            uncreated_fts_segments,
             derived,
             wal_blobs: BTreeMap::new(),
             chunked_ts: None,
@@ -669,9 +508,9 @@ impl RowLookup for EngineReplay<'_> {
         let t = self.table(table);
         !t.indexes.is_empty()
             || !t.pending.is_empty()
-            || self.bitmap_segs.values().any(|b| b.def.table == table)
-            || self.json_bitmap_segs.values().any(|b| b.def.table == table)
-            || self.fts_segs.values().any(|b| b.def.table == table)
+            || self.bitmap_segs.keep_row(table)
+            || self.json_bitmap_segs.keep_row(table)
+            || self.fts_segs.keep_row(table)
     }
 }
 
@@ -683,23 +522,14 @@ impl ReplayTarget for EngineReplay<'_> {
     /// The lowest `replay_from` of the loaded segmented bitmap/JSON-bitmap/FTS indexes over
     /// `table` (replay routing).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
-        self.bitmap_segs
-            .values()
-            .filter(|b| b.def.table == table)
-            .map(|b| b.replay_from)
-            .chain(
-                self.json_bitmap_segs
-                    .values()
-                    .filter(|b| b.def.table == table)
-                    .map(|b| b.replay_from),
-            )
-            .chain(
-                self.fts_segs
-                    .values()
-                    .filter(|b| b.def.table == table)
-                    .map(|b| b.replay_from),
-            )
-            .min()
+        [
+            self.bitmap_segs.min_replay_from(table),
+            self.json_bitmap_segs.min_replay_from(table),
+            self.fts_segs.min_replay_from(table),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -743,9 +573,6 @@ impl ReplayTarget for EngineReplay<'_> {
                     format!("replayed CreateIndex for unknown table {}", def.table),
                 )
             })?;
-            // An install at or above `T0` named every tree of the table, so an LSM entry with
-            // `replay_from ≥ T0` that lacks the index's tree is corrupt (an empty tree would lose
-            // the flushed entries), unless replay meets its `DropIndex` (the end of replay checks).
             if ts <= table.replay_from
                 && table
                     .entry_indexes
@@ -761,100 +588,40 @@ impl ReplayTarget for EngineReplay<'_> {
                 .push((rizzdb_index::ordered::OrderedIx::new(def, &table.def), ts));
             return Ok(());
         }
-        if matches!(def.kind, rizzdb_core::IndexKind::Bitmap { .. })
-            && self.config.test_load_representations()
-            && let Some(entry) = self.uncreated_bitmap_segments.remove(&def.id)
-            && entry.table == def.table
-            && let Some(table) = self.tables.get(&def.table)
-        {
-            match open_bitmap_entry(def, &table.def, &entry, self.vfs, &self.seg_cache) {
-                Ok(seg) => {
-                    self.bitmap_segs.insert(def.id, seg);
-                }
-                Err(e) => {
-                    self.derived
-                        .rebuilt
-                        .push((RepKey::Index(def.id), format!("segment load failed: {e}")));
-                }
-            }
-        }
-        if let Some(col) = def.json_bitmap_column()
-            && self.config.test_load_representations()
-            && let Some(entry) = self.uncreated_json_bitmap_segments.remove(&def.id)
-            && entry.table == def.table
-            && self.tables.contains_key(&def.table)
-        {
-            match open_json_bitmap_entry(def, col, &entry, self.vfs, &self.seg_cache) {
-                Ok(seg) => {
-                    self.json_bitmap_segs.insert(def.id, seg);
-                }
-                Err(e) => {
-                    self.derived.rebuilt.push((
-                        RepKey::Index(def.id),
-                        format!("json segment load failed: {e}"),
-                    ));
-                }
-            }
-        }
-        if let rizzdb_core::IndexKind::Fulltext { columns } = &def.kind
-            && self.config.test_load_representations()
-            && let Some(entry) = self.uncreated_fts_segments.remove(&def.id)
-            && entry.table == def.table
-            && self.tables.contains_key(&def.table)
-        {
-            match open_fts_entry(def, columns.clone(), &entry, self.vfs, &self.seg_cache) {
-                Ok(seg) => {
-                    self.fts_segs.insert(def.id, seg);
-                }
-                Err(e) => {
-                    self.derived.rebuilt.push((
-                        RepKey::Index(def.id),
-                        format!("fts segment load failed: {e}"),
-                    ));
-                }
-            }
-        }
+        let tdef = self.tables.get(&def.table).map(|t| t.def.clone());
+        let load_reps = self.config.test_load_representations();
+        self.bitmap_segs.on_create_index(
+            def,
+            tdef.as_ref(),
+            load_reps,
+            self.vfs,
+            &self.seg_cache,
+            &mut self.derived.rebuilt,
+        );
+        self.json_bitmap_segs.on_create_index(
+            def,
+            tdef.as_ref(),
+            load_reps,
+            self.vfs,
+            &self.seg_cache,
+            &mut self.derived.rebuilt,
+        );
+        self.fts_segs.on_create_index(
+            def,
+            tdef.as_ref(),
+            load_reps,
+            self.vfs,
+            &self.seg_cache,
+            &mut self.derived.rebuilt,
+        );
         Ok(())
     }
 
     /// An index dropped in the replayed tail.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
-        if let Some(seg) = self.bitmap_segs.remove(&index) {
-            let fids: Vec<rizzdb_log::files::FileId> =
-                seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-            drop(seg);
-            for fid in fids {
-                let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                    fid,
-                    rizzdb_log::files::FileKind::IndexSegment,
-                ));
-            }
-        }
-        self.uncreated_bitmap_segments.remove(&index);
-        if let Some(seg) = self.json_bitmap_segs.remove(&index) {
-            let fids: Vec<rizzdb_log::files::FileId> =
-                seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-            drop(seg);
-            for fid in fids {
-                let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                    fid,
-                    rizzdb_log::files::FileKind::IndexSegment,
-                ));
-            }
-        }
-        self.uncreated_json_bitmap_segments.remove(&index);
-        if let Some(seg) = self.fts_segs.remove(&index) {
-            let fids: Vec<rizzdb_log::files::FileId> =
-                seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-            drop(seg);
-            for fid in fids {
-                let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                    fid,
-                    rizzdb_log::files::FileKind::IndexSegment,
-                ));
-            }
-        }
-        self.uncreated_fts_segments.remove(&index);
+        self.bitmap_segs.on_drop_index(index, self.vfs);
+        self.json_bitmap_segs.on_drop_index(index, self.vfs);
+        self.fts_segs.on_drop_index(index, self.vfs);
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
             table.missing_trees.retain(|(i, _)| *i != index);
@@ -869,68 +636,9 @@ impl ReplayTarget for EngineReplay<'_> {
     /// so recovery re-persist omits it and `open` never keeps memtables or spawns storage tasks
     /// for it.
     fn drop_table(&mut self, table: TableId, _ts: Timestamp) {
-        let dropped_ids: Vec<rizzdb_core::IndexId> = self
-            .bitmap_segs
-            .iter()
-            .filter(|(_, b)| b.def.table == table)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in dropped_ids {
-            if let Some(seg) = self.bitmap_segs.remove(&id) {
-                let fids: Vec<rizzdb_log::files::FileId> =
-                    seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-                drop(seg);
-                for fid in fids {
-                    let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                        fid,
-                        rizzdb_log::files::FileKind::IndexSegment,
-                    ));
-                }
-            }
-        }
-        self.uncreated_bitmap_segments
-            .retain(|_, e| e.table != table);
-        let dropped_jbm_ids: Vec<rizzdb_core::IndexId> = self
-            .json_bitmap_segs
-            .iter()
-            .filter(|(_, b)| b.def.table == table)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in dropped_jbm_ids {
-            if let Some(seg) = self.json_bitmap_segs.remove(&id) {
-                let fids: Vec<rizzdb_log::files::FileId> =
-                    seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-                drop(seg);
-                for fid in fids {
-                    let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                        fid,
-                        rizzdb_log::files::FileKind::IndexSegment,
-                    ));
-                }
-            }
-        }
-        self.uncreated_json_bitmap_segments
-            .retain(|_, e| e.table != table);
-        let dropped_fts_ids: Vec<rizzdb_core::IndexId> = self
-            .fts_segs
-            .iter()
-            .filter(|(_, b)| b.def.table == table)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in dropped_fts_ids {
-            if let Some(seg) = self.fts_segs.remove(&id) {
-                let fids: Vec<rizzdb_log::files::FileId> =
-                    seg.spilled.iter().map(|(r, _)| r.file.id).collect();
-                drop(seg);
-                for fid in fids {
-                    let _ = self.vfs.remove(&rizzdb_log::files::file_name(
-                        fid,
-                        rizzdb_log::files::FileKind::IndexSegment,
-                    ));
-                }
-            }
-        }
-        self.uncreated_fts_segments.retain(|_, e| e.table != table);
+        self.bitmap_segs.on_drop_table(table, self.vfs);
+        self.json_bitmap_segs.on_drop_table(table, self.vfs);
+        self.fts_segs.on_drop_table(table, self.vfs);
         self.tables.remove(&table);
     }
 
@@ -968,196 +676,25 @@ impl ReplayTarget for EngineReplay<'_> {
         self.chunked_ts = Some(ts);
         self.derived_spill_blocked = false;
         self.chunked_builders.clear();
-        // Pre-spill any non-empty derived index delta carrying commits strictly older than `ts`
-        // so mid-chunk spills during `ts` emit clean `[ts, ts]` delta segments rather than
-        // `[older, ts]` followed by `[ts, ts]`. If any pre-spill is skipped (exhausted lease or
-        // transient I/O error), block mid-chunk derived spills for this commit.
-        let can_spill = |cp: &rizzdb_sync::sync::EngineMutex<Checkpointer>| {
-            let (c, _rank) = lock_manifest(cp);
-            c.next_id().get() < c.current().next_file_id.get()
-        };
-        for seg in self.bitmap_segs.values_mut() {
-            if !seg.delta.is_empty() && seg.delta.min_ts.is_some_and(|m| m < ts) {
-                if !can_spill(self.checkpointer) {
-                    self.derived_spill_blocked = true;
-                    continue;
-                }
-                let fid = alloc_segment_file_id(self.checkpointer)?;
-                let as_base = seg.base.is_none()
-                    && seg.deltas.is_empty()
-                    && seg.spilled.is_empty()
-                    && seg.delta.live_del.is_empty()
-                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
-                let spill_ts = seg.delta.max_ts;
-                match flush_delta_to_segment(
-                    self.vfs,
-                    fid,
-                    seg.def.id,
-                    seg.def.table,
-                    seg.positions.clone(),
-                    &seg.delta,
-                    as_base,
-                    seg.lower,
-                    spill_ts,
-                ) {
-                    Ok(seg_ref) => {
-                        let expect = BitmapSegmentExpect {
-                            def: seg.def.clone(),
-                            positions: seg.positions.clone(),
-                        };
-                        match BitmapSegmentReader::open(
-                            self.vfs,
-                            &seg_ref,
-                            &expect,
-                            Arc::clone(&self.seg_cache),
-                        ) {
-                            Ok(r) => {
-                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                seg.delta = BitmapDelta::empty(seg.positions.len());
-                                seg.lower = seg.lower.max(spill_ts);
-                            }
-                            Err(e) => {
-                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                                if !matches!(e, Error::Io { .. }) {
-                                    return Err(e);
-                                }
-                                self.derived_spill_blocked = true;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        if !matches!(e, Error::Io { .. }) {
-                            return Err(e);
-                        }
-                        self.derived_spill_blocked = true;
-                    }
-                }
-            }
-        }
-        for seg in self.json_bitmap_segs.values_mut() {
-            if !seg.active.is_empty() && seg.active.min_ts < ts {
-                if !can_spill(self.checkpointer) {
-                    self.derived_spill_blocked = true;
-                    continue;
-                }
-                let fid = alloc_segment_file_id(self.checkpointer)?;
-                let as_base = seg.base.is_none()
-                    && seg.deltas.is_empty()
-                    && seg.spilled.is_empty()
-                    && seg.active.live_del.is_empty()
-                    && seg.active.overflow_any_del.is_empty()
-                    && seg.active.del.is_empty();
-                let spill_ts = seg.active.max_ts;
-                match flush_json_delta_to_segment(
-                    self.vfs,
-                    fid,
-                    seg.def.id,
-                    seg.def.table,
-                    seg.column,
-                    &seg.active,
-                    as_base,
-                    seg.lower,
-                    spill_ts,
-                ) {
-                    Ok(seg_ref) => {
-                        let expect = JsonSegmentExpect {
-                            index: seg.def.id,
-                            table: seg.def.table,
-                            column: seg.column,
-                            is_base: seg_ref.is_base,
-                        };
-                        match JsonBitmapSegmentReader::open(
-                            self.vfs,
-                            &seg_ref,
-                            &expect,
-                            Arc::clone(&self.seg_cache),
-                        ) {
-                            Ok(r) => {
-                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                seg.active = JsonBitmapDelta::empty();
-                                seg.lower = seg.lower.max(spill_ts);
-                            }
-                            Err(e) => {
-                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                                if !matches!(e, Error::Io { .. }) {
-                                    return Err(e);
-                                }
-                                self.derived_spill_blocked = true;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        if !matches!(e, Error::Io { .. }) {
-                            return Err(e);
-                        }
-                        self.derived_spill_blocked = true;
-                    }
-                }
-            }
-        }
-        for seg in self.fts_segs.values_mut() {
-            if !seg.active.is_empty() && seg.active.min_ts < ts {
-                if !can_spill(self.checkpointer) {
-                    self.derived_spill_blocked = true;
-                    continue;
-                }
-                let fid = alloc_segment_file_id(self.checkpointer)?;
-                let as_base = seg.base.is_none()
-                    && seg.deltas.is_empty()
-                    && seg.spilled.is_empty()
-                    && seg.active.deleted.is_empty()
-                    && seg.active.doc_count_delta >= 0;
-                let spill_ts = seg.active.max_ts;
-                match flush_fts_delta_to_segment(
-                    self.vfs,
-                    fid,
-                    seg.def.id,
-                    seg.def.table,
-                    &seg.columns,
-                    &seg.active,
-                    as_base,
-                    seg.lower,
-                    spill_ts,
-                ) {
-                    Ok(seg_ref) => {
-                        let expect = FtsSegmentExpect {
-                            index: seg.def.id,
-                            table: seg.def.table,
-                            columns: seg.columns.clone(),
-                            is_base: seg_ref.is_base,
-                        };
-                        match FtsSegmentReader::open(
-                            self.vfs,
-                            &seg_ref,
-                            &expect,
-                            Arc::clone(&self.seg_cache),
-                        ) {
-                            Ok(r) => {
-                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                seg.active = FtsDelta::empty();
-                                seg.lower = seg.lower.max(spill_ts);
-                            }
-                            Err(e) => {
-                                let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                                if !matches!(e, Error::Io { .. }) {
-                                    return Err(e);
-                                }
-                                self.derived_spill_blocked = true;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        if !matches!(e, Error::Io { .. }) {
-                            return Err(e);
-                        }
-                        self.derived_spill_blocked = true;
-                    }
-                }
-            }
-        }
+        let b1 = self.bitmap_segs.pre_spill_before_chunked(
+            ts,
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+        )?;
+        let b2 = self.json_bitmap_segs.pre_spill_before_chunked(
+            ts,
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+        )?;
+        let b3 = self.fts_segs.pre_spill_before_chunked(
+            ts,
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+        )?;
+        self.derived_spill_blocked = b1 || b2 || b3;
         Ok(())
     }
 
@@ -1333,806 +870,59 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
             }
         }
-        // Recovery step 3 (segmented bitmaps): apply WAL tail mutations above each index's
-        // `replay_from` into its in-memory `BitmapDelta`, spilling if it reaches `max_delta_bytes`.
-        if !self.bitmap_segs.is_empty() {
-            let mut run_at = 0;
-            for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
-                let run_prevs = &prevs[run_at..run_at + run.len()];
-                let run_images = &rows.images[run_at..run_at + run.len()];
-                run_at += run.len();
-                let table_id = run[0].table;
-                let target_ids: Vec<IndexId> = self
-                    .bitmap_segs
-                    .iter()
-                    .filter(|(_, b)| b.def.table == table_id && b.replay_from < ts)
-                    .map(|(&id, _)| id)
-                    .collect();
-                if target_ids.is_empty() {
-                    continue;
-                }
-                let table_replayed = self.applies(ts)(table_id);
-                let Some(t) = self.tables.get(&table_id) else {
-                    continue;
-                };
-                let table_def = t.def.clone();
-                let reader = t.table.reader.clone();
-
-                // When the table itself already flushed `ts` (`idx.replay_from < ts <= table.replay_from`),
-                // read pre-images (at `ts - 1`) and patch after-images (at `ts`) via projected
-                // `multi_get` over the union of bitmap-indexed columns.
-                let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
-                for &idx_id in &target_ids {
-                    let Some(seg) = self.bitmap_segs.get(&idx_id) else {
-                        continue;
-                    };
-                    for p in seg.def.bitmap_positions() {
-                        col_set.insert(p.column);
-                    }
-                }
-                let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
-                let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                let mut after_patch_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                if !table_replayed {
-                    let prev_ts = Timestamp::new(ts.get().saturating_sub(1));
-                    let all_ids: Vec<RowId> = run.iter().map(|m| m.row_id).collect();
-                    if prev_ts > Timestamp::ZERO {
-                        for chunk in all_ids.chunks(4096) {
-                            let batch = reader
-                                .multi_get(
-                                    prev_ts,
-                                    chunk,
-                                    Projection::Columns {
-                                        def: &table_def,
-                                        columns: &proj_cols,
-                                    },
-                                    crate::table::ReadCache::Fill,
-                                )?
-                                .into_batch()
-                                .ok_or_else(|| Error::CheckpointCorrupted {
-                                    file: format!("table {table_id}"),
-                                    reason: "projected multi_get did not return column batch"
-                                        .to_owned(),
-                                })?;
-                            for (j, &rid) in batch.row_ids.iter().enumerate() {
-                                old_by_row
-                                    .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                            }
-                        }
-                    }
-                    let patch_ids: Vec<RowId> = run
-                        .iter()
-                        .filter(|m| matches!(m.op, MutationOp::Patch { .. }))
-                        .map(|m| m.row_id)
-                        .collect();
-                    for chunk in patch_ids.chunks(4096) {
-                        let batch = reader
-                            .multi_get(
-                                ts,
-                                chunk,
-                                Projection::Columns {
-                                    def: &table_def,
-                                    columns: &proj_cols,
-                                },
-                                crate::table::ReadCache::Fill,
-                            )?
-                            .into_batch()
-                            .ok_or_else(|| Error::CheckpointCorrupted {
-                                file: format!("table {table_id}"),
-                                reason: "projected multi_get did not return column batch"
-                                    .to_owned(),
-                            })?;
-                        for (j, &rid) in batch.row_ids.iter().enumerate() {
-                            after_patch_by_row
-                                .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                        }
-                    }
-                }
-
-                for idx_id in target_ids {
-                    let Some(seg) = self.bitmap_segs.get_mut(&idx_id) else {
-                        continue;
-                    };
-                    let positions = seg.def.bitmap_positions();
-                    let mut pos_proj_idx = Vec::with_capacity(positions.len());
-                    for p in positions {
-                        let idx = proj_cols.binary_search(&p.column).map_err(|_| {
-                            Error::CheckpointCorrupted {
-                                file: format!("index {idx_id}"),
-                                reason: format!(
-                                    "bitmap column {} missing from projection",
-                                    p.column
-                                ),
-                            }
-                        })?;
-                        pos_proj_idx.push(idx);
-                    }
-                    let mut changes = Vec::with_capacity(run.len());
-                    for (i, m) in run.iter().enumerate() {
-                        let old_codes = if table_replayed {
-                            if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
-                                let mut codes = Vec::with_capacity(positions.len());
-                                for p in positions {
-                                    let val = crate::blobs::resolve_slot_cow(
-                                        r,
-                                        &table_def,
-                                        p.column,
-                                        blob_reader.as_ref(),
-                                    )?;
-                                    codes.push(p.code_of(val.as_ref()));
-                                }
-                                Some(codes)
-                            } else {
-                                None
-                            }
-                        } else {
-                            old_by_row.get(&m.row_id).map(|vals| {
-                                positions
-                                    .iter()
-                                    .zip(&pos_proj_idx)
-                                    .map(|(p, &pi)| p.code_of(&vals[pi]))
-                                    .collect::<Vec<Value>>()
-                            })
-                        };
-                        let new_codes = if table_replayed {
-                            if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
-                                let mut codes = Vec::with_capacity(positions.len());
-                                for p in positions {
-                                    let val = crate::blobs::resolve_slot_cow(
-                                        r,
-                                        &table_def,
-                                        p.column,
-                                        blob_reader.as_ref(),
-                                    )?;
-                                    codes.push(p.code_of(val.as_ref()));
-                                }
-                                Some(codes)
-                            } else {
-                                None
-                            }
-                        } else {
-                            match &m.op {
-                                MutationOp::Put(r) => {
-                                    let mut codes = Vec::with_capacity(positions.len());
-                                    for p in positions {
-                                        let val = crate::blobs::resolve_slot_cow(
-                                            r,
-                                            &table_def,
-                                            p.column,
-                                            blob_reader.as_ref(),
-                                        )?;
-                                        codes.push(p.code_of(val.as_ref()));
-                                    }
-                                    Some(codes)
-                                }
-                                MutationOp::Delete => None,
-                                MutationOp::Patch { .. } => {
-                                    after_patch_by_row.get(&m.row_id).map(|vals| {
-                                        positions
-                                            .iter()
-                                            .zip(&pos_proj_idx)
-                                            .map(|(p, &pi)| p.code_of(&vals[pi]))
-                                            .collect::<Vec<Value>>()
-                                    })
-                                }
-                            }
-                        };
-                        if old_codes == new_codes {
-                            continue;
-                        }
-                        changes.push(BitmapRowChange {
-                            row_seq: m.row_id.sequence,
-                            old_codes,
-                            new_codes,
-                        });
-                    }
-                    if !changes.is_empty() {
-                        seg.delta.apply_batch(ts, &changes);
-                        seg.replayed = true;
-                        seg.upper = seg.upper.max(ts);
-                        if seg.delta.approx_bytes() >= self.replay_spill_bytes
-                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
-                        {
-                            let can_spill = {
-                                let (c, _rank) = lock_manifest(self.checkpointer);
-                                c.next_id().get() < c.current().next_file_id.get()
-                            };
-                            if can_spill {
-                                let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = self.chunked_ts != Some(ts)
-                                    && seg.base.is_none()
-                                    && seg.deltas.is_empty()
-                                    && seg.spilled.is_empty()
-                                    && seg.delta.live_del.is_empty()
-                                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
-                                match flush_delta_to_segment(
-                                    self.vfs,
-                                    fid,
-                                    seg.def.id,
-                                    seg.def.table,
-                                    seg.positions.clone(),
-                                    &seg.delta,
-                                    as_base,
-                                    seg.lower,
-                                    ts,
-                                ) {
-                                    Ok(seg_ref) => {
-                                        let expect = BitmapSegmentExpect {
-                                            def: seg.def.clone(),
-                                            positions: seg.positions.clone(),
-                                        };
-                                        match BitmapSegmentReader::open(
-                                            self.vfs,
-                                            &seg_ref,
-                                            &expect,
-                                            Arc::clone(&self.seg_cache),
-                                        ) {
-                                            Ok(r) => {
-                                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                                seg.delta = BitmapDelta::empty(seg.positions.len());
-                                                seg.lower = seg.lower.max(ts);
-                                            }
-                                            Err(e) => {
-                                                let _ = self.vfs.remove(&file_name(
-                                                    fid,
-                                                    FileKind::IndexSegment,
-                                                ));
-                                                if !matches!(e, Error::Io { .. }) {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = self
-                                            .vfs
-                                            .remove(&file_name(fid, FileKind::IndexSegment));
-                                        if !matches!(e, Error::Io { .. }) {
-                                            return Err(e);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Recovery step 3b (segmented JSON bitmaps): apply WAL tail mutations above each index's
-        // `replay_from` into its in-memory `JsonBitmapDelta`, spilling if it reaches
-        // `max_delta_bytes`.
-        if !self.json_bitmap_segs.is_empty() {
-            let mut run_at = 0;
-            for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
-                let run_prevs = &prevs[run_at..run_at + run.len()];
-                let run_images = &rows.images[run_at..run_at + run.len()];
-                run_at += run.len();
-                let table_id = run[0].table;
-                let target_ids: Vec<IndexId> = self
-                    .json_bitmap_segs
-                    .iter()
-                    .filter(|(_, b)| b.def.table == table_id && b.replay_from < ts)
-                    .map(|(&id, _)| id)
-                    .collect();
-                if target_ids.is_empty() {
-                    continue;
-                }
-                let table_replayed = self.applies(ts)(table_id);
-                let Some(t) = self.tables.get(&table_id) else {
-                    continue;
-                };
-                let table_def = t.def.clone();
-                let reader = t.table.reader.clone();
-
-                let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
-                for &idx_id in &target_ids {
-                    if let Some(seg) = self.json_bitmap_segs.get(&idx_id) {
-                        col_set.insert(seg.column);
-                    }
-                }
-                let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
-                let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                let mut after_patch_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                if !table_replayed {
-                    let prev_ts = Timestamp::new(ts.get().saturating_sub(1));
-                    let all_ids: Vec<RowId> = run.iter().map(|m| m.row_id).collect();
-                    if prev_ts > Timestamp::ZERO {
-                        for chunk in all_ids.chunks(4096) {
-                            let batch = reader
-                                .multi_get(
-                                    prev_ts,
-                                    chunk,
-                                    Projection::Columns {
-                                        def: &table_def,
-                                        columns: &proj_cols,
-                                    },
-                                    crate::table::ReadCache::Fill,
-                                )?
-                                .into_batch()
-                                .ok_or_else(|| Error::CheckpointCorrupted {
-                                    file: format!("table {table_id}"),
-                                    reason: "projected multi_get did not return column batch"
-                                        .to_owned(),
-                                })?;
-                            for (j, &rid) in batch.row_ids.iter().enumerate() {
-                                old_by_row
-                                    .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                            }
-                        }
-                    }
-                    let patch_ids: Vec<RowId> = run
-                        .iter()
-                        .filter(|m| matches!(m.op, MutationOp::Patch { .. }))
-                        .map(|m| m.row_id)
-                        .collect();
-                    for chunk in patch_ids.chunks(4096) {
-                        let batch = reader
-                            .multi_get(
-                                ts,
-                                chunk,
-                                Projection::Columns {
-                                    def: &table_def,
-                                    columns: &proj_cols,
-                                },
-                                crate::table::ReadCache::Fill,
-                            )?
-                            .into_batch()
-                            .ok_or_else(|| Error::CheckpointCorrupted {
-                                file: format!("table {table_id}"),
-                                reason: "projected multi_get did not return column batch"
-                                    .to_owned(),
-                            })?;
-                        for (j, &rid) in batch.row_ids.iter().enumerate() {
-                            after_patch_by_row
-                                .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                        }
-                    }
-                }
-
-                for idx_id in target_ids {
-                    let Some(seg) = self.json_bitmap_segs.get_mut(&idx_id) else {
-                        continue;
-                    };
-                    let col = seg.column;
-                    let col_proj_idx =
-                        proj_cols
-                            .binary_search(&col)
-                            .map_err(|_| Error::CheckpointCorrupted {
-                                file: format!("index {idx_id}"),
-                                reason: format!("json bitmap column {col} missing from projection"),
-                            })?;
-                    let mut changes = Vec::with_capacity(run.len());
-                    for (i, m) in run.iter().enumerate() {
-                        let old_val = if table_replayed {
-                            if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
-                                Some(
-                                    crate::blobs::resolve_slot_cow(
-                                        r,
-                                        &table_def,
-                                        col,
-                                        blob_reader.as_ref(),
-                                    )?
-                                    .into_owned(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            old_by_row
-                                .get(&m.row_id)
-                                .map(|vals| vals[col_proj_idx].clone())
-                        };
-                        let new_val = if table_replayed {
-                            if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
-                                Some(
-                                    crate::blobs::resolve_slot_cow(
-                                        r,
-                                        &table_def,
-                                        col,
-                                        blob_reader.as_ref(),
-                                    )?
-                                    .into_owned(),
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            match &m.op {
-                                MutationOp::Put(r) => Some(
-                                    crate::blobs::resolve_slot_cow(
-                                        r,
-                                        &table_def,
-                                        col,
-                                        blob_reader.as_ref(),
-                                    )?
-                                    .into_owned(),
-                                ),
-                                MutationOp::Delete => None,
-                                MutationOp::Patch { .. } => after_patch_by_row
-                                    .get(&m.row_id)
-                                    .map(|vals| vals[col_proj_idx].clone()),
-                            }
-                        };
-                        if old_val == new_val {
-                            continue;
-                        }
-                        changes.push(JsonRowChange {
-                            row_id: m.row_id.sequence,
-                            old: old_val.as_ref().map(PreparedJsonKeySet::from_value),
-                            new: new_val.as_ref().map(PreparedJsonKeySet::from_value),
-                        });
-                    }
-                    if !changes.is_empty() {
-                        seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.replay_spill_bytes
-                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
-                        {
-                            let can_spill = {
-                                let (c, _rank) = lock_manifest(self.checkpointer);
-                                c.next_id().get() < c.current().next_file_id.get()
-                            };
-                            if can_spill {
-                                let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = self.chunked_ts != Some(ts)
-                                    && seg.base.is_none()
-                                    && seg.deltas.is_empty()
-                                    && seg.spilled.is_empty()
-                                    && seg.active.live_del.is_empty()
-                                    && seg.active.overflow_any_del.is_empty()
-                                    && seg.active.del.is_empty();
-                                match flush_json_delta_to_segment(
-                                    self.vfs,
-                                    fid,
-                                    seg.def.id,
-                                    seg.def.table,
-                                    seg.column,
-                                    &seg.active,
-                                    as_base,
-                                    seg.lower,
-                                    ts,
-                                ) {
-                                    Ok(seg_ref) => {
-                                        let expect = JsonSegmentExpect {
-                                            index: seg.def.id,
-                                            table: seg.def.table,
-                                            column: seg.column,
-                                            is_base: seg_ref.is_base,
-                                        };
-                                        match JsonBitmapSegmentReader::open(
-                                            self.vfs,
-                                            &seg_ref,
-                                            &expect,
-                                            Arc::clone(&self.seg_cache),
-                                        ) {
-                                            Ok(r) => {
-                                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                                seg.active = JsonBitmapDelta::empty();
-                                                seg.lower = seg.lower.max(ts);
-                                            }
-                                            Err(e) => {
-                                                let _ = self.vfs.remove(&file_name(
-                                                    fid,
-                                                    FileKind::IndexSegment,
-                                                ));
-                                                if !matches!(e, Error::Io { .. }) {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = self
-                                            .vfs
-                                            .remove(&file_name(fid, FileKind::IndexSegment));
-                                        if !matches!(e, Error::Io { .. }) {
-                                            return Err(e);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Recovery step 3c (segmented FTS): apply WAL tail mutations above each index's
-        // `replay_from` into its in-memory `FtsDelta`, spilling if it reaches `max_delta_bytes`.
-        if !self.fts_segs.is_empty() {
-            let mut run_at = 0;
-            let mut old_title = String::new();
-            let mut old_body = String::new();
-            let mut new_title = String::new();
-            let mut new_body = String::new();
-            let mut scratch = FtsInsertScratch::default();
-            for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
-                let run_prevs = &prevs[run_at..run_at + run.len()];
-                let run_images = &rows.images[run_at..run_at + run.len()];
-                run_at += run.len();
-                let table_id = run[0].table;
-                let target_ids: Vec<IndexId> = self
-                    .fts_segs
-                    .iter()
-                    .filter(|(_, b)| b.def.table == table_id && b.replay_from < ts)
-                    .map(|(&id, _)| id)
-                    .collect();
-                if target_ids.is_empty() {
-                    continue;
-                }
-                let table_replayed = self.applies(ts)(table_id);
-                let Some(t) = self.tables.get(&table_id) else {
-                    continue;
-                };
-                let table_def = t.def.clone();
-                let reader = t.table.reader.clone();
-
-                let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
-                for &idx_id in &target_ids {
-                    let Some(seg) = self.fts_segs.get(&idx_id) else {
-                        continue;
-                    };
-                    for &c in &seg.columns {
-                        col_set.insert(c);
-                    }
-                }
-                let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
-                let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                let mut after_patch_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-                if !table_replayed {
-                    let prev_ts = Timestamp::new(ts.get().saturating_sub(1));
-                    let all_ids: Vec<RowId> = run.iter().map(|m| m.row_id).collect();
-                    if prev_ts > Timestamp::ZERO {
-                        for chunk in all_ids.chunks(4096) {
-                            let batch = reader
-                                .multi_get(
-                                    prev_ts,
-                                    chunk,
-                                    Projection::Columns {
-                                        def: &table_def,
-                                        columns: &proj_cols,
-                                    },
-                                    crate::table::ReadCache::Fill,
-                                )?
-                                .into_batch()
-                                .ok_or_else(|| Error::CheckpointCorrupted {
-                                    file: format!("table {table_id}"),
-                                    reason: "projected multi_get did not return column batch"
-                                        .to_owned(),
-                                })?;
-                            for (j, &rid) in batch.row_ids.iter().enumerate() {
-                                old_by_row
-                                    .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                            }
-                        }
-                    }
-                    let patch_ids: Vec<RowId> = run
-                        .iter()
-                        .filter(|m| matches!(m.op, MutationOp::Patch { .. }))
-                        .map(|m| m.row_id)
-                        .collect();
-                    for chunk in patch_ids.chunks(4096) {
-                        let batch = reader
-                            .multi_get(
-                                ts,
-                                chunk,
-                                Projection::Columns {
-                                    def: &table_def,
-                                    columns: &proj_cols,
-                                },
-                                crate::table::ReadCache::Fill,
-                            )?
-                            .into_batch()
-                            .ok_or_else(|| Error::CheckpointCorrupted {
-                                file: format!("table {table_id}"),
-                                reason: "projected multi_get did not return column batch"
-                                    .to_owned(),
-                            })?;
-                        for (j, &rid) in batch.row_ids.iter().enumerate() {
-                            after_patch_by_row
-                                .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
-                        }
-                    }
-                }
-
-                for idx_id in target_ids {
-                    let Some(seg) = self.fts_segs.get_mut(&idx_id) else {
-                        continue;
-                    };
-                    let mut col_proj_indices = Vec::with_capacity(seg.columns.len());
-                    for c in &seg.columns {
-                        let idx =
-                            proj_cols
-                                .binary_search(c)
-                                .map_err(|_| Error::CheckpointCorrupted {
-                                    file: format!("index {idx_id}"),
-                                    reason: format!("fts column {c} missing from projection"),
-                                })?;
-                        col_proj_indices.push(idx);
-                    }
-                    let mut changes = Vec::with_capacity(run.len());
-                    for (i, m) in run.iter().enumerate() {
-                        let old_exists = if table_replayed {
-                            if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
-                                let resolved = crate::blobs::resolve_row_slots(
-                                    r,
-                                    &seg.columns,
-                                    blob_reader.as_ref(),
-                                )?;
-                                extract_title_body_into(
-                                    resolved.as_ref(),
-                                    &table_def,
-                                    &seg.columns,
-                                    &mut old_title,
-                                    &mut old_body,
-                                );
-                                true
-                            } else {
-                                old_title.clear();
-                                old_body.clear();
-                                false
-                            }
-                        } else if let Some(vals) = old_by_row.get(&m.row_id) {
-                            extract_vals_title_body(
-                                vals,
-                                &col_proj_indices,
-                                &mut old_title,
-                                &mut old_body,
-                            );
-                            true
-                        } else {
-                            old_title.clear();
-                            old_body.clear();
-                            false
-                        };
-
-                        let new_exists = if table_replayed {
-                            if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
-                                let resolved = crate::blobs::resolve_row_slots(
-                                    r,
-                                    &seg.columns,
-                                    blob_reader.as_ref(),
-                                )?;
-                                extract_title_body_into(
-                                    resolved.as_ref(),
-                                    &table_def,
-                                    &seg.columns,
-                                    &mut new_title,
-                                    &mut new_body,
-                                );
-                                true
-                            } else {
-                                new_title.clear();
-                                new_body.clear();
-                                false
-                            }
-                        } else {
-                            match &m.op {
-                                MutationOp::Put(r) => {
-                                    let resolved = crate::blobs::resolve_row_slots(
-                                        r,
-                                        &seg.columns,
-                                        blob_reader.as_ref(),
-                                    )?;
-                                    extract_title_body_into(
-                                        resolved.as_ref(),
-                                        &table_def,
-                                        &seg.columns,
-                                        &mut new_title,
-                                        &mut new_body,
-                                    );
-                                    true
-                                }
-                                MutationOp::Delete => {
-                                    new_title.clear();
-                                    new_body.clear();
-                                    false
-                                }
-                                MutationOp::Patch { .. } => {
-                                    if let Some(vals) = after_patch_by_row.get(&m.row_id) {
-                                        extract_vals_title_body(
-                                            vals,
-                                            &col_proj_indices,
-                                            &mut new_title,
-                                            &mut new_body,
-                                        );
-                                        true
-                                    } else {
-                                        new_title.clear();
-                                        new_body.clear();
-                                        false
-                                    }
-                                }
-                            }
-                        };
-
-                        if old_exists == new_exists
-                            && (!old_exists || (old_title == new_title && old_body == new_body))
-                        {
-                            continue;
-                        }
-                        let old_doc_len = old_exists.then(|| {
-                            PreparedFtsDoc::doc_len_of_text(&old_title, &old_body, &mut scratch)
-                        });
-                        let new_doc = new_exists.then(|| {
-                            PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch)
-                        });
-                        changes.push(FtsRowChange {
-                            row_id: m.row_id.sequence,
-                            old_doc_len,
-                            new_doc,
-                        });
-                    }
-                    if !changes.is_empty() {
-                        seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.replay_spill_bytes
-                            && !(self.chunked_ts == Some(ts) && self.derived_spill_blocked)
-                        {
-                            let can_spill = {
-                                let (c, _rank) = lock_manifest(self.checkpointer);
-                                c.next_id().get() < c.current().next_file_id.get()
-                            };
-                            if can_spill {
-                                let fid = alloc_segment_file_id(self.checkpointer)?;
-                                let as_base = self.chunked_ts != Some(ts)
-                                    && seg.base.is_none()
-                                    && seg.deltas.is_empty()
-                                    && seg.spilled.is_empty()
-                                    && seg.active.deleted.is_empty()
-                                    && seg.active.doc_count_delta >= 0;
-                                match flush_fts_delta_to_segment(
-                                    self.vfs,
-                                    fid,
-                                    seg.def.id,
-                                    seg.def.table,
-                                    &seg.columns,
-                                    &seg.active,
-                                    as_base,
-                                    seg.lower,
-                                    ts,
-                                ) {
-                                    Ok(seg_ref) => {
-                                        let expect = FtsSegmentExpect {
-                                            index: seg.def.id,
-                                            table: seg.def.table,
-                                            columns: seg.columns.clone(),
-                                            is_base: seg_ref.is_base,
-                                        };
-                                        match FtsSegmentReader::open(
-                                            self.vfs,
-                                            &seg_ref,
-                                            &expect,
-                                            Arc::clone(&self.seg_cache),
-                                        ) {
-                                            Ok(r) => {
-                                                seg.spilled.push((seg_ref, Arc::new(r)));
-                                                seg.active = FtsDelta::empty();
-                                                seg.lower = seg.lower.max(ts);
-                                            }
-                                            Err(e) => {
-                                                let _ = self.vfs.remove(&file_name(
-                                                    fid,
-                                                    FileKind::IndexSegment,
-                                                ));
-                                                if !matches!(e, Error::Io { .. }) {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = self
-                                            .vfs
-                                            .remove(&file_name(fid, FileKind::IndexSegment));
-                                        if !matches!(e, Error::Io { .. }) {
-                                            return Err(e);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Recovery step 3 (segmented Bitmap / JsonBitmap / FTS): apply WAL tail mutations above
+        // each index's `replay_from` into its in-memory delta, spilling if it reaches
+        // `replay_spill_bytes` (`ADR-0107`).
+        let in_chunked = self.chunked_ts == Some(ts);
+        let spill_blocked = in_chunked && self.derived_spill_blocked;
+        let applies = |tid: TableId| self.tables.get(&tid).is_some_and(|t| ts > t.replay_from);
+        let table_info = |tid: TableId| {
+            self.tables
+                .get(&tid)
+                .map(|t| (t.def.clone(), t.table.reader.clone()))
+        };
+        self.bitmap_segs.apply_commit(
+            record,
+            prevs,
+            &rows.images,
+            applies,
+            table_info,
+            blob_reader.as_ref(),
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+            self.replay_spill_bytes,
+            spill_blocked,
+            in_chunked,
+        )?;
+        self.json_bitmap_segs.apply_commit(
+            record,
+            prevs,
+            &rows.images,
+            applies,
+            table_info,
+            blob_reader.as_ref(),
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+            self.replay_spill_bytes,
+            spill_blocked,
+            in_chunked,
+        )?;
+        self.fts_segs.apply_commit(
+            record,
+            prevs,
+            &rows.images,
+            applies,
+            table_info,
+            blob_reader.as_ref(),
+            self.vfs,
+            self.checkpointer,
+            &self.seg_cache,
+            self.replay_spill_bytes,
+            spill_blocked,
+            in_chunked,
+        )?;
         Ok(())
     }
 }
@@ -2273,9 +1063,9 @@ pub(crate) fn open(
 
     let visible_ts = replayed.visible_ts;
     let mut derived = std::mem::take(&mut target.derived);
-    let mut bitmap_segs = std::mem::take(&mut target.bitmap_segs);
-    let mut json_bitmap_segs = std::mem::take(&mut target.json_bitmap_segs);
-    let mut fts_segs = std::mem::take(&mut target.fts_segs);
+    let bitmap_segs = std::mem::take(&mut target.bitmap_segs);
+    let json_bitmap_segs = std::mem::take(&mut target.json_bitmap_segs);
+    let fts_segs = std::mem::take(&mut target.fts_segs);
     let seg_cache = Arc::clone(&target.seg_cache);
     let max_delta_bytes = target.max_delta_bytes;
     let history = Arc::new(std::mem::take(&mut plan.history));
@@ -2373,670 +1163,124 @@ pub(crate) fn open(
 
     // Finalize every live bitmap index: flush replayed deltas to `.seg` (no full rebuild) or
     // build a fresh base `.seg` for any index absent from `manifest.index_segments` (mid-CREATE
-    // crash, P3 corrupt-segment fallback, legacy DB, or `load_representations = false`).
-    let mut extra_ops: Vec<EditOp> = Vec::new();
+    // crash, P3 corrupt-segment fallback, legacy DB, or `load_representations = false`), with
+    // unified tight-disk `Error::Io` (`ENOSPC`) fallback across all 3 families (`ADR-0107`).
+    let mut acc = crate::seg_store::recovery::Step5bAcc {
+        extra_ops: Vec::new(),
+        staged_seg_files: Vec::new(),
+        derived_loaded: Vec::new(),
+        derived_rebuilt: std::mem::take(&mut derived.rebuilt),
+        bytes_read: 0,
+        bytes_written: 0,
+    };
     if !recovered_blobs.is_empty() {
-        extra_ops.push(EditOp::AddBlobs {
+        acc.extra_ops.push(EditOp::AddBlobs {
             blobs: recovered_blobs,
         });
     }
-    let mut staged_seg_files: Vec<rizzdb_log::files::FileId> = Vec::new();
-    let mut recovered_bitmaps: Vec<RecoveredBitmapLive> = Vec::new();
-    let mut derived_loaded: Vec<RepKey> = Vec::new();
-    let mut bytes_read: u64 = 0;
-    let mut bytes_written: u64 = 0;
 
     let live_bitmaps: Vec<(IndexId, IndexDef)> = replayed
         .meta
         .bitmap_indexes()
         .map(|(&id, (def, _))| (id, def.clone()))
         .collect();
+    let live_jbms: Vec<(IndexId, IndexDef)> = replayed
+        .meta
+        .indexes
+        .iter()
+        .filter_map(|(&id, (def, _))| {
+            def.json_bitmap_column()?;
+            if replayed.meta.lifecycle.index_dropped.contains_key(&id)
+                || replayed.meta.lifecycle.index_failed.contains_key(&id)
+                || !tables.contains_key(&def.table)
+            {
+                return None;
+            }
+            Some((id, def.clone()))
+        })
+        .collect();
+    let live_fts: Vec<(IndexId, IndexDef)> = replayed
+        .meta
+        .indexes
+        .iter()
+        .filter_map(|(&id, (def, _))| {
+            if !matches!(def.kind, rizzdb_core::IndexKind::Fulltext { .. })
+                || replayed.meta.lifecycle.index_dropped.contains_key(&id)
+                || replayed.meta.lifecycle.index_failed.contains_key(&id)
+                || !tables.contains_key(&def.table)
+            {
+                return None;
+            }
+            Some((id, def.clone()))
+        })
+        .collect();
 
-    let cleanup_staged = |vfs: &dyn Vfs, files: &[rizzdb_log::files::FileId]| {
-        for &fid in files {
-            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
-        }
+    let table_lookup = |tid: TableId| {
+        tables
+            .get(&tid)
+            .map(|t| (t.reader.clone(), t.storage().cloned()))
     };
+    let work_batch = config.test_work_batch().max(1);
+    let load_reps = config.test_load_representations();
+    let jbm_max_delta = crate::json_bitmap::json_max_delta_bytes(
+        config.lsm.memtable_bytes() as u64,
+        config.lsm.memory_budget,
+    );
+    let fts_max_delta = crate::fts::fts_max_delta_bytes(
+        config.lsm.memtable_bytes() as u64,
+        config.lsm.memory_budget,
+    );
 
-    for (idx_id, def) in live_bitmaps {
-        let key = RepKey::Index(idx_id);
-        if let Some(mut seg) = bitmap_segs.remove(&idx_id) {
-            bytes_read = bytes_read.saturating_add(seg.bytes_read);
-            let mut has_base = seg.base.is_some();
-            let mut has_deltas = !seg.deltas.is_empty();
-            for (seg_ref, seg_reader) in seg.spilled.drain(..) {
-                staged_seg_files.push(seg_ref.file.id);
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                    has_base = true;
-                } else {
-                    seg.deltas.push(seg_reader);
-                    has_deltas = true;
-                }
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::Bitmap,
-                        segment: seg_ref,
-                        replay_from: seg_ref.max_ts,
-                    },
-                });
-                seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
-            }
-            if !seg.delta.is_empty() {
-                let fid = match alloc_segment_file_id(&manifest) {
-                    Ok(fid) => fid,
-                    Err(e) => {
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                let as_base = !has_base
-                    && !has_deltas
-                    && seg.delta.live_del.is_empty()
-                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
-                let seg_ref = match flush_delta_to_segment(
-                    vfs.as_ref(),
-                    fid,
-                    idx_id,
-                    def.table,
-                    seg.positions.clone(),
-                    &seg.delta,
-                    as_base,
-                    visible_ts,
-                    visible_ts,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                staged_seg_files.push(fid);
-                let expect = BitmapSegmentExpect {
-                    def: seg.def.clone(),
-                    positions: seg.positions.clone(),
-                };
-                let seg_reader = match BitmapSegmentReader::open(
-                    vfs.as_ref(),
-                    &seg_ref,
-                    &expect,
-                    Arc::clone(&seg_cache),
-                ) {
-                    Ok(r) => Arc::new(r),
-                    Err(e) => {
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                } else {
-                    seg.deltas.push(seg_reader);
-                }
-                seg.delta = BitmapDelta::empty(seg.positions.len());
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::Bitmap,
-                        segment: seg_ref,
-                        replay_from: visible_ts,
-                    },
-                });
-            } else if seg.replay_from < visible_ts {
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::RaiseReplayFrom {
-                        replay_from: visible_ts,
-                    },
-                });
-            }
-            derived_loaded.push(key);
-            recovered_bitmaps.push(RecoveredBitmapLive {
-                def: seg.def,
-                positions: seg.positions,
-                base: seg.base,
-                deltas: seg.deltas,
-                active: seg.delta,
-                replay_from: seg.replay_from,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        } else {
-            if !derived.rebuilt.iter().any(|(k, _)| *k == key) {
-                let reason = if !config.test_load_representations() {
-                    "loading disabled"
-                } else {
-                    "no manifest segment entry"
-                };
-                derived.rebuilt.push((key, reason.to_owned()));
-            }
-            let Some(table_def) = table_defs.get(&def.table) else {
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!("bitmap index references missing table def {}", def.table),
-                });
-            };
-            let Some(tbl) = tables.get(&def.table) else {
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!("bitmap index references missing table {}", def.table),
-                });
-            };
-            let positions = PositionHeader::positions_of(&def, table_def);
-            let base_reader = match build_base_segment_with_cache(
-                &def,
-                table_def,
-                tbl.reader.as_ref(),
-                visible_ts,
-                vfs.as_ref(),
-                &manifest,
-                &seg_cache,
-                max_delta_bytes,
-                config.test_work_batch().max(1),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                    return Err(e);
-                }
-            };
-            let base_ref = base_reader.as_ref().map(|r| {
-                let sr = r.segment_ref();
-                staged_seg_files.push(sr.file.id);
-                bytes_written = bytes_written.saturating_add(sr.file.len);
-                sr
-            });
-            extra_ops.push(EditOp::IndexSegments {
-                index: idx_id,
-                edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
-                    index: idx_id,
-                    table: def.table,
-                    family: IndexSegmentFamily::Bitmap,
-                    replay_from: visible_ts,
-                    base: base_ref,
-                    deltas: Vec::new(),
-                }),
-            });
-            if !needed && plan.manifest.derived.contains_key(&key) {
-                extra_ops.push(EditOp::Derived { key, state: None });
-            }
-            let num_pos = positions.len();
-            recovered_bitmaps.push(RecoveredBitmapLive {
-                def,
-                positions,
-                base: base_reader,
-                deltas: Vec::new(),
-                active: BitmapDelta::empty(num_pos),
-                replay_from: visible_ts,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        }
-    }
-    // Finalize every live JSON bitmap index: flush replayed deltas to `.seg` (no full rebuild)
-    // or build a fresh base `.seg` ONLY for any index absent from `manifest.index_segments`
-    // (mid-CREATE crash, P3 corrupt-segment fallback, or `load_representations = false`).
-    let mut recovered_json_bitmaps: Vec<RecoveredJsonBitmapLive> = Vec::new();
-    let live_jbms: Vec<(IndexId, IndexDef, ColumnId)> = replayed
-        .meta
-        .indexes
-        .iter()
-        .filter_map(|(&id, (def, _))| {
-            let col = def.json_bitmap_column()?;
-            if replayed.meta.lifecycle.index_dropped.contains_key(&id)
-                || replayed.meta.lifecycle.index_failed.contains_key(&id)
-                || !tables.contains_key(&def.table)
-            {
-                return None;
-            }
-            Some((id, def.clone(), col))
-        })
-        .collect();
-    let live_jbm_ids: BTreeSet<IndexId> = live_jbms.iter().map(|(id, _, _)| *id).collect();
+    let recovered_bitmaps = bitmap_segs.finalize_step_5b(
+        &live_bitmaps,
+        &table_defs,
+        table_lookup,
+        visible_ts,
+        needed,
+        load_reps,
+        &plan.manifest,
+        vfs.as_ref(),
+        &manifest,
+        &seg_cache,
+        max_delta_bytes,
+        work_batch,
+        &mut acc,
+    )?;
+    let recovered_json_bitmaps = json_bitmap_segs.finalize_step_5b(
+        &live_jbms,
+        &table_defs,
+        table_lookup,
+        visible_ts,
+        needed,
+        load_reps,
+        &plan.manifest,
+        vfs.as_ref(),
+        &manifest,
+        &seg_cache,
+        jbm_max_delta,
+        work_batch,
+        &mut acc,
+    )?;
+    let recovered_fts = fts_segs.finalize_step_5b(
+        &live_fts,
+        &table_defs,
+        table_lookup,
+        visible_ts,
+        needed,
+        load_reps,
+        &plan.manifest,
+        vfs.as_ref(),
+        &manifest,
+        &seg_cache,
+        fts_max_delta,
+        work_batch,
+        &mut acc,
+    )?;
 
-    for (idx_id, def, col) in live_jbms {
-        let key = RepKey::Index(idx_id);
-        if let Some(mut seg) = json_bitmap_segs.remove(&idx_id) {
-            bytes_read = bytes_read.saturating_add(seg.bytes_read);
-            let mut has_base = seg.base.is_some();
-            let mut has_deltas = !seg.deltas.is_empty();
-            for (seg_ref, seg_reader) in seg.spilled.drain(..) {
-                staged_seg_files.push(seg_ref.file.id);
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                    has_base = true;
-                } else {
-                    seg.deltas.push(seg_reader);
-                    has_deltas = true;
-                }
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::JsonBitmap,
-                        segment: seg_ref,
-                        replay_from: seg_ref.max_ts,
-                    },
-                });
-                seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
-            }
-            if !seg.active.is_empty() {
-                let fid = match alloc_segment_file_id(&manifest) {
-                    Ok(fid) => fid,
-                    Err(e) => {
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                let as_base = !has_base
-                    && !has_deltas
-                    && seg.active.live_del.is_empty()
-                    && seg.active.overflow_any_del.is_empty()
-                    && seg.active.del.is_empty();
-                let seg_ref = match flush_json_delta_to_segment(
-                    vfs.as_ref(),
-                    fid,
-                    idx_id,
-                    def.table,
-                    col,
-                    &seg.active,
-                    as_base,
-                    visible_ts,
-                    visible_ts,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                staged_seg_files.push(fid);
-                let expect = JsonSegmentExpect {
-                    index: idx_id,
-                    table: def.table,
-                    column: col,
-                    is_base: seg_ref.is_base,
-                };
-                let seg_reader = match JsonBitmapSegmentReader::open(
-                    vfs.as_ref(),
-                    &seg_ref,
-                    &expect,
-                    Arc::clone(&seg_cache),
-                ) {
-                    Ok(r) => Arc::new(r),
-                    Err(e) => {
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                } else {
-                    seg.deltas.push(seg_reader);
-                }
-                seg.active = JsonBitmapDelta::empty();
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::JsonBitmap,
-                        segment: seg_ref,
-                        replay_from: visible_ts,
-                    },
-                });
-            } else if seg.replay_from < visible_ts {
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::RaiseReplayFrom {
-                        replay_from: visible_ts,
-                    },
-                });
-            }
-            derived_loaded.push(key);
-            recovered_json_bitmaps.push(RecoveredJsonBitmapLive {
-                def: seg.def,
-                column: col,
-                base: seg.base,
-                deltas: seg.deltas,
-                active: seg.active,
-                replay_from: seg.replay_from,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        } else {
-            if !derived.rebuilt.iter().any(|(k, _)| *k == key) {
-                let reason = if !config.test_load_representations() {
-                    "loading disabled"
-                } else {
-                    "no manifest json segment entry"
-                };
-                derived.rebuilt.push((key, reason.to_owned()));
-            }
-            let Some(table_def) = table_defs.get(&def.table) else {
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!(
-                        "json bitmap index references missing table def {}",
-                        def.table
-                    ),
-                });
-            };
-            let Some(tbl) = tables.get(&def.table) else {
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!("json bitmap index references missing table {}", def.table),
-                });
-            };
-            let base_reader = match build_json_base_segment_with_cache(
-                &def,
-                col,
-                table_def,
-                tbl.reader.as_ref(),
-                tbl.storage(),
-                visible_ts,
-                vfs.as_ref(),
-                &manifest,
-                &seg_cache,
-                max_delta_bytes,
-                config.test_work_batch().max(1),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                    return Err(e);
-                }
-            };
-            let base_ref = base_reader.as_ref().map(|r| {
-                let sr = r.segment_ref();
-                staged_seg_files.push(sr.file.id);
-                bytes_written = bytes_written.saturating_add(sr.file.len);
-                sr
-            });
-            extra_ops.push(EditOp::IndexSegments {
-                index: idx_id,
-                edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
-                    index: idx_id,
-                    table: def.table,
-                    family: IndexSegmentFamily::JsonBitmap,
-                    replay_from: visible_ts,
-                    base: base_ref,
-                    deltas: Vec::new(),
-                }),
-            });
-            recovered_json_bitmaps.push(RecoveredJsonBitmapLive {
-                def,
-                column: col,
-                base: base_reader,
-                deltas: Vec::new(),
-                active: JsonBitmapDelta::empty(),
-                replay_from: visible_ts,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        }
-    }
-    // Finalize every live FTS index: flush replayed deltas to `.seg` (no full rebuild) or build
-    // a fresh base `.seg` ONLY for any index absent from `manifest.index_segments` (mid-CREATE
-    // crash, P3 corrupt-segment fallback, or `load_representations = false`).
-    let mut recovered_fts: Vec<RecoveredFtsLive> = Vec::new();
-    let fts_delta_cap =
-        fts_max_delta_bytes(config.lsm.memtable_bytes() as u64, config.lsm.memory_budget);
-    let live_fts: Vec<(IndexId, IndexDef, Vec<ColumnId>)> = replayed
-        .meta
-        .indexes
-        .iter()
-        .filter_map(|(&id, (def, _))| {
-            let rizzdb_core::IndexKind::Fulltext { columns } = &def.kind else {
-                return None;
-            };
-            if replayed.meta.lifecycle.index_dropped.contains_key(&id)
-                || replayed.meta.lifecycle.index_failed.contains_key(&id)
-                || !tables.contains_key(&def.table)
-            {
-                return None;
-            }
-            Some((id, def.clone(), columns.clone()))
-        })
-        .collect();
-    let live_fts_ids: BTreeSet<IndexId> = live_fts.iter().map(|(id, _, _)| *id).collect();
-
-    for (idx_id, def, columns) in live_fts {
-        let key = RepKey::Index(idx_id);
-        if let Some(mut seg) = fts_segs.remove(&idx_id) {
-            bytes_read = bytes_read.saturating_add(seg.bytes_read);
-            let mut has_base = seg.base.is_some();
-            let mut has_deltas = !seg.deltas.is_empty();
-            for (seg_ref, seg_reader) in seg.spilled.drain(..) {
-                staged_seg_files.push(seg_ref.file.id);
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                    has_base = true;
-                } else {
-                    seg.deltas.push(seg_reader);
-                    has_deltas = true;
-                }
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::Fulltext,
-                        segment: seg_ref,
-                        replay_from: seg_ref.max_ts,
-                    },
-                });
-                seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
-            }
-            if !seg.active.is_empty() {
-                let fid = match alloc_segment_file_id(&manifest) {
-                    Ok(fid) => fid,
-                    Err(e) => {
-                        drop(seg);
-                        drop(fts_segs);
-                        drop(recovered_fts);
-                        drop(recovered_json_bitmaps);
-                        drop(recovered_bitmaps);
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                let as_base = !has_base
-                    && !has_deltas
-                    && seg.active.deleted.is_empty()
-                    && seg.active.doc_count_delta >= 0;
-                match flush_fts_delta_to_segment(
-                    vfs.as_ref(),
-                    fid,
-                    idx_id,
-                    def.table,
-                    &columns,
-                    &seg.active,
-                    as_base,
-                    visible_ts,
-                    visible_ts,
-                ) {
-                    Ok(seg_ref) => {
-                        staged_seg_files.push(fid);
-                        let expect = FtsSegmentExpect {
-                            index: idx_id,
-                            table: def.table,
-                            columns: columns.clone(),
-                            is_base: seg_ref.is_base,
-                        };
-                        let seg_reader = match FtsSegmentReader::open(
-                            vfs.as_ref(),
-                            &seg_ref,
-                            &expect,
-                            Arc::clone(&seg_cache),
-                        ) {
-                            Ok(r) => Arc::new(r),
-                            Err(e) => {
-                                drop(seg);
-                                drop(fts_segs);
-                                drop(recovered_fts);
-                                drop(recovered_json_bitmaps);
-                                drop(recovered_bitmaps);
-                                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                                return Err(e);
-                            }
-                        };
-                        bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                        if seg_ref.is_base {
-                            seg.base = Some(seg_reader);
-                        } else {
-                            seg.deltas.push(seg_reader);
-                        }
-                        seg.active = FtsDelta::empty();
-                        seg.replay_from = visible_ts;
-                        extra_ops.push(EditOp::IndexSegments {
-                            index: idx_id,
-                            edit: IndexSegmentsEdit::Flush {
-                                table: def.table,
-                                family: IndexSegmentFamily::Fulltext,
-                                segment: seg_ref,
-                                replay_from: visible_ts,
-                            },
-                        });
-                    }
-                    Err(e)
-                        if matches!(e, Error::Io { .. })
-                            && !replayed.torn_tail
-                            && replayed.truncated.is_none() =>
-                    {
-                        // Tight-disk recovery (e.g. after ENOSPC): leave the replayed delta
-                        // resident in memory and keep `seg.replay_from` unchanged so its WAL
-                        // segments stay retained until background maintenance flushes it.
-                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                    }
-                    Err(e) => {
-                        drop(seg);
-                        drop(fts_segs);
-                        drop(recovered_fts);
-                        drop(recovered_json_bitmaps);
-                        drop(recovered_bitmaps);
-                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                }
-            } else if seg.replay_from < visible_ts {
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::RaiseReplayFrom {
-                        replay_from: visible_ts,
-                    },
-                });
-            }
-            derived_loaded.push(key);
-            recovered_fts.push(RecoveredFtsLive {
-                def: seg.def,
-                columns,
-                base: seg.base,
-                deltas: seg.deltas,
-                active: seg.active,
-                replay_from: seg.replay_from,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        } else {
-            if !derived.rebuilt.iter().any(|(k, _)| *k == key) {
-                let reason = if !config.test_load_representations() {
-                    "loading disabled"
-                } else {
-                    "no manifest fts segment entry"
-                };
-                derived.rebuilt.push((key, reason.to_owned()));
-            }
-            let Some(table_def) = table_defs.get(&def.table) else {
-                drop(fts_segs);
-                drop(recovered_fts);
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!("fts index references missing table def {}", def.table),
-                });
-            };
-            let Some(tbl) = tables.get(&def.table) else {
-                drop(fts_segs);
-                drop(recovered_fts);
-                cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                return Err(Error::CheckpointCorrupted {
-                    file: format!("index {}", def.id),
-                    reason: format!("fts index references missing table {}", def.table),
-                });
-            };
-            let base_reader = match build_fts_base_segment_with_cache(
-                &def,
-                &columns,
-                table_def,
-                tbl.reader.as_ref(),
-                tbl.storage(),
-                None,
-                visible_ts,
-                vfs.as_ref(),
-                &manifest,
-                &seg_cache,
-                fts_delta_cap,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    drop(fts_segs);
-                    drop(recovered_fts);
-                    drop(recovered_json_bitmaps);
-                    drop(recovered_bitmaps);
-                    cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                    return Err(e);
-                }
-            };
-            let base_ref = base_reader.as_ref().map(|r| {
-                let sr = r.segment_ref();
-                staged_seg_files.push(sr.file.id);
-                bytes_written = bytes_written.saturating_add(sr.file.len);
-                sr
-            });
-            extra_ops.push(EditOp::IndexSegments {
-                index: idx_id,
-                edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
-                    index: idx_id,
-                    table: def.table,
-                    family: IndexSegmentFamily::Fulltext,
-                    replay_from: visible_ts,
-                    base: base_ref,
-                    deltas: Vec::new(),
-                }),
-            });
-            recovered_fts.push(RecoveredFtsLive {
-                def,
-                columns,
-                base: base_reader,
-                deltas: Vec::new(),
-                active: FtsDelta::empty(),
-                replay_from: visible_ts,
-                lower: visible_ts,
-                upper: visible_ts,
-            });
-        }
-    }
     // Drop any stale manifest `index_segments` entries for derived indexes no longer live.
     if !needed {
+        let live_jbm_ids: BTreeSet<IndexId> = live_jbms.iter().map(|(id, _)| *id).collect();
+        let live_fts_ids: BTreeSet<IndexId> = live_fts.iter().map(|(id, _)| *id).collect();
         for (&idx_id, entry) in &plan.manifest.index_segments {
             let stale = match entry.family {
                 IndexSegmentFamily::Bitmap => {
@@ -3046,13 +1290,14 @@ pub(crate) fn open(
                 IndexSegmentFamily::Fulltext => !live_fts_ids.contains(&idx_id),
             };
             if stale {
-                extra_ops.push(EditOp::IndexSegments {
+                acc.extra_ops.push(EditOp::IndexSegments {
                     index: idx_id,
                     edit: IndexSegmentsEdit::Remove,
                 });
             }
         }
     }
+
     if needed && !tables_persisted {
         let header = replayed.meta.clone();
         let captured = tables
@@ -3068,18 +1313,24 @@ pub(crate) fn open(
             .collect();
         let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
         if let Err(e) = write_and_install_with_bitmaps(
-            &manifest, &vfs, &capture, None, None, None, None, None, false, visible_ts, extra_ops,
+            &manifest,
+            &vfs,
+            &capture,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            visible_ts,
+            acc.extra_ops,
         ) {
-            // Drop all open segment readers before retiring, and route through `Checkpointer`'s
-            // retire queue so `stranded` / `suspended` guards prevent removing files that an
-            // ambiguous manifest write may already reference (`ADR-0036` decision 5).
-            drop(fts_segs);
             drop(recovered_fts);
             drop(recovered_json_bitmaps);
             drop(recovered_bitmaps);
             let (mut c, _rank) = lock_manifest(&manifest);
             c.retire_queue().retire_all(
-                staged_seg_files
+                acc.staged_seg_files
                     .iter()
                     .copied()
                     .map(|id| (id, FileKind::IndexSegment)),
@@ -3088,20 +1339,19 @@ pub(crate) fn open(
             return Err(e);
         }
         manifest_updated = true;
-    } else if !extra_ops.is_empty() {
-        if !staged_seg_files.is_empty()
+    } else if !acc.extra_ops.is_empty() {
+        if !acc.staged_seg_files.is_empty()
             && let Err(e) = vfs.sync_dir()
         {
-            drop(fts_segs);
             drop(recovered_fts);
             drop(recovered_json_bitmaps);
             drop(recovered_bitmaps);
-            cleanup_staged(vfs.as_ref(), &staged_seg_files);
+            crate::seg_store::recovery::cleanup_file_ids(vfs.as_ref(), &acc.staged_seg_files);
             return Err(e);
         }
         let install_res = {
             let (mut c, _rank) = lock_manifest(&manifest);
-            match c.install_edit(&ManifestEdit::new(extra_ops)) {
+            match c.install_edit(&ManifestEdit::new(acc.extra_ops)) {
                 Ok(outcome) => {
                     c.retire_queue().retire_all(outcome.unreferenced);
                     c.cleanup();
@@ -3111,13 +1361,12 @@ pub(crate) fn open(
             }
         };
         if let Err(e) = install_res {
-            drop(fts_segs);
             drop(recovered_fts);
             drop(recovered_json_bitmaps);
             drop(recovered_bitmaps);
             let (mut c, _rank) = lock_manifest(&manifest);
             c.retire_queue().retire_all(
-                staged_seg_files
+                acc.staged_seg_files
                     .iter()
                     .copied()
                     .map(|id| (id, FileKind::IndexSegment)),
@@ -3127,11 +1376,11 @@ pub(crate) fn open(
         }
         manifest_updated = true;
     }
+
     // Now that Step 5b's manifest install succeeded, advance each table's `lower` horizon and
     // prune superseded versions up to the earliest remaining derived-index `replay_from` on that
-    // table (`visible_ts` unless tight-disk `ENOSPC` left an FTS delta unflushed in memory).
+    // table (`visible_ts` unless tight-disk `ENOSPC` left a delta unflushed in memory).
     {
-        let batch = config.test_work_batch().max(1);
         for (&tid, t) in &tables {
             let mut h = visible_ts;
             for b in &recovered_bitmaps {
@@ -3150,19 +1399,19 @@ pub(crate) fn open(
                 }
             }
             t.durable.end_replay_at(visible_ts, h);
-            while t.gc.prune(h, batch).more {}
+            while t.gc.prune(h, work_batch).more {}
         }
     }
     plan.report.checkpointed = needed;
     #[cfg(feature = "testing")]
     mark(Phase::RecoveryRepersist);
 
-    derived.rebuilt.sort_by_key(|(k, _)| *k);
+    acc.derived_rebuilt.sort_by_key(|(k, _)| *k);
     let report = &mut plan.report;
-    report.derived_loaded = derived_loaded;
-    report.derived_rebuilt = derived.rebuilt;
-    report.derived_bytes_read = bytes_read;
-    report.derived_bytes_written = bytes_written;
+    report.derived_loaded = acc.derived_loaded;
+    report.derived_rebuilt = acc.derived_rebuilt;
+    report.derived_bytes_read = acc.bytes_read;
+    report.derived_bytes_written = acc.bytes_written;
     report.settle_rows = 0;
     report.load_nanos = 0;
     report.settle_nanos = 0;
@@ -3208,24 +1457,4 @@ pub(crate) fn open(
         ),
         initial_names,
     ))
-}
-
-fn extract_vals_title_body(
-    vals: &[Value],
-    col_proj_indices: &[usize],
-    title: &mut String,
-    body: &mut String,
-) {
-    title.clear();
-    body.clear();
-    if let Some(&idx) = col_proj_indices.first()
-        && let Some(v) = vals.get(idx)
-    {
-        crate::fts::append_value_text(v, title);
-    }
-    for &idx in col_proj_indices.iter().skip(1) {
-        if let Some(v) = vals.get(idx) {
-            crate::fts::append_value_text(v, body);
-        }
-    }
 }

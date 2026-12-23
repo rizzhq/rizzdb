@@ -1,0 +1,1373 @@
+//! Unified generic segmented derived-index store (`ADR-0107`, `ADR-0083`).
+//!
+//! Replaces the 3× copy-pasted `.seg` orchestration stores (`Bitmap`, `JsonBitmap`, `Fulltext`)
+//! with one family-agnostic [`SegmentedIndexStore<F>`] parameterized by [`SegmentFamily`] and an
+//! object-safe [`DerivedIndexStore`] trait used across maintenance, GC, budget eviction,
+//! checkpointing, and `Engine::close`.
+
+pub(crate) mod build;
+pub(crate) mod lifecycle;
+pub(crate) mod recovery;
+#[cfg(all(test, shuttle))]
+mod shuttle_tests;
+
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use rizzdb_core::{
+    ColumnId, IndexDef, IndexId, Result, RowId, TableDef, TableId, Timestamp, Value,
+};
+use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_log::Vfs;
+use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
+use rizzdb_log::files::{FileId, FileKind, file_name};
+use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
+use rizzdb_sync::sync::{
+    EngineCondvar, EngineMutex, EngineMutexGuard, RwLock, engine_lock, read, write,
+};
+
+use crate::authority::lock_manifest;
+use crate::clock::MonoTime;
+use crate::table::{LsmStorage, Projection, TableReader};
+use crate::txn::WriteOp;
+use crate::{EngineInner, Executor};
+
+pub(crate) use self::build::{
+    BuildContext, TempSegSpill, cleanup_temp_segs, finish_base_segment_reader,
+};
+pub(crate) use self::lifecycle::{CapturedSegmentIndex, StagedSegmentCheckpoint};
+pub(crate) use self::recovery::{RecoveredSegLive, RecoveredSegMap};
+
+/// Default maximum in-memory delta size per segmented index before freezing for flush (4 MiB).
+pub(crate) const DEFAULT_MAX_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+/// Minimum allowed delta cap (used under tiny memtable settings / tests).
+pub(crate) const MIN_MAX_DELTA_BYTES: u64 = 64 * 1024;
+
+/// Bridges `rizzdb_lsm::BlockCache` and the shared `rizzdb_log::FilePool` (`ADR-0106`) to
+/// `rizzdb_index::segment::cache::SegmentCache` without introducing a crate edge between
+/// `rizzdb-index` and `rizzdb-lsm`.
+#[derive(Debug)]
+pub(crate) struct BlockCacheAdapter {
+    cache: Arc<rizzdb_lsm::BlockCache>,
+    file_pool: Arc<rizzdb_log::FilePool>,
+}
+
+impl BlockCacheAdapter {
+    pub(crate) fn new(
+        cache: Arc<rizzdb_lsm::BlockCache>,
+        file_pool: Arc<rizzdb_log::FilePool>,
+    ) -> Self {
+        Self { cache, file_pool }
+    }
+}
+
+impl SegmentCache for BlockCacheAdapter {
+    fn get_any(&self, file: FileId, offset: u64, part: u32) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.cache.get_custom_any(file, offset, part)
+    }
+
+    fn insert_any(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+        value: Arc<dyn Any + Send + Sync>,
+        charge: u64,
+    ) {
+        self.cache
+            .insert_custom_any(file, offset, part, value, charge);
+    }
+
+    fn evict_file(&self, file: FileId, keys: &[(u64, u32)]) {
+        self.cache.evict_file(file, keys.iter().copied());
+    }
+
+    fn file_pool(&self) -> Option<Arc<rizzdb_log::FilePool>> {
+        Some(Arc::clone(&self.file_pool))
+    }
+}
+
+/// Allocates one manifest-leased `FileId` for a new `.seg` file.
+pub(crate) fn alloc_segment_file_id(manifest: &EngineMutex<Checkpointer>) -> Result<FileId> {
+    let (mut c, _rank) = lock_manifest(manifest);
+    c.allocate()
+}
+
+/// Family-specific codec, delta algebra, and base-segment build hooks for
+/// [`SegmentedIndexStore`] (`ADR-0107`).
+pub(crate) trait SegmentFamily: Send + Sync + 'static {
+    const FAMILY: IndexSegmentFamily;
+    const INSTALL_ERR_PROBE: &'static str;
+
+    type Spec: Clone + Send + Sync + 'static;
+    type Delta: Clone + Send + Sync + 'static;
+    type Reader: Send + Sync + 'static;
+    type Snapshot: Send + Sync + 'static;
+    type RowChange: Clone + Send + Sync + 'static;
+    type ChangeMeta: Clone + Default + Send + Sync + 'static;
+    type PrebuiltMeta: Clone + Default + Send + Sync + 'static;
+    type Metrics: Default + Send + Sync + 'static;
+
+    fn empty_delta(spec: &Self::Spec) -> Self::Delta;
+    fn delta_is_empty(delta: &Self::Delta) -> bool;
+    fn delta_approx_bytes(delta: &Self::Delta) -> u64;
+    fn delta_min_ts(delta: &Self::Delta) -> Option<Timestamp>;
+    fn delta_max_ts(delta: &Self::Delta) -> Timestamp;
+    fn delta_can_flush_as_base(delta: &Self::Delta) -> bool;
+    fn delta_apply_batch(
+        delta: &mut Self::Delta,
+        commit_ts: Timestamp,
+        changes: &[Self::RowChange],
+    );
+    fn delta_prune_horizon(delta: &mut Self::Delta, horizon: Timestamp) -> bool;
+
+    fn new_metrics(spec: &Self::Spec) -> Self::Metrics;
+    fn record_batch_metrics(
+        metrics: &Self::Metrics,
+        spec: &Self::Spec,
+        changes: &[Self::RowChange],
+        meta: &Self::ChangeMeta,
+    );
+    fn record_prebuilt_metrics(metrics: &Self::Metrics, meta: &Self::PrebuiltMeta);
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_snapshot(
+        def: &IndexDef,
+        spec: &Self::Spec,
+        base: Option<Arc<Self::Reader>>,
+        deltas: Vec<Arc<Self::Reader>>,
+        frozen: Vec<Arc<Self::Delta>>,
+        active: Self::Delta,
+        lower: Timestamp,
+        upper: Timestamp,
+    ) -> Self::Snapshot;
+
+    fn reader_file_id(reader: &Self::Reader) -> FileId;
+    fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef;
+    fn reader_lower_ts(reader: &Self::Reader) -> Timestamp;
+    fn reader_min_ts(reader: &Self::Reader) -> Timestamp;
+    fn reader_metadata_bytes(_reader: &Self::Reader) -> u64 {
+        0
+    }
+    fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue);
+
+    fn open_reader(
+        vfs: &dyn Vfs,
+        def: &IndexDef,
+        spec: &Self::Spec,
+        seg_ref: &IndexSegmentRef,
+        cache: Arc<dyn SegmentCache>,
+    ) -> Result<Self::Reader>;
+
+    fn open_reader_uncached(
+        vfs: &dyn Vfs,
+        def: &IndexDef,
+        spec: &Self::Spec,
+        seg_ref: &IndexSegmentRef,
+    ) -> Result<Self::Reader>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_delta(
+        vfs: &dyn Vfs,
+        file_id: FileId,
+        def: &IndexDef,
+        spec: &Self::Spec,
+        delta: &Self::Delta,
+        as_base: bool,
+        prev_lower: Timestamp,
+        version_horizon: Timestamp,
+    ) -> Result<IndexSegmentRef>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_segments(
+        vfs: &dyn Vfs,
+        file_id: FileId,
+        def: &IndexDef,
+        spec: &Self::Spec,
+        base: Option<&Self::Reader>,
+        deltas: &[Arc<Self::Reader>],
+        as_base: bool,
+        version_horizon: Timestamp,
+    ) -> Result<(IndexSegmentRef, Timestamp)>;
+
+    /// Extracts family spec from `IndexDef` + `TableDef` if `def.kind` matches this family.
+    fn spec_from_def(def: &IndexDef, table_def: &TableDef) -> Option<Self::Spec>;
+
+    /// Sorted unique columns of `table` read by this index (for pre-image projection).
+    fn indexed_columns(def: &IndexDef, spec: &Self::Spec) -> Vec<ColumnId>;
+
+    /// Prepares row changes for one index from shared projected pre-images.
+    fn prepare_index_ops(
+        def: &IndexDef,
+        spec: &Self::Spec,
+        table_def: &TableDef,
+        ops: &[(RowId, &WriteOp)],
+        proj_cols: &[ColumnId],
+        old_by_row: &BTreeMap<RowId, Vec<Value>>,
+    ) -> (Vec<Self::RowChange>, Self::ChangeMeta);
+
+    /// Whether `prepare_index_ops` output should be recorded in `PreparedSegCommit::by_index`.
+    fn has_prepared_work(changes: &[Self::RowChange], _meta: &Self::ChangeMeta) -> bool {
+        !changes.is_empty()
+    }
+
+    /// Builds a base `.seg` file at `at_ts` with bounded memory, tiered spill compaction, and
+    /// chunk-boundary close checks (`ADR-0107`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_base_segment(
+        def: &IndexDef,
+        spec: &Self::Spec,
+        table_def: &TableDef,
+        reader: &dyn TableReader,
+        lsm_storage: Option<&LsmStorage>,
+        executor: Option<&dyn Executor>,
+        at_ts: Timestamp,
+        ctx: &BuildContext<'_>,
+    ) -> Result<Option<Arc<Self::Reader>>>;
+
+    /// Extracts a row change during WAL replay from optional old/new projected values
+    /// (indexed by `proj_cols`).
+    fn extract_recovery_change(
+        def: &IndexDef,
+        spec: &Self::Spec,
+        row_id: RowId,
+        proj_cols: &[ColumnId],
+        old_vals: Option<&[Value]>,
+        new_vals: Option<&[Value]>,
+    ) -> Option<Self::RowChange>;
+
+    /// Family-specific delta-cap floor (e.g., `64 KiB`).
+    fn min_delta_bytes() -> u64 {
+        MIN_MAX_DELTA_BYTES
+    }
+
+    /// Whether `index_stats.builds` should be incremented when a post-commit build completes.
+    fn count_build_stat() -> bool {
+        false
+    }
+}
+
+/// Prepared signed changes for one transaction across all live indexes of family `F`, computed
+/// outside `CommitSection`.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSegCommit<F: SegmentFamily> {
+    pub(crate) prepared_indexes: BTreeSet<IndexId>,
+    pub(crate) by_index: Vec<(IndexId, Vec<F::RowChange>, F::ChangeMeta)>,
+    pub(crate) prebuilt_deltas: Vec<(IndexId, F::Delta, F::PrebuiltMeta)>,
+}
+
+impl<F: SegmentFamily> Default for PreparedSegCommit<F> {
+    fn default() -> Self {
+        Self {
+            prepared_indexes: BTreeSet::new(),
+            by_index: Vec::new(),
+            prebuilt_deltas: Vec::new(),
+        }
+    }
+}
+
+impl<F: SegmentFamily> PreparedSegCommit<F> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_index.is_empty() && self.prebuilt_deltas.is_empty()
+    }
+}
+
+/// Post-commit base-build lifecycle state for a segmented derived index (`ADR-0107`).
+pub(crate) enum BuildState<F: SegmentFamily> {
+    /// Initial base segment is installed; reads are served from `published`.
+    Live,
+    /// Initial base scan at `scan_ts` is actively running outside `CommitSection`.
+    /// Concurrent commits `> scan_ts` buffer in `active`/`frozen`; when `frozen` grows,
+    /// `spill_frozen_during_scan` flushes frozen deltas into `staged_deltas` temp `.seg` files so
+    /// RAM stays bounded.
+    ActiveScan {
+        scan_ts: Timestamp,
+        staged_deltas: Vec<(IndexSegmentRef, Arc<F::Reader>)>,
+    },
+    /// Previous build attempt failed transiently (e.g. `ENOSPC`). No `SnapshotPin` or buffered
+    /// deltas are retained during backoff; background maintenance retries from a fresh snapshot
+    /// once `next_retry` elapses.
+    PendingRetry {
+        next_retry: Option<MonoTime>,
+        attempts: u32,
+    },
+}
+
+impl<F: SegmentFamily> BuildState<F> {
+    #[inline]
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    #[inline]
+    pub(crate) fn is_active_scan(&self) -> bool {
+        matches!(self, Self::ActiveScan { .. })
+    }
+
+    #[inline]
+    pub(crate) fn is_pending_retry(&self) -> bool {
+        matches!(self, Self::PendingRetry { .. })
+    }
+}
+
+/// Mutable state of one live segmented index under its leaf mutex (never held across VFS I/O).
+pub(crate) struct SegmentIndexState<F: SegmentFamily> {
+    pub(crate) base: Option<Arc<F::Reader>>,
+    pub(crate) deltas: Vec<Arc<F::Reader>>,
+    pub(crate) frozen: Vec<Arc<F::Delta>>,
+    pub(crate) active: F::Delta,
+    /// Highest timestamp durably covered by `base + deltas` in the manifest.
+    pub(crate) replay_from: Timestamp,
+    /// Minimum MVCC snapshot timestamp covered by this index.
+    pub(crate) lower: Timestamp,
+    /// Last commit timestamp applied to this index (or creation timestamp).
+    pub(crate) upper: Timestamp,
+    pub(crate) build_state: BuildState<F>,
+    /// `true` after `DROP INDEX` / `DROP TABLE` (set inside `CommitSection` before any manifest
+    /// `Remove` edit so concurrent flushes/builds can never resurrect a dropped index).
+    pub(crate) dropped: bool,
+    /// Resident delta bytes (`active + frozen`) last accounted into the store's `MemorySlot`.
+    pub(crate) accounted_bytes: u64,
+}
+
+impl<F: SegmentFamily> SegmentIndexState<F> {
+    pub(crate) fn current_delta_bytes(&self) -> u64 {
+        let frozen_b: u64 = self.frozen.iter().map(|f| F::delta_approx_bytes(f)).sum();
+        F::delta_approx_bytes(&self.active).saturating_add(frozen_b)
+    }
+
+    pub(crate) fn snapshot(&self, def: &IndexDef, spec: &F::Spec) -> F::Snapshot {
+        F::make_snapshot(
+            def,
+            spec,
+            self.base.clone(),
+            self.deltas.clone(),
+            self.frozen.clone(),
+            self.active.clone(),
+            self.lower,
+            self.upper,
+        )
+    }
+
+    pub(crate) fn is_building(&self) -> bool {
+        !self.build_state.is_live()
+    }
+}
+
+/// Live handle for one segmented derived index (`ADR-0107`).
+pub(crate) struct LiveSegmentIndex<F: SegmentFamily> {
+    pub(crate) def: IndexDef,
+    pub(crate) spec: F::Spec,
+    /// Shared published snapshot for concurrent readers (`None` while building or dropped).
+    published: RwLock<Option<Arc<F::Snapshot>>>,
+    /// Serializes background flush, merge, checkpoint, and build install for this index.
+    /// Lock order: `io_lock` (ascending `IndexId`) -> `manifest` -> `state`. Never takes `COMMIT`.
+    io_lock: EngineMutex<()>,
+    /// Leaf state mutex (in-memory only, never held across VFS I/O or manifest locks).
+    pub(crate) state: EngineMutex<SegmentIndexState<F>>,
+    /// Notified when `build_state` transitions to `Live` or `dropped` to `true`.
+    pub(crate) ready_cv: EngineCondvar,
+    /// Family-specific atomic counters (e.g., bitmap `dirty_inserts` / `unchanged_skips`).
+    pub(crate) metrics: F::Metrics,
+}
+
+impl<F: SegmentFamily> LiveSegmentIndex<F> {
+    fn new(def: IndexDef, spec: F::Spec, state: SegmentIndexState<F>) -> Self {
+        let initial_pub = if state.is_building() || state.dropped {
+            None
+        } else {
+            Some(Arc::new(state.snapshot(&def, &spec)))
+        };
+        let metrics = F::new_metrics(&spec);
+        Self {
+            def,
+            spec,
+            published: RwLock::new(initial_pub),
+            io_lock: EngineMutex::new(()),
+            state: EngineMutex::new(state),
+            ready_cv: EngineCondvar::new(),
+            metrics,
+        }
+    }
+
+    /// Acquires this index's I/O serialization mutex (must be taken in ascending `IndexId` order
+    /// when locking multiple indexes, and never while holding `CommitSection`).
+    pub(crate) fn lock_io(&self) -> EngineMutexGuard<'_, ()> {
+        engine_lock(&self.io_lock)
+    }
+
+    /// Non-blocking `io_lock` acquisition for background maintenance.
+    pub(crate) fn try_lock_io(&self) -> Option<EngineMutexGuard<'_, ()>> {
+        match self.io_lock.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// O(1) concurrent load of the latest published snapshot.
+    #[inline]
+    pub(crate) fn load_snapshot(&self) -> Option<Arc<F::Snapshot>> {
+        read(&self.published).clone()
+    }
+
+    /// Alias for [`Self::load_snapshot`] used by FTS query callers.
+    #[inline]
+    pub(crate) fn snapshot(&self) -> Option<Arc<F::Snapshot>> {
+        self.load_snapshot()
+    }
+
+    /// Waits briefly for initial build to complete (returns `None` if dropped, closed, or
+    /// parked in `PendingRetry`).
+    pub(crate) fn wait_ready(&self, closed: &dyn Fn() -> bool) -> Option<Arc<F::Snapshot>> {
+        if let Some(snap) = self.load_snapshot() {
+            return Some(snap);
+        }
+        let mut st = engine_lock(&self.state);
+        while st.build_state.is_active_scan() && !st.dropped && !closed() {
+            let (guard, _) = self
+                .ready_cv
+                .wait_timeout(st, Duration::from_millis(5))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+        drop(st);
+        self.load_snapshot()
+    }
+
+    /// Returns `(lower, upper, replay_from, delta_count, frozen_count, delta_bytes, building, dropped)`.
+    pub(crate) fn status(
+        &self,
+    ) -> (
+        Timestamp,
+        Timestamp,
+        Timestamp,
+        usize,
+        usize,
+        u64,
+        bool,
+        bool,
+    ) {
+        let st = engine_lock(&self.state);
+        (
+            st.lower,
+            st.upper,
+            st.replay_from,
+            st.deltas.len(),
+            st.frozen.len(),
+            st.current_delta_bytes(),
+            st.is_building(),
+            st.dropped,
+        )
+    }
+
+    /// Publishes a fresh snapshot from `st`, returning any old snapshot to drop outside locks.
+    pub(crate) fn publish_locked(&self, st: &SegmentIndexState<F>) -> Option<Arc<F::Snapshot>> {
+        let next = if st.is_building() || st.dropped {
+            None
+        } else {
+            Some(Arc::new(st.snapshot(&self.def, &self.spec)))
+        };
+        std::mem::replace(&mut *write(&self.published), next)
+    }
+}
+
+struct SegmentRegistry<F: SegmentFamily> {
+    by_id: BTreeMap<IndexId, Arc<LiveSegmentIndex<F>>>,
+    by_table: BTreeMap<TableId, Vec<IndexId>>,
+}
+
+impl<F: SegmentFamily> Default for SegmentRegistry<F> {
+    fn default() -> Self {
+        Self {
+            by_id: BTreeMap::new(),
+            by_table: BTreeMap::new(),
+        }
+    }
+}
+
+/// Engine-wide registry and lifecycle coordinator for one segmented derived-index family
+/// (`ADR-0107`).
+pub(crate) struct SegmentedIndexStore<F: SegmentFamily> {
+    registry: RwLock<SegmentRegistry<F>>,
+    cache: Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
+    total_delta_bytes: AtomicU64,
+    /// Leaf mutex synchronizing `total_delta_bytes` updates to `memory_slot`.
+    bytes_mu: EngineMutex<u64>,
+    memory_slot: Option<rizzdb_core::MemorySlot>,
+    /// Weak handles to live segment readers for deferred retirement (`ADR-0036`).
+    open_readers: EngineMutex<BTreeMap<FileId, Weak<F::Reader>>>,
+}
+
+impl<F: SegmentFamily> SegmentedIndexStore<F> {
+    pub(crate) fn new(
+        cache: Arc<dyn SegmentCache>,
+        max_delta_bytes: u64,
+        memory_slot: Option<rizzdb_core::MemorySlot>,
+    ) -> Self {
+        let max_delta_bytes = max_delta_bytes.max(F::min_delta_bytes());
+        Self {
+            registry: RwLock::new(SegmentRegistry::default()),
+            cache,
+            max_delta_bytes,
+            total_delta_bytes: AtomicU64::new(0),
+            bytes_mu: EngineMutex::new(0),
+            memory_slot,
+            open_readers: EngineMutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn cache(&self) -> Arc<dyn SegmentCache> {
+        Arc::clone(&self.cache)
+    }
+
+    pub(crate) fn max_delta_bytes(&self) -> u64 {
+        self.max_delta_bytes
+    }
+
+    pub(crate) fn track_reader(&self, reader: &Arc<F::Reader>) {
+        let mut map = engine_lock(&self.open_readers);
+        map.insert(F::reader_file_id(reader), Arc::downgrade(reader));
+    }
+
+    pub(crate) fn defer_retire_owned(
+        &self,
+        queue: &RetireQueue,
+        unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
+    ) -> Vec<(FileId, FileKind)> {
+        let mut leftover = Vec::new();
+        let mut map = engine_lock(&self.open_readers);
+        for (fid, kind) in unreferenced {
+            if kind == FileKind::IndexSegment
+                && let Some(weak) = map.remove(&fid)
+                && let Some(reader) = weak.upgrade()
+            {
+                F::reader_defer_retire(&reader, queue.clone());
+                continue;
+            }
+            leftover.push((fid, kind));
+        }
+        leftover
+    }
+
+    pub(crate) fn retire_unreferenced(
+        &self,
+        queue: &RetireQueue,
+        unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
+    ) {
+        let leftover = self.defer_retire_owned(queue, unreferenced);
+        if !leftover.is_empty() {
+            queue.retire_all(leftover);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.total_delta_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn segment_metadata_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for live in self.all_indexes() {
+            let st = engine_lock(&live.state);
+            if let Some(b) = &st.base {
+                total = total.saturating_add(F::reader_metadata_bytes(b));
+            }
+            for d in &st.deltas {
+                total = total.saturating_add(F::reader_metadata_bytes(d));
+            }
+        }
+        total
+    }
+
+    pub(crate) fn adjust_bytes(&self, before: u64, after: u64) {
+        if before == after {
+            return;
+        }
+        let mut total = engine_lock(&self.bytes_mu);
+        *total = if after > before {
+            total.saturating_add(after - before)
+        } else {
+            total.saturating_sub(before - after)
+        };
+        let now = *total;
+        self.total_delta_bytes.store(now, Ordering::Relaxed);
+        if let Some(slot) = &self.memory_slot {
+            slot.set(now);
+        }
+    }
+
+    pub(crate) fn largest_delta_index(
+        &self,
+        skip_locked_io: bool,
+    ) -> Option<(IndexId, TableId, u64)> {
+        let indexes = self.all_indexes();
+        let mut best: Option<(IndexId, TableId, u64)> = None;
+        for live in indexes {
+            if skip_locked_io && live.try_lock_io().is_none() {
+                continue;
+            }
+            let st = engine_lock(&live.state);
+            if st.dropped || st.is_building() {
+                continue;
+            }
+            let bytes = st.current_delta_bytes();
+            if bytes > 0 && best.is_none_or(|(_, _, b)| bytes > b) {
+                best = Some((live.def.id, live.def.table, bytes));
+            }
+        }
+        best
+    }
+
+    pub(crate) fn freeze_active_for_budget(&self, index: IndexId) -> bool {
+        let Some(live) = self.get(index) else {
+            return false;
+        };
+        let old = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped
+                || st.is_building()
+                || !st.frozen.is_empty()
+                || F::delta_is_empty(&st.active)
+            {
+                return false;
+            }
+            let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
+            st.frozen.push(Arc::new(frozen));
+            live.publish_locked(&st)
+        };
+        drop(old);
+        true
+    }
+
+    pub(crate) fn get(&self, index: IndexId) -> Option<Arc<LiveSegmentIndex<F>>> {
+        read(&self.registry).by_id.get(&index).cloned()
+    }
+
+    pub(crate) fn indexes_of_table(&self, table: TableId) -> Vec<Arc<LiveSegmentIndex<F>>> {
+        let reg = read(&self.registry);
+        let Some(ids) = reg.by_table.get(&table) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| reg.by_id.get(id).cloned())
+            .collect()
+    }
+
+    pub(crate) fn indexes_of(&self, table: TableId) -> Vec<Arc<LiveSegmentIndex<F>>> {
+        self.indexes_of_table(table)
+    }
+
+    pub(crate) fn has_table_indexes(&self, table: TableId) -> bool {
+        read(&self.registry)
+            .by_table
+            .get(&table)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    pub(crate) fn has_unprepared_indexes(
+        &self,
+        written: &BTreeSet<TableId>,
+        prepared: &PreparedSegCommit<F>,
+    ) -> bool {
+        let reg = read(&self.registry);
+        for table in written {
+            if let Some(ids) = reg.by_table.get(table) {
+                for id in ids {
+                    if !prepared.prepared_indexes.contains(id) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn note_replay_from_raised(&self, index: IndexId, replay_from: Timestamp) {
+        if let Some(live) = self.get(index) {
+            let mut st = engine_lock(&live.state);
+            if !st.dropped {
+                st.replay_from = st.replay_from.max(replay_from);
+            }
+        }
+    }
+
+    pub(crate) fn all_indexes(&self) -> Vec<Arc<LiveSegmentIndex<F>>> {
+        read(&self.registry).by_id.values().cloned().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_live(
+        &self,
+        def: IndexDef,
+        spec: F::Spec,
+        base: Option<Arc<F::Reader>>,
+        deltas: Vec<Arc<F::Reader>>,
+        active: F::Delta,
+        replay_from: Timestamp,
+        lower: Timestamp,
+        upper: Timestamp,
+    ) -> Arc<LiveSegmentIndex<F>> {
+        if let Some(b) = &base {
+            self.track_reader(b);
+        }
+        for d in &deltas {
+            self.track_reader(d);
+        }
+        let bytes = F::delta_approx_bytes(&active);
+        let st = SegmentIndexState {
+            base,
+            deltas,
+            frozen: Vec::new(),
+            active,
+            replay_from,
+            lower,
+            upper,
+            build_state: BuildState::Live,
+            dropped: false,
+            accounted_bytes: bytes,
+        };
+        self.insert_registry(def, spec, st, bytes)
+    }
+
+    /// Registers an index in `ActiveScan` mode (called inside `CommitSection` so concurrent
+    /// commits `> at_ts` buffer in `active`/`frozen` while the base `.seg` is built outside
+    /// `CommitSection`).
+    pub(crate) fn register_building(
+        &self,
+        def: IndexDef,
+        spec: F::Spec,
+        at_ts: Timestamp,
+    ) -> Arc<LiveSegmentIndex<F>> {
+        let active = F::empty_delta(&spec);
+        let st = SegmentIndexState {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active,
+            replay_from: at_ts,
+            lower: at_ts,
+            upper: at_ts,
+            build_state: BuildState::ActiveScan {
+                scan_ts: at_ts,
+                staged_deltas: Vec::new(),
+            },
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        self.insert_registry(def, spec, st, 0)
+    }
+
+    /// Registers an index in `PendingRetry` mode (e.g., after reopen hit `ENOSPC` during base
+    /// rebuild): reads return `NotCovered`, no deltas are buffered in RAM, and background
+    /// maintenance retries building from a fresh snapshot.
+    pub(crate) fn register_pending_retry(
+        &self,
+        def: IndexDef,
+        spec: F::Spec,
+        at_ts: Timestamp,
+    ) -> Arc<LiveSegmentIndex<F>> {
+        let active = F::empty_delta(&spec);
+        let st = SegmentIndexState {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active,
+            replay_from: at_ts,
+            lower: at_ts,
+            upper: at_ts,
+            build_state: BuildState::PendingRetry {
+                next_retry: None,
+                attempts: 0,
+            },
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        self.insert_registry(def, spec, st, 0)
+    }
+
+    fn insert_registry(
+        &self,
+        def: IndexDef,
+        spec: F::Spec,
+        st: SegmentIndexState<F>,
+        bytes: u64,
+    ) -> Arc<LiveSegmentIndex<F>> {
+        let live = Arc::new(LiveSegmentIndex::new(def.clone(), spec, st));
+        let mut reg = write(&self.registry);
+        if let Some(old) = reg.by_id.insert(def.id, Arc::clone(&live)) {
+            let old_st = engine_lock(&old.state);
+            self.adjust_bytes(old_st.accounted_bytes, 0);
+        }
+        let entry = reg.by_table.entry(def.table).or_default();
+        if !entry.contains(&def.id) {
+            entry.push(def.id);
+        }
+        self.adjust_bytes(0, bytes);
+        live
+    }
+
+    /// Marks `index` as dropped in-place (safe to call inside `CommitSection` before any manifest
+    /// `Remove` edit so concurrent flushes/builds cannot resurrect a dropped index, `ADR-0107`).
+    pub(crate) fn mark_dropped(&self, index: IndexId) {
+        let Some(live) = self.get(index) else {
+            return;
+        };
+        let old = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return;
+            }
+            st.dropped = true;
+            let old = live.publish_locked(&st);
+            live.ready_cv.notify_all();
+            old
+        };
+        drop(old);
+    }
+
+    /// Completes an `ActiveScan` build, installing `base` plus any `staged_deltas` written during
+    /// the scan while preserving concurrent commits buffered in `active`/`frozen`.
+    pub(crate) fn finish_building(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        base: Option<Arc<F::Reader>>,
+        staged_deltas: Vec<Arc<F::Reader>>,
+        replay_from: Timestamp,
+    ) {
+        if let Some(b) = &base {
+            self.track_reader(b);
+        }
+        for d in &staged_deltas {
+            self.track_reader(d);
+        }
+        let old = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return;
+            }
+            st.base = base;
+            if !staged_deltas.is_empty() {
+                st.deltas.extend(staged_deltas);
+                st.deltas.sort_by_key(|d| F::reader_min_ts(d));
+            }
+            st.replay_from = st.replay_from.max(replay_from);
+            st.upper = st.upper.max(replay_from);
+            st.build_state = BuildState::Live;
+            let old = live.publish_locked(&st);
+            live.ready_cv.notify_all();
+            old
+        };
+        drop(old);
+    }
+
+    /// Transitions an `ActiveScan` index to `PendingRetry` after a transient build/install error,
+    /// clearing any buffered deltas and staged temp `.seg` files so RAM stays 0 during backoff.
+    pub(crate) fn park_pending_retry(
+        &self,
+        live: &LiveSegmentIndex<F>,
+        vfs: &dyn Vfs,
+        next_retry: Option<MonoTime>,
+    ) {
+        let (staged, old_snap) = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return;
+            }
+            let prev_attempts = match &st.build_state {
+                BuildState::PendingRetry { attempts, .. } => *attempts,
+                _ => 0,
+            };
+            let prev_state = std::mem::replace(
+                &mut st.build_state,
+                BuildState::PendingRetry {
+                    next_retry,
+                    attempts: prev_attempts.saturating_add(1),
+                },
+            );
+            let staged = match prev_state {
+                BuildState::ActiveScan { staged_deltas, .. } => staged_deltas,
+                _ => Vec::new(),
+            };
+            st.frozen.clear();
+            st.active = F::empty_delta(&live.spec);
+            let prev_b = st.accounted_bytes;
+            st.accounted_bytes = 0;
+            self.adjust_bytes(prev_b, 0);
+            let old = live.publish_locked(&st);
+            live.ready_cv.notify_all();
+            (staged, old)
+        };
+        drop(old_snap);
+        let mut staged = staged;
+        cleanup_temp_segs::<F>(vfs, &mut staged);
+    }
+
+    /// Removes `index` from the registry, marks it dropped, releases memory accounting, and
+    /// cleans up any staged building temp `.seg` files if `vfs` is provided.
+    pub(crate) fn remove_with_vfs(
+        &self,
+        index: IndexId,
+        vfs: Option<&dyn Vfs>,
+    ) -> Option<Arc<LiveSegmentIndex<F>>> {
+        let removed = {
+            let mut reg = write(&self.registry);
+            let live = reg.by_id.remove(&index)?;
+            if let Some(ids) = reg.by_table.get_mut(&live.def.table) {
+                ids.retain(|id| *id != index);
+                if ids.is_empty() {
+                    reg.by_table.remove(&live.def.table);
+                }
+            }
+            live
+        };
+        let (staged, old) = {
+            let mut st = engine_lock(&removed.state);
+            st.dropped = true;
+            let prev_state = std::mem::replace(&mut st.build_state, BuildState::Live);
+            let staged = match prev_state {
+                BuildState::ActiveScan { staged_deltas, .. } => staged_deltas,
+                _ => Vec::new(),
+            };
+            let prev_b = st.accounted_bytes;
+            st.base = None;
+            st.deltas.clear();
+            st.frozen.clear();
+            st.active = F::empty_delta(&removed.spec);
+            st.accounted_bytes = 0;
+            self.adjust_bytes(prev_b, 0);
+            let old = removed.publish_locked(&st);
+            removed.ready_cv.notify_all();
+            (staged, old)
+        };
+        drop(old);
+        if let Some(vfs) = vfs {
+            let mut staged = staged;
+            cleanup_temp_segs::<F>(vfs, &mut staged);
+        } else {
+            drop(staged);
+        }
+        Some(removed)
+    }
+
+    /// Prepares signed changes outside `CommitSection` for every touched table with live indexes.
+    pub(crate) fn prepare_for_writes<FDef, FReader>(
+        &self,
+        writes: &BTreeMap<(TableId, RowId), WriteOp>,
+        read_ts: Timestamp,
+        table_def: FDef,
+        table_reader: FReader,
+    ) -> Result<PreparedSegCommit<F>>
+    where
+        FDef: Fn(TableId) -> Result<Arc<TableDef>>,
+        FReader: Fn(TableId) -> Result<Arc<dyn TableReader>>,
+    {
+        if writes.is_empty() {
+            return Ok(PreparedSegCommit::default());
+        }
+        let mut by_table: BTreeMap<TableId, Vec<(RowId, &WriteOp)>> = BTreeMap::new();
+        for (&(t, id), op) in writes {
+            if matches!(op, WriteOp::Cancelled) {
+                continue;
+            }
+            by_table.entry(t).or_default().push((id, op));
+        }
+
+        let mut prepared = PreparedSegCommit::default();
+        for (table_id, ops) in by_table {
+            let indexes = self.indexes_of_table(table_id);
+            if indexes.is_empty() {
+                continue;
+            }
+            let def = table_def(table_id)?;
+            let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
+            for live in &indexes {
+                for c in F::indexed_columns(&live.def, &live.spec) {
+                    col_set.insert(c);
+                }
+            }
+            let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
+
+            let mut need_old_ids: Vec<RowId> = Vec::new();
+            for &(id, op) in &ops {
+                match op {
+                    WriteOp::Insert(_) | WriteOp::Cancelled => {}
+                    WriteOp::Update(..) | WriteOp::Delete(..) => need_old_ids.push(id),
+                    WriteOp::Patch(_, changed, ..) => {
+                        if changed.iter().any(|c| proj_cols.binary_search(c).is_ok()) {
+                            need_old_ids.push(id);
+                        }
+                    }
+                }
+            }
+
+            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
+            if !need_old_ids.is_empty() {
+                let reader = table_reader(table_id)?;
+                const CHUNK: usize = 4_096;
+                for chunk in need_old_ids.chunks(CHUNK) {
+                    let batch = reader
+                        .multi_get(
+                            read_ts,
+                            chunk,
+                            Projection::Columns {
+                                def: &def,
+                                columns: &proj_cols,
+                            },
+                            crate::table::ReadCache::Fill,
+                        )?
+                        .into_batch()
+                        .expect("a projected read");
+                    for (j, &rid) in batch.row_ids.iter().enumerate() {
+                        let vals: Vec<Value> = batch.columns.iter().map(|col| col.get(j)).collect();
+                        old_by_row.insert(rid, vals);
+                    }
+                }
+            }
+
+            self.prepare_table_with_preimages(
+                &indexes,
+                &ops,
+                &def,
+                &proj_cols,
+                &old_by_row,
+                &mut prepared,
+            );
+        }
+        Ok(prepared)
+    }
+
+    /// Prepares deltas for one table using pre-fetched projected pre-images shared across all
+    /// derived index families during `Txn::prepare()`.
+    pub(crate) fn prepare_table_with_preimages(
+        &self,
+        indexes: &[Arc<LiveSegmentIndex<F>>],
+        ops: &[(RowId, &WriteOp)],
+        def: &TableDef,
+        proj_cols: &[ColumnId],
+        old_by_row: &BTreeMap<RowId, Vec<Value>>,
+        prepared: &mut PreparedSegCommit<F>,
+    ) {
+        for live in indexes {
+            prepared.prepared_indexes.insert(live.def.id);
+            let (changes, meta) =
+                F::prepare_index_ops(&live.def, &live.spec, def, ops, proj_cols, old_by_row);
+            if F::has_prepared_work(&changes, &meta) {
+                prepared.by_index.push((live.def.id, changes, meta));
+            }
+        }
+    }
+
+    /// Applies a prepared commit inside `CommitSection` (in-memory only, O(touched rows)).
+    /// Auto-freezes `active` into `frozen` when `approx_bytes >= max_delta_bytes` (including
+    /// during `ActiveScan` so `spill_frozen_during_scan` bounds RAM). Skips buffering when in
+    /// `PendingRetry` (`ADR-0107`).
+    pub(crate) fn apply_prepared(
+        &self,
+        commit_ts: Timestamp,
+        prepared: PreparedSegCommit<F>,
+    ) -> (Vec<Arc<F::Snapshot>>, bool) {
+        if prepared.is_empty() {
+            return (Vec::new(), false);
+        }
+        let reg = read(&self.registry);
+        let mut retired = Vec::with_capacity(prepared.by_index.len());
+        let mut needs_maint = false;
+
+        for (idx_id, changes, meta) in prepared.by_index {
+            let Some(live) = reg.by_id.get(&idx_id) else {
+                continue;
+            };
+            F::record_batch_metrics(&live.metrics, &live.spec, &changes, &meta);
+            if changes.is_empty() {
+                continue;
+            }
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.build_state.is_pending_retry() {
+                continue;
+            }
+            F::delta_apply_batch(&mut st.active, commit_ts, &changes);
+            st.upper = st.upper.max(commit_ts);
+            if F::delta_approx_bytes(&st.active) >= self.max_delta_bytes {
+                let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
+                st.frozen.push(Arc::new(frozen));
+                if st.build_state.is_live() {
+                    needs_maint = true;
+                }
+            }
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            self.adjust_bytes(old_bytes, new_bytes);
+            if let Some(old_snap) = live.publish_locked(&st) {
+                retired.push(old_snap);
+            }
+        }
+
+        for (idx_id, delta, meta) in prepared.prebuilt_deltas {
+            let Some(live) = reg.by_id.get(&idx_id) else {
+                continue;
+            };
+            F::record_prebuilt_metrics(&live.metrics, &meta);
+            if F::delta_is_empty(&delta) {
+                continue;
+            }
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.build_state.is_pending_retry() {
+                continue;
+            }
+            if !F::delta_is_empty(&st.active) {
+                let prev = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
+                st.frozen.push(Arc::new(prev));
+                if st.build_state.is_live() {
+                    needs_maint = true;
+                }
+            }
+            if F::delta_approx_bytes(&delta) >= self.max_delta_bytes {
+                st.frozen.push(Arc::new(delta));
+                if st.build_state.is_live() {
+                    needs_maint = true;
+                }
+            } else {
+                st.active = delta;
+            }
+            st.upper = st.upper.max(commit_ts);
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            self.adjust_bytes(old_bytes, new_bytes);
+            if let Some(old_snap) = live.publish_locked(&st) {
+                retired.push(old_snap);
+            }
+        }
+
+        (retired, needs_maint)
+    }
+
+    /// Caps a table's LSM GC horizon so row versions needed to replay WAL above a derived index's
+    /// durable `replay_from` are never compacted away (`ADR-0083`).
+    pub(crate) fn cap_gc_horizon(&self, table: TableId, horizon: Timestamp) -> (Timestamp, bool) {
+        let indexes = self.indexes_of_table(table);
+        if indexes.is_empty() {
+            return (horizon, false);
+        }
+        let mut capped = horizon;
+        let mut needs_flush = false;
+        for live in indexes {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.is_building() {
+                continue;
+            }
+            if st.replay_from < capped {
+                capped = st.replay_from;
+            }
+            if horizon > st.replay_from {
+                needs_flush = true;
+            }
+        }
+        (capped, needs_flush)
+    }
+
+    /// Advances `lower` and prunes settled `dirty_by_ts` entries `<= version_horizon` from active
+    /// in-memory deltas.
+    pub(crate) fn prune_horizon(&self, version_horizon: Timestamp) {
+        for live in self.all_indexes() {
+            let old = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped || st.is_building() {
+                    continue;
+                }
+                let mut changed = false;
+                if version_horizon > st.lower {
+                    st.lower = version_horizon;
+                    changed = true;
+                }
+                if F::delta_prune_horizon(&mut st.active, version_horizon) {
+                    changed = true;
+                }
+                if changed {
+                    let new_bytes = st.current_delta_bytes();
+                    let old_bytes = st.accounted_bytes;
+                    st.accounted_bytes = new_bytes;
+                    self.adjust_bytes(old_bytes, new_bytes);
+                    live.publish_locked(&st)
+                } else {
+                    None
+                }
+            };
+            drop(old);
+        }
+    }
+
+    /// Registers all segmented indexes recovered by `recovery::open`.
+    pub(crate) fn install_recovered(&self, recovered: Vec<RecoveredSegLive<F>>) {
+        for r in recovered {
+            if r.pending_retry {
+                self.register_pending_retry(r.def, r.spec, r.replay_from);
+            } else {
+                self.register_live(
+                    r.def,
+                    r.spec,
+                    r.base,
+                    r.deltas,
+                    r.active,
+                    r.replay_from,
+                    r.lower,
+                    r.upper,
+                );
+            }
+        }
+    }
+}
+
+/// Object-safe facade over [`SegmentedIndexStore<F>`] (`ADR-0107`) so engine-level loops
+/// (`EngineInner::derived_stores()`) drive all 3 derived `.seg` families uniformly.
+pub(crate) trait DerivedIndexStore: Send + Sync {
+    fn memory_bytes(&self) -> u64;
+    fn segment_metadata_bytes(&self) -> u64;
+    fn contains(&self, id: IndexId) -> bool;
+    fn all_index_ids(&self) -> Vec<IndexId>;
+    fn largest_delta_index(&self, skip_locked_io: bool) -> Option<(IndexId, TableId, u64)>;
+    fn freeze_active_for_budget(&self, id: IndexId) -> bool;
+    fn cap_gc_horizon(&self, table: TableId, horizon: Timestamp) -> (Timestamp, bool);
+    fn prune_horizon(&self, version_horizon: Timestamp);
+    fn defer_retire_owned(
+        &self,
+        queue: &RetireQueue,
+        unreferenced: Vec<(FileId, FileKind)>,
+    ) -> Vec<(FileId, FileKind)>;
+    fn mark_dropped(&self, id: IndexId);
+    fn remove_index(&self, id: IndexId, vfs: Option<&dyn Vfs>);
+    fn note_replay_from_raised(&self, id: IndexId, replay_from: Timestamp);
+    fn maintain_one_by_id(
+        &self,
+        id: IndexId,
+        engine: &EngineInner,
+        version_horizon: Timestamp,
+    ) -> Result<bool>;
+    fn maintain_step_all(&self, engine: &EngineInner, version_horizon: Timestamp) -> Result<bool>;
+    fn flush_all_for_close(
+        &self,
+        close_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<()>;
+}
+
+impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
+    fn memory_bytes(&self) -> u64 {
+        SegmentedIndexStore::memory_bytes(self)
+    }
+
+    fn segment_metadata_bytes(&self) -> u64 {
+        SegmentedIndexStore::segment_metadata_bytes(self)
+    }
+
+    fn contains(&self, id: IndexId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn all_index_ids(&self) -> Vec<IndexId> {
+        read(&self.registry).by_id.keys().copied().collect()
+    }
+
+    fn largest_delta_index(&self, skip_locked_io: bool) -> Option<(IndexId, TableId, u64)> {
+        SegmentedIndexStore::largest_delta_index(self, skip_locked_io)
+    }
+
+    fn freeze_active_for_budget(&self, id: IndexId) -> bool {
+        SegmentedIndexStore::freeze_active_for_budget(self, id)
+    }
+
+    fn cap_gc_horizon(&self, table: TableId, horizon: Timestamp) -> (Timestamp, bool) {
+        SegmentedIndexStore::cap_gc_horizon(self, table, horizon)
+    }
+
+    fn prune_horizon(&self, version_horizon: Timestamp) {
+        SegmentedIndexStore::prune_horizon(self, version_horizon);
+    }
+
+    fn defer_retire_owned(
+        &self,
+        queue: &RetireQueue,
+        unreferenced: Vec<(FileId, FileKind)>,
+    ) -> Vec<(FileId, FileKind)> {
+        SegmentedIndexStore::defer_retire_owned(self, queue, unreferenced)
+    }
+
+    fn mark_dropped(&self, id: IndexId) {
+        SegmentedIndexStore::mark_dropped(self, id);
+    }
+
+    fn remove_index(&self, id: IndexId, vfs: Option<&dyn Vfs>) {
+        let _ = self.remove_with_vfs(id, vfs);
+    }
+
+    fn note_replay_from_raised(&self, id: IndexId, replay_from: Timestamp) {
+        SegmentedIndexStore::note_replay_from_raised(self, id, replay_from);
+    }
+
+    fn maintain_one_by_id(
+        &self,
+        id: IndexId,
+        engine: &EngineInner,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let Some(live) = self.get(id) else {
+            return Ok(false);
+        };
+        if engine_lock(&live.state).build_state.is_pending_retry() {
+            return engine.retry_pending_seg_build(self, &live);
+        }
+        self.maintain_one(
+            &live,
+            engine.vfs.as_ref(),
+            &engine.checkpoint.manifest,
+            &engine.lsm_env,
+            version_horizon,
+        )
+    }
+
+    fn maintain_step_all(&self, engine: &EngineInner, version_horizon: Timestamp) -> Result<bool> {
+        let mut did_work = false;
+        for live in self.all_indexes() {
+            if engine_lock(&live.state).build_state.is_pending_retry() {
+                if engine.retry_pending_seg_build(self, &live)? {
+                    did_work = true;
+                }
+                continue;
+            }
+            if self.maintain_one(
+                &live,
+                engine.vfs.as_ref(),
+                &engine.checkpoint.manifest,
+                &engine.lsm_env,
+                version_horizon,
+            )? {
+                did_work = true;
+            }
+        }
+        Ok(did_work)
+    }
+
+    fn flush_all_for_close(
+        &self,
+        close_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<()> {
+        SegmentedIndexStore::flush_all_for_close(self, close_ts, vfs, manifest, version_horizon)
+    }
+}
+
+/// Removes an uncommitted temp `.seg` file on disk (best-effort cleanup).
+pub(crate) fn remove_seg_file(vfs: &dyn Vfs, file_id: FileId) {
+    let _ = vfs.remove(&file_name(file_id, FileKind::IndexSegment));
+}

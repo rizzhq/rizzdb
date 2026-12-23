@@ -33,6 +33,10 @@ const CORE_CRATES: &[&str] = &[
 ];
 
 const SEG_ORCH_FILES: &[&str] = &[
+    "crates/rizzdb-txn/src/seg_store/mod.rs",
+    "crates/rizzdb-txn/src/seg_store/lifecycle.rs",
+    "crates/rizzdb-txn/src/seg_store/build.rs",
+    "crates/rizzdb-txn/src/seg_store/recovery.rs",
     "crates/rizzdb-txn/src/bitmap_segments.rs",
     "crates/rizzdb-txn/src/json_bitmap.rs",
     "crates/rizzdb-txn/src/fts.rs",
@@ -40,7 +44,9 @@ const SEG_ORCH_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/index/read.rs",
     "crates/rizzdb-txn/src/facets.rs",
     "crates/rizzdb-txn/src/recovery.rs",
-    "crates/rizzdb-txn/src/verify.rs",
+    "crates/rizzdb-txn/src/verify/mod.rs",
+    "crates/rizzdb-txn/src/verify/cross.rs",
+    "crates/rizzdb-txn/src/verify/offline.rs",
 ];
 
 const EXEC_SUBQ_FILES: &[&str] = &[
@@ -192,8 +198,11 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
         title: "Derived .seg Orch & Recovery",
         oracles: [
             OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/persisted_recovery.rs"]),
-            OracleSpec::Gap, // Blind spot: ENOSPC crash test covers FTS only, not Bitmap/JsonBitmap
-            OracleSpec::Gap, // Blind spot: no Shuttle/fault test for post-commit .seg build/close
+            OracleSpec::Evidence(&[
+                "crates/rizzdb-txn/tests/fast/seg_enospc.rs",
+                "crates/rizzdb-txn/tests/fast/fts_segments.rs",
+            ]),
+            OracleSpec::Evidence(&["crates/rizzdb-txn/src/seg_store/shuttle_tests.rs"]),
             OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/verify_scrub.rs"]),
             OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/index_oracle.rs"]),
             OracleSpec::Evidence(&[

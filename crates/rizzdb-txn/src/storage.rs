@@ -111,15 +111,15 @@ impl EngineInner {
             !rizzdb_sync::locks::in_commit_section(),
             "reconcile_memory_budget must run outside CommitSection"
         );
-        let idx_bytes = self
-            .bitmap_segments
-            .memory_bytes()
-            .saturating_add(self.fts.cached_memory_bytes())
-            .saturating_add(self.json_bitmaps.cached_memory_bytes());
+        let stores = self.derived_stores();
+        let idx_bytes: u64 = stores
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.memory_bytes()));
+        let meta_bytes: u64 = stores.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(s.segment_metadata_bytes())
+        });
         self.lsm_env.counters.set_index_bytes(idx_bytes);
-        self.lsm_env
-            .counters
-            .set_index_meta_bytes(self.fts.segment_metadata_bytes());
+        self.lsm_env.counters.set_index_meta_bytes(meta_bytes);
         self.lsm_env.reconcile_caches();
     }
 
@@ -127,22 +127,17 @@ impl EngineInner {
     /// the largest non-empty in-memory delta across bitmap, JSON bitmap, and FTS stores.
     fn largest_index_delta(&self) -> Option<(rizzdb_core::IndexId, TableId, u64)> {
         let skip_locked_io = self.close.is_held_here();
-        let candidates = [
-            self.bitmap_segments.largest_delta_index(skip_locked_io),
-            self.json_bitmaps.largest_delta_index(skip_locked_io),
-            self.fts.largest_delta_index(skip_locked_io),
-        ];
-        candidates
+        self.derived_stores()
             .into_iter()
-            .flatten()
+            .filter_map(|s| s.largest_delta_index(skip_locked_io))
             .max_by_key(|&(idx, _, bytes)| (bytes, std::cmp::Reverse(idx)))
     }
 
     /// Freezes the active delta of derived index `idx` into `frozen` when nothing is frozen yet.
     fn freeze_index_delta(&self, idx: rizzdb_core::IndexId) -> bool {
-        self.bitmap_segments.freeze_active_for_budget(idx)
-            || self.json_bitmaps.freeze_active_for_budget(idx)
-            || self.fts.freeze_active_for_budget(idx)
+        self.derived_stores()
+            .into_iter()
+            .any(|s| s.freeze_active_for_budget(idx))
     }
 
     /// The engine's unified memory manager shared across storage, transactions, recovery, and
@@ -469,34 +464,16 @@ impl EngineInner {
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            let bm_did = self
-                .bitmap_segments
-                .maintain_step(
-                    self.vfs.as_ref(),
-                    &self.checkpoint.manifest,
-                    &self.lsm_env,
-                    version_horizon,
-                )
-                .unwrap_or(false);
-            let jbm_did = self
-                .json_bitmaps
-                .maintain_step(
-                    self.vfs.as_ref(),
-                    &self.checkpoint.manifest,
-                    &self.lsm_env,
-                    version_horizon,
-                )
-                .unwrap_or(false);
-            let fts_did = self
-                .fts
-                .maintain_step(
-                    self.vfs.as_ref(),
-                    &self.checkpoint.manifest,
-                    &self.lsm_env,
-                    version_horizon,
-                )
-                .unwrap_or(false);
-            if bm_did || jbm_did || fts_did {
+            let mut any_seg = false;
+            for store in self.derived_stores() {
+                if store
+                    .maintain_step_all(self, version_horizon)
+                    .unwrap_or(false)
+                {
+                    any_seg = true;
+                }
+            }
+            if any_seg {
                 self.reconcile_memory_budget();
                 return Step::Progress;
             }
@@ -623,21 +600,10 @@ impl EngineInner {
                         .version_horizon
                         .load(std::sync::atomic::Ordering::Acquire),
                 );
-                if let Ok(true) = self.bitmap_segments.maintain_step(
-                    self.vfs.as_ref(),
-                    &self.checkpoint.manifest,
-                    &self.lsm_env,
-                    version_horizon,
-                ) {
-                    progress = true;
-                }
-                if let Ok(true) = self.json_bitmaps.maintain_step(
-                    self.vfs.as_ref(),
-                    &self.checkpoint.manifest,
-                    &self.lsm_env,
-                    version_horizon,
-                ) {
-                    progress = true;
+                for store in self.derived_stores() {
+                    if let Ok(true) = store.maintain_step_all(self, version_horizon) {
+                        progress = true;
+                    }
                 }
                 if self.has_storage_tables() && self.checkpoint_step() == Step::Progress {
                     progress = true;
