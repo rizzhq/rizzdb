@@ -1450,13 +1450,15 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
     assert_eq!(h.f.env.cache.stats().misses, misses);
 
-    // The room is a quarter of the block cache (which gets 3/8 of total `memory_budget` per
-    // ADR-0088 amendment, so `budget = room * 4 * 8 / 3 = room * 32 / 3` for `room % 12 == 0`):
-    // with room for one column but not both, the scan of one is kept and the scan of both is not.
+    // The room is a quarter of the block cache (`MemoryShares::from_budget`): with room for one
+    // column but not both, the scan of one is kept and the scan of both is not.
     assert!(k >= 12 && v >= 12, "{k} {v}");
-    let room = (k + v - 1) / 12 * 12;
-    assert!(room >= k.max(v) && room < k + v);
-    let h = kept_table(room * 32 / 3);
+    let target_room = k.max(v) + (k + v - k.max(v)) / 2;
+    let sample = rizzdb_core::MemoryShares::from_budget(1024 * 1024);
+    let budget = target_room.saturating_mul(4).saturating_mul(1024 * 1024) / sample.cache.max(1);
+    let room = rizzdb_core::MemoryShares::from_budget(budget).cache / 4;
+    assert!(room >= k.max(v) && room < k + v, "{room} vs {k}, {v}");
+    let h = kept_table(budget);
     assert_eq!(h.f.env.cache.scan_chunk_room(), room);
     for (columns, bytes, kept) in [
         (&K[..], k, true),

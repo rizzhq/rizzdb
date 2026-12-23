@@ -64,6 +64,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (ci)",
                 "cargo test (rizzdb-bench --no-run)",
                 "nextest (rizzdb-bench fast)",
+                "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
                 "build bench-smoke bins",
                 "bench-smoke (quick)",

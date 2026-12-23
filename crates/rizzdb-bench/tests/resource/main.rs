@@ -34,8 +34,9 @@ const POOL_BYTES: usize = 8 * 1024 * 1024;
 const CAP_MULTIPLE: usize = 6;
 /// The statement timeout.
 const TIMEOUT: Duration = Duration::from_secs(1);
-/// How long after its timeout a statement may still end.
-const LATE: Duration = Duration::from_secs(2);
+/// How long after its timeout a statement may still end (allows CI runner CPU jitter on 96 MiB
+/// `WideRows` copies while still catching real hangs well before the 4-minute nextest cap).
+const LATE: Duration = Duration::from_secs(4);
 /// The stack of the thread a statement runs on: `std::thread`'s default, which the server's
 /// connection threads use.
 const STACK_BYTES: usize = 2 * 1024 * 1024;

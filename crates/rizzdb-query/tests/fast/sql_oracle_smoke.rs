@@ -153,3 +153,86 @@ fn mixed_scale_decimal_and_limit_zero_type_regressions() {
     assert_eq!(empty_agg.columns(), full_agg.columns());
     assert_eq!(full_agg.columns()[1].1, DataType::decimal(18, 2).unwrap());
 }
+
+fn split_sql_script(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if c == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    cur.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            cur.push(c);
+        } else if c == ';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
+/// Runs `tests/pg_regress/tpch_tiny.sql` (including TPC-H Q20 nested IN + correlated scalar
+/// subquery) in-process on both Row and Column storage, asserting zero errors and exact parity so
+/// regressions surface locally even without PostgreSQL 19 installed.
+#[test]
+fn pg_regress_tpch_tiny_row_column_parity_smoke() {
+    let stmts = split_sql_script(include_str!("../../../../tests/pg_regress/tpch_tiny.sql"));
+    assert!(stmts.len() >= 20, "expected full tpch_tiny script");
+
+    type QueryOut = (String, Vec<(String, DataType)>, Vec<Vec<Value>>);
+    let run = |storage: rizzdb_txn::RowStorage| -> Vec<QueryOut> {
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(0x70C4_0001)), cfg).unwrap();
+        let mut results = Vec::new();
+        for sql in &stmts {
+            if let SqlResult::Query(rs) = execute_sql(&engine, sql)
+                .unwrap_or_else(|e| panic!("tpch_tiny failed on {storage:?} for `{sql}`: {e}"))
+            {
+                results.push((sql.clone(), rs.columns().to_vec(), rs.to_rows()));
+            }
+        }
+        results
+    };
+
+    let row_results = run(rizzdb_txn::RowStorage::Lsm);
+    let col_results = run(rizzdb_txn::RowStorage::Column);
+    assert_eq!(row_results.len(), col_results.len());
+    assert!(!row_results.is_empty());
+    for ((sql, r_cols, r_rows), (_, c_cols, c_rows)) in row_results.iter().zip(&col_results) {
+        assert_eq!(r_cols, c_cols, "column types differ for `{sql}`");
+        assert_eq!(r_rows, c_rows, "rows differ for `{sql}`");
+    }
+}
