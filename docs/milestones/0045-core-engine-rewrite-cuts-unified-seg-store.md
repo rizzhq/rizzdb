@@ -1,8 +1,9 @@
 ---
 id: MS-0045
 title: "Core engine rewrite cuts: unified .seg store, streaming CTE/window executor, native arrays, and memory/FD bounds"
-status: planned
+status: active
 created: 2026-12-23
+activated: 2026-12-23
 ---
 
 # MS-0045 — Core engine rewrite cuts: unified `.seg` store, streaming CTE/window executor, native arrays, and memory/FD bounds
@@ -112,5 +113,53 @@ Target structural baseline movement (`cargo xtask health`):
 - `exec-subq`: `Det-Struct` `4.3` → `>= 7.0`, oracle gaps `3` → `0`, BARS `Readiness` `3.5` → `>= 7.5`.
 - All 12 non-server core subsystems at BARS `Readiness >= 7.0` with `0` core oracle gaps.
 
-Full issue breakdown, exit criteria, ADRs, and execution protocol are finalized with the user at
-activation.
+## Exit criteria
+
+1. **All 8 rewrite & hardening issues closed:** `ISS-6tzv`, `ISS-qma1`, `ISS-ra8m`, `ISS-y2gr`,
+   `ISS-4tk4`, `ISS-3bhe`, `ISS-ha3f`, and `ISS-kgwn` are closed (`status: done`) with lasting
+   structural implementations and accompanying ADRs (and `ADR-0088` amendment) where formats,
+   contracts, or subsystem architectures change.
+2. **Deterministic structural health targets met (`cargo xtask health`):**
+   - `seg-orch`: `Det-Struct >= 6.5` (baseline `0.8`), intra duplication `< 15%` (baseline `46.1%`),
+     oracle gaps `0` (baseline `3`).
+   - `exec-subq`: `Det-Struct >= 7.0` (baseline `4.3`), oracle gaps `0` (baseline `3`).
+   - `core`: oracle gaps `0` (baseline `1`).
+   - Total core (non-`server-ops`) oracle gaps: `0` (baseline `7` across `core`, `seg-orch`,
+     `exec-subq`).
+3. **All 12 non-server core subsystems reach v1 production readiness (`Readiness >= 7.0`):**
+   Re-evaluated in [`docs/readiness-rubric.md`](../readiness-rubric.md) at milestone close with
+   zero open structural P0/P1 defects in core storage, transactions, derived indexes, SQL/executor,
+   or `GucStack`/COPY.
+4. **Full verification green:** Local `scripts/check-closeout.py --pre-push` (including live
+   PostgreSQL 19 `compat-smoke` with zero skips), `--pre-nightly`, `--differentials`, and hosted
+   `nightly.yml` pass 100% of jobs on the milestone-closing commit.
+5. **SQL- and server-visible behavior verified over `pgwire`:** Native `ARRAY`/`TIMESTAMPTZ`
+   ordering & codecs, `GucStack` transactional semantics (`SET`/`SET LOCAL`/`SAVEPOINT`/`RESET`/
+   `ParameterStatus`), `COPY public.<table>`, and streaming CTE/`Window`/`INTERSECT`/`EXCEPT`
+   queries are verified against `rizzdb-server` over `pgwire`.
+
+## Protocol
+
+- Execute the 8 issues sequentially in one continuous run (`ISS-6tzv` → `ISS-qma1` → `ISS-ra8m` →
+  `ISS-y2gr` → `ISS-4tk4` → `ISS-3bhe` → `ISS-ha3f` → `ISS-kgwn`), committing and pushing each
+  directly to `main`, starting `scripts/watch-ci.py` in the background after each push.
+- Gate every code push with `scripts/check-closeout.py --pre-push && git push origin HEAD:main`
+  (and `scripts/check-scripts.py` whenever `scripts/` changes).
+- Run fresh-agent concurrency/durability review on issues touching concurrency, durability, or
+  recovery (`ISS-6tzv`, `ISS-ra8m`, `ISS-y2gr`, `ISS-4tk4`).
+- Log any unexpected process, tooling, test, or CI friction immediately via
+  `scripts/records.py suggest ISS-XXXX "..."`.
+- At milestone closeout, run `cargo xtask health`, `--pre-nightly`, `--differentials`, and hosted
+  `nightly.yml` on the closing commit, record `before → after` structural deltas and updated BARS
+  scores in [`docs/readiness-rubric.md`](../readiness-rubric.md), move `MS-0045` to `in-review`,
+  and wait for user sign-off.
+
+## Scope
+
+- **In scope:** All 12 non-server core subsystems (`sync`, `log`, `storage`, `index-fmt`, `core`,
+  `txn-core`, `seg-orch`, `sql`, `exec-core`, `exec-subq`, `query`, `wire-copy`).
+- **Out of scope:** `server-ops` (`rizzdb-server` runtime, `protocol.rs`, graceful `SIGTERM`
+  shutdown, `CancelRequest` fast-path, streaming portals, embedded `rizzdb` facade parity) lives in
+  [MS-0024](0024-production-hosted-server-ops-and-decoupled-cloud.md). New analytical scaling
+  (`MS-0010`), native vectors (`MS-0043`), and replication (`MS-0025`) remain deferred until core
+  readiness is met.
