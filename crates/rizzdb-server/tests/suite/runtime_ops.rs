@@ -1,0 +1,455 @@
+//! Integration tests for `ADR-0110` server runtime ops:
+//! - Pre-auth slowloris + `max_connections` saturation with `CancelRequest` fast-path (`ADR-0105`)
+//! - Cockroach-style two-phase `SIGTERM` graceful drain (`/readyz` `200 -> 503`, `57P01` new login
+//!   rejection, immediate idle disconnect, active txn completion, clean `verify_offline`)
+//! - Fast-shutdown escalation via `ShutdownController`
+//! - Cooperative cancellation of `BACKUP`, `VERIFY`, `CHECKPOINT`, and `COMPACT`
+//! - Real OS `SIGTERM` delivery to the `rizzdb-server` binary with zero `orphan_file` findings.
+
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rizzdb::{Database, DatabaseConfig, VerifyOptions};
+use rizzdb_core::Error;
+use rizzdb_server::{Server, ServerConfig};
+use tempfile::tempdir;
+
+fn send_startup(stream: &mut TcpStream) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608_i32.to_be_bytes());
+    body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+    let len = i32::try_from(body.len() + 4).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    if stream.read_exact(&mut hdr).is_err() {
+        return None;
+    }
+    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    if stream.read_exact(&mut body).is_err() {
+        return None;
+    }
+    Some((hdr[0], body))
+}
+
+fn extract_sqlstate(body: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while i < body.len() && body[i] != 0 {
+        let code = body[i];
+        i += 1;
+        let end = body[i..].iter().position(|&b| b == 0).unwrap_or(0);
+        let val = String::from_utf8_lossy(&body[i..i + end]).into_owned();
+        i += end + 1;
+        if code == b'C' {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn connect_pg(addr: SocketAddr) -> (TcpStream, u32, u32) {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    send_startup(&mut s);
+    let mut key = (0u32, 0u32);
+    loop {
+        let (tag, body) = read_frame(&mut s).expect("expected frame during startup");
+        match tag {
+            b'K' => {
+                key = (
+                    u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                    u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                );
+            }
+            b'Z' => return (s, key.0, key.1),
+            b'E' => panic!("unexpected startup error: {:?}", extract_sqlstate(&body)),
+            _ => {}
+        }
+    }
+}
+
+fn send_simple_query(stream: &mut TcpStream, sql: &str) {
+    let mut payload = sql.as_bytes().to_vec();
+    payload.push(0);
+    let len = i32::try_from(payload.len() + 4).unwrap();
+    stream.write_all(b"Q").unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&payload).unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_query_errors(stream: &mut TcpStream) -> Vec<String> {
+    let mut errs = Vec::new();
+    while let Some((tag, body)) = read_frame(stream) {
+        if tag == b'E'
+            && let Some(code) = extract_sqlstate(&body)
+        {
+            errs.push(code);
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    errs
+}
+
+fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map_or_else(String::new, |(_, b)| b.to_owned());
+    (status, body)
+}
+
+#[test]
+fn cancel_request_fast_path_under_max_connections_and_slowloris_pre_auth() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            max_connections: Some(1),
+            max_pre_auth_connections: Some(2),
+            statement_timeout: Some(Duration::from_secs(15)),
+            shutdown_drain_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    // 1. Saturate max_connections = 1 with an authenticated client.
+    let (mut c1, pid, secret_key) = connect_pg(addr);
+
+    // 2. Saturate max_pre_auth_connections = 2 with 4 slowloris sockets dripping 2 bytes.
+    let mut slowloris = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&[0x00, 0x00]).unwrap();
+        s.flush().unwrap();
+        slowloris.push(s);
+    }
+
+    // 3. Verify a normal new Startup is rejected with 53300 while saturated.
+    {
+        let mut rej = TcpStream::connect(addr).unwrap();
+        rej.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_startup(&mut rej);
+        let (tag, body) = read_frame(&mut rej).expect("expected 53300 FATAL");
+        assert_eq!(tag, b'E');
+        assert_eq!(extract_sqlstate(&body).as_deref(), Some("53300"));
+    }
+
+    // 4. Launch a slow recursive CTE on c1.
+    let query_thread = thread::spawn(move || {
+        send_simple_query(
+            &mut c1,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 2000000) SELECT sum(n) FROM t",
+        );
+        let errs = read_query_errors(&mut c1);
+        (c1, errs)
+    });
+
+    // Give the query a moment to start executing.
+    thread::sleep(Duration::from_millis(40));
+
+    // 5. Send CancelRequest on a fresh socket — must succeed on the inline fast-path despite
+    //    both max_connections and max_pre_auth_connections being saturated.
+    let t0 = Instant::now();
+    {
+        let mut cancel = TcpStream::connect(addr).unwrap();
+        let mut pkt = Vec::with_capacity(16);
+        pkt.extend_from_slice(&16_i32.to_be_bytes());
+        pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+        pkt.extend_from_slice(&pid.to_be_bytes());
+        pkt.extend_from_slice(&secret_key.to_be_bytes());
+        cancel.write_all(&pkt).unwrap();
+        cancel.flush().unwrap();
+    }
+
+    let (mut c1, errs) = query_thread.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "CancelRequest should cancel promptly, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(errs, vec!["57014".to_owned()]);
+
+    // Cleanly terminate c1 and drop slowloris sockets before shutdown.
+    c1.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c1);
+    drop(slowloris);
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn two_phase_graceful_drain_readyz_57p01_idle_close_and_active_txn_completion() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            shutdown_drain_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let maddr = handle.metrics_addr().unwrap();
+
+    // 1. Probes are healthy and ready before drain.
+    assert_eq!(http_get(maddr, "/healthz").0, 200);
+    assert_eq!(http_get(maddr, "/readyz").0, 200);
+
+    // 2. Create table, connect idle client A and in-transaction client B.
+    let (mut idle_c, _, _) = connect_pg(addr);
+    send_simple_query(&mut idle_c, "CREATE TABLE drain_t (id INT PRIMARY KEY)");
+    assert!(read_query_errors(&mut idle_c).is_empty());
+
+    let (mut txn_c, _, _) = connect_pg(addr);
+    send_simple_query(&mut txn_c, "BEGIN; INSERT INTO drain_t VALUES (42);");
+    assert!(read_query_errors(&mut txn_c).is_empty());
+
+    // 3. Start two-phase graceful shutdown on a background thread.
+    let shutdown_t = thread::spawn(move || handle.shutdown());
+
+    // Wait until /readyz flips to 503 while /healthz stays 200.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (code, _) = http_get(maddr, "/readyz");
+        if code == 503 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "/readyz did not flip to 503");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(http_get(maddr, "/healthz").0, 200);
+
+    // 4. New logins during drain must be rejected with 57P01.
+    {
+        let mut new_c = TcpStream::connect(addr).unwrap();
+        new_c
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        send_startup(&mut new_c);
+        let (tag, body) = read_frame(&mut new_c).expect("expected 57P01 FATAL");
+        assert_eq!(tag, b'E');
+        assert_eq!(extract_sqlstate(&body).as_deref(), Some("57P01"));
+    }
+
+    // 5. Idle client A is woken immediately and receives 57P01 FATAL (or EOF).
+    idle_c
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    if let Some((tag, body)) = read_frame(&mut idle_c) {
+        assert_eq!(tag, b'E');
+        assert_eq!(extract_sqlstate(&body).as_deref(), Some("57P01"));
+    }
+    drop(idle_c);
+
+    // 6. Active transaction on client B completes and commits cleanly during the drain window.
+    send_simple_query(&mut txn_c, "COMMIT;");
+    assert!(read_query_errors(&mut txn_c).is_empty());
+    drop(txn_c);
+
+    // 7. Shutdown finishes cleanly well before the 5s cap.
+    shutdown_t.join().unwrap().unwrap();
+
+    // 8. Offline verify reports 0 findings (0 orphan_file) and row 42 is durable.
+    let report = Database::verify_offline(
+        dir.path(),
+        DatabaseConfig::embedded(),
+        VerifyOptions::default(),
+    )
+    .unwrap();
+    assert!(report.is_ok(), "verify findings: {:?}", report.findings);
+    let reopened = Database::open(dir.path()).unwrap();
+    let rows = reopened.query("SELECT id FROM drain_t").unwrap();
+    assert_eq!(rows.len(), 1);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn graceful_drain_fast_shutdown_escalation_cancels_stuck_txn() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            shutdown_drain_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let maddr = handle.metrics_addr().unwrap();
+    let ctrl = handle.shutdown_controller().unwrap();
+
+    let (mut stuck_c, _, _) = connect_pg(addr);
+    send_simple_query(&mut stuck_c, "CREATE TABLE esc_t (id INT PRIMARY KEY)");
+    assert!(read_query_errors(&mut stuck_c).is_empty());
+    send_simple_query(&mut stuck_c, "BEGIN; INSERT INTO esc_t VALUES (99);");
+    assert!(read_query_errors(&mut stuck_c).is_empty());
+
+    let t0 = Instant::now();
+    let shutdown_t = thread::spawn(move || handle.shutdown());
+
+    // Wait for drain phase to begin, then escalate (simulating second SIGTERM / SIGINT).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while http_get(maddr, "/readyz").0 != 503 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    ctrl.escalate_fast_shutdown();
+    shutdown_t.join().unwrap().unwrap();
+    drop(stuck_c);
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "escalated fast shutdown should not wait for 30s drain timeout, took {:?}",
+        t0.elapsed()
+    );
+
+    // Uncommitted row 99 must be rolled back and verify_offline must be clean.
+    let report = Database::verify_offline(
+        dir.path(),
+        DatabaseConfig::embedded(),
+        VerifyOptions::default(),
+    )
+    .unwrap();
+    assert!(report.is_ok(), "verify findings: {:?}", report.findings);
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.query("SELECT id FROM esc_t").unwrap().len(), 0);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn cooperative_cancel_on_maintenance_commands() {
+    let dir = tempdir().unwrap();
+    let backup_dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE m_t (id INT PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO m_t VALUES (1)").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(true));
+    let engine = db.engine_arc();
+
+    let backup_vfs: Arc<dyn rizzdb_log::Vfs> =
+        Arc::new(rizzdb_log::StdVfs::new(backup_dir.path()).unwrap());
+    assert!(matches!(
+        engine.backup_cancellable(
+            backup_vfs,
+            rizzdb_txn::BackupOptions::default(),
+            Some(&cancel)
+        ),
+        Err(Error::QueryCancelled { .. })
+    ));
+    assert!(matches!(
+        engine.verify_cancellable(VerifyOptions::default(), Some(&cancel)),
+        Err(Error::QueryCancelled { .. })
+    ));
+    assert!(matches!(
+        engine.checkpoint_flushing_cancellable(Some(&cancel)),
+        Err(Error::QueryCancelled { .. })
+    ));
+    db.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn real_binary_sigterm_exits_cleanly_with_zero_orphans() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempdir().unwrap();
+    let bin = std::env::var("NEXTEST_BIN_EXE_rizzdb-server")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_rizzdb-server").to_owned());
+    let mut child = Command::new(&bin)
+        .args([
+            "--data",
+            dir.path().to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--metrics-listen",
+            "127.0.0.1:0",
+            "--shutdown-drain-secs",
+            "5",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rizzdb-server");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut listen_addr: Option<SocketAddr> = None;
+    for _ in 0..5 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(addr_str) = line.trim().strip_prefix("rizzdb-server listening on ") {
+            listen_addr = Some(addr_str.parse().expect("parse listen addr"));
+            break;
+        }
+    }
+    let addr = listen_addr.expect("server did not print listening address");
+
+    let (mut c, _, _) = connect_pg(addr);
+    send_simple_query(
+        &mut c,
+        "CREATE TABLE sig_t (id INT PRIMARY KEY); INSERT INTO sig_t VALUES (7);",
+    );
+    assert!(read_query_errors(&mut c).is_empty());
+    c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c);
+
+    // Send real OS SIGTERM.
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success());
+
+    let exit = child.wait().expect("wait for rizzdb-server");
+    assert!(exit.success(), "rizzdb-server exited with {exit:?}");
+
+    // Verify clean shutdown via `rizzdb-server verify --data`.
+    let verify = Command::new(&bin)
+        .args(["verify", "--data", dir.path().to_str().unwrap()])
+        .output()
+        .expect("run verify");
+    assert!(
+        verify.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}

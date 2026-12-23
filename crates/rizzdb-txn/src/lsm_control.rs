@@ -108,9 +108,42 @@ impl EngineInner {
     ///
     /// `Unsupported` for a non-LSM table or one with uninstalled runs; a compaction's error.
     pub fn lsm_compact_all(&self, table: TableId) -> Result<()> {
+        self.lsm_compact_all_cancellable(table, None)
+    }
+
+    /// Like [`Self::lsm_compact_all`], but checks `cancel` cooperatively between compaction steps
+    /// (`ADR-0110`).
+    pub fn lsm_compact_all_cancellable(
+        &self,
+        table: TableId,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(Error::QueryCancelled {
+                reason: "compaction cancelled".to_owned(),
+            });
+        }
         let _gate = self.close.enter()?;
-        self.lsm_storage(table)?
-            .compact_all(&self.checkpoint.manifest)
+        let storage = self.lsm_storage(table)?;
+        let Some(cancel) = cancel else {
+            return storage.compact_all(&self.checkpoint.manifest);
+        };
+        for tree in storage.compaction_trees() {
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::QueryCancelled {
+                        reason: "compaction cancelled".to_owned(),
+                    });
+                }
+                match storage.compact_step(tree, &self.checkpoint.manifest, false)? {
+                    rizzdb_store::lsm::CompactStep::Nothing => break,
+                    rizzdb_store::lsm::CompactStep::Busy
+                    | rizzdb_store::lsm::CompactStep::Stepped
+                    | rizzdb_store::lsm::CompactStep::Finished(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// **Measurement only:** compacts every

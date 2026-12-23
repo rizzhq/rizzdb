@@ -7,7 +7,9 @@
 //! immediately.
 
 mod copy;
+mod poll_io;
 mod protocol;
+mod reactor;
 mod scram;
 mod wire;
 
@@ -15,11 +17,12 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use poll_io::WakeLatch;
 use rizzdb::{Database, DatabaseMetrics};
 use rizzdb_core::{Error, Result};
 use rizzdb_query::QueryMemoryPool;
@@ -28,10 +31,6 @@ use rizzdb_txn::Engine;
 use rustls::ServerConfig as RustlsServerConfig;
 #[cfg(feature = "tls")]
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-
-/// Maximum concurrent short-lived threads handling `max_connections` rejection handshakes
-/// (so `SSLRequest` is answered cleanly without allowing unbounded thread creation).
-const MAX_CONCURRENT_REJECTORS: usize = 16;
 
 /// Default cap on concurrent authenticated client connections for [`ServerConfig::default`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
@@ -47,6 +46,8 @@ pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default shared query memory limit for [`ServerConfig::default`] (256 MiB).
 pub const DEFAULT_QUERY_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+/// Default graceful `SIGTERM` drain window for [`ServerConfig::default`] (30 seconds).
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// PostgreSQL wire authentication method for [`AuthConfig`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,6 +212,10 @@ pub struct ServerConfig {
     /// full-table compaction rewrites. When `false`, executing `CHECKPOINT` or `COMPACT` over
     /// Simple or Extended Query fails with PostgreSQL SQLSTATE `42501` (`insufficient_privilege`).
     pub allow_maintenance: bool,
+    /// Maximum duration [`ServerHandle::shutdown`] waits for in-flight queries and transactions
+    /// to complete during two-phase graceful drain before cancelling remaining sessions
+    /// (`ADR-0110`, defaults to [`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`]).
+    pub shutdown_drain_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -228,8 +233,18 @@ impl Default for ServerConfig {
             query_memory_limit: Some(DEFAULT_QUERY_MEMORY_LIMIT),
             backup_root: None,
             allow_maintenance: false,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
         }
     }
+}
+
+/// Lifecycle phase for Cockroach-style two-phase graceful shutdown (`ADR-0110`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ShutdownPhase {
+    Running = 0,
+    Draining = 1,
+    ShuttingDown = 2,
 }
 
 /// Server-level live counters exposed alongside [`DatabaseMetrics`] on the metrics endpoint.
@@ -309,10 +324,15 @@ pub(crate) struct ActiveConnGuard(Arc<ServerRuntime>);
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0
+        let prev = self
+            .0
             .metrics
             .connections_active
             .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _g = self.0.active_zero_mu.lock();
+            self.0.active_zero_cv.notify_all();
+        }
     }
 }
 
@@ -320,6 +340,11 @@ pub(crate) struct ServerRuntime {
     pub(crate) engine: Arc<Engine>,
     pub(crate) query_pool: Option<Arc<QueryMemoryPool>>,
     pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) phase: AtomicU8,
+    pub(crate) drain_wake: Arc<WakeLatch>,
+    pub(crate) shutdown_wake: Arc<WakeLatch>,
+    pub(crate) active_zero_mu: Mutex<()>,
+    pub(crate) active_zero_cv: Condvar,
     pub(crate) auth: Option<AuthConfig>,
     #[cfg(feature = "tls")]
     pub(crate) tls_config: Option<Arc<RustlsServerConfig>>,
@@ -331,12 +356,78 @@ pub(crate) struct ServerRuntime {
     pub(crate) max_pre_auth_connections: Option<usize>,
     pub(crate) backup_root: Option<PathBuf>,
     pub(crate) allow_maintenance: bool,
-    pub(crate) active_cancels:
-        std::sync::Mutex<std::collections::HashMap<u32, (u32, Arc<AtomicBool>)>>,
+    pub(crate) active_cancels: Mutex<std::collections::HashMap<u32, (u32, Arc<AtomicBool>)>>,
     pub(crate) metrics: ServerMetrics,
 }
 
 impl ServerRuntime {
+    pub(crate) fn phase(&self) -> ShutdownPhase {
+        match self.phase.load(Ordering::Acquire) {
+            0 => ShutdownPhase::Running,
+            1 => ShutdownPhase::Draining,
+            _ => ShutdownPhase::ShuttingDown,
+        }
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || self.phase() == ShutdownPhase::ShuttingDown
+    }
+
+    pub(crate) fn is_active_full(&self) -> bool {
+        self.max_connections
+            .is_some_and(|cap| self.metrics.connections_active.load(Ordering::Acquire) >= cap)
+    }
+
+    /// Enters `ShutdownPhase::Draining`, waking idle connections immediately and waiting up to
+    /// `drain_timeout` for active sessions to finish cleanly (`ADR-0110`).
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn drain_active(&self, drain_timeout: Duration) {
+        let _ = self.phase.compare_exchange(
+            ShutdownPhase::Running as u8,
+            ShutdownPhase::Draining as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.drain_wake.signal();
+        if drain_timeout.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + drain_timeout;
+        let Ok(mut guard) = self.active_zero_mu.lock() else {
+            return;
+        };
+        while self.metrics.connections_active.load(Ordering::Acquire) > 0
+            && !self.is_shutting_down()
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let Ok((g, _)) = self.active_zero_cv.wait_timeout(guard, rem) else {
+                break;
+            };
+            guard = g;
+        }
+    }
+
+    /// Enters `ShutdownPhase::ShuttingDown`: sets `shutdown = true`, cancels all in-flight
+    /// queries/maintenance commands, and wakes the reactor and every connection thread.
+    pub(crate) fn escalate_fast_shutdown(&self) {
+        self.phase
+            .store(ShutdownPhase::ShuttingDown as u8, Ordering::Release);
+        self.shutdown.store(true, Ordering::Release);
+        if let Ok(map) = self.active_cancels.lock() {
+            for (_, flag) in map.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.drain_wake.signal();
+        self.shutdown_wake.signal();
+        let _g = self.active_zero_mu.lock();
+        self.active_zero_cv.notify_all();
+    }
+
     pub(crate) fn try_acquire_pre_auth(self: &Arc<Self>) -> Option<PreAuthGuard> {
         let mut cur = self.metrics.pre_auth_active.load(Ordering::Acquire);
         loop {
@@ -467,10 +558,9 @@ impl ServerRuntime {
 pub struct Server;
 
 impl Server {
-    /// Binds a TCP listener (and optional HTTP metrics listener) and starts serving PostgreSQL
-    /// v3.0 clients in the background.
-    // Network I/O boundary (accept loop + per-client blocking TCP handlers) sits outside the
-    // deterministic engine core (ADR-0011).
+    /// Binds a TCP listener (and optional HTTP ops/metrics listener) and starts serving PostgreSQL
+    /// v3.0 clients on the event-driven reactor thread (`ADR-0110`).
+    // Network I/O boundary sits outside the deterministic engine core (ADR-0011).
     #[allow(clippy::disallowed_methods)]
     pub fn start(db: Database, config: ServerConfig) -> Result<ServerHandle> {
         if let Some(auth) = &config.auth
@@ -512,6 +602,16 @@ impl Server {
             );
         }
 
+        let (metrics_addr, metrics_listener) = if let Some(addr) = config.metrics_addr {
+            let mlistener = TcpListener::bind(&addr).map_err(|e| io_err("metrics_bind", e))?;
+            let maddr = mlistener
+                .local_addr()
+                .map_err(|e| io_err("metrics_addr", e))?;
+            (Some(maddr), Some(mlistener))
+        } else {
+            (None, None)
+        };
+
         let engine_arc = db.engine_arc();
         let rec = engine_arc.recovery_report();
         eprintln!(
@@ -539,12 +639,19 @@ impl Server {
             (None, None) => None,
         };
 
+        let drain_wake = Arc::new(WakeLatch::new().map_err(|e| io_err("drain_pipe", e))?);
+        let shutdown_wake = Arc::new(WakeLatch::new().map_err(|e| io_err("shutdown_pipe", e))?);
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_pid = Arc::new(AtomicU32::new(1));
         let runtime = Arc::new(ServerRuntime {
             engine: db.engine_arc(),
             query_pool,
             shutdown: Arc::clone(&shutdown),
+            phase: AtomicU8::new(ShutdownPhase::Running as u8),
+            drain_wake,
+            shutdown_wake,
+            active_zero_mu: Mutex::new(()),
+            active_zero_cv: Condvar::new(),
             auth: config.auth,
             #[cfg(feature = "tls")]
             tls_config,
@@ -556,248 +663,58 @@ impl Server {
             max_pre_auth_connections: config.max_pre_auth_connections,
             backup_root: config.backup_root,
             allow_maintenance: config.allow_maintenance,
-            active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+            active_cancels: Mutex::new(std::collections::HashMap::new()),
             metrics: ServerMetrics::default(),
         });
 
-        let (metrics_addr, mut metrics_thread) = if let Some(addr) = config.metrics_addr {
-            let mlistener = TcpListener::bind(&addr).map_err(|e| io_err("metrics_bind", e))?;
-            let maddr = mlistener
-                .local_addr()
-                .map_err(|e| io_err("metrics_addr", e))?;
-            let mruntime = Arc::clone(&runtime);
-            let mthread = thread::Builder::new()
-                .name("rizzdb-metrics".to_owned())
-                .spawn(move || serve_metrics_loop(mlistener, mruntime))
-                .map_err(|e| io_err("spawn_metrics", e))?;
-            (Some(maddr), Some(mthread))
-        } else {
-            (None, None)
-        };
-
-        let accept_runtime = Arc::clone(&runtime);
-        let accept_thread = match thread::Builder::new()
-            .name("rizzdb-accept".to_owned())
+        let reactor_rt = Arc::clone(&runtime);
+        let reactor_thread = thread::Builder::new()
+            .name("rizzdb-reactor".to_owned())
             .spawn(move || {
-                struct RejectGuard(Arc<AtomicUsize>);
-                impl Drop for RejectGuard {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
-                let rejecting = Arc::new(AtomicUsize::new(0));
-                let mut clients: Vec<JoinHandle<()>> = Vec::new();
-                run_resilient_accept_loop(
-                    &accept_runtime.shutdown,
-                    &accept_runtime.metrics.accept_errors,
-                    "pgwire",
-                    || listener.accept(),
-                    |event| {
-                        let Some((stream, _peer)) = event else {
-                            clients.retain(|h| !h.is_finished());
-                            return;
-                        };
-                        if clients.len() > 64 {
-                            clients.retain(|h| !h.is_finished());
-                        }
-                        // Reject immediately if authenticated connection cap is already full
-                        // or if the pre-auth handshake pool is saturated.
-                        let active_full = accept_runtime.max_connections.is_some_and(|cap| {
-                            accept_runtime
-                                .metrics
-                                .connections_active
-                                .load(Ordering::Acquire)
-                                >= cap
-                        });
-                        let pre_auth_guard = if active_full {
-                            None
-                        } else {
-                            accept_runtime.try_acquire_pre_auth()
-                        };
-                        let Some(pre_auth_guard) = pre_auth_guard else {
-                            eprintln!(
-                                "rizzdb-server event=connection_saturated reason={} active={} pre_auth={}",
-                                if active_full { "max_connections" } else { "max_pre_auth_connections" },
-                                accept_runtime.metrics.connections_active.load(Ordering::Acquire),
-                                accept_runtime.metrics.pre_auth_active.load(Ordering::Acquire),
-                            );
-                            if rejecting.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_REJECTORS
-                            {
-                                let rej_count = Arc::clone(&rejecting);
-                                let rej_rt = Arc::clone(&accept_runtime);
-                                if let Ok(h) = thread::Builder::new()
-                                    .name("rizzdb-reject".to_owned())
-                                    .spawn(move || {
-                                        let _guard = RejectGuard(rej_count);
-                                        reject_too_many_connections(stream, &rej_rt);
-                                    })
-                                {
-                                    clients.push(h);
-                                } else {
-                                    rejecting.fetch_sub(1, Ordering::Relaxed);
-                                    accept_runtime
-                                        .metrics
-                                        .connections_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                            } else {
-                                rejecting.fetch_sub(1, Ordering::Relaxed);
-                                accept_runtime
-                                    .metrics
-                                    .connections_rejected
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            return;
-                        };
-                        let pid = next_pid.fetch_add(1, Ordering::Relaxed);
-                        let client_rt = Arc::clone(&accept_runtime);
-                        client_rt
-                            .metrics
-                            .connections_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        if let Ok(h) = thread::Builder::new()
-                            .name(format!("rizzdb-conn-{pid}"))
-                            .spawn(move || {
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        if let Err(err) = protocol::handle_client(
-                                            stream,
-                                            Arc::clone(&client_rt),
-                                            pid,
-                                            Some(pre_auth_guard),
-                                        ) && !matches!(
-                                            err.kind(),
-                                            io::ErrorKind::UnexpectedEof
-                                                | io::ErrorKind::ConnectionReset
-                                        ) {
-                                            eprintln!(
-                                                "rizzdb-server event=client_disconnect pid={pid} error={err:?}"
-                                            );
-                                        }
-                                    }));
-                            })
-                        {
-                            clients.push(h);
-                        }
-                    },
-                );
-                for h in clients {
-                    let _ = h.join();
-                }
-            }) {
-            Ok(handle) => handle,
-            Err(e) => {
-                shutdown.store(true, Ordering::Release);
-                if let Some(maddr) = metrics_addr {
-                    wake_listener(maddr);
-                }
-                if let Some(m) = metrics_thread.take() {
-                    let _ = m.join();
-                }
-                return Err(io_err("spawn_accept", e));
-            }
-        };
+                reactor::run_reactor(listener, metrics_listener, reactor_rt, next_pid);
+            })
+            .map_err(|e| io_err("spawn_reactor", e))?;
 
         Ok(ServerHandle {
             db: Some(db),
             local_addr,
             metrics_addr,
-            shutdown,
+            drain_timeout: config.shutdown_drain_timeout,
             runtime: Some(runtime),
-            accept_thread: Some(accept_thread),
-            metrics_thread,
+            reactor_thread: Some(reactor_thread),
         })
     }
 }
 
-/// Wakes a blocking [`TcpListener::accept`] loop immediately during server shutdown via a
-/// short-timeout loopback self-connect (`ADR-0100`).
-#[allow(clippy::disallowed_methods)]
-fn wake_listener(addr: SocketAddr) {
-    let wake_addr = match addr {
-        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-            SocketAddr::from(([127, 0, 0, 1], v4.port()))
-        }
-        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
-        }
-        other => other,
-    };
-    let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
+/// Thread-safe handle to escalate an in-progress graceful drain to immediate fast shutdown
+/// (for example on a second `SIGTERM` or `SIGINT`, `ADR-0110`).
+///
+/// Holds a `Weak` reference so retaining a controller never pins `Engine` or its `LOCK` file
+/// after [`ServerHandle::shutdown`] completes.
+#[derive(Clone)]
+pub struct ShutdownController {
+    runtime: std::sync::Weak<ServerRuntime>,
 }
 
-/// Answers a client when `max_connections` or the pre-auth pool is saturated:
-/// - still services valid PostgreSQL `CancelRequest` packets (including over TLS when configured)
-///   so operators can cancel runaway queries even at full connection capacity;
-/// - negotiates an initial `SSLRequest` cleanly before returning PostgreSQL SQLSTATE `53300` for
-///   new `Startup` logins so `sslmode=prefer/require` clients receive a valid protocol error.
-#[allow(clippy::disallowed_methods)]
-fn reject_too_many_connections(tcp: TcpStream, runtime: &ServerRuntime) {
-    let _ = tcp.set_nonblocking(false);
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
-    let mut stream = wire::ClientStream::plain(tcp);
-    stream.set_write_control(Arc::clone(&runtime.shutdown), None, Duration::from_secs(2));
-    let deadline = Some(Instant::now() + Duration::from_secs(2));
-    // Handle at most one SSLRequest negotiation round before either CancelRequest or 53300 FATAL.
-    for _ in 0..2 {
-        match wire::read_startup_packet(&mut stream, &runtime.shutdown, deadline) {
-            Ok(wire::StartupPacket::SslRequest) => {
-                #[cfg(feature = "tls")]
-                if let Some(tls_cfg) = &runtime.tls_config {
-                    if stream.write_all(b"S").is_err() || stream.flush().is_err() {
-                        return;
-                    }
-                    match stream.upgrade_tls(
-                        Arc::clone(tls_cfg),
-                        &runtime.shutdown,
-                        deadline,
-                        Duration::from_secs(2),
-                    ) {
-                        Ok(tls_stream) => {
-                            stream = tls_stream;
-                            continue;
-                        }
-                        Err(_) => return,
-                    }
-                }
-                if stream.write_all(b"N").is_err() || stream.flush().is_err() {
-                    return;
-                }
-            }
-            Ok(wire::StartupPacket::CancelRequest { pid, secret_key }) => {
-                protocol::handle_cancel_request(&stream, runtime, pid, secret_key);
-                return;
-            }
-            Ok(wire::StartupPacket::Startup { .. }) => {
-                runtime
-                    .metrics
-                    .connections_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = wire::write_fatal(&mut stream, "53300", "too many connections");
-                let _ = stream.flush();
-                return;
-            }
-            _ => {
-                runtime
-                    .metrics
-                    .connections_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+impl ShutdownController {
+    /// Immediately escalates the server to fast shutdown, cancelling all active queries and
+    /// waking every connection thread.
+    pub fn escalate_fast_shutdown(&self) {
+        if let Some(rt) = self.runtime.upgrade() {
+            rt.escalate_fast_shutdown();
         }
     }
 }
 
-/// Handle to a running [`Server`]. Call [`ServerHandle::shutdown`] for a clean, fallible close.
+/// Handle to a running [`Server`]. Call [`ServerHandle::shutdown`] for a clean two-phase graceful
+/// drain and close, or [`ServerHandle::shutdown_fast`] for immediate cancellation and close.
 pub struct ServerHandle {
     db: Option<Database>,
     local_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
-    shutdown: Arc<AtomicBool>,
+    drain_timeout: Duration,
     runtime: Option<Arc<ServerRuntime>>,
-    accept_thread: Option<JoinHandle<()>>,
-    metrics_thread: Option<JoinHandle<()>>,
+    reactor_thread: Option<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -806,9 +723,17 @@ impl ServerHandle {
         self.local_addr
     }
 
-    /// The bound HTTP metrics endpoint address, if configured.
+    /// The bound HTTP metrics/probes endpoint address, if configured.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_addr
+    }
+
+    /// Returns a [`ShutdownController`] that can escalate an active drain to fast shutdown from a
+    /// signal-handling thread.
+    pub fn shutdown_controller(&self) -> Option<ShutdownController> {
+        self.runtime.as_ref().map(|r| ShutdownController {
+            runtime: Arc::downgrade(r),
+        })
     }
 
     /// Captures a live snapshot of [`DatabaseMetrics`] for the server's database.
@@ -825,26 +750,35 @@ impl ServerHandle {
             .map_or_else(ServerMetricsSnapshot::default, |r| r.metrics.snapshot())
     }
 
-    fn stop_threads(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(t) = self.accept_thread.take() {
-            wake_listener(self.local_addr);
-            let _ = t.join();
-        }
-        if let Some(t) = self.metrics_thread.take() {
-            if let Some(maddr) = self.metrics_addr {
-                wake_listener(maddr);
+    fn stop_threads(&mut self, drain: bool) {
+        if let Some(rt) = self.runtime.as_ref() {
+            if drain {
+                rt.drain_active(self.drain_timeout);
             }
+            rt.escalate_fast_shutdown();
+        }
+        if let Some(t) = self.reactor_thread.take() {
             let _ = t.join();
         }
         let _ = self.runtime.take();
     }
 
-    /// Stops accepting new connections, joins all client and metrics threads (rolling back any
-    /// uncommitted transactions and releasing their session pins), drops the shared runtime, and
-    /// closes the underlying [`Database`] so `LOCK` is released immediately.
+    /// Performs Cockroach-style two-phase graceful shutdown (`ADR-0110`): flips `/readyz` to
+    /// `503`, rejects new logins with `57P01`, closes idle connections immediately, allows active
+    /// queries/transactions up to [`ServerConfig::shutdown_drain_timeout`], then cancels remaining
+    /// sessions and cleanly closes [`Database`].
     pub fn shutdown(mut self) -> Result<()> {
-        self.stop_threads();
+        self.stop_threads(true);
+        if let Some(db) = self.db.take() {
+            db.close()?;
+        }
+        Ok(())
+    }
+
+    /// Performs immediate fast shutdown: cancels all active queries/transactions without waiting
+    /// for the drain window, joins all server threads, and closes [`Database`].
+    pub fn shutdown_fast(mut self) -> Result<()> {
+        self.stop_threads(false);
         if let Some(db) = self.db.take() {
             db.close()?;
         }
@@ -854,130 +788,39 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.stop_threads();
-    }
-}
-
-/// Drives an accept loop that retries transient errors (`EMFILE`, `ENFILE`, `ECONNABORTED`,
-/// `ECONNRESET`, `Interrupted`, etc.) with bounded exponential backoff (`5 ms` -> `100 ms`) and
-/// throttled error logging. Blocking listeners wake on shutdown via [`wake_listener`]; only
-/// setting `shutdown` terminates the loop (`ADR-0100`).
-#[allow(clippy::disallowed_methods)]
-fn run_resilient_accept_loop<T>(
-    shutdown: &AtomicBool,
-    accept_errors: &AtomicU64,
-    label: &str,
-    mut accept_fn: impl FnMut() -> io::Result<T>,
-    mut on_event: impl FnMut(Option<T>),
-) {
-    const MIN_BACKOFF: Duration = Duration::from_millis(5);
-    const MAX_BACKOFF: Duration = Duration::from_millis(100);
-    let mut backoff = MIN_BACKOFF;
-    let mut last_log: Option<Instant> = None;
-
-    while !shutdown.load(Ordering::Acquire) {
-        match accept_fn() {
-            Ok(item) => {
-                if shutdown.load(Ordering::Acquire) {
-                    drop(item);
-                    break;
-                }
-                backoff = MIN_BACKOFF;
-                on_event(Some(item));
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                backoff = MIN_BACKOFF;
-                on_event(None);
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                continue;
-            }
-            Err(e) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                accept_errors.fetch_add(1, Ordering::Relaxed);
-                on_event(None);
-                let now = Instant::now();
-                if last_log.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1)) {
-                    eprintln!("rizzdb-server ({label}): accept error (retrying): {e}");
-                    last_log = Some(now);
-                }
-                thread::sleep(backoff);
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-        }
+        self.stop_threads(false);
     }
 }
 
 #[allow(clippy::disallowed_methods)]
-fn serve_metrics_loop(listener: TcpListener, runtime: Arc<ServerRuntime>) {
-    const MAX_CONCURRENT_METRICS: usize = 16;
-    struct MetricsGuard(Arc<AtomicUsize>);
-    impl Drop for MetricsGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    let inflight = Arc::new(AtomicUsize::new(0));
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    run_resilient_accept_loop(
-        &runtime.shutdown,
-        &runtime.metrics.accept_errors,
-        "metrics",
-        || listener.accept(),
-        |event| {
-            let Some((mut stream, _peer)) = event else {
-                workers.retain(|h| !h.is_finished());
-                return;
-            };
-            if workers.len() > 64 {
-                workers.retain(|h| !h.is_finished());
-            }
-            if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_METRICS {
-                inflight.fetch_sub(1, Ordering::Relaxed);
-                return;
-            }
-            let rt = Arc::clone(&runtime);
-            let slot = Arc::clone(&inflight);
-            if let Ok(h) = thread::Builder::new()
-                .name("rizzdb-metrics-req".to_owned())
-                .spawn(move || {
-                    let _guard = MetricsGuard(slot);
-                    let _ = stream.set_nonblocking(false);
-                    let _ = handle_metrics_http(&mut stream, &rt);
-                })
-            {
-                workers.push(h);
-            } else {
-                inflight.fetch_sub(1, Ordering::Relaxed);
-            }
-        },
-    );
-    for h in workers {
-        let _ = h.join();
-    }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::Result<()> {
-    let tick = Duration::from_millis(100);
-    let _ = stream.set_read_timeout(Some(tick));
-    let _ = stream.set_write_timeout(Some(tick));
+pub(crate) fn handle_metrics_http(
+    stream: &mut TcpStream,
+    runtime: &ServerRuntime,
+) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let mut buf = [0u8; 2048];
     let mut read_len = 0usize;
     loop {
-        if runtime.shutdown.load(Ordering::Acquire) {
+        if runtime.is_shutting_down() {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "metrics request timed out",
-            ));
+        match poll_io::poll_socket(
+            stream,
+            Some(&runtime.shutdown_wake),
+            None,
+            false,
+            Some(deadline),
+        )? {
+            poll_io::PollOutcome::Woken => return Ok(()),
+            poll_io::PollOutcome::TimedOut => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "metrics request timed out",
+                ));
+            }
+            poll_io::PollOutcome::Ready => {}
         }
         match stream.read(&mut buf[read_len..]) {
             Ok(0) => break,
@@ -1020,6 +863,17 @@ fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::R
             runtime.render_json(),
         ),
         ("GET", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
+        ("GET", "/readyz") => {
+            if runtime.phase() == ShutdownPhase::Running {
+                ("200 OK", "text/plain; charset=utf-8", "ready\n".to_owned())
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "draining\n".to_owned(),
+                )
+            }
+        }
         _ => (
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -1032,14 +886,24 @@ fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::R
     );
     let mut rem = resp.as_bytes();
     while !rem.is_empty() {
-        if runtime.shutdown.load(Ordering::Acquire) {
+        if runtime.is_shutting_down() {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "metrics response timed out",
-            ));
+        match poll_io::poll_socket(
+            stream,
+            Some(&runtime.shutdown_wake),
+            None,
+            true,
+            Some(deadline),
+        )? {
+            poll_io::PollOutcome::Woken => return Ok(()),
+            poll_io::PollOutcome::TimedOut => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "metrics response timed out",
+                ));
+            }
+            poll_io::PollOutcome::Ready => {}
         }
         match stream.write(rem) {
             Ok(0) => break,
@@ -1090,10 +954,21 @@ pub fn fuzz_pgwire_bytes(
             db.engine_arc().memory_manager(),
         ))
     });
+    let Ok(drain_wake) = WakeLatch::new() else {
+        return Vec::new();
+    };
+    let Ok(shutdown_wake) = WakeLatch::new() else {
+        return Vec::new();
+    };
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,
         shutdown: Arc::new(AtomicBool::new(false)),
+        phase: AtomicU8::new(ShutdownPhase::Running as u8),
+        drain_wake: Arc::new(drain_wake),
+        shutdown_wake: Arc::new(shutdown_wake),
+        active_zero_mu: Mutex::new(()),
+        active_zero_cv: Condvar::new(),
         auth,
         #[cfg(feature = "tls")]
         tls_config: None,
@@ -1105,7 +980,7 @@ pub fn fuzz_pgwire_bytes(
         max_pre_auth_connections: None,
         backup_root: None,
         allow_maintenance,
-        active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+        active_cancels: Mutex::new(std::collections::HashMap::new()),
         metrics: ServerMetrics::default(),
     });
     let mut stream = wire::ClientStream::memory(data.to_vec());
@@ -1355,41 +1230,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resilient_accept_loop_survives_emfile_enfile_and_recovers() {
-        let shutdown = AtomicBool::new(false);
-        let accept_errors = AtomicU64::new(0);
-        let mut step = 0usize;
-        let mut accepted = Vec::new();
-        let mut idle_calls = 0usize;
-
-        run_resilient_accept_loop(
-            &shutdown,
-            &accept_errors,
-            "test",
-            || {
-                step += 1;
-                match step {
-                    1 => Err(io::Error::from_raw_os_error(24)), // EMFILE
-                    2 => Err(io::Error::from_raw_os_error(23)), // ENFILE
-                    3 => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
-                    4 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
-                    5 => Ok(101u32),
-                    6 => Err(io::Error::new(io::ErrorKind::WouldBlock, "wouldblock")),
-                    7 => Ok(202u32),
-                    _ => {
-                        shutdown.store(true, Ordering::Release);
-                        Err(io::Error::new(io::ErrorKind::WouldBlock, "done"))
-                    }
-                }
-            },
-            |event| match event {
-                Some(conn_id) => accepted.push(conn_id),
-                None => idle_calls += 1,
-            },
-        );
-
-        assert_eq!(accepted, vec![101, 202]);
-        assert_eq!(accept_errors.load(Ordering::Relaxed), 3);
-        assert!(idle_calls >= 4);
+    fn wake_latch_is_level_triggered_and_idempotent() {
+        let latch = WakeLatch::new().expect("create WakeLatch");
+        #[cfg(unix)]
+        assert!(!latch.is_signaled());
+        latch.signal();
+        latch.signal();
+        #[cfg(unix)]
+        assert!(latch.is_signaled());
     }
 }

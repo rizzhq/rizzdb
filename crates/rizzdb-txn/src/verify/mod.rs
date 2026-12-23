@@ -255,10 +255,29 @@ impl EngineInner {
     ///
     /// `Closed` after close, or `Poisoned` if the engine is already poisoned.
     pub fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
+        self.verify_cancellable(options, None)
+    }
+
+    /// Like [`Self::verify`], but checks `cancel` cooperatively between verification phases and
+    /// files (`ADR-0110`).
+    pub fn verify_cancellable(
+        &self,
+        options: VerifyOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<VerifyReport> {
+        let check_cancel = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(Error::QueryCancelled {
+                    reason: "verify cancelled".to_owned(),
+                });
+            }
+            Ok(())
+        };
         let _gate = self.close.enter()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
         }
+        check_cancel()?;
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let (hold, transient_ids) = {
@@ -281,6 +300,7 @@ impl EngineInner {
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
         verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report);
+        check_cancel()?;
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
         let cat_snap = self.catalog_snapshot();
@@ -299,6 +319,7 @@ impl EngineInner {
 
         // 2b. Table files (.tbl full-state or LSM .run files).
         for (&tid, comp) in &held.tables {
+            check_cancel()?;
             match comp {
                 TableComponent::FullState(fs) => {
                     if let Some(fref) = fs.file {
@@ -316,6 +337,7 @@ impl EngineInner {
                         .map(crate::lsm::block_format)
                         .unwrap_or(BlockFormat::Entries);
                     for run in lsm.rows.levels.iter().flatten() {
+                        check_cancel()?;
                         known_ids.insert(run.file.id);
                         verify_run_file_on_vfs(
                             self.vfs.as_ref(),
@@ -328,6 +350,7 @@ impl EngineInner {
                     }
                     for ix_entry in &lsm.indexes {
                         for run in ix_entry.tree.levels.iter().flatten() {
+                            check_cancel()?;
                             known_ids.insert(run.file.id);
                             verify_run_file_on_vfs(
                                 self.vfs.as_ref(),
@@ -345,18 +368,21 @@ impl EngineInner {
 
         // 2c. Legacy persisted derived (.idx).
         for (_, d) in held.persisted_derived() {
+            check_cancel()?;
             known_ids.insert(d.file.id);
             verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report);
         }
 
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
         for (&idx_id, entry) in &held.index_segments {
+            check_cancel()?;
             let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
             let tdef = idx_def
                 .as_ref()
                 .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
                 .cloned();
             for seg in entry.segments() {
+                check_cancel()?;
                 known_ids.insert(seg.file.id);
                 verify_index_segment_on_vfs(
                     self.vfs.as_ref(),
@@ -376,6 +402,7 @@ impl EngineInner {
             all_blobs.entry(e.file.id).or_insert(e.file);
         }
         for (fid, fref) in all_blobs {
+            check_cancel()?;
             known_ids.insert(fid);
             verify_blob_file_on_vfs(
                 self.vfs.as_ref(),
@@ -386,6 +413,7 @@ impl EngineInner {
             );
         }
 
+        check_cancel()?;
         // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
         //    active tail segment during online verification (`ADR-0101`). Replay checks start at
         //    `hold.min_replay_from()` (commits at or below it are already durable in the manifest
@@ -400,6 +428,7 @@ impl EngineInner {
             &mut report,
         );
 
+        check_cancel()?;
         // 4. Orphan file check on disk.
         if options.check_orphans {
             self.verify_no_orphans(&known_ids, &transient_ids, &mut report);
@@ -408,6 +437,7 @@ impl EngineInner {
         drop(hold);
         drop(_blob_gc_hold);
 
+        check_cancel()?;
         // 5. Cross-structure invariants in bounded memory on the unified snapshot.
         if let Some(ro) = ro {
             self.verify_cross_structures_with_vfs(

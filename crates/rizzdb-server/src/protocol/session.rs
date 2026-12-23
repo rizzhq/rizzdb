@@ -1,0 +1,276 @@
+//! Per-connection session state, prepared statements, and portals (`ADR-0110`).
+
+use std::collections::HashMap;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rizzdb_core::{CatalogVersion, DataType, Result, Value};
+use rizzdb_query::{MemoryReservation, PreparedSql, QueryMemoryPool, ResultSet, SqlSession};
+use rizzdb_txn::{Engine, Session};
+
+pub(super) const MAX_STATEMENTS_PER_CONN: usize = 256;
+/// Maximum estimated memory retained by cached prepared statements per connection (4 MiB).
+pub(super) const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PORTALS_PER_CONN: usize = 64;
+/// Maximum total decoded parameter bytes retained across all open portals on a single connection.
+pub(super) const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+/// Maximum total suspended portal result bytes retained on a single connection.
+pub(super) const MAX_PORTAL_RESULT_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+pub(super) const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscardKind {
+    All,
+    Plans,
+    Sequences,
+    Temp,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ControlCommand {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
+    Set {
+        param: String,
+        value: Option<String>,
+        local: bool,
+    },
+    Reset(Option<String>),
+    Show(String),
+    ShowAll,
+    Deallocate(Option<String>),
+    Discard(DiscardKind),
+    CloseAll,
+    Copy(crate::copy::CopySpec),
+    Backup(String),
+    Verify,
+}
+
+impl ControlCommand {
+    pub(super) fn is_txn_end(&self) -> bool {
+        matches!(
+            self,
+            Self::Commit | Self::Rollback | Self::RollbackToSavepoint(_)
+        )
+    }
+}
+
+pub(super) enum StatementKind {
+    Empty,
+    Control(ControlCommand),
+    Sql {
+        prepared: Arc<PreparedSql>,
+        declared_param_oids: Vec<i32>,
+        /// Cached `(catalog_version, search_path, param_types, desc)` to avoid re-binding on every
+        /// Bind/Describe while invalidating on DDL or `SET search_path` (`ADR-0100`).
+        cached_desc: Option<(CatalogVersion, String, Vec<Option<DataType>>, StatementDesc)>,
+        /// The result column types of the statement's first description: a later description
+        /// that differs (DDL changed the result) fails instead of sending rows a client
+        /// decodes with the description it already has, as in PostgreSQL.
+        result_shape: Option<Vec<DataType>>,
+    },
+}
+
+impl StatementKind {
+    pub(super) fn is_txn_end(&self) -> bool {
+        matches!(self, Self::Control(cmd) if cmd.is_txn_end())
+    }
+}
+
+pub(super) struct StoredStatement {
+    pub(super) kind: StatementKind,
+    pub(super) approx_bytes: usize,
+    pub(super) cached_desc_bytes: usize,
+    pub(super) stmt_mem: Option<rizzdb_query::MemoryReservation>,
+}
+
+pub(super) type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
+
+/// The error of a prepared statement whose result columns changed since it was first described.
+pub(super) const RESULT_SHAPE_CHANGED: &str = "cached plan must not change result type";
+
+pub(super) enum PortalResult {
+    Rows {
+        rs: ResultSet,
+        formats: Vec<i16>,
+        cursor: usize,
+        tag: String,
+        /// Memory reservation held against `QueryMemoryPool` for `rs` from execution through wire
+        /// emission (and across portal suspension) until dropped.
+        mem: Option<MemoryReservation>,
+    },
+    Command {
+        tag: String,
+        param_statuses: Vec<(&'static str, String)>,
+    },
+    NoticeAndCommand {
+        code: &'static str,
+        notice: &'static str,
+        tag: String,
+    },
+    Empty,
+    /// Portal ran to completion; row-returning portals return `SELECT 0` on re-`Execute`,
+    /// whereas command/empty portals fail with SQLSTATE `55000` (`portal ... cannot be run`).
+    Completed {
+        is_query: bool,
+    },
+}
+
+impl PortalResult {
+    pub(super) fn command(tag: impl Into<String>) -> Self {
+        Self::Command {
+            tag: tag.into(),
+            param_statuses: Vec::new(),
+        }
+    }
+}
+
+/// Snapshot of the statement bound into a portal so re-parsing `""` or overwriting/closing a
+/// prepared statement name cannot redirect or invalidate an already-bound portal.
+#[derive(Clone)]
+pub(super) enum BoundStatement {
+    Empty,
+    Control(ControlCommand),
+    Sql {
+        prepared: Arc<PreparedSql>,
+        declared_param_oids: Vec<i32>,
+    },
+}
+
+impl BoundStatement {
+    pub(super) fn from_kind(kind: &StatementKind) -> Self {
+        match kind {
+            StatementKind::Empty => Self::Empty,
+            StatementKind::Control(cmd) => Self::Control(cmd.clone()),
+            StatementKind::Sql {
+                prepared,
+                declared_param_oids,
+                ..
+            } => Self::Sql {
+                prepared: Arc::clone(prepared),
+                declared_param_oids: declared_param_oids.clone(),
+            },
+        }
+    }
+
+    pub(super) fn is_txn_end(&self) -> bool {
+        matches!(
+            self,
+            Self::Control(
+                ControlCommand::Commit
+                    | ControlCommand::Rollback
+                    | ControlCommand::RollbackToSavepoint(_)
+            )
+        )
+    }
+}
+
+pub(super) struct StoredPortal {
+    pub(super) bound_stmt: BoundStatement,
+    pub(super) params: Vec<Value>,
+    pub(super) params_bytes: usize,
+    pub(super) result_bytes: usize,
+    pub(super) result_formats: Vec<i16>,
+    /// Populated lazily on first `Execute` (or resumed across `PortalSuspended` batches).
+    pub(super) executed: Option<PortalResult>,
+    /// The column types a `Describe` of the portal sent; its rows must have them.
+    pub(super) described: Option<Vec<DataType>>,
+    /// Memory reservation held against `QueryMemoryPool` for decoded `params` from `Bind` until drop.
+    pub(super) _param_mem: Option<MemoryReservation>,
+}
+
+pub(super) struct SessionState {
+    pub(super) session: Session,
+    pub(super) engine: Arc<Engine>,
+    pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
+    pub(super) sql: SqlSession,
+    pub(super) statements: HashMap<String, StoredStatement>,
+    pub(super) statements_bytes: usize,
+    pub(super) portals: HashMap<String, StoredPortal>,
+    /// Reusable per-row wire encoding buffer.
+    pub(super) row_scratch: Vec<u8>,
+    /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
+    pub(super) skip_until_sync: bool,
+    /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
+    pub(super) cancel_flag: Arc<AtomicBool>,
+    /// Server shutdown flag.
+    pub(super) shutdown: Arc<AtomicBool>,
+    /// Cooperative per-statement timeout.
+    pub(super) statement_timeout: Option<Duration>,
+    /// Per-frame socket read timeout used by COPY-IN streaming.
+    pub(super) frame_timeout: Duration,
+    /// Whether SQL `CHECKPOINT` / `COMPACT` are permitted over this wire session (ADR-0054).
+    pub(super) allow_maintenance: bool,
+    /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
+    pub(super) disconnect_tcp: Option<Arc<TcpStream>>,
+}
+
+impl SessionState {
+    pub(super) fn insert_statement(&mut self, name: String, stmt: StoredStatement) {
+        let added = stmt.approx_bytes;
+        if let Some(prev) = self.statements.insert(name, stmt) {
+            self.statements_bytes = self.statements_bytes.saturating_sub(prev.approx_bytes);
+        }
+        self.statements_bytes = self.statements_bytes.saturating_add(added);
+    }
+
+    pub(super) fn remove_statement(&mut self, name: &str) {
+        if let Some(prev) = self.statements.remove(name) {
+            self.statements_bytes = self.statements_bytes.saturating_sub(prev.approx_bytes);
+        }
+    }
+
+    pub(super) fn clear_statements(&mut self) {
+        self.statements.clear();
+        self.statements_bytes = 0;
+    }
+
+    pub(super) fn in_explicit_block(&self) -> bool {
+        self.sql.is_explicit_block()
+    }
+
+    pub(super) fn in_implicit_transaction(&self) -> bool {
+        self.sql.is_implicit()
+    }
+
+    pub(super) fn in_transaction(&self) -> bool {
+        self.sql.in_transaction()
+    }
+
+    /// Commits an active implicit transaction at the end of a Simple Query message or at an
+    /// Extended Query `Sync` boundary, and closes any non-explicit-transaction portals so
+    /// suspended portals cannot outlive `Sync` outside `BEGIN`. Always leaves the session outside
+    /// `TxnBlockState::Implicit`.
+    pub(super) fn finish_implicit_txn(&mut self) -> Result<()> {
+        if self.sql.is_explicit_block() {
+            return Ok(());
+        }
+        self.portals.clear();
+        if !self.sql.is_implicit() {
+            return Ok(());
+        }
+        let cancelled = self.cancel_flag.swap(false, Ordering::AcqRel);
+        self.sql.finish_implicit(cancelled)
+    }
+
+    pub(super) fn current_catalog_version(&self) -> CatalogVersion {
+        self.sql.current_catalog_version()
+    }
+
+    pub(super) fn ready_status(&self) -> u8 {
+        self.sql.ready_status()
+    }
+
+    pub(super) fn mark_error(&mut self) {
+        self.sql.mark_error();
+        self.portals.clear();
+    }
+}
+
+// Network connection timeouts sit outside the deterministic engine core (ADR-0011).

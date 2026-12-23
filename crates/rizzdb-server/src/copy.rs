@@ -15,7 +15,7 @@ use rizzdb_txn::{BulkLoadMode, Engine, OwnedTxn, Session};
 const MAX_COPY_ROW_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::wire::{
-    ClientStream, MAX_MESSAGE_LEN, try_read_message, write_command_complete, write_copy_data,
+    ClientStream, MAX_MESSAGE_LEN, try_read_message_poll, write_command_complete, write_copy_data,
     write_copy_done, write_copy_in_response, write_copy_out_response,
 };
 
@@ -1420,9 +1420,11 @@ impl<'a> CopyWireIter<'a> {
                 return false;
             }
             let rem = drain_deadline.saturating_duration_since(Instant::now());
-            match try_read_message(
+            match try_read_message_poll(
                 self.stream,
                 self.shutdown,
+                None,
+                Some(drain_deadline),
                 MAX_MESSAGE_LEN,
                 rem.max(Duration::from_millis(1)),
             ) {
@@ -1484,7 +1486,18 @@ impl Iterator for CopyWireIter<'_> {
                     ),
                     None => self.frame_timeout,
                 };
-                match try_read_message(self.stream, self.shutdown, MAX_MESSAGE_LEN, read_timeout) {
+                let poll_deadline = Some(
+                    (wait_start + self.frame_timeout)
+                        .min(Instant::now() + read_timeout.min(Duration::from_millis(250))),
+                );
+                match try_read_message_poll(
+                    self.stream,
+                    self.shutdown,
+                    None,
+                    poll_deadline,
+                    MAX_MESSAGE_LEN,
+                    read_timeout,
+                ) {
                     Ok(Some((b'd', body))) => {
                         if let Err(e) = self.parser.push_chunk(&body, self.query_pool) {
                             self.emitted_error = true;

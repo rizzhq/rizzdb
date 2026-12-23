@@ -110,10 +110,26 @@ impl EngineInner {
         dest: std::sync::Arc<dyn Vfs>,
         options: BackupOptions,
     ) -> Result<BackupReport> {
+        self.backup_cancellable(dest, options, None)
+    }
+
+    /// Like [`Self::backup`], but checks `cancel` cooperatively between file exports and cleans
+    /// up any partially written destination files on cancellation (`ADR-0110`).
+    pub fn backup_cancellable(
+        &self,
+        dest: std::sync::Arc<dyn Vfs>,
+        options: BackupOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<BackupReport> {
         let _gate = self.close.enter()?;
         let _lock = dest.lock()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(Error::QueryCancelled {
+                reason: "backup cancelled".to_owned(),
+            });
         }
         if dest.list()?.iter().any(|n| n != LOCK_FILE) {
             return Err(Error::DatabaseExists);
@@ -122,7 +138,7 @@ impl EngineInner {
         // No option remains. This destructuring fails to compile once a field is added to
         // `BackupOptions`, so a new option cannot go unread here.
         let BackupOptions {} = options;
-        let result = self.backup_into(&*dest, &mut created);
+        let result = self.backup_into(&*dest, &mut created, cancel);
         if result.is_err() {
             remove_created(&*dest, &created);
         }
@@ -131,7 +147,20 @@ impl EngineInner {
 
     /// Steps 2–7 of [`EngineInner::backup`]; `created` collects the names this backup created
     /// (or may have created) in `dest`.
-    fn backup_into(&self, dest: &dyn Vfs, created: &mut Vec<String>) -> Result<BackupReport> {
+    fn backup_into(
+        &self,
+        dest: &dyn Vfs,
+        created: &mut Vec<String>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<BackupReport> {
+        let check_cancel = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(Error::QueryCancelled {
+                    reason: "backup cancelled".to_owned(),
+                });
+            }
+            Ok(())
+        };
         #[cfg(feature = "testing")]
         let hook = self
             .hooks
@@ -145,12 +174,14 @@ impl EngineInner {
                 hook(self, &point);
             }
         };
+        check_cancel()?;
         // 2. The holds, before the seal: pin both manifest files and committed `.blb` files so
         // blob GC cannot retire any `.blb` file referenced by WAL commits up to `backup_ts`.
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
         #[cfg(feature = "testing")]
         at(BackupPoint::Held);
+        check_cancel()?;
         // 3. A spare first (outside every lock; best effort), then the seal.
         self.wal_spare_step();
         let backup_ts = self.seal_for_backup()?;
@@ -185,6 +216,7 @@ impl EngineInner {
             ..BackupReport::default()
         };
         let mut export = |name: &str, len: u64, report: &mut BackupReport| -> Result<()> {
+            check_cancel()?;
             #[cfg(feature = "testing")]
             at(BackupPoint::Export(name.to_owned()));
             created.push(name.to_owned());
@@ -204,6 +236,7 @@ impl EngineInner {
             report.files += 1;
         }
         for name in &chosen {
+            check_cancel()?;
             // Verify header, frame lengths, CRCs, and zero tail before exporting so corrupt
             // sealed segments cannot silently produce truncated backups.
             let len = rizzdb_log::wal::verified_frames_end(&*self.vfs, name)?;
@@ -211,6 +244,7 @@ impl EngineInner {
             report.wal_segments += 1;
         }
         if chosen.is_empty() {
+            check_cancel()?;
             if hold.min_replay_from() < backup_ts {
                 return Err(Error::WalCorrupted {
                     file: String::new(),

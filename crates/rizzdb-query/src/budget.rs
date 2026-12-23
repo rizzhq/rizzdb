@@ -293,6 +293,12 @@ impl Statement {
         self
     }
 
+    /// Returns the cooperative cancellation flag attached to this statement, if any.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Option<&Arc<AtomicBool>> {
+        self.cancelled.as_ref()
+    }
+
     /// This statement, cancelled once `check` says the client went away.
     #[must_use]
     pub fn with_disconnect_check(mut self, check: Option<DisconnectCheck>) -> Self {
