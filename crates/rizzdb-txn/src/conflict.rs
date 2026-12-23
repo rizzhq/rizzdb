@@ -312,24 +312,33 @@ impl ConflictTable {
                 return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
             }
         }
-        // Row-level conflicts against small commits after `read_ts`.
-        // Newly inserted `RowId`s are unique and never appear in `self.rows`, so
-        // `summary.contains_row` matches only rewritten (updated/deleted) rows.
-        for (&(t, row), &ts) in &self.rows {
-            if ts > read_ts && summary.contains_row(t, row) {
-                return Some((t, rizzdb_core::ConflictTarget::Row(row)));
-            }
-        }
-        // Key-level conflicts against small commits after `read_ts` on tables where the chunked
-        // transaction touched primary or unique-index keys.
-        for (&(t, space), map) in &self.keys {
-            if !summary.key_tables.contains(&t) {
-                continue;
-            }
-            let _ = space;
-            for (k, &ts) in map {
-                if ts > read_ts {
-                    return Some((t, rizzdb_core::ConflictTarget::Key(k.clone())));
+        // Row- and key-level conflicts against small commits after `read_ts`, scanning only the
+        // `by_ts` suffix (`O(concurrent commits)` instead of `O(retained history)`).
+        // Newly inserted `RowId`s are unique and never appear in `by_ts`, so `summary.contains_row`
+        // matches only rewritten (updated/deleted) rows.
+        for (_, entries) in self.by_ts.iter().rev().take_while(|(ts, _)| *ts > read_ts) {
+            for entry in entries {
+                match entry {
+                    Entry::Row(t, row) => {
+                        if summary.contains_row(*t, *row) {
+                            return Some((*t, rizzdb_core::ConflictTarget::Row(*row)));
+                        }
+                    }
+                    Entry::Key((t, space), k) => {
+                        if summary.key_tables.contains(t) {
+                            return Some((*t, rizzdb_core::ConflictTarget::Key(k.clone())));
+                        }
+                        if let KeySpace::IndexFreed(idx) = space
+                            && (summary.ref_indexes.contains(&(*t, *idx))
+                                || summary
+                                    .key_refs
+                                    .get(&(*t, *idx))
+                                    .is_some_and(|ks| ks.contains(k)))
+                        {
+                            return Some((*t, rizzdb_core::ConflictTarget::Key(k.clone())));
+                        }
+                    }
+                    Entry::BulkLoad(_) => {}
                 }
             }
         }
@@ -461,6 +470,34 @@ impl ConflictTable {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::IndexFreed(index)), key, read_ts)
             || self.chunked_key_changed_after(table, read_ts)
+    }
+
+    /// Whether *any* tuple of unique index `(table, index)` was freed (or `table` bulk-loaded or
+    /// chunked-key-modified) after `read_ts` — conservative check for overflowed `key_refs`.
+    pub fn any_index_freed_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        read_ts: Timestamp,
+    ) -> bool {
+        if self.table_bulk_loaded_after(table, read_ts)
+            || self.chunked_key_changed_after(table, read_ts)
+        {
+            return true;
+        }
+        self.by_ts
+            .iter()
+            .rev()
+            .take_while(|(ts, _)| *ts > read_ts)
+            .any(|(_, entries)| {
+                entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        Entry::Key((t, KeySpace::IndexFreed(idx)), _)
+                            if *t == table && *idx == index
+                    )
+                })
+            })
     }
 
     /// Whether any commit asserted existence of unique-index tuple `key` after `read_ts`.

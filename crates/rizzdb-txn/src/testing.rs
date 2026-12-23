@@ -1267,7 +1267,7 @@ pub fn check_derived_files_with(
 /// The reasons a derived index may never be rebuilt for after a crash, since a crash never leaves
 /// a manifest-referenced `.seg` file corrupt (files are synced before a manifest names them).
 pub const CONTENT_FALLBACKS: [&str; 3] = [
-    "segment load failed",
+    "bitmap segment load failed",
     "json segment load failed",
     "fts segment load failed",
 ];

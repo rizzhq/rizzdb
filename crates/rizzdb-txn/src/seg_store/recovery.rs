@@ -160,10 +160,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                 Err(e) => {
                     rebuilt.push((
                         RepKey::Index(idx_id),
-                        format!(
-                            "{}segment load failed: {e}",
-                            family_load_err_prefix(F::FAMILY)
-                        ),
+                        format!("{} segment load failed: {e}", family_label(F::FAMILY)),
                     ));
                 }
             }
@@ -217,10 +214,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             Err(e) => {
                 rebuilt.push((
                     RepKey::Index(def.id),
-                    format!(
-                        "{}segment load failed: {e}",
-                        family_load_err_prefix(F::FAMILY)
-                    ),
+                    format!("{} segment load failed: {e}", family_label(F::FAMILY)),
                 ));
             }
         }
@@ -806,10 +800,10 @@ pub(crate) fn cleanup_file_ids(vfs: &dyn Vfs, fids: &[FileId]) {
     }
 }
 
-fn family_load_err_prefix(family: IndexSegmentFamily) -> &'static str {
+fn family_label(family: IndexSegmentFamily) -> &'static str {
     match family {
-        IndexSegmentFamily::Bitmap => "",
-        IndexSegmentFamily::JsonBitmap => "json ",
-        IndexSegmentFamily::Fulltext => "fts ",
+        IndexSegmentFamily::Bitmap => "bitmap",
+        IndexSegmentFamily::JsonBitmap => "json",
+        IndexSegmentFamily::Fulltext => "fts",
     }
 }

@@ -97,6 +97,8 @@ pub mod testing;
 mod txn;
 mod verify;
 
+type ConsumerBatch = (rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>);
+
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
@@ -1332,7 +1334,8 @@ impl EngineInner {
         //    batches BEFORE entering `CommitGuard` so no spill-file disk I/O happens inside the
         //    commit section (`CheckedVfs` invariant).
         let consumer_batches = if has_consumers {
-            match Self::collect_chunked_consumer_batches(&ch) {
+            let max_bytes = ((self.config.lsm.memory_budget as usize) / 2).clamp(1 << 20, 64 << 20);
+            match Self::collect_chunked_consumer_batches(&ch, max_bytes) {
                 Ok(b) => b,
                 Err(_) => {
                     self.poison();
@@ -1340,7 +1343,7 @@ impl EngineInner {
                 }
             }
         } else {
-            Vec::new()
+            Some(Vec::new())
         };
 
         // 3. Re-acquire the commit section (without `bulk_gate` so a concurrent
@@ -1404,6 +1407,25 @@ impl EngineInner {
         );
         if let Some(hold) = ch.wal_hold {
             hold.retain_until_flushed(commit_ts);
+        }
+        // Leader-drain any newly publishable ordinary commits before releasing `CommitGuard` and
+        // waking threads parked in `wait_chunked_publish_done()` (`ADR-0081`).
+        let mut drained_ordinary = false;
+        while section.queue.front().is_some_and(|h| {
+            h.chunked.is_none()
+                && h.record.commit_ts().get() == self.commit.visible_ts.load(Ordering::Acquire) + 1
+        }) {
+            let Some(next) =
+                pipeline::next_publishable(&mut section.queue, &self.commit.durable_ts)
+            else {
+                break;
+            };
+            self.publish_one(&mut section, next);
+            drained_ordinary = true;
+        }
+        pipeline::refresh_pending_sync(&section.queue, &self.commit.lowest_pending_sync);
+        if drained_ordinary {
+            section.mark(anatomy::CommitPhase::Publish);
         }
         drop(section);
         if needs_maint {
@@ -1804,43 +1826,71 @@ impl EngineInner {
     }
 
     /// Reads `ch`'s mutations outside the commit section into one `Record::Commit` for active
-    /// commit-stream subscribers (preserving dense-timestamp delivery).
+    /// commit-stream subscribers (preserving dense-timestamp delivery). Returns `Ok(None)` if the
+    /// materialized record would exceed `max_bytes`, signaling `finish_chunked_publish` to cancel
+    /// subscribers rather than growing RAM without bound (`ADR-0081`).
     fn collect_chunked_consumer_batches(
         ch: &pipeline::PendingChunked,
-    ) -> Result<Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>> {
+        max_bytes: usize,
+    ) -> Result<Option<Vec<ConsumerBatch>>> {
         let mut mutations: Vec<rizzdb_log::RowMutation> = Vec::new();
         let mut images: Vec<Option<rizzdb_core::Row>> = Vec::new();
-        let mut push_consumer = |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| {
-            if matches!(op, crate::txn::WriteOp::Cancelled) {
-                return;
-            }
-            let def = &ch.defs[&t];
-            let (m, _, image, _) = crate::txn::commit::build_chunk_mutation(
-                t,
-                id,
-                op,
-                def,
-                &[],
-                &ch.indexes,
-                None,
-                false,
-            )
-            .expect("build_deltas=false never reads blobs");
-            mutations.push(m);
-            images.push(image);
-        };
+        let mut total_bytes: usize = 0;
+
+        let mut push_consumer =
+            |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| -> bool {
+                if matches!(op, crate::txn::WriteOp::Cancelled) {
+                    return true;
+                }
+                let def = &ch.defs[&t];
+                let (m, _, image, _) = crate::txn::commit::build_chunk_mutation(
+                    t,
+                    id,
+                    op,
+                    def,
+                    &[],
+                    &ch.indexes,
+                    None,
+                    false,
+                )
+                .expect("build_deltas=false never reads blobs");
+                let row_bytes = match &m.op {
+                    rizzdb_log::MutationOp::Put(row) => row
+                        .values()
+                        .iter()
+                        .map(rizzdb_core::query_memory::value_bytes)
+                        .sum::<usize>(),
+                    _ => image.as_ref().map_or(0, |r| {
+                        r.values()
+                            .iter()
+                            .map(rizzdb_core::query_memory::value_bytes)
+                            .sum::<usize>()
+                    }),
+                };
+                total_bytes = total_bytes.saturating_add(96 + row_bytes);
+                if total_bytes > max_bytes {
+                    return false;
+                }
+                mutations.push(m);
+                images.push(image);
+                true
+            };
         if let Some(spilled) = &ch.spilled {
             let mut iter = spilled.merged_iter(&ch.writes)?;
             while let Some((t, id, op)) = iter.next_entry()? {
-                push_consumer(t, id, op);
+                if !push_consumer(t, id, op) {
+                    return Ok(None);
+                }
             }
         } else {
             for (&(t, id), op) in &ch.writes {
-                push_consumer(t, id, op.clone());
+                if !push_consumer(t, id, op.clone()) {
+                    return Ok(None);
+                }
             }
         }
         if mutations.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let rec = rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
             commit_ts: ch.commit_ts,
@@ -1848,7 +1898,7 @@ impl EngineInner {
             catalog_version: ch.catalog_version,
             mutations,
         });
-        Ok(vec![(rec, images)])
+        Ok(Some(vec![(rec, images)]))
     }
 
     /// Streams `ch`'s write set directly into sorted L0 runs per touched LSM table
@@ -1999,7 +2049,7 @@ impl EngineInner {
         &self,
         section: &mut CommitGuard<'_>,
         commit_ts: Timestamp,
-        consumer_batches: Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
+        consumer_batches: Option<Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>>,
         bitmap_deltas: bitmap_segments::PreparedBitmapCommit,
         jbm_deltas: json_bitmap::PreparedJsonCommit,
         fts_deltas: fts::PreparedFtsCommit,
@@ -2025,8 +2075,19 @@ impl EngineInner {
                 let (rf, mf) = self.fts.apply_prepared(commit_ts, fts_deltas);
                 retired_fts = rf;
                 needs_maint |= mf;
-                for (rec, images) in &consumer_batches {
-                    section.publish(rec, images);
+                match &consumer_batches {
+                    Some(batches) => {
+                        for (rec, images) in batches {
+                            section.publish(rec, images);
+                        }
+                    }
+                    None => {
+                        // Chunked commit exceeded the consumer batch memory cap: cancel and
+                        // disconnect subscribers rather than buffering an unbounded commit in RAM.
+                        for sub in section.subscriptions.drain(..) {
+                            sub.cancel();
+                        }
+                    }
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.mark(anatomy::CommitPhase::Subscription);
@@ -2239,6 +2300,9 @@ impl EngineInner {
                     match self.publish_ready_or_chunked(&mut section) {
                         None => {
                             drop(section);
+                            if self.commit.visible_ts.load(Ordering::Acquire) < commit_ts.get() {
+                                self.wait_chunked_publish_done();
+                            }
                             break;
                         }
                         Some((chunked_pending, has_consumers)) => {

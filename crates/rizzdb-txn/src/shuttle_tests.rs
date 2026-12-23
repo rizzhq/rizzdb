@@ -1218,3 +1218,73 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
         },
     );
 }
+
+/// Exercises chunked-publish (`publish_chunked_unlocked` + leader drain) interleaved with
+/// concurrent ordinary commits waiting in `EngineInner::await_visible` (`wait_chunked_publish_done`).
+/// Verifies zero deadlocks, zero lost visibility, and exact post-commit row state.
+#[test]
+fn shuttle_chunked_publish_interleaved_with_ordinary_commits() {
+    check_pct(
+        "shuttle_chunked_publish_interleaved_with_ordinary_commits",
+        2,
+        24,
+        || {
+            let vfs = SimVfs::new(0x47C4_0001);
+            let mut cfg = lsm_config(LsmConfig {
+                memory_budget: 2 << 20,
+                ..LsmConfig::standard()
+            });
+            // Small spill threshold so the chunked writer spills and publishes via
+            // `publish_chunked_unlocked`.
+            cfg.write_set_spill_bytes = 256;
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (t1, _) = engine.create_table(kv_table("kv1")).unwrap();
+            let (t2, _) = engine.create_table(kv_table("kv2")).unwrap();
+
+            let e_chunked = Arc::clone(&engine);
+            let h_chunked = thread::spawn(move || {
+                let mut tx = e_chunked.begin();
+                for k in 0..40_i64 {
+                    tx.insert(t1, kv_row(k, k * 10)).unwrap();
+                }
+                tx.commit().unwrap();
+            });
+
+            let e_ord1 = Arc::clone(&engine);
+            let h_ord1 = thread::spawn(move || {
+                for k in 100..104_i64 {
+                    let mut tx = e_ord1.begin();
+                    tx.insert(t2, kv_row(k, k)).unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+
+            let e_ord2 = Arc::clone(&engine);
+            let h_ord2 = thread::spawn(move || {
+                for k in 200..204_i64 {
+                    let mut tx = e_ord2.begin();
+                    tx.insert(t2, kv_row(k, k)).unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+
+            h_chunked.join().unwrap();
+            h_ord1.join().unwrap();
+            h_ord2.join().unwrap();
+
+            let got1 = scan_kv(&engine.inner, t1);
+            let got2 = scan_kv(&engine.inner, t2);
+            assert_eq!(got1.len(), 40);
+            assert_eq!(got2.len(), 8);
+            for k in 0..40_i64 {
+                assert_eq!(got1.get(&k), Some(&(k * 10)));
+            }
+            for k in 100..104_i64 {
+                assert_eq!(got2.get(&k), Some(&k));
+            }
+            for k in 200..204_i64 {
+                assert_eq!(got2.get(&k), Some(&k));
+            }
+        },
+    );
+}

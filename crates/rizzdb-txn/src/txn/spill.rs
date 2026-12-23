@@ -147,6 +147,91 @@ struct SpillRun {
     bytes: u64,
 }
 
+/// Header length per CRC-32C framed spill block: `[payload_len: u32 LE][crc32c: u32 LE]`.
+const SPILL_FRAME_HDR: usize = 8;
+
+fn write_crc_frame(f: &mut Box<dyn rizzdb_log::VfsFile>, bytes: &[u8]) -> Result<u64> {
+    let len = u32::try_from(bytes.len()).expect("spill block fits u32");
+    let crc = rizzdb_log::crc32c(bytes);
+    let mut hdr = [0u8; SPILL_FRAME_HDR];
+    hdr[0..4].copy_from_slice(&len.to_le_bytes());
+    hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+    f.append(&hdr)?;
+    f.append(bytes)?;
+    Ok(SPILL_FRAME_HDR as u64 + u64::from(len))
+}
+
+fn read_crc_block_exact(
+    rf: &dyn rizzdb_log::VfsReadFile,
+    file: &str,
+    offset: u64,
+    expected_len: u32,
+) -> Result<Vec<u8>> {
+    let total = SPILL_FRAME_HDR + expected_len as usize;
+    let raw = rf.read_at(offset, total)?;
+    if raw.len() != total {
+        return Err(spill_corrupt(file, offset, "truncated CRC spill block"));
+    }
+    let hdr_len = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+    let want_crc = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+    if hdr_len != expected_len {
+        return Err(spill_corrupt(
+            file,
+            offset,
+            format!("spill block length mismatch: header {hdr_len} != index {expected_len}"),
+        ));
+    }
+    let payload = &raw[SPILL_FRAME_HDR..];
+    let got_crc = rizzdb_log::crc32c(payload);
+    if got_crc != want_crc {
+        return Err(spill_corrupt(
+            file,
+            offset,
+            format!("spill block CRC-32C mismatch: got {got_crc:#010x}, expected {want_crc:#010x}"),
+        ));
+    }
+    Ok(payload.to_vec())
+}
+
+fn read_crc_frame_seq(
+    rf: &dyn rizzdb_log::VfsReadFile,
+    file: &str,
+    offset: u64,
+    file_len: u64,
+) -> Result<(Vec<u8>, u64)> {
+    if offset + SPILL_FRAME_HDR as u64 > file_len {
+        return Err(spill_corrupt(file, offset, "truncated spill frame header"));
+    }
+    let hdr = rf.read_at(offset, SPILL_FRAME_HDR)?;
+    if hdr.len() != SPILL_FRAME_HDR {
+        return Err(spill_corrupt(file, offset, "short spill frame header read"));
+    }
+    let len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+    let want_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
+    let body_offset = offset + SPILL_FRAME_HDR as u64;
+    let next_offset = body_offset.saturating_add(len as u64);
+    if next_offset > file_len {
+        return Err(spill_corrupt(file, offset, "truncated spill frame payload"));
+    }
+    let payload = rf.read_at(body_offset, len)?;
+    if payload.len() != len {
+        return Err(spill_corrupt(
+            file,
+            body_offset,
+            "short spill frame payload read",
+        ));
+    }
+    let got_crc = rizzdb_log::crc32c(&payload);
+    if got_crc != want_crc {
+        return Err(spill_corrupt(
+            file,
+            offset,
+            format!("spill frame CRC-32C mismatch: got {got_crc:#010x}, expected {want_crc:#010x}"),
+        ));
+    }
+    Ok((payload, next_offset))
+}
+
 impl SpillRun {
     fn write_from_iter<O: std::borrow::Borrow<WriteOp>>(
         vfs: &dyn Vfs,
@@ -173,9 +258,9 @@ impl SpillRun {
                 };
                 let bytes = std::mem::take(block).into_bytes();
                 let len = u32::try_from(bytes.len()).expect("spill block fits u32");
-                f.append(&bytes)?;
+                let written = write_crc_frame(f, &bytes)?;
                 blocks.push((first, *offset, len));
-                *offset += u64::from(len);
+                *offset += written;
                 Ok(())
             };
 
@@ -234,7 +319,7 @@ impl SpillRun {
         };
         let (_, offset, len) = self.blocks[idx];
         let rf = vfs.open_read(&self.file)?;
-        let bytes = rf.read_at(offset, len as usize)?;
+        let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
             let (et, eid, op) =
@@ -340,7 +425,7 @@ impl SpillRunCursor<'_> {
             }
             self.next_block += 1;
             let rf = self.rf.as_ref().expect("open spill reader");
-            self.buf = rf.read_at(offset, len as usize)?;
+            self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
     }
@@ -382,9 +467,9 @@ impl KeySpillRun {
                 };
                 let bytes = std::mem::take(block).into_bytes();
                 let len = u32::try_from(bytes.len()).expect("key spill block fits u32");
-                f.append(&bytes)?;
+                let written = write_crc_frame(f, &bytes)?;
                 blocks.push((first, *offset, len));
-                *offset += u64::from(len);
+                *offset += written;
                 Ok(())
             };
 
@@ -447,7 +532,7 @@ impl KeySpillRun {
         };
         let (_, offset, len) = self.blocks[idx];
         let rf = vfs.open_read(&self.file)?;
-        let bytes = rf.read_at(offset, len as usize)?;
+        let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
             let (et, ek, count, row_id) =
@@ -503,7 +588,7 @@ impl KeySpillCursor<'_> {
             let (_, offset, len) = self.run.blocks[self.next_block];
             self.next_block += 1;
             let rf = self.rf.as_ref().expect("open key spill reader");
-            self.buf = rf.read_at(offset, len as usize)?;
+            self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
     }
@@ -1061,6 +1146,7 @@ pub struct IdSpillBuffer {
     mem: Vec<RowId>,
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
     spilled_count: u64,
+    spilled_len: u64,
     mem_guard: rizzdb_core::MemoryGuard,
 }
 
@@ -1098,6 +1184,7 @@ impl IdSpillBuffer {
             mem: Vec::new(),
             spilled_file: None,
             spilled_count: 0,
+            spilled_len: 0,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
         }
     }
@@ -1129,11 +1216,13 @@ impl IdSpillBuffer {
             self.spilled_file = Some(self.vfs.create(&self.file_name)?);
         }
         let mut buf = Vec::with_capacity(self.mem.len() * 8);
+        let drained = self.mem.len() as u64;
         for id in self.mem.drain(..) {
             buf.extend_from_slice(&id.sequence.to_le_bytes());
-            self.spilled_count += 1;
         }
-        self.spilled_file.as_mut().expect("created").append(&buf)?;
+        let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &buf)?;
+        self.spilled_count += drained;
+        self.spilled_len += written;
         let held = self
             .mem
             .capacity()
@@ -1162,27 +1251,37 @@ impl IdSpillBuffer {
         self.mem_guard.clear();
         self.spilled_file.take();
         let rf = self.vfs.open_read(&self.file_name)?;
-        let total = self.spilled_count;
-        let mut read = 0u64;
+        let total = self.spilled_len;
+        let mut offset = 0u64;
         let mut buf = Vec::with_capacity(chunk_size);
-        while read < total {
-            let take = (total - read).min(chunk_size as u64) as usize;
-            let bytes = rf.read_at(read * 8, take * 8)?;
-            buf.clear();
-            for b in bytes.as_chunks::<8>().0 {
-                let seq = u64::from_le_bytes(*b);
-                buf.push(RowId::new(seq));
+        while offset < total {
+            let (frame, next) = read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+            if !frame.len().is_multiple_of(8) {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    offset,
+                    "ID spill frame length not a multiple of 8",
+                ));
             }
+            offset = next;
+            for b in frame.as_chunks::<8>().0 {
+                buf.push(RowId::new(u64::from_le_bytes(*b)));
+                if buf.len() >= chunk_size {
+                    f(&buf)?;
+                    buf.clear();
+                }
+            }
+        }
+        if !buf.is_empty() {
             f(&buf)?;
-            read += take as u64;
         }
         Ok(())
     }
 }
 
 /// Bounded-memory buffer of `Vec<Value>` rows that stays in memory up to `threshold_bytes` and
-/// spills length-prefixed rows to a private `txn-spill-*.tmp` file on the engine's [`Vfs`] above
-/// it (`ADR-0081`).
+/// spills CRC-32C framed length-prefixed rows to a private `txn-spill-*.tmp` file on the engine's
+/// [`Vfs`] above it (`ADR-0081`).
 pub struct RowSpillBuffer {
     vfs: Arc<dyn Vfs>,
     file_name: String,
@@ -1273,11 +1372,8 @@ impl RowSpillBuffer {
             put_row(&mut w, &row);
         }
         let bytes = w.into_bytes();
-        self.spilled_file
-            .as_mut()
-            .expect("created")
-            .append(&bytes)?;
-        self.spilled_len += bytes.len() as u64;
+        let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &bytes)?;
+        self.spilled_len += written;
         self.mem_bytes = 0;
         self.mem_guard.clear();
         Ok(())
@@ -1300,40 +1396,15 @@ impl RowSpillBuffer {
         let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;
         let mut offset = 0u64;
-        let mut carry: Vec<u8> = Vec::new();
-        let mut buf = Vec::new();
         while offset < total {
-            let take = (total - offset).min(SPILL_BLOCK_BYTES as u64) as usize;
-            let chunk = rf.read_at(offset, take)?;
-            offset += take as u64;
-            buf.clear();
-            buf.extend_from_slice(&carry);
-            buf.extend_from_slice(&chunk);
-            carry.clear();
-            let mut r = Reader::new(&buf);
-            loop {
-                let pos = buf.len() - r.remaining();
-                if r.remaining() == 0 {
-                    break;
-                }
-                match get_row(&mut r) {
-                    Ok(row) => f(row.values().to_vec())?,
-                    Err(_) if offset < total => {
-                        carry.extend_from_slice(&buf[pos..]);
-                        break;
-                    }
-                    Err(reason) => {
-                        return Err(spill_corrupt(&self.file_name, offset, reason));
-                    }
-                }
+            let (frame, next) = read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+            let mut r = Reader::new(&frame);
+            while r.remaining() > 0 {
+                let row = get_row(&mut r)
+                    .map_err(|reason| spill_corrupt(&self.file_name, offset, reason))?;
+                f(row.values().to_vec())?;
             }
-        }
-        if !carry.is_empty() {
-            return Err(spill_corrupt(
-                &self.file_name,
-                total,
-                "truncated row in row spill buffer",
-            ));
+            offset = next;
         }
         Ok(())
     }
@@ -1749,6 +1820,46 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
         patched[4..8].copy_from_slice(&crc.to_le_bytes());
         run_reader(&patched);
     }
+
+    // 3. Framed CRC-32C spill blocks (`SpillRun` / `KeySpillRun` / `IdSpillBuffer` / `RowSpillBuffer`).
+    let run_crc_frame = |bytes: &[u8]| {
+        let vfs = Arc::new(rizzdb_log::SimVfs::new(0x5B11_0002));
+        let name = "txn-spill-fuzz.tmp";
+        let Ok(mut f) = vfs.create(name) else {
+            return;
+        };
+        if f.append(bytes).is_err() || f.sync().is_err() {
+            return;
+        }
+        drop(f);
+        let Ok(rf) = vfs.open_read(name) else {
+            return;
+        };
+        let total = bytes.len() as u64;
+        let mut offset = 0u64;
+        for _ in 0..256 {
+            if offset >= total {
+                break;
+            }
+            match read_crc_frame_seq(rf.as_ref(), name, offset, total) {
+                Ok((frame, next)) => {
+                    let mut r = Reader::new(&frame);
+                    let _ = get_row(&mut r);
+                    offset = next;
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    run_crc_frame(data);
+    if data.len() >= SPILL_FRAME_HDR {
+        let mut patched = data.to_vec();
+        let payload_len = (patched.len() - SPILL_FRAME_HDR) as u32;
+        let crc = rizzdb_log::crc32c(&patched[SPILL_FRAME_HDR..]);
+        patched[0..4].copy_from_slice(&payload_len.to_le_bytes());
+        patched[4..8].copy_from_slice(&crc.to_le_bytes());
+        run_crc_frame(&patched);
+    }
 }
 
 /// Builds valid baseline seeds for operator [`SpillFile`] chunks, write-set [`SpillRun`] entries,
@@ -1950,5 +2061,49 @@ mod query_spill_tests {
         let mut r = sf.reader().unwrap();
         assert_eq!(r.next_row().unwrap().as_deref(), Some(wide.as_slice()));
         assert_eq!(r.next_row().unwrap(), None);
+    }
+
+    #[test]
+    fn id_and_row_spill_buffers_detect_crc32c_bit_flip() {
+        let vfs = Arc::new(SimVfs::new(0x47C4_C2C1));
+        let mem = rizzdb_core::MemoryManager::new(16 << 20);
+
+        // 1. IdSpillBuffer bit flip detected via CRC-32C.
+        let mut ids = IdSpillBuffer::new(vfs.clone(), TxnId::new(1), 1, 1024, mem.clone());
+        let batch: Vec<RowId> = (0..1200_u64).map(RowId::new).collect();
+        ids.push_slice(&batch).unwrap();
+        let id_file = ids.file_name.clone();
+        let mut raw = vfs.open_read(&id_file).unwrap().read_all().unwrap();
+        raw[SPILL_FRAME_HDR + 3] ^= 0x10;
+        vfs.remove(&id_file).unwrap();
+        {
+            let mut f = vfs.create(&id_file).unwrap();
+            f.append(&raw).unwrap();
+        }
+        let err = ids.for_each_chunk(64, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            "expected CRC-32C error for IdSpillBuffer, got {err:?}"
+        );
+
+        // 2. RowSpillBuffer bit flip detected via CRC-32C.
+        let mut rows = RowSpillBuffer::new(vfs.clone(), TxnId::new(1), 2, 64 * 1024, mem);
+        let pad = "x".repeat(1024);
+        for i in 0..80_i64 {
+            rows.push(vec![Value::Int64(i), Value::text(&pad)]).unwrap();
+        }
+        let row_file = rows.file_name.clone();
+        let mut raw = vfs.open_read(&row_file).unwrap().read_all().unwrap();
+        raw[SPILL_FRAME_HDR + 5] ^= 0x04;
+        vfs.remove(&row_file).unwrap();
+        {
+            let mut f = vfs.create(&row_file).unwrap();
+            f.append(&raw).unwrap();
+        }
+        let err = rows.for_each_row(|_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            "expected CRC-32C error for RowSpillBuffer, got {err:?}"
+        );
     }
 }

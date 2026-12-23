@@ -3,7 +3,7 @@ id: ADR-0082
 title: "Row locks in a lock table of the transaction layer"
 status: accepted
 created: 2026-12-15
-issues: [ISS-zmk2, ISS-20c3]
+issues: [ISS-zmk2, ISS-20c3, ISS-4tk4]
 ---
 
 # ADR-0082 — Row locks in a lock table of the transaction layer
@@ -108,4 +108,21 @@ isolation.
   `delete_preimages`, `write_mem_guard`, and `row_locks`) lives in `TxnMutableState` and is
   replaced as one unit in `Txn::rollback_to_fresh_snapshot`, which also allocates a fresh `TxnId`
   after dropping old locks.
+
+### 2026-12-23, ISS-4tk4
+
+- **Lazy-registered single-shard `WaitGraph`:** Replaces the 80-shard stop-the-world deadlock
+  scan with a lazy-registered `WaitGraph` mutex acquired strictly under a single shard lock
+  (`single_shard < wait_graph`, never nested with `WaiterNode::state`). Each `WaiterNode` carries
+  a 1-bit `in_wait_graph: AtomicBool` flag so uncontended and short waits never touch
+  `wait_graph`. Only after `deadlock_timeout` elapses on the `Clock` seam (`Duration::ZERO` under
+  `#[cfg(loom)]`) does a blocked waiter acquire its single shard lock, register its current
+  blockers in `wait_graph`, and run cycle detection; on cycle it unregisters, removes its waiter,
+  and runs `grant_ready` atomically under that single shard lock. `LockEntry::grant_ready`
+  unregisters granted waiters and refreshes `wait_graph` edges for any remaining registered
+  waiters under the same shard lock, preventing stale-edge false deadlocks without multi-shard
+  locking or background threads.
+- **`Txn::lock_row` post-acquire check:** Checks `assigned_ts` (not just `visible_ts`) and
+  acquires the commit section through `EngineInner::sequence_section()` so already-sequenced
+  un-published commits are observed and lock statistics / rank tracking are preserved.
 

@@ -437,7 +437,9 @@ fn corrupt_or_missing_segment_rebuilds_and_open_succeeds() {
         assert_eq!(r.derived_rebuilt.len(), 1, "corrupt={corrupt}");
         assert_eq!(r.derived_rebuilt[0].0, KI, "corrupt={corrupt}");
         assert!(
-            r.derived_rebuilt[0].1.starts_with("segment load failed: "),
+            r.derived_rebuilt[0]
+                .1
+                .starts_with("bitmap segment load failed: "),
             "{}",
             r.derived_rebuilt[0].1
         );
@@ -726,7 +728,7 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     let (key, why) = &r.derived_rebuilt[0];
     assert_eq!(*key, KI);
     assert!(
-        why.starts_with("segment load failed: ") && why.contains("injected"),
+        why.starts_with("bitmap segment load failed: ") && why.contains("injected"),
         "{why}"
     );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));

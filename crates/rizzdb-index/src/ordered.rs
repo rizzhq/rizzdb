@@ -200,6 +200,17 @@ impl TxnIndexes {
         }
     }
 
+    /// Approximate heap bytes currently held by this transaction's buffered index state.
+    pub fn approx_bytes(&self) -> usize {
+        self.old
+            .len()
+            .saturating_mul(128)
+            .saturating_add(self.own.len().saturating_mul(96))
+            .saturating_add(self.tuples_of.len().saturating_mul(96))
+            .saturating_add(self.probes.len().saturating_mul(64))
+            .saturating_add(self.undo.len().saturating_mul(128))
+    }
+
     /// Applies a buffered write's check: old entries at first touch (never overwritten), the
     /// row's own tuples replaced, its probes replaced.
     pub fn record(&mut self, table: TableId, id: RowId, w: IndexWrite) {

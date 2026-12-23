@@ -200,6 +200,11 @@ pub(crate) struct TxnMutableState {
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
     /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
     pub(crate) key_refs: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId, Key)>,
+    /// Per-`(TableId, IndexId)` count of entries in `key_refs` for `O(1)` overflow promotion.
+    pub(crate) key_ref_counts: HashMap<(TableId, rizzdb_core::IndexId), usize>,
+    /// Parent `(TableId, IndexId)` pairs promoted from exact `key_refs` to conservative
+    /// index-level tracking once they exceed `MAX_TXN_KEY_REFS_PER_INDEX` (`ADR-0081`).
+    pub(crate) key_ref_overflow: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId)>,
     /// Transaction-private staged DDL overlay (`None` for DML-only transactions; `ADR-0060`).
     pub(crate) staged_ddl: Option<Box<ddl::StagedCatalog>>,
     /// Nested savepoint stack; empty whenever no savepoint is active.
@@ -233,6 +238,8 @@ impl TxnMutableState {
             own_keys: HashMap::new(),
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
+            key_ref_counts: HashMap::new(),
+            key_ref_overflow: std::collections::BTreeSet::new(),
             staged_ddl: None,
             savepoints: Vec::new(),
             next_savepoint_gen: 0,
@@ -717,18 +724,21 @@ impl<'e> Txn<'e> {
             }
         };
 
-        // Post-acquire version check (`ADR-0082`): if any commit published after `read_ts`,
-        // check whether `(table, id)` has a committed version newer than our snapshot, and
-        // re-verify pin liveness so conflict-table pruning after an expired pin can never hide
-        // a concurrent write.
-        let visible = Timestamp::new(self.engine.commit.visible_ts.load(Ordering::Acquire));
-        if visible > self.snapshot.read_ts {
-            let changed = {
-                let section = rizzdb_sync::sync::engine_lock(&self.engine.commit.section);
-                section
-                    .conflicts
-                    .row_changed_after(table, id, self.snapshot.read_ts)
+        // Post-acquire version check (`ADR-0082`): if any commit was sequenced after `read_ts`
+        // (including already-sequenced commits not yet published to `visible_ts`), check whether
+        // `(table, id)` has a committed version newer than our snapshot via `sequence_section()`,
+        // and re-verify pin liveness so conflict-table pruning after an expired pin can never
+        // hide a concurrent write.
+        let latest = Timestamp::new(self.engine.commit.assigned_ts.load(Ordering::Acquire));
+        if latest > self.snapshot.read_ts {
+            let Some(section) = self.engine.sequence_section() else {
+                release_newly_acquired_row();
+                return Err(Error::Poisoned);
             };
+            let changed = section
+                .conflicts
+                .row_changed_after(table, id, self.snapshot.read_ts);
+            drop(section);
             if let Err(e) = self.pin.check_live() {
                 release_newly_acquired_row();
                 return Err(e);
@@ -890,18 +900,50 @@ impl<'e> Txn<'e> {
     /// a new write of `additional_bytes` when approximate in-memory heap bytes would reach the
     /// effective spill budget and no staged DDL is active (`ADR-0081`).
     ///
+    /// Records a cross-table FK key-existence dependency, promoting `(table, index)` to
+    /// conservative index-level tracking (`key_ref_overflow`) once exact entries exceed
+    /// `MAX_TXN_KEY_REFS_PER_INDEX` (when no savepoint is open) so memory stays bounded.
+    pub(super) fn record_key_ref(&mut self, table: TableId, index: rizzdb_core::IndexId, key: Key) {
+        const MAX_TXN_KEY_REFS_PER_INDEX: usize = 4_096;
+        if self.state.key_ref_overflow.contains(&(table, index)) {
+            return;
+        }
+        let entry = (table, index, key);
+        if !self.state.savepoints.is_empty() {
+            if self.state.key_refs.insert(entry.clone()) {
+                *self.state.key_ref_counts.entry((table, index)).or_default() += 1;
+                self.state.undo.push(UndoEntry::KeyRefAdded(entry));
+            }
+            return;
+        }
+        if self.state.key_refs.insert(entry) {
+            let cnt = self.state.key_ref_counts.entry((table, index)).or_default();
+            *cnt += 1;
+            if *cnt > MAX_TXN_KEY_REFS_PER_INDEX {
+                self.state.key_ref_overflow.insert((table, index));
+                self.state.key_ref_counts.remove(&(table, index));
+                self.state
+                    .key_refs
+                    .retain(|(et, ei, _)| *et != table || *ei != index);
+            }
+        }
+    }
+
     /// Running the spill before mutating `self.state.overlay` / `self.state.own_keys` / `self.state.indexes` ensures
     /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) leaves the failing DML
     /// call completely unapplied rather than half-buffered.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
-        // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
-        // bucket overhead alongside encoded payload bytes so the spill trigger reflects actual RAM
-        // without over-splitting into tiny runs.
+        // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead, `own_keys` `HashMap`
+        // bucket overhead, and auxiliary transaction state (`delete_preimages`, `key_refs`,
+        // `TxnIndexes`) alongside encoded payload bytes so the spill trigger and `MemoryManager`
+        // reservation reflect actual RAM without over-splitting into tiny runs.
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
+        const DELETE_PREIMAGE_OVERHEAD: usize = 128;
+        const KEY_REF_OVERHEAD: usize = 64;
         const CHARGE_QUANTUM: usize = 16 * 1024;
         let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
-        let approx_heap = self
+        let spillable_heap = self
             .state
             .writes_bytes
             .saturating_add(
@@ -910,7 +952,20 @@ impl<'e> Txn<'e> {
                     .mem_len()
                     .saturating_mul(WRITE_ENTRY_OVERHEAD),
             )
-            .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD));
+            .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD))
+            .saturating_add(
+                self.state
+                    .delete_preimages
+                    .len()
+                    .saturating_mul(DELETE_PREIMAGE_OVERHEAD),
+            );
+        let non_spillable_aux = self
+            .state
+            .key_refs
+            .len()
+            .saturating_mul(KEY_REF_OVERHEAD)
+            .saturating_add(self.state.indexes.approx_bytes());
+        let approx_heap = spillable_heap.saturating_add(non_spillable_aux);
         if approx_heap.abs_diff(self.state.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
             self.state
                 .write_mem_guard
@@ -919,7 +974,7 @@ impl<'e> Txn<'e> {
         if self.state.overlay.mem_is_empty() {
             return Ok(());
         }
-        let projected = approx_heap
+        let projected = spillable_heap
             .saturating_add(additional_bytes)
             .saturating_add(WRITE_ENTRY_OVERHEAD);
         if projected < self.effective_spill_bytes() {
@@ -938,7 +993,15 @@ impl<'e> Txn<'e> {
             .spill_mem(vfs, txn_id, &mut self.state.own_keys)?;
         self.state.delete_preimages.clear();
         self.state.writes_bytes = 31;
-        self.state.write_mem_guard.clear();
+        let post_spill_aux = self
+            .state
+            .key_refs
+            .len()
+            .saturating_mul(KEY_REF_OVERHEAD)
+            .saturating_add(self.state.indexes.approx_bytes());
+        self.state
+            .write_mem_guard
+            .resize_tracked(post_spill_aux as u64);
         Ok(())
     }
 
@@ -1435,7 +1498,12 @@ impl<'e> Txn<'e> {
                     }
                 }
                 UndoEntry::KeyRefAdded(entry) => {
-                    self.state.key_refs.remove(&entry);
+                    let key_id = (entry.0, entry.1);
+                    if self.state.key_refs.remove(&entry)
+                        && let Some(cnt) = self.state.key_ref_counts.get_mut(&key_id)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                    }
                 }
                 UndoEntry::Ddl(ddl_mark) => {
                     self.rollback_ddl_to(ddl_mark);

@@ -3820,6 +3820,14 @@ impl<'e> Txn<'e> {
                 tuples.freed,
                 self.state.key_refs.iter().cloned(),
             );
+            if !self.state.key_ref_overflow.is_empty() {
+                let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
+                for &(t, idx) in &self.state.key_ref_overflow {
+                    overflow.ref_indexes.insert((t, idx));
+                }
+                overflow.finalize_bytes();
+                section.conflicts.record_chunked(overflow);
+            }
             engine
                 .lsm_env
                 .counters
@@ -4163,6 +4171,14 @@ impl<'e> Txn<'e> {
                 return Err(Error::WriteConflict {
                     table: *table,
                     target,
+                });
+            }
+        }
+        for &(table, index) in &self.state.key_ref_overflow {
+            if conflicts.any_index_freed_after(table, index, self.snapshot.read_ts) {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: ConflictTarget::Row(RowId::new(0)),
                 });
             }
         }
