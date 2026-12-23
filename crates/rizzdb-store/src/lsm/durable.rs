@@ -137,7 +137,7 @@ impl LsmAuthority {
                 component,
                 ..Durability::default()
             }),
-            // lock: rank::MAINTENANCE (LSM flush serializer)
+            // lock: rank::STORAGE_MAINT (LSM flush serializer)
             flush: rizzdb_sync::sync::EngineMutex::new(FlushState::default()),
             // lock: leaf (per-tree compaction mutex map)
             compaction: rizzdb_sync::sync::EngineMutex::default(),
@@ -671,7 +671,7 @@ impl DurableComponent for LsmAuthority {
         files.before_read();
         let manifest = files.manifest();
         let c = ticket.ts;
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let mut state = std_lock(&self.flush);
         // Frozen memtables at or below `C`, oldest first, each with its own install.
         loop {
@@ -782,13 +782,17 @@ impl DurableComponent for LsmAuthority {
         self.durable_through.fetch_max(c.get(), Ordering::AcqRel);
     }
 
-    fn end_replay(&self, visible_ts: Timestamp) {
+    fn end_replay_at(&self, visible_ts: Timestamp, prune_horizon: Timestamp) {
         debug_assert!(
             self.applied.load(Ordering::Relaxed) <= visible_ts.get(),
             "replay ends at the last record"
         );
+        debug_assert!(
+            prune_horizon <= visible_ts,
+            "prune_horizon must not exceed visible_ts"
+        );
         self.applied.store(visible_ts.get(), Ordering::Release);
-        self.lower.fetch_max(visible_ts.get(), Ordering::AcqRel);
+        self.lower.store(prune_horizon.get(), Ordering::Release);
     }
 }
 

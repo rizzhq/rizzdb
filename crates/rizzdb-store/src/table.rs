@@ -640,8 +640,15 @@ pub trait DurableComponent: Send + Sync {
         let _ = c;
     }
 
-    /// Recovery: replay ended at `visible_ts`.
-    fn end_replay(&self, visible_ts: Timestamp);
+    /// Recovery: replay ended at `visible_ts`, preserving versions at or above `prune_horizon`
+    /// (`prune_horizon <= visible_ts`) so lagging derived indexes can still read `ts - 1`
+    /// pre-images if a crash occurs between table persistence and derived-index persistence.
+    fn end_replay_at(&self, visible_ts: Timestamp, prune_horizon: Timestamp);
+
+    /// Recovery: replay ended at `visible_ts` and versions below `visible_ts` may be pruned.
+    fn end_replay(&self, visible_ts: Timestamp) {
+        self.end_replay_at(visible_ts, visible_ts);
+    }
 }
 
 /// Version GC of one table (ADR-0006, ADR-0017).

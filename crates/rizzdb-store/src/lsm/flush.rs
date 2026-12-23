@@ -148,7 +148,7 @@ impl LsmAuthority {
         &self,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let mut state = std_lock(&self.flush);
         self.flush_locked(&mut state, manifest)
     }
@@ -168,7 +168,7 @@ impl LsmAuthority {
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<FlushStep> {
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let mut state = if task {
             match self.flush.try_lock() {
                 Ok(g) => g,
@@ -186,7 +186,7 @@ impl LsmAuthority {
 
     /// When the failed flush may be retried (clock seam), or `None` after a success.
     pub fn flush_retry_at(&self) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let state = std_lock(&self.flush);
         (state.failures > 0).then_some(state.retry_at)
     }
@@ -194,7 +194,7 @@ impl LsmAuthority {
     /// Non-blocking read of [`Self::flush_retry_at`] for writer slowdown admission: returns `None`
     /// when a flush is actively holding `self.flush` (not parked in error backoff).
     pub fn try_flush_retry_at(&self) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let state = match self.flush.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -255,7 +255,7 @@ impl LsmAuthority {
         state: &mut FlushState,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<FlushStep> {
-        rizzdb_sync::locks::assert_held(rank::MAINTENANCE, "flush_step_locked");
+        rizzdb_sync::locks::assert_held(rank::STORAGE_MAINT, "flush_step_locked");
         let root = self.load();
         let Some(f) = root.frozen.last().cloned() else {
             return Ok(FlushStep::Nothing);

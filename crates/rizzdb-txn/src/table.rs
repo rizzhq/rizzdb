@@ -878,7 +878,7 @@ impl DurableComponent for EphemeralTable {
         false
     }
 
-    fn end_replay(&self, _visible_ts: Timestamp) {}
+    fn end_replay_at(&self, _visible_ts: Timestamp, _prune_horizon: Timestamp) {}
 }
 
 impl Gc for EphemeralTable {

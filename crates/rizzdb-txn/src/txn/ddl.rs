@@ -3992,13 +3992,25 @@ impl<'e> Txn<'e> {
                                 engine.remove_rep(RepId::Index(idx_def.id));
                             }
                         }
-                        Ok(false) | Err(_) => {
+                        Ok(false) => {
                             drop(base_reader);
                             if let Some(sr) = seg_ref {
                                 let _ = engine.vfs.remove(&rizzdb_log::files::file_name(
                                     sr.file.id,
                                     rizzdb_log::files::FileKind::IndexSegment,
                                 ));
+                            }
+                            engine.bitmap_segments.remove(idx_def.id);
+                        }
+                        Err(_) => {
+                            drop(base_reader);
+                            if let Some(sr) = seg_ref {
+                                let (mut c, _rank) = rizzdb_store::authority::lock_manifest(
+                                    &engine.checkpoint.manifest,
+                                );
+                                c.retire_queue()
+                                    .retire(sr.file.id, rizzdb_log::files::FileKind::IndexSegment);
+                                c.cleanup();
                             }
                             engine.bitmap_segments.remove(idx_def.id);
                         }

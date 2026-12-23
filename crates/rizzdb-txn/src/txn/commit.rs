@@ -1091,14 +1091,23 @@ impl<'e> Txn<'e> {
         }
 
         // Pin WAL segments before appending the first chunk so checkpoint cleanup and online
-        // backups cannot drop the active segment holding chunk 0 (`ADR-0081`).
-        let wal_pin_ts = engine
-            .commit
-            .wal_segments
-            .current_segment_first_ts()
-            .map(|ts| Timestamp::new(ts.get().saturating_sub(1)))
-            .unwrap_or_else(|| Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)));
-        let wal_hold = engine.commit.wal_holds.hold_wal(wal_pin_ts);
+        // backups cannot drop the active segment holding chunk 0 (`ADR-0081`). Acquire
+        // `bulk_gate` shared while registering the in-flight `WalHold` so a concurrent direct
+        // `bulk_load` holding `bulk_gate` exclusively either observes this hold (and falls back
+        // to WAL-logged load) or finishes rolling the WAL before chunk 0 is written (`ADR-0051`).
+        let wal_hold = {
+            let _bulk_rank = rizzdb_sync::locks::ranked(rizzdb_sync::locks::rank::BULK_GATE);
+            let _bulk_read = rizzdb_sync::sync::read(&engine.commit.bulk_gate);
+            let wal_pin_ts = engine
+                .commit
+                .wal_segments
+                .current_segment_first_ts()
+                .map(|ts| Timestamp::new(ts.get().saturating_sub(1)))
+                .unwrap_or_else(|| {
+                    Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire))
+                });
+            engine.commit.wal_holds.hold_wal(wal_pin_ts)
+        };
 
         let mut conflict_summary = crate::conflict::ChunkedCommitConflict::new(Timestamp::ZERO);
         let mut has_puts: BTreeSet<TableId> = BTreeSet::new();

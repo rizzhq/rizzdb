@@ -197,10 +197,11 @@ struct OpenLog {
     edits: u64,
 }
 
-/// One registered backup hold (`ADR-0040`): the held manifest's files and the effective WAL
-/// retention floor (accounting for active chunked-commit spans and `WalHold`s).
+/// One registered backup hold (`ADR-0040`): the held manifest's generation and files, plus the
+/// effective WAL retention floor (accounting for active chunked-commit spans and `WalHold`s).
 #[derive(Clone, Debug)]
 struct HeldFile {
+    manifest_n: u64,
     files: std::collections::HashSet<FileId>,
     wal_min_replay_from: Timestamp,
 }
@@ -703,6 +704,7 @@ impl Checkpointer {
         holds.file_holds.insert(
             id,
             HeldFile {
+                manifest_n: self.current.n,
                 files,
                 wal_min_replay_from,
             },
@@ -731,6 +733,18 @@ impl Checkpointer {
     /// block direct `bulk_load`.
     pub fn has_active_holds(&self) -> bool {
         !self.holds.lock().file_holds.is_empty()
+    }
+
+    /// Whether any in-flight chunked transaction holds a WAL pin (`release_at.is_none()`).
+    /// Direct `bulk_load` must not inject a WAL timestamp gap while an in-flight chunked
+    /// transaction is streaming `KIND_TXN_CHUNK` records across WAL segments (`ADR-0051`, `ADR-0081`),
+    /// whereas post-commit `WalHold`s (`release_at.is_some()`) are safe once checkpointed.
+    pub fn has_in_flight_wal_holds(&self) -> bool {
+        self.holds
+            .lock()
+            .wal_holds
+            .values()
+            .any(|h| h.release_at.is_none())
     }
 
     /// The next id of the lease; if the lease is used up, first extends it by
@@ -1288,12 +1302,36 @@ impl Checkpointer {
         let vfs = self.vfs.clone();
         let vfs = vfs.as_ref();
 
-        // 1. Superseded manifests, first.
+        let current_min_replay = self.current.min_replay_from();
+        let (held_manifests, held, held_replay) = {
+            let mut holds = self.holds.lock();
+            holds
+                .wal_holds
+                .retain(|_, h| h.release_at.is_none_or(|ts| current_min_replay < ts));
+            let manifests: std::collections::HashSet<u64> =
+                holds.file_holds.values().map(|h| h.manifest_n).collect();
+            let files: std::collections::HashSet<FileId> = holds
+                .file_holds
+                .values()
+                .flat_map(|h| h.files.iter().copied())
+                .collect();
+            let replay = holds
+                .file_holds
+                .values()
+                .map(|h| h.wal_min_replay_from)
+                .chain(holds.wal_holds.values().map(|h| h.min_replay_from))
+                .min();
+            (manifests, files, replay)
+        };
+
+        // 1. Superseded manifests, first (never unlink a manifest pinned by an active `FileHold`).
         let superseded: Vec<u64> = self
             .known
             .range(..self.current.n)
             .copied()
-            .filter(|&n| !self.kept_manifests.contains(&manifest_name(n)))
+            .filter(|&n| {
+                !self.kept_manifests.contains(&manifest_name(n)) && !held_manifests.contains(&n)
+            })
             .collect();
         if !superseded.is_empty() {
             // Only actual removals count: a known name may already be gone.
@@ -1307,26 +1345,6 @@ impl Checkpointer {
             }
             self.stats.deleted += removed;
         }
-
-        let current_min_replay = self.current.min_replay_from();
-        let (held, held_replay) = {
-            let mut holds = self.holds.lock();
-            holds
-                .wal_holds
-                .retain(|_, h| h.release_at.is_none_or(|ts| current_min_replay < ts));
-            let files: std::collections::HashSet<FileId> = holds
-                .file_holds
-                .values()
-                .flat_map(|h| h.files.iter().copied())
-                .collect();
-            let replay = holds
-                .file_holds
-                .values()
-                .map(|h| h.wal_min_replay_from)
-                .chain(holds.wal_holds.values().map(|h| h.min_replay_from))
-                .min();
-            (files, replay)
-        };
 
         // 2. Retired files.
         let mut queued = self.retired.take();

@@ -933,8 +933,8 @@ mod faulty {
         fn checkpoint_installed(&self, c: Timestamp) {
             self.durable.checkpoint_installed(c);
         }
-        fn end_replay(&self, visible_ts: Timestamp) {
-            self.durable.end_replay(visible_ts);
+        fn end_replay_at(&self, visible_ts: Timestamp, prune_horizon: Timestamp) {
+            self.durable.end_replay_at(visible_ts, prune_horizon);
         }
     }
 }

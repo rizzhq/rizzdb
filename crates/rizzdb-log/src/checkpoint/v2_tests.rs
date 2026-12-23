@@ -1950,3 +1950,32 @@ fn u64_max_manifest_file_id_and_mixed_wal_frame_rejected_without_panic() {
         "expected Err on u64::MAX mixed WAL frame, got {res_wal:?}"
     );
 }
+
+#[test]
+fn file_hold_pins_manifest_across_rollover() {
+    let sim = SimVfs::new(9421);
+    let (mut c, _) = reopened(&sim);
+    let held_n = c.current().n;
+    let held_manifest = manifest_name(held_n);
+    let hold = c.hold();
+
+    // Force a full manifest rollover (`install` writes MANIFEST-(n+1)) and run cleanup.
+    let mut log = Vec::new();
+    checkpoint(&mut c, 5, &[0], false, &mut log).unwrap();
+    assert!(
+        c.current().n > held_n,
+        "expected manifest generation to advance past {held_n}"
+    );
+    assert!(
+        sim.exists(&held_manifest).unwrap(),
+        "FileHold must pin {held_manifest} across manifest rollover and cleanup"
+    );
+
+    // Dropping the hold allows the next cleanup to unlink the superseded manifest.
+    drop(hold);
+    c.cleanup();
+    assert!(
+        !sim.exists(&held_manifest).unwrap(),
+        "superseded {held_manifest} should be cleaned up once FileHold drops"
+    );
+}

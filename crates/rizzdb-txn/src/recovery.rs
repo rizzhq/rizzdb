@@ -539,10 +539,9 @@ impl<'a> EngineReplay<'a> {
         })
     }
 
-    /// Recovery step 4: every authority's coverage becomes `[visible_ts, visible_ts]`, and
-    /// every version replay superseded is pruned at `visible_ts` (no pin exists before the
-    /// engine starts, so nothing older is readable; without this the versions stayed until the
-    /// first GC pass), in steps of `work_batch` until none is left.
+    /// Recovery step 4: advance every authority's `applied` to `visible_ts` while preserving
+    /// versions down to each table's `prune_horizon` (`<= visible_ts`), and prune only superseded
+    /// versions below that horizon.
     ///
     /// First attaches the indexes still pending (created above every replayed record of their
     /// table).
@@ -550,7 +549,11 @@ impl<'a> EngineReplay<'a> {
     /// # Errors
     ///
     /// A pending index's `index_added`.
-    pub(crate) fn end_replay(&mut self, visible_ts: Timestamp) -> Result<()> {
+    pub(crate) fn end_replay_at(
+        &mut self,
+        visible_ts: Timestamp,
+        prune_horizons: &BTreeMap<TableId, Timestamp>,
+    ) -> Result<()> {
         // An LSM entry lists every index created at or below its `replay_from` (an install at
         // or above `T0` names every tree of the table), unless the index was dropped since
         // (replayed `DropIndex`).
@@ -579,9 +582,14 @@ impl<'a> EngineReplay<'a> {
             t.attach_pending(None)?;
         }
         let batch = self.config.test_work_batch().max(1);
-        for t in self.tables.values() {
-            t.table.durable.end_replay(visible_ts);
-            while t.table.gc.prune(visible_ts, batch).more {}
+        for (&tid, t) in &self.tables {
+            let h = prune_horizons
+                .get(&tid)
+                .copied()
+                .unwrap_or(visible_ts)
+                .min(visible_ts);
+            t.table.durable.end_replay_at(visible_ts, h);
+            while t.table.gc.prune(h, batch).more {}
         }
         Ok(())
     }
@@ -2207,7 +2215,26 @@ pub(crate) fn open(
         &mut target,
         config.durable.invalid_record,
     )?;
-    target.end_replay(replayed.visible_ts)?;
+    // Preserve every row version >= each table's earliest loaded derived index `replay_from`
+    // across Step 5a table persistence so a crash or `ENOSPC` before Step 5b still leaves every
+    // `ts - 1` pre-image readable on the next reopen (`ADR-0083`). Final pruning to each table's
+    // post-Step-5b horizon runs only after Step 5b's manifest install succeeds.
+    let preserve_horizons: BTreeMap<TableId, Timestamp> = target
+        .tables
+        .keys()
+        .map(|&tid| {
+            let h = target
+                .derived_replay_from(tid)
+                .map_or(replayed.visible_ts, |d| d.min(replayed.visible_ts));
+            (tid, h)
+        })
+        .collect();
+    let step5a_horizon = preserve_horizons
+        .values()
+        .copied()
+        .min()
+        .unwrap_or(replayed.visible_ts);
+    target.end_replay_at(replayed.visible_ts, &preserve_horizons)?;
     drop(replay_guard);
     env.reconcile_caches();
 
@@ -2285,6 +2312,9 @@ pub(crate) fn open(
     let mut tables_persisted = false;
     let mut step5a_blob_ops = Vec::new();
     if needed && has_live_derived {
+        if step5a_horizon < visible_ts {
+            rizzdb_log::probe::code_probe("recovery.step5a_preserved_preimages");
+        }
         if !recovered_blobs.is_empty() {
             step5a_blob_ops.push(EditOp::AddBlobs {
                 blobs: std::mem::take(&mut recovered_blobs),
@@ -2313,7 +2343,7 @@ pub(crate) fn open(
             None,
             None,
             false,
-            visible_ts,
+            step5a_horizon,
             step5a_blob_ops,
         )?;
         tables_persisted = true;
@@ -2328,6 +2358,13 @@ pub(crate) fn open(
             let (mut c, _rank) = lock_manifest(&manifest);
             c.set_segments(seg_list);
             c.cleanup();
+        }
+        if rizzdb_log::probe::buggify("recovery.fail_after_step5a") {
+            return Err(Error::Io {
+                op: "step5a_buggify_crash",
+                file: "MANIFEST".to_owned(),
+                message: "injected crash between Step 5a and Step 5b".to_owned(),
+            });
         }
     }
 
@@ -3086,6 +3123,32 @@ pub(crate) fn open(
             return Err(e);
         }
         manifest_updated = true;
+    }
+    // Now that Step 5b's manifest install succeeded, advance each table's `lower` horizon and
+    // prune superseded versions up to the earliest remaining derived-index `replay_from` on that
+    // table (`visible_ts` unless tight-disk `ENOSPC` left an FTS delta unflushed in memory).
+    {
+        let batch = config.test_work_batch().max(1);
+        for (&tid, t) in &tables {
+            let mut h = visible_ts;
+            for b in &recovered_bitmaps {
+                if b.def.table == tid {
+                    h = h.min(b.replay_from);
+                }
+            }
+            for j in &recovered_json_bitmaps {
+                if j.def.table == tid {
+                    h = h.min(j.replay_from);
+                }
+            }
+            for f in &recovered_fts {
+                if f.def.table == tid {
+                    h = h.min(f.replay_from);
+                }
+            }
+            t.durable.end_replay_at(visible_ts, h);
+            while t.gc.prune(h, batch).more {}
+        }
     }
     plan.report.checkpointed = needed;
     #[cfg(feature = "testing")]

@@ -38,6 +38,7 @@ mod recovery_v2;
 mod row_locks;
 mod stateful_sequence;
 mod storage_policy;
+mod storage_robustness;
 mod touched_apply;
 mod transactional_ddl;
 mod verify_scrub;
