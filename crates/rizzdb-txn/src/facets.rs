@@ -168,26 +168,31 @@ impl Txn<'_> {
         SegmentFacetSets::new(plan, r, roots, self.snapshot.read_ts)
     }
 
-    /// The write set's rows of `t`, ascending, with their images (`None`: deleted).
-    fn own_rows(&self, t: TableId) -> Vec<OwnRow<'_>> {
-        self.state
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((table, _), _)| *table == t)
-            .map(|((_, id), op)| OwnRow {
-                id: *id,
-                row: match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        Some(row)
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                },
-            })
-            .collect()
+    /// The write set's active rows of `t` (both in-memory and spilled, `ADR-0102`), ascending,
+    /// with their images (`None`: deleted).
+    fn own_rows_cow(
+        &self,
+        t: TableId,
+    ) -> Result<Vec<(RowId, Option<std::borrow::Cow<'_, rizzdb_core::Row>>)>> {
+        let mut iter = self.state.overlay.table_iter(t)?;
+        let mut out = Vec::new();
+        while let Some((id, op)) = iter.next_entry()? {
+            let row = match op {
+                std::borrow::Cow::Borrowed(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => Some(std::borrow::Cow::Borrowed(row)),
+                std::borrow::Cow::Owned(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => Some(std::borrow::Cow::Owned(row)),
+                _ => None,
+            };
+            out.push((id, row));
+        }
+        Ok(out)
     }
 
-    /// Like [`Self::own_rows`], resolving any out-of-row blobs on columns referenced by `plan`
-    /// (zero cloning when no own row holds a blob on those columns).
+    /// Like [`Self::own_rows_cow`], resolving any out-of-row blobs on columns referenced by `plan`
+    /// (zero cloning when no own row holds a blob on those columns and the table is unspilled).
     fn own_rows_for_plan(
         &self,
         t: TableId,
@@ -199,20 +204,21 @@ impl Txn<'_> {
             .flat_map(|def| def.bitmap_positions().iter().map(|p| p.column))
             .collect();
         let reader = self.engine.blob_reader.as_ref();
+        let mut iter = self.state.overlay.table_iter(t)?;
         let mut out = Vec::new();
-        for ((_, id), op) in self
-            .state
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((table, _), _)| *table == t)
-        {
+        while let Some((id, op)) = iter.next_entry()? {
             let row = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    Some(crate::blobs::resolve_row_slots(row, &cols, reader)?)
-                }
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                std::borrow::Cow::Borrowed(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => Some(crate::blobs::resolve_row_slots(row, &cols, reader)?),
+                std::borrow::Cow::Owned(
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                ) => Some(std::borrow::Cow::Owned(
+                    crate::blobs::resolve_row_slots(&row, &cols, reader)?.into_owned(),
+                )),
+                _ => None,
             };
-            out.push((*id, row));
+            out.push((id, row));
         }
         Ok(out)
     }
@@ -323,7 +329,14 @@ impl Txn<'_> {
         let plan = self.facet_plan(&s.as_request()).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "bitmap_estimate of an invalid scan")?;
         let roots = self.estimate_roots(&plan)?;
-        let own = self.own_rows(s.table);
+        let own_buf = self.own_rows_cow(s.table).ok()?;
+        let own: Vec<OwnRow<'_>> = own_buf
+            .iter()
+            .map(|(id, row)| OwnRow {
+                id: *id,
+                row: row.as_deref(),
+            })
+            .collect();
         bitmap_estimate_segmented(&roots, s, self.snapshot.read_ts, &own)
             .ok()
             .flatten()
@@ -414,7 +427,14 @@ impl Txn<'_> {
             let (table, plan) = self.facet_plan(r)?;
             plan.debug_assert_fetches_conditions(r, columns);
             let sets = self.facet_sets(&plan, r, wait)?;
-            let own = self.own_rows(r.table);
+            let own_buf = self.own_rows_cow(r.table)?;
+            let own: Vec<OwnRow<'_>> = own_buf
+                .iter()
+                .map(|(id, row)| OwnRow {
+                    id: *id,
+                    row: row.as_deref(),
+                })
+                .collect();
             let ids = facet_candidates_segmented(&plan, &sets, r, &own);
             // Bits are a superset: a candidate not visible at `read_ts` is skipped.
             let committed = self
@@ -453,7 +473,14 @@ impl Txn<'_> {
         self.guarded(Some(r.table), || {
             let (_table, plan) = self.facet_plan(r)?;
             let sets = self.facet_sets(&plan, r, wait)?;
-            let own = self.own_rows(r.table);
+            let own_buf = self.own_rows_cow(r.table)?;
+            let own: Vec<OwnRow<'_>> = own_buf
+                .iter()
+                .map(|(id, row)| OwnRow {
+                    id: *id,
+                    row: row.as_deref(),
+                })
+                .collect();
             let mut ids = facet_candidates_segmented(&plan, &sets, r, &own);
             let own_live = images(&own);
             if !own_live.is_empty() {
@@ -484,7 +511,7 @@ impl Txn<'_> {
         &self,
         r: &FacetRequest,
     ) -> Result<Option<rizzdb_index::pbitmap::Candidates>> {
-        if !self.own_rows(r.table).is_empty() {
+        if self.state.overlay.has_table(r.table) {
             return Ok(None);
         }
         self.guarded(Some(r.table), || {
@@ -521,7 +548,14 @@ impl Txn<'_> {
         let plan = self.facet_plan(r).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "facet_candidates_estimate of an invalid request")?;
         let roots = self.estimate_roots(&plan)?;
-        let own = self.own_rows(r.table);
+        let own_buf = self.own_rows_cow(r.table).ok()?;
+        let own: Vec<OwnRow<'_>> = own_buf
+            .iter()
+            .map(|(id, row)| OwnRow {
+                id: *id,
+                row: row.as_deref(),
+            })
+            .collect();
         facet_candidates_estimate_segmented(&plan, &roots, r, self.snapshot.read_ts, &own).ok()
     }
 }

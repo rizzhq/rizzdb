@@ -670,14 +670,7 @@ impl<'e> Txn<'e> {
         max: usize,
     ) -> Result<rizzdb_core::RowChunk> {
         crate::chunked::check_chunk_max(max)?;
-        let first = RowId::new(0);
-        if self
-            .state
-            .writes
-            .range((t, first)..)
-            .next()
-            .is_some_and(|((w, _), _)| *w == t)
-        {
+        if self.state.overlay.has_table(t) {
             return Err(Error::Unsupported {
                 message: "scan_chunk of a table this transaction wrote".to_owned(),
             });
@@ -702,109 +695,90 @@ impl<'e> Txn<'e> {
     /// and stopping early as soon as `on_chunk` returns `Ok(false)` or `Err(_)`.
     ///
     /// Unlike [`Self::scan`], this never materializes the whole table in memory at once.
-    pub fn scan_chunks<F>(&self, t: TableId, mut on_chunk: F) -> Result<()>
+    pub fn scan_chunks<F>(&self, t: TableId, on_chunk: F) -> Result<()>
     where
         F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
     {
-        self.guarded(Some(t), || {
-            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            let mut own_touched = std::collections::HashSet::new();
-            let mut own_live = Vec::new();
-            for ((_, id), op) in self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-            {
-                own_touched.insert(*id);
-                match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        own_live.push((*id, self.resolve_row(row.clone())?));
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
-                }
-            }
-            let work_batch = self.engine.work_batch().max(1);
-            let mut ask = 64usize.min(work_batch);
-            let mut cursor = authority.reader.scan(
-                self.snapshot.read_ts,
-                crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
-            )?;
-            loop {
-                self.check_cancel()?;
-                let chunk = cursor.next_chunk(ask)?;
-                self.pin.check_live()?;
-                let raw_rows = chunk.fetched.into_rows();
-                let mut rows = Vec::with_capacity(raw_rows.len());
-                for (id, _, raw) in raw_rows {
-                    if own_touched.contains(&id) {
-                        continue;
-                    }
-                    rows.push((id, self.resolve_row(conform.row(raw))?));
-                }
-                if !rows.is_empty() && !on_chunk(rows)? {
-                    return Ok(());
-                }
-                if !chunk.more {
-                    break;
-                }
-                ask = ask.saturating_mul(2).min(work_batch);
-            }
-            drop(cursor);
-            for part in own_live.chunks(work_batch) {
-                self.pin.check_live()?;
-                if !on_chunk(part.to_vec())? {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        })
+        self.scan_chunks_inner(t, true, on_chunk)
     }
 
     /// Streams raw conformed rows of table `t` in bounded chunks **before** resolving out-of-row
     /// `.blb` references, allowing `verify` to inspect raw [`Row::blobs`] references before
     /// resolution (`ADR-0101`).
-    pub(crate) fn scan_chunks_raw<F>(&self, t: TableId, mut on_chunk: F) -> Result<()>
+    pub(crate) fn scan_chunks_raw<F>(&self, t: TableId, on_chunk: F) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        self.scan_chunks_inner(t, false, on_chunk)
+    }
+
+    fn scan_chunks_inner<F>(&self, t: TableId, resolve_blobs: bool, mut on_chunk: F) -> Result<()>
     where
         F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
     {
         self.guarded(Some(t), || {
             let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            let mut own_touched = std::collections::HashSet::new();
-            let mut own_live = Vec::new();
-            for ((_, id), op) in self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-            {
-                own_touched.insert(*id);
-                match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        own_live.push((*id, row.clone()));
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
-                }
-            }
+            let mut own_iter = self.state.overlay.table_iter(t)?;
             let work_batch = self.engine.work_batch().max(1);
             let mut ask = 64usize.min(work_batch);
             let mut cursor = authority.reader.scan(
                 self.snapshot.read_ts,
                 crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
             )?;
+            let mut out = Vec::with_capacity(ask);
             loop {
                 self.check_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
-                let raw_rows = chunk.fetched.into_rows();
-                let mut rows = Vec::with_capacity(raw_rows.len());
-                for (id, _, raw) in raw_rows {
-                    if own_touched.contains(&id) {
-                        continue;
+                for (id, _, raw) in chunk.fetched.into_rows() {
+                    while own_iter.peek_id().is_some_and(|oid| oid < id) {
+                        let (oid, op) = own_iter
+                            .next_entry()?
+                            .expect("peeked own write entry exists");
+                        if let WriteOp::Insert(row)
+                        | WriteOp::Update(row, _)
+                        | WriteOp::Patch(row, ..) = op.into_owned()
+                        {
+                            let row = if resolve_blobs {
+                                self.resolve_row(row)?
+                            } else {
+                                row
+                            };
+                            out.push((oid, row));
+                            if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                                return Ok(());
+                            }
+                        }
                     }
-                    rows.push((id, conform.row(raw)));
+                    if own_iter.peek_id() == Some(id) {
+                        let (_, op) = own_iter
+                            .next_entry()?
+                            .expect("peeked own write entry exists");
+                        if let WriteOp::Insert(row)
+                        | WriteOp::Update(row, _)
+                        | WriteOp::Patch(row, ..) = op.into_owned()
+                        {
+                            let row = if resolve_blobs {
+                                self.resolve_row(row)?
+                            } else {
+                                row
+                            };
+                            out.push((id, row));
+                        }
+                    } else {
+                        let row = conform.row(raw);
+                        let row = if resolve_blobs {
+                            self.resolve_row(row)?
+                        } else {
+                            row
+                        };
+                        out.push((id, row));
+                    }
+                    if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                        return Ok(());
+                    }
                 }
-                if !rows.is_empty() && !on_chunk(rows)? {
+                if !out.is_empty() && !on_chunk(std::mem::take(&mut out))? {
                     return Ok(());
                 }
                 if !chunk.more {
@@ -813,11 +787,26 @@ impl<'e> Txn<'e> {
                 ask = ask.saturating_mul(2).min(work_batch);
             }
             drop(cursor);
-            for part in own_live.chunks(work_batch) {
+            while let Some((oid, op)) = own_iter.next_entry()? {
+                self.check_cancel()?;
                 self.pin.check_live()?;
-                if !on_chunk(part.to_vec())? {
-                    return Ok(());
+                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                    op.into_owned()
+                {
+                    let row = if resolve_blobs {
+                        self.resolve_row(row)?
+                    } else {
+                        row
+                    };
+                    out.push((oid, row));
+                    if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                        return Ok(());
+                    }
                 }
+            }
+            if !out.is_empty() {
+                self.pin.check_live()?;
+                let _ = on_chunk(out)?;
             }
             Ok(())
         })
@@ -903,24 +892,18 @@ impl<'e> Txn<'e> {
                 return Ok(());
             }
             let conform = Conformer::of(def);
-            let mut own_touched = std::collections::HashSet::new();
+            let has_own = self.state.overlay.has_table(t);
             let mut own_puts: Vec<(Key, RowId, Row)> = Vec::new();
-            for ((_, id), op) in self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-            {
-                own_touched.insert(*id);
-                match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        if let Some(k) = def.key_of(row)
-                            && range.contains(&k)
-                        {
-                            own_puts.push((k, *id, self.resolve_row(row.clone())?));
-                        }
+            if has_own {
+                let mut iter = self.state.overlay.table_iter(t)?;
+                while let Some((id, op)) = iter.next_entry()? {
+                    if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                        op.into_owned()
+                        && let Some(k) = def.key_of(&row)
+                        && range.contains(&k)
+                    {
+                        own_puts.push((k, id, self.resolve_row(row)?));
                     }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
                 }
             }
             if !own_puts.is_empty() {
@@ -946,7 +929,7 @@ impl<'e> Txn<'e> {
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
                 let raw_rows = chunk.fetched.into_rows();
-                let out = if own_touched.is_empty() {
+                let out = if !has_own {
                     let mut rows = Vec::with_capacity(raw_rows.len());
                     for (id, _, raw) in raw_rows {
                         rows.push((id, self.resolve_row(conform.row(raw))?));
@@ -955,7 +938,7 @@ impl<'e> Txn<'e> {
                 } else {
                     let mut merged = Vec::with_capacity(raw_rows.len());
                     for (id, _, raw) in raw_rows {
-                        if own_touched.contains(&id) {
+                        if self.state.overlay.contains(t, id)? {
                             continue;
                         }
                         let row = self.resolve_row(conform.row(raw))?;
@@ -1077,28 +1060,9 @@ impl<'e> Txn<'e> {
                     best = Some(key);
                 }
             };
-            if let Some(spilled) = &self.state.spilled
-                && spilled.has_table(t)
-            {
-                let mut iter = spilled.merged_iter(&self.state.writes)?;
-                while let Some((wt, _, op)) = iter.next_entry()? {
-                    if wt < t {
-                        continue;
-                    }
-                    if wt > t {
-                        break;
-                    }
-                    consider_op(&op);
-                }
-            } else {
-                for ((_, _), op) in self
-                    .state
-                    .writes
-                    .range((t, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == t)
-                {
-                    consider_op(op);
-                }
+            let mut iter = self.state.overlay.table_iter(t)?;
+            while let Some((_, op)) = iter.next_entry()? {
+                consider_op(&op);
             }
             let Some(key) = best else {
                 return Ok(None);
@@ -1268,40 +1232,15 @@ impl<'e> Txn<'e> {
             cursor = chunk.last;
         }
         let before_own = committed.len();
-        if let Some(spilled) = &self.state.spilled
-            && spilled.has_table(t)
-        {
-            let mut iter = spilled.merged_iter(&self.state.writes)?;
-            while let Some((wt, id, op)) = iter.next_entry()? {
-                if wt < t {
-                    continue;
-                }
-                if wt > t {
-                    break;
-                }
-                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
+        if self.state.overlay.has_table(t) {
+            let mut iter = self.state.overlay.table_iter(t)?;
+            while let Some((id, op)) = iter.next_entry()? {
+                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                    op.into_owned()
                     && let Some(key) = def.key_of(&row)
                     && range.contains(&key)
                 {
                     committed.push((key, id, Some(row)));
-                }
-            }
-        } else {
-            for ((_, id), op) in self
-                .state
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-            {
-                match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        if let Some(key) = def.key_of(row)
-                            && range.contains(&key)
-                        {
-                            committed.push((key, *id, Some(row.clone())));
-                        }
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
                 }
             }
         }
@@ -1849,13 +1788,7 @@ impl<'e> Txn<'e> {
         range: &KeyRange,
         columns: &[ColumnId],
     ) -> Result<Option<Batch>> {
-        if self
-            .state
-            .writes
-            .range((t, RowId::new(0))..)
-            .next()
-            .is_some_and(|((wt, _), _)| *wt == t)
-        {
+        if self.state.overlay.has_table(t) {
             return Ok(None);
         }
         let def = self
@@ -1884,13 +1817,7 @@ impl<'e> Txn<'e> {
         range: &KeyRange,
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        if self
-            .state
-            .writes
-            .range((t, RowId::new(0))..)
-            .next()
-            .is_some_and(|((wt, _), _)| *wt == t)
-        {
+        if self.state.overlay.has_table(t) {
             return Err(Error::Unsupported {
                 message: "scan_range_columns in a transaction that wrote the table".to_owned(),
             });

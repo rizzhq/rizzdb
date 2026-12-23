@@ -1443,3 +1443,435 @@ fn chunked_commit_cancelled_only_table_with_derived_index_does_not_deadlock() {
     assert_eq!(rtx.scan(t_live).unwrap().len(), 40);
     assert_eq!(rtx.scan(t_cancelled).unwrap().len(), 0);
 }
+
+/// Pebble-style metamorphic spill-equivalence oracle (`ADR-0102`): executes the exact same mix of
+/// committed rows, spilled inserts/updates/patches/deletes, and `SAVEPOINT` + `ROLLBACK TO
+/// SAVEPOINT` over spilled committed rows under `write_set_spill_bytes = 256` vs `4 MiB` across
+/// both `RowStorage::Lsm` and `RowStorage::Column`, and asserts identical observable results on
+/// every `Txn` read/scan/index/facet/FTS/JSON-bitmap/`BatchStream` path.
+#[test]
+fn write_overlay_metamorphic_spill_equivalence_all_access_paths() {
+    use std::ops::Bound;
+
+    use rizzdb_core::{Json, KeyRange, RowId, ValueRange};
+    use rizzdb_txn::{FacetRequest, FacetSelect, JsonBitmapPred};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        gets: Vec<(i64, Option<Row>)>,
+        pk_gets: Vec<(i64, Option<(RowId, Row)>)>,
+        get_many: Vec<(RowId, Row)>,
+        scan: Vec<(RowId, Row)>,
+        scan_chunks: Vec<(RowId, Row)>,
+        scan_range: Vec<(RowId, Row)>,
+        scan_range_chunks: Vec<(RowId, Row)>,
+        pk_min: Option<Vec<Value>>,
+        pk_max: Option<Vec<Value>>,
+        batch_stream_all: Vec<(RowId, Vec<Value>)>,
+        batch_stream_filtered: Vec<(RowId, Vec<Value>)>,
+        bm_lookup: Vec<(RowId, Row)>,
+        bm_scan: Vec<(RowId, Vec<Value>)>,
+        facet_counts: Vec<(Value, usize)>,
+        facets_by_scan: Vec<(Value, usize)>,
+        facet_filtered: Vec<(Value, usize)>,
+        facet_candidates: Vec<(RowId, Vec<Value>)>,
+        facet_candidate_ids: Vec<RowId>,
+        ord_range: Vec<(RowId, Row)>,
+        ord_count: u64,
+        ord_min: Option<Vec<Value>>,
+        ord_max: Option<Vec<Value>>,
+        fts_ids: Vec<RowId>,
+        jbm_ids: Vec<u64>,
+    }
+
+    fn batch_to_rows(b: &rizzdb_core::Batch) -> Vec<(RowId, Vec<Value>)> {
+        b.row_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, b.columns.iter().map(|c| c.get(i)).collect()))
+            .collect()
+    }
+
+    fn run_once(storage: RowStorage, spill_bytes: usize) -> (Snapshot, Snapshot) {
+        let vfs = Arc::new(SimVfs::new(0x919E_0102));
+        let mut cfg = spill_config(spill_bytes, 64 * 1024, 128 * 1024);
+        cfg.row_storage = storage;
+        let e = Engine::create(vfs.clone(), cfg).unwrap();
+
+        let (tid, _) = e
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "score".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "doc".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "note".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (ord_ix, _) = e
+            .create_ordered_index(
+                "docs_score_ix",
+                tid,
+                vec![ColumnId::new(2), ColumnId::new(0)],
+                false,
+            )
+            .unwrap();
+        let (bm_ix, _) = e
+            .create_index("docs_cat_bm", tid, ColumnId::new(1))
+            .unwrap();
+        let (jbm_ix, _) = e
+            .create_json_bitmap_index("docs_doc_jbm", tid, ColumnId::new(3))
+            .unwrap();
+        let (_fts_ix, _) = e
+            .create_fulltext_index("docs_note_fts", tid, vec![ColumnId::new(4)])
+            .unwrap();
+
+        let make_row = |id: i64, cat: &str, score: i64, env: &str, note: &str| {
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text(cat),
+                Value::Int64(score),
+                Value::Json(Json::parse(&format!(r#"{{"env":"{env}","id":{id}}}"#)).unwrap()),
+                Value::text(note),
+            ])
+        };
+
+        // 1. Seed 20 committed rows.
+        let mut seed_rids = Vec::new();
+        {
+            let mut tx = e.begin();
+            for i in 1..=20i64 {
+                let cat = match i % 3 {
+                    0 => "alpha",
+                    1 => "beta",
+                    _ => "gamma",
+                };
+                let env = if i % 2 == 0 { "prod" } else { "dev" };
+                let note = if i % 2 == 0 {
+                    format!("seeded nebula item {i}")
+                } else {
+                    format!("seeded pulsar item {i}")
+                };
+                let rid = tx
+                    .insert(tid, make_row(i, cat, i * 10, env, &note))
+                    .unwrap();
+                seed_rids.push((i, rid));
+            }
+            let seed_ts = tx.commit().unwrap().unwrap();
+            assert!(
+                e.wait_for_index(bm_ix, seed_ts, std::time::Duration::from_secs(30)),
+                "bitmap index did not cover seed commit"
+            );
+        }
+
+        // 2. Open an explicit transaction that spills multiple runs at spill_bytes = 256.
+        let pad = "x".repeat(160);
+        let mut tx = e.begin();
+        let mut new_rids = Vec::new();
+        for i in 21..=50i64 {
+            let cat = if i % 2 == 0 { "alpha" } else { "omega" };
+            let env = if i % 3 == 0 { "prod" } else { "stage" };
+            let note = if i % 2 == 0 {
+                format!("spilled nebula {i} {pad}")
+            } else {
+                format!("spilled quasar {i} {pad}")
+            };
+            let rid = tx
+                .insert(tid, make_row(i, cat, i * 10, env, &note))
+                .unwrap();
+            new_rids.push((i, rid));
+        }
+
+        // Full update, partial-column patch, and delete on committed rows.
+        tx.update(
+            tid,
+            seed_rids[2].1, // id = 3
+            make_row(3, "omega", 999, "prod", &format!("updated nebula {pad}")),
+        )
+        .unwrap();
+        tx.update_columns(
+            tid,
+            seed_rids[3].1, // id = 4
+            &[
+                (ColumnId::new(1), Value::text("omega")),
+                (ColumnId::new(2), Value::Int64(888)),
+            ],
+        )
+        .unwrap();
+        tx.delete(tid, seed_rids[4].1).unwrap(); // id = 5
+        tx.delete(tid, seed_rids[5].1).unwrap(); // id = 6
+
+        // Update and delete earlier spilled inserts.
+        tx.update(
+            tid,
+            new_rids[0].1, // id = 21
+            make_row(21, "alpha", 215, "prod", &format!("edited nebula {pad}")),
+        )
+        .unwrap();
+        tx.delete(tid, new_rids[1].1).unwrap(); // id = 22
+
+        // Savepoint + spill + rollback over committed rows (writes WriteOp::Cancelled over spilled
+        // committed-row updates/deletes; committed rows 8..=13 MUST remain visible on all paths!).
+        let sp = tx.savepoint();
+        for &(id, rid) in &seed_rids[7..10] {
+            tx.update(
+                tid,
+                rid,
+                make_row(id, "rolled", 7777, "stage", &format!("rolled nebula {pad}")),
+            )
+            .unwrap();
+        }
+        for &(_, rid) in &seed_rids[10..13] {
+            tx.delete(tid, rid).unwrap();
+        }
+        for i in 200..210i64 {
+            tx.insert(
+                tid,
+                make_row(i, "rolled", i, "prod", &format!("rolled insert {pad}")),
+            )
+            .unwrap();
+        }
+        tx.rollback_to(sp);
+
+        // Verify spilling actually occurred iff spill_bytes == 256 (positive-proof probe).
+        let spill_files: Vec<_> = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.starts_with("txn-spill-"))
+            .collect();
+        assert_eq!(
+            !spill_files.is_empty(),
+            spill_bytes == 256,
+            "unexpected spill file state for spill_bytes={spill_bytes}: {spill_files:?}"
+        );
+
+        // Guard checks: non-overlaying fast paths MUST refuse tables with spilled writes.
+        assert!(matches!(
+            tx.scan_chunk(tid, None, 16),
+            Err(Error::Unsupported { .. })
+        ));
+        assert_eq!(
+            tx.scan_range_batch(tid, &KeyRange::all(), &[ColumnId::new(0)])
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            tx.scan_range_columns(tid, &KeyRange::all(), &[ColumnId::new(0)]),
+            Err(Error::Unsupported { .. })
+        ));
+
+        let sample_snapshot = |t: &rizzdb_txn::Txn<'_>| -> Snapshot {
+            let def = t.table_def(tid).unwrap().clone();
+            let all_cols = [ColumnId::new(0), ColumnId::new(1), ColumnId::new(2)];
+            let pk_range = KeyRange::from_values(
+                &def,
+                Bound::Included(&[Value::Int64(3)]),
+                Bound::Included(&[Value::Int64(28)]),
+            )
+            .unwrap();
+
+            let probe_ids = [1i64, 3, 4, 5, 8, 11, 21, 22, 25, 200];
+            let gets: Vec<_> = seed_rids
+                .iter()
+                .chain(&new_rids)
+                .filter(|(k, _)| probe_ids.contains(k))
+                .map(|(k, rid)| (*k, t.get(tid, *rid).unwrap()))
+                .collect();
+            let pk_gets: Vec<_> = probe_ids
+                .iter()
+                .map(|&k| (k, t.get_by_pk(tid, &[Value::Int64(k)]).unwrap()))
+                .collect();
+            let many_rids: Vec<RowId> = seed_rids
+                .iter()
+                .take(15)
+                .chain(new_rids.iter().take(10))
+                .map(|(_, rid)| *rid)
+                .collect();
+            let get_many = t.get_many(tid, &many_rids).unwrap();
+
+            let scan = t.scan(tid).unwrap();
+            let mut scan_chunks = Vec::new();
+            t.scan_chunks(tid, |chunk| {
+                scan_chunks.extend(chunk);
+                Ok(true)
+            })
+            .unwrap();
+            // Lockstep merge must preserve strict ascending RowId order.
+            assert!(
+                scan_chunks.windows(2).all(|w| w[0].0 < w[1].0),
+                "scan_chunks out of RowId order (spill_bytes={spill_bytes})"
+            );
+
+            let scan_range = t.scan_range(tid, &pk_range).unwrap();
+            let mut scan_range_chunks = Vec::new();
+            t.scan_range_chunks(tid, &pk_range, Some(7), |chunk| {
+                scan_range_chunks.extend(chunk);
+                Ok(true)
+            })
+            .unwrap();
+            let pk_min = t.pk_extreme(tid, &pk_range, false).unwrap();
+            let pk_max = t.pk_extreme(tid, &pk_range, true).unwrap();
+
+            let mut batch_stream_all = Vec::new();
+            for b in t.table_columns(tid, &all_cols, &[]).unwrap() {
+                batch_stream_all.extend(batch_to_rows(&b.unwrap()));
+            }
+            let filter = [ValueRange {
+                column: ColumnId::new(2),
+                lower: Bound::Included(Value::Int64(100)),
+                upper: Bound::Included(Value::Int64(300)),
+            }];
+            let mut batch_stream_filtered = Vec::new();
+            for b in t
+                .table_columns_filtered(tid, &all_cols, &filter, &[])
+                .unwrap()
+            {
+                batch_stream_filtered.extend(batch_to_rows(&b.unwrap()));
+            }
+
+            let bm_lookup = t.index_lookup(bm_ix, &Value::text("omega")).unwrap();
+            let bm_scan = batch_to_rows(
+                &t.index_scan(bm_ix, &Value::text("alpha"), &all_cols)
+                    .unwrap(),
+            );
+            let mut facet_counts = t.facet_counts(bm_ix).unwrap();
+            facet_counts.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+            let mut facets_by_scan = t.facets_by_scan(bm_ix).unwrap();
+            facets_by_scan.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+
+            let req = FacetRequest {
+                rows: None,
+                rows_not: None,
+                table: tid,
+                filters: vec![],
+                selections: vec![FacetSelect::new(bm_ix, 0, vec![Value::text("omega")])],
+                counts: vec![bm_ix.into()],
+            };
+            let mut facet_filtered = t
+                .facet_counts_filtered(&req)
+                .unwrap()
+                .columns
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            facet_filtered.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+            let facet_candidates = batch_to_rows(&t.facet_candidates(&req, &all_cols).unwrap());
+            let facet_candidate_ids = t.facet_candidate_ids(&req, true).unwrap();
+
+            let ord_range_key = KeyRange::all();
+            let ord_range = t.index_range(ord_ix, &ord_range_key, None).unwrap();
+            let ord_count = t.index_range_count(ord_ix, &ord_range_key).unwrap();
+            let ord_min = t.index_extreme(ord_ix, &ord_range_key, false).unwrap();
+            let ord_max = t.index_extreme(ord_ix, &ord_range_key, true).unwrap();
+
+            let mut fts_ids = t
+                .fts_search("docs_note_fts", "nebula", None, 100)
+                .unwrap()
+                .ids;
+            fts_ids.sort_unstable();
+            let prod_vals = [Value::text("prod")];
+            let jbm_ids: Vec<u64> = t
+                .json_bitmap_eval(
+                    jbm_ix,
+                    &[JsonBitmapPred::Values {
+                        path: "$.env",
+                        values: &prod_vals,
+                    }],
+                )
+                .unwrap()
+                .iter()
+                .collect();
+
+            Snapshot {
+                gets,
+                pk_gets,
+                get_many,
+                scan,
+                scan_chunks,
+                scan_range,
+                scan_range_chunks,
+                pk_min,
+                pk_max,
+                batch_stream_all,
+                batch_stream_filtered,
+                bm_lookup,
+                bm_scan,
+                facet_counts,
+                facets_by_scan,
+                facet_filtered,
+                facet_candidates,
+                facet_candidate_ids,
+                ord_range,
+                ord_count,
+                ord_min,
+                ord_max,
+                fts_ids,
+                jbm_ids,
+            }
+        };
+
+        let uncommitted = sample_snapshot(&tx);
+        // Estimate must not claim 0 when uncommitted rows match!
+        let est_req = FacetRequest {
+            rows: None,
+            rows_not: None,
+            table: tid,
+            filters: vec![],
+            selections: vec![FacetSelect::new(bm_ix, 0, vec![Value::text("omega")])],
+            counts: vec![],
+        };
+        if let Some(est) = tx.facet_candidates_estimate(&est_req) {
+            assert!(
+                est.rows > 0,
+                "facet_candidates_estimate must include spilled writes (spill_bytes={spill_bytes})"
+            );
+        }
+
+        let commit_ts = tx.commit().unwrap().unwrap();
+        assert!(
+            e.wait_for_index(bm_ix, commit_ts, std::time::Duration::from_secs(30)),
+            "bitmap index did not cover spilled commit"
+        );
+        let ro = e.begin_read_only();
+        let committed = sample_snapshot(&ro);
+        drop(ro);
+        (uncommitted, committed)
+    }
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let (base_uncomm, base_comm) = run_once(storage, 4 * 1024 * 1024);
+        let (spill_uncomm, spill_comm) = run_once(storage, 256);
+        assert_eq!(
+            base_uncomm, spill_uncomm,
+            "uncommitted spilled overlay diverged on {storage:?}"
+        );
+        assert_eq!(
+            base_comm, spill_comm,
+            "post-commit state diverged on {storage:?}"
+        );
+    }
+}
