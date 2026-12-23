@@ -145,6 +145,13 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Work
 
+- **Reference-first design ([Reference implementations](references.md)):** before designing any
+  architectural change, rewrite, new subsystem, or non-trivial implementation, inspect the relevant
+  open-source reference projects in `refs/` (fetched via `./scripts/fetch-refs.py`) to study proven
+  designs, data structures, invariants, and failure modes instead of reinventing the wheel. If no
+  existing repository in [`docs/references.md`](references.md) covers the problem domain well,
+  identify and propose adding a strong open-source reference project first. Study — do not copy
+  code; verify every cited file against `refs/` and note adapted patterns in the issue spec or ADR.
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests ([Testing & Verification Guide](testing.md)):** new behaviour has a test; a defect's fix has a test in

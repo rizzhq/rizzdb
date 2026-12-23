@@ -58,6 +58,11 @@
     reviews (`docs/reviews/` or `docs/archive/reviews/`) when writing a new one unless explicitly
     asked; put any reproducer scripts (`*.py`/`*.sql`, no `*.sh`) and evidence in
     `docs/reviews/YYYY-MM-DD-<reviewer>/`.
+  - **Reference-first design:** Before designing any architectural change, rewrite, new subsystem,
+    or non-trivial implementation, inspect relevant reference projects in `refs/`
+    ([docs/references.md](docs/references.md), `./scripts/fetch-refs.py`) for proven designs,
+    invariants, and failure modes (study, don't copy; if the domain lacks a strong clone, propose
+    adding one first; verify all `refs/` citations in the spec/ADR).
   - Performance questions: test the same query/data on a reference DB first ([docs/references.md](docs/references.md),
     `./scripts/fetch-refs.py`); measure on a dedicated bench host, never the production demo.
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
