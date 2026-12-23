@@ -712,7 +712,9 @@ class WorkflowAndRunIdTests(unittest.TestCase):
             sleep=fc.sleep,
         )
         self.assertEqual(code_once, 4)
-        self.assertIn("still running (1 job(s) active)", "\n".join(lines_once))
+        joined_once = "\n".join(lines_once)
+        self.assertIn("still running (1 job(s) active)", joined_once)
+        self.assertIn("resume: scripts/watch-ci.py --run-id 901", joined_once)
 
         code, lines = mod.watch_single_run(
             fetch_run=lambda: running,
@@ -727,6 +729,32 @@ class WorkflowAndRunIdTests(unittest.TestCase):
         self.assertIn("[FAIL] differentials: failure", joined)
         self.assertIn("assertion failed in diff", joined)
 
+    def test_watch_single_run_timeout_prints_resume_command(self) -> None:
+        fc = FakeClock()
+        running = make_run(
+            902,
+            "Nightly",
+            event="workflow_dispatch",
+            status="in_progress",
+            conclusion="",
+            head_sha="c" * 40,
+        )
+        jobs = [{"name": "full", "status": "in_progress", "conclusion": "", "steps": []}]
+        code, lines = mod.watch_single_run(
+            fetch_run=lambda: running,
+            run_jobs_fn=lambda _rid: jobs,
+            log_fn=lambda _rid, _n: [],
+            target_label="nightly.yml",
+            interval=10.0,
+            timeout=25.0,
+            clock=fc.clock,
+            sleep=fc.sleep,
+        )
+        self.assertEqual(code, 2)
+        joined = "\n".join(lines)
+        self.assertIn("timed out after 25s watching nightly.yml", joined)
+        self.assertIn("resume: scripts/watch-ci.py --run-id 902", joined)
+
     def test_parser_accepts_workflow_and_run_id_mutually_exclusively(self) -> None:
         p = mod.build_parser()
         args = p.parse_args(["--workflow", "nightly.yml", "--branch", "main", "--once"])
@@ -739,8 +767,14 @@ class WorkflowAndRunIdTests(unittest.TestCase):
         self.assertEqual(args2.run_id, 50459217041)
         self.assertIsNone(args2.workflow)
 
+        args3 = p.parse_args(["--nightly-run", "50459217042"])
+        self.assertEqual(args3.run_id, 50459217042)
+        self.assertIsNone(args3.workflow)
+
         with self.assertRaises(SystemExit):
             p.parse_args(["--workflow", "nightly.yml", "--run-id", "123"])
+        with self.assertRaises(SystemExit):
+            p.parse_args(["--workflow", "nightly.yml", "--nightly-run", "123"])
 
     def test_check_nightly_skips_exit_5_when_head_has_active_nightly(self) -> None:
         failed_old = make_run(
@@ -775,8 +809,10 @@ class WorkflowAndRunIdTests(unittest.TestCase):
 
         code_active, lines_active = mod.check_nightly(FakeGh(active_new), 20, "bbbbbbb2222")
         self.assertEqual(code_active, 0)
-        self.assertIn("NOTE", "\n".join(lines_active))
-        self.assertIn("501", "\n".join(lines_active))
+        joined_active = "\n".join(lines_active)
+        self.assertIn("NOTE", joined_active)
+        self.assertIn("501", joined_active)
+        self.assertIn("watch: scripts/watch-ci.py --run-id 501", joined_active)
 
         code_none, lines_none = mod.check_nightly(FakeGh(None), 20, "bbbbbbb2222")
         self.assertEqual(code_none, 5)

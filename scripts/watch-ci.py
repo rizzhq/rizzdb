@@ -859,12 +859,15 @@ def watch_single_run(
                 lines.append(
                     f"watch-ci: run {run.database_id} still running ({running} job(s) active)"
                 )
+                lines.append(f"  resume: scripts/watch-ci.py --run-id {run.database_id}")
                 return 4, lines
 
         elapsed = clock() - start
         if elapsed >= timeout:
             lines = (header(run) + format_jobs_table(run_jobs_fn(run.database_id))) if run else []
             lines.append(f"watch-ci: timed out after {int(elapsed)}s watching {target_label}")
+            if run is not None:
+                lines.append(f"  resume: scripts/watch-ci.py --run-id {run.database_id}")
             return 2, lines
 
         remaining = timeout - elapsed
@@ -878,7 +881,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
             "Wait for push-triggered GitHub Actions workflows (including Deploy demo) for a commit, "
-            "or watch a specific workflow (`--workflow`) or run (`--run-id`)."
+            "or watch a specific workflow (`--workflow`) or run (`--run-id` / `--nightly-run`)."
         )
     )
     p.add_argument(
@@ -895,9 +898,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     target.add_argument(
         "--run-id",
+        "--nightly-run",
+        dest="run_id",
         type=int,
         default=None,
-        help="Watch a specific GitHub Actions run ID with per-job status.",
+        help="Watch a specific GitHub Actions run ID (e.g. a nightly.yml run) with per-job status.",
     )
     p.add_argument(
         "--branch",
@@ -1055,6 +1060,7 @@ def check_nightly(gh: GhCli, max_log_lines: int, sha: str | None = None) -> tupl
                 f"watch-ci: NOTE {where} failed, but newer {NIGHTLY_WORKFLOW} "
                 f"(id={active.database_id}, {sha[:7]}) is {active.status}: {active.url}"
             )
+            lines.append(f"  watch: scripts/watch-ci.py --run-id {active.database_id}")
             return 0, lines
     lines += ["", f"NIGHTLY FAILED: {where}", *failed]
     tail = gh.failed_log_tail(run.database_id, max_log_lines)
