@@ -3,7 +3,7 @@ id: ADR-0088
 title: "Unified MemoryManager for engine, query, txn-spill, and recovery budgets"
 status: accepted
 created: 2026-12-17
-issues: [ISS-yerh, ISS-gb38]
+issues: [ISS-yerh, ISS-gb38, ISS-6tzv]
 ---
 
 # ADR-0088 — Unified MemoryManager for engine, query, txn-spill, and recovery budgets
@@ -82,3 +82,23 @@ Replaced cross-class cache/write-buffer shrinking with fixed per-component share
   trigger), and eager `ConflictTable` pruning plus L0 compaction pressure (`ResidentMeta`).
 - `MemorySnapshot` and Prometheus/JSON metrics expose each class's fixed `share` alongside live
   `used` and `peak`.
+
+### 2026-12-23, ISS-6tzv
+
+Hardened `MemoryManager` accounting against concurrent drift and global over-commitment:
+
+- **Signed `AtomicI64` counters:** `used[COUNT]`, `total_used`, and `MemorySlot::current` are
+  stored as signed `AtomicI64` and clamped to `>= 0` only on read. `sub_bytes` uses unconditional
+  `fetch_sub` (never `saturating_sub`), eliminating lost subtractions when concurrent
+  `MemorySlot::set` / `add` / `sub` calls interleave.
+- **100% partition across all 7 classes:** `MemoryShares::from_budget(total)` partitions
+  `total_budget` cleanly across all seven classes so their sum never exceeds `total_budget`:
+  `Cache = 37.5%` (`6/16`), `WriteBuffer = 18.75%` (`3/16`), `IndexDelta = 12.5%` (`2/16`),
+  `Query = 12.5%` (`2/16`), `ResidentMeta = 6.25%` (`1/16`), `TxnSpill = 6.25%` (`1/16`), and
+  `MaintenanceRecovery = 6.25%` (`1/16`).
+- **Hard global cap in `try_claim_bounded`:** bounded reservations enforce both the class share
+  (`used(class) + bytes <= share(class)`) and the engine-wide ceiling
+  (`total_used + bytes <= total_budget`) atomically, rolling back on contention or cap breach.
+- **Blob & overlay metering:** `VfsBlobReader` (`read_blob_metered`) meters out-of-row blob decode
+  buffers (and honors simulated OOM via `fail_allocations`), and `ReadOnlyOverlayVfs` meters
+  copy-on-write overlay file buffers via a `MemorySlot`.

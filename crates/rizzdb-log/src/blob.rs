@@ -469,6 +469,23 @@ pub fn validate_blob_file_unreferenced(vfs: &dyn Vfs, id: FileId) -> Result<(Fil
 /// `Error::CheckpointCorrupted` or VFS I/O errors on framing, bounds, checksum, or UTF-8/JSON
 /// failure.
 pub fn read_blob(vfs: &dyn Vfs, kind: BlobKind, bref: BlobRef) -> Result<Value> {
+    read_blob_metered(vfs, kind, bref, None)
+}
+
+/// Reads, CRC-verifies, and decodes one out-of-row blob referenced by `(kind, bref)` from `vfs`,
+/// metering the decode buffer against `memory` when provided (`ADR-0088`).
+///
+/// # Errors
+///
+/// `Error::MemoryBudgetExceeded` when `memory` is in simulated OOM (`fail_allocations`), or
+/// `Error::CheckpointCorrupted` / VFS I/O errors on framing, bounds, checksum, or UTF-8/JSON
+/// failure.
+pub fn read_blob_metered(
+    vfs: &dyn Vfs,
+    kind: BlobKind,
+    bref: BlobRef,
+    memory: Option<&Arc<rizzdb_core::MemoryManager>>,
+) -> Result<Value> {
     let id = FileId(bref.file_id);
     let name = file_name(id, FileKind::Blob);
     if (bref.len as usize) > MAX_VALUE_BYTES {
@@ -530,6 +547,19 @@ pub fn read_blob(vfs: &dyn Vfs, kind: BlobKind, bref: BlobRef) -> Result<Value> 
             "blob record exceeds file bounds",
         ));
     }
+
+    let _mem_guard = if let Some(mem) = memory {
+        let need = u64::from(bref.len);
+        if need > 0 && mem.fail_allocations() {
+            return Err(Error::MemoryBudgetExceeded {
+                used: usize::try_from(mem.total_used().saturating_add(need)).unwrap_or(usize::MAX),
+                budget: usize::try_from(mem.total_budget()).unwrap_or(usize::MAX),
+            });
+        }
+        Some(mem.reserve_tracked(rizzdb_core::MemoryClass::Query, need))
+    } else {
+        None
+    };
 
     let mut out = Vec::with_capacity(bref.len as usize);
     let mut pos = hdr_end;
@@ -595,23 +625,34 @@ pub fn read_blob(vfs: &dyn Vfs, kind: BlobKind, bref: BlobRef) -> Result<Value> 
     }
 }
 
-/// [`BlobReader`] backed directly by a [`Vfs`] (`ADR-0089`).
+/// [`BlobReader`] backed directly by a [`Vfs`] (`ADR-0089`), optionally metered by a
+/// [`rizzdb_core::MemoryManager`] (`ADR-0088`).
 #[derive(Clone)]
 pub struct VfsBlobReader {
     vfs: Arc<dyn Vfs>,
+    memory: Option<Arc<rizzdb_core::MemoryManager>>,
 }
 
 impl VfsBlobReader {
-    /// Creates a blob reader over `vfs`.
+    /// Creates an unmetered blob reader over `vfs`.
     #[must_use]
     pub fn new(vfs: Arc<dyn Vfs>) -> Self {
-        Self { vfs }
+        Self { vfs, memory: None }
+    }
+
+    /// Creates a blob reader over `vfs` that meters decode buffers through `memory`.
+    #[must_use]
+    pub fn with_memory(vfs: Arc<dyn Vfs>, memory: Arc<rizzdb_core::MemoryManager>) -> Self {
+        Self {
+            vfs,
+            memory: Some(memory),
+        }
     }
 }
 
 impl BlobReader for VfsBlobReader {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
-        read_blob(self.vfs.as_ref(), kind, bref)
+        read_blob_metered(self.vfs.as_ref(), kind, bref, self.memory.as_ref())
     }
 }
 
@@ -663,5 +704,34 @@ mod tests {
             matches!(err, Error::CheckpointCorrupted { .. }),
             "expected CheckpointCorrupted, got {err:?}"
         );
+    }
+
+    #[test]
+    fn blob_reader_with_memory_meters_and_enforces_budget() {
+        let vfs = Arc::new(SimVfs::new(8902));
+        let id = FileId(43);
+        let mut w = BlobFileWriter::create(vfs.as_ref(), id).unwrap();
+        let payload = "m".repeat(4096);
+        let bref = w.append_blob(BlobKind::Text, payload.as_bytes()).unwrap();
+        let _ = w.finish().unwrap();
+        vfs.sync_dir().unwrap();
+
+        let mem = rizzdb_core::MemoryManager::new(64 * 1024);
+        let reader = VfsBlobReader::with_memory(vfs.clone(), Arc::clone(&mem));
+        assert_eq!(
+            reader.read_blob(BlobKind::Text, bref).unwrap(),
+            Value::text(&payload)
+        );
+        // Guard released on return, peak recorded during decode.
+        assert_eq!(mem.used(rizzdb_core::MemoryClass::Query), 0);
+        assert!(mem.snapshot().peak(rizzdb_core::MemoryClass::Query) >= 4096);
+
+        // Simulated OOM rejects blob read.
+        mem.set_fail_allocations(true);
+        assert!(matches!(
+            reader.read_blob(BlobKind::Text, bref),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        mem.set_fail_allocations(false);
     }
 }

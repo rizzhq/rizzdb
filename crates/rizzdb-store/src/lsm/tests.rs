@@ -1513,14 +1513,14 @@ fn the_lost_run_scenario() {
 #[test]
 fn the_configuration_derives_its_sizes() {
     let c = LsmConfig::standard();
-    assert_eq!(c.write_buffer_bytes(), 64 << 20);
-    assert_eq!(c.memtable_bytes(), 16 << 20);
-    assert_eq!(c.cache_bytes(), 128 << 20);
+    assert_eq!(c.write_buffer_bytes(), 48 << 20);
+    assert_eq!(c.memtable_bytes(), 12 << 20);
+    assert_eq!(c.cache_bytes(), 96 << 20);
     let small = LsmConfig {
         memory_budget: 64 << 20,
         ..LsmConfig::standard()
     };
-    assert_eq!(small.memtable_bytes(), 4 << 20);
+    assert_eq!(small.memtable_bytes(), 3 << 20);
     // `RIZZDB_LSM_TINY=1` makes `default()` tiny (exit criterion 10's CI job).
     assert_eq!(
         LsmConfig::default(),

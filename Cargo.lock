@@ -573,6 +573,7 @@ dependencies = [
 name = "rizzdb-core"
 version = "0.1.0"
 dependencies = [
+ "loom",
  "proptest",
  "rand 0.10.3",
  "rand_chacha 0.10.0",

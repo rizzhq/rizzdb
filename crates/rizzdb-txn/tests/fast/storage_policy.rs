@@ -856,8 +856,8 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         pressured
     );
     let mem = e.metrics().memory;
-    assert_eq!(mem.share(rizzdb_core::MemoryClass::Cache), 256 << 10);
-    assert_eq!(mem.share(rizzdb_core::MemoryClass::WriteBuffer), 128 << 10);
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::Cache), 192 << 10);
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::WriteBuffer), 96 << 10);
     assert_eq!(mem.share(rizzdb_core::MemoryClass::IndexDelta), 64 << 10);
     assert_eq!(mem.share(rizzdb_core::MemoryClass::Query), 64 << 10);
     assert!(
@@ -1113,7 +1113,7 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         tx.commit().unwrap();
     }
 
-    assert_eq!(e.lsm_stats().effective_write_buffer_bytes, 32 << 10);
+    assert_eq!(e.lsm_stats().effective_write_buffer_bytes, 24 << 10);
     hold.store(false, Ordering::Release);
 
     // Writing to `t2` while `t1 + t2` exceeds `effective_write_buffer_bytes` must wake `t1` and

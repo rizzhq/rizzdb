@@ -265,21 +265,20 @@ impl LsmConfig {
         Ok(())
     }
 
-    /// The write buffer: every memtable of every LSM table, active and frozen.
+    /// The write buffer: every memtable of every LSM table, active and frozen (`ADR-0088`).
     pub fn write_buffer_bytes(&self) -> u64 {
-        self.memory_budget / 4
+        rizzdb_core::MemoryShares::from_budget(self.memory_budget).write_buffer
     }
 
     /// Fixed share of `memory_budget` reserved for active and frozen derived index deltas
-    /// (bitmap, JSON bitmap, and full-text; `1/8` of `memory_budget`; `ADR-0088`).
+    /// (bitmap, JSON bitmap, and full-text; `ADR-0088`).
     pub fn index_delta_bytes(&self) -> u64 {
-        self.memory_budget / 8
+        rizzdb_core::MemoryShares::from_budget(self.memory_budget).index_delta
     }
 
-    /// Fixed share of `memory_budget` reserved for the SQL query pool (`1/8` of `memory_budget`;
-    /// `ADR-0088`).
+    /// Fixed share of `memory_budget` reserved for the SQL query pool (`ADR-0088`).
     pub fn query_pool_bytes(&self) -> u64 {
-        self.memory_budget / 8
+        rizzdb_core::MemoryShares::from_budget(self.memory_budget).query
     }
 
     /// Default fixed [`rizzdb_core::MemoryShares`] derived from this configuration (`ADR-0088`).
@@ -335,13 +334,13 @@ impl LsmConfig {
         true
     }
 
-    /// Total cache share of `memory_budget` (half the budget, split between `BlockCache` and
+    /// Total cache share of `memory_budget` (`ADR-0088`, split between `BlockCache` and
     /// the shared engine-wide primary-key `RowCache`; `0` when the block cache is disabled).
     pub fn cache_bytes(&self) -> u64 {
         if !self.block_cache_enabled() {
             return 0;
         }
-        self.memory_budget / 2
+        rizzdb_core::MemoryShares::from_budget(self.memory_budget).cache
     }
 
     /// Engine-wide primary-key row cache capacity carved out of [`Self::cache_bytes`], capped at

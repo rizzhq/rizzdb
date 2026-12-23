@@ -908,8 +908,8 @@ fn a_failed_checkpoint_leaves_an_entry_less_tables_runs_uninstalled() {
 #[test]
 fn a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables() {
     let mut cfg = config(1 << 20);
-    // Write buffer 128 KiB, budget rule above 64 KiB (a fresh memtable's heap is ~25 KiB).
-    cfg.lsm.memory_budget = 512 << 10;
+    // Write buffer 144 KiB (3/16 of 768 KiB), budget rule above 72 KiB (fresh memtable ~25 KiB).
+    cfg.lsm.memory_budget = 768 << 10;
     let e = Engine::create(Arc::new(SimVfs::new(21)), cfg).unwrap();
     let (a, _) = e.create_table(table("a")).unwrap();
     let (b, _) = e.create_table(table("b")).unwrap();
@@ -1596,17 +1596,17 @@ fn slowdown_paces_before_stall_and_wakes_early_on_progress() {
         assert_eq!((stats.slowdowns - before, stats.stalls), (1, 0));
     }
     {
-        // `memory_budget = 512 KiB` => `effective_write_buffer_bytes = 128 KiB`, `3/4 = 96 KiB`.
+        // `memory_budget = 768 KiB` => `effective_write_buffer_bytes = 144 KiB`, `3/4 = 108 KiB`.
         let mut cfg = config(256 << 10);
-        cfg.lsm.memory_budget = 512 << 10;
+        cfg.lsm.memory_budget = 768 << 10;
         let e = Engine::create(Arc::new(SimVfs::new(52)), cfg).unwrap();
         let (t, _) = e.create_table(table("t")).unwrap();
         let mut k = 0;
-        while e.lsm_status(t).unwrap().active_bytes <= 98 << 10 {
+        while e.lsm_status(t).unwrap().active_bytes <= 110 << 10 {
             insert(&e, t, k..k + 10);
             k += 10;
         }
-        assert!(e.lsm_status(t).unwrap().active_bytes < 124 << 10);
+        assert!(e.lsm_status(t).unwrap().active_bytes < 140 << 10);
         let before = e.lsm_stats().slowdowns;
         insert(&e, t, k..k + 1);
         let stats = e.lsm_stats();

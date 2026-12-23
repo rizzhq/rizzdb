@@ -1085,8 +1085,52 @@ impl VfsReadFile for StdFile {
     }
 }
 
+struct OverlayBuf {
+    data: Vec<u8>,
+    slot: Option<Arc<rizzdb_core::MemorySlot>>,
+}
+
+impl OverlayBuf {
+    fn new(data: Vec<u8>, slot: Option<Arc<rizzdb_core::MemorySlot>>) -> Self {
+        if let Some(s) = &slot {
+            s.add(data.len() as u64);
+        }
+        Self { data, slot }
+    }
+
+    fn write_at(&mut self, at: usize, bytes: &[u8]) -> Result<usize> {
+        let end = at
+            .checked_add(bytes.len())
+            .ok_or_else(|| io_error("append", "overlay", "file offset overflow"))?;
+        if end > self.data.len() {
+            let grow = (end - self.data.len()) as u64;
+            self.data.resize(end, 0);
+            if let Some(s) = &self.slot {
+                s.add(grow);
+            }
+        }
+        self.data[at..end].copy_from_slice(bytes);
+        Ok(end)
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        if let Some(s) = &self.slot {
+            s.add(bytes.len() as u64);
+        }
+    }
+}
+
+impl Drop for OverlayBuf {
+    fn drop(&mut self) {
+        if let Some(s) = &self.slot {
+            s.sub(self.data.len() as u64);
+        }
+    }
+}
+
 enum OverlayEntry {
-    File(Arc<Mutex<Vec<u8>>>),
+    File(Arc<Mutex<OverlayBuf>>),
     Deleted,
 }
 
@@ -1100,6 +1144,7 @@ pub struct ReadOnlyOverlayVfs {
     base: Arc<dyn Vfs>,
     entries: Mutex<BTreeMap<String, OverlayEntry>>,
     locked: Arc<AtomicBool>,
+    slot: Option<Arc<rizzdb_core::MemorySlot>>,
 }
 
 impl ReadOnlyOverlayVfs {
@@ -1110,6 +1155,23 @@ impl ReadOnlyOverlayVfs {
             // lock: leaf (ReadOnlyOverlayVfs overlay table)
             entries: Mutex::new(BTreeMap::new()),
             locked: Arc::new(AtomicBool::new(false)),
+            slot: None,
+        }
+    }
+
+    /// Wraps `base` in a copy-on-write overlay whose in-memory buffers are metered in `memory`
+    /// under `class` (`ADR-0088`).
+    pub fn with_memory(
+        base: Arc<dyn Vfs>,
+        memory: &Arc<rizzdb_core::MemoryManager>,
+        class: rizzdb_core::MemoryClass,
+    ) -> Self {
+        Self {
+            base,
+            // lock: leaf (ReadOnlyOverlayVfs overlay table)
+            entries: Mutex::new(BTreeMap::new()),
+            locked: Arc::new(AtomicBool::new(false)),
+            slot: Some(Arc::new(memory.slot(class))),
         }
     }
 
@@ -1117,6 +1179,11 @@ impl ReadOnlyOverlayVfs {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn new_buf(&self, data: Vec<u8>) -> Arc<Mutex<OverlayBuf>> {
+        // lock: leaf (ReadOnlyOverlayVfs file buffer)
+        Arc::new(Mutex::new(OverlayBuf::new(data, self.slot.clone())))
     }
 }
 
@@ -1131,7 +1198,7 @@ impl Drop for OverlayLock {
 }
 
 struct OverlayFile {
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<OverlayBuf>>,
     at: Option<usize>,
 }
 
@@ -1160,7 +1227,7 @@ impl VfsFile for OverlayFile {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(buf.len() as u64)
+        Ok(buf.data.len() as u64)
     }
 
     fn read_all(&self) -> Result<Vec<u8>> {
@@ -1168,7 +1235,7 @@ impl VfsFile for OverlayFile {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(buf.clone())
+        Ok(buf.data.clone())
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -1176,7 +1243,7 @@ impl VfsFile for OverlayFile {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(read_slice(&buf, offset, len))
+        Ok(read_slice(&buf.data, offset, len))
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
@@ -1185,16 +1252,9 @@ impl VfsFile for OverlayFile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(at) = self.at.as_mut() {
-            let end = (*at)
-                .checked_add(data.len())
-                .ok_or_else(|| io_error("append", "overlay", "file offset overflow"))?;
-            if end > buf.len() {
-                buf.resize(end, 0);
-            }
-            buf[*at..end].copy_from_slice(data);
-            *at = end;
+            *at = buf.write_at(*at, data)?;
         } else {
-            buf.extend_from_slice(data);
+            buf.extend(data);
         }
         Ok(())
     }
@@ -1213,7 +1273,7 @@ impl VfsFile for OverlayFile {
 }
 
 struct OverlayReadFile {
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<OverlayBuf>>,
 }
 
 impl VfsReadFile for OverlayReadFile {
@@ -1222,7 +1282,7 @@ impl VfsReadFile for OverlayReadFile {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(buf.len() as u64)
+        Ok(buf.data.len() as u64)
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -1230,7 +1290,7 @@ impl VfsReadFile for OverlayReadFile {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(read_slice(&buf, offset, len))
+        Ok(read_slice(&buf.data, offset, len))
     }
 }
 
@@ -1245,8 +1305,7 @@ impl Vfs for ReadOnlyOverlayVfs {
         if exists {
             return Err(io_error("create", name, "file already exists"));
         }
-        // lock: leaf (ReadOnlyOverlayVfs file buffer)
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = self.new_buf(Vec::new());
         entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
         Ok(Box::new(OverlayFile { buf, at: None }))
     }
@@ -1263,8 +1322,7 @@ impl Vfs for ReadOnlyOverlayVfs {
         }
         let alloc_len = usize::try_from(len)
             .map_err(|_| io_error("preallocate", name, "preallocation size overflows usize"))?;
-        // lock: leaf (ReadOnlyOverlayVfs file buffer)
-        let buf = Arc::new(Mutex::new(vec![0u8; alloc_len]));
+        let buf = self.new_buf(vec![0u8; alloc_len]);
         entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
         Ok(Box::new(OverlayFile { buf, at: Some(0) }))
     }
@@ -1279,8 +1337,7 @@ impl Vfs for ReadOnlyOverlayVfs {
             Some(OverlayEntry::Deleted) => Err(io_error("open", name, "not found")),
             None => {
                 let data = self.base.open_read(name)?.read_all()?;
-                // lock: leaf (ReadOnlyOverlayVfs file buffer)
-                let buf = Arc::new(Mutex::new(data));
+                let buf = self.new_buf(data);
                 entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
                 Ok(Box::new(OverlayFile { buf, at: None }))
             }
@@ -1328,8 +1385,7 @@ impl Vfs for ReadOnlyOverlayVfs {
             Some(OverlayEntry::Deleted) => return Err(io_error("rename", from, "not found")),
             None => {
                 let data = self.base.open_read(from)?.read_all()?;
-                // lock: leaf (ReadOnlyOverlayVfs file buffer)
-                Arc::new(Mutex::new(data))
+                self.new_buf(data)
             }
         };
         if from == to {
@@ -1892,5 +1948,47 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_overlay_vfs_meters_buffers_and_releases_on_drop() {
+        let base: Arc<dyn Vfs> = Arc::new(crate::sim::SimVfs::new(4501));
+        {
+            let mut f = base.create("a.dat").unwrap();
+            f.append(&[7u8; 100]).unwrap();
+            f.sync().unwrap();
+        }
+        let mem = rizzdb_core::MemoryManager::new(1 << 20);
+        {
+            let overlay = ReadOnlyOverlayVfs::with_memory(
+                Arc::clone(&base),
+                &mem,
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            );
+            // Unmodified read does not copy into overlay.
+            assert_eq!(overlay.open_read("a.dat").unwrap().len().unwrap(), 100);
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 0);
+
+            // CoW open + append meters both initial copy and appended bytes.
+            let mut f = overlay.open("a.dat").unwrap();
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 100);
+            f.append(&[9u8; 50]).unwrap();
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 150);
+
+            // Preallocated file meters full length.
+            let mut p = overlay.create_preallocated("p.wal", 200).unwrap();
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 350);
+            p.append(&[1u8; 20]).unwrap();
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 350);
+
+            // Removing an open file keeps it metered until handle drops.
+            overlay.remove("a.dat").unwrap();
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 350);
+            drop(f);
+            assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 200);
+            drop(p);
+        }
+        assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 0);
+        assert_eq!(mem.total_used(), 0);
     }
 }

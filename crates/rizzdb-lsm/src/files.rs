@@ -77,7 +77,31 @@ impl std::fmt::Debug for RunFiles {
 impl RunFiles {
     /// A cache over `vfs` keeping at most `capacity` (at least 1) run files open.
     pub fn new(vfs: Arc<dyn Vfs>, capacity: usize) -> Self {
-        let blob_reader: Arc<dyn BlobReader> = Arc::new(VfsBlobReader::new(Arc::clone(&vfs)));
+        Self::with_blob_reader(
+            Arc::clone(&vfs),
+            capacity,
+            Arc::new(VfsBlobReader::new(vfs)),
+        )
+    }
+
+    /// A cache over `vfs` whose out-of-row [`BlobReader`] meters decode buffers through `memory`.
+    pub fn with_memory(
+        vfs: Arc<dyn Vfs>,
+        capacity: usize,
+        memory: Arc<rizzdb_core::MemoryManager>,
+    ) -> Self {
+        Self::with_blob_reader(
+            Arc::clone(&vfs),
+            capacity,
+            Arc::new(VfsBlobReader::with_memory(vfs, memory)),
+        )
+    }
+
+    fn with_blob_reader(
+        vfs: Arc<dyn Vfs>,
+        capacity: usize,
+        blob_reader: Arc<dyn BlobReader>,
+    ) -> Self {
         Self {
             vfs,
             blob_reader,
