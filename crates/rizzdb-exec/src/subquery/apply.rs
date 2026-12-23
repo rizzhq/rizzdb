@@ -107,7 +107,7 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     Some(Apply {
-        input: Box::new(Statement::Plan(Box::new(select::plan(&base, &columns)?))),
+        input: Box::new(plan(&base, &columns)?),
         subs,
     })
 }

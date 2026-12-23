@@ -98,6 +98,11 @@ pub trait CatalogLookup {
             Err(e) => Err(e),
         }
     }
+    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
+    /// `(schema, bare_name)` pair if it names a live sequence.
+    fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced

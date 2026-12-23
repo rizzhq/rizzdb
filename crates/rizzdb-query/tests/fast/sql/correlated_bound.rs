@@ -344,3 +344,48 @@ fn a_joined_table_function_reads_the_outer_row() {
         ]
     );
 }
+
+#[test]
+fn nested_in_subquery_with_uncorrelated_in_and_correlated_scalar_agg() {
+    let e = engine();
+    for sql in [
+        "CREATE TABLE q20_nation (n_nationkey INT PRIMARY KEY, n_name TEXT)",
+        "CREATE TABLE q20_supplier (s_suppkey INT PRIMARY KEY, s_name TEXT, s_nationkey INT)",
+        "CREATE TABLE q20_part (p_partkey INT PRIMARY KEY, p_name TEXT)",
+        "CREATE TABLE q20_partsupp (ps_partkey INT, ps_suppkey INT, ps_availqty INT, PRIMARY KEY (ps_partkey, ps_suppkey))",
+        "CREATE TABLE q20_lineitem (l_id INT PRIMARY KEY, l_partkey INT, l_suppkey INT, l_quantity INT)",
+        "INSERT INTO q20_nation VALUES (1, 'USA'), (2, 'JAPAN')",
+        "INSERT INTO q20_supplier VALUES (1, 'Sup#1', 1), (2, 'Sup#2', 2), (3, 'Sup#3', 1)",
+        "INSERT INTO q20_part VALUES (10, 'green widget'), (20, 'blue widget')",
+        "INSERT INTO q20_partsupp VALUES (10, 1, 50), (10, 2, 40), (10, 3, 5), (20, 3, 99)",
+        "INSERT INTO q20_lineitem VALUES (1, 10, 1, 40), (2, 10, 2, 30), (3, 10, 3, 20)",
+    ] {
+        execute_sql(&e, sql).expect("setup ok");
+    }
+    let rows = query_rows(
+        &e,
+        "SELECT s.s_name, n.n_name \
+         FROM q20_supplier s \
+         INNER JOIN q20_nation n ON s.s_nationkey = n.n_nationkey \
+         WHERE s.s_suppkey IN ( \
+             SELECT ps.ps_suppkey \
+             FROM q20_partsupp ps \
+             WHERE ps.ps_partkey IN ( \
+                 SELECT p.p_partkey FROM q20_part p WHERE p.p_name LIKE 'green%' \
+             ) \
+             AND ps.ps_availqty > ( \
+                 SELECT 0.5 * SUM(l.l_quantity) \
+                 FROM q20_lineitem l \
+                 WHERE l.l_partkey = ps.ps_partkey AND l.l_suppkey = ps.ps_suppkey \
+             ) \
+         ) \
+         ORDER BY s.s_name",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::text("Sup#1"), Value::text("USA")],
+            vec![Value::text("Sup#2"), Value::text("JAPAN")],
+        ]
+    );
+}

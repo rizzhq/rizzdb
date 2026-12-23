@@ -4947,3 +4947,203 @@ fn pgwire_large_dml_exceeds_16mib_under_statement_savepoints() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_transactional_gucs_view_qualification_and_copy_public() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. SET LOCAL outside a transaction block emits 25P01 notice and is a no-op.
+    assert!(
+        c.query("SET application_name = 'session_base'")
+            .errors
+            .is_empty()
+    );
+    let outside = c.query("SET LOCAL application_name = 'ignored'");
+    assert!(outside.errors.is_empty(), "{outside:?}");
+    assert_eq!(outside.notices.len(), 1, "{outside:?}");
+    assert_eq!(outside.notices[0].0, "25P01");
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("session_base".to_owned())]]
+    );
+
+    // 2. SET -> SET LOCAL -> COMMIT restores the SET value and syncs ParameterStatus.
+    assert!(c.query("BEGIN").errors.is_empty());
+    assert!(
+        c.query("SET application_name = 'txn_set'")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("SET LOCAL application_name = 'txn_local'")
+            .errors
+            .is_empty()
+    );
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("txn_local".to_owned())]]
+    );
+    let committed = c.query("COMMIT");
+    assert!(committed.errors.is_empty(), "{committed:?}");
+    assert!(
+        committed
+            .param_statuses
+            .contains(&("application_name".to_owned(), "txn_set".to_owned())),
+        "expected ParameterStatus sync on COMMIT: {:?}",
+        committed.param_statuses
+    );
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("txn_set".to_owned())]]
+    );
+
+    // 3. Savepoint ROLLBACK TO SAVEPOINT and RELEASE SAVEPOINT merge rules + error abort.
+    assert!(c.query("BEGIN").errors.is_empty());
+    assert!(c.query("SET application_name = 'outer1'").errors.is_empty());
+    assert!(c.query("SAVEPOINT sp1").errors.is_empty());
+    assert!(
+        c.query("SET application_name = 'sp1_set'")
+            .errors
+            .is_empty()
+    );
+    let rb_sp = c.query("ROLLBACK TO SAVEPOINT sp1");
+    assert!(rb_sp.errors.is_empty(), "{rb_sp:?}");
+    assert!(
+        rb_sp
+            .param_statuses
+            .contains(&("application_name".to_owned(), "outer1".to_owned())),
+        "{:?}",
+        rb_sp.param_statuses
+    );
+    assert!(
+        c.query("SET LOCAL application_name = 'sp1_local'")
+            .errors
+            .is_empty()
+    );
+    assert!(c.query("RELEASE SAVEPOINT sp1").errors.is_empty());
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("sp1_local".to_owned())]]
+    );
+    let commit2 = c.query("COMMIT");
+    assert!(commit2.errors.is_empty(), "{commit2:?}");
+    assert!(
+        commit2
+            .param_statuses
+            .contains(&("application_name".to_owned(), "outer1".to_owned())),
+        "{:?}",
+        commit2.param_statuses
+    );
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("outer1".to_owned())]]
+    );
+
+    // Error abort restores GUC and emits ParameterStatus immediately.
+    assert!(c.query("BEGIN").errors.is_empty());
+    assert!(
+        c.query("SET application_name = 'will_abort'")
+            .errors
+            .is_empty()
+    );
+    let err_resp = c.query("SELECT 1 / 0");
+    assert!(!err_resp.errors.is_empty());
+    assert!(
+        err_resp
+            .param_statuses
+            .contains(&("application_name".to_owned(), "outer1".to_owned())),
+        "expected ParameterStatus restore on error abort: {:?}",
+        err_resp.param_statuses
+    );
+    assert!(c.query("ROLLBACK").errors.is_empty());
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("outer1".to_owned())]]
+    );
+
+    // 4. List-quoted search_path (`SET search_path = 's1', 's2'`), view bind-time sequence +
+    //    nested-view qualification, and COPY public.<table> under shadowed search_path.
+    assert!(c.query("CREATE SCHEMA s1").errors.is_empty());
+    assert!(c.query("CREATE SCHEMA s2").errors.is_empty());
+    assert!(
+        c.query("CREATE TABLE public.dup (id INT PRIMARY KEY, src TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE TABLE s1.dup (id INT PRIMARY KEY, src TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE SEQUENCE s1.my_seq START 100")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE SEQUENCE s2.my_seq START 500")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE TABLE s2.items (id INT PRIMARY KEY, tag TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("INSERT INTO s2.items VALUES (1, 'from_s2')")
+            .errors
+            .is_empty()
+    );
+
+    // List-quoted SET search_path preserves both schemas.
+    assert!(c.query("SET search_path = 's1', 's2'").errors.is_empty());
+    assert_eq!(
+        c.query("SELECT tag FROM items").rows,
+        vec![vec![Some("from_s2".to_owned())]]
+    );
+
+    // Create a view referencing unqualified `my_seq` (resolves to s1.my_seq) and `items` (s2.items).
+    assert!(
+        c.query("CREATE VIEW public.v_seq AS SELECT nextval('my_seq') AS n, tag FROM items")
+            .errors
+            .is_empty()
+    );
+    // Switch search_path so s2 comes first (s2.my_seq would start at 500 if not bind-qualified).
+    assert!(c.query("SET search_path = 's2', 's1'").errors.is_empty());
+    assert_eq!(
+        c.query("SELECT n, tag FROM public.v_seq").rows,
+        vec![vec![Some("100".to_owned()), Some("from_s2".to_owned())]]
+    );
+
+    // COPY public.dup MUST target public.dup even when search_path = s1, public (where s1.dup shadows).
+    assert!(c.query("SET search_path = s1, public").errors.is_empty());
+    let cp = c.copy_in("COPY public.dup FROM STDIN", &[b"1\tpublic_row\n"], None);
+    assert!(cp.errors.is_empty(), "{cp:?}");
+    assert_eq!(cp.commands, vec!["COPY 1".to_owned()]);
+    let q_pub = c.query("SELECT id, src FROM public.dup");
+    assert!(q_pub.errors.is_empty(), "{q_pub:?}");
+    assert_eq!(
+        q_pub.rows,
+        vec![vec![Some("1".to_owned()), Some("public_row".to_owned())]]
+    );
+    let q_s1 = c.query("SELECT id, src FROM s1.dup");
+    assert!(q_s1.errors.is_empty(), "{q_s1:?}");
+    assert!(q_s1.rows.is_empty(), "{q_s1:?}");
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

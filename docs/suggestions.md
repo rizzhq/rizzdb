@@ -28,3 +28,5 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-23 (ISS-3bhe): compat-smoke.py skips locally when PostgreSQL 19 is absent on the devbox, so a regression in pg_regress/tpch_tiny.sql:336 (TPC-H Q20 nested IN + correlated scalar subquery) was only caught on GitHub CI; consider adding a Rust-native pg_regress smoke test or pre-installing PG in the devbox

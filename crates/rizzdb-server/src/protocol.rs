@@ -14,7 +14,7 @@ use rizzdb_core::result::ResultSet;
 use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
 use rizzdb_log::{StdVfs, Vfs};
 use rizzdb_query::{
-    BeginOutcome, CommitOutcome, MemoryReservation, PreparedDescription, PreparedSql,
+    BeginOutcome, CommitOutcome, GucAction, MemoryReservation, PreparedDescription, PreparedSql,
     QueryMemoryPool, SessionGucs, SqlResult, SqlSession, estimate_result_set_bytes,
     peek_leading_sql_keyword, split_sql_statements, strip_leading_sql_comments, strip_sql_comments,
 };
@@ -61,6 +61,7 @@ enum ControlCommand {
     Set {
         param: String,
         value: Option<String>,
+        local: bool,
     },
     Reset(Option<String>),
     Show(String),
@@ -689,6 +690,7 @@ fn handle_post_startup(
                         "22021",
                         "invalid byte sequence for encoding \"UTF8\": 0x00",
                     )?;
+                    flush_param_statuses(stream, &mut state)?;
                     write_ready(stream, state.ready_status())?;
                     stream.flush()?;
                     false
@@ -700,6 +702,7 @@ fn handle_post_startup(
                             Ok(res) => {
                                 res?;
                                 state.cancel_flag.store(false, Ordering::Release);
+                                flush_param_statuses(stream, &mut state)?;
                                 write_ready(stream, state.ready_status())?;
                                 stream.flush()?;
                                 false
@@ -714,6 +717,7 @@ fn handle_post_startup(
                                 "22021",
                                 &format!("invalid byte sequence for encoding \"UTF8\": {e}"),
                             )?;
+                            flush_param_statuses(stream, &mut state)?;
                             write_ready(stream, state.ready_status())?;
                             stream.flush()?;
                             false
@@ -731,6 +735,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     stream.flush()?;
                     false
                 }
@@ -746,6 +751,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     stream.flush()?;
                     false
                 }
@@ -763,6 +769,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     stream.flush()?;
                     false
                 }
@@ -800,6 +807,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     stream.flush()?;
                     false
                 }
@@ -815,6 +823,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     stream.flush()?;
                     false
                 }
@@ -827,6 +836,7 @@ fn handle_post_startup(
             b'S' => match run_step(propagate_panics, || state.finish_implicit_txn()) {
                 Ok(Ok(())) => {
                     state.cancel_flag.store(false, Ordering::Release);
+                    flush_param_statuses(stream, &mut state)?;
                     write_ready(stream, state.ready_status())?;
                     stream.flush()?;
                     false
@@ -835,6 +845,7 @@ fn handle_post_startup(
                     let code = aborted_sqlstate(&state, &err);
                     state.cancel_flag.store(false, Ordering::Release);
                     write_error(stream, code, &err.to_string())?;
+                    flush_param_statuses(stream, &mut state)?;
                     write_ready(stream, state.ready_status())?;
                     stream.flush()?;
                     false
@@ -855,6 +866,7 @@ fn handle_post_startup(
                         format_wire_tag(other)
                     ),
                 )?;
+                flush_param_statuses(stream, &mut state)?;
                 stream.flush()?;
                 false
             }
@@ -868,6 +880,7 @@ fn handle_post_startup(
             }
             state.mark_error();
             write_error(stream, "XX000", "internal error during statement execution")?;
+            flush_param_statuses(stream, &mut state)?;
             if tag == b'Q' || tag == b'S' {
                 state.cancel_flag.store(false, Ordering::Release);
                 write_ready(stream, state.ready_status())?;
@@ -1357,24 +1370,83 @@ fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
+fn is_single_quoted_literal(v: &str, quote: u8) -> bool {
+    let bytes = v.as_bytes();
+    if bytes.len() < 2 || bytes[0] != quote || bytes[bytes.len() - 1] != quote {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                i += 2;
+                continue;
+            }
+            return i == bytes.len() - 1;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn unquote_guc_value(raw: &str) -> Option<String> {
     let v = raw.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("DEFAULT") {
         return None;
     }
-    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        Some(v[1..v.len() - 1].replace("''", "'"))
-    } else if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        Some(v[1..v.len() - 1].replace("\"\"", "\""))
-    } else {
-        Some(v.to_owned())
+    if is_single_quoted_literal(v, b'\'') {
+        return Some(v[1..v.len() - 1].replace("''", "'"));
     }
+    if is_single_quoted_literal(v, b'"') {
+        return Some(v[1..v.len() - 1].replace("\"\"", "\""));
+    }
+    // PostgreSQL `SET param = val1, val2, ...`: split on unquoted commas and unquote single-quoted
+    // string elements while preserving double-quoted identifiers (e.g. `"$user", public`).
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = v.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                if chars.peek() == Some(&q) {
+                    cur.push(chars.next().expect("peeked"));
+                } else {
+                    quote = None;
+                }
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            cur.push(ch);
+        } else if ch == ',' {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    parts.push(cur);
+    if parts.len() <= 1 {
+        return Some(v.to_owned());
+    }
+    let normalized: Vec<String> = parts
+        .into_iter()
+        .map(|p| {
+            let t = p.trim();
+            if is_single_quoted_literal(t, b'\'') {
+                t[1..t.len() - 1].replace("''", "'")
+            } else {
+                t.to_owned()
+            }
+        })
+        .collect();
+    Some(normalized.join(", "))
 }
 
 fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     let target = words.get(1).copied().unwrap_or("");
     // Reject transaction-level / session-characteristics SETs that alter isolation or read-only mode.
-    if matches!(target, "TRANSACTION" | "LOCAL")
+    if target == "TRANSACTION"
         || (target == "SESSION" && words.get(2).copied() == Some("CHARACTERISTICS"))
     {
         return Err(Error::Unsupported {
@@ -1382,9 +1454,15 @@ fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
         });
     }
     let mut rest = strip_leading_keyword(raw, "SET").unwrap_or("");
-    if let Some(after_session) = strip_leading_keyword(rest, "SESSION") {
-        rest = after_session;
-    }
+    let local = if let Some(after_local) = strip_leading_keyword(rest, "LOCAL") {
+        rest = after_local;
+        true
+    } else {
+        if let Some(after_session) = strip_leading_keyword(rest, "SESSION") {
+            rest = after_session;
+        }
+        false
+    };
 
     let (param, val_raw) = if let Some(after_tz) =
         strip_leading_keyword(rest, "TIME").and_then(|s| strip_leading_keyword(s, "ZONE"))
@@ -1429,7 +1507,11 @@ fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     // Validate parameter and value eagerly so unsupported SET fails cleanly at Parse or Simple Query.
     let mut probe = SessionGucs::default();
     probe.set_param(&param, value.as_deref())?;
-    Ok(ControlCommand::Set { param, value })
+    Ok(ControlCommand::Set {
+        param,
+        value,
+        local,
+    })
 }
 
 fn parse_reset_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
@@ -1619,6 +1701,13 @@ fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
     }
 }
 
+fn flush_param_statuses(stream: &mut ClientStream, state: &mut SessionState) -> io::Result<()> {
+    for (k, v) in state.sql.gucs_mut().take_param_statuses() {
+        write_param_status(stream, k, &v)?;
+    }
+    Ok(())
+}
+
 fn handle_simple_query(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -1718,17 +1807,25 @@ fn execute_control(
         },
         ControlCommand::Commit => {
             state.portals.clear();
-            match state.sql.commit_explicit()? {
-                CommitOutcome::RolledBackAborted => Ok(PortalResult::command("ROLLBACK")),
-                CommitOutcome::Committed(_) | CommitOutcome::NoActiveTransaction => {
-                    Ok(PortalResult::command("COMMIT"))
-                }
-            }
+            let outcome = state.sql.commit_explicit()?;
+            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            let tag = match outcome {
+                CommitOutcome::RolledBackAborted => "ROLLBACK",
+                CommitOutcome::Committed(_) | CommitOutcome::NoActiveTransaction => "COMMIT",
+            };
+            Ok(PortalResult::Command {
+                tag: tag.to_owned(),
+                param_statuses,
+            })
         }
         ControlCommand::Rollback => {
             state.portals.clear();
             state.sql.rollback_explicit();
-            Ok(PortalResult::command("ROLLBACK"))
+            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            Ok(PortalResult::Command {
+                tag: "ROLLBACK".to_owned(),
+                param_statuses,
+            })
         }
         ControlCommand::Savepoint(name) => {
             state.sql.savepoint(name)?;
@@ -1736,15 +1833,43 @@ fn execute_control(
         }
         ControlCommand::ReleaseSavepoint(name) => {
             state.sql.release_savepoint(name)?;
-            Ok(PortalResult::command("RELEASE"))
+            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            Ok(PortalResult::Command {
+                tag: "RELEASE".to_owned(),
+                param_statuses,
+            })
         }
         ControlCommand::RollbackToSavepoint(name) => {
             state.sql.rollback_to_savepoint(name)?;
             state.portals.clear();
-            Ok(PortalResult::command("ROLLBACK"))
+            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            Ok(PortalResult::Command {
+                tag: "ROLLBACK".to_owned(),
+                param_statuses,
+            })
         }
-        ControlCommand::Set { param, value } => {
-            let status = state.sql.gucs_mut().set_param(param, value.as_deref())?;
+        ControlCommand::Set {
+            param,
+            value,
+            local,
+        } => {
+            if *local && !state.sql.is_explicit_block() {
+                return Ok(PortalResult::NoticeAndCommand {
+                    code: "25P01",
+                    notice: "SET LOCAL can only be used in transaction blocks",
+                    tag: "SET".to_owned(),
+                });
+            }
+            let action = if *local {
+                GucAction::Local
+            } else {
+                GucAction::Set
+            };
+            let status =
+                state
+                    .sql
+                    .gucs_mut()
+                    .set_param_with_action(param, value.as_deref(), action)?;
             Ok(PortalResult::Command {
                 tag: "SET".to_owned(),
                 param_statuses: status.into_iter().collect(),

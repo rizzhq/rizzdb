@@ -5,7 +5,10 @@ use rizzdb_sql::utility::{
     ParsedForeignKey, SequenceOptions, Utility,
 };
 
-use super::dml::{build_table_constraints, validate_table_checks};
+use super::constraints::{
+    build_table_constraints, check_drop_column_fks, check_drop_index_fks, resolve_create_table_fks,
+    validate_table_checks,
+};
 use super::*;
 
 fn transaction_control() -> Error {
@@ -14,21 +17,42 @@ fn transaction_control() -> Error {
     }
 }
 
+/// RAII guard for an internal statement savepoint: rolls back automatically on error or panic
+/// unless [`StmtSavepointGuard::commit`] is called.
+struct StmtSavepointGuard<'a, 'e> {
+    txn: &'a mut Txn<'e>,
+    sp: Option<rizzdb_txn::TxnSavepoint>,
+}
+
+impl<'a, 'e> StmtSavepointGuard<'a, 'e> {
+    fn new(txn: &'a mut Txn<'e>) -> Self {
+        let sp = txn.savepoint();
+        Self { txn, sp: Some(sp) }
+    }
+
+    fn commit(mut self) {
+        if let Some(sp) = self.sp.take() {
+            self.txn.release_savepoint(sp);
+        }
+    }
+}
+
+impl Drop for StmtSavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(sp) = self.sp.take() {
+            self.txn.rollback_to(sp);
+        }
+    }
+}
+
 pub(super) fn with_stmt_savepoint<T>(
     txn: &mut Txn<'_>,
     f: impl FnOnce(&mut Txn<'_>) -> Result<T>,
 ) -> Result<T> {
-    let sp = txn.savepoint();
-    match f(txn) {
-        Ok(res) => {
-            txn.release_savepoint(sp);
-            Ok(res)
-        }
-        Err(e) => {
-            txn.rollback_to(sp);
-            Err(e)
-        }
-    }
+    let guard = StmtSavepointGuard::new(txn);
+    let res = f(guard.txn)?;
+    guard.commit();
+    Ok(res)
 }
 
 fn active_search_path(txn: &Txn<'_>) -> Vec<String> {
@@ -536,7 +560,7 @@ pub(super) fn exec_stmt_in_txn(
                     message: format!("unknown index {name:?}"),
                 });
             };
-            fk::check_drop_index_fks(txn, idx_id)?;
+            check_drop_index_fks(txn, idx_id)?;
             txn.drop_index(idx_id)?;
             Ok(SqlResult::Ddl)
         }),
@@ -591,7 +615,7 @@ pub(super) fn exec_stmt_in_txn(
                             });
                         }
                     }
-                    fk::check_drop_column_fks(txn, table_id, &def, cid)?;
+                    check_drop_column_fks(txn, table_id, &def, cid)?;
                     txn.drop_column_with_options(table_id, cid, *cascade)?;
                 }
                 AlterTableOp::RenameColumn { old_name, new_name } => {
@@ -755,7 +779,7 @@ fn prepare_create_table_ddl(
         resolved_uniques.push((idx_name, col_ids));
     }
     let resolved_fks =
-        fk::resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
+        resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
     let constraints = build_table_constraints(
         name,
         columns,
@@ -1257,4 +1281,30 @@ fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
         rizzdb_sql::row_bind::RowClause::ANY,
     )
     .is_ok_and(|b| b.reads(cid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_log::SimVfs;
+    use rizzdb_txn::EngineConfig;
+    use std::sync::Arc;
+
+    #[test]
+    fn stmt_savepoint_guard_rolls_back_on_panic() {
+        let engine =
+            Engine::create(Arc::new(SimVfs::new(0x5a7e)), EngineConfig::default()).expect("create");
+        let sess = engine.session();
+        let mut txn = sess.begin().expect("begin");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = with_stmt_savepoint(&mut txn, |txn| {
+                txn.create_schema("ephemeral_panic_schema", false)?;
+                panic!("simulated panic mid-DDL");
+            });
+        }));
+        assert!(
+            !txn.schema_exists("ephemeral_panic_schema"),
+            "RAII StmtSavepointGuard must roll back uncommitted DDL on unwind"
+        );
+    }
 }

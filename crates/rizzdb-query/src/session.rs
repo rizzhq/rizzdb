@@ -68,12 +68,94 @@ impl Default for GucValues {
     }
 }
 
-/// Per-session PostgreSQL configuration parameters (GUCs), preserving startup `reset_val`s so
-/// `RESET` / `RESET ALL` / `DISCARD ALL` restore startup settings.
+/// GUC assignment action (`refs/postgres/src/backend/utils/misc/guc.c:2042-2116`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GucAction {
+    /// Session-scoped `SET` / `RESET` (survives transaction commit, reverts on rollback).
+    Set,
+    /// Transaction-local `SET LOCAL` (reverts at end of current transaction block).
+    Local,
+    /// Save-scoped internal assignment (always reverts when its nest level exits).
+    Save,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GucKey {
+    ApplicationName,
+    ClientEncoding,
+    DateStyle,
+    IntervalStyle,
+    TimeZone,
+    SearchPath,
+    ExtraFloatDigits,
+    ClientMinMessages,
+    ByteaOutput,
+    LockTimeout,
+}
+
+impl GucKey {
+    const ALL: [Self; 10] = [
+        Self::ApplicationName,
+        Self::ClientEncoding,
+        Self::DateStyle,
+        Self::IntervalStyle,
+        Self::TimeZone,
+        Self::SearchPath,
+        Self::ExtraFloatDigits,
+        Self::ClientMinMessages,
+        Self::ByteaOutput,
+        Self::LockTimeout,
+    ];
+
+    fn report_name(self) -> Option<&'static str> {
+        match self {
+            Self::ApplicationName => Some("application_name"),
+            Self::ClientEncoding => Some("client_encoding"),
+            Self::DateStyle => Some("DateStyle"),
+            Self::IntervalStyle => Some("IntervalStyle"),
+            Self::TimeZone => Some("TimeZone"),
+            Self::SearchPath
+            | Self::ExtraFloatDigits
+            | Self::ClientMinMessages
+            | Self::ByteaOutput
+            | Self::LockTimeout => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GucValue {
+    Str(String),
+    Timeout(Option<Duration>),
+}
+
+/// PostgreSQL 4-state `GucStack` entry state (`guc.c:2042-2285`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GucStackState {
+    Save,
+    Local,
+    Set,
+    SetLocal,
+}
+
+#[derive(Clone, Debug)]
+struct GucStackEntry {
+    nest_level: usize,
+    state: GucStackState,
+    prior: GucValue,
+    masked: Option<GucValue>,
+}
+
+/// Per-session PostgreSQL configuration parameters (GUCs), preserving startup `reset_val`s and
+/// a per-GUC 4-state transactional `GucStack` for `SET`, `SET LOCAL`, `RESET`, `RESET ALL`,
+/// `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `COMMIT`, and `ROLLBACK`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionGucs {
     cur: GucValues,
     defaults: GucValues,
+    nest_level: usize,
+    stacks: std::collections::HashMap<GucKey, Vec<GucStackEntry>>,
+    pending_reports: Vec<(&'static str, String)>,
 }
 
 impl SessionGucs {
@@ -86,6 +168,7 @@ impl SessionGucs {
             let _ = gucs.set_param(k, Some(v));
         }
         gucs.defaults = gucs.cur.clone();
+        gucs.pending_reports.clear();
         gucs
     }
 
@@ -192,11 +275,224 @@ impl SessionGucs {
     }
 
     /// Updates a supported session GUC (`value == None` resets to startup default). Returns
-    /// `Some((report_name, new_value))` when PostgreSQL `GUC_REPORT` requires a `ParameterStatus`.
+    fn get_val(&self, key: GucKey) -> GucValue {
+        match key {
+            GucKey::ApplicationName => GucValue::Str(self.cur.application_name.clone()),
+            GucKey::ClientEncoding => GucValue::Str(self.cur.client_encoding.clone()),
+            GucKey::DateStyle => GucValue::Str(self.cur.date_style.clone()),
+            GucKey::IntervalStyle => GucValue::Str(self.cur.interval_style.clone()),
+            GucKey::TimeZone => GucValue::Str(self.cur.time_zone.clone()),
+            GucKey::SearchPath => GucValue::Str(self.cur.search_path.clone()),
+            GucKey::ExtraFloatDigits => GucValue::Str(self.cur.extra_float_digits.clone()),
+            GucKey::ClientMinMessages => GucValue::Str(self.cur.client_min_messages.clone()),
+            GucKey::ByteaOutput => GucValue::Str(self.cur.bytea_output.clone()),
+            GucKey::LockTimeout => GucValue::Timeout(self.cur.lock_timeout),
+        }
+    }
+
+    fn default_val(&self, key: GucKey) -> GucValue {
+        match key {
+            GucKey::ApplicationName => GucValue::Str(self.defaults.application_name.clone()),
+            GucKey::ClientEncoding => GucValue::Str(self.defaults.client_encoding.clone()),
+            GucKey::DateStyle => GucValue::Str(self.defaults.date_style.clone()),
+            GucKey::IntervalStyle => GucValue::Str(self.defaults.interval_style.clone()),
+            GucKey::TimeZone => GucValue::Str(self.defaults.time_zone.clone()),
+            GucKey::SearchPath => GucValue::Str(self.defaults.search_path.clone()),
+            GucKey::ExtraFloatDigits => GucValue::Str(self.defaults.extra_float_digits.clone()),
+            GucKey::ClientMinMessages => GucValue::Str(self.defaults.client_min_messages.clone()),
+            GucKey::ByteaOutput => GucValue::Str(self.defaults.bytea_output.clone()),
+            GucKey::LockTimeout => GucValue::Timeout(self.defaults.lock_timeout),
+        }
+    }
+
+    /// Applies `val` to `self.cur`, returning `Some((report_name, str_val))` if `key` is a
+    /// `GUC_REPORT` parameter whose effective value changed.
+    fn apply_val(&mut self, key: GucKey, val: GucValue) -> Option<(&'static str, String)> {
+        let changed = self.get_val(key) != val;
+        match (key, val) {
+            (GucKey::ApplicationName, GucValue::Str(s)) => self.cur.application_name = s,
+            (GucKey::ClientEncoding, GucValue::Str(s)) => self.cur.client_encoding = s,
+            (GucKey::DateStyle, GucValue::Str(s)) => self.cur.date_style = s,
+            (GucKey::IntervalStyle, GucValue::Str(s)) => self.cur.interval_style = s,
+            (GucKey::TimeZone, GucValue::Str(s)) => self.cur.time_zone = s,
+            (GucKey::SearchPath, GucValue::Str(s)) => self.cur.search_path = s,
+            (GucKey::ExtraFloatDigits, GucValue::Str(s)) => self.cur.extra_float_digits = s,
+            (GucKey::ClientMinMessages, GucValue::Str(s)) => self.cur.client_min_messages = s,
+            (GucKey::ByteaOutput, GucValue::Str(s)) => self.cur.bytea_output = s,
+            (GucKey::LockTimeout, GucValue::Timeout(t)) => self.cur.lock_timeout = t,
+            _ => unreachable!("GucKey/GucValue type mismatch"),
+        }
+        if changed
+            && let Some(name) = key.report_name()
+            && let GucValue::Str(s) = self.get_val(key)
+        {
+            return Some((name, s));
+        }
+        None
+    }
+
+    /// PostgreSQL `push_old_value` (`guc.c:2042-2116`): records the prior value before an
+    /// assignment at the current transactional nesting level (`nest_level > 0`).
+    fn push_old_value(&mut self, key: GucKey, action: GucAction) {
+        if self.nest_level == 0 {
+            return;
+        }
+        let cur_val = self.get_val(key);
+        let stack = self.stacks.entry(key).or_default();
+        if let Some(top) = stack.last_mut()
+            && top.nest_level >= self.nest_level
+        {
+            debug_assert_eq!(top.nest_level, self.nest_level);
+            match action {
+                GucAction::Set => {
+                    top.masked = None;
+                    top.state = GucStackState::Set;
+                }
+                GucAction::Local => {
+                    if top.state == GucStackState::Set {
+                        top.masked = Some(cur_val);
+                        top.state = GucStackState::SetLocal;
+                    }
+                }
+                GucAction::Save => {
+                    debug_assert_eq!(top.state, GucStackState::Save);
+                }
+            }
+            return;
+        }
+        let state = match action {
+            GucAction::Set => GucStackState::Set,
+            GucAction::Local => GucStackState::Local,
+            GucAction::Save => GucStackState::Save,
+        };
+        stack.push(GucStackEntry {
+            nest_level: self.nest_level,
+            state,
+            prior: cur_val,
+            masked: None,
+        });
+    }
+
+    /// Enters top-level transaction GUC nesting (`GUCNestLevel = 1`, PG `AtStart_GUC`).
+    pub fn at_start_txn(&mut self) {
+        if self.nest_level == 0 {
+            self.nest_level = 1;
+        }
+    }
+
+    /// Enters a new subtransaction / savepoint GUC nesting level (`PG NewGUCNestLevel`).
+    pub fn new_nest_level(&mut self) -> usize {
+        self.nest_level += 1;
+        self.nest_level
+    }
+
+    /// Current GUC nesting level (`0` outside a transaction block, `1` at top txn, `>= 2` inside
+    /// savepoints).
+    #[must_use]
+    pub fn nest_level(&self) -> usize {
+        self.nest_level
+    }
+
+    /// Drains any pending `GUC_REPORT` `ParameterStatus` updates accumulated by transactional
+    /// rollbacks, error-aborts, or `SET LOCAL` commits (`ReportChangedGUCOptions`).
+    pub fn take_param_statuses(&mut self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut self.pending_reports)
+    }
+
+    /// PostgreSQL `AtEOXact_GUC` (`guc.c:2170-2360`): commits or aborts all GUC stack frames at
+    /// `nest_level >= target_level`, returning and recording any `GUC_REPORT` updates.
+    pub fn at_eoxact(
+        &mut self,
+        is_commit: bool,
+        target_level: usize,
+    ) -> Vec<(&'static str, String)> {
+        if target_level == 0 || self.nest_level < target_level {
+            return Vec::new();
+        }
+        let mut updates = Vec::new();
+        for key in GucKey::ALL {
+            while let Some(top) = self.stacks.get_mut(&key).and_then(Vec::pop) {
+                if top.nest_level < target_level {
+                    self.stacks.entry(key).or_default().push(top);
+                    break;
+                }
+                let restore = if !is_commit || top.state == GucStackState::Save {
+                    Some(top.prior)
+                } else if top.nest_level == 1 {
+                    match top.state {
+                        GucStackState::SetLocal => top.masked,
+                        GucStackState::Set => None,
+                        GucStackState::Local | GucStackState::Save => Some(top.prior),
+                    }
+                } else {
+                    let prev_level = self
+                        .stacks
+                        .get(&key)
+                        .and_then(|s| s.last())
+                        .map_or(0, |e| e.nest_level);
+                    if prev_level < top.nest_level - 1 {
+                        let mut lowered = top;
+                        lowered.nest_level -= 1;
+                        self.stacks.entry(key).or_default().push(lowered);
+                        break;
+                    }
+                    let prev = self
+                        .stacks
+                        .get_mut(&key)
+                        .and_then(|s| s.last_mut())
+                        .expect("prev_level >= top.nest_level - 1 implies non-empty");
+                    match top.state {
+                        GucStackState::Save => unreachable!("Save handled above"),
+                        GucStackState::Set => {
+                            prev.masked = None;
+                            prev.state = GucStackState::Set;
+                        }
+                        GucStackState::Local => {
+                            if prev.state == GucStackState::Set {
+                                prev.masked = Some(top.prior);
+                                prev.state = GucStackState::SetLocal;
+                            }
+                        }
+                        GucStackState::SetLocal => {
+                            prev.masked = top.masked;
+                            prev.state = GucStackState::SetLocal;
+                        }
+                    }
+                    None
+                };
+                if let Some(val) = restore
+                    && let Some(upd) = self.apply_val(key, val)
+                {
+                    updates.push(upd);
+                }
+            }
+            if self.stacks.get(&key).is_some_and(Vec::is_empty) {
+                self.stacks.remove(&key);
+            }
+        }
+        self.nest_level = target_level - 1;
+        self.pending_reports.extend(updates.iter().cloned());
+        updates
+    }
+
+    /// Applies `SET <param> = <value>` (`value = Some(...)`) or `RESET <param>` / `SET <param> =
+    /// DEFAULT` (`value = None`) with session-scoped [`GucAction::Set`].
     pub fn set_param(
         &mut self,
         raw_param: &str,
         value: Option<&str>,
+    ) -> Result<Option<(&'static str, String)>> {
+        self.set_param_with_action(raw_param, value, GucAction::Set)
+    }
+
+    /// Applies `SET [LOCAL] <param> = <value>` or `RESET <param>` with explicit [`GucAction`],
+    /// validating before mutating the transactional `GucStack` and returning
+    /// `Some((report_name, new_value))` when PostgreSQL `GUC_REPORT` requires a `ParameterStatus`.
+    pub fn set_param_with_action(
+        &mut self,
+        raw_param: &str,
+        value: Option<&str>,
+        action: GucAction,
     ) -> Result<Option<(&'static str, String)>> {
         if raw_param.as_bytes().contains(&0) || value.is_some_and(|v| v.as_bytes().contains(&0)) {
             return Err(Error::InvalidEncoding {
@@ -212,19 +508,45 @@ impl SessionGucs {
                 ),
             });
         }
-        let def = &self.defaults;
-        let key = raw_param.to_ascii_lowercase();
-        match key.as_str() {
+        let key_lower = raw_param.to_ascii_lowercase();
+        match key_lower.as_str() {
+            "standard_conforming_strings" => {
+                let is_on = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
+                });
+                if !is_on {
+                    return Err(Error::Unsupported {
+                        message: "standard_conforming_strings cannot be disabled in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                return Ok(Some(("standard_conforming_strings", "on".to_owned())));
+            }
+            "default_transaction_read_only" => {
+                let is_off = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0"
+                });
+                if !is_off {
+                    return Err(Error::Unsupported {
+                        message: "default_transaction_read_only = on is not supported in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+
+        let (guc_key, new_val, report_always) = match key_lower.as_str() {
             "application_name" => {
                 let next = value
                     .map(str::to_owned)
-                    .unwrap_or_else(|| def.application_name.clone());
-                self.cur.application_name = next.clone();
-                Ok(Some(("application_name", next)))
+                    .unwrap_or_else(|| self.defaults.application_name.clone());
+                (GucKey::ApplicationName, GucValue::Str(next), true)
             }
             "client_encoding" | "names" => {
                 let next = match value {
-                    None => def.client_encoding.clone(),
+                    None => self.defaults.client_encoding.clone(),
                     Some(v)
                         if v.eq_ignore_ascii_case("UTF8")
                             || v.eq_ignore_ascii_case("UTF-8")
@@ -240,26 +562,23 @@ impl SessionGucs {
                         });
                     }
                 };
-                self.cur.client_encoding = next.clone();
-                Ok(Some(("client_encoding", next)))
+                (GucKey::ClientEncoding, GucValue::Str(next), true)
             }
             "datestyle" => {
                 let next = value
                     .map(str::to_owned)
-                    .unwrap_or_else(|| def.date_style.clone());
-                self.cur.date_style = next.clone();
-                Ok(Some(("DateStyle", next)))
+                    .unwrap_or_else(|| self.defaults.date_style.clone());
+                (GucKey::DateStyle, GucValue::Str(next), true)
             }
             "intervalstyle" => {
                 let next = value
                     .map(str::to_owned)
-                    .unwrap_or_else(|| def.interval_style.clone());
-                self.cur.interval_style = next.clone();
-                Ok(Some(("IntervalStyle", next)))
+                    .unwrap_or_else(|| self.defaults.interval_style.clone());
+                (GucKey::IntervalStyle, GucValue::Str(next), true)
             }
             "timezone" | "time zone" => {
                 let next = match value {
-                    None => def.time_zone.clone(),
+                    None => self.defaults.time_zone.clone(),
                     Some(v) if Self::is_utc_timezone(v) => "UTC".to_owned(),
                     Some(other) => {
                         return Err(Error::Unsupported {
@@ -269,68 +588,53 @@ impl SessionGucs {
                         });
                     }
                 };
-                self.cur.time_zone = next.clone();
-                Ok(Some(("TimeZone", next)))
+                (GucKey::TimeZone, GucValue::Str(next), true)
             }
             "search_path" => {
-                self.cur.search_path = value
+                let next = value
                     .map(str::to_owned)
-                    .unwrap_or_else(|| def.search_path.clone());
-                Ok(None)
+                    .unwrap_or_else(|| self.defaults.search_path.clone());
+                (GucKey::SearchPath, GucValue::Str(next), false)
             }
             "extra_float_digits" => {
-                self.cur.extra_float_digits = value
+                let next = value
                     .map(str::to_owned)
-                    .unwrap_or_else(|| def.extra_float_digits.clone());
-                Ok(None)
+                    .unwrap_or_else(|| self.defaults.extra_float_digits.clone());
+                (GucKey::ExtraFloatDigits, GucValue::Str(next), false)
             }
             "client_min_messages" => {
-                self.cur.client_min_messages = value
+                let next = value
                     .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| def.client_min_messages.clone());
-                Ok(None)
+                    .unwrap_or_else(|| self.defaults.client_min_messages.clone());
+                (GucKey::ClientMinMessages, GucValue::Str(next), false)
             }
             "bytea_output" => {
-                self.cur.bytea_output = value
+                let next = value
                     .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| def.bytea_output.clone());
-                Ok(None)
-            }
-            "standard_conforming_strings" => {
-                let is_on = value.is_none_or(|v| {
-                    v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
-                });
-                if !is_on {
-                    return Err(Error::Unsupported {
-                        message: "standard_conforming_strings cannot be disabled in RizzDB"
-                            .to_owned(),
-                    });
-                }
-                Ok(Some(("standard_conforming_strings", "on".to_owned())))
-            }
-            "default_transaction_read_only" => {
-                let is_off = value.is_none_or(|v| {
-                    v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0"
-                });
-                if !is_off {
-                    return Err(Error::Unsupported {
-                        message: "default_transaction_read_only = on is not supported in RizzDB"
-                            .to_owned(),
-                    });
-                }
-                Ok(None)
+                    .unwrap_or_else(|| self.defaults.bytea_output.clone());
+                (GucKey::ByteaOutput, GucValue::Str(next), false)
             }
             "lock_timeout" => {
-                self.cur.lock_timeout = match value {
-                    None => def.lock_timeout,
+                let next = match value {
+                    None => self.defaults.lock_timeout,
                     Some(v) => Self::parse_timeout(v)?,
                 };
-                Ok(None)
+                (GucKey::LockTimeout, GucValue::Timeout(next), false)
             }
-            _ => Err(Error::Unsupported {
-                message: format!("unsupported SET/RESET parameter {raw_param:?}"),
-            }),
-        }
+            _ => {
+                return Err(Error::Unsupported {
+                    message: format!("unsupported SET/RESET parameter {raw_param:?}"),
+                });
+            }
+        };
+
+        self.push_old_value(guc_key, action);
+        let report_str = match &new_val {
+            GucValue::Str(s) if report_always => guc_key.report_name().map(|n| (n, s.clone())),
+            _ => None,
+        };
+        let _ = self.apply_val(guc_key, new_val);
+        Ok(report_str)
     }
 
     fn parse_timeout(raw: &str) -> Result<Option<Duration>> {
@@ -357,27 +661,17 @@ impl SessionGucs {
         }
     }
 
-    /// Resets all GUCs to their startup defaults and returns `GUC_REPORT` updates for parameters
-    /// whose effective value changed.
+    /// Transactionally resets all GUCs to their startup defaults (`RESET ALL`) and returns
+    /// `GUC_REPORT` updates for parameters whose effective value changed.
     pub fn reset_all(&mut self) -> Vec<(&'static str, String)> {
-        let def = &self.defaults;
         let mut updates = Vec::new();
-        if self.cur.application_name != def.application_name {
-            updates.push(("application_name", def.application_name.clone()));
+        for key in GucKey::ALL {
+            self.push_old_value(key, GucAction::Set);
+            let def_val = self.default_val(key);
+            if let Some(upd) = self.apply_val(key, def_val) {
+                updates.push(upd);
+            }
         }
-        if self.cur.client_encoding != def.client_encoding {
-            updates.push(("client_encoding", def.client_encoding.clone()));
-        }
-        if self.cur.date_style != def.date_style {
-            updates.push(("DateStyle", def.date_style.clone()));
-        }
-        if self.cur.interval_style != def.interval_style {
-            updates.push(("IntervalStyle", def.interval_style.clone()));
-        }
-        if self.cur.time_zone != def.time_zone {
-            updates.push(("TimeZone", def.time_zone.clone()));
-        }
-        self.cur = def.clone();
         updates
     }
 
@@ -834,6 +1128,7 @@ impl SqlSession {
         self.txn = Some(engine.session().begin()?);
         self.state = TxnBlockState::Implicit;
         self.savepoints.clear();
+        self.gucs.at_start_txn();
         Ok(())
     }
 
@@ -856,6 +1151,7 @@ impl SqlSession {
                 // warning, matching PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS transition.
                 self.state = TxnBlockState::Explicit;
                 self.savepoints.clear();
+                self.gucs.at_start_txn();
                 Ok(BeginOutcome::Promoted)
             }
             TxnBlockState::Idle => {
@@ -863,6 +1159,7 @@ impl SqlSession {
                 self.txn = Some(engine.session().begin()?);
                 self.state = TxnBlockState::Explicit;
                 self.savepoints.clear();
+                self.gucs.at_start_txn();
                 Ok(BeginOutcome::Started)
             }
             TxnBlockState::Aborted => unreachable!("rejected by check_not_aborted"),
@@ -880,6 +1177,7 @@ impl SqlSession {
         self.txn = Some(engine.session().begin()?);
         self.state = TxnBlockState::Explicit;
         self.savepoints.clear();
+        self.gucs.at_start_txn();
         Ok(())
     }
 
@@ -891,17 +1189,27 @@ impl SqlSession {
             TxnBlockState::Aborted => {
                 self.txn = None;
                 self.state = TxnBlockState::Idle;
+                let _ = self.gucs.at_eoxact(false, 1);
                 Ok(CommitOutcome::RolledBackAborted)
             }
             TxnBlockState::Explicit | TxnBlockState::Implicit => {
                 let tx = self.txn.take();
                 self.state = TxnBlockState::Idle;
-                let ts = if let Some(tx) = tx {
-                    tx.commit()?
+                let res = if let Some(tx) = tx {
+                    tx.commit()
                 } else {
-                    None
+                    Ok(None)
                 };
-                Ok(CommitOutcome::Committed(ts))
+                match res {
+                    Ok(ts) => {
+                        let _ = self.gucs.at_eoxact(true, 1);
+                        Ok(CommitOutcome::Committed(ts))
+                    }
+                    Err(err) => {
+                        let _ = self.gucs.at_eoxact(false, 1);
+                        Err(err)
+                    }
+                }
             }
             TxnBlockState::Idle => Ok(CommitOutcome::NoActiveTransaction),
         }
@@ -915,15 +1223,26 @@ impl SqlSession {
             TxnBlockState::Aborted => {
                 self.txn = None;
                 self.state = TxnBlockState::Idle;
+                let _ = self.gucs.at_eoxact(false, 1);
                 Err(aborted_txn_error())
             }
             TxnBlockState::Explicit | TxnBlockState::Implicit => {
                 let Some(tx) = self.txn.take() else {
                     self.state = TxnBlockState::Idle;
+                    let _ = self.gucs.at_eoxact(false, 1);
                     return Err(Error::NoActiveTransaction);
                 };
                 self.state = TxnBlockState::Idle;
-                tx.commit()
+                match tx.commit() {
+                    Ok(ts) => {
+                        let _ = self.gucs.at_eoxact(true, 1);
+                        Ok(ts)
+                    }
+                    Err(err) => {
+                        let _ = self.gucs.at_eoxact(false, 1);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -934,6 +1253,7 @@ impl SqlSession {
         self.savepoints.clear();
         self.txn = None;
         self.state = TxnBlockState::Idle;
+        let _ = self.gucs.at_eoxact(false, 1);
     }
 
     /// Strict `ROLLBACK` for embedded Rust callers: returns [`Error::NoActiveTransaction`] if idle.
@@ -944,6 +1264,7 @@ impl SqlSession {
         }
         self.txn = None;
         self.state = TxnBlockState::Idle;
+        let _ = self.gucs.at_eoxact(false, 1);
         Ok(())
     }
 
@@ -953,6 +1274,7 @@ impl SqlSession {
             self.txn = None;
             self.state = TxnBlockState::Idle;
             self.savepoints.clear();
+            let _ = self.gucs.at_eoxact(false, 1);
         }
     }
 
@@ -967,13 +1289,18 @@ impl SqlSession {
         self.savepoints.clear();
         if cancelled {
             drop(tx);
+            let _ = self.gucs.at_eoxact(false, 1);
             return Err(Error::QueryCancelled {
                 reason: "canceling statement due to user request".to_owned(),
             });
         }
-        if let Some(tx) = tx {
-            let _ = tx.commit()?;
+        if let Some(tx) = tx
+            && let Err(err) = tx.commit()
+        {
+            let _ = self.gucs.at_eoxact(false, 1);
+            return Err(err);
         }
+        let _ = self.gucs.at_eoxact(true, 1);
         Ok(())
     }
 
@@ -988,6 +1315,7 @@ impl SqlSession {
             TxnBlockState::Explicit => {
                 if self.savepoints.is_empty() {
                     self.txn = None;
+                    let _ = self.gucs.at_eoxact(false, 1);
                 }
                 self.state = TxnBlockState::Aborted;
             }
@@ -1024,6 +1352,7 @@ impl SqlSession {
         };
         let sp = tx.savepoint();
         self.savepoints.push((name.to_owned(), sp));
+        self.gucs.new_nest_level();
         Ok(())
     }
 
@@ -1039,9 +1368,14 @@ impl SqlSession {
                 name: name.to_owned(),
             });
         };
+        let top_level = self.savepoints.len() + 1;
+        let target_level = idx + 2;
         let (_, sp) = self.savepoints.drain(idx..).next().expect("idx < len");
         if let Some(tx) = self.txn.as_mut() {
             tx.release_savepoint(sp);
+        }
+        for level in (target_level..=top_level).rev() {
+            let _ = self.gucs.at_eoxact(true, level);
         }
         Ok(())
     }
@@ -1066,6 +1400,10 @@ impl SqlSession {
         tx.rollback_to(sp);
         self.savepoints.push((saved_name, tx.savepoint()));
         self.state = TxnBlockState::Explicit;
+        // Abort GUC frames from idx + 2 upward and re-enter idx + 2 because the named savepoint
+        // remains active (matching PostgreSQL's RollbackAndReleaseCurrentSubTransaction + Push).
+        let _ = self.gucs.at_eoxact(false, idx + 2);
+        self.gucs.new_nest_level();
         Ok(())
     }
 
@@ -1355,6 +1693,118 @@ mod tests {
         );
         assert!(s.txn().expect("tx").snapshot_used());
         assert!(!s.txn().expect("tx").can_retry_fresh_snapshot());
+        s.rollback_explicit();
+    }
+
+    #[test]
+    fn transactional_guc_stack_and_savepoint_transitions() {
+        let vfs = Arc::new(SimVfs::new(0x90c5));
+        let engine = Arc::new(Engine::create(vfs, EngineConfig::default()).expect("create"));
+        let mut s = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
+
+        // 1. SET inside txn + ROLLBACK restores pre-txn value and queues GUC_REPORT update.
+        s.gucs_mut()
+            .set_param("application_name", Some("base"))
+            .unwrap();
+        let _ = s.gucs_mut().take_param_statuses();
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("in_txn"), GucAction::Set)
+            .unwrap();
+        s.gucs_mut()
+            .set_param_with_action("search_path", Some("s1, public"), GucAction::Set)
+            .unwrap();
+        assert_eq!(s.gucs().cur().application_name, "in_txn");
+        assert_eq!(s.gucs().cur().search_path, "s1, public");
+        s.rollback_explicit();
+        assert_eq!(s.gucs().cur().application_name, "base");
+        assert_eq!(s.gucs().cur().search_path, "\"$user\", public");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "base".to_owned())]
+        );
+
+        // 2. SET followed by SET LOCAL at same level (SetLocal + masked):
+        //    COMMIT restores masked SET value; ROLLBACK restores pre-txn value.
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("outer_set"), GucAction::Set)
+            .unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("inner_local"), GucAction::Local)
+            .unwrap();
+        assert_eq!(s.gucs().cur().application_name, "inner_local");
+        s.commit_explicit().unwrap();
+        assert_eq!(s.gucs().cur().application_name, "outer_set");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "outer_set".to_owned())]
+        );
+
+        // Repeat SET -> SET LOCAL -> ROLLBACK: restores "outer_set" (pre-txn).
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("set2"), GucAction::Set)
+            .unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("local2"), GucAction::Local)
+            .unwrap();
+        s.rollback_explicit();
+        assert_eq!(s.gucs().cur().application_name, "outer_set");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "outer_set".to_owned())]
+        );
+
+        // 3. Savepoints: ROLLBACK TO SAVEPOINT reverts child SET/SET LOCAL and keeps sp active;
+        //    RELEASE SAVEPOINT merges child SET (survives COMMIT) and child LOCAL (reverts on COMMIT).
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("lvl1"), GucAction::Set)
+            .unwrap();
+        s.savepoint("sp1").unwrap();
+        assert_eq!(s.gucs().nest_level(), 2);
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("sp1_set"), GucAction::Set)
+            .unwrap();
+        s.rollback_to_savepoint("sp1").unwrap();
+        assert_eq!(s.gucs().nest_level(), 2);
+        assert_eq!(s.gucs().cur().application_name, "lvl1");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "lvl1".to_owned())]
+        );
+
+        // Now SET LOCAL inside sp1, RELEASE sp1 -> merges into lvl1 as SetLocal (masked = lvl1).
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("sp1_local"), GucAction::Local)
+            .unwrap();
+        s.gucs_mut()
+            .set_param_with_action("search_path", Some("sp1_sp"), GucAction::Set)
+            .unwrap();
+        s.release_savepoint("sp1").unwrap();
+        assert_eq!(s.gucs().nest_level(), 1);
+        assert_eq!(s.gucs().cur().application_name, "sp1_local");
+        assert_eq!(s.gucs().cur().search_path, "sp1_sp");
+        s.commit_explicit().unwrap();
+        assert_eq!(s.gucs().cur().application_name, "lvl1");
+        assert_eq!(s.gucs().cur().search_path, "sp1_sp");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "lvl1".to_owned())]
+        );
+
+        // 4. Error abort (mark_error with no savepoints) restores GUC immediately.
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("will_abort"), GucAction::Set)
+            .unwrap();
+        s.mark_error();
+        assert_eq!(s.gucs().cur().application_name, "lvl1");
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "lvl1".to_owned())]
+        );
         s.rollback_explicit();
     }
 }

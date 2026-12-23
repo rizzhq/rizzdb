@@ -74,11 +74,7 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
         let table = if p.peek() == Some(b'.') {
             p.pos += 1;
             let tbl = p.parse_ident()?;
-            if first_ident.eq_ignore_ascii_case("public") {
-                tbl
-            } else {
-                format!("{first_ident}.{tbl}")
-            }
+            format!("{first_ident}.{tbl}")
         } else {
             first_ident
         };
