@@ -2412,44 +2412,14 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.as_txn()
     }
     fn table_id(&self, name: &str) -> Result<TableId> {
-        // Real user tables always win for unqualified names unless no user table exists;
-        // schema-qualified `pg_catalog.*` and `information_schema.*` always resolve to views.
-        if name.contains('.') {
-            if let Some(view) = CatalogView::from_name(name) {
-                return Ok(view.table_id());
-            }
-            return self.inner.table_id(name);
-        }
-        let shared = self.inner.statement();
-        let search_path = crate::Statement::of(&shared)
-            .map(|s| s.search_path().to_vec())
-            .unwrap_or_else(|| vec!["public".to_owned()]);
-        for entry in &search_path {
-            let sch = if entry == "$user" {
-                "rizzdb"
-            } else {
-                entry.as_str()
-            };
-            if sch.eq_ignore_ascii_case("pg_catalog") {
-                if let Some(view) = CatalogView::from_name(name) {
-                    return Ok(view.table_id());
-                }
-                continue;
-            }
-            if !self.inner.schema_exists(sch) {
-                continue;
-            }
-            let key = rizzdb_core::make_schema_key(sch, name);
-            if let Ok(id) = self.inner.table_id(&key) {
-                return Ok(id);
+        match self.resolve_relation(name)? {
+            rizzdb_sql::ResolvedRelation::Table { id, .. } => Ok(id),
+            rizzdb_sql::ResolvedRelation::View { .. } => {
+                Err(rizzdb_core::Error::UnknownTableName {
+                    name: name.to_owned(),
+                })
             }
         }
-        if let Some(view) = CatalogView::from_name(name) {
-            return Ok(view.table_id());
-        }
-        Err(rizzdb_core::Error::UnknownTableName {
-            name: name.to_owned(),
-        })
     }
 
     fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
@@ -2464,11 +2434,35 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     }
 
     fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+        let map_obj =
+            |obj: rizzdb_txn::ResolvedCatalogObject| -> Result<rizzdb_sql::ResolvedRelation> {
+                match obj {
+                    rizzdb_txn::ResolvedCatalogObject::Table { id, schema } => {
+                        Ok(rizzdb_sql::ResolvedRelation::Table { id, schema })
+                    }
+                    rizzdb_txn::ResolvedCatalogObject::View { def, schema } => {
+                        Ok(rizzdb_sql::ResolvedRelation::View { def, schema })
+                    }
+                    rizzdb_txn::ResolvedCatalogObject::Sequence { .. } => {
+                        Err(rizzdb_core::Error::InvalidQuery {
+                            message: format!("cannot query sequence {name:?} as a table"),
+                        })
+                    }
+                }
+            };
         if name.contains('.') {
             if let Some(view) = CatalogView::from_name(name) {
                 return Ok(rizzdb_sql::ResolvedRelation::Table {
                     id: view.table_id(),
                     schema: view.schema_name().to_owned(),
+                });
+            }
+            if let Some(txn) = self.inner.as_txn() {
+                if let Some(obj) = txn.resolve_catalog_object(name, &[]) {
+                    return map_obj(obj);
+                }
+                return Err(rizzdb_core::Error::UnknownTableName {
+                    name: name.to_owned(),
                 });
             }
             if let Ok(id) = self.inner.table_id(name) {
@@ -2507,6 +2501,12 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                 continue;
             }
             if !self.inner.schema_exists(sch) {
+                continue;
+            }
+            if let Some(txn) = self.inner.as_txn() {
+                if let Some(obj) = txn.resolve_catalog_object_in_schema(sch, name) {
+                    return map_obj(obj);
+                }
                 continue;
             }
             let key = rizzdb_core::make_schema_key(sch, name);

@@ -75,44 +75,14 @@ fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
     }
 }
 
-enum ResolvedObject {
-    Table(rizzdb_core::TableId),
-    View(String),
-    Sequence(String),
-}
-
-fn resolve_object_in_schema(txn: &Txn<'_>, key: &str) -> Option<ResolvedObject> {
-    if let Ok(tid) = txn.table(key) {
-        return Some(ResolvedObject::Table(tid));
-    }
-    if let Some(v) = txn.view(key) {
-        return Some(ResolvedObject::View(v.name.clone()));
-    }
-    if let Some(s) = txn.sequence_def(key) {
-        return Some(ResolvedObject::Sequence(s.name.clone()));
-    }
-    None
-}
-
-fn resolve_object(txn: &Txn<'_>, raw: &str) -> Option<ResolvedObject> {
-    let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
-    if let Some(sch) = sch {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        return resolve_object_in_schema(txn, &key);
-    }
-    for sch in effective_search_path(txn) {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        if let Some(obj) = resolve_object_in_schema(txn, &key) {
-            return Some(obj);
-        }
-    }
-    None
-}
-
 pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::TableId> {
-    match resolve_object(txn, raw) {
-        Some(ResolvedObject::Table(tid)) => Ok(tid),
-        Some(ResolvedObject::View(_) | ResolvedObject::Sequence(_)) => Err(Error::InvalidQuery {
+    let sp = active_search_path(txn);
+    match txn.resolve_catalog_object(raw, &sp) {
+        Some(rizzdb_txn::ResolvedCatalogObject::Table { id, .. }) => Ok(id),
+        Some(
+            rizzdb_txn::ResolvedCatalogObject::View { .. }
+            | rizzdb_txn::ResolvedCatalogObject::Sequence { .. },
+        ) => Err(Error::InvalidQuery {
             message: format!("\"{raw}\" is not a table"),
         }),
         None => Err(Error::UnknownTableName {
@@ -122,15 +92,17 @@ pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::Tab
 }
 
 fn resolve_view_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
-    match resolve_object(txn, raw) {
-        Some(ResolvedObject::View(name)) => Some(name),
+    let sp = active_search_path(txn);
+    match txn.resolve_catalog_object(raw, &sp) {
+        Some(rizzdb_txn::ResolvedCatalogObject::View { def, .. }) => Some(def.name.clone()),
         _ => None,
     }
 }
 
 fn resolve_sequence_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
-    match resolve_object(txn, raw) {
-        Some(ResolvedObject::Sequence(name)) => Some(name),
+    let sp = active_search_path(txn);
+    match txn.resolve_catalog_object(raw, &sp) {
+        Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name, .. }) => Some(name),
         _ => None,
     }
 }

@@ -5851,6 +5851,26 @@ fn single_user_schema_search_path_cache_isolation_and_dml_ddl_shadowing() {
         vec![vec![Value::Int64(1)]],
         "public.y must remain untouched"
     );
+
+    // 3. Sequence in earlier schema shadows a base table in a later schema across SELECT/DML/DDL.
+    execute_sql(&e, "CREATE TABLE public.z (a BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&e, "INSERT INTO public.z VALUES (7)").unwrap();
+    execute_sql(&e, "CREATE SEQUENCE rizzdb.z").unwrap();
+    for shadowed_by_seq in [
+        "SELECT a FROM z",
+        "INSERT INTO z VALUES (8)",
+        "DROP TABLE z",
+    ] {
+        assert!(
+            execute_sql_with(&e, shadowed_by_seq, &sp_user_pub).is_err(),
+            "{shadowed_by_seq:?} must fail because sequence rizzdb.z shadows public.z"
+        );
+    }
+    assert_eq!(
+        query_rows(&e, "SELECT a FROM public.z"),
+        vec![vec![Value::Int64(7)]],
+        "public.z must remain untouched"
+    );
 }
 
 #[test]
