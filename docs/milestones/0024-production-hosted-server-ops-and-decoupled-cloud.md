@@ -13,6 +13,14 @@ Prove RizzDB's hosted-server positioning ([positioning.md](../positioning.md)) a
 and a **reusable production deployment blueprint** ("CloudNativePG guarantees and UX inside one
 zero-sidecar binary"):
 
+- Rewrite the `rizzdb-server` connection runtime and `protocol.rs` monolith (`server-ops` cut in
+  [`readiness-rubric.md`](../readiness-rubric.md)): real `SIGTERM`/`SIGINT` signal handling with
+  event-driven/non-blocking accept wakeup (replacing self-connect and 100 ms `SO_RCVTIMEO`
+  polling), cooperative cancellation across `BACKUP`/`VERIFY`/`CHECKPOINT`/`COMPACT`, dedicated
+  `CancelRequest` fast-path + pre-derived SCRAM verifier + metered wire frames/`Bind` parameters
+  and timed `Parse`/`Describe`, pull-based streaming portals for `Execute(max_rows > 0)`,
+  fatal-on-panic connection teardown (no post-panic `&mut SessionState` reuse), and full
+  `QueryMemoryPool`/`statement_timeout`/`SessionGucs` parity in the embedded `rizzdb` facade;
 - Native server ops in `rizzdb-server`: HTTP `/healthz`/`/readyz` probes, Prometheus `/metrics`,
   graceful `SIGTERM` drain, production non-root `Dockerfile`, and object-storage-first GCS/S3
   backup + bootstrap/restore (`ISS-g798`);
