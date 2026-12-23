@@ -1573,7 +1573,7 @@ impl Drop for JsonBitmapSegmentReader {
         if !keys.is_empty() {
             self.cache.evict_file(self.file_ref.id, &keys);
         }
-        // Close/forget the VFS read handle BEFORE enqueuing file deletion (`ADR-0036`, `ADR-0105`).
+        // Close/forget the VFS read handle BEFORE enqueuing file deletion (`ADR-0036`, `ADR-0106`).
         if let Some(f) = self.file.take() {
             f.close();
         }

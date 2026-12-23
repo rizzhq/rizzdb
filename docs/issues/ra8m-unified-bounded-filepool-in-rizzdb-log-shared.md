@@ -6,7 +6,7 @@ priority: P1
 milestone: MS-0045
 depends: [ISS-6tzv]
 created: 2026-12-23
-adrs: [ADR-0105]
+adrs: [ADR-0106]
 closed: 2026-12-23
 ---
 
@@ -39,7 +39,7 @@ Pebble `refs/pebble/file_cache.go` and RocksDB `refs/rocksdb/db/table_cache.cc`:
 
 - Implemented unified sharded $O(1)$ LRU [`FilePool`](crates/rizzdb-log/src/file_pool.rs) in
   `rizzdb-log` with singleflight reopen outside locks, panic-safe waiter cleanup, and strict
-  per-shard capacity summing to `capacity` (`ADR-0105`).
+  per-shard capacity summing to `capacity` (`ADR-0106`).
 - Delegated `rizzdb_lsm::RunFiles` to `Arc<FilePool>` and exposed `RunFiles::pool()`.
 - Extended `rizzdb_index::segment::cache::SegmentCache` with `file_pool()` and replaced raw
   `Box<dyn VfsReadFile>` handles in `BitmapSegmentReader`, `JsonBitmapSegmentReader`, and

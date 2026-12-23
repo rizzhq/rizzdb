@@ -470,7 +470,7 @@ impl Drop for BitmapSegmentReader {
         if self.evict_on_drop {
             self.evict_from_cache();
         }
-        // Close/forget the underlying read handle before retiring the file (ADR-0036, ADR-0105).
+        // Close/forget the underlying read handle before retiring the file (ADR-0036, ADR-0106).
         if let Some(f) = self.file.take() {
             f.close();
         }

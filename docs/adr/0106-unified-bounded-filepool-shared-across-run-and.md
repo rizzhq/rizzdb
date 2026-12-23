@@ -1,12 +1,12 @@
 ---
-id: ADR-0105
+id: ADR-0106
 title: "Unified bounded FilePool shared across .run and .seg files"
 status: accepted
 created: 2026-12-23
 issue: ISS-ra8m
 ---
 
-# ADR-0105 — Unified bounded FilePool shared across .run and .seg files
+# ADR-0106 — Unified bounded FilePool shared across .run and .seg files
 
 ## Context
 

@@ -31,7 +31,7 @@ use rizzdb_log::{FilePool, Vfs, VfsReadFile};
 pub const DEFAULT_MAX_OPEN_RUNS: usize = 512;
 
 /// The open run files of an environment, backed by the engine-wide [`FilePool`] (`ADR-0043`,
-/// `ADR-0105`).
+/// `ADR-0106`).
 pub struct RunFiles {
     pool: Arc<FilePool>,
     blob_reader: Arc<dyn BlobReader>,
@@ -77,12 +77,12 @@ impl RunFiles {
     }
 
     /// Wraps a shared [`FilePool`] so `.run` and `.seg` readers share one global FD cap
-    /// (`ADR-0105`).
+    /// (`ADR-0106`).
     pub fn with_pool(pool: Arc<FilePool>, blob_reader: Arc<dyn BlobReader>) -> Self {
         Self { pool, blob_reader }
     }
 
-    /// The underlying shared [`FilePool`] (`ADR-0105`).
+    /// The underlying shared [`FilePool`] (`ADR-0106`).
     #[must_use]
     pub fn pool(&self) -> &Arc<FilePool> {
         &self.pool
