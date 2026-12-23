@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/setup-devbox.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "setup-devbox.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("setup_devbox", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["setup_devbox"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class SetupDevboxTests(unittest.TestCase):
+    def test_missing_items_and_install_plan_when_empty(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pg_bin = Path(tmp) / "pg19"
+            missing = mod.missing_items(
+                pg_bin_dir=pg_bin,
+                find_spec=lambda _: None,
+                which=lambda _: None,
+            )
+            self.assertTrue(any("initdb" in m for m in missing))
+            self.assertTrue(any("postgres" in m for m in missing))
+            self.assertTrue(any("psql" in m for m in missing))
+            self.assertTrue(any("psycopg" in m for m in missing))
+            self.assertTrue(any("sqlalchemy" in m for m in missing))
+            self.assertTrue(any("pytest" in m for m in missing))
+
+            plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_lints=True,
+                use_sudo=True,
+                find_spec=lambda _: None,
+                pgdg_script=Path(tmp) / "missing-pgdg.sh",
+                python_exe="python3",
+            )
+            labels = [label for label, _ in plan]
+            self.assertEqual(
+                labels,
+                [
+                    "apt-get update",
+                    "install postgresql-common and ca-certificates",
+                    "configure PGDG apt repository",
+                    "install postgresql-19 and postgresql-client-19",
+                    "install Python packages",
+                ],
+            )
+            pip_cmd = plan[-1][1]
+            self.assertIn("psycopg[binary]>=3.2", pip_cmd)
+            self.assertIn("sqlalchemy>=2.0", pip_cmd)
+            self.assertIn("pytest>=8.0", pip_cmd)
+            self.assertIn("ruff==0.16.9", pip_cmd)
+
+    def test_no_work_when_provisioned(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pg_bin = Path(tmp)
+            for name in ("initdb", "postgres", "psql"):
+                (pg_bin / name).write_text("", encoding="utf-8")
+            missing = mod.missing_items(
+                pg_bin_dir=pg_bin,
+                find_spec=lambda _: object(),
+                which=lambda _: str(pg_bin / "psql"),
+            )
+            self.assertEqual(missing, [])
+            plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_lints=False,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+            )
+            self.assertEqual(plan, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

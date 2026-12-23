@@ -2155,6 +2155,119 @@ fn pgwire_catalog_and_psql_introspection() {
             r.errors
         );
     }
+
+    // Assert exact returned rows for `\dt`, `\dn`, `\di`, `\d users` (columns, unique index,
+    // check constraint, referenced-by FK), and `\d orders` (outgoing FK) directly over PgClient
+    // so every `psql` meta-command is verified even when no `psql` binary is installed.
+    let dt_q = c.query(
+        "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
+         CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' END AS \"Type\" \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r','p','') \
+           AND n.nspname <> 'pg_catalog' AND n.nspname !~ '^pg_toast' \
+           AND n.nspname <> 'information_schema' \
+           AND pg_catalog.pg_table_is_visible(c.oid) \
+         ORDER BY 1, 2",
+    );
+    assert!(dt_q.errors.is_empty(), "\\dt failed: {dt_q:?}");
+    assert_eq!(
+        dt_q.rows,
+        vec![
+            vec![
+                Some("public".to_owned()),
+                Some("orders".to_owned()),
+                Some("table".to_owned())
+            ],
+            vec![
+                Some("public".to_owned()),
+                Some("users".to_owned()),
+                Some("table".to_owned())
+            ],
+        ]
+    );
+
+    let dn_q = c.query(
+        "SELECT n.nspname AS \"Name\" \
+         FROM pg_catalog.pg_namespace n \
+         WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+         ORDER BY 1",
+    );
+    assert!(dn_q.errors.is_empty(), "\\dn failed: {dn_q:?}");
+    assert!(
+        dn_q.rows
+            .iter()
+            .any(|row| row.first().and_then(Option::as_deref) == Some("public")),
+        "\\dn missing public schema: {dn_q:?}"
+    );
+
+    let di_q = c.query(
+        "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", c2.relname AS \"Table\" \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+         LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid \
+         WHERE c.relkind IN ('i','I','') \
+           AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' \
+           AND pg_catalog.pg_table_is_visible(c.oid) \
+         ORDER BY 1, 2",
+    );
+    assert!(di_q.errors.is_empty(), "\\di failed: {di_q:?}");
+    assert!(
+        di_q.rows
+            .iter()
+            .any(|row| row.get(1).and_then(Option::as_deref) == Some("idx_users_age")),
+        "\\di missing idx_users_age: {di_q:?}"
+    );
+    assert!(
+        di_q.rows
+            .iter()
+            .any(|row| row.get(1).and_then(Option::as_deref) == Some("users_email_key")),
+        "\\di missing users_email_key: {di_q:?}"
+    );
+
+    let checks_q = c.query(&psql_d_queries[3]);
+    assert!(
+        checks_q.rows.iter().any(|row| {
+            row.get(1)
+                .and_then(Option::as_deref)
+                .is_some_and(|def| def.contains("CHECK (age >= 0)"))
+        }),
+        "\\d users missing CHECK (age >= 0): {checks_q:?}"
+    );
+    let ref_by_q = c.query(&psql_d_queries[5]);
+    assert!(
+        ref_by_q.rows.iter().any(|row| {
+            row.get(2).and_then(Option::as_deref).is_some_and(|def| {
+                def.contains("FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE")
+            })
+        }),
+        "\\d users missing Referenced-by FK from orders: {ref_by_q:?}"
+    );
+
+    let orders_oid_q = c.query(
+        "SELECT c.oid FROM pg_catalog.pg_class c \
+         WHERE c.relname ~ '^(orders)$' AND pg_catalog.pg_table_is_visible(c.oid)",
+    );
+    assert!(orders_oid_q.errors.is_empty(), "{orders_oid_q:?}");
+    let orders_oid = orders_oid_q.rows[0][0].as_deref().unwrap();
+    let orders_fk_q = c.query(&format!(
+        "SELECT true AS sametable, conname, \
+         pg_catalog.pg_get_constraintdef(r.oid, true) AS condef, \
+         conrelid::pg_catalog.regclass AS ontable \
+         FROM pg_catalog.pg_constraint r \
+         WHERE r.conrelid = '{orders_oid}' AND r.contype = 'f' AND conparentid = 0 \
+         ORDER BY conname"
+    ));
+    assert!(orders_fk_q.errors.is_empty(), "{orders_fk_q:?}");
+    assert!(
+        orders_fk_q.rows.iter().any(|row| {
+            row.get(2).and_then(Option::as_deref).is_some_and(|def| {
+                def.contains("FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE")
+            })
+        }),
+        "\\d orders missing outgoing FK constraint: {orders_fk_q:?}"
+    );
     c.terminate();
 
     // Live psql \dt / \dn / \di / \d E2E check when psql is installed.

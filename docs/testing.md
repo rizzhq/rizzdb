@@ -132,10 +132,13 @@ cargo xtask count-lines                              # production/support/test l
                                                      # crates/*/src is named *tests.rs or *_loom.rs, or sits under
                                                      # tests/, loom_*/ or a test file's module directory
 
-# 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64; to
-#    reuse its warm target/ cache from direct cargo/nextest calls, set
-#    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"; the compat smoke
-#    skips with a message without PostgreSQL 19, psycopg/sqlalchemy/pytest or as root)
+# 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64 and
+#    stages TMPDIR under /dev/shm when >= 512 MiB is free; to reuse its warm target/ cache from
+#    direct cargo/nextest calls, set
+#    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"; run
+#    `scripts/setup-devbox.py` once on Debian/Ubuntu devboxes to install PostgreSQL 19, psql, and
+#    psycopg/sqlalchemy/pytest so `compat-smoke` runs locally with zero skips)
+scripts/setup-devbox.py --check || scripts/setup-devbox.py
 scripts/check-closeout.py --pre-push && git push origin HEAD:main   # a failing check stops the push
 
 # 3. Deeper local verification or full hosted matrix
