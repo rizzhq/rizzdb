@@ -413,6 +413,10 @@ class CheckCloseoutTests(unittest.TestCase):
             1,
         )
         self.assertNotIn("target/debug/rizzdb-server", nightly)
+        self.assertNotIn("macos-latest", nightly)
+        macos_wf = (ROOT / ".github/workflows/macos-smoke.yml").read_text(encoding="utf-8")
+        self.assertIn("runs-on: macos-latest", macos_wf)
+        self.assertIn("cargo nextest run -p rizzdb-server -p rizzdb --profile ci", macos_wf)
 
         for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
             text = path.read_text(encoding="utf-8")
