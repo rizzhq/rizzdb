@@ -304,14 +304,7 @@ impl<'e> Txn<'e> {
             Ok(exists.then_some((pk_id, encoded)))
         })?;
         if let Some((pk_id, key)) = matched {
-            let entry = (t, pk_id, key);
-            if !self.state.savepoints.is_empty() {
-                if self.state.key_refs.insert(entry.clone()) {
-                    self.state.undo.push(super::UndoEntry::KeyRefAdded(entry));
-                }
-            } else {
-                self.state.key_refs.insert(entry);
-            }
+            self.record_key_ref(t, pk_id, key);
             Ok(true)
         } else {
             Ok(false)
@@ -401,14 +394,7 @@ impl<'e> Txn<'e> {
             Ok(None)
         })?;
         if let Some(prefix) = matched_prefix {
-            let entry = (t, index_id, prefix);
-            if !self.state.savepoints.is_empty() {
-                if self.state.key_refs.insert(entry.clone()) {
-                    self.state.undo.push(super::UndoEntry::KeyRefAdded(entry));
-                }
-            } else {
-                self.state.key_refs.insert(entry);
-            }
+            self.record_key_ref(t, index_id, prefix);
             Ok(true)
         } else {
             Ok(false)

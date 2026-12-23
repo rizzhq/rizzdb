@@ -228,7 +228,8 @@ impl Engine {
                     let is_corruption_rebuild = matches!(
                         reason.as_str(),
                         "file check" | "replay panic" | "settle read error"
-                    ) || reason.starts_with("segment load failed:")
+                    ) || reason
+                        .starts_with("bitmap segment load failed:")
                         || reason.starts_with("json segment load failed:")
                         || reason.starts_with("fts segment load failed:");
                     let target = format!("{rep_key:?}");

@@ -84,24 +84,51 @@ impl IndexSpillCursor {
             if self.offset >= self.file_len {
                 return Ok(None);
             }
-            if self.offset + 4 > self.file_len {
+            let block_offset = self.offset;
+            if self.offset + 8 > self.file_len {
                 return Err(spill_corrupt(
                     &self.file,
-                    self.offset,
-                    "truncated spill block length",
+                    block_offset,
+                    "truncated spill block header",
                 ));
             }
-            let hdr = self.rf.read_at(self.offset, 4)?;
-            let block_len = u32::from_le_bytes(hdr.try_into().expect("4 bytes")) as usize;
-            self.offset += 4;
+            let hdr = self.rf.read_at(self.offset, 8)?;
+            if hdr.len() != 8 {
+                return Err(spill_corrupt(
+                    &self.file,
+                    block_offset,
+                    "short index spill block header read",
+                ));
+            }
+            let block_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+            let want_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
+            self.offset += 8;
             if self.offset + block_len as u64 > self.file_len {
                 return Err(spill_corrupt(
                     &self.file,
-                    self.offset,
+                    block_offset,
                     "truncated spill block body",
                 ));
             }
-            self.buf = self.rf.read_at(self.offset, block_len)?;
+            let buf = self.rf.read_at(self.offset, block_len)?;
+            if buf.len() != block_len {
+                return Err(spill_corrupt(
+                    &self.file,
+                    block_offset,
+                    "short index spill block body read",
+                ));
+            }
+            let got_crc = rizzdb_log::crc32c(&buf);
+            if got_crc != want_crc {
+                return Err(spill_corrupt(
+                    &self.file,
+                    block_offset,
+                    format!(
+                        "index spill block CRC-32C mismatch: got {got_crc:#010x}, expected {want_crc:#010x}"
+                    ),
+                ));
+            }
+            self.buf = buf;
             self.offset += block_len as u64;
             self.pos = 0;
         }
@@ -155,9 +182,13 @@ fn write_index_spill_file(
             }
             let bytes = std::mem::take(block).into_bytes();
             let len = u32::try_from(bytes.len()).expect("index spill block fits u32");
-            f.append(&len.to_le_bytes())?;
+            let crc = rizzdb_log::crc32c(&bytes);
+            let mut hdr = [0u8; 8];
+            hdr[0..4].copy_from_slice(&len.to_le_bytes());
+            hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+            f.append(&hdr)?;
             f.append(&bytes)?;
-            *offset += 4 + u64::from(len);
+            *offset += 8 + u64::from(len);
             Ok(())
         };
         for item in entries {

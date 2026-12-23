@@ -1,12 +1,12 @@
 //! In-memory sharded multi-granularity lock table with `IS`/`IX`/`S`/`X` table intent &
-//! escalation locks, FIFO waiters, on-demand live deadlock DFS, `lock_timeout` on the [`Clock`]
-//! seam, and upgrade-safe cancel/timeout handling (`ADR-0082`).
+//! escalation locks, FIFO waiters, lazy-registered [`WaitGraph`] deadlock detection triggered
+//! after `deadlock_timeout` on the [`Clock`] seam, `lock_timeout`, and upgrade-safe
+//! cancel/timeout handling (`ADR-0082`).
 //!
 //! Lock order inside `RowLockTable`:
-//! `table_shards[0..T]` < `row_shards[0..R]` < `WaiterNode::state`.
-//! Every single-key acquire/release/cancel holds at most one shard lock at a time; only
-//! on-demand deadlock detection acquires all table shards and then all row shards in ascending
-//! index order, guaranteeing strict acyclicity.
+//! `single_shard` (`table_shard` OR `row_shard`) < `wait_graph` (never nested with
+//! `WaiterNode::state`). Every acquire, release, cancel, and deadlock check holds at most **one**
+//! shard lock at a time — zero multi-shard or stop-the-world lock acquisitions.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
@@ -35,6 +35,14 @@ pub(crate) const ROW_LOCK_ENTRY_BYTES: usize = 64;
 /// Polling slice while waiting for a lock so cancellation and `statement_timeout` are observed
 /// promptly without busy-spinning.
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(10);
+
+/// Default delay before a blocked waiter lazily registers in `WaitGraph` and runs cycle detection.
+/// `Duration::ZERO` under `#[cfg(any(loom, shuttle))]` so model checkers explore cycles
+/// immediately without relying on real-time `Condvar::wait_timeout` wakeups.
+#[cfg(not(any(loom, shuttle)))]
+const DEFAULT_DEADLOCK_TIMEOUT: Duration = Duration::from_millis(5);
+#[cfg(any(loom, shuttle))]
+const DEFAULT_DEADLOCK_TIMEOUT: Duration = Duration::ZERO;
 
 /// Result of an internal lock-table acquisition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +175,9 @@ struct WaiterState {
 struct WaiterNode {
     state: Mutex<WaiterState>,
     cv: Condvar,
+    /// 1-bit flag indicating this waiter currently has edges registered in `WaitGraph`.
+    /// Fast-path uncontended/short waits never touch the global `WaitGraph` mutex.
+    in_wait_graph: AtomicBool,
 }
 
 impl WaiterNode {
@@ -177,6 +188,7 @@ impl WaiterNode {
                 closed: false,
             }),
             cv: Condvar::new(),
+            in_wait_graph: AtomicBool::new(false),
         })
     }
 
@@ -196,6 +208,14 @@ impl WaiterNode {
         let _g = lock(&self.state);
         self.cv.notify_one();
     }
+}
+
+/// Lazy-registered global wait-for graph (`waiter_txn -> blocker_txns`).
+/// Acquired strictly under a single shard lock (`single_shard < wait_graph`) only after a
+/// waiter has blocked for `deadlock_timeout`, or when removing an already-registered waiter.
+#[derive(Debug, Default)]
+struct WaitGraph {
+    edges: HashMap<TxnId, Vec<TxnId>>,
 }
 
 #[derive(Debug)]
@@ -253,9 +273,9 @@ impl<M: LockModeOps> LockEntry<M> {
     ///    mode compatible with `w.mode`.
     ///
     /// This predicate is the exact dual of the wait-for edges collected by
-    /// [`LockEntry::collect_wait_edges`], guaranteeing zero stranded waiters and exact deadlock
-    /// detection.
-    fn grant_ready(&mut self) {
+    /// [`LockEntry::collect_waiter_blockers`], guaranteeing zero stranded waiters and exact
+    /// deadlock detection.
+    fn grant_ready(&mut self, wait_graph: &Mutex<WaitGraph>) {
         // Pass 1: upgrade waiters (never blocked by non-upgrade waiters).
         let mut i = 0;
         while i < self.waiters.len() {
@@ -270,6 +290,9 @@ impl<M: LockModeOps> LockEntry<M> {
                     .and_modify(|m| *m = m.join(w.mode))
                     .or_insert(w.mode);
                 w.node.mark_granted();
+                if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
+                    lock(wait_graph).edges.remove(&w.txn);
+                }
             } else {
                 i += 1;
             }
@@ -296,35 +319,58 @@ impl<M: LockModeOps> LockEntry<M> {
                     .and_modify(|m| *m = m.join(w.mode))
                     .or_insert(w.mode);
                 w.node.mark_granted();
+                if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
+                    lock(wait_graph).edges.remove(&w.txn);
+                }
             } else {
                 i += 1;
             }
         }
+
+        // Refresh `wait_graph` edges for any remaining registered waiters whose blockers changed
+        // (e.g. a co-holder released or an earlier waiter canceled), eliminating stale edges that
+        // could cause false `DeadlockDetected`. Lock order: `single_shard < wait_graph`.
+        let mut refreshed: Vec<(TxnId, Vec<TxnId>)> = Vec::new();
+        for w in &self.waiters {
+            if w.node.in_wait_graph.load(Ordering::Acquire)
+                && let Some(blockers) = self.collect_waiter_blockers(&w.node)
+            {
+                refreshed.push((w.txn, blockers));
+            }
+        }
+        if !refreshed.is_empty() {
+            let mut wg = lock(wait_graph);
+            for (txn, blockers) in refreshed {
+                wg.edges.insert(txn, blockers);
+            }
+        }
     }
 
-    /// Collects live wait-for edges (`waiter -> blocker`) from this entry into `adj`.
-    fn collect_wait_edges(&self, adj: &mut HashMap<TxnId, Vec<TxnId>>) {
-        if self.waiters.is_empty() {
-            return;
-        }
-        for (i, w) in self.waiters.iter().enumerate() {
-            let out = adj.entry(w.txn).or_default();
-            for (&h, &hm) in &self.holders {
-                if h != w.txn && !hm.compatible(w.mode) && !out.contains(&h) {
-                    out.push(h);
-                }
-            }
-            if !w.upgrade {
-                for earlier in self.waiters.iter().take(i) {
-                    if earlier.txn != w.txn
-                        && !earlier.mode.compatible(w.mode)
-                        && !out.contains(&earlier.txn)
-                    {
-                        out.push(earlier.txn);
-                    }
-                }
+    /// Returns the blocker transactions currently blocking `node` if `node` is still queued in
+    /// `self.waiters`, or `None` if `node` was already granted/removed.
+    fn collect_waiter_blockers(&self, node: &Arc<WaiterNode>) -> Option<Vec<TxnId>> {
+        let pos = self
+            .waiters
+            .iter()
+            .position(|w| Arc::ptr_eq(&w.node, node))?;
+        let w = &self.waiters[pos];
+        let mut blockers = Vec::new();
+        for (&h, &hm) in &self.holders {
+            if h != w.txn && !hm.compatible(w.mode) && !blockers.contains(&h) {
+                blockers.push(h);
             }
         }
+        if !w.upgrade {
+            for earlier in self.waiters.iter().take(pos) {
+                if earlier.txn != w.txn
+                    && !earlier.mode.compatible(w.mode)
+                    && !blockers.contains(&earlier.txn)
+                {
+                    blockers.push(earlier.txn);
+                }
+            }
+        }
+        Some(blockers)
     }
 
     /// Enqueues `waiter` (upgrades ahead of non-upgrade waiters, preserving FIFO within each).
@@ -344,7 +390,16 @@ impl<M: LockModeOps> LockEntry<M> {
     /// Cancels `node` on timeout/cancel/close. If `node` was concurrently granted before the
     /// shard lock was acquired, restores `txn` to `prev_mode` (`Some(old)` -> downgrade back to
     /// `old`; `None` -> remove `txn` from `holders`), preserving any pre-existing weaker lock.
-    fn cancel_waiter(&mut self, txn: TxnId, node: &Arc<WaiterNode>, prev_mode: Option<M>) {
+    fn cancel_waiter(
+        &mut self,
+        txn: TxnId,
+        node: &Arc<WaiterNode>,
+        prev_mode: Option<M>,
+        wait_graph: &Mutex<WaitGraph>,
+    ) {
+        if node.in_wait_graph.swap(false, Ordering::AcqRel) {
+            lock(wait_graph).edges.remove(&txn);
+        }
         if let Some(pos) = self.waiters.iter().position(|w| Arc::ptr_eq(&w.node, node)) {
             self.waiters.remove(pos);
         } else if lock(&node.state).granted {
@@ -357,7 +412,7 @@ impl<M: LockModeOps> LockEntry<M> {
                 }
             }
         }
-        self.grant_ready();
+        self.grant_ready(wait_graph);
     }
 }
 
@@ -398,6 +453,10 @@ pub(crate) struct RowLockTable {
     table_shards: Box<[Mutex<TableShardMap>]>,
     /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(TableId, RowId)`.
     row_shards: Box<[Mutex<RowShardMap>]>,
+    /// Lazy-registered wait-for graph for single-shard deadlock detection.
+    wait_graph: Mutex<WaitGraph>,
+    /// Delay before a blocked waiter registers in `wait_graph` and runs cycle detection.
+    deadlock_timeout: Duration,
     /// Set on engine close to wake all blocked waiters with `Error::Closed`.
     closed: AtomicBool,
 }
@@ -414,6 +473,18 @@ impl RowLockTable {
     }
 
     pub(crate) fn with_shards(table_shard_count: usize, row_shard_count: usize) -> Self {
+        Self::with_shards_and_deadlock_timeout(
+            table_shard_count,
+            row_shard_count,
+            DEFAULT_DEADLOCK_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn with_shards_and_deadlock_timeout(
+        table_shard_count: usize,
+        row_shard_count: usize,
+        deadlock_timeout: Duration,
+    ) -> Self {
         debug_assert!(table_shard_count > 0 && row_shard_count > 0);
         let mut table_shards = Vec::with_capacity(table_shard_count);
         for _ in 0..table_shard_count {
@@ -426,16 +497,21 @@ impl RowLockTable {
         Self {
             table_shards: table_shards.into_boxed_slice(),
             row_shards: row_shards.into_boxed_slice(),
+            wait_graph: Mutex::new(WaitGraph::default()),
+            deadlock_timeout,
             closed: AtomicBool::new(false),
         }
     }
 
-    /// Returns `true` when no table or row locks/waiters remain in any shard (for models/tests).
+    /// Returns `true` when no table or row locks/waiters or wait-graph edges remain (for models/tests).
     #[cfg(all(test, any(loom, shuttle)))]
     pub(crate) fn is_empty(&self) -> bool {
         let table_guards: Vec<_> = self.table_shards.iter().map(lock).collect();
         let row_guards: Vec<_> = self.row_shards.iter().map(lock).collect();
-        table_guards.iter().all(|g| g.is_empty()) && row_guards.iter().all(|g| g.is_empty())
+        let wg_empty = lock(&self.wait_graph).edges.is_empty();
+        table_guards.iter().all(|g| g.is_empty())
+            && row_guards.iter().all(|g| g.is_empty())
+            && wg_empty
     }
 
     /// Marks the lock table closed and wakes every blocked waiter so they fail with `Error::Closed`.
@@ -543,11 +619,17 @@ impl RowLockTable {
             }
         };
 
-        // Check for deadlock over live lock-table state; cancels `node` atomically on cycle.
-        self.detect_deadlock_and_cancel(txn, EntryTarget::Table(table), &node)?;
-
-        match self.wait_on_node(&node, table, deadline, stmt, clock) {
+        match self.wait_on_node(
+            txn,
+            EntryTarget::Table(table),
+            &node,
+            table,
+            deadline,
+            stmt,
+            clock,
+        ) {
             Ok(()) => Ok(AcquireResult::AfterWait),
+            Err(Error::DeadlockDetected) => Err(Error::DeadlockDetected),
             Err(e) => {
                 self.cancel_table_waiter(table, txn, &node, prev_mode);
                 Err(e)
@@ -675,11 +757,17 @@ impl RowLockTable {
             }
         };
 
-        // Check for deadlock over live lock-table state; cancels `node` atomically on cycle.
-        self.detect_deadlock_and_cancel(txn, EntryTarget::Row(table, row), &node)?;
-
-        match self.wait_on_node(&node, table, deadline, stmt, clock) {
+        match self.wait_on_node(
+            txn,
+            EntryTarget::Row(table, row),
+            &node,
+            table,
+            deadline,
+            stmt,
+            clock,
+        ) {
             Ok(()) => Ok(AcquireResult::AfterWait),
+            Err(Error::DeadlockDetected) => Err(Error::DeadlockDetected),
             Err(e) => {
                 self.cancel_row_waiter(table, row, txn, &node, prev_mode);
                 Err(e)
@@ -706,7 +794,7 @@ impl RowLockTable {
                     entry.holders.remove(&txn);
                 }
             }
-            entry.grant_ready();
+            entry.grant_ready(&self.wait_graph);
             if entry.is_empty() {
                 map.remove(&table);
             }
@@ -720,7 +808,7 @@ impl RowLockTable {
         let mut map = lock(shard);
         if let Some(entry) = map.get_mut(&(table, row)) {
             entry.holders.remove(&txn);
-            entry.grant_ready();
+            entry.grant_ready(&self.wait_graph);
             if entry.is_empty() {
                 map.remove(&(table, row));
             }
@@ -735,7 +823,7 @@ impl RowLockTable {
             let mut map = lock(shard);
             if let Some(entry) = map.get_mut(&(table, row)) {
                 entry.holders.remove(&txn);
-                entry.grant_ready();
+                entry.grant_ready(&self.wait_graph);
                 if entry.is_empty() {
                     map.remove(&(table, row));
                 }
@@ -754,7 +842,7 @@ impl RowLockTable {
             let mut map = lock(shard);
             if let Some(entry) = map.get_mut(&(table, row)) {
                 entry.holders.remove(&txn);
-                entry.grant_ready();
+                entry.grant_ready(&self.wait_graph);
                 if entry.is_empty() {
                     map.remove(&(table, row));
                 }
@@ -769,7 +857,7 @@ impl RowLockTable {
             let mut map = lock(shard);
             if let Some(entry) = map.get_mut(&table) {
                 entry.holders.remove(&txn);
-                entry.grant_ready();
+                entry.grant_ready(&self.wait_graph);
                 if entry.is_empty() {
                     map.remove(&table);
                 }
@@ -780,91 +868,84 @@ impl RowLockTable {
         }
     }
 
-    /// On-demand deadlock DFS directly over live `(holders, waiters)` across all shards.
+    /// Single-shard lazy wait-graph registration and deadlock DFS.
     ///
-    /// Locks `table_shards[0..T]` then `row_shards[0..R]` in strict ascending order. If `node`
-    /// is still queued and `txn` lies on a wait-for cycle, removes `node` and runs `grant_ready()`
-    /// *before* releasing the shard locks so at most one transaction aborts per cycle.
-    fn detect_deadlock_and_cancel(
+    /// Acquires **only** the single shard for `target`, then `wait_graph` (`single_shard <
+    /// wait_graph`). If `node` is still queued, registers `txn -> blockers` and checks for a
+    /// cycle reaching `txn`. On cycle, atomically unregisters `txn`, removes `node` from the
+    /// shard's waiter queue, runs `grant_ready`, and returns `Err(Error::DeadlockDetected)`.
+    fn register_and_check_deadlock(
         &self,
         txn: TxnId,
         target: EntryTarget,
         node: &Arc<WaiterNode>,
     ) -> Result<()> {
-        let mut table_guards: Vec<_> = self.table_shards.iter().map(lock).collect();
-        let mut row_guards: Vec<_> = self.row_shards.iter().map(lock).collect();
-
-        // Confirm our waiter is still queued (another thread may have granted it concurrently).
-        let still_queued = match target {
-            EntryTarget::Table(t) => {
-                let idx = table_shard_index(t, self.table_shards.len());
-                table_guards[idx]
-                    .get(&t)
-                    .is_some_and(|e| e.waiters.iter().any(|w| Arc::ptr_eq(&w.node, node)))
-            }
-            EntryTarget::Row(t, r) => {
-                let idx = row_shard_index(t, r, self.row_shards.len());
-                row_guards[idx]
-                    .get(&(t, r))
-                    .is_some_and(|e| e.waiters.iter().any(|w| Arc::ptr_eq(&w.node, node)))
-            }
-        };
-        if !still_queued {
-            return Ok(());
-        }
-
-        let mut adj: HashMap<TxnId, Vec<TxnId>> = HashMap::new();
-        for g in &table_guards {
-            for entry in g.values() {
-                entry.collect_wait_edges(&mut adj);
-            }
-        }
-        for g in &row_guards {
-            for entry in g.values() {
-                entry.collect_wait_edges(&mut adj);
-            }
-        }
-
-        if !has_cycle_to(&adj, txn) {
-            return Ok(());
-        }
-
-        // Remove our waiter atomically under the shard locks before returning DeadlockDetected.
         match target {
             EntryTarget::Table(t) => {
-                let idx = table_shard_index(t, self.table_shards.len());
-                if let Some(entry) = table_guards[idx].get_mut(&t) {
-                    if let Some(pos) = entry
-                        .waiters
-                        .iter()
-                        .position(|w| Arc::ptr_eq(&w.node, node))
-                    {
-                        entry.waiters.remove(pos);
-                    }
-                    entry.grant_ready();
+                let shard = &self.table_shards[table_shard_index(t, self.table_shards.len())];
+                let mut map = lock(shard);
+                let Some(entry) = map.get_mut(&t) else {
+                    return Ok(());
+                };
+                if self.check_entry_deadlock(txn, node, entry) {
                     if entry.is_empty() {
-                        table_guards[idx].remove(&t);
+                        map.remove(&t);
                     }
+                    return Err(Error::DeadlockDetected);
                 }
             }
             EntryTarget::Row(t, r) => {
-                let idx = row_shard_index(t, r, self.row_shards.len());
-                if let Some(entry) = row_guards[idx].get_mut(&(t, r)) {
-                    if let Some(pos) = entry
-                        .waiters
-                        .iter()
-                        .position(|w| Arc::ptr_eq(&w.node, node))
-                    {
-                        entry.waiters.remove(pos);
-                    }
-                    entry.grant_ready();
+                let shard = &self.row_shards[row_shard_index(t, r, self.row_shards.len())];
+                let mut map = lock(shard);
+                let Some(entry) = map.get_mut(&(t, r)) else {
+                    return Ok(());
+                };
+                if self.check_entry_deadlock(txn, node, entry) {
                     if entry.is_empty() {
-                        row_guards[idx].remove(&(t, r));
+                        map.remove(&(t, r));
                     }
+                    return Err(Error::DeadlockDetected);
                 }
             }
         }
-        Err(Error::DeadlockDetected)
+        Ok(())
+    }
+
+    /// Helper invoked while holding a single shard lock: registers `txn`'s current blockers in
+    /// `wait_graph` and cancels `node` atomically if a cycle is detected. Returns `true` on cycle.
+    fn check_entry_deadlock<M: LockModeOps>(
+        &self,
+        txn: TxnId,
+        node: &Arc<WaiterNode>,
+        entry: &mut LockEntry<M>,
+    ) -> bool {
+        let Some(blockers) = entry.collect_waiter_blockers(node) else {
+            return false;
+        };
+        let is_cycle = {
+            let mut wg = lock(&self.wait_graph);
+            wg.edges.insert(txn, blockers);
+            node.in_wait_graph.store(true, Ordering::Release);
+            if has_cycle_to(&wg.edges, txn) {
+                wg.edges.remove(&txn);
+                node.in_wait_graph.store(false, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if !is_cycle {
+            return false;
+        }
+        if let Some(pos) = entry
+            .waiters
+            .iter()
+            .position(|w| Arc::ptr_eq(&w.node, node))
+        {
+            entry.waiters.remove(pos);
+        }
+        entry.grant_ready(&self.wait_graph);
+        true
     }
 
     fn cancel_row_waiter(
@@ -878,7 +959,7 @@ impl RowLockTable {
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
         let mut map = lock(shard);
         if let Some(entry) = map.get_mut(&(table, row)) {
-            entry.cancel_waiter(txn, node, prev_mode);
+            entry.cancel_waiter(txn, node, prev_mode, &self.wait_graph);
             if entry.is_empty() {
                 map.remove(&(table, row));
             }
@@ -895,16 +976,20 @@ impl RowLockTable {
         let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
         let mut map = lock(shard);
         if let Some(entry) = map.get_mut(&table) {
-            entry.cancel_waiter(txn, node, prev_mode);
+            entry.cancel_waiter(txn, node, prev_mode, &self.wait_graph);
             if entry.is_empty() {
                 map.remove(&table);
             }
         }
     }
 
-    /// Blocks on `node` until granted, closed, cancelled, or `deadline` passes on `clock`.
+    /// Blocks on `node` until granted, closed, cancelled, deadlocked (after `deadlock_timeout`
+    /// on `clock`), or `deadline` passes on `clock`.
+    #[allow(clippy::too_many_arguments)]
     fn wait_on_node(
         &self,
+        txn: TxnId,
+        target: EntryTarget,
         node: &Arc<WaiterNode>,
         table: TableId,
         deadline: Option<crate::MonoTime>,
@@ -918,6 +1003,10 @@ impl RowLockTable {
         });
         clock.on_advance(std::sync::Arc::downgrade(&clock_wake));
 
+        let mut deadlock_check_at = clock.now().saturating_add(self.deadlock_timeout);
+        #[cfg(loom)]
+        let mut checked_once = false;
+
         let mut guard = lock(&node.state);
         loop {
             if guard.granted {
@@ -927,15 +1016,42 @@ impl RowLockTable {
                 return Err(Error::Closed);
             }
             stmt.check_cancel()?;
-            let slice = if let Some(dl) = deadline {
-                let now = clock.now();
-                if now >= dl {
-                    return Err(Error::LockNotAvailable { table });
+
+            let now = clock.now();
+            if let Some(dl) = deadline
+                && now >= dl
+            {
+                return Err(Error::LockNotAvailable { table });
+            }
+
+            // Lazy wait-graph registration & cycle check once `deadlock_timeout` has elapsed.
+            #[cfg(loom)]
+            let should_check = !checked_once && now >= deadlock_check_at;
+            #[cfg(not(loom))]
+            let should_check = now >= deadlock_check_at;
+            if should_check {
+                drop(guard);
+                self.register_and_check_deadlock(txn, target, node)?;
+                #[cfg(loom)]
+                {
+                    checked_once = true;
                 }
-                dl.saturating_since(now).min(WAIT_POLL_SLICE)
-            } else {
-                WAIT_POLL_SLICE
-            };
+                deadlock_check_at = clock
+                    .now()
+                    .saturating_add(self.deadlock_timeout.max(WAIT_POLL_SLICE));
+                guard = lock(&node.state);
+                continue;
+            }
+
+            let mut slice = WAIT_POLL_SLICE;
+            if let Some(dl) = deadline {
+                slice = slice.min(dl.saturating_since(now));
+            }
+            #[cfg(not(loom))]
+            {
+                slice = slice.min(deadlock_check_at.saturating_since(now));
+            }
+
             // `Clock::before_wait` may advance a `SimClock` synchronously and fire `clock_wake`
             // (`WaiterNode::notify`), which locks `node.state`; release `guard` across the call.
             drop(guard);

@@ -1565,7 +1565,9 @@ impl<'e> Txn<'e> {
                 self.maybe_spill_before(64)?;
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
                 self.insert_delete_and_remove_own_key(t, id, key.as_ref(), len)?;
-                if let Some(row) = preimage {
+                if !self.state.overlay.is_spilled()
+                    && let Some(row) = preimage
+                {
                     self.state.delete_preimages.insert((t, id), row);
                 }
                 self.state.indexes.record_with_undo(

@@ -817,6 +817,17 @@ impl<'e> Txn<'e> {
                 });
             }
         }
+        for &(table, index) in &self.state.key_ref_overflow {
+            if section
+                .conflicts
+                .any_index_freed_after(table, index, self.snapshot.read_ts)
+            {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: ConflictTarget::Row(RowId::new(0)),
+                });
+            }
+        }
         // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
         //    concurrent commit asserted existence of that key after `read_ts`.
         for (t, index, key) in &tuples.freed {
@@ -875,15 +886,21 @@ impl<'e> Txn<'e> {
                 }
                 // Referenced parent tables must also remain live (catching concurrent DROP or
                 // TRUNCATE of a parent table, or DROP INDEX of a referenced unique index).
-                for (t, index, _) in &self.state.key_refs {
-                    let def = store.catalog.table_def(latest, *t)?;
-                    if def.primary_key_index != Some(*index)
-                        && store.catalog.index_version(latest, *t)
+                for (t, index) in self
+                    .state
+                    .key_refs
+                    .iter()
+                    .map(|(t, idx, _)| (*t, *idx))
+                    .chain(self.state.key_ref_overflow.iter().copied())
+                {
+                    let def = store.catalog.table_def(latest, t)?;
+                    if def.primary_key_index != Some(index)
+                        && store.catalog.index_version(latest, t)
                             != store
                                 .catalog
-                                .index_version(self.snapshot.catalog_version, *t)
+                                .index_version(self.snapshot.catalog_version, t)
                     {
-                        return Err(Error::SchemaChanged { table: *t });
+                        return Err(Error::SchemaChanged { table: t });
                     }
                 }
             }
@@ -997,6 +1014,14 @@ impl<'e> Txn<'e> {
             tuples.freed,
             self.state.key_refs.iter().cloned(),
         );
+        if !self.state.key_ref_overflow.is_empty() {
+            let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
+            for &(t, idx) in &self.state.key_ref_overflow {
+                overflow.ref_indexes.insert((t, idx));
+            }
+            overflow.finalize_bytes();
+            section.conflicts.record_chunked(overflow);
+        }
         engine
             .lsm_env
             .counters
@@ -1271,6 +1296,9 @@ impl<'e> Txn<'e> {
         for (t, idx, k) in &self.state.key_refs {
             conflict_summary.note_key_ref(*t, *idx, k.clone());
         }
+        for &(t, idx) in &self.state.key_ref_overflow {
+            conflict_summary.ref_indexes.insert((t, idx));
+        }
         conflict_summary.finalize_bytes();
         let unprobed_unique = self.state.indexes.unprobed_unique_indexes();
         let prepared_at = now();
@@ -1347,6 +1375,21 @@ impl<'e> Txn<'e> {
                 );
             }
         }
+        for &(table, index) in &self.state.key_ref_overflow {
+            if section
+                .conflicts
+                .any_index_freed_after(table, index, self.snapshot.read_ts)
+            {
+                return abort_and_return(
+                    section,
+                    wal_hold,
+                    Error::WriteConflict {
+                        table,
+                        target: ConflictTarget::Row(RowId::new(0)),
+                    },
+                );
+            }
+        }
 
         // Schema checks against latest catalog (written tables and referenced FK parents).
         let catalog_version = {
@@ -1386,21 +1429,27 @@ impl<'e> Txn<'e> {
                 }
                 // Referenced parent tables must remain live and keep their referenced unique
                 // index version (matching `validate_and_assign`).
-                for (t, index, _) in &self.state.key_refs {
-                    let def = match store.catalog.table_def(latest, *t) {
+                for (t, index) in self
+                    .state
+                    .key_refs
+                    .iter()
+                    .map(|(t, idx, _)| (*t, *idx))
+                    .chain(self.state.key_ref_overflow.iter().copied())
+                {
+                    let def = match store.catalog.table_def(latest, t) {
                         Ok(d) => d,
                         Err(e) => return abort_and_return(section, wal_hold, e),
                     };
-                    if def.primary_key_index != Some(*index)
-                        && store.catalog.index_version(latest, *t)
+                    if def.primary_key_index != Some(index)
+                        && store.catalog.index_version(latest, t)
                             != store
                                 .catalog
-                                .index_version(self.snapshot.catalog_version, *t)
+                                .index_version(self.snapshot.catalog_version, t)
                     {
                         return abort_and_return(
                             section,
                             wal_hold,
-                            Error::SchemaChanged { table: *t },
+                            Error::SchemaChanged { table: t },
                         );
                     }
                 }
