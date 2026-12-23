@@ -650,7 +650,13 @@ fn verify_offline_is_strictly_read_only_on_chmod_a_w_dir() {
         let engine = Engine::create(vfs, cfg.clone()).unwrap();
         let (tid, _) = engine.create_table(docs_table()).unwrap();
         let _ = engine
-            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .create_ordered_index_ready(
+                "docs_cat_ord",
+                tid,
+                vec![ColumnId::new(1)],
+                false,
+                Duration::from_secs(30),
+            )
             .unwrap();
         let _ = engine
             .create_index("docs_cat_bmp", tid, ColumnId::new(1))

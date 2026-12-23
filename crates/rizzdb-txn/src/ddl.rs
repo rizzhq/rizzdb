@@ -342,6 +342,29 @@ impl EngineInner {
         self.create_ordered_index_with_desc(name, table, columns, desc, unique)
     }
 
+    /// Creates ordered index `name` on `columns` of `table` and waits deterministically up to
+    /// `timeout` until `IndexReady` is visible (`visible_ts >= ready_ts`), returning
+    /// `(index_id, ready_ts)`.
+    ///
+    /// Prefer this over [`Self::create_ordered_index`] whenever the caller expects subsequent
+    /// snapshots to read through the index immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::create_ordered_index`] or [`Self::wait_index_ready`].
+    pub fn create_ordered_index_ready(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+        timeout: std::time::Duration,
+    ) -> Result<(IndexId, Timestamp)> {
+        let (idx, _) = self.create_ordered_index(name, table, columns, unique)?;
+        let ready_ts = self.wait_index_ready(idx, timeout)?;
+        Ok((idx, ready_ts))
+    }
+
     /// Creates an ordered secondary index with explicit per-column `DESC` flags
     /// (`desc.len() == columns.len()`, `true` = descending).
     ///
