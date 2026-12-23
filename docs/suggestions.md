@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-23 (ISS-919z): CI fast failed on write_overlay_metamorphic_spill_equivalence_all_access_paths with NotCovered because create_ordered_index builds asynchronously and wait_index_ready(ord_ix) was omitted (masked on fast local devbox). Also add a lint or test-helper guard so tests creating ordered indexes wait for readiness deterministically.
