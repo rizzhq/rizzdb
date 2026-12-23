@@ -300,7 +300,13 @@ impl<'a> SortedSetOpIter<'a> {
             });
         };
 
-        let mut left = if rc.metered() && storage.create_spill_file().is_some() {
+        // Spill left to disk only when remaining memory is tight so the right side gets the full
+        // pool; under generous pools, keep both sides in memory with zero spill I/O.
+        let spill_left = storage.create_spill_file().is_some()
+            && rc
+                .remaining_bytes()
+                .is_some_and(|rem| rem < rc.scan_batch_headroom().max(64 * 1024).saturating_mul(8));
+        let mut left = if spill_left {
             left_sorter.finish_on_disk()?
         } else {
             left_sorter.finish()?

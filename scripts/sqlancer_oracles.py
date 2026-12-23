@@ -794,7 +794,20 @@ def generate_sqlsmith_queries(
 
     queries: list[str] = []
     for i in range(count):
-        shape = rng.choice(("plain", "join", "group", "cte", "subquery"))
+        shape = rng.choice(
+            (
+                "plain",
+                "join",
+                "right_full_join",
+                "group",
+                "cte",
+                "cte_dag",
+                "recursive_cte",
+                "window",
+                "set_op",
+                "subquery",
+            )
+        )
         t1 = rng.choice(tables)
         if shape == "plain":
             scope = [("t0", t1)]
@@ -810,9 +823,13 @@ def generate_sqlsmith_queries(
                 f"ORDER BY t0.id ASC, v1 DESC NULLS LAST, v2 ASC NULLS LAST "
                 f"LIMIT {lim} OFFSET {off}"
             )
-        elif shape == "join" and len(tables) >= 2:
+        elif shape in ("join", "right_full_join") and len(tables) >= 2:
             t2 = rng.choice([t for t in tables if t.name != t1.name])
-            jk = rng.choice(("INNER", "LEFT"))
+            jk = (
+                rng.choice(("RIGHT", "FULL OUTER"))
+                if shape == "right_full_join"
+                else rng.choice(("INNER", "LEFT"))
+            )
             scope = [("t0", t1), ("t1", t2)]
             on_col1 = col_refs_of([("t0", t1)], "bigint")[0]
             on_col2 = col_refs_of([("t1", t2)], "bigint")[0]
@@ -823,7 +840,7 @@ def generate_sqlsmith_queries(
                 f"SELECT t0.id AS id0, t1.id AS id1, {e1} AS expr1 "
                 f"FROM {t1.name} t0 {jk} JOIN {t2.name} t1 ON {on_col1} = {on_col2} "
                 f"WHERE {pred} "
-                f"ORDER BY id0 ASC, id1 ASC NULLS LAST LIMIT {lim}"
+                f"ORDER BY id0 ASC NULLS LAST, id1 ASC NULLS LAST LIMIT {lim}"
             )
         elif shape == "group":
             scope = [("t0", t1)]
@@ -849,6 +866,59 @@ def generate_sqlsmith_queries(
                 f"SELECT id, val, COALESCE(val, 0) + 1 AS next_val FROM cte_{i} "
                 f"ORDER BY id ASC LIMIT {rng.randint(2, 10)}"
             )
+        elif shape == "cte_dag":
+            scope = [("t0", t1)]
+            pred = gen_bool_expr(scope, 1)
+            e1 = gen_int_expr(scope, 1)
+            mat = rng.choice(("MATERIALIZED", "NOT MATERIALIZED", ""))
+            mat_kw = f"{mat} " if mat else ""
+            q = (
+                f"WITH c1 AS {mat_kw}(SELECT t0.id, {e1} AS val FROM {t1.name} t0 WHERE {pred}), "
+                f"c2 AS (SELECT id, COALESCE(val, 0) * 2 AS doubled FROM c1) "
+                f"SELECT a.id, a.val, b.doubled FROM c1 a INNER JOIN c2 b ON a.id = b.id "
+                f"ORDER BY a.id ASC LIMIT {rng.randint(2, 12)}"
+            )
+        elif shape == "recursive_cte":
+            union_kw = rng.choice(("UNION ALL", "UNION"))
+            max_n = rng.randint(4, 10)
+            q = (
+                f"WITH RECURSIVE r(n, s) AS ("
+                f"SELECT 1, 1 {union_kw} SELECT n + 1, s + n + 1 FROM r WHERE n < {max_n}"
+                f") SELECT n, s FROM r ORDER BY n ASC"
+            )
+        elif shape == "window":
+            scope = [("t0", t1)]
+            int_cols = col_refs_of(scope, "bigint")
+            text_cols = col_refs_of(scope, "text")
+            icol = rng.choice(int_cols)
+            pcol = rng.choice(text_cols) if text_cols else "t0.id"
+            pred = gen_bool_expr(scope, 1)
+            frame = rng.choice(
+                (
+                    "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                    "",
+                )
+            )
+            frame_sql = f" {frame}" if frame else ""
+            part_sql = f"PARTITION BY {pcol} " if rng.random() < 0.7 else ""
+            q = (
+                f"SELECT t0.id, ROW_NUMBER() OVER ({part_sql}ORDER BY {icol} ASC NULLS LAST, t0.id ASC) AS rn, "
+                f"SUM({icol}) OVER ({part_sql}ORDER BY {icol} ASC NULLS LAST, t0.id ASC{frame_sql}) AS wsum "
+                f"FROM {t1.name} t0 WHERE {pred} "
+                f"ORDER BY t0.id ASC LIMIT {rng.randint(3, 15)}"
+            )
+        elif shape == "set_op":
+            t2 = rng.choice(tables)
+            c1 = col_refs_of([("t0", t1)], "bigint")[0]
+            c2 = next(c.name for c in t2.columns if c.data_type == "bigint")
+            op = rng.choice(("INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL", "UNION"))
+            q = (
+                f"SELECT {c1} AS k FROM {t1.name} t0 "
+                f"{op} "
+                f"SELECT {c2} AS k FROM {t2.name} "
+                f"ORDER BY k ASC NULLS LAST LIMIT 15"
+            )
         else:
             t2 = rng.choice(tables)
             scope = [("t0", t1)]
@@ -856,7 +926,7 @@ def generate_sqlsmith_queries(
             int_cols2 = [c.name for c in t2.columns if c.data_type == "bigint"]
             c1 = rng.choice(int_cols1)
             c2 = rng.choice(int_cols2)
-            sub_kind = rng.choice(("in", "exists", "scalar"))
+            sub_kind = rng.choice(("in", "exists", "scalar", "correlated"))
             if sub_kind == "in":
                 q = (
                     f"SELECT t0.id, {c1} FROM {t1.name} t0 "
@@ -868,6 +938,13 @@ def generate_sqlsmith_queries(
                     f"SELECT t0.id, {c1} FROM {t1.name} t0 "
                     f"WHERE EXISTS (SELECT 1 FROM {t2.name} WHERE {c2} > 0) "
                     f"AND {gen_bool_expr(scope, 1)} ORDER BY t0.id ASC LIMIT 12"
+                )
+            elif sub_kind == "correlated":
+                q = (
+                    f"SELECT t0.id, {c1}, "
+                    f"(SELECT COUNT(*) FROM {t2.name} s WHERE s.{c2} = {c1}) AS match_cnt "
+                    f"FROM {t1.name} t0 WHERE {gen_bool_expr(scope, 1)} "
+                    f"ORDER BY t0.id ASC LIMIT 12"
                 )
             else:
                 q = (
@@ -992,5 +1069,51 @@ def run_sqlsmith_fuzzer(
                 else:
                     failed += 1
                     failures.append(f"[sqlsmith/{layout}/{qi}] seed={seed} {diff} | SQL: {q}")
+
+    # Differential check for native ARRAY (including inner NULLs, mixed-scale NUMERIC[], and
+    # USING ORDERED), UUID, and TIMESTAMPTZ across PG 19 and RizzDB.
+    typed_setup_pg = [
+        "DROP TABLE IF EXISTS sm_typed",
+        (
+            "CREATE TABLE sm_typed (id BIGINT PRIMARY KEY, arr INT[], decs NUMERIC(10,2)[], "
+            "u UUID, ts TIMESTAMPTZ)"
+        ),
+        (
+            "INSERT INTO sm_typed VALUES "
+            "(1, ARRAY[1, 2, 3], ARRAY[1.50, 2.00], "
+            "'550e8400-e29b-41d4-a716-446655440001'::uuid, '2026-01-15T10:30:00Z'::timestamptz), "
+            "(2, ARRAY[1, NULL, 3], ARRAY[1.5, 2.00], "
+            "'550e8400-e29b-41d4-a716-446655440002'::uuid, '2026-01-15T11:30:00+01:00'::timestamptz), "
+            "(3, ARRAY[2, 1], ARRAY[0.00], NULL, NULL), "
+            "(4, NULL, NULL, "
+            "'550e8400-e29b-41d4-a716-446655440000'::uuid, '2025-12-31T23:59:59Z'::timestamptz)"
+        ),
+    ]
+    typed_queries = [
+        "SELECT id, arr, u, ts FROM sm_typed ORDER BY arr ASC NULLS LAST, id ASC",
+        "SELECT id FROM sm_typed WHERE arr = ARRAY[1, 2, 3] ORDER BY id ASC",
+        "SELECT id FROM sm_typed WHERE arr IS DISTINCT FROM ARRAY[1, NULL, 3] ORDER BY id ASC",
+        "SELECT id FROM sm_typed WHERE decs = ARRAY[1.50, 2.00] ORDER BY id ASC",
+        "SELECT id, ts FROM sm_typed ORDER BY ts ASC NULLS FIRST, id ASC",
+        "SELECT id, u FROM sm_typed ORDER BY u ASC NULLS LAST, id ASC",
+    ]
+    with (
+        psycopg_mod.connect(pg_dsn, autocommit=True, row_factory=tuple_row) as pg_c,
+        psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as rz_c,
+    ):
+        for stmt in typed_setup_pg:
+            pg_c.execute(stmt)
+            rz_c.execute(stmt)
+        rz_c.execute("CREATE INDEX idx_sm_typed_arr ON sm_typed USING ORDERED (arr ASC, id ASC)")
+        rz_c.execute("CREATE INDEX idx_sm_typed_ts ON sm_typed USING ORDERED (ts ASC, id ASC)")
+        for qi, q in enumerate(typed_queries):
+            pg_out = _exec_query(pg_c, psycopg_mod, q)
+            rz_out = _exec_query(rz_c, psycopg_mod, q)
+            diff = compare_fn(pg_out, rz_out, ordered=True, check_sqlstate=False, sql=q)
+            if diff is None:
+                passed += 1
+            else:
+                failed += 1
+                failures.append(f"[sqlsmith/typed/{qi}] seed={seed} {diff} | SQL: {q}")
 
     return (passed, failed, failures, time.monotonic() - t0)

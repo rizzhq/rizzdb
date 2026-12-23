@@ -222,19 +222,10 @@ impl FtsStore {
                         new_doc: Some(doc),
                     });
                 }
-                WriteOp::Update(row, _) => {
-                    let old_dl = old_dls[old_cursor];
-                    old_cursor += 1;
-                    extract_title_body_into(row, def, &ix.spec, &mut new_title, &mut new_body);
-                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                    changes.push(FtsRowChange {
-                        row_id: rid.sequence,
-                        old_doc_len: old_dl,
-                        new_doc: Some(doc),
-                    });
-                }
-                WriteOp::Patch(row, patch_cols, _, _) => {
-                    if !patch_cols.iter().any(|c| ix.spec.contains(c)) {
+                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    if let WriteOp::Patch(_, patch_cols, ..) = op
+                        && !patch_cols.iter().any(|c| ix.spec.contains(c))
+                    {
                         continue;
                     }
                     let old_dl = old_dls[old_cursor];
@@ -507,37 +498,10 @@ impl SegmentFamily for FtsFamily {
                         new_doc: Some(doc),
                     });
                 }
-                WriteOp::Update(row, _) => {
-                    extract_title_body_into(row, table_def, columns, &mut new_title, &mut new_body);
-                    if let Some(vals) = old_by_row.get(&rid) {
-                        extract_title_body_from_slice(
-                            vals,
-                            &col_indices,
-                            &mut old_title,
-                            &mut old_body,
-                        );
-                        if old_title == new_title && old_body == new_body {
-                            continue;
-                        }
-                        let old_dl =
-                            PreparedFtsDoc::doc_len_of_text(&old_title, &old_body, &mut scratch);
-                        let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                        changes.push(FtsRowChange {
-                            row_id: rid.sequence,
-                            old_doc_len: Some(old_dl),
-                            new_doc: Some(doc),
-                        });
-                    } else {
-                        let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                        changes.push(FtsRowChange {
-                            row_id: rid.sequence,
-                            old_doc_len: None,
-                            new_doc: Some(doc),
-                        });
-                    }
-                }
-                WriteOp::Patch(row, patch_cols, _, _) => {
-                    if !patch_cols.iter().any(|c| columns.contains(c)) {
+                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    if let WriteOp::Patch(_, patch_cols, ..) = op
+                        && !patch_cols.iter().any(|c| columns.contains(c))
+                    {
                         continue;
                     }
                     extract_title_body_into(row, table_def, columns, &mut new_title, &mut new_body);

@@ -57,7 +57,12 @@ impl<'a> PartitionSpool<'a> {
             }
             Self::InMem { rows, o_keys, held } => {
                 let bytes = row_bytes(&base_row).saturating_add(row_bytes(&o_key));
-                if held.try_grow(bytes)? {
+                const SPOOL_HEADROOM: usize = 32 * 1024;
+                let has_headroom = held
+                    .resources()
+                    .remaining_bytes()
+                    .is_none_or(|rem| rem >= bytes.saturating_add(SPOOL_HEADROOM));
+                if has_headroom && held.try_grow(bytes)? {
                     rows.push(base_row);
                     o_keys.push(o_key);
                     return Ok(());

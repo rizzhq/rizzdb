@@ -937,10 +937,78 @@ fn eval_spilled_agg(
                     out,
                 );
             }
+            return eval_spilled_sliding_rows_ring(
+                call, agg_func, is_star, input_ty, part_file, base_width, m, n_pre, n_fol, env, out,
+            );
         }
     }
 
     Err(Error::MemoryBudgetExceeded { used: m, budget: 0 })
+}
+
+/// Evaluates any non-invertible aggregate (e.g. `Decimal`/`Float64` `SUM`/`AVG`) over a bounded
+/// `ROWS BETWEEN n_pre PRECEDING AND n_fol FOLLOWING` frame on a spilled partition using a
+/// bounded ring buffer of size `n_pre + n_fol + 1`.
+#[allow(clippy::too_many_arguments)]
+fn eval_spilled_sliding_rows_ring(
+    call: &WindowCall,
+    agg_func: AggFunc,
+    is_star: bool,
+    input_ty: Option<rizzdb_core::DataType>,
+    part_file: &SpillFile,
+    base_width: usize,
+    m: usize,
+    n_pre: usize,
+    n_fol: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let mut head = part_file.reader()?;
+    let mut head_idx = 0usize;
+    let mut ring: VecDeque<(usize, Option<Value>)> = VecDeque::new();
+    let mut held = Reservation::new(env.rc);
+    for i in 0..m {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let lo = i.saturating_sub(n_pre);
+        let hi = (i.saturating_add(n_fol) + 1).min(m);
+        while head_idx < hi {
+            let Some(rec) = head.next_row()? else {
+                break;
+            };
+            let val = eval_agg_arg(call, &rec[..base_width], env)?;
+            let b = val
+                .as_ref()
+                .map_or(0, rizzdb_core::query_memory::value_bytes)
+                .saturating_add(24);
+            held.grow(b)?;
+            ring.push_back((head_idx, val));
+            head_idx += 1;
+        }
+        while ring.front().is_some_and(|(idx, _)| *idx < lo) {
+            if let Some((_, old)) = ring.pop_front() {
+                let b = old
+                    .as_ref()
+                    .map_or(0, rizzdb_core::query_memory::value_bytes)
+                    .saturating_add(24);
+                held.shrink(b);
+            }
+        }
+        let mut agg_mem = Reservation::new(env.rc);
+        let mut state = AggState::new(agg_func).with_input(input_ty);
+        for (_, v) in &ring {
+            if let Some(val) = v {
+                if is_star {
+                    state.push_star();
+                } else {
+                    state.push(val.clone(), &mut agg_mem)?;
+                }
+            }
+        }
+        out.append_row(&[state.finish()?])?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
