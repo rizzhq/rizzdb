@@ -386,6 +386,16 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.u8(17);
             w.raw(b);
         }
+        Value::Timestamptz(t) => {
+            w.u8(18);
+            w.i64(t.micros());
+        }
+        Value::Array(a) => {
+            let bytes = a.as_bytes();
+            w.u8(19);
+            w.len(bytes.len());
+            w.raw(bytes);
+        }
     }
 }
 
@@ -449,6 +459,14 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let raw: [u8; 16] = r.bytes(16)?.try_into().expect("16 bytes");
             Value::Uuid(raw)
         }
+        18 => Value::timestamptz_micros(r.i64()?).map_err(|e| e.to_string())?,
+        19 => {
+            let n = r.u32()? as usize;
+            let raw = r.bytes(n)?;
+            let arr =
+                rizzdb_core::ArrayVal::from_bytes(Arc::from(raw)).map_err(|e| e.to_string())?;
+            Value::Array(arr)
+        }
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -459,6 +477,8 @@ pub const TAG_BLOB_TEXT: u8 = 11;
 pub const TAG_BLOB_JSON: u8 = 12;
 /// Value tag for an out-of-row [`Value::Bytes`] [`BlobRef`] (`ADR-0089`).
 pub const TAG_BLOB_BYTES: u8 = 13;
+/// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `ADR-0104`).
+pub const TAG_BLOB_ARRAY: u8 = 20;
 
 /// Encodes an out-of-row blob reference (`1 + 24` bytes, `ADR-0089`).
 pub fn put_blob_ref(w: &mut Writer, kind: BlobKind, bref: BlobRef) {
@@ -479,12 +499,12 @@ pub fn get_blob_ref(r: &mut Reader<'_>) -> DecodeResult<BlobRef> {
     Ok(bref)
 }
 
-/// Decodes one value, resolving an out-of-row blob tag (`11..=13`) through `blobs` when present.
+/// Decodes one value, resolving an out-of-row blob tag (`11..=13`, `20`) through `blobs` when present.
 pub fn get_value_or_blob(
     r: &mut Reader<'_>,
     blobs: Option<&dyn BlobReader>,
 ) -> DecodeResult<Value> {
-    if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+    if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
         r.pos += 1;
         let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
         let bref = get_blob_ref(r)?;
@@ -503,7 +523,7 @@ pub fn get_value_or_blob(
 pub fn collect_blob_ids_from_row_bytes(r: &mut Reader<'_>, out: &mut Vec<u64>) -> DecodeResult<()> {
     let n = r.count(1)?;
     for _ in 0..n {
-        if let Some(&(TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+        if let Some(&(TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
             r.pos += 1;
             let bref = get_blob_ref(r)?;
             out.push(bref.file_id);
@@ -551,9 +571,10 @@ pub fn value_len(v: &Value) -> usize {
             }
         }
         Value::Date(_) => 4,
-        Value::Timestamp(_) => 8,
+        Value::Timestamp(_) | Value::Timestamptz(_) => 8,
         Value::Bytes(b) => 4 + b.len(),
         Value::Uuid(_) => 16,
+        Value::Array(a) => 4 + a.byte_len(),
     }
 }
 
@@ -583,7 +604,7 @@ pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
     let mut values = Vec::with_capacity(n);
     let mut blobs: Vec<(u16, BlobKind, BlobRef)> = Vec::new();
     for slot in 0..n {
-        if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+        if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
             r.pos += 1;
             let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
             let bref = get_blob_ref(r)?;
@@ -662,7 +683,7 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             Decimal::new(units, scale).map_err(|e| e.to_string())?;
             0
         }
-        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => {
+        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => {
             let _ = get_blob_ref(r)?;
             32
         }
@@ -684,6 +705,16 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         17 => {
             r.bytes(16)?;
             0
+        }
+        18 => {
+            TimestampMicros::from_micros(r.i64()?).map_err(|e| e.to_string())?;
+            0
+        }
+        19 => {
+            let n = r.u32()? as usize;
+            let raw = r.bytes(n)?;
+            let _ = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw)).map_err(|e| e.to_string())?;
+            arc_str_heap(n)
         }
         t => return Err(format!("invalid value tag {t}")),
     })
@@ -834,11 +865,24 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 17;
             return Ok(());
         }
+        Some(18) if rest >= 9 => {
+            r.pos = p + 9;
+            return Ok(());
+        }
+        Some(19) if rest >= 5 => {
+            let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+            if len <= rest - 5 {
+                r.pos = p + 5 + len;
+                return Ok(());
+            }
+        }
         Some(10) if rest >= 18 => {
             r.pos = p + 18;
             return Ok(());
         }
-        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES)) if rest > BLOB_REF_LEN => {
+        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY))
+            if rest > BLOB_REF_LEN =>
+        {
             r.pos = p + 1 + BLOB_REF_LEN;
             return Ok(());
         }
@@ -849,12 +893,12 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         1 => 1,
         14 => 2,
         7 | 15 | 16 => 4,
-        2 | 3 | 8 => 8,
-        4 | 5 | 9 => r.count(1)?,
+        2 | 3 | 8 | 18 => 8,
+        4 | 5 | 9 | 19 => r.count(1)?,
         6 => 9,
         17 => 16,
         10 => 17,
-        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => BLOB_REF_LEN,
+        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => BLOB_REF_LEN,
         t => return Err(format!("invalid value tag {t}")),
     };
     r.bytes(n)?;
@@ -1018,7 +1062,7 @@ fn push_walked_value(
     }
     let is_blob = matches!(
         data.get(p),
-        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES))
+        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY))
     );
     let v = get_value_or_blob(r, blobs)?;
     let extra = if is_blob {
@@ -1026,6 +1070,7 @@ fn push_walked_value(
             Value::Text(s) => s.len(),
             Value::Json(j) => j.as_str().len(),
             Value::Bytes(b) => b.len(),
+            Value::Array(a) => a.byte_len(),
             _ => 0,
         };
         len.saturating_mul(1 + dups.len())

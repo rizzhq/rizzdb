@@ -2304,6 +2304,7 @@ fn evolved_default_bytes(value: &Value) -> usize {
         Value::Text(s) => s.len(),
         Value::Json(j) => j.as_str().len(),
         Value::Bytes(b) => b.len(),
+        Value::Array(a) => a.byte_len(),
         _ => 16,
     }
 }

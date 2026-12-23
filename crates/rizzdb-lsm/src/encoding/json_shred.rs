@@ -372,6 +372,7 @@ fn value_heap_bytes(v: &Value) -> usize {
         Value::Text(s) => s.len(),
         Value::Json(j) => j.as_str().len(),
         Value::Bytes(b) => b.len(),
+        Value::Array(a) => a.byte_len(),
         _ => 0,
     }
 }
@@ -387,6 +388,7 @@ fn push_coerced_bounded(
         Value::Text(s) => Some((s.as_ptr() as usize, s.len())),
         Value::Json(j) => Some((j.as_str().as_ptr() as usize, j.as_str().len())),
         Value::Bytes(b) => Some((b.as_ptr() as usize, b.len())),
+        Value::Array(a) => Some((a.as_bytes().as_ptr() as usize, a.byte_len())),
         _ => None,
     };
     if let Some(k) = key

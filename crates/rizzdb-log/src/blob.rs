@@ -622,6 +622,11 @@ pub fn read_blob_metered(
             }
             Ok(Value::Json(j))
         }
+        BlobKind::Array => {
+            let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(out))
+                .map_err(|e| corrupt(&name, bref.offset, format!("invalid Array blob: {e}")))?;
+            Ok(Value::Array(arr))
+        }
     }
 }
 

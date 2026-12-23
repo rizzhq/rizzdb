@@ -164,9 +164,27 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
         assert_eq!(
             concat[0],
             vec![
-                Value::text("{1,2,3}"),
-                Value::text("{3,1,2}"),
-                Value::text("{1,2,3}"),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int32,
+                        "{1,2,3}"
+                    )
+                    .unwrap()
+                ),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int32,
+                        "{3,1,2}"
+                    )
+                    .unwrap()
+                ),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int32,
+                        "{1,2,3}"
+                    )
+                    .unwrap()
+                ),
                 Value::text("integer[]"),
                 Value::text("integer[]"),
                 Value::text("integer[]"),
@@ -180,7 +198,22 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
         .unwrap();
         assert_eq!(
             query_rows(&engine, "SELECT xs, ts FROM tags WHERE id = 1"),
-            vec![vec![Value::text("{1,2,3,4}"), Value::text("{a,b,c}")]]
+            vec![vec![
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int32,
+                        "{1,2,3,4}"
+                    )
+                    .unwrap()
+                ),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Text,
+                        "{a,b,c}"
+                    )
+                    .unwrap()
+                ),
+            ]]
         );
 
         assert_type_mismatch(
@@ -204,10 +237,11 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
         // `ARRAY[bytea]` formats hex-escaped elements instead of empty strings.
         let bytea_arr = query_rows(&engine, r"SELECT ARRAY['\x0102'::bytea, '\xff'::bytea]");
         assert_eq!(
-            bytea_arr[0][0],
-            Value::text(r#"{"\\x0102","\\xff"}"#),
+            bytea_arr[0][0].pg_text().as_deref(),
+            Some(r#"{"\\x0102","\\xff"}"#),
             "ARRAY[bytea] must preserve non-empty hex-escaped bytea values"
         );
+        assert!(matches!(bytea_arr[0][0], Value::Array(_)));
 
         // Empty typed array literals (`ARRAY[]::uuid[]`, `ARRAY[]::timestamptz[]`) retain their
         // declared array type and satisfy strict assignment checks.
@@ -258,10 +292,38 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
             vec![
                 vec![
                     Value::Int32(1),
-                    Value::text("{1,2,3,4}"),
-                    Value::text("{a,b,c}")
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Int32,
+                            "{1,2,3,4}"
+                        )
+                        .unwrap()
+                    ),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Text,
+                            "{a,b,c}"
+                        )
+                        .unwrap()
+                    ),
                 ],
-                vec![Value::Int32(2), Value::text("{4}"), Value::text("{c}")],
+                vec![
+                    Value::Int32(2),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Int32,
+                            "{4}"
+                        )
+                        .unwrap()
+                    ),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Text,
+                            "{c}"
+                        )
+                        .unwrap()
+                    ),
+                ],
             ]
         );
     }
@@ -1010,5 +1072,98 @@ fn planner_access_path_invariant_oracle() {
         assert_err(&engine, "SELECT u ~* 'a' FROM empty_u");
         assert_err(&engine, "SELECT u IN (t) FROM empty_u");
         assert_err(&engine, "SELECT u BETWEEN t AND t FROM empty_u");
+    }
+}
+
+/// Verifies `ADR-0104`: native binary `ArrayVal` ordered indexes (`ASC` and `DESC`), PG inner-NULL
+/// ordering (`{1,2} < {1,NULL}`), mixed-scale `NUMERIC[]` equality/grouping, `JSON[]` rejection in
+/// `ORDER BY`/`USING ORDERED`, and distinct `Value::Timestamptz` formatting across WAL reopen.
+#[test]
+fn native_array_ordered_index_asc_desc_mixed_scale_and_timestamptz() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(0xA104));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE arr_ord (id INT PRIMARY KEY, xs INT[], ns NUMERIC(10,2)[], \
+                 js JSON[], ts TIMESTAMP, tz TIMESTAMPTZ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX arr_xs_asc ON arr_ord (xs ASC)").unwrap();
+        execute_sql(&engine, "CREATE INDEX arr_xs_desc ON arr_ord (xs DESC)").unwrap();
+        wait_ordered_indexes_ready(&engine, "arr_ord");
+
+        // JSON[] is not orderable and cannot be indexed with USING ORDERED.
+        assert_err(&engine, "CREATE INDEX arr_js_ord ON arr_ord (js)");
+        assert_err(&engine, "SELECT id FROM arr_ord ORDER BY js");
+
+        execute_sql(
+            &engine,
+            "INSERT INTO arr_ord VALUES \
+             (1, '{}', '{1.0}', ARRAY['{\"a\":1}'::json], '2026-06-15 12:00:00', '2026-06-15 12:00:00+00'), \
+             (2, '{1,NULL}', '{1.00}', ARRAY['{\"b\":2}'::json], '2026-06-15 12:00:00', '2026-06-15 12:00:00+00'), \
+             (3, '{1,2}', '{2.50}', NULL, '2026-06-15 12:00:00', '2026-06-15 12:00:00+00'), \
+             (4, '{2}', '{2.5}', NULL, '2026-06-15 12:00:00', '2026-06-15 12:00:00+00'), \
+             (5, '{NULL}', NULL, NULL, '2026-06-15 12:00:00', '2026-06-15 12:00:00+00')",
+        )
+        .unwrap();
+
+        // PG array order: {} < {1,2} < {1,NULL} < {2} < {NULL}.
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM arr_ord ORDER BY xs ASC"),
+            vec![
+                vec![Value::Int32(1)],
+                vec![Value::Int32(3)],
+                vec![Value::Int32(2)],
+                vec![Value::Int32(4)],
+                vec![Value::Int32(5)],
+            ],
+            "ASC array order mismatch ({storage})"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM arr_ord ORDER BY xs DESC"),
+            vec![
+                vec![Value::Int32(5)],
+                vec![Value::Int32(4)],
+                vec![Value::Int32(2)],
+                vec![Value::Int32(3)],
+                vec![Value::Int32(1)],
+            ],
+            "DESC array order mismatch ({storage})"
+        );
+
+        // Mixed-scale NUMERIC[] equality and GROUP BY.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT COUNT(*) FROM arr_ord WHERE ns = '{1.000}'::numeric(10,3)[]"
+            ),
+            vec![vec![Value::Int64(2)]],
+            "mixed-scale NUMERIC[] equality mismatch ({storage})"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT COUNT(*) FROM (SELECT ns FROM arr_ord WHERE ns IS NOT NULL GROUP BY ns) g"
+            ),
+            vec![vec![Value::Int64(2)]],
+            "mixed-scale NUMERIC[] GROUP BY mismatch ({storage})"
+        );
+
+        // WAL reopen preserves Value::Array and distinct Value::Timestamptz vs Value::Timestamp.
+        drop(engine);
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        let row = query_rows(&reopened, "SELECT xs, ts, tz FROM arr_ord WHERE id = 2");
+        assert!(matches!(row[0][0], Value::Array(_)));
+        assert_eq!(row[0][0].pg_text().as_deref(), Some("{1,NULL}"));
+        assert!(matches!(row[0][1], Value::Timestamp(_)));
+        assert_eq!(row[0][1].pg_text().as_deref(), Some("2026-06-15 12:00:00"));
+        assert!(matches!(row[0][2], Value::Timestamptz(_)));
+        assert_eq!(
+            row[0][2].pg_text().as_deref(),
+            Some("2026-06-15 12:00:00+00")
+        );
     }
 }

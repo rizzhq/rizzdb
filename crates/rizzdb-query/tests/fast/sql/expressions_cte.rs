@@ -4179,18 +4179,26 @@ fn sql_semantics_hardening_regression() {
             &engine,
             "SELECT ARRAY(SELECT id FROM nums ORDER BY id LIMIT 1 + 2)"
         ),
-        vec![vec![Value::text("{1,2,3}")]]
+        vec![vec![Value::Array(
+            rizzdb_core::ArrayVal::parse_pg_text(rizzdb_core::ArrayElemType::Int64, "{1,2,3}")
+                .unwrap()
+        )]]
     );
     assert_eq!(
         query_rows(
             &engine,
             "SELECT ARRAY(SELECT tag FROM tags WHERE grp = 1 ORDER BY id)"
         ),
-        vec![vec![Value::text("{a,b,a,NULL}")]]
+        vec![vec![Value::Array(
+            rizzdb_core::ArrayVal::parse_pg_text(rizzdb_core::ArrayElemType::Text, "{a,b,a,NULL}")
+                .unwrap()
+        )]]
     );
     assert_eq!(
         query_rows(&engine, "SELECT ARRAY(SELECT id FROM nums WHERE id < 0)"),
-        vec![vec![Value::text("{}")]]
+        vec![vec![Value::Array(rizzdb_core::ArrayVal::empty(
+            rizzdb_core::ArrayElemType::Int64
+        ))]]
     );
     assert!(execute_sql(&engine, "SELECT ARRAY(SELECT id, v FROM nums)").is_err());
     assert_eq!(
@@ -4332,9 +4340,36 @@ fn sql_semantics_hardening_regression() {
              FROM parents p ORDER BY p.id"
         ),
         vec![
-            vec![Value::Int64(1), Value::text("{100}")],
-            vec![Value::Int64(2), Value::text("{1,2}")],
-            vec![Value::Int64(3), Value::text("{50,60}")],
+            vec![
+                Value::Int64(1),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int64,
+                        "{100}"
+                    )
+                    .unwrap()
+                ),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int64,
+                        "{1,2}"
+                    )
+                    .unwrap()
+                ),
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int64,
+                        "{50,60}"
+                    )
+                    .unwrap()
+                ),
+            ],
         ]
     );
     // ORDER BY explicit SELECT alias (`AS val`) takes precedence over outer column `p.val`.
@@ -6416,17 +6451,35 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
         );
         assert_eq!(
             query_rows(&engine, "SELECT ARRAY[1.4, 2.6]::int[]"),
-            vec![vec![Value::text("{1,3}")]],
+            vec![vec![Value::Array(
+                rizzdb_core::ArrayVal::parse_pg_text(rizzdb_core::ArrayElemType::Int32, "{1,3}")
+                    .unwrap()
+            )]],
             "{storage:?}: ARRAY[1.4, 2.6]::int[]"
         );
         assert_eq!(
             query_rows(&engine, "SELECT CAST(ARRAY[1.4, NULL, 2.6] AS int[])"),
-            vec![vec![Value::text("{1,NULL,3}")]],
+            vec![vec![Value::Array(
+                rizzdb_core::ArrayVal::parse_pg_text(
+                    rizzdb_core::ArrayElemType::Int32,
+                    "{1,NULL,3}"
+                )
+                .unwrap()
+            )]],
             "{storage:?}: CAST(ARRAY[1.4, NULL, 2.6] AS int[])"
         );
         assert_eq!(
             query_rows(&engine, "SELECT '{1,2}'::int[], 1 = ANY('{1,2}'::int[])"),
-            vec![vec![Value::text("{1,2}"), Value::Bool(true)]],
+            vec![vec![
+                Value::Array(
+                    rizzdb_core::ArrayVal::parse_pg_text(
+                        rizzdb_core::ArrayElemType::Int32,
+                        "{1,2}"
+                    )
+                    .unwrap()
+                ),
+                Value::Bool(true)
+            ]],
             "{storage:?}: string literal ::int[]"
         );
         assert!(
@@ -6674,9 +6727,36 @@ fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit
                  ORDER BY t.id"
             ),
             vec![
-                vec![Value::Int64(1), Value::text("{10}")],
-                vec![Value::Int64(2), Value::text("{20}")],
-                vec![Value::Int64(3), Value::text("{10}")],
+                vec![
+                    Value::Int64(1),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Int32,
+                            "{10}"
+                        )
+                        .unwrap()
+                    ),
+                ],
+                vec![
+                    Value::Int64(2),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Int32,
+                            "{20}"
+                        )
+                        .unwrap()
+                    ),
+                ],
+                vec![
+                    Value::Int64(3),
+                    Value::Array(
+                        rizzdb_core::ArrayVal::parse_pg_text(
+                            rizzdb_core::ArrayElemType::Int32,
+                            "{10}"
+                        )
+                        .unwrap()
+                    ),
+                ],
             ],
             "{storage:?}: correlated ARRAY(SELECT ...)::int[] inside WHERE and CASE"
         );

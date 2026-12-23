@@ -605,48 +605,61 @@ impl CastRegistry {
     }
 
     fn cast_array(v: Value, elem_target: &CastTarget, ctx: &mut CastContext<'_>) -> Result<Value> {
-        let raw = match v {
-            Value::Text(s) => s,
+        let mut leaf_target = elem_target;
+        while let CastTarget::Array(inner) = leaf_target {
+            leaf_target = inner.as_ref();
+        }
+        let elem_dt = leaf_target.output_data_type();
+        let elem_type = crate::types::ArrayElemType::from_data_type(elem_dt).ok_or_else(|| {
+            Error::InvalidQuery {
+                message: format!("unsupported array element type {elem_dt:?}"),
+            }
+        })?;
+        ctx.check_cancel()?;
+        let (dims, lbounds, raw_vals): (Vec<usize>, Vec<i32>, Vec<Value>) = match v {
+            Value::Array(arr) => (arr.dims(), arr.lbounds(), arr.decode_values()),
+            Value::Text(raw) => {
+                let parsed = crate::array::parse_pg_array(&raw)?;
+                let vals = parsed
+                    .elems
+                    .into_iter()
+                    .map(|e| e.map_or(Value::Null, |s| Value::text(&s)))
+                    .collect();
+                (parsed.dims, parsed.lower_bounds, vals)
+            }
             other => {
                 return Err(Error::InvalidQuery {
                     message: format!("cannot CAST {:?} to array", DataType::of_literal(&other)),
                 });
             }
         };
-        let mut leaf_target = elem_target;
-        while let CastTarget::Array(inner) = leaf_target {
-            leaf_target = inner.as_ref();
-        }
-        ctx.check_cancel()?;
-        let mut arr = crate::array::parse_pg_array(&raw)?;
-        let mut total_bytes = 2usize;
-        for (idx, elem) in arr.elems.iter_mut().enumerate() {
+        let mut total_bytes = 4 + 8 * dims.len();
+        let mut casted_vals = Vec::with_capacity(raw_vals.len());
+        for (idx, item) in raw_vals.into_iter().enumerate() {
             if (idx & 0xff) == 0 {
                 ctx.check_cancel()?;
             }
-            if let Some(s) = elem.take() {
-                let casted = Self::cast(Value::text(&s), leaf_target, ctx)?;
-                let elem_dt = leaf_target.output_data_type();
-                let formatted = match casted {
-                    Value::Null => None,
-                    other => Some(other.format_text_for(elem_dt)),
-                };
-                let added = formatted.as_ref().map_or(4, String::len) + 4;
-                total_bytes = total_bytes.saturating_add(added);
-                if total_bytes > ctx.max_string_bytes {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "ARRAY result exceeds maximum allowed string size ({} bytes)",
-                            ctx.max_string_bytes
-                        ),
-                    });
-                }
-                ctx.reserve(added)?;
-                *elem = formatted;
+            let casted = if matches!(item, Value::Null) {
+                Value::Null
+            } else {
+                Self::cast(item, leaf_target, ctx)?
+            };
+            let added = crate::query_memory::value_bytes(&casted);
+            total_bytes = total_bytes.saturating_add(added);
+            if total_bytes > ctx.max_string_bytes {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "ARRAY result exceeds maximum allowed string size ({} bytes)",
+                        ctx.max_string_bytes
+                    ),
+                });
             }
+            ctx.reserve(added)?;
+            casted_vals.push(casted);
         }
-        let out = arr.format_pg_text();
-        if out.len() > ctx.max_string_bytes {
+        let out =
+            crate::array_val::ArrayVal::from_values(elem_type, &dims, &lbounds, &casted_vals)?;
+        if out.byte_len() > ctx.max_string_bytes {
             return Err(Error::InvalidQuery {
                 message: format!(
                     "ARRAY result exceeds maximum allowed string size ({} bytes)",
@@ -654,7 +667,7 @@ impl CastRegistry {
                 ),
             });
         }
-        Ok(Value::text(&out))
+        Ok(Value::Array(out))
     }
 }
 
@@ -1032,20 +1045,29 @@ mod tests {
         // 1D INT[] with NULL
         let int_arr = CastTarget::array(CastTarget::scalar(DataType::Int64));
         assert_eq!(
-            CastRegistry::cast(Value::text("{1, NULL, \"42\"}"), &int_arr, &mut ctx).unwrap(),
-            Value::text("{1,NULL,42}")
+            CastRegistry::cast(Value::text("{1, NULL, \"42\"}"), &int_arr, &mut ctx)
+                .unwrap()
+                .pg_text()
+                .as_deref(),
+            Some("{1,NULL,42}")
         );
         // 1D NUMERIC[]
         let num_arr = CastTarget::array(CastTarget::UnboundedNumeric);
         assert_eq!(
-            CastRegistry::cast(Value::text("{1.5, 2.25, NULL}"), &num_arr, &mut ctx).unwrap(),
-            Value::text("{1.5,2.25,NULL}")
+            CastRegistry::cast(Value::text("{1.5, 2.25, NULL}"), &num_arr, &mut ctx)
+                .unwrap()
+                .pg_text()
+                .as_deref(),
+            Some("{1.5,2.25,NULL}")
         );
         // 2D INT[][] recursive cast
         let int_2d = CastTarget::scalar(DataType::Int64).with_array_dims(2);
         assert_eq!(
-            CastRegistry::cast(Value::text("{{1, 2}, {3, NULL}}"), &int_2d, &mut ctx).unwrap(),
-            Value::text("{{1,2},{3,NULL}}")
+            CastRegistry::cast(Value::text("{{1, 2}, {3, NULL}}"), &int_2d, &mut ctx)
+                .unwrap()
+                .pg_text()
+                .as_deref(),
+            Some("{{1,2},{3,NULL}}")
         );
         // Output string-size cap enforced
         let mut cancel = || Ok(());

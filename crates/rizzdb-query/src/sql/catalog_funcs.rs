@@ -165,12 +165,9 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                     }
                 }
             };
-            let inner = list
-                .iter()
-                .map(|s| rizzdb_core::format_pg_array_element(Some(s)))
-                .collect::<Vec<_>>()
-                .join(",");
-            Ok(Value::text(&format!("{{{inner}}}")))
+            let vals: Vec<Value> = list.iter().map(|s| Value::text(s)).collect();
+            let arr = rizzdb_core::ArrayVal::from_1d(rizzdb_core::ArrayElemType::Text, &vals)?;
+            Ok(Value::Array(arr))
         }
         "PG_TABLE_IS_VISIBLE" => {
             if args.len() != 1 {

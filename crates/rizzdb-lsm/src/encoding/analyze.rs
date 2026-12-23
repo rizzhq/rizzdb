@@ -136,7 +136,10 @@ fn candidates(
                 }
             }
         }
-        (_, PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes) => {
+        (
+            _,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array,
+        ) => {
             let strings: Vec<Value> = present.iter().map(|i| values.get(*i)).collect();
             let raw: Vec<&[u8]> = strings.iter().map(text_bytes).collect();
             let plain = offsets_and_bytes(&raw);
@@ -474,7 +477,10 @@ fn choose_best_encoding(
             );
             (Encoding::Bool, data)
         }
-        (col_data, PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes) => {
+        (
+            col_data,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array,
+        ) => {
             let mut raw: Vec<&[u8]> = Vec::with_capacity(validity.len());
             match col_data {
                 ColumnVec::Text(v) => {
@@ -502,6 +508,13 @@ fn choose_best_encoding(
                     for (b, &ok) in v.iter().zip(validity.iter()) {
                         if ok {
                             raw.push(b.as_ref());
+                        }
+                    }
+                }
+                ColumnVec::Array(v) => {
+                    for (a, &ok) in v.iter().zip(validity.iter()) {
+                        if ok {
+                            raw.push(a.as_bytes());
                         }
                     }
                 }
@@ -685,6 +698,7 @@ fn text_bytes(v: &Value) -> &[u8] {
         Value::Text(s) => s.as_bytes(),
         Value::Json(j) => j.as_str().as_bytes(),
         Value::Bytes(b) => b,
+        Value::Array(a) => a.as_bytes(),
         other => unreachable!("text bytes of {other:?}"),
     }
 }
@@ -745,7 +759,7 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
     encode_slot_inner(spec, values, true, out)
 }
 
-/// Encodes one `Text`/`Json`/`Bytes` slot containing at least one out-of-row [`rizzdb_core::BlobRef`]
+/// Encodes one `Text`/`Json`/`Bytes`/`Array` slot containing at least one out-of-row [`rizzdb_core::BlobRef`]
 /// using [`Encoding::BlobMixed`] (`ADR-0089`).
 ///
 /// `blobs` holds `(put_index, BlobRef)` sorted strictly ascending by `put_index`, where each
@@ -753,7 +767,7 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
 ///
 /// # Panics
 ///
-/// If `blobs` is empty, `spec` is not `Text`/`Json`/`Bytes`, or `values` violates nullability.
+/// If `blobs` is empty, `spec` is not `Text`/`Json`/`Bytes`/`Array`, or `values` violates nullability.
 pub fn encode_slot_blob_mixed(
     spec: ColumnSpec,
     values: &Column,
@@ -764,9 +778,9 @@ pub fn encode_slot_blob_mixed(
     assert!(
         matches!(
             t,
-            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array
         ),
-        "BlobMixed only applies to Text/Json/Bytes, got {t:?}"
+        "BlobMixed only applies to Text/Json/Bytes/Array, got {t:?}"
     );
     assert!(!blobs.is_empty(), "BlobMixed requires at least one blob");
     assert_eq!(
@@ -843,7 +857,12 @@ pub fn encode_slot_blob_mixed(
                     raw_slices.push(&v[idx]);
                 }
             }
-            _ => unreachable!("BlobMixed column is Text/Json/Bytes"),
+            ColumnVec::Array(v) => {
+                for &idx in &inline_indices {
+                    raw_slices.push(v[idx].as_bytes());
+                }
+            }
+            _ => unreachable!("BlobMixed column is Text/Json/Bytes/Array"),
         }
         let inline_data = offsets_and_bytes(&raw_slices);
         out.extend_from_slice(&inline_data);

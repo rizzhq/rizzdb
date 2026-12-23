@@ -554,6 +554,10 @@ impl DeltaWriter {
                 self.value_bytes += b.len();
                 Some(self.bytes.push(b.clone()) as u64)
             }
+            (PhysicalType::Array, Physical::Array(a)) => {
+                self.value_bytes += a.byte_len();
+                Some(self.bytes.push(a.as_arc_bytes().clone()) as u64)
+            }
             (t, v) => panic!("{v:?} does not fit column {c} of type {t:?}"),
         }
     }

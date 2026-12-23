@@ -786,9 +786,10 @@ impl GroupBuilder {
                 PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
-                PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
-                    self.text_bytes[c] + 4 * q
-                }
+                PhysicalType::Text
+                | PhysicalType::Json
+                | PhysicalType::Bytes
+                | PhysicalType::Array => self.text_bytes[c] + 4 * q,
             };
             if spec.nullable {
                 est += puts.div_ceil(8);
@@ -827,9 +828,10 @@ impl GroupBuilder {
                 PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
-                PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
-                    self.text_bytes[c] - self.last_text_bytes[c] + 4 * q
-                }
+                PhysicalType::Text
+                | PhysicalType::Json
+                | PhysicalType::Bytes
+                | PhysicalType::Array => self.text_bytes[c] - self.last_text_bytes[c] + 4 * q,
             };
             if spec.nullable {
                 bytes += puts.div_ceil(8);
@@ -917,6 +919,7 @@ impl GroupBuilder {
                 Physical::Text(s) => 9 + s.len(),
                 Physical::Json(j) => 9 + j.as_str().len(),
                 Physical::Bytes(b) => 9 + b.len(),
+                Physical::Array(a) => 9 + a.byte_len(),
             };
         }
         bytes
@@ -951,6 +954,7 @@ impl GroupBuilder {
                 ColumnVec::Text(v) => 9 + v[j].len(),
                 ColumnVec::Json(v) => 9 + v[j].as_str().len(),
                 ColumnVec::Bytes(v) => 9 + v[j].len(),
+                ColumnVec::Array(v) => 9 + v[j].byte_len(),
                 ColumnVec::Dict(d) => 9 + d.string(d.codes[j]).len(),
             };
         }
@@ -1048,11 +1052,18 @@ impl GroupBuilder {
             for (c, v) in values.iter().enumerate() {
                 if let Some((_, bref)) = row.blob_at(c) {
                     let put_idx = self.slots[c].len();
-                    let placeholder = match self.specs[c].data_type.physical() {
-                        PhysicalType::Text => Value::text(""),
-                        PhysicalType::Json => Value::Json(Json::parse("null").expect("valid json")),
-                        PhysicalType::Bytes => Value::bytes(Vec::new()),
-                        other => unreachable!("blob in non-varlen column {other:?}"),
+                    let placeholder = match self.specs[c].data_type {
+                        rizzdb_core::DataType::Array(elem) => {
+                            Value::Array(rizzdb_core::ArrayVal::empty(elem))
+                        }
+                        other => match other.physical() {
+                            PhysicalType::Text => Value::text(""),
+                            PhysicalType::Json => {
+                                Value::Json(Json::parse("null").expect("valid json"))
+                            }
+                            PhysicalType::Bytes => Value::bytes(Vec::new()),
+                            other => unreachable!("blob in non-varlen column {other:?}"),
+                        },
                     };
                     self.slots[c].push(&placeholder);
                     self.slot_blobs[c].push((put_idx, bref));
@@ -1164,6 +1175,7 @@ impl GroupBuilder {
             ColumnVec::Text(v) => self.text_bytes[c] += v[j].len(),
             ColumnVec::Json(v) => self.text_bytes[c] += v[j].as_str().len(),
             ColumnVec::Bytes(v) => self.text_bytes[c] += v[j].len(),
+            ColumnVec::Array(v) => self.text_bytes[c] += v[j].byte_len(),
             ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
             ColumnVec::Int128(_)
             | ColumnVec::Float32(_)
@@ -1211,6 +1223,7 @@ impl GroupBuilder {
             Physical::Text(s) => self.text_bytes[c] += s.len(),
             Physical::Json(j) => self.text_bytes[c] += j.as_str().len(),
             Physical::Bytes(b) => self.text_bytes[c] += b.len(),
+            Physical::Array(a) => self.text_bytes[c] += a.byte_len(),
             Physical::I128(_) | Physical::F32(_) | Physical::F64(_) | Physical::Bool(_) => {}
         }
         self.nonnull[c] += 1;
@@ -1758,6 +1771,10 @@ impl CheckedGroup {
                 ColumnVec::Bytes(v) => v
                     .iter()
                     .map(|b| 16 + (16 + b.len()).next_multiple_of(8))
+                    .sum(),
+                ColumnVec::Array(v) => v
+                    .iter()
+                    .map(|a| 16 + (16 + a.byte_len()).next_multiple_of(8))
                     .sum(),
                 ColumnVec::Dict(d) => 4 * d.codes.len(),
             };

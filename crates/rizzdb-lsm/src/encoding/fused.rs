@@ -253,10 +253,23 @@ pub(super) fn i64_ok(t: DataType, v: i64) -> bool {
     t.i64_range().is_some_and(|(lo, hi)| lo <= v && v <= hi)
 }
 
-/// A Text, Json, or Bytes value from its bytes, checked (G12).
+/// A Text, Json, Bytes, or Array value from its bytes, checked (G12).
 pub(super) fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
     if t.physical() == PhysicalType::Bytes {
         return Ok(Value::bytes(raw));
+    }
+    if t.physical() == PhysicalType::Array {
+        let a = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
+            .map_err(|e| format!("G12: invalid array: {e}"))?;
+        if let DataType::Array(elem) = t
+            && !a.matches_elem_type(elem)
+        {
+            return Err(format!(
+                "G12: array elem tag {} does not match {elem:?}",
+                a.elem_tag()
+            ));
+        }
+        return Ok(Value::Array(a));
     }
     let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
     match t.physical() {
@@ -271,9 +284,22 @@ pub(super) fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
     }
 }
 
-/// Checks a Text, Json, or Bytes slice (G12) without allocating a `Value` for Text or Bytes.
+/// Checks a Text, Json, Bytes, or Array slice (G12) without allocating a `Value` for Text, Bytes, or Array.
 pub(super) fn check_text_bytes(t: DataType, raw: &[u8]) -> Result<(), String> {
     if t.physical() == PhysicalType::Bytes {
+        return Ok(());
+    }
+    if t.physical() == PhysicalType::Array {
+        rizzdb_core::ArrayVal::validate_bytes(raw)
+            .map_err(|e| format!("G12: invalid array: {e}"))?;
+        if let DataType::Array(elem) = t
+            && raw.first().copied() != Some(elem.tag())
+        {
+            return Err(format!(
+                "G12: array elem tag {:?} does not match {elem:?}",
+                raw.first()
+            ));
+        }
         return Ok(());
     }
     let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;

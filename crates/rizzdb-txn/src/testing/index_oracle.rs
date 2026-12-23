@@ -362,6 +362,10 @@ fn absent_sentinel(ty: DataType) -> Value {
         PhysicalType::Bool | PhysicalType::Json => Value::Null,
         PhysicalType::Text => Value::text("__rizzdb_oracle_absent_value__"),
         PhysicalType::Bytes => Value::Bytes(std::sync::Arc::from(b"__absent__".as_slice())),
+        PhysicalType::Array => match ty {
+            DataType::Array(elem) => Value::Array(rizzdb_core::ArrayVal::empty(elem)),
+            _ => Value::Null,
+        },
     }
 }
 

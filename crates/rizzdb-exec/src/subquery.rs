@@ -539,16 +539,17 @@ impl TableFunc {
         let with_ordinality = self.with_ordinality;
         let col_type = self.col_type;
         if self.name == "UNNEST" {
-            let Value::Text(raw) = &values[0] else {
-                return Ok(Box::new(std::iter::empty()));
-            };
             let elem_dt = self
                 .args
                 .first()
                 .and_then(|a| a.describe_data_type())
                 .and_then(DataType::array_elem)
                 .unwrap_or(col_type);
-            let items = rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?;
+            let items = match &values[0] {
+                Value::Array(a) => a.decode_values(),
+                Value::Text(raw) => rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?,
+                _ => return Ok(Box::new(std::iter::empty())),
+            };
             return Ok(stream_table_func_values(
                 items,
                 col_type,
@@ -557,7 +558,7 @@ impl TableFunc {
             ));
         }
         if self.name == "GENERATE_SUBSCRIPTS" {
-            let (Value::Text(raw), Some(dim)) = (&values[0], values[1].as_i64()) else {
+            let Some(dim) = values[1].as_i64() else {
                 return Ok(Box::new(std::iter::empty()));
             };
             let reverse = match values.get(2) {
@@ -573,10 +574,23 @@ impl TableFunc {
             let Ok(dim_i32) = i32::try_from(dim) else {
                 return Ok(Box::new(std::iter::empty()));
             };
-            let subs: Vec<Value> = rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?
-                .into_iter()
-                .map(Value::Int32)
-                .collect();
+            let subs: Vec<Value> = match &values[0] {
+                Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
+                    (Some(lo), Some(hi)) => {
+                        if reverse {
+                            (lo..=hi).rev().map(Value::Int32).collect()
+                        } else {
+                            (lo..=hi).map(Value::Int32).collect()
+                        }
+                    }
+                    _ => Vec::new(),
+                },
+                Value::Text(raw) => rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?
+                    .into_iter()
+                    .map(Value::Int32)
+                    .collect(),
+                _ => return Ok(Box::new(std::iter::empty())),
+            };
             return Ok(stream_table_func_values(
                 subs,
                 DataType::Int32,
@@ -1019,7 +1033,9 @@ impl Sub {
                     Ok(true)
                 })?;
                 if matches!(self.kind, Kind::Array) {
-                    let v = crate::funcs::format_pg_array_values(env.rc, &vals)?;
+                    let elem = rizzdb_core::ArrayElemType::from_data_type(self.column)
+                        .unwrap_or(rizzdb_core::ArrayElemType::Text);
+                    let v = crate::funcs::build_pg_array_values(env.rc, elem, &vals)?;
                     return Ok((v, Vec::new()));
                 }
                 Ok((Value::Null, vals))
@@ -2279,7 +2295,7 @@ fn taken_unless(a: &TypedExpr, value: bool) -> Option<TypedExpr> {
 fn correlated_type(e: &TypedExpr) -> Option<DataType> {
     match e {
         TypedExpr::Exists { .. } | TypedExpr::InSubquery { .. } => Some(DataType::Bool),
-        TypedExpr::ArraySubquery { .. } => Some(DataType::Text),
+        TypedExpr::ArraySubquery { ty, .. } => Some(*ty),
         TypedExpr::ScalarSubquery { subquery, ty } => match ty {
             ExprType::Known(dt) => Some(*dt),
             _ => subquery.projections.first().map(|p| p.data_type),
@@ -2619,7 +2635,10 @@ impl Correlated {
     fn sub_type(&self) -> DataType {
         match self.sub.kind {
             Kind::Exists(_) | Kind::In(_) => DataType::Bool,
-            Kind::Array => DataType::Text,
+            Kind::Array => DataType::Array(
+                rizzdb_core::ArrayElemType::from_data_type(self.sub.column)
+                    .unwrap_or(rizzdb_core::ArrayElemType::Text),
+            ),
             Kind::Scalar(ExprType::Known(dt)) => dt,
             _ => self.sub.column,
         }

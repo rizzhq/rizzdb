@@ -54,6 +54,7 @@ pub fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
         // `bind` rejects ORDER BY on JSON/Bytes; compared like `Value` for totality.
         ColumnVec::Json(v) => v[i].cmp(&v[j]),
         ColumnVec::Bytes(v) => v[i].as_ref().cmp(v[j].as_ref()),
+        ColumnVec::Array(v) => v[i].cmp(&v[j]),
         ColumnVec::Dict(d) => {
             let (a, b) = (d.codes[i], d.codes[j]);
             let n = d.dict.len();
@@ -1539,6 +1540,7 @@ fn value_hash(p: Physical<'_>) -> u64 {
             h.write(b);
             h.write_u64(b.len() as u64);
         }
+        Physical::Array(a) => a.hash(&mut h),
     }
     h.state()
 }
@@ -2499,6 +2501,9 @@ mod tests {
                     ColumnVec::Bool(v) => v[i] = true,
                     ColumnVec::Text(v) => v[i] = Arc::from("junk"),
                     ColumnVec::Dict(d) => d.codes[i] = u32::MAX,
+                    ColumnVec::Array(v) => {
+                        v[i] = rizzdb_core::ArrayVal::empty(rizzdb_core::ArrayElemType::Text);
+                    }
                     ColumnVec::Json(_) | ColumnVec::Bytes(_) => unreachable!("not orderable"),
                 }
             }

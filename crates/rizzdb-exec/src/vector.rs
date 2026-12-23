@@ -973,6 +973,13 @@ fn null_column(dt: DataType, n: usize) -> Column {
             let null_j = rizzdb_core::Json::parse("null").expect("valid JSON");
             ColumnVec::Json(vec![null_j; n])
         }
+        PhysicalType::Array => {
+            let elem = match dt {
+                DataType::Array(e) => e,
+                _ => rizzdb_core::ArrayElemType::Text,
+            };
+            ColumnVec::Array(vec![rizzdb_core::ArrayVal::empty(elem); n])
+        }
     };
     Column::typed(dt, data, vec![false; n])
 }

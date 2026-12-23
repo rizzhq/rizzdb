@@ -215,12 +215,16 @@ pub enum Value {
     Decimal(Decimal),
     /// A date (ADR-0026).
     Date(Date),
-    /// A timestamp in microseconds (ADR-0026).
+    /// A timestamp without time zone in microseconds (ADR-0026).
     Timestamp(TimestampMicros),
+    /// A UTC timestamp with time zone in microseconds (`ADR-0104`).
+    Timestamptz(TimestampMicros),
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes(Arc<[u8]>),
     /// 128-bit RFC 4122 UUID (`UUID`).
     Uuid([u8; 16]),
+    /// Compact binary PostgreSQL array (`ADR-0104`).
+    Array(crate::array_val::ArrayVal),
 }
 
 impl Value {
@@ -247,6 +251,11 @@ impl Value {
     /// Creates a 128-bit UUID value.
     pub const fn uuid(bytes: [u8; 16]) -> Self {
         Self::Uuid(bytes)
+    }
+
+    /// Creates a binary array value (`ADR-0104`).
+    pub const fn array(arr: crate::array_val::ArrayVal) -> Self {
+        Self::Array(arr)
     }
 
     /// Widens any integer value (`Int16`, `Int32`, `Int64`) to `i64`.
@@ -286,16 +295,19 @@ impl Value {
             Self::Decimal(_) => TypeKind::Decimal,
             Self::Date(_) => TypeKind::Date,
             Self::Timestamp(_) => TypeKind::Timestamp,
+            Self::Timestamptz(_) => TypeKind::Timestamptz,
             Self::Bytes(_) => TypeKind::Bytes,
             Self::Uuid(_) => TypeKind::Uuid,
+            Self::Array(_) => TypeKind::Array,
         })
     }
 
     /// Whether two non-NULL values have the same logical type: the same kind and, for
-    /// decimals, the same scale.
+    /// decimals, the same scale (and for arrays, the same element tag).
     pub fn same_type(&self, other: &Value) -> bool {
         match (self, other) {
             (Self::Decimal(a), Self::Decimal(b)) => a.scale() == b.scale(),
+            (Self::Array(a), Self::Array(b)) => a.elem_tag() == b.elem_tag(),
             _ => self.kind().is_some() && self.kind() == other.kind(),
         }
     }
@@ -328,6 +340,13 @@ impl Value {
         if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
             return Some(F64::new(a).cmp(&F64::new(b)));
         }
+        if let (
+            Self::Timestamp(a) | Self::Timestamptz(a),
+            Self::Timestamp(b) | Self::Timestamptz(b),
+        ) = (self, other)
+        {
+            return Some(a.cmp(b));
+        }
         assert!(
             self.same_type(other),
             "SQL comparison of different types: {self:?}, {other:?}"
@@ -351,7 +370,9 @@ impl Value {
             Self::Decimal(d) => d.to_string(),
             Self::Date(d) => d.to_string(),
             Self::Timestamp(t) => t.format_pg(),
+            Self::Timestamptz(t) => t.format_pg_tz(),
             Self::Uuid(b) => crate::types::format_uuid_bytes(b),
+            Self::Array(a) => a.format_pg_text(),
         })
     }
 }

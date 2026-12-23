@@ -135,7 +135,7 @@ impl DeltaRoot {
         let t = self.schema.types()[c].physical();
         if !matches!(
             t,
-            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array
         ) {
             return None;
         }
@@ -174,6 +174,13 @@ impl DeltaRoot {
             PhysicalType::Bytes => {
                 debug_assert!(raw & BLOB_TAG_BIT == 0, "unresolved blob in value()");
                 Value::Bytes(self.bytes_value(raw))
+            }
+            PhysicalType::Array => {
+                debug_assert!(raw & BLOB_TAG_BIT == 0, "unresolved blob in value()");
+                Value::Array(
+                    rizzdb_core::ArrayVal::from_bytes(self.bytes_value(raw))
+                        .expect("validated ArrayVal in memtable"),
+                )
             }
         }
     }

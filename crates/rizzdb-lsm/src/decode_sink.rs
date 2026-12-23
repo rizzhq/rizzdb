@@ -124,6 +124,7 @@ pub fn value_decoded_bytes(val: &Value) -> usize {
         Value::Json(j) => j.as_str().len().max(1),
         Value::Text(s) => s.len().max(1),
         Value::Bytes(b) => b.len().max(1),
+        Value::Array(a) => a.byte_len().max(1),
         Value::Null => 0,
         _ => 8,
     }

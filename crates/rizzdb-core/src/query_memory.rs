@@ -101,6 +101,7 @@ pub fn value_bytes(v: &Value) -> usize {
         Value::Text(s) => s.len() + VALUE_OVERHEAD,
         Value::Json(j) => j.as_str().len() + VALUE_OVERHEAD,
         Value::Bytes(b) => b.len() + VALUE_OVERHEAD,
+        Value::Array(a) => a.byte_len() + VALUE_OVERHEAD,
         _ => 0,
     };
     std::mem::size_of::<Value>() + heap

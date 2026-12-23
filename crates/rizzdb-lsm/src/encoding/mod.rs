@@ -114,7 +114,9 @@ impl Encoding {
             PhysicalType::F32 => Encoding::Float32,
             PhysicalType::F64 => Encoding::Float,
             PhysicalType::Bool => Encoding::Bool,
-            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => Encoding::Plain,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array => {
+                Encoding::Plain
+            }
         }
     }
 
@@ -142,10 +144,14 @@ impl Encoding {
                         | PhysicalType::Text
                         | PhysicalType::Json
                         | PhysicalType::Bytes
+                        | PhysicalType::Array
                 )
                 | (
                     Encoding::Plain | Encoding::Fsst | Encoding::DictFsst | Encoding::BlobMixed,
-                    PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+                    PhysicalType::Text
+                        | PhysicalType::Json
+                        | PhysicalType::Bytes
+                        | PhysicalType::Array
                 )
         )
     }
@@ -1366,6 +1372,12 @@ impl ValueChunk {
                                     .filter(|&(_, valid)| *valid)
                                     .map(|(b, _)| b.len())
                                     .sum(),
+                                ColumnVec::Array(v) => v
+                                    .iter()
+                                    .zip(c.validity().iter())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(a, _)| a.byte_len())
+                                    .sum(),
                                 _ => c
                                     .validity()
                                     .iter()
@@ -1802,11 +1814,14 @@ impl ValueChunk {
             BlobKind::for_data_type(t).ok_or_else(|| format!("G6: BlobMixed invalid for {t:?}"))?;
         let mut col = Column::with_capacity(t, self.puts);
         let mut blobs = Vec::new();
-        let placeholder = match t.physical() {
-            PhysicalType::Text => Value::text(""),
-            PhysicalType::Json => Value::Json(Json::parse("null").expect("valid json")),
-            PhysicalType::Bytes => Value::bytes(Vec::new()),
-            _ => unreachable!("BlobMixed is Text/Json/Bytes"),
+        let placeholder = match t {
+            DataType::Array(elem) => Value::Array(rizzdb_core::ArrayVal::empty(elem)),
+            other => match other.physical() {
+                PhysicalType::Text => Value::text(""),
+                PhysicalType::Json => Value::Json(Json::parse("null").expect("valid json")),
+                PhysicalType::Bytes => Value::bytes(Vec::new()),
+                _ => unreachable!("BlobMixed is Text/Json/Bytes/Array"),
+            },
         };
         let mut j = 0usize;
         let mut bi = 0usize;
@@ -2097,6 +2112,7 @@ impl ValueChunk {
                     Value::Text(s) => s.len(),
                     Value::Json(rj) => rj.as_str().len(),
                     Value::Bytes(b) => b.len(),
+                    Value::Array(a) => a.byte_len(),
                     _ => 8,
                 };
                 sink.charge(
@@ -2357,6 +2373,7 @@ impl ValueChunk {
                         Value::Text(s) => s.len(),
                         Value::Json(jv) => jv.as_str().len(),
                         Value::Bytes(bs) => bs.len(),
+                        Value::Array(a) => a.byte_len(),
                         _ => 0,
                     };
                     sink.charge_at_least_one(sz)?;

@@ -558,6 +558,11 @@ fn encoded_component_len(t: DataType, v: &Value) -> usize {
             let nuls = bytes.iter().filter(|&&b| b == 0).count();
             bytes.len().saturating_add(nuls).saturating_add(2)
         }
+        Physical::Array(arr) => {
+            let mut tmp = Vec::with_capacity(arr.byte_len().saturating_add(16));
+            crate::array_val::encode_array_key(&mut tmp, arr);
+            tmp.len()
+        }
         Physical::Null | Physical::Json(_) | Physical::Bytes(_) => 0,
     }
 }
@@ -602,7 +607,8 @@ fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
         | Physical::F32(_)
         | Physical::F64(_)
         | Physical::Json(_)
-        | Physical::Bytes(_) => {
+        | Physical::Bytes(_)
+        | Physical::Array(_) => {
             panic!("{v:?} cannot be a key component (ADR-0025)")
         }
     }
@@ -632,6 +638,11 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
         match v.physical_for(c.data_type) {
             Physical::F32(f) => out.extend_from_slice(&float32_bits(f.get()).to_be_bytes()),
             Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
+            Physical::Array(arr) => {
+                let mut tmp = Vec::with_capacity(arr.byte_len().saturating_add(16));
+                crate::array_val::encode_array_key(&mut tmp, arr);
+                out.extend_from_slice(&tmp);
+            }
             _ => push_component(out, c.data_type, v),
         }
         if c.desc {
@@ -698,6 +709,10 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
             return None;
         }
         return Some((Value::from_physical(c.data_type, Physical::F64(f)), rest));
+    }
+    if let DataType::Array(elem) = c.data_type {
+        let (arr, rest) = crate::array_val::decode_array_key_xor(bytes, elem, flip)?;
+        return Some((Value::Array(arr), rest));
     }
     if !c.data_type.is_key_type() {
         return None;
@@ -774,7 +789,11 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
             let s = std::str::from_utf8(&text).ok()?;
             Some((Value::text(s), &bytes[i + 2..]))
         }
-        PhysicalType::F32 | PhysicalType::F64 | PhysicalType::Json | PhysicalType::Bytes => None,
+        PhysicalType::F32
+        | PhysicalType::F64
+        | PhysicalType::Json
+        | PhysicalType::Bytes
+        | PhysicalType::Array => None,
     }
 }
 

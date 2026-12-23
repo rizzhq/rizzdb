@@ -743,25 +743,48 @@ fn attnum_of(def: &TableDef, cid: ColumnId) -> i64 {
         .map_or(i64::from(cid.get()) + 1, |(pos, _)| (pos as i64) + 1)
 }
 
-fn format_int2_array(nums: &[i64]) -> String {
-    let inner = nums
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{{inner}}}")
+fn int2_array_val(nums: &[i64]) -> Value {
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int16(n as i16)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_1d(rizzdb_core::ArrayElemType::Int16, &vals)
+            .expect("valid int2 array"),
+    )
 }
 
-fn format_int2_vector(nums: &[i64]) -> String {
+fn int2_vector_val(nums: &[i64]) -> Value {
     if nums.is_empty() {
-        return "{}".to_owned();
+        return Value::Array(rizzdb_core::ArrayVal::empty(
+            rizzdb_core::ArrayElemType::Int16,
+        ));
     }
-    let inner = nums
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[0:{}]={{{inner}}}", nums.len() - 1)
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int16(n as i16)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Int16,
+            &[vals.len()],
+            &[0],
+            &vals,
+        )
+        .expect("valid int2vector"),
+    )
+}
+
+fn int64_vector_val(nums: &[i64]) -> Value {
+    if nums.is_empty() {
+        return Value::Array(rizzdb_core::ArrayVal::empty(
+            rizzdb_core::ArrayElemType::Int64,
+        ));
+    }
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int64(n)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Int64,
+            &[vals.len()],
+            &[0],
+            &vals,
+        )
+        .expect("valid oidvector"),
+    )
 }
 
 fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
@@ -1567,7 +1590,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Bool(true),
                             Value::Bool(false),
-                            Value::text(&format_int2_array(&pk_attnums)),
+                            int2_array_val(&pk_attnums),
                             Value::Null,
                             Value::Null,
                         ]);
@@ -1600,7 +1623,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Bool(true),
                             Value::Bool(false),
-                            Value::text(&format_int2_array(&attnums)),
+                            int2_array_val(&attnums),
                             Value::Null,
                             Value::Null,
                         ]);
@@ -1691,8 +1714,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Bool(true),
                             Value::Bool(false),
-                            Value::text(&format_int2_array(&c_attnums)),
-                            Value::text(&format_int2_array(&p_attnums)),
+                            int2_array_val(&c_attnums),
+                            int2_array_val(&p_attnums),
                             Value::Null,
                         ]);
                     }
@@ -2314,9 +2337,9 @@ fn pg_index_row(
         Value::Bool(true),
         Value::Bool(true),
         Value::Bool(false),
-        Value::text(&format_int2_vector(attnums)),
-        Value::text(&format_int2_vector(&zeros)),
-        Value::text(&format_int2_vector(&zeros)),
+        int2_vector_val(attnums),
+        int64_vector_val(&zeros),
+        int64_vector_val(&zeros),
         Value::text(
             &zeros
                 .iter()

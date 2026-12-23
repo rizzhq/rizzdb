@@ -88,14 +88,13 @@ impl AggState {
                 Self::new(AggFunc::Avg).with_input(arg.as_ref().and_then(|a| a.data_type()))
             }
             rizzdb_sql::PlanAgg::Std(AggFunc::ArrayAggDistinct, arg, _, order_by) => {
+                let input_ty = arg.as_ref().and_then(|a| a.data_type());
                 Self(Kind::ArrayAgg {
                     distinct: None,
                     order: order_by.iter().map(|o| o.order).collect(),
                     items: Vec::new(),
-                    elem_is_array: arg
-                        .as_ref()
-                        .and_then(|a| a.data_type())
-                        .is_some_and(DataType::is_array),
+                    elem_is_array: input_ty.is_some_and(DataType::is_array),
+                    elem_type: input_ty.and_then(array_elem_from_input),
                 })
             }
             rizzdb_sql::PlanAgg::StringAgg { order_by, .. } => Self(Kind::StringAgg {
@@ -201,6 +200,7 @@ enum Kind {
         order: Vec<rizzdb_core::ast::Order>,
         items: Vec<(Value, Vec<Value>)>,
         elem_is_array: bool,
+        elem_type: Option<rizzdb_core::ArrayElemType>,
     },
     StringAgg {
         distinct: Option<HashSet<String>>,
@@ -208,6 +208,13 @@ enum Kind {
         order: Vec<rizzdb_core::ast::Order>,
         ordered: Vec<(String, Option<String>, Vec<Value>)>,
     },
+}
+
+fn array_elem_from_input(dt: DataType) -> Option<rizzdb_core::ArrayElemType> {
+    match dt {
+        DataType::Array(e) => Some(e),
+        other => rizzdb_core::ArrayElemType::from_data_type(other),
+    }
 }
 
 impl Kind {
@@ -251,12 +258,14 @@ impl Kind {
                 order: Vec::new(),
                 items: Vec::new(),
                 elem_is_array: false,
+                elem_type: None,
             },
             AggFunc::ArrayAggDistinct => Self::ArrayAgg {
                 distinct: Some(HashSet::new()),
                 order: Vec::new(),
                 items: Vec::new(),
                 elem_is_array: false,
+                elem_type: None,
             },
             AggFunc::StringAgg => Self::StringAgg {
                 distinct: None,
@@ -298,8 +307,13 @@ impl Kind {
     fn with_input(mut self, ty: Option<DataType>) -> Self {
         match &mut self {
             Self::Avg { input, .. } => *input = ty,
-            Self::ArrayAgg { elem_is_array, .. } => {
+            Self::ArrayAgg {
+                elem_is_array,
+                elem_type,
+                ..
+            } => {
                 *elem_is_array = ty.is_some_and(DataType::is_array);
+                *elem_type = ty.and_then(array_elem_from_input);
             }
             _ => {}
         }
@@ -545,6 +559,7 @@ impl Kind {
                 order,
                 mut items,
                 elem_is_array,
+                elem_type,
                 ..
             } => {
                 if items.is_empty() {
@@ -553,43 +568,95 @@ impl Kind {
                 if !order.is_empty() {
                     items.sort_by(|a, b| cmp_order_keys(&a.1, &b.1, &order));
                 }
-                if elem_is_array {
-                    // Multidimensional array_agg(arr): concatenate sub-array literals.
-                    let mut out = String::from("{");
-                    for (i, (v, _)) in items.into_iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        match v {
-                            Value::Text(s) => out.push_str(&s),
+                let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
+                if elem_is_array || vals.iter().any(|v| matches!(v, Value::Array(_))) {
+                    let elem = elem_type
+                        .or_else(|| {
+                            vals.iter().find_map(|v| match v {
+                                Value::Array(a) => Some(a.elem_type()),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(rizzdb_core::ArrayElemType::Text);
+                    let mut sub_dims: Option<Vec<usize>> = None;
+                    let mut sub_lbounds: Option<Vec<i32>> = None;
+                    let mut flat: Vec<Value> = Vec::new();
+                    let mut est_bytes = 0usize;
+                    for v in vals {
+                        let sub = match v {
+                            Value::Array(a) => a,
                             Value::Null => {
                                 return Err(invalid(
                                     "cannot accumulate null arrays in multidimensional array_agg",
                                 ));
                             }
-                            other => out.push_str(&other.pg_text().unwrap_or_default()),
+                            Value::Text(s) => rizzdb_core::ArrayVal::parse_pg_text(elem, &s)?,
+                            other => {
+                                return Err(invalid(format!(
+                                    "cannot accumulate non-array {:?} in multidimensional array_agg",
+                                    DataType::of_literal(&other)
+                                )));
+                            }
+                        };
+                        let d = sub.dims();
+                        if let Some(ref expected) = sub_dims {
+                            if *expected != d {
+                                return Err(invalid(
+                                    "cannot accumulate arrays of different dimensionality",
+                                ));
+                            }
+                        } else {
+                            sub_dims = Some(d);
+                            sub_lbounds = Some(sub.lbounds());
                         }
-                        if out.len() > MAX_SCALAR_STRING_BYTES {
+                        est_bytes = est_bytes.saturating_add(sub.byte_len());
+                        if est_bytes > MAX_SCALAR_STRING_BYTES {
                             return Err(Error::MemoryBudgetExceeded {
-                                used: out.len(),
+                                used: est_bytes,
                                 budget: MAX_SCALAR_STRING_BYTES,
                             });
                         }
+                        flat.extend(sub.iter());
                     }
-                    out.push('}');
-                    // Validate rectangular dimensions.
-                    let parsed = rizzdb_core::array::parse_pg_array(&out)?;
-                    return Ok(Value::text(&parsed.format_pg_text()));
+                    let inner_dims = sub_dims.unwrap_or_default();
+                    let inner_lbounds = sub_lbounds.unwrap_or_default();
+                    if inner_dims.is_empty() {
+                        return Ok(Value::Array(rizzdb_core::ArrayVal::empty(elem)));
+                    }
+                    let outer_len = flat.len() / inner_dims.iter().product::<usize>();
+                    let mut dims = Vec::with_capacity(1 + inner_dims.len());
+                    dims.push(outer_len);
+                    dims.extend_from_slice(&inner_dims);
+                    let mut lbounds = Vec::with_capacity(1 + inner_lbounds.len());
+                    lbounds.push(1);
+                    lbounds.extend_from_slice(&inner_lbounds);
+                    let arr = rizzdb_core::ArrayVal::from_values(elem, &dims, &lbounds, &flat)?;
+                    if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: arr.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
+                    return Ok(Value::Array(arr));
                 }
-                let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
-                let formatted = rizzdb_core::array::format_pg_array_1d(&vals);
-                if formatted.len() > MAX_SCALAR_STRING_BYTES {
+                let elem = elem_type.unwrap_or_else(|| crate::funcs::infer_array_elem_type(&vals));
+                let target_dt = elem.to_data_type();
+                let mut coerced = Vec::with_capacity(vals.len());
+                for v in vals {
+                    if v == Value::Null || target_dt.admits(&v) {
+                        coerced.push(v);
+                    } else {
+                        coerced.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
+                    }
+                }
+                let arr = rizzdb_core::ArrayVal::from_1d(elem, &coerced)?;
+                if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
                     return Err(Error::MemoryBudgetExceeded {
-                        used: formatted.len(),
+                        used: arr.byte_len(),
                         budget: MAX_SCALAR_STRING_BYTES,
                     });
                 }
-                Ok(Value::text(&formatted))
+                Ok(Value::Array(arr))
             }
             Self::StringAgg {
                 buf,

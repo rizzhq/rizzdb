@@ -300,61 +300,48 @@ pub fn eval_row(
                     .iter()
                     .any(|a| a.describe_data_type().is_some_and(DataType::is_array))
             {
-                let mut out = String::from("{");
-                for (idx, v) in vals.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    match v {
-                        Value::Text(s) => out.push_str(s),
-                        Value::Null => {
-                            return Err(invalid(
-                                "multidimensional arrays must have array expressions with matching dimensions",
-                            ));
-                        }
-                        other => {
-                            return Err(invalid(format!(
-                                "cannot mix array and scalar {:?} in ARRAY constructor",
-                                value_data_type(other)
-                            )));
-                        }
-                    }
-                }
-                out.push('}');
-                let parsed = rizzdb_core::array::parse_pg_array(&out).map_err(|_| {
-                    invalid(
-                        "multidimensional arrays must have array expressions with matching dimensions",
-                    )
-                })?;
-                return Ok(Value::text(&parsed.format_pg_text()));
+                let elem = match ty.as_data_type() {
+                    Some(DataType::Array(e)) => e,
+                    _ => vals
+                        .iter()
+                        .find_map(|v| match v {
+                            Value::Array(a) => Some(a.elem_type()),
+                            _ => None,
+                        })
+                        .unwrap_or(rizzdb_core::ArrayElemType::Text),
+                };
+                return crate::funcs::build_multidim_array(env.rc, elem, &vals);
             }
-            if name == "PG_ARRAY"
-                && ty.as_data_type()
-                    == Some(DataType::Array(rizzdb_core::ArrayElemType::Timestamptz))
-            {
-                for v in &mut vals {
-                    if let Some(tz) = v.format_pg_tz_str() {
-                        *v = Value::text(&tz);
-                    }
-                }
+            if name == "PG_ARRAY" {
+                let elem = match ty.as_data_type() {
+                    Some(DataType::Array(e)) => e,
+                    _ => crate::funcs::infer_array_elem_type(&vals),
+                };
+                return crate::funcs::build_pg_array_values(env.rc, elem, &vals);
             }
             if name == "PG_ARRAY_INDEX" {
                 if vals.len() != 2 {
                     return Err(invalid("array subscript requires 2 operands"));
                 }
-                let (Value::Text(raw), Some(i)) = (&vals[0], vals[1].as_i64()) else {
+                let Some(i) = vals[1].as_i64() else {
                     return Ok(Value::Null);
                 };
                 let Ok(idx) = i32::try_from(i) else {
                     return Ok(Value::Null);
                 };
-                let elem_dt = args
-                    .first()
-                    .and_then(TypedExpr::describe_data_type)
-                    .and_then(DataType::array_elem)
-                    .or_else(|| ty.as_data_type())
-                    .unwrap_or(DataType::Text);
-                return rizzdb_core::array::array_subscript_1d(raw, elem_dt, idx);
+                return match &vals[0] {
+                    Value::Array(a) => a.subscript(&[idx]),
+                    Value::Text(raw) => {
+                        let elem_dt = args
+                            .first()
+                            .and_then(TypedExpr::describe_data_type)
+                            .and_then(DataType::array_elem)
+                            .or_else(|| ty.as_data_type())
+                            .unwrap_or(DataType::Text);
+                        rizzdb_core::array::array_subscript_1d(raw, elem_dt, idx)
+                    }
+                    _ => Ok(Value::Null),
+                };
             }
             if name == "ARRAY_POSITION" {
                 let elem_dt = args
