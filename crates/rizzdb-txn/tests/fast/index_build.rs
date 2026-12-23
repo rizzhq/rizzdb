@@ -1212,3 +1212,104 @@ fn oversized_primary_key_and_ordered_index_key_rejected() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn wait_index_ready_guarantees_immediate_snapshot_visibility() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for storage in STORAGES {
+        let mut cfg = EngineConfig {
+            row_storage: storage,
+            lsm: LsmConfig {
+                backfill_buffer_bytes: 2 << 10,
+                ..LsmConfig::tiny()
+            },
+            maintenance: rizzdb_txn::Maintenance::Background { workers: 2 },
+            ..EngineConfig::default()
+        };
+        cfg.test.work_batch = 32;
+        let engine = Arc::new(Engine::create(Arc::new(SimVfs::new(0x5670)), cfg).unwrap());
+        let (t, _) = engine.create_table(table()).unwrap();
+        {
+            let mut tx = engine.begin();
+            for k in 0..40_i64 {
+                tx.insert(t, row(k, Some(k % 7), k)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Concurrent writers keep advancing commit timestamps while background workers commit
+        // IndexReady, exercising the visibility fence between ready_ts and visible_ts (ADR-0030).
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for wid in 0..2_i64 {
+            let eng = Arc::clone(&engine);
+            let stop_flag = Arc::clone(&stop);
+            writers.push(std::thread::spawn(move || {
+                let mut seq = 0_i64;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let k = 10_000 + wid * 100_000 + seq;
+                    let mut tx = eng.begin();
+                    let _ = tx.insert(t, row(k, Some((seq + wid) % 13), seq));
+                    let _ = tx.commit();
+                    seq += 1;
+                    if seq % 8 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        for round in 0..8 {
+            let name = format!("vis_idx_{round}");
+            let (ix, _) = engine
+                .create_ordered_index(&name, t, vec![TEAM], false)
+                .unwrap();
+            let ready_ts = engine.wait_index_ready(ix, WAIT).unwrap();
+
+            // Immediately after wait_index_ready returns, the very next read-only snapshot must
+            // observe visible_ts >= ready_ts and read cleanly through the ready index.
+            let ro = engine.begin_read_only();
+            assert!(
+                ro.snapshot().read_ts >= ready_ts,
+                "storage={storage:?} round={round}: snapshot read_ts {:?} < ready_ts {:?}",
+                ro.snapshot().read_ts,
+                ready_ts
+            );
+            let mut want: Vec<(i64, RowId)> = ro
+                .scan(t)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(id, r)| match r.values()[1] {
+                    Value::Int64(team) => Some((team, id)),
+                    _ => None,
+                })
+                .collect();
+            want.sort_unstable();
+            let got: Vec<(i64, RowId)> = ro
+                .index_entries(ix, &all_teams(), None)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "storage={storage:?} round={round}: immediate index read failed after \
+                         wait_index_ready (ready_ts={ready_ts:?}, read_ts={:?}): {e:?}",
+                        ro.snapshot().read_ts
+                    )
+                })
+                .into_iter()
+                .map(|(tuple, id)| match tuple[0] {
+                    Value::Int64(team) => (team, id),
+                    ref v => panic!("{v:?}"),
+                })
+                .collect();
+            assert_eq!(got, want, "storage={storage:?} round={round}");
+            drop(ro);
+            engine.drop_index(ix).unwrap();
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+    }
+}
