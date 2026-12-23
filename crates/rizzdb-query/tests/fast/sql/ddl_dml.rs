@@ -5852,3 +5852,55 @@ fn single_user_schema_search_path_cache_isolation_and_dml_ddl_shadowing() {
         "public.y must remain untouched"
     );
 }
+
+#[test]
+fn autocommit_ddl_retries_transient_write_conflicts_under_concurrency() {
+    let e = Arc::new(
+        Engine::create(Arc::new(SimVfs::new(0x44_0020)), EngineConfig::default()).unwrap(),
+    );
+    execute_sql(
+        &e,
+        "CREATE TABLE base_t (id BIGINT PRIMARY KEY, payload JSONB)",
+    )
+    .unwrap();
+
+    // Concurrently execute autocommit DDL (CREATE/DROP TABLE, VIEW, SEQUENCE, SCHEMA) across
+    // 4 threads so catalog versions advance mid-flight; bounded retry must prevent spurious
+    // transient `WriteConflict` failures.
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let eng = Arc::clone(&e);
+        handles.push(std::thread::spawn(move || {
+            for round in 0..10usize {
+                let tag = format!("w{worker}_r{round}");
+                execute_sql(
+                    &eng,
+                    &format!("CREATE TABLE tbl_{tag} (id BIGINT PRIMARY KEY, v TEXT)"),
+                )
+                .unwrap();
+                execute_sql(
+                    &eng,
+                    &format!("CREATE VIEW vw_{tag} AS SELECT id FROM tbl_{tag}"),
+                )
+                .unwrap();
+                execute_sql(&eng, &format!("CREATE SEQUENCE seq_{tag}")).unwrap();
+                execute_sql(&eng, &format!("DROP VIEW vw_{tag}")).unwrap();
+                execute_sql(&eng, &format!("DROP SEQUENCE seq_{tag}")).unwrap();
+                execute_sql(&eng, &format!("DROP TABLE tbl_{tag}")).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Explicit user transactions still surface WriteConflict on concurrent catalog publish
+    // (no silent retry inside BEGIN ... COMMIT).
+    let mut tx1 = e.begin();
+    execute_sql_in_txn(&mut tx1, "CREATE TABLE explicit_a (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&e, "CREATE TABLE explicit_b (id BIGINT PRIMARY KEY)").unwrap();
+    assert!(
+        matches!(tx1.commit(), Err(rizzdb_core::Error::WriteConflict { .. })),
+        "explicit DDL txn must not silently retry over a concurrent catalog commit"
+    );
+}
