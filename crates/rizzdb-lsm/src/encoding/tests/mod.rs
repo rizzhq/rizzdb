@@ -457,16 +457,18 @@ fn structural_reads_use_checked_addition() {
     let bad = resealed(&bytes, |b| b[2..10].copy_from_slice(&le(u64::MAX - 1)));
     let c = ValueChunk::structural(bad.clone(), s, 2).unwrap();
     assert!(c.get(0).is_ok());
-    assert!(c.get(1).unwrap_err().starts_with("G7"));
+    assert!(c.get(1).unwrap_err().to_string().starts_with("G7"));
     let mut col = Column::with_capacity(DataType::Int64, 2);
     assert!(
         c.decode_range(0..2, &mut col, None)
             .unwrap_err()
+            .to_string()
             .starts_with("G7")
     );
     assert!(
         c.gather(&[1], &mut Column::empty(DataType::Int64))
             .unwrap_err()
+            .to_string()
             .starts_with("G7")
     );
     assert!(ValueChunk::full(bad, s, 2).unwrap_err().starts_with("G7"));
@@ -593,7 +595,7 @@ fn check_modes() {
     let bad_code = resealed(&[b, vec![0; 4]].concat(), |_| {});
     let c = ValueChunk::structural(bad_code, ints, 2).unwrap();
     assert!(c.get(0).is_ok());
-    assert!(c.get(1).unwrap_err().starts_with("G8"));
+    assert!(c.get(1).unwrap_err().to_string().starts_with("G8"));
     // G9 S: a first offset that is not 0, a last beyond the chunk; V: decreasing offsets.
     let (_, plain) = encode(text, &[Value::text("ab"), Value::text("c")]);
     structural(resealed(&plain, |b| b[2] = 1), text, 2, "G9");
@@ -605,12 +607,13 @@ fn check_modes() {
     pack([0u64, 4, 3], 3, &mut b);
     b.extend_from_slice(b"abc");
     let c = ValueChunk::structural(resealed(&[b, vec![0; 4]].concat(), |_| {}), text, 2).unwrap();
-    assert!(c.get(0).unwrap_err().starts_with("G9"));
-    assert!(c.get(1).unwrap_err().starts_with("G9"));
+    assert!(c.get(0).unwrap_err().to_string().starts_with("G9"));
+    assert!(c.get(1).unwrap_err().to_string().starts_with("G9"));
     let mut col = Column::empty(DataType::Text);
     assert!(
         c.decode_range(0..2, &mut col, None)
             .unwrap_err()
+            .to_string()
             .starts_with("G9")
     );
     // G11: a nulls byte 2; NULLs in a NOT NULL column; a bitmap with every bit set; padding.
@@ -626,7 +629,7 @@ fn check_modes() {
         b[2..10].copy_from_slice(&le((i64::MAX as u64) ^ BIAS))
     });
     let c = ValueChunk::structural(far.clone(), dates, 1).unwrap();
-    assert!(c.get(0).unwrap_err().starts_with("G12"));
+    assert!(c.get(0).unwrap_err().to_string().starts_with("G12"));
     assert!(
         ValueChunk::full(far, dates, 1)
             .unwrap_err()
@@ -637,7 +640,7 @@ fn check_modes() {
         b[n - 1] = 0xFF;
     });
     let c = ValueChunk::structural(utf, text, 2).unwrap();
-    assert!(c.get(1).unwrap_err().starts_with("G12"));
+    assert!(c.get(1).unwrap_err().to_string().starts_with("G12"));
     let json = spec(DataType::Json, false);
     let (_, jb) = encode(json, &[Value::Json(Json::parse("1").unwrap())]);
     let spaced = resealed(&jb, |b| {
@@ -645,13 +648,13 @@ fn check_modes() {
         b[n - 1] = b' ';
     });
     let c = ValueChunk::structural(spaced, json, 1).unwrap();
-    assert!(c.get(0).unwrap_err().starts_with("G12"));
+    assert!(c.get(0).unwrap_err().to_string().starts_with("G12"));
     let floats = spec(DataType::Float64, false);
     let (_, fb) = encode(floats, &[Value::Float64(F64::new(0.0))]);
     let negzero = resealed(&fb, |b| b[2..10].copy_from_slice(&le((-0.0f64).to_bits())));
     let c = ValueChunk::structural(negzero, floats, 1).unwrap();
     if F64::new(-0.0).get().to_bits() != (-0.0f64).to_bits() {
-        assert!(c.get(0).unwrap_err().starts_with("G12"));
+        assert!(c.get(0).unwrap_err().to_string().starts_with("G12"));
     }
     // G13 F: a zone that is not tight (full check and fused finish).
     let (_, z) = encode(ints, &[i(1), i(5)]);

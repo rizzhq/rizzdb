@@ -32,7 +32,7 @@ pub use blob::{
     BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, DEFAULT_INLINE_VALUE_THRESHOLD, MAX_VALUE_BYTES,
 };
 pub use chunk::RowChunk;
-pub use error::{ConflictTarget, Error, FormatKind, Result};
+pub use error::{ConflictTarget, DecodeError, Error, FormatKind, Result};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };

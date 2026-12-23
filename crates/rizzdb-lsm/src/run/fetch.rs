@@ -1257,6 +1257,12 @@ impl RunHandle {
         }
     }
 
+    /// Maps a [`rizzdb_core::DecodeError`] on data block `i` into [`Error`], preserving
+    /// operational blob errors instead of wrapping them as [`Error::StorageCorrupted`].
+    pub fn decode_err_block(&self, i: usize, err: rizzdb_core::DecodeError) -> Error {
+        err.into_error(|reason| self.corrupt_block(i, reason))
+    }
+
     /// Reads data block `i` into a buffer of its index length (one read directly into the
     /// caller's buffer, with no intermediate copy).
     fn read_block_bytes_with(
@@ -1646,7 +1652,7 @@ impl RunHandle {
                         None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                         Some(slots) => block
                             .value_columns_with_blobs(i, slots, self.blobs.as_deref())
-                            .map_err(|r| self.corrupt_at(offset, r))?
+                            .map_err(|r| self.decode_err_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v))),
                     };
                     Some((block.ts(i), value))
@@ -2257,7 +2263,7 @@ impl RunHandle {
                     None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                     Some(slots) => block
                         .value_columns_with_blobs(i, slots, self.blobs.as_deref())
-                        .map_err(|r| self.corrupt_at(offset, r))?
+                        .map_err(|r| self.decode_err_at(offset, r))?
                         .map(|v| RunValue::Row(sparse_row(slots, v))),
                 };
                 out[k] = Some((block.ts(i), value));
@@ -2514,7 +2520,7 @@ impl RunHandle {
                 missing.clear();
                 if block
                     .append_columns_with_blobs(i, wanted, cols, missing, self.blobs.as_deref())
-                    .map_err(|r| self.corrupt_at(offset, r))?
+                    .map_err(|r| self.decode_err_at(offset, r))?
                 {
                     if missing.is_empty() {
                         resolved[k] = true;
@@ -2526,7 +2532,7 @@ impl RunHandle {
                         }
                         let value = block
                             .value_columns_with_blobs(i, slots, self.blobs.as_deref())
-                            .map_err(|r| self.corrupt_at(offset, r))?
+                            .map_err(|r| self.decode_err_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)));
                         resolved[k] = true;
                         read.push((k, block.ts(i), value));
@@ -2535,7 +2541,7 @@ impl RunHandle {
                     let value = if block.is_put(i) {
                         block
                             .value_columns_with_blobs(i, slots, self.blobs.as_deref())
-                            .map_err(|r| self.corrupt_at(offset, r))?
+                            .map_err(|r| self.decode_err_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)))
                     } else {
                         None

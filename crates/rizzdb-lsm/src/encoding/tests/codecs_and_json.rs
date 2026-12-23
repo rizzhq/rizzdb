@@ -45,7 +45,8 @@ fn dict_text_gather_shares_entries_and_checks_codes() {
     let all: Vec<u32> = (0..8).collect();
     let err = c
         .gather(&all, &mut Column::with_capacity(DataType::Text, 8))
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G8"), "{err}");
 }
 
@@ -85,7 +86,8 @@ fn dict_i64_decode_shares_entries_and_checks_codes() {
     let c = ValueChunk::structural(bad, s, 8).unwrap();
     let err = c
         .decode_range(0..8, &mut Column::with_capacity(DataType::Int64, 8), None)
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G8"), "{err}");
 }
 
@@ -1398,7 +1400,10 @@ fn json_shredded_decompression_bomb_bounded_and_dict_text_always_shares_arcs() {
     let chunk = ValueChunk::structural(bomb_no_res, json_spec, n as u32).unwrap();
 
     let mut out_col = Column::empty(DataType::Json);
-    let err = chunk.decode_range(0..n, &mut out_col, None).unwrap_err();
+    let err = chunk
+        .decode_range(0..n, &mut out_col, None)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("MAX_DECOMPRESSED_BYTES"),
         "decode_range must reject JsonShredded amplification bomb, got: {err}"
@@ -1406,7 +1411,7 @@ fn json_shredded_decompression_bomb_bounded_and_dict_text_always_shares_arcs() {
 
     let sel: Vec<u32> = (0..n as u32).collect();
     let mut out_gather = Column::empty(DataType::Json);
-    let err_g = chunk.gather(&sel, &mut out_gather).unwrap_err();
+    let err_g = chunk.gather(&sel, &mut out_gather).unwrap_err().to_string();
     assert!(
         err_g.contains("MAX_DECOMPRESSED_BYTES"),
         "gather must reject JsonShredded amplification bomb, got: {err_g}"
@@ -1516,7 +1521,10 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
     let even_sel: Vec<u32> = (0..q_plain as u32).step_by(2).collect();
 
     let mut out_gather = Column::empty(DataType::Text);
-    let err_gather = plain_vc.gather(&even_sel, &mut out_gather).unwrap_err();
+    let err_gather = plain_vc
+        .gather(&even_sel, &mut out_gather)
+        .unwrap_err()
+        .to_string();
     assert!(
         err_gather.contains("MAX_DECOMPRESSED_BYTES"),
         "Plain gather must enforce MAX_DECOMPRESSED_BYTES, got: {err_gather}"
@@ -1524,7 +1532,8 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
     let mut out_range = Column::empty(DataType::Text);
     let err_range = plain_vc
         .decode_range(0..q_plain, &mut out_range, None)
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err_range.contains("PLAIN offsets"),
         "Plain decode_range must reject inverted alternating offsets, got: {err_range}"
@@ -1534,7 +1543,8 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
     let mut kept = Vec::new();
     let err_sel_none = plain_vc
         .select_text_candidates(&even_sel, &filter, &mut kept, None)
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err_sel_none.contains("MAX_DECOMPRESSED_BYTES"),
         "Plain select_text_candidates(out=None) must enforce MAX_DECOMPRESSED_BYTES, got: {err_sel_none}"
@@ -1543,7 +1553,8 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
     let mut out_sel = Column::empty(DataType::Text);
     let err_sel_some = plain_vc
         .select_text_candidates(&even_sel, &filter, &mut kept, Some(&mut out_sel))
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err_sel_some.contains("MAX_DECOMPRESSED_BYTES"),
         "Plain select_text_candidates(out=Some) must enforce MAX_DECOMPRESSED_BYTES, got: {err_sel_some}"
@@ -1570,7 +1581,8 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
     kept.clear();
     let err_dict = dict_alt_vc
         .select_text_candidates(&even_sel, &filter, &mut kept, None)
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err_dict.contains("MAX_DECOMPRESSED_BYTES"),
         "DictText select_text_candidates must enforce MAX_DECOMPRESSED_BYTES, got: {err_dict}"
@@ -1667,14 +1679,17 @@ fn json_shredded_tiled_cap_and_o1_float_zone_check() {
     );
     let vc = ValueChunk::structural(bomb, json_spec, n as u32).unwrap();
     let mut out_dec = Column::empty(DataType::Json);
-    let err_dec = vc.decode_range(0..n, &mut out_dec, None).unwrap_err();
+    let err_dec = vc
+        .decode_range(0..n, &mut out_dec, None)
+        .unwrap_err()
+        .to_string();
     assert!(
         err_dec.contains("MAX_DECOMPRESSED_BYTES"),
         "tiled decode_range must reject 128-subcol bomb, got: {err_dec}"
     );
     let sel: Vec<u32> = (0..n as u32).collect();
     let mut out_g = Column::empty(DataType::Json);
-    let err_g = vc.gather(&sel, &mut out_g).unwrap_err();
+    let err_g = vc.gather(&sel, &mut out_g).unwrap_err().to_string();
     assert!(
         err_g.contains("MAX_DECOMPRESSED_BYTES"),
         "tiled gather must reject 128-subcol bomb, got: {err_g}"

@@ -646,5 +646,62 @@ impl std::fmt::Display for ConflictTarget {
     }
 }
 
+/// Failure decoding an on-disk row, block, or column chunk.
+///
+/// Separates format corruption ([`DecodeError::Corrupt`], which the caller wraps with file name
+/// and byte offset into [`Error::StorageCorrupted`]) from operational [`Error`]s returned by
+/// out-of-row blob reads (such as [`Error::MemoryBudgetExceeded`] or [`Error::Io`]), so
+/// operational failures are never misclassified as storage corruption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// On-disk bytes violated a format invariant.
+    Corrupt(String),
+    /// An operational error occurred while resolving an out-of-row blob.
+    Error(Error),
+}
+
+impl DecodeError {
+    /// Converts this decode error into an [`Error`], mapping [`DecodeError::Corrupt`] through
+    /// `corrupt` and returning [`DecodeError::Error`] verbatim.
+    pub fn into_error(self, corrupt: impl FnOnce(String) -> Error) -> Error {
+        match self {
+            Self::Corrupt(reason) => corrupt(reason),
+            Self::Error(err) => err,
+        }
+    }
+
+    /// Attaches context to a [`DecodeError::Corrupt`] reason while leaving
+    /// [`DecodeError::Error`] untouched.
+    pub fn map_corrupt(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Corrupt(reason) => Self::Corrupt(f(reason)),
+            Self::Error(err) => Self::Error(err),
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupt(reason) => f.write_str(reason),
+            Self::Error(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl From<String> for DecodeError {
+    fn from(reason: String) -> Self {
+        Self::Corrupt(reason)
+    }
+}
+
+impl From<Error> for DecodeError {
+    fn from(err: Error) -> Self {
+        Self::Error(err)
+    }
+}
+
 /// Result alias using [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;

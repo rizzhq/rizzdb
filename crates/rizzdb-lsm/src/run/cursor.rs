@@ -133,6 +133,7 @@ impl<'a> EntryRef<'a> {
         out: &mut Vec<Option<rizzdb_core::Value>>,
     ) -> std::result::Result<bool, String> {
         self.value_columns_into_with_blobs(slots, out, None)
+            .map_err(|e| e.to_string())
     }
 
     /// Like [`EntryRef::value_columns_into`], resolving projected out-of-row blobs through
@@ -140,13 +141,13 @@ impl<'a> EntryRef<'a> {
     ///
     /// # Errors
     ///
-    /// Returns a corruption reason string if a lazy row or blob fails to decode.
+    /// Returns [`rizzdb_core::DecodeError`] if a lazy row is corrupt or a blob read fails.
     pub fn value_columns_into_with_blobs(
         &self,
         slots: &[usize],
         out: &mut Vec<Option<rizzdb_core::Value>>,
         blobs: Option<&dyn rizzdb_core::BlobReader>,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
         match self.value {
             EntryValue::Tombstone => Ok(false),
             EntryValue::Value(RunValue::Row(row)) => {
@@ -154,12 +155,12 @@ impl<'a> EntryRef<'a> {
                 for &s in slots {
                     if let Some((kind, bref)) = row.blob_at(s) {
                         let reader = blobs.ok_or_else(|| {
-                            format!(
+                            rizzdb_core::DecodeError::Corrupt(format!(
                                 "out-of-row blob ref (file {}, offset {}) read without BlobReader",
                                 bref.file_id, bref.offset
-                            )
+                            ))
                         })?;
-                        let v = reader.read_blob(kind, bref).map_err(|e| e.to_string())?;
+                        let v = reader.read_blob(kind, bref)?;
                         out.push(Some(v));
                     } else {
                         out.push(row.values().get(s).cloned());
@@ -167,9 +168,9 @@ impl<'a> EntryRef<'a> {
                 }
                 Ok(true)
             }
-            EntryValue::Value(RunValue::Owner(_)) => {
-                Err("value_columns_into of a key-tree entry".to_owned())
-            }
+            EntryValue::Value(RunValue::Owner(_)) => Err(rizzdb_core::DecodeError::Corrupt(
+                "value_columns_into of a key-tree entry".to_owned(),
+            )),
             EntryValue::Group(b, i)
             | EntryValue::Built(_, b, i)
             | EntryValue::Stored(b, i)

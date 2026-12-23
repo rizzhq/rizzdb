@@ -1348,11 +1348,14 @@ impl ValueChunk {
                         let tile_end = (tile_start + TILE).min(self.q);
                         let tile_len = tile_end - tile_start;
                         let mut decoded_res = Column::with_capacity(DataType::Json, tile_len);
-                        res.decode_range(tile_start..tile_end, &mut decoded_res, None)?;
+                        res.decode_range(tile_start..tile_end, &mut decoded_res, None)
+                            .map_err(|e| e.to_string())?;
                         let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
                         for sc in subcols.iter() {
                             let mut c = Column::with_capacity(sc.data_type, tile_len);
-                            sc.chunk.decode_range(tile_start..tile_end, &mut c, None)?;
+                            sc.chunk
+                                .decode_range(tile_start..tile_end, &mut c, None)
+                                .map_err(|e| e.to_string())?;
                             let col_bytes: usize = match c.data() {
                                 ColumnVec::Text(v) => v
                                     .iter()
@@ -1437,7 +1440,9 @@ impl ValueChunk {
                         let tile_len = tile_end - tile_start;
                         for sc in subcols.iter() {
                             let mut c = Column::with_capacity(sc.data_type, tile_len);
-                            sc.chunk.decode_range(tile_start..tile_end, &mut c, None)?;
+                            sc.chunk
+                                .decode_range(tile_start..tile_end, &mut c, None)
+                                .map_err(|e| e.to_string())?;
                             let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
                             let col_bytes: usize = match c.data() {
                                 ColumnVec::Text(v) => v
@@ -1630,7 +1635,8 @@ impl ValueChunk {
     /// G13, or a value rule of the decode.
     pub fn check_zone(&self, zone: Option<&Zone>) -> Result<(), String> {
         let mut col = Column::with_capacity(self.spec.data_type, self.puts);
-        self.decode_range(0..self.puts, &mut col, None)?;
+        self.decode_range(0..self.puts, &mut col, None)
+            .map_err(|e| e.to_string())?;
         self.check_zone_of(&col, zone)
     }
 
@@ -1705,8 +1711,12 @@ impl ValueChunk {
             None => Column::with_capacity(self.spec.data_type, self.puts),
         };
         match &dict {
-            Some(d) => self.decode_codes(0..self.puts, d, &mut col, None)?,
-            None => self.decode_range(0..self.puts, &mut col, None)?,
+            Some(d) => self
+                .decode_codes(0..self.puts, d, &mut col, None)
+                .map_err(|e| e.to_string())?,
+            None => self
+                .decode_range(0..self.puts, &mut col, None)
+                .map_err(|e| e.to_string())?,
         }
         Ok(col)
     }
@@ -1888,34 +1898,38 @@ impl ValueChunk {
         inline_offsets: Option<&ForHdr>,
         inline_bytes: &Range<usize>,
         reader: Option<&SharedBlobReader>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, rizzdb_core::DecodeError> {
         let t = self.spec.data_type;
         let bi = Self::blob_rank_before(b, blob_bitmap, blob_rank, j);
         if bit(b, blob_bitmap * 8 + j) {
             let off = blob_refs + bi * BLOB_REF_LEN;
-            let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN])
-                .ok_or_else(|| "G12: invalid BlobRef".to_owned())?;
+            let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN]).ok_or_else(|| {
+                rizzdb_core::DecodeError::Corrupt("G12: invalid BlobRef".to_owned())
+            })?;
             if bref.file_id == 0 || bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
-                return Err(format!(
+                return Err(rizzdb_core::DecodeError::Corrupt(format!(
                     "G12: BlobRef out of bounds (file {}, len {})",
                     bref.file_id, bref.len
-                ));
+                )));
             }
-            let kind = BlobKind::for_data_type(t)
-                .ok_or_else(|| format!("G6: BlobMixed invalid for {t:?}"))?;
+            let kind = BlobKind::for_data_type(t).ok_or_else(|| {
+                rizzdb_core::DecodeError::Corrupt(format!("G6: BlobMixed invalid for {t:?}"))
+            })?;
             let r = reader.ok_or_else(|| {
-                format!(
+                rizzdb_core::DecodeError::Corrupt(format!(
                     "G12: out-of-row BlobMixed value (file {}, offset {}) read without BlobReader",
                     bref.file_id, bref.offset
-                )
+                ))
             })?;
-            r.0.read_blob(kind, bref).map_err(|e| e.to_string())
+            r.0.read_blob(kind, bref)
+                .map_err(rizzdb_core::DecodeError::from)
         } else {
             let ii = j - bi;
-            let offsets =
-                inline_offsets.ok_or_else(|| "G9: BlobMixed missing inline offsets".to_owned())?;
+            let offsets = inline_offsets.ok_or_else(|| {
+                rizzdb_core::DecodeError::Corrupt("G9: BlobMixed missing inline offsets".to_owned())
+            })?;
             let raw = slice_at(b, offsets, inline_bytes, ii, "BlobMixed inline offsets")?;
-            text_value(t, raw)
+            text_value(t, raw).map_err(rizzdb_core::DecodeError::from)
         }
     }
 
@@ -1965,7 +1979,7 @@ impl ValueChunk {
     /// # Panics
     ///
     /// If `i ≥ len()`.
-    pub fn get(&self, i: usize) -> Result<Value, String> {
+    pub fn get(&self, i: usize) -> Result<Value, rizzdb_core::DecodeError> {
         if !self.is_valid(i) {
             return Ok(Value::Null);
         }
@@ -1979,19 +1993,19 @@ impl ValueChunk {
                         .checked_add(h.delta(b, j))
                         .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?,
                 );
-                i64_value(t, x)
+                Ok(i64_value(t, x)?)
             }
             Data::Int128(at) => {
                 let x =
                     i128::from_le_bytes(b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"));
                 Value::try_from_physical(t, Physical::I128(x))
-                    .ok_or_else(|| format!("G12: {x} is not a value of {t:?}"))
+                    .ok_or_else(|| format!("G12: {x} is not a value of {t:?}").into())
             }
             Data::Float32(at) => {
                 let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));
                 let x = F32::new(f32::from_bits(bits));
                 if x.get().to_bits() != bits {
-                    return Err("G12: float32 not canonical".to_owned());
+                    return Err("G12: float32 not canonical".to_owned().into());
                 }
                 Ok(Value::Float32(x))
             }
@@ -1999,7 +2013,7 @@ impl ValueChunk {
                 let bits = u64::from_le_bytes(b[at + 8 * j..at + 8 * j + 8].try_into().expect("8"));
                 let x = F64::new(f64::from_bits(bits));
                 if x.get().to_bits() != bits {
-                    return Err("G12: float not canonical".to_owned());
+                    return Err("G12: float not canonical".to_owned().into());
                 }
                 Ok(Value::Float64(x))
             }
@@ -2012,7 +2026,7 @@ impl ValueChunk {
             } => {
                 let code = self.code(b, *codes, *width, j, *k)?;
                 let x = unbias(entries.get(b, code, "DICT entries")?);
-                i64_value(t, x)
+                Ok(i64_value(t, x)?)
             }
             Data::DictText {
                 k,
@@ -2028,18 +2042,19 @@ impl ValueChunk {
                 if let Some(table) = fsst {
                     let mut buf = Vec::new();
                     table.decompress_into(raw, &mut buf)?;
-                    text_value(t, &buf)
+                    Ok(text_value(t, &buf)?)
                 } else {
-                    text_value(t, raw)
+                    Ok(text_value(t, raw)?)
                 }
             }
-            Data::Plain { offsets, bytes } => {
-                text_value(t, slice_at(b, offsets, bytes, j, "PLAIN offsets")?)
-            }
+            Data::Plain { offsets, bytes } => Ok(text_value(
+                t,
+                slice_at(b, offsets, bytes, j, "PLAIN offsets")?,
+            )?),
             Data::RleI64 { runs, ends, values } => {
                 let run = rle_run_of(b, ends, *runs, j)?;
                 let x = unbias(values.get(b, run, "RLE values")?);
-                i64_value(t, x)
+                Ok(i64_value(t, x)?)
             }
             Data::RleBool { runs, ends, first } => {
                 let run = rle_run_of(b, ends, *runs, j)?;
@@ -2053,7 +2068,7 @@ impl ValueChunk {
                 let raw = slice_at(b, offsets, bytes, j, "FSST offsets")?;
                 let mut buf = Vec::new();
                 table.decompress_into(raw, &mut buf)?;
-                text_value(t, &buf)
+                Ok(text_value(t, &buf)?)
             }
             Data::JsonShredded { subcols, residual } => {
                 Self::reconstruct_shredded_at(subcols, residual.as_deref(), j).map(Value::Json)
@@ -2066,7 +2081,7 @@ impl ValueChunk {
                 let mut blk_buf = [0i64; DELTA2_BLOCK];
                 decode_delta2_block(slice, blk_len, &mut blk_buf)?;
                 let x = blk_buf[j - blk_start];
-                i64_value(t, x)
+                Ok(i64_value(t, x)?)
             }
             Data::FloatXor { offsets, bytes } => {
                 let blk = j / FLOAT_XOR_BLOCK;
@@ -2102,7 +2117,7 @@ impl ValueChunk {
         subcols: &[ShreddedSubcol],
         residual: Option<&ValueChunk>,
         j: usize,
-    ) -> Result<Json, String> {
+    ) -> Result<Json, rizzdb_core::DecodeError> {
         let mut sink = crate::decode_sink::BoundedDecodeSink::new("G12: JsonShredded row bytes");
         let mut sub_vals = Vec::with_capacity(subcols.len().min(16));
         for sc in subcols {
@@ -2152,7 +2167,7 @@ impl ValueChunk {
         validity: &mut Vec<bool>,
         fused: Option<&mut FusedCheck>,
         sink: &mut crate::decode_sink::BoundedDecodeSink,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         let b = self.body();
         let t = self.spec.data_type;
         match (&self.data, &mut *data) {
@@ -2164,7 +2179,7 @@ impl ValueChunk {
                     .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?;
                 let x = unbias(raw);
                 if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(format!("G12: {x} is not a value of {t:?}").into());
                 }
                 if let Some(f) = fused {
                     f.fold_raw(d);
@@ -2178,7 +2193,7 @@ impl ValueChunk {
                     .i128_range()
                     .ok_or_else(|| format!("G12: INT128 slot has non-I128 type {t:?}"))?;
                 if x < t_lo || x > t_hi {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(format!("G12: {x} is not a value of {t:?}").into());
                 }
                 if let Some(f) = fused {
                     f.i128_min = Some(f.i128_min.map_or(x, |m| m.min(x)));
@@ -2190,7 +2205,7 @@ impl ValueChunk {
                 let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));
                 let x = F32::new(f32::from_bits(bits));
                 if x.get().to_bits() != bits {
-                    return Err("G12: float32 not canonical".to_owned());
+                    return Err("G12: float32 not canonical".to_owned().into());
                 }
                 if let Some(f) = fused {
                     let xf = F64::new(f64::from(x.get()));
@@ -2203,7 +2218,7 @@ impl ValueChunk {
                 let bits = u64::from_le_bytes(b[at + 8 * j..at + 8 * j + 8].try_into().expect("8"));
                 let x = F64::new(f64::from_bits(bits));
                 if x.get().to_bits() != bits {
-                    return Err("G12: float not canonical".to_owned());
+                    return Err("G12: float not canonical".to_owned().into());
                 }
                 if let Some(f) = fused {
                     f.fmin = Some(f.fmin.map_or(x, |m| m.min(x)));
@@ -2231,7 +2246,7 @@ impl ValueChunk {
                 let code = self.code(b, *codes, *width, j, *k)?;
                 let x = unbias(entries.get(b, code, "DICT entries")?);
                 if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(format!("G12: {x} is not a value of {t:?}").into());
                 }
                 if let Some(f) = fused {
                     f.fold_code(code);
@@ -2282,7 +2297,7 @@ impl ValueChunk {
                 let run = rle_run_of(b, ends, *runs, j)?;
                 let x = unbias(values.get(b, run, "RLE values")?);
                 if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(format!("G12: {x} is not a value of {t:?}").into());
                 }
                 push_checked_int(data, x);
             }
@@ -2323,7 +2338,7 @@ impl ValueChunk {
                 decode_delta2_block(slice, blk_len, &mut blk_buf)?;
                 let x = blk_buf[j - blk_start];
                 if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(format!("G12: {x} is not a value of {t:?}").into());
                 }
                 if let Some(f) = fused {
                     f.fold_raw(bias(x));

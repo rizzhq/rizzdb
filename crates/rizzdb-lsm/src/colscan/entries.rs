@@ -378,7 +378,7 @@ impl LsmColumnScan {
                                 continue;
                             }
                             Err(reason) => {
-                                result = Err(run.corrupt_block(at, reason));
+                                result = Err(run.decode_err_block(at, reason));
                                 break;
                             }
                         }
@@ -397,7 +397,7 @@ impl LsmColumnScan {
                         ) {
                             Ok(extra) => blob_bytes = extra,
                             Err(reason) => {
-                                result = Err(run.corrupt_block(at, reason));
+                                result = Err(run.decode_err_block(at, reason));
                                 break;
                             }
                         }
@@ -456,7 +456,7 @@ impl LsmColumnScan {
                                     continue;
                                 }
                                 Err(reason) => {
-                                    result = Err(run.corrupt_block(at, reason));
+                                    result = Err(run.decode_err_block(at, reason));
                                     break;
                                 }
                             }
@@ -474,7 +474,7 @@ impl LsmColumnScan {
                             ) {
                                 Ok(extra) => blob_bytes = extra,
                                 Err(reason) => {
-                                    result = Err(run.corrupt_block(at, reason));
+                                    result = Err(run.decode_err_block(at, reason));
                                     break;
                                 }
                             }
@@ -514,7 +514,7 @@ impl LsmColumnScan {
                                 }
                             }
                             Err(r) => {
-                                result = Err(run.corrupt_block(at, r));
+                                result = Err(run.decode_err_block(at, r));
                                 break;
                             }
                         }

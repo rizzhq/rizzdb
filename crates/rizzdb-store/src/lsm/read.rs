@@ -1317,10 +1317,12 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                     }
                     let is_put = e
                         .value_columns_into_with_blobs(slots, vals_buf, Some(blob_reader))
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: format!("table {table_id}"),
-                            offset: 0,
-                            reason,
+                        .map_err(|err| {
+                            err.into_error(|reason| Error::StorageCorrupted {
+                                file: format!("table {table_id}"),
+                                offset: 0,
+                                reason,
+                            })
                         })?;
                     if !is_put {
                         return Ok(false);

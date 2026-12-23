@@ -995,6 +995,7 @@ impl Block {
         missing: &mut Vec<usize>,
     ) -> std::result::Result<bool, String> {
         self.append_columns_with_blobs(i, wanted, cols, missing, None)
+            .map_err(|e| e.to_string())
     }
 
     /// Appends `wanted` (`(stored_slot, out_col)` sorted by `stored_slot`) of lazy row `i` into
@@ -1006,7 +1007,7 @@ impl Block {
         cols: &mut [Column],
         missing: &mut Vec<usize>,
         blobs: Option<&dyn rizzdb_core::BlobReader>,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
         let Values::LazyEntries {
             raw,
             offsets,
@@ -1046,6 +1047,7 @@ impl Block {
         slots: &[usize],
     ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
         self.value_columns_with_blobs(i, slots, None)
+            .map_err(|e| e.to_string())
     }
 
     /// Like [`Block::value_columns`], resolving projected out-of-row blobs through `blobs`
@@ -1055,7 +1057,7 @@ impl Block {
         i: usize,
         slots: &[usize],
         blobs: Option<&dyn rizzdb_core::BlobReader>,
-    ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
+    ) -> std::result::Result<Option<Vec<Option<Value>>>, rizzdb_core::DecodeError> {
         let mut out = Vec::with_capacity(slots.len());
         if self.value_columns_into_with_blobs(i, slots, &mut out, blobs)? {
             Ok(Some(out))
@@ -1073,6 +1075,7 @@ impl Block {
         out: &mut Vec<Option<Value>>,
     ) -> std::result::Result<bool, String> {
         self.value_columns_into_with_blobs(i, slots, out, None)
+            .map_err(|e| e.to_string())
     }
 
     /// Like [`Block::value_columns_into`], resolving projected out-of-row blobs through `blobs`
@@ -1083,26 +1086,27 @@ impl Block {
         slots: &[usize],
         out: &mut Vec<Option<Value>>,
         blobs: Option<&dyn rizzdb_core::BlobReader>,
-    ) -> std::result::Result<bool, String> {
-        let project =
-            |row: &Row, out: &mut Vec<Option<Value>>| -> std::result::Result<(), String> {
-                out.clear();
-                for &s in slots {
-                    if let Some((kind, bref)) = row.blob_at(s) {
-                        let reader = blobs.ok_or_else(|| {
-                            format!(
-                                "out-of-row blob ref (file {}, offset {}) read without BlobReader",
-                                bref.file_id, bref.offset
-                            )
-                        })?;
-                        let v = reader.read_blob(kind, bref).map_err(|e| e.to_string())?;
-                        out.push(Some(v));
-                    } else {
-                        out.push(row.values().get(s).cloned());
-                    }
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
+        let project = |row: &Row,
+                       out: &mut Vec<Option<Value>>|
+         -> std::result::Result<(), rizzdb_core::DecodeError> {
+            out.clear();
+            for &s in slots {
+                if let Some((kind, bref)) = row.blob_at(s) {
+                    let reader = blobs.ok_or_else(|| {
+                        rizzdb_core::DecodeError::Corrupt(format!(
+                            "out-of-row blob ref (file {}, offset {}) read without BlobReader",
+                            bref.file_id, bref.offset
+                        ))
+                    })?;
+                    let v = reader.read_blob(kind, bref)?;
+                    out.push(Some(v));
+                } else {
+                    out.push(row.values().get(s).cloned());
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
         if let Values::LazyEntries {
             raw,
             offsets,
@@ -1119,8 +1123,12 @@ impl Block {
                         project(row, out)?;
                         return Ok(true);
                     }
-                    Ok(_) => return Err("a row-tree value that is not a row".to_owned()),
-                    Err(e) => return Err(e.clone()),
+                    Ok(_) => {
+                        return Err(rizzdb_core::DecodeError::Corrupt(
+                            "a row-tree value that is not a row".to_owned(),
+                        ));
+                    }
+                    Err(e) => return Err(rizzdb_core::DecodeError::Corrupt(e.clone())),
                 }
             }
             if let Some(c) = decoded {
@@ -1137,7 +1145,9 @@ impl Block {
                 project(row, out)?;
                 Ok(true)
             }
-            Some(RunValue::Owner(_)) => Err("value_columns of a key-tree entry".to_owned()),
+            Some(RunValue::Owner(_)) => Err(rizzdb_core::DecodeError::Corrupt(
+                "value_columns of a key-tree entry".to_owned(),
+            )),
         }
     }
 

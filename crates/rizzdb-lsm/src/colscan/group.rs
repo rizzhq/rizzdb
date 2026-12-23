@@ -743,6 +743,14 @@ impl LsmColumnScan {
         corrupt(&g.runs[g.run], g.g, reason)
     }
 
+    pub(super) fn decode_err_in(
+        &self,
+        i: usize,
+        err: rizzdb_core::DecodeError,
+    ) -> rizzdb_core::Error {
+        err.into_error(|reason| self.corrupt_in(i, &reason))
+    }
+
     /// Scan slot `k`'s dictionary in source `i`'s loaded group, for batches of codes
     /// (`ValueChunk::text_dict`), before a read of `values` of its values: `None` for a chunk
     /// that is not DICT Text, and for a dictionary with more than [`DICT_BUILD_RATIO`] times as
@@ -905,7 +913,7 @@ impl LsmColumnScan {
                                     &mut passed_idx,
                                     col.as_mut(),
                                 )
-                                .map_err(|reason| self.corrupt_in(i, &reason))?;
+                                .map_err(|err| self.decode_err_in(i, err))?;
                             self.stats.values_decoded += m as u64;
                             self.stats.scan.filter_evaluations += evaluated;
                             let prev = kept.take();
@@ -958,10 +966,12 @@ impl LsmColumnScan {
                             }
                         };
                         match &dict {
-                            Some(d) => vc.gather_codes(at_puts, d, &mut col),
+                            Some(d) => vc
+                                .gather_codes(at_puts, d, &mut col)
+                                .map_err(rizzdb_core::DecodeError::from),
                             None => vc.gather(at_puts, &mut col),
                         }
-                        .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += m as u64;
                         let evaluated = col.validity().iter().filter(|v| **v).count();
                         self.stats.scan.filter_evaluations += evaluated as u64;
@@ -1040,15 +1050,17 @@ impl LsmColumnScan {
                         let mut passed = Vec::new();
                         let evaluated = self.folded(i, fk, vc, r.clone(), |fused| {
                             match (&dict, col.as_mut()) {
-                                (Some(d), Some(col)) => vc.select_text_codes(
-                                    r.clone(),
-                                    tf,
-                                    d,
-                                    dict_pass.as_deref(),
-                                    fused,
-                                    &mut passed,
-                                    col,
-                                ),
+                                (Some(d), Some(col)) => vc
+                                    .select_text_codes(
+                                        r.clone(),
+                                        tf,
+                                        d,
+                                        dict_pass.as_deref(),
+                                        fused,
+                                        &mut passed,
+                                        col,
+                                    )
+                                    .map_err(rizzdb_core::DecodeError::from),
                                 _ => vc.select_text(
                                     r.clone(),
                                     tf,
@@ -1119,14 +1131,16 @@ impl LsmColumnScan {
                         });
                         let mut passed_idx = Vec::new();
                         let evaluated = match (&dict, col.as_mut()) {
-                            (Some(d), Some(col)) => vc.select_text_candidates_codes(
-                                at_puts,
-                                tf,
-                                d,
-                                dict_pass.as_deref(),
-                                &mut passed_idx,
-                                col,
-                            ),
+                            (Some(d), Some(col)) => vc
+                                .select_text_candidates_codes(
+                                    at_puts,
+                                    tf,
+                                    d,
+                                    dict_pass.as_deref(),
+                                    &mut passed_idx,
+                                    col,
+                                )
+                                .map_err(rizzdb_core::DecodeError::from),
                             _ => vc.select_text_candidates(
                                 at_puts,
                                 tf,
@@ -1134,7 +1148,7 @@ impl LsmColumnScan {
                                 col.as_mut(),
                             ),
                         }
-                        .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += m as u64;
                         self.stats.scan.filter_evaluations += evaluated;
                         let prev = kept.take();
@@ -1184,7 +1198,7 @@ impl LsmColumnScan {
                                 &mut passed,
                                 None,
                             )
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += r.len() as u64;
                         self.stats.scan.filter_evaluations += evaluated;
                         kept = Some(passed);
@@ -1211,7 +1225,7 @@ impl LsmColumnScan {
                                 &mut passed_idx,
                                 None,
                             )
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += m as u64;
                         self.stats.scan.filter_evaluations += evaluated;
                         let prev = kept.take();
@@ -1312,7 +1326,9 @@ impl LsmColumnScan {
                             col = d.column(r.len());
                         }
                         let res = self.folded(i, c, vc, r.clone(), |fused| match &dict {
-                            Some(d) => vc.decode_codes(r.clone(), d, &mut col, fused),
+                            Some(d) => vc
+                                .decode_codes(r.clone(), d, &mut col, fused)
+                                .map_err(rizzdb_core::DecodeError::from),
                             None => vc.decode_range(r.clone(), &mut col, fused),
                         });
                         out.columns[c] = col;
@@ -1337,10 +1353,12 @@ impl LsmColumnScan {
                             out.columns[c] = d.column(k);
                         }
                         match &dict {
-                            Some(d) => vc.gather_codes(&kept_puts, d, &mut out.columns[c]),
+                            Some(d) => vc
+                                .gather_codes(&kept_puts, d, &mut out.columns[c])
+                                .map_err(rizzdb_core::DecodeError::from),
                             None => vc.gather(&kept_puts, &mut out.columns[c]),
                         }
-                        .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += k as u64;
                     }
                 }
@@ -1368,7 +1386,7 @@ impl LsmColumnScan {
                                 r.clone(),
                                 &mut out.columns[out_c],
                             )
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            .map_err(|err| self.decode_err_in(i, err))?;
                             self.stats.values_decoded += r.len() as u64;
                         } else if let Some(puts) = kept_puts.as_deref() {
                             vc.gather_json_subcolumn(
@@ -1377,12 +1395,12 @@ impl LsmColumnScan {
                                 puts,
                                 &mut out.columns[out_c],
                             )
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            .map_err(|err| self.decode_err_in(i, err))?;
                             self.stats.values_decoded += k as u64;
                         } else {
                             let mut tmp = Column::with_capacity(jp.target_type, r.len());
                             vc.decode_json_subcolumn(&jp.path, jp.target_type, r.clone(), &mut tmp)
-                                .map_err(|reason| self.corrupt_in(i, &reason))?;
+                                .map_err(|err| self.decode_err_in(i, err))?;
                             let picked = tmp.gather(&at_range);
                             out.columns[out_c].append(&picked, 0..picked.len());
                             self.stats.values_decoded += r.len() as u64;
@@ -1409,7 +1427,9 @@ impl LsmColumnScan {
             None => Column::with_capacity(vc.spec().data_type, r.len()),
         };
         self.folded(i, k, vc, r.clone(), |fused| match &dict {
-            Some(d) => vc.decode_codes(r.clone(), d, &mut col, fused),
+            Some(d) => vc
+                .decode_codes(r.clone(), d, &mut col, fused)
+                .map_err(rizzdb_core::DecodeError::from),
             None => vc.decode_range(r.clone(), &mut col, fused),
         })?;
         self.stats.values_decoded += r.len() as u64;
@@ -1420,13 +1440,13 @@ impl LsmColumnScan {
     /// slot `k`'s chunk `vc` in source `i`'s loaded group) with the slot's fused check, and
     /// completes the check at the chunk's end: `finish` with the directory's zone
     /// (`values_checked_fused`), or for a cached chunk `values_checked_cached` (item A6b).
-    fn folded<T>(
+    fn folded<T, E: Into<rizzdb_core::DecodeError>>(
         &mut self,
         i: usize,
         k: usize,
         vc: &ValueChunk,
         r: std::ops::Range<usize>,
-        read: impl FnOnce(Option<&mut FusedCheck>) -> std::result::Result<T, String>,
+        read: impl FnOnce(Option<&mut FusedCheck>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let mut fold = std::mem::take(self.fold_mut(i, k));
         let result = read(match &mut fold {
@@ -1442,9 +1462,9 @@ impl LsmColumnScan {
         }
         let value = match result {
             Ok(v) => v,
-            Err(reason) => {
+            Err(err) => {
                 *self.fold_mut(i, k) = fold;
-                return Err(self.corrupt_in(i, &reason));
+                return Err(err.into().into_error(|reason| self.corrupt_in(i, &reason)));
             }
         };
         match fold {
@@ -1495,7 +1515,7 @@ impl LsmColumnScan {
                 let vc = chunk.slot();
                 let mut col = Column::with_capacity(vc.spec().data_type, puts.len());
                 vc.gather(&puts, &mut col)
-                    .map_err(|r| self.corrupt_in(i, &r))?;
+                    .map_err(|err| self.decode_err_in(i, err))?;
                 self.stats.values_decoded += puts.len() as u64;
                 for (x, (row, _)) in pending.iter().enumerate() {
                     out.columns[k].set_from(*row as usize, &col, x);
@@ -1509,7 +1529,7 @@ impl LsmColumnScan {
                 let vc = chunk.slot();
                 let mut col = Column::with_capacity(jp.target_type, puts.len());
                 vc.gather_json_subcolumn(&jp.path, jp.target_type, &puts, &mut col)
-                    .map_err(|r| self.corrupt_in(i, &r))?;
+                    .map_err(|err| self.decode_err_in(i, err))?;
                 self.stats.values_decoded += puts.len() as u64;
                 for (x, (row, _)) in pending.iter().enumerate() {
                     out.columns[out_c].set_from(*row as usize, &col, x);
@@ -1569,7 +1589,7 @@ impl LsmColumnScan {
             let vc = chunk.slot();
             let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
             vc.decode_range(0..vc.len(), &mut col, None)
-                .map_err(|r| corrupt(h, g, &r))?;
+                .map_err(|err| err.into_error(|r| corrupt(h, g, &r)))?;
             for j in 0..col.len() {
                 if range.matches(&col.get(j)) {
                     return Err(corrupt(h, g, "a skipped group holds a matching value"));
@@ -1591,7 +1611,7 @@ impl LsmColumnScan {
             let vc = chunk.slot();
             let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
             vc.decode_range(0..vc.len(), &mut col, None)
-                .map_err(|r| corrupt(h, g, &r))?;
+                .map_err(|err| err.into_error(|r| corrupt(h, g, &r)))?;
             for j in 0..col.len() {
                 if tf.matches(&col.get(j)) {
                     return Err(corrupt(h, g, "a skipped group holds a matching text value"));
