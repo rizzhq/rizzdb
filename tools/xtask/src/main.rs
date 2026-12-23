@@ -2,12 +2,14 @@
 //!
 //! - `cargo xtask check-disallowed`: the source lints ([`lint`]).
 //! - `cargo xtask count-lines`: the production, support and test line counts ([`count`]).
+//! - `cargo xtask health`: deterministic subsystem health, DRY clones, and oracle coverage ([`health`]).
 //!
 //! Not part of the engine: this tool reads the working tree with `std::fs` and runs `cargo`
 //! and `git`, which ADR-0011 keeps out of engine code.
 #![allow(clippy::disallowed_methods)]
 
 mod count;
+mod health;
 mod lint;
 mod refs;
 mod tokens;
@@ -26,8 +28,27 @@ fn main() -> ExitCode {
             "count-lines",
             count::count_lines(&root).map(|table| print!("{table}")),
         ),
+        ["health"] => (
+            "health",
+            health::run(&root, health::HealthMode::Markdown).map(|out| print!("{out}")),
+        ),
+        ["health", "--json"] => (
+            "health",
+            health::run(&root, health::HealthMode::Json).map(|out| print!("{out}")),
+        ),
+        ["health", "--check-coverage"] => (
+            "health",
+            health::run(&root, health::HealthMode::CheckCoverage).map(|out| print!("{out}")),
+        ),
+        ["health", "--subsystem", slug] => (
+            "health",
+            health::run(&root, health::HealthMode::Subsystem((*slug).to_owned()))
+                .map(|out| print!("{out}")),
+        ),
         _ => {
-            eprintln!("usage: cargo xtask check-disallowed | count-lines");
+            eprintln!(
+                "usage: cargo xtask check-disallowed | count-lines | health [--json | --check-coverage | --subsystem <slug>]"
+            );
             return ExitCode::from(2);
         }
     };

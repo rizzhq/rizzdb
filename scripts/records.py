@@ -1294,6 +1294,11 @@ def main(argv: list[str]) -> int:
                 "## Outcome",
                 file=sys.stderr,
             )
+            print(
+                "review: run `cargo xtask health`, record before -> after structural delta in "
+                "## Retrospective, and update docs/readiness-rubric.md",
+                file=sys.stderr,
+            )
             for note in review_notes():
                 print(f"review: {note}", file=sys.stderr)
         elif cmd == "close" and kind is MILESTONE:
@@ -1312,6 +1317,11 @@ def main(argv: list[str]) -> int:
                     f"closeout: suggestions box has {open_suggestions} open — triage at milestone close",
                     file=sys.stderr,
                 )
+            print(
+                "closeout: verify docs/readiness-rubric.md scorecard reflects current "
+                "`cargo xtask health` metrics and BARS ratings",
+                file=sys.stderr,
+            )
             print(
                 "closeout: update docs/roadmap.md to move the milestone to Done; "
                 "start the next milestone in a fresh session",

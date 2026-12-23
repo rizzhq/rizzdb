@@ -18,25 +18,28 @@ No active milestone — pick the next milestone from `## Next` (or work standalo
 
 ## Next
 
-Upcoming milestones in priority order (high-level scope; refined at activation):
+Upcoming milestones in priority order (high-level scope; refined at activation — no new feature
+milestones activate while core subsystems in [readiness-rubric.md](readiness-rubric.md) remain
+below v1 readiness, excluding `experimental/`):
 
 1. **[MS-0045 — Core engine rewrite cuts: unified `.seg` store, streaming CTE/window executor, native arrays, and memory/FD bounds](milestones/0045-core-engine-rewrite-cuts-unified-seg-store.md):**
    Delete and rewrite the three structural engine hotspots identified by the architecture audit and
-   `scripts/health-report.py` (`seg-orch` → one `SegmentedIndexStore<F>` + shared bounded FD pool,
+   `cargo xtask health` (`seg-orch` → one `SegmentedIndexStore<F>` + shared bounded FD pool,
    `exec-subq` → bounded CTE DAG/spool + RAII-metered streaming/spilling `Window`/subqueries/set-ops
    + unified FK/DML, native order-preserving `Array(T)` & `Timestamptz` + lock-free `MemorySlot`),
    harden chunked-commit `await_visible`/deadlocks/spill CRCs and transactional `SessionGucs`/`COPY`,
    and close all core oracle blind spots to bring every non-server subsystem to `Readiness >= 7.0`.
-2. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
+2. **[MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):**
+   Rewrite `rizzdb-server` runtime & `protocol.rs` (`SIGTERM`/event-driven accept, cancellable
+   maintenance, `CancelRequest` fast-path, pre-derived SCRAM, streaming `max_rows > 0` portals,
+   fatal-on-panic teardown, embedded `rizzdb` parity — bringing the final core subsystem
+   `server-ops` to `Readiness >= 7.0`), Kubernetes `/healthz`/`/readyz` probes, production
+   container image, GCS backup/restore, strict isolation-level/read-only enforcement, and decoupling
+   `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire`.
+3. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
    multi-way join reordering, SIMD `LIKE`, zero-copy high-cardinality text `GROUP BY`, flat join
    hash tables, PK `LIMIT` early-stop, and idle regrouping of insert-only runs.
-3. **[MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):**
-   Rewrite `rizzdb-server` runtime & `protocol.rs` (`SIGTERM`/event-driven accept, cancellable
-   maintenance, `CancelRequest` fast-path, pre-derived SCRAM, streaming `max_rows > 0` portals,
-   fatal-on-panic teardown, embedded `rizzdb` parity), Kubernetes `/healthz`/`/readyz` probes,
-   production container image, GCS backup/restore, strict isolation-level/read-only enforcement, and
-   decoupling `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire`.
 4. **[MS-0043 — Native vector type and hybrid search](milestones/0043-native-vector-type-and-hybrid-search.md):**
    Native `VECTOR(N)` type with `pgvector`-compatible distance operators, MVCC-consistent
    manifest-registered vector index segments, and single-query hybrid search (BM25 + vector +

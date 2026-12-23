@@ -12,7 +12,7 @@ created: 2026-12-23
 Raise every non-server core engine subsystem in [`docs/readiness-rubric.md`](../readiness-rubric.md)
 above the v1 production-readiness bar (`Readiness >= 7.0`, zero core oracle blind spots, sharp
 reduction in `Det-Struct` duplication) by **deleting and rewriting** the three structurally broken
-engine areas identified by the 4-domain architecture audit and `scripts/health-report.py` baseline,
+engine areas identified by the 4-domain architecture audit and `cargo xtask health` baseline,
 plus closing the remaining targeted transactional/session hardening gaps (server runtime,
 `protocol.rs`, graceful shutdown, and embedded facade parity are folded into [MS-0024](0024-production-hosted-server-ops-and-decoupled-cloud.md)):
 
@@ -27,7 +27,7 @@ plus closing the remaining targeted transactional/session hardening gaps (server
      meter `read_blob` / `ReadOnlyOverlayVfs` allocations against `MemoryManager`.
 2. **Rewrite Cut 2 — Unified `SegmentedIndexStore<F>` & FD-bounded `.seg` lifecycle (`seg-orch` + `txn-core`):**
    - Delete the three copy-pasted `.seg` orchestration stores (`bitmap_segments.rs`,
-     `json_bitmap.rs`, `fts.rs` — 45.0% intra-duplication, `Det-Struct 0.8/10`) and their 3×
+     `json_bitmap.rs`, `fts.rs` — 46.1% intra-duplication, `Det-Struct 0.8/10`) and their 3×
      duplicated `recovery.rs` / `txn/ddl.rs` paths; replace them with one generic
      `SegmentedIndexStore<F: SegmentFamily>` backed by a shared bounded `SegmentFiles` FD pool
      (matching `RunFiles`), unified `ResidentMeta` accounting, tiered base-build spill compaction,
@@ -65,9 +65,9 @@ plus closing the remaining targeted transactional/session hardening gaps (server
      concurrent `MemorySlot` tests, `.seg` FD-cap tests, 3-family `ENOSPC` crash tests, and
      chunked-publish committer interleaving tests in Shuttle/Loom.
 
-Target structural baseline movement (`scripts/health-report.py`):
-- `seg-orch`: `Det-Struct` `0.8` → `>= 6.5`, intra duplication `45.0%` → `< 15%`, oracle gaps `3` → `0`.
-- `exec-subq`: oracle gaps `3` → `0`, BARS `Readiness` `3.5` → `>= 7.5`.
+Target structural baseline movement (`cargo xtask health`):
+- `seg-orch`: `Det-Struct` `0.8` → `>= 6.5`, intra duplication `46.1%` → `< 15%`, oracle gaps `3` → `0`.
+- `exec-subq`: `Det-Struct` `4.3` → `>= 7.0`, oracle gaps `3` → `0`, BARS `Readiness` `3.5` → `>= 7.5`.
 - All 12 non-server core subsystems at BARS `Readiness >= 7.0` with `0` core oracle gaps.
 
 Full issue breakdown, exit criteria, ADRs, and execution protocol are finalized with the user at

@@ -50,7 +50,7 @@ For storage, query-engine, server, and verification contributors:
   (`SimVfs`/`SimClock`), differentials, resource/type oracles, fuzzing, sanitizers, and commands.
 - **[Production Readiness Rubric & Subsystem Health](readiness-rubric.md)** — 13-subsystem
   partition, calibrated 1–10 BARS readiness/health rubric, and deterministic structural telemetry
-  (`scripts/health-report.py`).
+  (`cargo xtask health`).
 - **[Architecture Decision Records (ADRs)](adr/README.md)** — lasting design, format, and
   contract decisions (`ADR-NNNN`).
 - **[Reference Databases](references.md)** — local reference DBs used when comparing algorithms

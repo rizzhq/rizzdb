@@ -28,14 +28,14 @@ reason), the user decides, and one commit applies them. **A milestone close wait
 moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
 closeout gate (including a green full [`nightly.yml`](../.github/workflows/nightly.yml) run on the milestone-closing commit) and
 measure exit criteria by its protocol, writes `## Outcome` (with an explicit `MET` or `NOT MET`
-verdict for every exit criterion — never softening an unmet criterion) and a brief
-`## Retrospective` in the milestone file (what worked, friction & lessons learned,
-DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
-short cooldown), logs any unrecorded closeout/CI/test/tooling friction (retries, slow-test budget
-notes, broken reproducers, timeouts) to the [suggestion box](suggestions.md), and then proposes triage
-for all open suggestions. The user reviews and closes the milestone
-(`scripts/records.py milestone close MS-NNNN`). Each new milestone is activated and started in a
-fresh session so it begins with clean context.
+verdict for every exit criterion — never softening an unmet criterion) and a brief `## Retrospective` in the milestone file (what worked, friction & lessons learned,
+`cargo xtask health` before → after structural delta, DX/CI/monolith/ADR check, and recommendation:
+next readiness/hardening milestone, 1–2 hygiene issues, or next feature milestone once core
+readiness is met), updates [`docs/readiness-rubric.md`](readiness-rubric.md) with current
+`cargo xtask health` metrics and re-evaluated BARS scores for touched subsystems, logs any
+unrecorded closeout/CI/test/tooling friction (retries, slow-test budget notes, broken reproducers,
+timeouts) to the [suggestion box](suggestions.md), and then proposes triage for all open
+suggestions. The user reviews and closes the milestone (`scripts/records.py milestone close MS-NNNN`). Each new milestone is activated and started in a fresh session so it begins with clean context.
 
 ## Documents
 
@@ -46,6 +46,7 @@ fresh session so it begins with clean context.
 | Positioning | [`docs/positioning.md`](positioning.md) | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
 | Compatibility | [`docs/postgresql-compatibility.md`](postgresql-compatibility.md) | PostgreSQL SQL/wire compatibility matrix, PCI scorecard, and behavioural difference catalogue |
 | Architecture | [`docs/architecture.md`](architecture.md) | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
+| Readiness rubric | [`docs/readiness-rubric.md`](readiness-rubric.md) | 13-subsystem production-readiness scorecard (BARS 1–10 + deterministic `cargo xtask health` telemetry), updated at every milestone close |
 | Roadmap | [`docs/roadmap.md`](roadmap.md) | The direction: active milestone, high-level upcoming milestones, later backlog, and completed summary |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: high-level design while `planned` (issues optional), then exit criteria/protocol at activation, then outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
@@ -248,6 +249,28 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   fresh-instance measurements run on a service or VM of their own (the bench project,
   [Measurement Host on Google Cloud](bench-gcp.md)); the production service is measured only for a milestone's
   final figures.
+
+### Structural & production-readiness metrics
+
+RizzDB tracks production readiness across 13 disjoint core subsystems (the 12 core production
+crates; [`experimental/`](../experimental/) is excluded) in
+[`docs/readiness-rubric.md`](readiness-rubric.md) using both deterministic code/oracle telemetry
+(`cargo xtask health`) and calibrated 1–10 BARS scores (`Readiness = min` of gate dimensions 1–4,
+`Health = avg` of engineering dimensions 5–8):
+
+- **Readiness before new features:** do not activate new feature milestones while existing core
+  production subsystems remain below the v1 readiness bar (`Readiness < 7.0`) or carry open
+  structural P0/P1 defects. Finish rewrite and hardening milestones until the existing core meets
+  the readiness standard.
+- **At milestone activation:** record the `cargo xtask health` baseline for affected subsystems
+  and anchor concrete structural/readiness targets (`Det-Struct`, DRY duplication, oracle gaps,
+  BARS `Readiness`) in `## Exit criteria`.
+- **At milestone review / close (mandatory):** run `cargo xtask health`, report the `before →
+  after` structural delta in `## Retrospective` (explicitly calling out any regression in
+  `Det-Struct`, monolith share, DRY clone rate, or oracle coverage), and update the live scorecard
+  in [`docs/readiness-rubric.md`](readiness-rubric.md) before closing the milestone.
+- **On every push:** `cargo xtask health --check-coverage` runs in `--pre-push` and `ci.yml` to
+  guarantee 100% core production file assignment and zero stale oracle evidence paths.
 
 ## Tooling
 

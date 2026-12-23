@@ -1,13 +1,15 @@
 # Production Readiness Rubric & Deterministic Subsystem Health
 
 This document defines how RizzDB partitions its core codebase into disjoint architectural
-subsystems, measures deterministic structural health via
-[`scripts/health-report.py`](../scripts/health-report.py), and evaluates production readiness using
-a calibrated 1–10 Behaviorally Anchored Rating Scale (BARS).
+subsystems (excluding [`experimental/`](../experimental/), `rizzdb-bench`, and `rizzdb-demo-shop`),
+measures deterministic structural health via `cargo xtask health`
+([`tools/xtask/src/health.rs`](../tools/xtask/src/health.rs)), and evaluates production readiness
+using a calibrated 1–10 Behaviorally Anchored Rating Scale (BARS).
 
-The goal is an objective, repeatable decision framework for deciding which subsystems **stay**,
-which need **targeted hardening**, which need **refactoring**, and which should be **deleted and
-rewritten from scratch**.
+Per [`docs/development-process.md`](development-process.md#structural--production-readiness-metrics),
+**no new feature milestones are activated while existing core subsystems remain below v1 production
+readiness (`Readiness < 7.0`)**, and this scorecard is **mandatorily updated at every milestone
+review / close** alongside a `before → after` delta in the milestone's `## Retrospective`.
 
 ---
 
@@ -22,8 +24,8 @@ subsystem therefore carries **three distinct numbers**:
 2. **`Health` (`avg` of Engineering Dimensions 5–8, 1–10):** Captures code simplicity, DRY-ness,
    efficiency, and operability.
 3. **`Det-Struct` (0.0–10.0, 100% automated):** Computed deterministically by
-   `scripts/health-report.py` from AST/token modularity, 60-token shingle clone rate, static panic
-   density, and verified oracle coverage.
+   `cargo xtask health` over `proc-macro2` Rust tokens from modularity, 60-token shingle clone
+   rate, static panic density, and file-verified oracle coverage.
 
 ### Mechanical Action Matrix
 
@@ -89,17 +91,17 @@ reference engines such as SQLite, Pebble, DuckDB, PostgreSQL, and FoundationDB/T
 
 ---
 
-## 4. Deterministic Structural Telemetry (`scripts/health-report.py`)
+## 4. Deterministic Structural Telemetry (`cargo xtask health`)
 
 Run anytime to reproduce exact structural metrics across all 12 core crates (13 disjoint
-subsystems; 100% file coverage enforced by `--check-coverage` and unit-tested in
-`scripts/tests/health_report_test.py`):
+subsystems; 100% file coverage enforced on every push by `cargo xtask health --check-coverage` in
+`scripts/check-closeout.py --pre-push` and `.github/workflows/ci.yml`):
 
 ```bash
-scripts/health-report.py                   # full markdown report + oracle matrix + top clone pairs
-scripts/health-report.py --subsystem seg-orch  # drill into one subsystem's largest files & functions
-scripts/health-report.py --json            # machine-readable JSON for trend diffs
-scripts/health-report.py --check-coverage  # verify 0 unassigned files & 0 stale oracle paths
+cargo xtask health                      # full markdown report + oracle matrix + top clone pairs
+cargo xtask health --subsystem seg-orch # drill into one subsystem's largest files & functions
+cargo xtask health --json               # machine-readable JSON for milestone before -> after diffs
+cargo xtask health --check-coverage     # fast push gate: 0 unassigned files & 0 stale oracle paths
 ```
 
 ### `Det-Struct` Formula (0.0–10.0, transparent & scale-invariant)
@@ -111,8 +113,9 @@ Starting from `10.0`, subtract bounded penalties:
 2. **Function size distribution (max `-2.0`):** `-min(1.5, 0.02 * max(0, p95_fn_loc - 60))`, plus
    `-0.5` if `> 8%` of production functions exceed `100` LOC.
 3. **DRY-ness (max `-3.0`):** `-min(3.0, 0.08 * max(0, (dup_intra + 0.5 * dup_cross) - 3.0))`
-   measured via 60-token normalized sliding shingles (stripping comments, string bodies, inline
-   `#[cfg(test|loom|shuttle)]` modules, and `use ...;` import blocks).
+   measured via 60-token normalized sliding shingles over `proc-macro2` tokens (stripping comments,
+   `#[doc = ...]`, string bodies, inline `#[cfg(test|loom|shuttle)]` modules, and `use ...;`
+   import blocks).
 4. **Static panic surface (max `-1.0`):** `-min(1.0, 0.18 * log2(1 + panics_per_10k_prod_loc))`
    counting production `.unwrap(`, `.expect(`, `panic!(`, `todo!(`, `unimplemented!(`.
 5. **Oracle blind spots (max `-1.5`):** `-min(1.5, 0.50 * oracle_gaps)` for applicable oracle
@@ -122,28 +125,30 @@ Starting from `10.0`, subtract bounded penalties:
 
 ## 5. Current Subsystem Scorecard (Measured Baseline)
 
+Measured via `cargo xtask health` across all 260 core production files (`192,480` prod LOC):
+
 | Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` | Verdict |
 | --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `sync` Sync & Concurrency | 942 | 6 (0) | 23 (0) | 5.7% / 6.9% | 0 | **8.6** | **9.0** | **9.0** | **Keep** |
-| `log` Log, WAL, Manifest & VFS | 15,651 | 22 (2) | 63 (18) | 12.2% / 1.6% | 0 | **7.5** | **8.5** | **8.0** | **Keep** |
-| `storage` LSM & Columnar Storage | 36,039 | 65 (5) | 73 (37) | 17.7% / 1.3% | 0 | **7.0** | **8.0** | **7.8** | **Keep** (+ `IndexSpillFile` CRC) |
-| `index-fmt` Index Formats & Evaluators | 14,363 | 20 (3) | 87 (15) | 25.5% / 1.8% | 0 | **5.6** | **7.5** | **6.5** | **Keep** (+ share `.seg` format boilerplate) |
-| `wire-copy` pgwire Framing, SCRAM & COPY | 3,877 | 3 (1) | 89 (5) | 17.1% / 3.0% | 0 | **6.4** | **7.0** | **7.5** | **Keep** (+ `COPY public.` fix, pre-derived SCRAM, metered frame) |
-| `sql` SQL Frontend, Parser & Binder | 14,894 | 14 (2) | 107 (23) | 18.0% / 2.8% | 0 | **5.0** | **7.0** | **6.5** | **Keep** (delete dead `decorrelate.rs`, bound view expansion, split `parser.rs` later) |
-| `exec-core` Exec Core (Scan/Join/Agg/Vec/DML) | 25,076 | 26 (7) | 99 (29) | 18.1% / 2.6% | 0 | **5.6** | **7.0** | **7.0** | **Keep** (+ `STRING_AGG(DISTINCT)` spill, DML metering, unify FK) |
-| `txn-core` Txn, MVCC, Locks & Pipeline | 30,225 | 43 (7) | 74 (31) | 16.9% / 1.8% | 0 | **6.1** | **5.5** | **6.8** | **Targeted Hardening** (`await_visible` chunked wait, deadlock scan, `lock_row`, spill CRC) |
-| `core` Core Types, Values & Memory | 15,712 | 24 (2) | 59 (17) | 16.9% / 2.6% | 1 | **5.9** | **4.0** | **6.2** | **Rewrite `Array(T)`/`Timestamptz` + fix `MemorySlot` drift** |
-| `query` Query, Session, DDL & Catalog | 12,662 | 22 (1) | 53 (15) | 17.9% / 3.3% | 0 | **7.4** | **5.0** | **5.8** | **Targeted Rewrite** (transactional `SessionGucs`, delete duplicate FK/DML) |
-| `server-ops` Server Runtime, Proto & Facade | 6,200 | 5 (1) | 98 (9) | 17.6% / 1.4% | 1 | **5.6** | **4.0** | **4.5** | **Delete & Rewrite** (graceful shutdown, event-driven accept, CancelRequest fast-path, streaming portals, facade parity) |
-| `exec-subq` Exec Subqueries, CTE & Window | 4,288 | 3 (1) | 96 (5) | 12.4% / 6.3% | 3 | **5.1** | **3.5** | **4.2** | **Delete & Rewrite** (CTE DAG/spool, RAII memory-holding streams, spilling `Window`, volatile memo fix) |
-| `seg-orch` Derived `.seg` Orch & Recovery | 12,805 | 8 (5) | 142 (20) | **45.0%** / 2.1% | 3 | **0.8** | **4.0** | **3.5** | **Delete & Rewrite** (single `SegmentedIndexStore<F>`, shared FD pool, retryable lifecycle, unified `ENOSPC` fallback) |
+| `sync` Sync & Concurrency | 942 | 6 (0) | 22 (0) | 7.3% / 8.2% | 0 | **8.4** | **9.0** | **9.0** | **Keep** |
+| `log` Log, WAL, Manifest & VFS | 15,372 | 21 (2) | 63 (18) | 13.0% / 2.0% | 0 | **7.4** | **8.5** | **8.0** | **Keep** |
+| `storage` LSM & Columnar Storage | 36,043 | 65 (5) | 75 (41) | 18.7% / 1.7% | 0 | **6.8** | **8.0** | **7.8** | **Keep** (+ `IndexSpillFile` CRC) |
+| `index-fmt` Index Formats & Evaluators | 14,363 | 20 (3) | 95 (22) | 25.9% / 2.1% | 0 | **5.3** | **7.5** | **6.5** | **Keep** (+ share `.seg` format boilerplate) |
+| `wire-copy` pgwire Framing, SCRAM & COPY | 3,877 | 3 (1) | 115 (8) | 19.1% / 2.9% | 0 | **5.8** | **7.0** | **7.5** | **Keep** (+ `COPY public.` fix, pre-derived SCRAM, metered frame) |
+| `sql` SQL Frontend, Parser & Binder | 14,897 | 14 (2) | 113 (29) | 19.3% / 3.2% | 0 | **4.7** | **7.0** | **6.5** | **Keep** (delete dead `decorrelate.rs`, bound view expansion, split `parser.rs` later) |
+| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 25,077 | 26 (7) | 110 (43) | 19.8% / 2.8% | 0 | **5.3** | **7.0** | **7.0** | **Keep** (+ `STRING_AGG(DISTINCT)` spill, DML metering, unify FK) |
+| `txn-core` Txn, MVCC, Locks & Pipeline | 30,227 | 43 (7) | 83 (44) | 18.2% / 2.0% | 0 | **5.8** | **5.5** | **6.8** | **Targeted Hardening** (`await_visible` chunked wait, deadlock scan, `lock_row`, spill CRC) |
+| `core` Core Types, Values & Memory | 15,712 | 24 (2) | 62 (19) | 19.9% / 3.4% | 1 | **5.5** | **4.0** | **6.2** | **Rewrite `Array(T)`/`Timestamptz` + fix `MemorySlot` drift** |
+| `query` Query, Session, DDL & Catalog | 12,662 | 22 (1) | 77 (21) | 20.6% / 3.7% | 0 | **6.8** | **5.0** | **5.8** | **Targeted Rewrite** (transactional `SessionGucs`, delete duplicate FK/DML) |
+| `server-ops` Server Runtime, Proto & Facade | 6,211 | 5 (1) | 114 (11) | 19.8% / 1.7% | 1 | **5.1** | **4.0** | **4.5** | **Delete & Rewrite** (graceful shutdown, event-driven accept, CancelRequest fast-path, streaming portals, facade parity) |
+| `exec-subq` Exec Subqueries, CTE & Window | 4,289 | 3 (1) | 132 (9) | 13.4% / 6.7% | 3 | **4.3** | **3.5** | **4.2** | **Delete & Rewrite** (CTE DAG/spool, RAII memory-holding streams, spilling `Window`, volatile memo fix) |
+| `seg-orch` Derived `.seg` Orch & Recovery | 12,808 | 8 (5) | 145 (27) | **46.1%** / 2.3% | 3 | **0.8** | **4.0** | **3.5** | **Delete & Rewrite** (single `SegmentedIndexStore<F>`, shared FD pool, retryable lifecycle, unified `ENOSPC` fallback) |
 
 ### Top Measured DRY Hotspots (60-token normalized shingles)
 
-The clone detector independently surfaces the exact copy-paste fault lines:
+`cargo xtask health` independently surfaces the exact copy-paste fault lines:
 
-1. `crates/rizzdb-txn/src/{fts.rs, json_bitmap.rs, bitmap_segments.rs}` — **9,967 combined shared shingles** across the three duplicated `.seg` orchestration stores (`seg-orch` intra duplication = **45.0%**).
-2. `crates/rizzdb-index/src/segment/{bitmap.rs, json_bitmap.rs, fulltext/format.rs}` — **1,631+ shared shingles** across segment reader/footer/delta framing.
-3. `crates/rizzdb-exec/src/project_set.rs` ↔ `crates/rizzdb-exec/src/window.rs` — **1,021 shared shingles** in row/column batch projection boilerplate.
-4. `crates/rizzdb-lsm/src/cache.rs` ↔ `crates/rizzdb-store/src/lsm/row_cache.rs` — **262 shared shingles** in sharded cache eviction & `MemorySlot` bookkeeping.
-5. `crates/rizzdb-exec/src/fk.rs` ↔ `crates/rizzdb-query/src/sql/fk.rs` — **199 shared shingles** across split-brain FK validation engines.
+1. `crates/rizzdb-txn/src/{fts.rs, json_bitmap.rs, bitmap_segments.rs}` — **10,470 combined shared shingles** across the three duplicated `.seg` orchestration stores (`seg-orch` intra duplication = **46.1%**).
+2. `crates/rizzdb-index/src/segment/{bitmap.rs, json_bitmap.rs, fulltext/format.rs}` — **1,761+ shared shingles** across segment reader/footer/delta framing.
+3. `crates/rizzdb-exec/src/project_set.rs` ↔ `crates/rizzdb-exec/src/window.rs` — **1,064 shared shingles** in row/column batch projection boilerplate.
+4. `crates/rizzdb-txn/src/ordered.rs` ↔ `crates/rizzdb-txn/src/txn/read.rs` — **543 shared shingles** in ordered-index probing & snapshot checks.
+5. `crates/rizzdb-lsm/src/cache.rs` ↔ `crates/rizzdb-store/src/lsm/row_cache.rs` — **270 shared shingles** in sharded cache eviction & `MemorySlot` bookkeeping.

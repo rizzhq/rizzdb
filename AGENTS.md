@@ -5,7 +5,8 @@
   [docs/architecture.md](docs/architecture.md). Overview & status: [README.md](README.md).
 - **Process (single source of truth):** [docs/development-process.md](docs/development-process.md).
   Docs index by audience: [docs/README.md](docs/README.md). Testing architecture & commands:
-  [docs/testing.md](docs/testing.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
+  [docs/testing.md](docs/testing.md). Readiness rubric & telemetry:
+  [docs/readiness-rubric.md](docs/readiness-rubric.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
   History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
 - **Records (`scripts/records.py`):** Milestones `MS-NNNN` (`docs/milestones/`), issues `ISS-XXXX`
   (`docs/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN` (`docs/adr/`). `planned`
@@ -36,10 +37,15 @@
   workarounds occurred).
 - **Milestone review checklist:** Before requesting sign-off on `in-review`, (1) audit the entire
   milestone including `nightly.yml` closeout, reproducers, and tooling for unlogged friction and
-  append entries via `scripts/records.py suggest` **before** proposing triage, and (2) give every
-  exit criterion in `## Outcome` an explicit `MET` or `NOT MET` verdict (with user-waiver note if
-  applicable) — never soften an unmet criterion into a euphemism.
+  append entries via `scripts/records.py suggest` **before** proposing triage, (2) give every exit
+  criterion in `## Outcome` an explicit `MET` or `NOT MET` verdict (with user-waiver note if
+  applicable) — never soften an unmet criterion into a euphemism, and (3) run `cargo xtask health`,
+  record the `before → after` structural delta in `## Retrospective`, and update the live scorecard
+  in [docs/readiness-rubric.md](docs/readiness-rubric.md) (mandatory at every milestone close).
 - **Guardrails:**
+  - **Readiness before new features:** Do not activate new feature milestones while existing core
+    production subsystems (excluding `experimental/`) remain below target production readiness
+    (`Readiness < 7.0` in [docs/readiness-rubric.md](docs/readiness-rubric.md)).
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
     ([Measurements](docs/development-process.md#measurements)).
   - **Continuous milestone execution:** Once a milestone is active, work through all of its issues
@@ -83,8 +89,9 @@ RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized
 - When `web/` changes (CI: `frontend`): `(cd web && npm run check)` (builds untracked `web/dist/`),
   plus an interactive Playwright + Chrome walkthrough inspecting screenshots with zero console/page
   errors. Do not commit `web/dist/`.
-- Source lints & line count are Rust (`tools/xtask`): `cargo xtask check-disallowed`,
-  `cargo xtask count-lines`. Scripts are Python; **do not add shell scripts or awk/sed over source
+- Source lints, line count & subsystem health are Rust (`tools/xtask`): `cargo xtask check-disallowed`,
+  `cargo xtask count-lines`, `cargo xtask health` (`--json`, `--subsystem <slug>`,
+  `--check-coverage`). Scripts are Python; **do not add shell scripts or awk/sed over source
   code** ([Tooling](docs/development-process.md#tooling)).
 - **After every push to `main`:** start `scripts/watch-ci.py` in the background (Antigravity:
   `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`
