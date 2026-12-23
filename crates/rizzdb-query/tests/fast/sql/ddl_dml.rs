@@ -5874,6 +5874,7 @@ fn single_user_schema_search_path_cache_isolation_and_dml_ddl_shadowing() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn autocommit_ddl_retries_transient_write_conflicts_under_concurrency() {
     let e = Arc::new(
         Engine::create(Arc::new(SimVfs::new(0x44_0020)), EngineConfig::default()).unwrap(),
