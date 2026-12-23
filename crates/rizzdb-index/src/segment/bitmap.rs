@@ -28,7 +28,7 @@ use rizzdb_core::{
 use rizzdb_log::codec::{Reader, Writer, get_data_type, get_value, put_data_type, put_value};
 use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
+use rizzdb_log::{Vfs, VfsFile, crc32c};
 
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
@@ -444,7 +444,7 @@ impl BitmapSegmentWriter {
 
 /// Reader for one immutable bitmap `.seg` file. Thread-safe, lock-free reads through [`SegmentCache`].
 pub struct BitmapSegmentReader {
-    file: Option<Box<dyn VfsReadFile>>,
+    file: Option<crate::segment::cache::SegmentFile>,
     file_ref: FileRef,
     name: String,
     meta: BitmapSegmentMeta,
@@ -470,8 +470,10 @@ impl Drop for BitmapSegmentReader {
         if self.evict_on_drop {
             self.evict_from_cache();
         }
-        // Close the underlying read handle before retiring the file (ADR-0036).
-        self.file.take();
+        // Close/forget the underlying read handle before retiring the file (ADR-0036, ADR-0105).
+        if let Some(f) = self.file.take() {
+            f.close();
+        }
         if let Some(queue) = self.retire_on_drop.take() {
             queue.retire(self.file_ref.id, FileKind::IndexSegment);
         }
@@ -617,8 +619,14 @@ impl BitmapSegmentReader {
             return Err(corrupted(&name, "segment positions differ from catalog"));
         }
 
+        let seg_file = crate::segment::cache::SegmentFile::from_open(
+            cache.as_ref(),
+            seg.file.id,
+            seg.file.len,
+            file,
+        );
         Ok(Self {
-            file: Some(file),
+            file: Some(seg_file),
             file_ref: seg.file,
             name,
             meta,

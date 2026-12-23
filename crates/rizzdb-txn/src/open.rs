@@ -471,6 +471,7 @@ impl EngineInner {
             bitmap_segments: {
                 let store = crate::bitmap_segments::BitmapSegmentStore::new(
                     lsm_env.cache.clone(),
+                    lsm_env.files.pool().clone(),
                     memtable_bytes,
                     Some(lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta)),
                 );
@@ -478,8 +479,9 @@ impl EngineInner {
                 store
             },
             fts: {
-                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter(
+                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter::new(
                     lsm_env.cache.clone(),
+                    lsm_env.files.pool().clone(),
                 ));
                 let delta_cap =
                     crate::fts::fts_max_delta_bytes(memtable_bytes, memory_budget as u64);
@@ -489,8 +491,9 @@ impl EngineInner {
                 store
             },
             json_bitmaps: {
-                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter(
+                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter::new(
                     lsm_env.cache.clone(),
+                    lsm_env.files.pool().clone(),
                 ));
                 let delta_cap =
                     crate::json_bitmap::json_max_delta_bytes(memtable_bytes, memory_budget as u64);

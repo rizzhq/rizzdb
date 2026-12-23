@@ -25,7 +25,7 @@ use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::codec::{Reader, Writer, get_value, put_value};
 use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
+use rizzdb_log::{Vfs, VfsFile, crc32c};
 
 use crate::pbitmap::{Candidates, DenseCandidates, PBitmap};
 use crate::pmap::PMap;
@@ -1541,7 +1541,7 @@ impl JsonBitmapSegmentWriter {
 /// underlying VFS file handle is closed before the file ID is pushed to [`RetireQueue`] on final
 /// `Arc` drop.
 pub struct JsonBitmapSegmentReader {
-    file: Option<Box<dyn VfsReadFile>>,
+    file: Option<crate::segment::cache::SegmentFile>,
     file_ref: FileRef,
     file_name: String,
     meta: JsonSegmentMeta,
@@ -1573,8 +1573,10 @@ impl Drop for JsonBitmapSegmentReader {
         if !keys.is_empty() {
             self.cache.evict_file(self.file_ref.id, &keys);
         }
-        // Close the VFS read handle BEFORE enqueuing file deletion (`ADR-0036`).
-        drop(self.file.take());
+        // Close/forget the VFS read handle BEFORE enqueuing file deletion (`ADR-0036`, `ADR-0105`).
+        if let Some(f) = self.file.take() {
+            f.close();
+        }
         if let Some(retire) = self.retire_on_drop.take() {
             retire.retire(self.file_ref.id, FileKind::IndexSegment);
         }
@@ -1680,8 +1682,14 @@ impl JsonBitmapSegmentReader {
             return Err(corrupted(&name, "footer block_count mismatch"));
         }
 
+        let seg_file = crate::segment::cache::SegmentFile::from_open(
+            cache.as_ref(),
+            seg_ref.file.id,
+            seg_ref.file.len,
+            file,
+        );
         Ok(Self {
-            file: Some(file),
+            file: Some(seg_file),
             file_ref: seg_ref.file,
             file_name: name,
             meta,

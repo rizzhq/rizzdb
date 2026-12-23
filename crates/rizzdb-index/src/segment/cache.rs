@@ -9,7 +9,9 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use rizzdb_log::files::FileId;
+use rizzdb_core::Result;
+use rizzdb_log::files::{FileId, FileKind};
+use rizzdb_log::{FilePool, VfsReadFile};
 
 /// Cache interface for decoded segment blocks keyed by `(file, offset, part)`.
 pub trait SegmentCache: Send + Sync + fmt::Debug {
@@ -28,6 +30,68 @@ pub trait SegmentCache: Send + Sync + fmt::Debug {
 
     /// Evicts all listed `(offset, part)` keys of `file` when a retired segment is dropped.
     fn evict_file(&self, file: FileId, keys: &[(u64, u32)]);
+
+    /// Optional shared [`FilePool`] bounding open `.run` and `.seg` OS file handles (`ADR-0105`).
+    fn file_pool(&self) -> Option<Arc<FilePool>> {
+        None
+    }
+}
+
+/// File-handle source for an immutable `.seg` reader (`ADR-0105`).
+///
+/// When a shared [`FilePool`] is attached via [`SegmentCache::file_pool`], the reader keeps its
+/// compact metadata resident and borrows its OS handle from the pool on demand (so `.run` and
+/// `.seg` files share one global FD cap). Otherwise (uncached streaming merges and standalone
+/// unit tests), it owns its [`VfsReadFile`] directly.
+pub(crate) enum SegmentFile {
+    Owned(Box<dyn VfsReadFile>),
+    Pooled {
+        pool: Arc<FilePool>,
+        id: FileId,
+        len: u64,
+    },
+}
+
+impl SegmentFile {
+    pub(crate) fn from_open(
+        cache: &dyn SegmentCache,
+        id: FileId,
+        len: u64,
+        file: Box<dyn VfsReadFile>,
+    ) -> Self {
+        if let Some(pool) = cache.file_pool() {
+            pool.insert(id, FileKind::IndexSegment, Arc::from(file));
+            Self::Pooled { pool, id, len }
+        } else {
+            Self::Owned(file)
+        }
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Owned(f) => f.read_at(offset, len),
+            Self::Pooled {
+                pool,
+                id,
+                len: file_len,
+            } => {
+                let f = pool.get(*id, FileKind::IndexSegment, *file_len)?;
+                f.read_at(offset, len)
+            }
+        }
+    }
+
+    pub(crate) fn close(self) {
+        drop(self);
+    }
+}
+
+impl Drop for SegmentFile {
+    fn drop(&mut self) {
+        if let Self::Pooled { pool, id, .. } = self {
+            pool.forget(*id, FileKind::IndexSegment);
+        }
+    }
 }
 
 /// Typed lookup helper over [`SegmentCache`].
