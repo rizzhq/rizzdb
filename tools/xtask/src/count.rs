@@ -41,7 +41,7 @@ fn is_test_named(file: &str) -> bool {
 
 /// The test files under `crates/*/src` among `tracked`: the test-named ones and every file under
 /// the module directory of a test file.
-fn test_files(tracked: &[String]) -> Vec<&str> {
+pub(crate) fn test_files(tracked: &[String]) -> Vec<&str> {
     let mut found: Vec<&str> = tracked
         .iter()
         .map(String::as_str)
@@ -71,7 +71,7 @@ fn test_files(tracked: &[String]) -> Vec<&str> {
 }
 
 /// Files whose code is behind the `testing` feature.
-const SUPPORT_FILES: &[&str] = &[
+pub(crate) const SUPPORT_FILES: &[&str] = &[
     "crates/rizzdb-log/src/state.rs",
     "crates/rizzdb-log/src/testing.rs",
     "crates/rizzdb-log/src/testing/full_state.rs",
@@ -84,7 +84,7 @@ const SUPPORT_FILES: &[&str] = &[
 ];
 
 /// The line ranges (1-based, inclusive) of the inline test modules in `range`.
-fn test_modules(toks: &[Tok], range: Range<usize>, out: &mut Vec<(usize, usize)>) {
+pub(crate) fn test_modules(toks: &[Tok], range: Range<usize>, out: &mut Vec<(usize, usize)>) {
     for item in items(toks, range) {
         let cfg = item.attrs.iter().find(|attr| {
             attr_args(toks, attr, "cfg").is_some_and(|args| {
@@ -196,7 +196,7 @@ fn count_tree(root: &Path, tracked: &[String], support_files: &[&str]) -> Result
 
 /// Lists git-tracked `.rs` files under `crates/`, excluding files deleted in the working tree
 /// (`git ls-files --deleted`) so `cargo xtask count-lines` works before `git rm`.
-fn tracked_rust_files(root: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn tracked_rust_files(root: &Path) -> Result<Vec<String>, String> {
     let ls_files = |extra: &[&str]| -> Result<Vec<String>, String> {
         let out = Command::new("git")
             .args(["-c", "core.quotePath=false", "ls-files"])

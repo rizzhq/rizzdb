@@ -420,6 +420,7 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], xtask_env),
         ("xtask count-lines", ["cargo", "xtask", "count-lines"], {}),
+        ("xtask health --check-coverage", ["cargo", "xtask", "health", "--check-coverage"], {}),
         (
             "clippy (all targets)",
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
