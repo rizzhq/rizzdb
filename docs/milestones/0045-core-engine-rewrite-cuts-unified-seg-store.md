@@ -1,9 +1,10 @@
 ---
 id: MS-0045
 title: "Core engine rewrite cuts: unified .seg store, streaming CTE/window executor, native arrays, and memory/FD bounds"
-status: in-review
+status: done
 created: 2026-12-23
 activated: 2026-12-23
+closed: 2026-12-23
 ---
 
 # MS-0045 — Core engine rewrite cuts: unified `.seg` store, streaming CTE/window executor, native arrays, and memory/FD bounds

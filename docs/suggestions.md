@@ -29,7 +29,3 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
-- 2026-12-23 (ISS-3bhe): compat-smoke.py skips locally when PostgreSQL 19 is absent on the devbox, so a regression in pg_regress/tpch_tiny.sql:336 (TPC-H Q20 nested IN + correlated scalar subquery) was only caught on GitHub CI; consider adding a Rust-native pg_regress smoke test or pre-installing PG in the devbox
-- 2026-12-23 (ISS-6tzv): rizzdb-store::lsm::tests::diff::colscan_tests::a_scan_of_columns_small_against_the_cache_leaves_its_chunks hardcoded block_cache = 1/2 of memory_budget and only ran in nightly differentials, missing the ADR-0088 37.5% share change on push CI; consider deriving budget in tests via MemoryShares::from_budget or running colscan_tests in fast tier
-- 2026-12-23 (ISS-kgwn): rizzdb-bench::resource::statements_stay_within_the_memory_cap_and_the_deadline (WideRows case 263) hit a transient CPU-contention timeout (3961ms vs 3000ms budget) under 16-way parallel nextest in nightly.yml full; passed immediately on isolated local rerun. Consider giving WideRows slightly more wall-clock headroom or marking the resource test heavy/serial in nextest.
-- 2026-12-23 (ISS-kgwn): ci.yml / --pre-push runs whole_engine_sim_smoke only in default row storage mode, so a RIZZDB_STORAGE=column BlobMixed + AllocFailure regression (MemoryBudgetExceeded misclassified as StorageCorrupted) was only caught in nightly.yml storage-column; consider running a 1-seed RIZZDB_STORAGE=column whole_engine_sim_smoke pass in --pre-push / ci.yml.

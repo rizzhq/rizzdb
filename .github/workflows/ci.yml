@@ -109,6 +109,13 @@ jobs:
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
+      # 1-seed column-storage whole-engine sim smoke so `BlobMixed` / `AllocFailure` regressions
+      # surface on push instead of waiting for `nightly.yml` `storage-column`.
+      - run: cargo nextest run -p rizzdb-bench --test fast -E 'test(=whole_engine_sim_smoke)' --profile ci --ignore-default-filter
+        env:
+          PROPTEST_CASES: "32"
+          RIZZDB_SEED_CAP: "1"
+          RIZZDB_STORAGE: "column"
       # Fast pinned WideRows resource-oracle smoke (Lsm + Column under hard CountingAlloc cap).
       - run: cargo nextest run -p rizzdb-bench --test resource -E 'test(=pinned_wide_rows_smoke)' --profile ci --ignore-default-filter
       # Quick-scale A/A bench-smoke self-test against the real binaries (`--ignore-timing`):

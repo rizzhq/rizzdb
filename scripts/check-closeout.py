@@ -195,39 +195,28 @@ def cfg_check_steps() -> list[Step]:
     ]
 
 
-def bench_fast_cmd() -> list[str]:
-    """Return the `rizzdb-bench` fast-tier tests (bin unit tests + `tests/fast.rs`)."""
+def _bench_ci_cmd(*extra: str) -> list[str]:
     return [
         "cargo",
         "nextest",
         "run",
         "-p",
         "rizzdb-bench",
-        "--bins",
-        "--test",
-        "fast",
+        *extra,
         "--profile",
         "ci",
         "--ignore-default-filter",
     ]
+
+
+def bench_fast_cmd() -> list[str]:
+    """Return the `rizzdb-bench` fast-tier tests (bin unit tests + `tests/fast.rs`)."""
+    return _bench_ci_cmd("--bins", "--test", "fast")
 
 
 def bench_resource_smoke_cmd() -> list[str]:
     """Return the fast pinned `WideRows` resource-oracle smoke check (Lsm + Column)."""
-    return [
-        "cargo",
-        "nextest",
-        "run",
-        "-p",
-        "rizzdb-bench",
-        "--test",
-        "resource",
-        "-E",
-        "test(=pinned_wide_rows_smoke)",
-        "--profile",
-        "ci",
-        "--ignore-default-filter",
-    ]
+    return _bench_ci_cmd("--test", "resource", "-E", "test(=pinned_wide_rows_smoke)")
 
 
 def bench_smoke_quick_steps() -> list[Step]:
@@ -461,6 +450,11 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
             {},
         ),
         ("nextest (rizzdb-bench fast)", bench_fast_cmd(), sampling),
+        (
+            "nextest (rizzdb-bench sim column smoke)",
+            _bench_ci_cmd("--test", "fast", "-E", "test(=whole_engine_sim_smoke)"),
+            {**sampling, "RIZZDB_STORAGE": "column"},
+        ),
         ("nextest (rizzdb-bench WideRows smoke)", bench_resource_smoke_cmd(), {}),
         *bench_smoke_quick_steps(),
         ("compat smoke", [sys.executable, "scripts/compat-smoke.py"], {}),
@@ -533,6 +527,7 @@ def steps(
         "nextest (ci)",
         "cargo test (rizzdb-bench --no-run)",
         "nextest (rizzdb-bench fast)",
+        "nextest (rizzdb-bench sim column smoke)",
         "nextest (rizzdb-bench WideRows smoke)",
     }
     plan = [
