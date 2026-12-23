@@ -933,14 +933,6 @@ pub(super) fn exec_stmt_on_engine(
         };
     };
     match utility {
-        Utility::CreateTable(ct) => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_create_table_in_txn(&mut txn, ct)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
         Utility::CreateIndex(CreateIndex {
             name,
             if_not_exists,
@@ -1036,32 +1028,28 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Utility::DropTable {
-            name,
-            if_exists,
-            cascade,
-        } => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            let found = resolve_table(&txn, name);
-            match found {
-                Ok(table_id) => {
-                    txn.drop_table_with_options(table_id, *cascade)?;
-                    drop(entered);
-                    let _ = txn.commit()?;
-                    Ok(SqlResult::Ddl)
-                }
-                Err(Error::UnknownTableName { .. }) if *if_exists => Ok(SqlResult::Ddl),
-                Err(e) => Err(e),
-            }
-        }
-        // Run DROP INDEX, ALTER TABLE, and TRUNCATE [RESTART IDENTITY] inside a single MVCC
-        // transaction so FK/CHECK validation and catalog mutation commit atomically without a
-        // read-then-drop TOCTOU window, and TRUNCATE + RESTART IDENTITY cannot split on crash.
-        // Retry transiently on concurrent catalog/DML conflict (matching `run_autocommit_ddl`).
-        Utility::DropIndex { .. } | Utility::AlterTable { .. } | Utility::Truncate { .. } => {
-            let mut attempt = 0usize;
+        // Run all autocommit transactional DDL statements inside a single MVCC transaction with
+        // retry on transient `WriteConflict` / `SnapshotTooOld` (e.g. when a concurrent
+        // background index build, derived-index publish, or sibling autocommit DDL advances the
+        // catalog version). Explicit user transactions still call `exec_stmt_in_txn` directly
+        // without retrying.
+        Utility::CreateTable(..)
+        | Utility::DropTable { .. }
+        | Utility::DropIndex { .. }
+        | Utility::AlterTable { .. }
+        | Utility::Truncate { .. }
+        | Utility::CreateView(..)
+        | Utility::DropView { .. }
+        | Utility::CreateSchema { .. }
+        | Utility::DropSchema { .. }
+        | Utility::CreateSequence(..)
+        | Utility::AlterSequence(..)
+        | Utility::DropSequence { .. } => {
+            const MAX_DDL_CONFLICT_RETRIES: usize = 1024;
+            let mut conflict_attempts = 0usize;
+            let mut snapshot_attempts = 0usize;
             loop {
+                statement.check_now()?;
                 let mut txn = engine.begin();
                 let attempt_stmt = statement.fresh_for_retry();
                 let entered = attempt_stmt.enter(&txn)?;
@@ -1073,97 +1061,40 @@ pub(super) fn exec_stmt_on_engine(
                                 attempt_stmt.finish()?;
                                 return Ok(res);
                             }
-                            Err(Error::WriteConflict { .. } | Error::SnapshotTooOld { .. })
-                                if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                            Err(Error::WriteConflict { .. })
+                                if conflict_attempts < MAX_DDL_CONFLICT_RETRIES =>
                             {
-                                attempt += 1;
+                                conflict_attempts += 1;
+                                std::thread::yield_now();
+                            }
+                            Err(Error::SnapshotTooOld { .. })
+                                if snapshot_attempts < crate::MAX_LOCK_WAIT_RETRIES =>
+                            {
+                                snapshot_attempts += 1;
+                                std::thread::yield_now();
                             }
                             Err(e) => return Err(e),
                         }
                     }
-                    Err(Error::WriteConflict { .. } | Error::SnapshotTooOld { .. })
-                        if attempt < crate::MAX_LOCK_WAIT_RETRIES =>
+                    Err(Error::WriteConflict { .. })
+                        if conflict_attempts < MAX_DDL_CONFLICT_RETRIES =>
                     {
                         drop(entered);
                         drop(txn);
-                        attempt += 1;
+                        conflict_attempts += 1;
+                        std::thread::yield_now();
+                    }
+                    Err(Error::SnapshotTooOld { .. })
+                        if snapshot_attempts < crate::MAX_LOCK_WAIT_RETRIES =>
+                    {
+                        drop(entered);
+                        drop(txn);
+                        snapshot_attempts += 1;
+                        std::thread::yield_now();
                     }
                     Err(e) => return Err(e),
                 }
             }
-        }
-        Utility::CreateView(cv) => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_create_view_in_txn(&mut txn, cv)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::DropView {
-            names,
-            if_exists,
-            cascade,
-        } => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_drop_views_in_txn(&mut txn, names, *if_exists, *cascade)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::CreateSchema {
-            name,
-            if_not_exists,
-        } => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            let _ = txn.create_schema(name, *if_not_exists)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::DropSchema {
-            names,
-            if_exists,
-            cascade,
-        } => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            for name in names {
-                let _ = txn.drop_schema(name, *if_exists, *cascade)?;
-            }
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::CreateSequence(cs) => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_create_sequence_in_txn(&mut txn, cs)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::AlterSequence(alt) => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_alter_sequence_in_txn(&mut txn, alt)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
-        }
-        Utility::DropSequence {
-            names,
-            if_exists,
-            cascade,
-        } => {
-            let mut txn = engine.begin();
-            let entered = txn.enter_statement(statement.shared());
-            exec_drop_sequences_in_txn(&mut txn, names, *if_exists, *cascade)?;
-            drop(entered);
-            let _ = txn.commit()?;
-            Ok(SqlResult::Ddl)
         }
         Utility::Checkpoint => {
             engine.checkpoint_flushing()?;
