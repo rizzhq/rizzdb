@@ -1539,6 +1539,8 @@ fn write_overlay_metamorphic_spill_equivalence_all_access_paths() {
                 false,
             )
             .unwrap();
+        e.wait_index_ready(ord_ix, std::time::Duration::from_secs(30))
+            .unwrap();
         let (bm_ix, _) = e
             .create_index("docs_cat_bm", tid, ColumnId::new(1))
             .unwrap();
