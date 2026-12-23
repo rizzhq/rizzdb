@@ -121,8 +121,8 @@ impl<'e> Txn<'e> {
                 return Err(Error::TransactionTooLarge { size: next_undo });
             }
         }
-        let had_spilled =
-            !self.state.overlay.mem_contains(t, id) && self.state.overlay.spilled_has_active(t, id);
+        let had_spilled = !self.state.overlay.mem_contains(t, id)
+            && self.state.overlay.spilled_has_active_checked(t, id)?;
         self.state.writes_bytes = next_bytes;
         self.state.total_write_bytes = next_total;
         let prev = self.state.overlay.insert_mem(t, id, op);
@@ -143,7 +143,7 @@ impl<'e> Txn<'e> {
     /// refunds its estimated bytes from `self.state.writes_bytes`. Returns `Ok(true)` if `(t, id)` was
     /// present.
     pub(super) fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
-        let in_spilled = self.state.overlay.spilled_has_active(t, id);
+        let in_spilled = self.state.overlay.spilled_has_active_checked(t, id)?;
         let Some(existing) = self.state.overlay.mem_get(t, id) else {
             if in_spilled {
                 self.state.overlay.insert_mem(t, id, WriteOp::Cancelled);
@@ -406,7 +406,7 @@ impl<'e> Txn<'e> {
     /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
     ///
     /// Called after `writes` changed: row `id` is no longer among the rows counted.
-    pub(super) fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
+    pub(super) fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) -> Result<()> {
         let in_mem = self
             .state
             .own_keys
@@ -421,9 +421,7 @@ impl<'e> Txn<'e> {
                 let spilled = self
                     .state
                     .overlay
-                    .spilled_get_own_key(t, key)
-                    .ok()
-                    .flatten()
+                    .spilled_get_own_key(t, key)?
                     .expect("engine bug: a write without its key");
                 if !self.state.savepoints.is_empty() {
                     self.state.undo.push(UndoEntry::OwnKey {
@@ -438,8 +436,42 @@ impl<'e> Txn<'e> {
                     .entry(t)
                     .or_default()
                     .insert(key.clone(), (new_cnt, spilled.1));
-                return;
+                return Ok(());
             }
+        };
+        let has_spilled_key = if prev.0 == 1 {
+            matches!(
+                self.state.overlay.spilled_get_own_key(t, key)?,
+                Some((c, _)) if c > 0
+            )
+        } else {
+            false
+        };
+        let next_lowest = if prev.0 > 1 && prev.1 == id {
+            // Several own rows held the key (only where uniqueness is not enforced): the
+            // lowest of the others, found across the table's overlay before mutating state.
+            let def = self
+                .catalog_view()
+                .catalog
+                .table_def(self.effective_catalog_version(), t)
+                .expect("engine bug: a write to a table outside the snapshot");
+            let mut found = None;
+            let mut iter = self.state.overlay.table_iter(t)?;
+            while let Some((other, op)) = iter.next_entry()? {
+                if other == id {
+                    continue;
+                }
+                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                    op.as_ref()
+                    && def.key_of(row).as_ref() == Some(key)
+                {
+                    found = Some(other);
+                    break;
+                }
+            }
+            Some(found.expect("engine bug: a counted key without its row"))
+        } else {
+            None
         };
         if !self.state.savepoints.is_empty() {
             self.state.undo.push(UndoEntry::OwnKey {
@@ -448,10 +480,6 @@ impl<'e> Txn<'e> {
                 prev: Some(prev),
             });
         }
-        let has_spilled_key = matches!(
-            self.state.overlay.spilled_get_own_key(t, key),
-            Ok(Some((c, _))) if c > 0
-        );
         let keys = self
             .state
             .own_keys
@@ -468,44 +496,10 @@ impl<'e> Txn<'e> {
             } else {
                 keys.remove(key);
             }
-        } else if *lowest == id {
-            // Several own rows held the key (only where uniqueness is not enforced): the
-            // lowest of the others, found across the table's overlay.
-            let def = self
-                .catalog_view()
-                .catalog
-                .table_def(self.effective_catalog_version(), t)
-                .expect("engine bug: a write to a table outside the snapshot");
-            let mut next_lowest = None;
-            let mut iter = self
-                .state
-                .overlay
-                .table_iter(t)
-                .expect("engine bug: spill read during remove_own_key");
-            while let Some((other, op)) = iter
-                .next_entry()
-                .expect("engine bug: spill read during remove_own_key")
-            {
-                if other == id {
-                    continue;
-                }
-                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
-                    op.as_ref()
-                    && def.key_of(row).as_ref() == Some(key)
-                {
-                    next_lowest = Some(other);
-                    break;
-                }
-            }
-            let next_lowest = next_lowest.expect("engine bug: a counted key without its row");
-            self.state
-                .own_keys
-                .get_mut(&t)
-                .expect("engine bug: a write without its key")
-                .get_mut(key)
-                .expect("engine bug: a write without its key")
-                .1 = next_lowest;
+        } else if let Some(next_lowest) = next_lowest {
+            *lowest = next_lowest;
         }
+        Ok(())
     }
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
@@ -982,7 +976,7 @@ impl<'e> Txn<'e> {
                 if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
-                    self.remove_own_key(t, key, id);
+                    self.remove_own_key(t, key, id)?;
                 }
                 self.state
                     .indexes
@@ -1023,7 +1017,7 @@ impl<'e> Txn<'e> {
                 if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
                 {
-                    self.remove_own_key(t, key, id);
+                    self.remove_own_key(t, key, id)?;
                 }
                 self.state.indexes.record_with_undo(
                     t,
@@ -1478,7 +1472,7 @@ impl<'e> Txn<'e> {
                 if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
-                    self.remove_own_key(t, key, id);
+                    self.remove_own_key(t, key, id)?;
                 }
                 self.state
                     .indexes
@@ -1498,7 +1492,7 @@ impl<'e> Txn<'e> {
                 if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
                 {
-                    self.remove_own_key(t, key, id);
+                    self.remove_own_key(t, key, id)?;
                 }
                 if let Some(row) = preimage {
                     self.state.delete_preimages.insert((t, id), row);

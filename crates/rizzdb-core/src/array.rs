@@ -549,12 +549,7 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
         lower_bounds.push(lb);
     }
 
-    let wire_elem_dt = DataType::from_pg_oid(wire_elem_oid);
-    let elem_dt = expected_elem
-        .or(wire_elem_dt)
-        .ok_or_else(|| Error::InvalidValue {
-            message: format!("unsupported binary array element OID {wire_elem_oid}"),
-        })?;
+    let elem_dt = DataType::resolve_pg_binary_array_elem(wire_elem_oid, expected_elem)?;
 
     // Every array element occupies at least a 4-byte length prefix (`-1` for NULL or `>= 0`).
     // Validate against remaining payload bytes before reserving memory so crafted headers cannot
@@ -792,5 +787,68 @@ mod tests {
                 "float4 token {ok_tok:?} must succeed"
             );
         }
+    }
+
+    #[test]
+    fn decode_pg_binary_array_rejects_nested_array_oid_and_element_oid_mismatch() {
+        // 1. Deeply nested self-referential INT4[] (`wire_elem_oid = 1007`) must be rejected
+        //    immediately at depth 0 without recursing into `decode_pg_binary_oid`.
+        let mut nested = Vec::new();
+        let depth = 500usize;
+        let inner_len = |rem_levels: usize| -> i32 { (rem_levels * 24) as i32 };
+        for level in (1..=depth).rev() {
+            nested.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+            nested.extend_from_slice(&0i32.to_be_bytes()); // flags = 0
+            nested.extend_from_slice(&1007i32.to_be_bytes()); // wire_elem_oid = INT4[] (hostile!)
+            nested.extend_from_slice(&1i32.to_be_bytes()); // dim = 1
+            nested.extend_from_slice(&1i32.to_be_bytes()); // lb = 1
+            nested.extend_from_slice(&inner_len(level - 1).to_be_bytes());
+        }
+        assert!(
+            matches!(
+                decode_pg_binary_array(&nested, Some(DataType::Int32)),
+                Err(Error::InvalidValue { .. })
+            ),
+            "nested array element OID 1007 must be rejected"
+        );
+        assert!(
+            matches!(
+                decode_pg_binary_array(&nested, None),
+                Err(Error::InvalidValue { .. })
+            ),
+            "nested array element OID 1007 must be rejected even without expected_elem"
+        );
+
+        // 2. Element OID mismatch (declared INT4[], wire header says TEXT OID 25 with "not_an_int").
+        let mut mismatched = Vec::new();
+        mismatched.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+        mismatched.extend_from_slice(&0i32.to_be_bytes()); // flags = 0
+        mismatched.extend_from_slice(&25i32.to_be_bytes()); // TEXT OID != INT4
+        mismatched.extend_from_slice(&1i32.to_be_bytes()); // dim = 1
+        mismatched.extend_from_slice(&1i32.to_be_bytes()); // lb = 1
+        mismatched.extend_from_slice(&10i32.to_be_bytes()); // len("not_an_int")
+        mismatched.extend_from_slice(b"not_an_int");
+        assert!(
+            matches!(
+                decode_pg_binary_array(&mismatched, Some(DataType::Int32)),
+                Err(Error::InvalidValue { .. })
+            ),
+            "TEXT wire element OID inside INT4[] must be rejected"
+        );
+
+        // 3. Compatible scalar alias OIDs (VARCHAR OID 1043 for Text, NUMERIC OID 1700 for Decimal)
+        //    continue to decode cleanly.
+        let mut varchar_arr = Vec::new();
+        varchar_arr.extend_from_slice(&1i32.to_be_bytes());
+        varchar_arr.extend_from_slice(&0i32.to_be_bytes());
+        varchar_arr.extend_from_slice(&1043i32.to_be_bytes()); // VARCHAR -> Text
+        varchar_arr.extend_from_slice(&1i32.to_be_bytes());
+        varchar_arr.extend_from_slice(&1i32.to_be_bytes());
+        varchar_arr.extend_from_slice(&2i32.to_be_bytes());
+        varchar_arr.extend_from_slice(b"hi");
+        assert_eq!(
+            decode_pg_binary_array(&varchar_arr, Some(DataType::Text)).unwrap(),
+            "{hi}"
+        );
     }
 }

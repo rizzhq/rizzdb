@@ -75,49 +75,64 @@ fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
     }
 }
 
-pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::TableId> {
-    if raw.contains('.') {
-        return txn.table(raw);
+enum ResolvedObject {
+    Table(rizzdb_core::TableId),
+    View(String),
+    Sequence(String),
+}
+
+fn resolve_object_in_schema(txn: &Txn<'_>, key: &str) -> Option<ResolvedObject> {
+    if let Ok(tid) = txn.table(key) {
+        return Some(ResolvedObject::Table(tid));
+    }
+    if let Some(v) = txn.view(key) {
+        return Some(ResolvedObject::View(v.name.clone()));
+    }
+    if let Some(s) = txn.sequence_def(key) {
+        return Some(ResolvedObject::Sequence(s.name.clone()));
+    }
+    None
+}
+
+fn resolve_object(txn: &Txn<'_>, raw: &str) -> Option<ResolvedObject> {
+    let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
+    if let Some(sch) = sch {
+        let key = rizzdb_core::make_schema_key(&sch, &bare);
+        return resolve_object_in_schema(txn, &key);
     }
     for sch in effective_search_path(txn) {
-        let key = rizzdb_core::make_schema_key(&sch, raw);
-        if let Ok(tid) = txn.table(&key) {
-            return Ok(tid);
+        let key = rizzdb_core::make_schema_key(&sch, &bare);
+        if let Some(obj) = resolve_object_in_schema(txn, &key) {
+            return Some(obj);
         }
     }
-    Err(Error::UnknownTableName {
-        name: raw.to_owned(),
-    })
+    None
+}
+
+pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::TableId> {
+    match resolve_object(txn, raw) {
+        Some(ResolvedObject::Table(tid)) => Ok(tid),
+        Some(ResolvedObject::View(_) | ResolvedObject::Sequence(_)) => Err(Error::InvalidQuery {
+            message: format!("\"{raw}\" is not a table"),
+        }),
+        None => Err(Error::UnknownTableName {
+            name: raw.to_owned(),
+        }),
+    }
 }
 
 fn resolve_view_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
-    let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
-    if let Some(sch) = sch {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        return txn.view(&key).map(|v| v.name.clone());
+    match resolve_object(txn, raw) {
+        Some(ResolvedObject::View(name)) => Some(name),
+        _ => None,
     }
-    for sch in effective_search_path(txn) {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        if let Some(v) = txn.view(&key) {
-            return Some(v.name.clone());
-        }
-    }
-    None
 }
 
 fn resolve_sequence_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
-    let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
-    if let Some(sch) = sch {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        return txn.sequence_def(&key).map(|s| s.name.clone());
+    match resolve_object(txn, raw) {
+        Some(ResolvedObject::Sequence(name)) => Some(name),
+        _ => None,
     }
-    for sch in effective_search_path(txn) {
-        let key = rizzdb_core::make_schema_key(&sch, &bare);
-        if let Some(s) = txn.sequence_def(&key) {
-            return Some(s.name.clone());
-        }
-    }
-    None
 }
 
 type ResolvedOwner = (

@@ -3387,6 +3387,38 @@ impl DataType {
         }
     }
 
+    /// Validates that a binary array header's element OID is a supported scalar (non-array) type
+    /// matching `expected` when provided, returning the resolved element [`DataType`].
+    ///
+    /// Rejects nested array element OIDs (preventing unbounded recursion between
+    /// `decode_pg_binary_array` and `decode_pg_binary_oid`) as well as element OIDs incompatible
+    /// with the declared target array type.
+    pub fn resolve_pg_binary_array_elem(
+        wire_elem_oid: i32,
+        expected: Option<Self>,
+    ) -> Result<Self> {
+        let wire_dt = Self::from_pg_oid(wire_elem_oid).ok_or_else(|| {
+            invalid_value(format!(
+                "unsupported binary array element OID {wire_elem_oid}"
+            ))
+        })?;
+        if matches!(wire_dt, Self::Array(_)) {
+            return Err(invalid_value(format!(
+                "nested binary array element OID {wire_elem_oid} is not supported"
+            )));
+        }
+        if let Some(exp) = expected {
+            let compatible = matches!((exp, wire_dt), (Self::Decimal { .. }, Self::Decimal { .. }))
+                || exp == wire_dt;
+            if !compatible {
+                return Err(invalid_value(format!(
+                    "binary array element OID {wire_elem_oid} ({wire_dt:?}) does not match expected {exp:?}"
+                )));
+            }
+        }
+        Ok(expected.unwrap_or(wire_dt))
+    }
+
     /// PostgreSQL `pg_type.typname` (`udt_name` in `information_schema.columns`, ADR-0057).
     pub fn pg_type_name(self) -> &'static str {
         match self {
