@@ -96,4 +96,8 @@ SELECT generate_subscripts(ARRAY[10, 20, 30], 1, true);
 SELECT x, ord FROM unnest(ARRAY['p', 'q', 'r']) WITH ORDINALITY AS u(x, ord) ORDER BY ord;
 SELECT s FROM generate_subscripts(ARRAY[100, 200, 300], 1) AS g(s) ORDER BY s;
 
+-- High-scale NUMERIC[] preserves >6 fractional digits without scale-6 truncation
+SELECT '{0.12345678901234567890,-99999999999999999999.123456789012,NULL}'::numeric[];
+SELECT ('{0.12345678901234567890,1.5}'::numeric[])[1]::text;
+
 DROP TABLE pg_arr_tbl;

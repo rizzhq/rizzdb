@@ -1979,13 +1979,13 @@ fn split_tz_suffix(s: &str) -> Result<(&str, i64)> {
     {
         return Ok((prefix, 0));
     }
-    if s.len() > 3 {
-        let tail = &s[s.len() - 3..];
-        if (tail.eq_ignore_ascii_case("UTC") || tail.eq_ignore_ascii_case("GMT"))
-            && s.as_bytes()[s.len() - 4].is_ascii_whitespace()
-        {
-            return Ok((&s[..s.len() - 3], 0));
-        }
+    let raw_bytes = s.as_bytes();
+    if raw_bytes.len() > 3
+        && (raw_bytes[raw_bytes.len() - 3..].eq_ignore_ascii_case(b"UTC")
+            || raw_bytes[raw_bytes.len() - 3..].eq_ignore_ascii_case(b"GMT"))
+        && raw_bytes[raw_bytes.len() - 4].is_ascii_whitespace()
+    {
+        return Ok((&s[..raw_bytes.len() - 3], 0));
     }
     // Look for `+` or `-` ONLY after the date/time separator (`T`, `t`, or space preceded by a digit).
     let bytes = s.as_bytes();
@@ -2008,6 +2008,9 @@ fn split_tz_suffix(s: &str) -> Result<(&str, i64)> {
     let bad = || Error::InvalidDatetimeFormat {
         message: format!("invalid input syntax for type timestamp with time zone: {s:?}"),
     };
+    if !tz_raw.is_ascii() {
+        return Err(bad());
+    }
     let (h, m, sec): (i64, i64, i64) = if tz_raw.contains(':') {
         let parts: Vec<&str> = tz_raw.split(':').collect();
         match parts.as_slice() {
@@ -2055,7 +2058,7 @@ pub fn parse_uuid_bytes(text: &str) -> Result<[u8; 16]> {
     if let Some(inner) = s.strip_prefix('{') {
         s = inner.strip_suffix('}').ok_or_else(bad)?;
     }
-    if s.len() >= 9 && s[..9].eq_ignore_ascii_case("urn:uuid:") {
+    if s.len() >= 9 && s.as_bytes()[..9].eq_ignore_ascii_case(b"urn:uuid:") {
         s = &s[9..];
     }
     let bytes = s.as_bytes();
@@ -2964,8 +2967,8 @@ impl DataType {
             DataType::Int16 => Value::Int16(text.parse().map_err(|_| bad())?),
             DataType::Int32 => Value::Int32(text.parse().map_err(|_| bad())?),
             DataType::Int64 => Value::Int64(text.parse().map_err(|_| bad())?),
-            DataType::Float32 => Value::float32(text.parse().map_err(|_| bad())?),
-            DataType::Float64 => Value::float(text.parse().map_err(|_| bad())?),
+            DataType::Float32 => Value::float32(Self::parse_pg_float32(text)?),
+            DataType::Float64 => Value::float(Self::parse_pg_float(text)?),
             DataType::Bool => match text {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
@@ -3228,6 +3231,16 @@ impl DataType {
     pub fn parse_untyped_cmp_literal(self, text: &str) -> Result<Value> {
         match self {
             DataType::Text => Ok(Value::text(text)),
+            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            other => other.parse_assignment_value(text),
+        }
+    }
+
+    /// Parses one PostgreSQL array element string according to `self`, preserving full natural
+    /// precision and scale for `NUMERIC[]` elements instead of rounding to `Decimal(38, 6)`
+    /// (`ADR-0026`).
+    pub fn parse_array_element(self, text: &str) -> Result<Value> {
+        match self {
             DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
             other => other.parse_assignment_value(text),
         }
@@ -3617,20 +3630,26 @@ impl DataType {
         val.write_pg_text(out)
     }
 
-    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning `false`
-    /// for `Value::Null`.
-    pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
+    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning
+    /// `Ok(false)` for `Value::Null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] if a structured array cell cannot be encoded in binary wire
+    /// format (never falls back to raw UTF-8 text inside a binary `DataRow` cell).
+    pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> Result<bool> {
         if *val == Value::Null {
-            return false;
+            return Ok(false);
         }
         if let (Self::Array(elem), Value::Text(raw)) = (self, val) {
             let start = out.len();
-            if crate::array::encode_pg_binary_array(raw, elem.to_data_type(), out).is_ok() {
-                return true;
+            if let Err(e) = crate::array::encode_pg_binary_array(raw, elem.to_data_type(), out) {
+                out.truncate(start);
+                return Err(e);
             }
-            out.truncate(start);
+            return Ok(true);
         }
-        val.write_pg_binary(out)
+        Ok(val.write_pg_binary(out))
     }
 
     /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly.

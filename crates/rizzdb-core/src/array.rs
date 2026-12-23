@@ -385,12 +385,18 @@ fn collect_dims(
     Ok(expected_sub.unwrap_or_default())
 }
 
+/// Parses one array element string according to `elem_dt`, preserving full precision/scale for
+/// `NUMERIC[]` elements instead of rounding to the default `Decimal(38, 6)` scale.
+fn parse_array_elem(elem_dt: DataType, s: &str) -> Result<Value> {
+    elem_dt.parse_array_element(s)
+}
+
 /// Validates and canonicalizes a PostgreSQL array literal against element type `elem_dt`.
 pub fn canonicalize_pg_array(raw: &str, elem_dt: DataType) -> Result<String> {
     let mut arr = parse_pg_array(raw)?;
     for elem in &mut arr.elems {
         if let Some(s) = elem.take() {
-            let v = elem_dt.parse_assignment_value(&s)?;
+            let v = parse_array_elem(elem_dt, &s)?;
             *elem = v.pg_text();
         }
     }
@@ -409,7 +415,7 @@ pub fn validate_pg_array(raw: &str, elem_dt: DataType) -> bool {
     }
     arr.elems.iter().all(|e| {
         e.as_deref()
-            .is_none_or(|s| elem_dt.parse_assignment_value(s).is_ok())
+            .is_none_or(|s| parse_array_elem(elem_dt, s).is_ok())
     })
 }
 
@@ -421,7 +427,7 @@ pub fn parse_pg_array_values(raw: &str, elem_dt: DataType) -> Result<Vec<Value>>
     for elem in arr.elems {
         match elem {
             None => out.push(Value::Null),
-            Some(s) => out.push(elem_dt.parse_assignment_value(&s)?),
+            Some(s) => out.push(parse_array_elem(elem_dt, &s)?),
         }
     }
     Ok(out)
@@ -473,9 +479,9 @@ pub fn encode_pg_binary_array(raw: &str, elem_dt: DataType, out: &mut Vec<u8>) -
         match elem {
             None => out.extend_from_slice(&(-1_i32).to_be_bytes()),
             Some(s) => {
-                let val = elem_dt.parse_assignment_value(s)?;
+                let val = parse_array_elem(elem_dt, s)?;
                 cell_buf.clear();
-                if elem_dt.write_pg_binary_value(&val, &mut cell_buf) {
+                if elem_dt.write_pg_binary_value(&val, &mut cell_buf)? {
                     let len = i32::try_from(cell_buf.len()).map_err(|_| Error::InvalidValue {
                         message: "binary array element exceeds i32".to_owned(),
                     })?;
@@ -530,9 +536,9 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
             bytes[pos + 7],
         ]);
         pos += 8;
-        if d < 0 {
+        if d <= 0 {
             return Err(Error::InvalidValue {
-                message: format!("negative binary array dimension {d}"),
+                message: format!("invalid binary array dimension {d}"),
             });
         }
         let du = d as usize;
@@ -549,6 +555,21 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
         .ok_or_else(|| Error::InvalidValue {
             message: format!("unsupported binary array element OID {wire_elem_oid}"),
         })?;
+
+    // Every array element occupies at least a 4-byte length prefix (`-1` for NULL or `>= 0`).
+    // Validate against remaining payload bytes before reserving memory so crafted headers cannot
+    // trigger OOM (`SIGABRT`).
+    let remaining = bytes.len() - pos;
+    if total
+        .checked_mul(4)
+        .is_none_or(|min_bytes| min_bytes > remaining)
+    {
+        return Err(Error::InvalidValue {
+            message: format!(
+                "binary array declares {total} elements, exceeding remaining {remaining} payload bytes"
+            ),
+        });
+    }
 
     let mut elems = Vec::with_capacity(total);
     for _ in 0..total {
@@ -622,6 +643,154 @@ pub fn array_subscript_1d(raw: &str, elem_dt: DataType, idx: i32) -> Result<Valu
     }
     match &arr.elems[rel as usize] {
         None => Ok(Value::Null),
-        Some(s) => elem_dt.parse_assignment_value(s),
+        Some(s) => parse_array_elem(elem_dt, s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ArrayElemType, TimestampMicros};
+
+    #[test]
+    fn decode_pg_binary_array_rejects_oom_and_zero_dim_headers_without_allocating() {
+        // 20-byte hostile header: ndim=1, flags=0, elem_oid=23 (INT4), dim=i32::MAX, lb=1.
+        let mut oom = Vec::new();
+        oom.extend_from_slice(&1_i32.to_be_bytes());
+        oom.extend_from_slice(&0_i32.to_be_bytes());
+        oom.extend_from_slice(&23_i32.to_be_bytes());
+        oom.extend_from_slice(&i32::MAX.to_be_bytes());
+        oom.extend_from_slice(&1_i32.to_be_bytes());
+        assert_eq!(oom.len(), 20);
+        let err = decode_pg_binary_array(&oom, Some(DataType::Int32)).unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+
+        // 28-byte CPU-spin header: ndim=2, dims=[i32::MAX, 0], lbs=[1, 1].
+        let mut spin = Vec::new();
+        spin.extend_from_slice(&2_i32.to_be_bytes());
+        spin.extend_from_slice(&0_i32.to_be_bytes());
+        spin.extend_from_slice(&23_i32.to_be_bytes());
+        spin.extend_from_slice(&i32::MAX.to_be_bytes());
+        spin.extend_from_slice(&1_i32.to_be_bytes());
+        spin.extend_from_slice(&0_i32.to_be_bytes());
+        spin.extend_from_slice(&1_i32.to_be_bytes());
+        assert_eq!(spin.len(), 28);
+        let err = decode_pg_binary_array(&spin, Some(DataType::Int32)).unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+
+        // 20-byte single zero-length dimension: ndim=1, dim=0.
+        let mut zero_dim = Vec::new();
+        zero_dim.extend_from_slice(&1_i32.to_be_bytes());
+        zero_dim.extend_from_slice(&0_i32.to_be_bytes());
+        zero_dim.extend_from_slice(&23_i32.to_be_bytes());
+        zero_dim.extend_from_slice(&0_i32.to_be_bytes());
+        zero_dim.extend_from_slice(&1_i32.to_be_bytes());
+        let err = decode_pg_binary_array(&zero_dim, Some(DataType::Int32)).unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+
+        // Empty array (ndim=0) remains valid.
+        let mut empty = Vec::new();
+        empty.extend_from_slice(&0_i32.to_be_bytes());
+        empty.extend_from_slice(&0_i32.to_be_bytes());
+        empty.extend_from_slice(&23_i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_binary_array(&empty, Some(DataType::Int32)).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn binary_numeric_array_round_trips_losslessly_and_errors_without_text_fallback() {
+        let raw = "{0.12345678901234567890,-99999999999999999999.123456789012,NULL}";
+        let elem = ArrayElemType::Decimal {
+            precision: 38,
+            scale: 6,
+        };
+        let elem_dt = elem.to_data_type();
+        let canon = canonicalize_pg_array(raw, elem_dt).unwrap();
+        assert_eq!(canon, raw);
+
+        let mut bin = Vec::new();
+        encode_pg_binary_array(raw, elem_dt, &mut bin).unwrap();
+        let decoded = decode_pg_binary_array(&bin, Some(elem_dt)).unwrap();
+        assert_eq!(decoded, raw);
+
+        // Subscript also preserves full scale.
+        let first = array_subscript_1d(raw, elem_dt, 1).unwrap();
+        assert_eq!(first.pg_text().as_deref(), Some("0.12345678901234567890"));
+
+        // Malformed array text must error in write_pg_binary_value rather than emitting UTF-8.
+        let mut out = Vec::new();
+        let err = DataType::Array(elem)
+            .write_pg_binary_value(&Value::text("{not_a_number}"), &mut out)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn multibyte_utf8_uuid_and_timestamptz_inputs_error_without_panicking() {
+        for bad_uuid in [
+            "aaaaaaaaé",
+            "urn:uuidé",
+            "éééééééééééé",
+            "12345678-1234-1234-1234-12345678901é",
+        ] {
+            assert!(
+                DataType::Uuid.parse_value(bad_uuid).is_err(),
+                "uuid {bad_uuid:?} should fail cleanly"
+            );
+        }
+
+        for bad_ts in [
+            "2026-01-01é",
+            "2026-01-01 00:00:00é",
+            "2026-01-01 00:00:00+éé",
+            "2026-01-01 00:00:00+00é",
+            "2026-01-01 00:00:00-01:é",
+            "2026-01-01 00:00:00+0102é",
+            "2026-01-01 00:00:00 UTCé",
+            "ééé",
+        ] {
+            assert!(
+                TimestampMicros::parse_pg_tz(bad_ts).is_err(),
+                "timestamptz {bad_ts:?} should fail cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn text_float_overflow_is_rejected_while_explicit_inf_and_nan_succeed() {
+        assert!(matches!(
+            DataType::Float64.parse_value("1e400"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            DataType::Float64.parse_value("-1e400"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            DataType::Float32.parse_value("1e40"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            DataType::Float64.parse_pg_text_param("1e400"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            DataType::Float32.parse_pg_text_param("1e40"),
+            Err(Error::NumericOverflow)
+        ));
+
+        for ok_tok in ["Infinity", "-Infinity", "inf", "-inf", "NaN"] {
+            assert!(
+                DataType::Float64.parse_pg_text_param(ok_tok).is_ok(),
+                "float8 token {ok_tok:?} must succeed"
+            );
+            assert!(
+                DataType::Float32.parse_pg_text_param(ok_tok).is_ok(),
+                "float4 token {ok_tok:?} must succeed"
+            );
+        }
     }
 }

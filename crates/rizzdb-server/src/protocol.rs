@@ -1030,7 +1030,7 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
         });
     }
     let target = if after_kw.len() >= "PREPARE".len()
-        && after_kw[.."PREPARE".len()].eq_ignore_ascii_case("PREPARE")
+        && after_kw.as_bytes()[.."PREPARE".len()].eq_ignore_ascii_case(b"PREPARE")
         && after_kw
             .as_bytes()
             .get("PREPARE".len())
@@ -2740,8 +2740,7 @@ fn describe_statement_with_params(
                 });
             }
             Some(_) => {}
-            None if !staged_ddl => *result_shape = Some(shape),
-            None => {}
+            None => *result_shape = Some(shape),
         }
     }
     let cur_search_path = state.sql.gucs().search_path().to_owned();
@@ -3009,6 +3008,10 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
 
     let stored_stmt = &state.statements[&stmt_name];
     let bound_stmt = BoundStatement::from_kind(&stored_stmt.kind);
+    let described = match &stored_stmt.kind {
+        StatementKind::Sql { result_shape, .. } => result_shape.clone(),
+        _ => None,
+    };
     let stmt_bytes = stored_stmt.approx_bytes;
     let params_bytes: usize = params
         .iter()
@@ -3048,7 +3051,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             result_bytes: 0,
             result_formats,
             executed: None,
-            described: None,
+            described,
             _param_mem: param_mem,
         },
     );

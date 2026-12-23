@@ -4139,3 +4139,217 @@ fn server_fail_closed_empty_password_and_fast_blocking_accept() {
 
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_hostile_binary_array_utf8_numeric_float_and_ddl_desync() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("connect");
+
+    // 1. Hostile binary array Bind payloads (20 B OOM header and 28 B zero-dim CPU-spin header).
+    c.send_parse("arr_s", "SELECT $1::INT4[]", &[1007]);
+    c.send_sync();
+    c.read_until_ready();
+
+    let mut oom_payload = Vec::new();
+    oom_payload.extend_from_slice(&1_i32.to_be_bytes());
+    oom_payload.extend_from_slice(&0_i32.to_be_bytes());
+    oom_payload.extend_from_slice(&23_i32.to_be_bytes());
+    oom_payload.extend_from_slice(&i32::MAX.to_be_bytes());
+    oom_payload.extend_from_slice(&1_i32.to_be_bytes());
+    assert_eq!(oom_payload.len(), 20);
+
+    let mut spin_payload = Vec::new();
+    spin_payload.extend_from_slice(&2_i32.to_be_bytes());
+    spin_payload.extend_from_slice(&0_i32.to_be_bytes());
+    spin_payload.extend_from_slice(&23_i32.to_be_bytes());
+    spin_payload.extend_from_slice(&i32::MAX.to_be_bytes());
+    spin_payload.extend_from_slice(&1_i32.to_be_bytes());
+    spin_payload.extend_from_slice(&0_i32.to_be_bytes());
+    spin_payload.extend_from_slice(&1_i32.to_be_bytes());
+    assert_eq!(spin_payload.len(), 28);
+
+    for payload in [&oom_payload, &spin_payload] {
+        c.send_bind("", "arr_s", &[1], &[Some(payload.as_slice())], &[0]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, _) = c.read_until_ready();
+        let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+        assert!(
+            err.body.windows(6).any(|w| w == b"C22P02"),
+            "expected 22P02 for hostile binary array, got {:?}",
+            String::from_utf8_lossy(&err.body)
+        );
+    }
+
+    // 2. Multi-byte UTF-8 hostile inputs (DEALLOCATE, UUID, TIMESTAMPTZ) never panic.
+    let (dealloc_msgs, _) = c.simple_query("DEALLOCATE éééé");
+    assert!(
+        dealloc_msgs.iter().any(|m| m.tag == b'C'),
+        "expected CommandComplete for DEALLOCATE with multi-byte UTF-8 name"
+    );
+    for sql in [
+        "SELECT 'aaaaaaaaé'::uuid",
+        "SELECT '2026-01-01 00:00:00+éé'::timestamptz",
+        "SELECT '2026-01-01é'::timestamptz",
+    ] {
+        let (msgs, _) = c.simple_query(sql);
+        assert!(
+            msgs.iter().any(|m| m.tag == b'E'),
+            "expected ErrorResponse for {sql:?}"
+        );
+    }
+    // Connection remains healthy after hostile inputs.
+    let (ok_msgs, _) = c.simple_query("SELECT 1");
+    assert!(ok_msgs.iter().any(|m| m.tag == b'D'));
+
+    // 3. Lossless binary NUMERIC[] DataRow round-trip (>6 fractional digits).
+    c.send_parse("num_arr_s", "SELECT $1::NUMERIC[]", &[1231]);
+    let raw_num_arr = "{0.12345678901234567890,-99999999999999999999.123456789012,NULL}";
+    c.send_bind(
+        "",
+        "num_arr_s",
+        &[0],
+        &[Some(raw_num_arr.as_bytes())],
+        &[1], // binary result format
+    );
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        !msgs.iter().any(|m| m.tag == b'E'),
+        "unexpected binary NUMERIC[] error: {:?}",
+        msgs.iter()
+            .filter(|m| m.tag == b'E')
+            .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+            .collect::<Vec<_>>()
+    );
+    let data_row = msgs.iter().find(|m| m.tag == b'D').expect("DataRow");
+    let ncols = i16::from_be_bytes([data_row.body[0], data_row.body[1]]);
+    assert_eq!(ncols, 1);
+    let cell_len = i32::from_be_bytes([
+        data_row.body[2],
+        data_row.body[3],
+        data_row.body[4],
+        data_row.body[5],
+    ]) as usize;
+    let bin_cell = &data_row.body[6..6 + cell_len];
+    let decoded = rizzdb_core::array::decode_pg_binary_array(
+        bin_cell,
+        Some(
+            rizzdb_core::types::ArrayElemType::Decimal {
+                precision: 38,
+                scale: 6,
+            }
+            .to_data_type(),
+        ),
+    )
+    .expect("valid binary NUMERIC[]");
+    assert_eq!(decoded, raw_num_arr);
+
+    // Round-trip the binary NUMERIC[] cell back as a binary parameter.
+    c.send_bind("", "num_arr_s", &[1], &[Some(bin_cell)], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    let data_row = msgs.iter().find(|m| m.tag == b'D').expect("DataRow");
+    let cell_len = i32::from_be_bytes([
+        data_row.body[2],
+        data_row.body[3],
+        data_row.body[4],
+        data_row.body[5],
+    ]) as usize;
+    assert_eq!(&data_row.body[6..6 + cell_len], raw_num_arr.as_bytes());
+
+    // 4. Strict text-format float overflow in Extended Bind (22003), while Infinity/NaN still pass.
+    c.send_parse("f8_s", "SELECT $1::FLOAT8", &[701]);
+    c.send_parse("f4_s", "SELECT $1::FLOAT4", &[700]);
+    c.send_sync();
+    c.read_until_ready();
+
+    for (stmt, bad_lit) in [("f8_s", "1e400"), ("f8_s", "-1e400"), ("f4_s", "1e40")] {
+        c.send_bind("", stmt, &[0], &[Some(bad_lit.as_bytes())], &[0]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, _) = c.read_until_ready();
+        let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+        assert!(
+            err.body.windows(6).any(|w| w == b"C22003"),
+            "expected 22003 for {stmt}({bad_lit:?}), got {:?}",
+            String::from_utf8_lossy(&err.body)
+        );
+    }
+    for ok_lit in ["Infinity", "-Infinity", "NaN"] {
+        c.send_bind("", "f8_s", &[0], &[Some(ok_lit.as_bytes())], &[0]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, _) = c.read_until_ready();
+        assert!(
+            !msgs.iter().any(|m| m.tag == b'E') && msgs.iter().any(|m| m.tag == b'D'),
+            "expected {ok_lit:?} to succeed"
+        );
+    }
+
+    // 5a. Extended Query DDL desync: Parse -> Describe(S) -> Bind (no Describe(P)) -> DDL -> Execute.
+    c.simple_query("CREATE TABLE ddl_desync (id INT PRIMARY KEY, v TEXT)");
+    c.simple_query("INSERT INTO ddl_desync VALUES (1, 'ok')");
+    c.simple_query("BEGIN");
+    c.send_parse("ds_s", "SELECT * FROM ddl_desync", &[]);
+    c.send_describe(b'S', "ds_s");
+    c.send_bind("ds_p", "ds_s", &[], &[], &[1]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        msgs.iter().any(|m| m.tag == b'T'),
+        "RowDescription from Describe(S)"
+    );
+    c.simple_query("ALTER TABLE ddl_desync ADD COLUMN extra INT");
+    c.send_execute("ds_p", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        !msgs.iter().any(|m| m.tag == b'D'),
+        "must not emit DataRow with mismatched shape"
+    );
+    let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+    assert!(
+        err.body.windows(6).any(|w| w == b"C0A000"),
+        "expected 0A000 on post-DDL Execute without Describe(P), got {:?}",
+        String::from_utf8_lossy(&err.body)
+    );
+    c.simple_query("ROLLBACK");
+
+    // 5b. Extended Query DDL desync under staged DDL:
+    //     BEGIN -> ALTER TABLE (staged) -> Parse -> Describe(S) -> ROLLBACK -> Bind fails with 0A000.
+    c.simple_query("BEGIN");
+    c.simple_query("ALTER TABLE ddl_desync ADD COLUMN staged_col INT");
+    c.send_parse("staged_s", "SELECT * FROM ddl_desync", &[]);
+    c.send_describe(b'S', "staged_s");
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        msgs.iter().any(|m| m.tag == b'T'),
+        "RowDescription under staged DDL"
+    );
+    c.simple_query("ROLLBACK");
+
+    c.send_bind("staged_p", "staged_s", &[], &[], &[0]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+    assert!(
+        err.body.windows(6).any(|w| w == b"C0A000"),
+        "expected 0A000 when binding after ROLLBACK of staged DDL, got {:?}",
+        String::from_utf8_lossy(&err.body)
+    );
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

@@ -1313,12 +1313,40 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
     cancel.extend_from_slice(&42u32.to_be_bytes());
     cancel.extend_from_slice(&0x1234_5678u32.to_be_bytes());
 
+    // 6. Hostile codecs & parsers: binary-array OOM/zero-dim headers, multi-byte UTF-8 DEALLOCATE,
+    //    and overflowing text float in Extended Bind.
+    let mut hostile = pg_startup(&[("user", "rizz")]);
+    hostile.extend_from_slice(&pg_msg(b'Q', "DEALLOCATE éééé\0".as_bytes()));
+    let mut parse_arr = Vec::new();
+    pg_cstr(&mut parse_arr, "a1");
+    pg_cstr(&mut parse_arr, "SELECT $1::INT4[]");
+    parse_arr.extend_from_slice(&1i16.to_be_bytes());
+    parse_arr.extend_from_slice(&1007i32.to_be_bytes()); // INT4[] OID
+    hostile.extend_from_slice(&pg_msg(b'P', &parse_arr));
+    let mut bind_oom = Vec::new();
+    pg_cstr(&mut bind_oom, "");
+    pg_cstr(&mut bind_oom, "a1");
+    bind_oom.extend_from_slice(&1i16.to_be_bytes());
+    bind_oom.extend_from_slice(&1i16.to_be_bytes()); // binary param
+    bind_oom.extend_from_slice(&1i16.to_be_bytes());
+    bind_oom.extend_from_slice(&20i32.to_be_bytes());
+    bind_oom.extend_from_slice(&1i32.to_be_bytes()); // ndim=1
+    bind_oom.extend_from_slice(&0i32.to_be_bytes()); // flags=0
+    bind_oom.extend_from_slice(&23i32.to_be_bytes()); // INT4 OID
+    bind_oom.extend_from_slice(&i32::MAX.to_be_bytes()); // dim=i32::MAX
+    bind_oom.extend_from_slice(&1i32.to_be_bytes()); // lb=1
+    bind_oom.extend_from_slice(&0i16.to_be_bytes());
+    hostile.extend_from_slice(&pg_msg(b'B', &bind_oom));
+    hostile.extend_from_slice(&pg_msg(b'S', &[]));
+    hostile.extend_from_slice(&pg_msg(b'X', &[]));
+
     vec![
         ("pgwire_simple_ssl", simple),
         ("pgwire_extended_portal", ext),
         ("pgwire_auth_maintenance", authed),
         ("pgwire_scram_sha256", scram),
         ("pgwire_cancel_request", cancel),
+        ("pgwire_hostile_codecs", hostile),
     ]
 }
 
