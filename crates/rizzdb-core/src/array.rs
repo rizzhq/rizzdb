@@ -154,26 +154,10 @@ pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
     }
 
     if !rest.starts_with('{') {
-        if !header_bounds.is_empty() {
-            return Err(malformed(raw, "expected '{' after dimension header"));
-        }
-        // Space-separated vector fallback (`int2vector` / `oidvector`).
-        let elems: Vec<Option<String>> = rest
-            .split_whitespace()
-            .map(|tok| Some(tok.to_owned()))
-            .collect();
-        if elems.is_empty() {
-            return Ok(PgArray {
-                dims: Vec::new(),
-                lower_bounds: Vec::new(),
-                elems,
-            });
-        }
-        return Ok(PgArray {
-            dims: vec![elems.len()],
-            lower_bounds: vec![0],
-            elems,
-        });
+        return Err(malformed(
+            raw,
+            "array value must start with \"{\" or dimension information",
+        ));
     }
 
     let chars: Vec<char> = rest.chars().collect();
@@ -496,8 +480,59 @@ pub fn encode_pg_binary_array(raw: &str, elem_dt: DataType, out: &mut Vec<u8>) -
     Ok(())
 }
 
-/// Decodes a PostgreSQL v3 binary array cell into a canonical PG array text string.
-pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> Result<String> {
+/// Parses a PostgreSQL `int2vector` (OID 22) text literal: whitespace-separated `i16`s, 1D,
+/// 0-based (`lbound = 0`), no `NULL`s (`ADR-0104`).
+pub fn parse_pg_int2vector(raw: &str) -> Result<crate::array_val::ArrayVal> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(crate::array_val::ArrayVal::empty(
+            crate::types::ArrayElemType::Int16,
+        ));
+    }
+    let mut vals = Vec::new();
+    for tok in s.split_whitespace() {
+        let n: i16 = tok.parse().map_err(|_| Error::InvalidValue {
+            message: format!("invalid input syntax for type int2vector: {tok:?}"),
+        })?;
+        vals.push(Value::Int16(n));
+    }
+    crate::array_val::ArrayVal::from_values(
+        crate::types::ArrayElemType::Int16,
+        &[vals.len()],
+        &[0],
+        &vals,
+    )
+}
+
+/// Parses a PostgreSQL `oidvector` (OID 30) text literal: whitespace-separated OIDs (`u32` stored
+/// as `Int64`), 1D, 0-based (`lbound = 0`), no `NULL`s (`ADR-0104`).
+pub fn parse_pg_oidvector(raw: &str) -> Result<crate::array_val::ArrayVal> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(crate::array_val::ArrayVal::empty(
+            crate::types::ArrayElemType::Int64,
+        ));
+    }
+    let mut vals = Vec::new();
+    for tok in s.split_whitespace() {
+        let n: u32 = tok.parse().map_err(|_| Error::InvalidValue {
+            message: format!("invalid input syntax for type oidvector: {tok:?}"),
+        })?;
+        vals.push(Value::Int64(i64::from(n)));
+    }
+    crate::array_val::ArrayVal::from_values(
+        crate::types::ArrayElemType::Int64,
+        &[vals.len()],
+        &[0],
+        &vals,
+    )
+}
+
+/// Decodes a PostgreSQL v3 binary array cell into a typed binary [`crate::array_val::ArrayVal`].
+pub fn decode_pg_binary_array_val(
+    bytes: &[u8],
+    expected_elem: Option<DataType>,
+) -> Result<crate::array_val::ArrayVal> {
     if bytes.len() < 12 {
         return Err(Error::InvalidValue {
             message: format!("binary array header too short ({} bytes)", bytes.len()),
@@ -519,8 +554,15 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
             message: "truncated binary array dimension header".to_owned(),
         });
     }
+
+    let elem_dt = DataType::resolve_pg_binary_array_elem(wire_elem_oid, expected_elem)?;
+    let elem_type = crate::types::ArrayElemType::from_data_type(elem_dt).ok_or_else(|| {
+        Error::InvalidValue {
+            message: format!("unsupported array element type {elem_dt:?}"),
+        }
+    })?;
     if ndim_usize == 0 {
-        return Ok("{}".to_owned());
+        return Ok(crate::array_val::ArrayVal::empty(elem_type));
     }
 
     let mut dims = Vec::with_capacity(ndim_usize);
@@ -549,11 +591,6 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
         lower_bounds.push(lb);
     }
 
-    let elem_dt = DataType::resolve_pg_binary_array_elem(wire_elem_oid, expected_elem)?;
-
-    // Every array element occupies at least a 4-byte length prefix (`-1` for NULL or `>= 0`).
-    // Validate against remaining payload bytes before reserving memory so crafted headers cannot
-    // trigger OOM (`SIGABRT`).
     let remaining = bytes.len() - pos;
     if total
         .checked_mul(4)
@@ -577,7 +614,7 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
             i32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
         pos += 4;
         if cell_len == -1 {
-            elems.push(None);
+            elems.push(Value::Null);
         } else if cell_len < -1 {
             return Err(Error::InvalidValue {
                 message: format!("invalid binary array element length {cell_len}"),
@@ -596,16 +633,16 @@ pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> 
             } else {
                 elem_dt.decode_pg_binary(slice)?
             };
-            elems.push(val.pg_text());
+            elems.push(val);
         }
     }
 
-    let arr = PgArray {
-        dims,
-        lower_bounds,
-        elems,
-    };
-    Ok(arr.format_pg_text())
+    crate::array_val::ArrayVal::from_values(elem_type, &dims, &lower_bounds, &elems)
+}
+
+/// Decodes a PostgreSQL v3 binary array cell into a canonical PG array text string.
+pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> Result<String> {
+    Ok(decode_pg_binary_array_val(bytes, expected_elem)?.format_pg_text())
 }
 
 /// Returns subscripts for 1-based dimension `dim` (empty if out of bounds or empty array).

@@ -1,6 +1,7 @@
 //! Shared identifiers, schema, values, query AST and errors for RizzDB.
 
 pub mod array;
+pub mod array_val;
 pub mod ast;
 pub mod bands;
 pub mod batch;
@@ -24,6 +25,7 @@ pub mod semantics;
 pub mod types;
 pub mod value;
 
+pub use array_val::{ArrayIter, ArrayVal};
 pub use bands::{Bands, MAX_BAND_BOUNDS};
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use blob::{

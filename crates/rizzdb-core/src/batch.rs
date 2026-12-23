@@ -35,6 +35,8 @@ pub enum ColumnVec {
     Dict(Dict),
     /// `Bytes` values.
     Bytes(Vec<Arc<[u8]>>),
+    /// Compact binary PostgreSQL array values (`ADR-0104`).
+    Array(Vec<crate::array_val::ArrayVal>),
 }
 
 impl ColumnVec {
@@ -64,7 +66,7 @@ impl ColumnVec {
             (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
             (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
             (ColumnVec::Bool(v), Physical::Null) => v.push(false),
-            // Text, JSON, and Bytes share the value's `Arc` instead of copying `p`'s borrow.
+            // Text, JSON, Bytes, and Array share the value's `Arc` instead of copying `p`'s borrow.
             (ColumnVec::Text(v), Physical::Text(_)) => {
                 let Value::Text(x) = value else {
                     unreachable!("physical text is a text value")
@@ -91,6 +93,12 @@ impl ColumnVec {
                 v.push(x.clone());
             }
             (ColumnVec::Bytes(v), Physical::Null) => v.push(Arc::from(&[][..])),
+            (ColumnVec::Array(v), Physical::Array(x)) => v.push(x.clone()),
+            (ColumnVec::Array(v), Physical::Null) => {
+                v.push(crate::array_val::ArrayVal::empty(
+                    crate::types::ArrayElemType::Bool,
+                ));
+            }
             (data, _) => panic!("{value:?} does not fit column {data:?}"),
         }
         p != Physical::Null
@@ -284,6 +292,7 @@ fn variant_name(data: &ColumnVec) -> &'static str {
         ColumnVec::Dict(_) => "Dict",
         ColumnVec::Json(_) => "Json",
         ColumnVec::Bytes(_) => "Bytes",
+        ColumnVec::Array(_) => "Array",
     }
 }
 
@@ -301,6 +310,7 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
             | (ColumnVec::Text(_) | ColumnVec::Dict(_), PhysicalType::Text)
             | (ColumnVec::Json(_), PhysicalType::Json)
             | (ColumnVec::Bytes(_), PhysicalType::Bytes)
+            | (ColumnVec::Array(_), PhysicalType::Array)
     )
 }
 
@@ -318,6 +328,7 @@ fn data_len(data: &ColumnVec) -> usize {
         ColumnVec::Json(v) => v.len(),
         ColumnVec::Dict(d) => d.codes.len(),
         ColumnVec::Bytes(v) => v.len(),
+        ColumnVec::Array(v) => v.len(),
     }
 }
 
@@ -346,8 +357,8 @@ impl Column {
     ///
     /// # Panics
     ///
-    /// Unless `data` and `validity` have one length, or for [`ColumnVec::Int128`] which has no
-    /// P0 type (an engine bug; checked in every build).
+    /// Unless `data` and `validity` have one length, or for [`ColumnVec::Int128`] /
+    /// [`ColumnVec::Array`] which have no single P0 type (an engine bug; checked in every build).
     pub fn new(data: ColumnVec, validity: Vec<bool>) -> Self {
         let data_type = match &data {
             ColumnVec::Int16(_) => DataType::Int16,
@@ -362,6 +373,9 @@ impl Column {
             ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
             ColumnVec::Json(_) => DataType::Json,
             ColumnVec::Bytes(_) => DataType::Bytes,
+            ColumnVec::Array(_) => {
+                panic!("Array columns have no single P0 type; use Column::typed")
+            }
         };
         Self::typed(data_type, data, validity)
     }
@@ -453,6 +467,7 @@ impl Column {
             PhysicalType::Text => ColumnVec::Text(Vec::with_capacity(n)),
             PhysicalType::Json => ColumnVec::Json(Vec::with_capacity(n)),
             PhysicalType::Bytes => ColumnVec::Bytes(Vec::with_capacity(n)),
+            PhysicalType::Array => ColumnVec::Array(Vec::with_capacity(n)),
         };
         Self {
             data,
@@ -522,6 +537,9 @@ impl Column {
             ColumnVec::Dict(d) => d.codes.push(0),
             ColumnVec::Json(v) => v.push(Json::parse("null").expect("valid JSON")),
             ColumnVec::Bytes(v) => v.push(Arc::from(&[][..])),
+            ColumnVec::Array(v) => v.push(crate::array_val::ArrayVal::empty(
+                crate::types::ArrayElemType::Bool,
+            )),
         }
         self.validity.push(false);
     }
@@ -677,6 +695,7 @@ impl Column {
             ColumnVec::Json(v) => v.truncate(n),
             ColumnVec::Dict(d) => d.codes.truncate(n),
             ColumnVec::Bytes(v) => v.truncate(n),
+            ColumnVec::Array(v) => v.truncate(n),
         }
         self.validity.truncate(n);
     }
@@ -701,6 +720,7 @@ impl Column {
             ColumnVec::Json(v) => Value::Json(v[i].clone()),
             ColumnVec::Dict(d) => Value::Text(d.string(d.codes[i]).clone()),
             ColumnVec::Bytes(v) => Value::Bytes(v[i].clone()),
+            ColumnVec::Array(v) => Value::Array(v[i].clone()),
         }
     }
 
@@ -724,6 +744,7 @@ impl Column {
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v.push(s[i]),
             (ColumnVec::Text(v), ColumnVec::Text(s)) => v.push(s[i].clone()),
             (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => v.push(s[i].clone()),
+            (ColumnVec::Array(v), ColumnVec::Array(s)) => v.push(s[i].clone()),
             (ColumnVec::Dict(d), ColumnVec::Dict(s))
                 if Arc::ptr_eq(&d.dict, &s.dict) && s.codes[i] < d.dict.len() as u32 =>
             {
@@ -773,6 +794,7 @@ impl Column {
             }
             (ColumnVec::Json(v), ColumnVec::Json(s)) => v[i] = s[j].clone(),
             (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => v[i] = s[j].clone(),
+            (ColumnVec::Array(v), ColumnVec::Array(s)) => v[i] = s[j].clone(),
             // A `Dict` target takes the string's code (a new string becomes an extra).
             (ColumnVec::Dict(d), ColumnVec::Text(s)) => {
                 d.codes[i] = if valid { d.code_of(&s[j]) } else { 0 };
@@ -855,6 +877,10 @@ impl Column {
                 true
             }
             (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Array(v), ColumnVec::Array(s)) => {
                 v.extend_from_slice(&s[r.clone()]);
                 true
             }
@@ -943,6 +969,7 @@ impl Column {
             ColumnVec::Text(v) => ColumnVec::Text(pick(v, rows)),
             ColumnVec::Json(v) => ColumnVec::Json(pick(v, rows)),
             ColumnVec::Bytes(v) => ColumnVec::Bytes(pick(v, rows)),
+            ColumnVec::Array(v) => ColumnVec::Array(pick(v, rows)),
             // A NULL slot's code is copied as is (unspecified either way).
             ColumnVec::Dict(d) => ColumnVec::Dict(Dict {
                 dict: d.dict.clone(),
@@ -981,6 +1008,7 @@ impl PartialEq for Column {
             (ColumnVec::Text(a), ColumnVec::Text(b)) => valid_eq(a, b, v),
             (ColumnVec::Json(a), ColumnVec::Json(b)) => valid_eq(a, b, v),
             (ColumnVec::Bytes(a), ColumnVec::Bytes(b)) => valid_eq(a, b, v),
+            (ColumnVec::Array(a), ColumnVec::Array(b)) => valid_eq(a, b, v),
             (ColumnVec::Dict(_) | ColumnVec::Text(_), ColumnVec::Dict(_) | ColumnVec::Text(_)) => {
                 (0..self.len()).all(|i| self.get(i) == other.get(i))
             }
@@ -1246,7 +1274,7 @@ impl ValueRange {
     pub fn matches_physical(&self, t: DataType, p: Physical<'_>) -> bool {
         match (t, p) {
             (_, Physical::Null) => false,
-            (DataType::Text | DataType::Array(_), Physical::Text(s)) => {
+            (DataType::Text, Physical::Text(s)) => {
                 let above = match &self.lower {
                     Bound::Unbounded => true,
                     Bound::Included(Value::Text(l)) => s >= l.as_ref(),
@@ -1501,6 +1529,9 @@ pub(crate) mod testing {
                 ColumnVec::Text(v) => v[i] = Arc::from(format!("junk{junk}")),
                 ColumnVec::Json(v) => v[i] = Json::parse(&junk.to_string()).expect("valid"),
                 ColumnVec::Bytes(v) => v[i] = Arc::from([junk].as_slice()),
+                ColumnVec::Array(v) => {
+                    v[i] = crate::array_val::ArrayVal::empty(crate::types::ArrayElemType::Int32);
+                }
                 ColumnVec::Dict(d) => d.codes[i] = u32::MAX - u32::from(junk),
             }
         }

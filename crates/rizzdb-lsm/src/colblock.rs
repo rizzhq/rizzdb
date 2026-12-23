@@ -767,8 +767,8 @@ impl Zone {
                     }
                     ZoneValue::Bytes(take(at, len)?.into())
                 }
-                PhysicalType::Json | PhysicalType::Bytes => {
-                    unreachable!("Json/Bytes is not zoned")
+                PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array => {
+                    unreachable!("Json/Bytes/Array is not zoned")
                 }
             })
         };
@@ -807,9 +807,12 @@ fn round_up(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether column type `t` has zone maps (every type but Json and Bytes).
+/// Whether column type `t` has zone maps (every type but Json, Bytes, and Array).
 pub fn zoned(t: DataType) -> bool {
-    !matches!(t.physical(), PhysicalType::Json | PhysicalType::Bytes)
+    !matches!(
+        t.physical(),
+        PhysicalType::Json | PhysicalType::Bytes | PhysicalType::Array
+    )
 }
 
 /// The sequence, ts and kind sections of a block or row group (rules G3–G5).

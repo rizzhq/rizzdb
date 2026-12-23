@@ -420,16 +420,17 @@ fn eval_srf_call(
                     message: "UNNEST requires 1 argument".into(),
                 });
             }
-            let Value::Text(raw) = &vals[0] else {
-                return Ok(Vec::new());
-            };
             let elem_dt = call
                 .args
                 .first()
                 .and_then(|a| a.describe_data_type())
                 .and_then(DataType::array_elem)
                 .unwrap_or(call.out_type);
-            let items = rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?;
+            let items = match &vals[0] {
+                Value::Array(a) => a.decode_values(),
+                Value::Text(raw) => rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?,
+                _ => return Ok(Vec::new()),
+            };
             if env.rc.metered() {
                 let bytes: usize = items.iter().map(|v| value_bytes(v) + 16).sum();
                 held.grow(bytes)?;
@@ -442,7 +443,7 @@ fn eval_srf_call(
                     message: "GENERATE_SUBSCRIPTS requires 2 or 3 arguments".into(),
                 });
             }
-            let (Value::Text(raw), Some(dim)) = (&vals[0], vals[1].as_i64()) else {
+            let Some(dim) = vals[1].as_i64() else {
                 return Ok(Vec::new());
             };
             let reverse = match vals.get(2) {
@@ -458,7 +459,20 @@ fn eval_srf_call(
             let Ok(dim_i32) = i32::try_from(dim) else {
                 return Ok(Vec::new());
             };
-            let subs = rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?;
+            let subs: Vec<i32> = match &vals[0] {
+                Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
+                    (Some(lo), Some(hi)) => {
+                        if reverse {
+                            (lo..=hi).rev().collect()
+                        } else {
+                            (lo..=hi).collect()
+                        }
+                    }
+                    _ => Vec::new(),
+                },
+                Value::Text(raw) => rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?,
+                _ => return Ok(Vec::new()),
+            };
             if env.rc.metered() {
                 held.grow(subs.len().saturating_mul(24))?;
             }

@@ -2645,7 +2645,8 @@ fn pg_catalog_and_information_schema_introspection() {
     assert_eq!(sess[0][1], Value::text("rizzdb"));
     assert_eq!(sess[0][2], Value::text("public"));
     assert_eq!(sess[0][3], Value::text("rizzdb"));
-    assert_eq!(sess[0][4], Value::text("{public}"));
+    assert_eq!(sess[0][4].pg_text().as_deref(), Some("{public}"));
+    assert!(matches!(sess[0][4], Value::Array(_)));
     assert_eq!(sess[0][5], Value::text("190000"));
     let con_flags = query_rows(
         &engine,
@@ -5265,7 +5266,10 @@ fn pg_compat_keep_assignment_limit_negzero_and_array_subquery() {
     );
     assert_eq!(
         query_rows(&engine, "SELECT ARRAY(SELECT n FROM k_t ORDER BY id)"),
-        vec![vec![Value::text("{10,20}")]]
+        vec![vec![Value::Array(
+            rizzdb_core::ArrayVal::parse_pg_text(rizzdb_core::ArrayElemType::Int32, "{10,20}")
+                .unwrap()
+        )]]
     );
 }
 

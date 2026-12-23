@@ -56,6 +56,7 @@ pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
             Physical::Text(s) => 5 + s.len(),
             Physical::Json(j) => 5 + j.as_str().len(),
             Physical::Bytes(b) => 5 + b.len(),
+            Physical::Array(a) => 5 + a.byte_len(),
         }
     };
     // 4 (table_id) + 8 (row_id) + 1 (op tag) = 13 bytes per mutation header.

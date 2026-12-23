@@ -1110,11 +1110,15 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     )));
                 }
             };
-            Ok(Value::text(if include_implicit {
-                "{pg_catalog,public}"
+            let vals: Vec<Value> = if include_implicit {
+                vec![Value::text("pg_catalog"), Value::text("public")]
             } else {
-                "{public}"
-            }))
+                vec![Value::text("public")]
+            };
+            Ok(Value::Array(rizzdb_core::ArrayVal::from_1d(
+                rizzdb_core::ArrayElemType::Text,
+                &vals,
+            )?))
         }
         "CURRENT_USER" | "SESSION_USER" => {
             if !args.is_empty() {
@@ -1290,48 +1294,25 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
         }
         "PG_ARRAY" => {
-            let mut out = String::from("{");
-            let mut guard = Reservation::new(rc);
-            let mut first = true;
+            let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 rc.check_cancel()?;
-                let piece = match eval(a)? {
-                    Value::Null => "NULL".to_owned(),
-                    Value::Text(s) => format_pg_array_element(Some(&s)),
-                    other => format_pg_array_element(Some(&other.pg_text().unwrap_or_default())),
-                };
-                let added = piece.len().saturating_add(usize::from(!first));
-                let projected = out.len().saturating_add(added).saturating_add(1);
-                if projected > MAX_SCALAR_STRING_BYTES {
-                    return Err(invalid(format!(
-                        "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
-                    )));
-                }
-                guard.grow(added)?;
-                if !first {
-                    out.push(',');
-                }
-                out.push_str(&piece);
-                first = false;
+                vals.push(eval(a)?);
             }
-            out.push('}');
-            Ok(Value::text(&out))
+            let elem = infer_array_elem_type(&vals);
+            build_pg_array_values(rc, elem, &vals)
         }
         "PG_ARRAY_SUBQUERY" => {
             if args.len() != 1 {
                 return Err(invalid("ARRAY(subquery) requires 1 argument"));
             }
             match eval(&args[0])? {
-                Value::Null => Ok(Value::text("{}")),
-                Value::Text(s) => {
-                    let elem = format_pg_array_element(Some(&s));
-                    let _guard = reserve_scalar_bytes(rc, elem.len().saturating_add(2))?;
-                    Ok(Value::text(&format!("{{{elem}}}")))
-                }
+                Value::Null => Ok(Value::Array(rizzdb_core::ArrayVal::empty(
+                    rizzdb_core::ArrayElemType::Text,
+                ))),
                 other => {
-                    let elem = format_pg_array_element(Some(&other.pg_text().unwrap_or_default()));
-                    let _guard = reserve_scalar_bytes(rc, elem.len().saturating_add(2))?;
-                    Ok(Value::text(&format!("{{{elem}}}")))
+                    let elem = infer_array_elem_type(std::slice::from_ref(&other));
+                    build_pg_array_values(rc, elem, &[other])
                 }
             }
         }
@@ -1367,25 +1348,47 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     )));
                 }
             };
-            let raw = match &arr {
-                Value::Text(s) => s.as_ref(),
-                other => {
-                    return Ok(Value::text(&other.format_text().unwrap_or_default()));
-                }
-            };
-            let (parsed, _parse_guard) = parse_pg_array_metered(rc, raw)?;
-            let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.elems.len());
-            for (idx, elem) in parsed.elems.iter().enumerate() {
-                if (idx & 0x3ff) == 0 {
-                    rc.check_cancel()?;
-                }
-                match elem {
-                    Some(s) => out_elems.push(s.as_str()),
-                    None => {
-                        if let Some(repl) = null_replacement {
-                            out_elems.push(repl);
+            let mut out_elems: Vec<String> = Vec::new();
+            match &arr {
+                Value::Array(a) => {
+                    out_elems.reserve(a.cardinality());
+                    for (idx, val) in a.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        match val {
+                            Value::Null => {
+                                if let Some(repl) = null_replacement {
+                                    out_elems.push(repl.to_owned());
+                                }
+                            }
+                            other => {
+                                if let Some(s) = other.pg_text() {
+                                    out_elems.push(s);
+                                }
+                            }
                         }
                     }
+                }
+                Value::Text(raw) => {
+                    let (parsed, _parse_guard) = parse_pg_array_metered(rc, raw)?;
+                    out_elems.reserve(parsed.elems.len());
+                    for (idx, elem) in parsed.elems.into_iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        match elem {
+                            Some(s) => out_elems.push(s),
+                            None => {
+                                if let Some(repl) = null_replacement {
+                                    out_elems.push(repl.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             }
             let total_bytes = out_elems
@@ -1627,18 +1630,26 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let arr = eval(&args[0])?;
             let dim = eval(&args[1])?;
-            let (Value::Text(raw), Some(d)) = (arr, dim.as_i64()) else {
+            let Some(d) = dim.as_i64().and_then(|v| i32::try_from(v).ok()) else {
                 return Ok(Value::Null);
             };
-            let Ok(d) = i32::try_from(d) else {
-                return Ok(Value::Null);
-            };
-            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-            let out = match name {
-                "ARRAY_UPPER" => parsed.dim_upper(d),
-                "ARRAY_LOWER" => parsed.dim_lower(d),
-                "ARRAY_LENGTH" => parsed.dim_len(d).and_then(|n| i32::try_from(n).ok()),
-                _ => None,
+            let out = match arr {
+                Value::Array(a) => match name {
+                    "ARRAY_UPPER" => a.dim_upper(d),
+                    "ARRAY_LOWER" => a.dim_lower(d),
+                    "ARRAY_LENGTH" => a.dim_len(d).and_then(|n| i32::try_from(n).ok()),
+                    _ => None,
+                },
+                Value::Text(raw) => {
+                    let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+                    match name {
+                        "ARRAY_UPPER" => parsed.dim_upper(d),
+                        "ARRAY_LOWER" => parsed.dim_lower(d),
+                        "ARRAY_LENGTH" => parsed.dim_len(d).and_then(|n| i32::try_from(n).ok()),
+                        _ => None,
+                    }
+                }
+                _ => return Ok(Value::Null),
             };
             Ok(out.map_or(Value::Null, Value::Int32))
         }
@@ -1646,11 +1657,14 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             if args.len() != 1 {
                 return Err(invalid("ARRAY_NDIMS requires 1 argument"));
             }
-            let Value::Text(raw) = eval(&args[0])? else {
-                return Ok(Value::Null);
+            let nd = match eval(&args[0])? {
+                Value::Array(a) => a.ndims(),
+                Value::Text(raw) => {
+                    let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+                    parsed.ndims()
+                }
+                _ => return Ok(Value::Null),
             };
-            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-            let nd = parsed.ndims();
             if nd == 0 {
                 Ok(Value::Null)
             } else {
@@ -1661,11 +1675,15 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             if args.len() != 1 {
                 return Err(invalid("CARDINALITY requires 1 argument"));
             }
-            let Value::Text(raw) = eval(&args[0])? else {
-                return Ok(Value::Null);
+            let card = match eval(&args[0])? {
+                Value::Array(a) => a.cardinality(),
+                Value::Text(raw) => {
+                    let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+                    parsed.cardinality()
+                }
+                _ => return Ok(Value::Null),
             };
-            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-            let len = i32::try_from(parsed.cardinality()).map_err(|_| Error::NumericOverflow)?;
+            let len = i32::try_from(card).map_err(|_| Error::NumericOverflow)?;
             Ok(Value::Int32(len))
         }
         "STRING_TO_ARRAY" => {
@@ -1691,25 +1709,27 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 return Ok(Value::Null);
             };
             if s.is_empty() {
-                return Ok(Value::text("{}"));
+                return Ok(Value::Array(rizzdb_core::ArrayVal::empty(
+                    rizzdb_core::ArrayElemType::Text,
+                )));
             }
-            let elems: Vec<Option<String>> = match delim {
+            let elems: Vec<Value> = match delim {
                 Value::Null => s
                     .chars()
                     .map(|c| {
                         let cs = c.to_string();
                         if null_str.as_deref() == Some(cs.as_str()) {
-                            None
+                            Value::Null
                         } else {
-                            Some(cs)
+                            Value::text(&cs)
                         }
                     })
                     .collect(),
                 Value::Text(d) if d.is_empty() => {
                     let v = if null_str.as_deref() == Some(s.as_ref()) {
-                        None
+                        Value::Null
                     } else {
-                        Some(s.to_string())
+                        Value::Text(s.clone())
                     };
                     vec![v]
                 }
@@ -1717,9 +1737,9 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     .split(d.as_ref())
                     .map(|part| {
                         if null_str.as_deref() == Some(part) {
-                            None
+                            Value::Null
                         } else {
-                            Some(part.to_owned())
+                            Value::text(part)
                         }
                     })
                     .collect(),
@@ -1730,22 +1750,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     )));
                 }
             };
-            let arr = rizzdb_core::array::PgArray {
-                dims: if elems.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![elems.len()]
-                },
-                lower_bounds: if elems.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![1]
-                },
-                elems,
-            };
-            let formatted = arr.format_pg_text();
-            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
-            Ok(Value::text(&formatted))
+            build_pg_array_values(rc, rizzdb_core::ArrayElemType::Text, &elems)
         }
         "ARRAY_APPEND" => {
             if args.len() != 2 {
@@ -1753,43 +1758,61 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let arr_val = eval(&args[0])?;
             let elem_val = eval(&args[1])?;
-            let elem_opt = match &elem_val {
-                Value::Null => None,
-                Value::Text(s) => Some(s.to_string()),
-                other => other.pg_text(),
-            };
-            let (mut parsed, _parse_guard) = match arr_val {
-                Value::Null => (
-                    rizzdb_core::array::PgArray {
-                        dims: Vec::new(),
-                        lower_bounds: Vec::new(),
-                        elems: Vec::new(),
-                    },
-                    Reservation::new(rc),
-                ),
-                Value::Text(raw) => parse_pg_array_metered(rc, &raw)?,
-                other => {
-                    return Err(invalid(format!(
-                        "ARRAY_APPEND expects an array, found {:?}",
-                        value_data_type(&other)
-                    )));
+            match arr_val {
+                Value::Null => {
+                    let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
+                    build_pg_array_values(rc, elem, &[elem_val])
                 }
-            };
-            if parsed.dims.len() > 1 {
-                return Err(invalid(
-                    "ARRAY_APPEND is only supported on 1-dimensional arrays",
-                ));
+                Value::Array(a) => {
+                    if a.ndims() > 1 {
+                        return Err(invalid(
+                            "ARRAY_APPEND is only supported on 1-dimensional arrays",
+                        ));
+                    }
+                    let elem = a.elem_type();
+                    let lb = a.dim_lower(1).unwrap_or(1);
+                    let mut vals = a.decode_values();
+                    let target_dt = elem.to_data_type();
+                    let coerced = if elem_val == Value::Null || target_dt.admits(&elem_val) {
+                        elem_val
+                    } else {
+                        rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
+                    };
+                    vals.push(coerced);
+                    let res =
+                        rizzdb_core::ArrayVal::from_values(elem, &[vals.len()], &[lb], &vals)?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
+                }
+                Value::Text(raw) => {
+                    let (mut parsed, _parse_guard) = parse_pg_array_metered(rc, &raw)?;
+                    if parsed.dims.len() > 1 {
+                        return Err(invalid(
+                            "ARRAY_APPEND is only supported on 1-dimensional arrays",
+                        ));
+                    }
+                    let elem_opt = match &elem_val {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.to_string()),
+                        other => other.pg_text(),
+                    };
+                    if parsed.dims.is_empty() {
+                        parsed.dims.push(1);
+                        parsed.lower_bounds.push(1);
+                    } else {
+                        parsed.dims[0] += 1;
+                    }
+                    parsed.elems.push(elem_opt);
+                    let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
+                    let res = rizzdb_core::ArrayVal::from_pg_array(elem, &parsed)?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
+                }
+                other => Err(invalid(format!(
+                    "ARRAY_APPEND expects an array, found {:?}",
+                    value_data_type(&other)
+                ))),
             }
-            if parsed.dims.is_empty() {
-                parsed.dims.push(1);
-                parsed.lower_bounds.push(1);
-            } else {
-                parsed.dims[0] += 1;
-            }
-            parsed.elems.push(elem_opt);
-            let formatted = parsed.format_pg_text();
-            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
-            Ok(Value::text(&formatted))
         }
         "ARRAY_PREPEND" => {
             if args.len() != 2 {
@@ -1797,43 +1820,62 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let elem_val = eval(&args[0])?;
             let arr_val = eval(&args[1])?;
-            let elem_opt = match &elem_val {
-                Value::Null => None,
-                Value::Text(s) => Some(s.to_string()),
-                other => other.pg_text(),
-            };
-            let (mut parsed, _parse_guard) = match arr_val {
-                Value::Null => (
-                    rizzdb_core::array::PgArray {
-                        dims: Vec::new(),
-                        lower_bounds: Vec::new(),
-                        elems: Vec::new(),
-                    },
-                    Reservation::new(rc),
-                ),
-                Value::Text(raw) => parse_pg_array_metered(rc, &raw)?,
-                other => {
-                    return Err(invalid(format!(
-                        "ARRAY_PREPEND expects an array, found {:?}",
-                        value_data_type(&other)
-                    )));
+            match arr_val {
+                Value::Null => {
+                    let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
+                    build_pg_array_values(rc, elem, &[elem_val])
                 }
-            };
-            if parsed.dims.len() > 1 {
-                return Err(invalid(
-                    "ARRAY_PREPEND is only supported on 1-dimensional arrays",
-                ));
+                Value::Array(a) => {
+                    if a.ndims() > 1 {
+                        return Err(invalid(
+                            "ARRAY_PREPEND is only supported on 1-dimensional arrays",
+                        ));
+                    }
+                    let elem = a.elem_type();
+                    let lb = a.dim_lower(1).unwrap_or(1);
+                    let target_dt = elem.to_data_type();
+                    let coerced = if elem_val == Value::Null || target_dt.admits(&elem_val) {
+                        elem_val
+                    } else {
+                        rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
+                    };
+                    let mut vals = Vec::with_capacity(a.cardinality() + 1);
+                    vals.push(coerced);
+                    vals.extend(a.iter());
+                    let res =
+                        rizzdb_core::ArrayVal::from_values(elem, &[vals.len()], &[lb], &vals)?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
+                }
+                Value::Text(raw) => {
+                    let (mut parsed, _parse_guard) = parse_pg_array_metered(rc, &raw)?;
+                    if parsed.dims.len() > 1 {
+                        return Err(invalid(
+                            "ARRAY_PREPEND is only supported on 1-dimensional arrays",
+                        ));
+                    }
+                    let elem_opt = match &elem_val {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.to_string()),
+                        other => other.pg_text(),
+                    };
+                    if parsed.dims.is_empty() {
+                        parsed.dims.push(1);
+                        parsed.lower_bounds.push(1);
+                    } else {
+                        parsed.dims[0] += 1;
+                    }
+                    parsed.elems.insert(0, elem_opt);
+                    let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
+                    let res = rizzdb_core::ArrayVal::from_pg_array(elem, &parsed)?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
+                }
+                other => Err(invalid(format!(
+                    "ARRAY_PREPEND expects an array, found {:?}",
+                    value_data_type(&other)
+                ))),
             }
-            if parsed.dims.is_empty() {
-                parsed.dims.push(1);
-                parsed.lower_bounds.push(1);
-            } else {
-                parsed.dims[0] += 1;
-            }
-            parsed.elems.insert(0, elem_opt);
-            let formatted = parsed.format_pg_text();
-            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
-            Ok(Value::text(&formatted))
         }
         "ARRAY_CAT" => {
             if args.len() != 2 {
@@ -1844,23 +1886,63 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             match (left, right) {
                 (Value::Null, Value::Null) => Ok(Value::Null),
                 (Value::Null, v) | (v, Value::Null) => Ok(v),
+                (Value::Array(la), Value::Array(ra)) => {
+                    if la.ndims() == 0 {
+                        return Ok(Value::Array(ra));
+                    }
+                    if ra.ndims() == 0 {
+                        return Ok(Value::Array(la));
+                    }
+                    let mut ldims = la.dims();
+                    let rdims = ra.dims();
+                    if ldims.len() != rdims.len() || ldims[1..] != rdims[1..] {
+                        return Err(invalid("cannot concatenate incompatible arrays"));
+                    }
+                    let elem = la.elem_type();
+                    let target_dt = elem.to_data_type();
+                    let lbounds = la.lbounds();
+                    ldims[0] += rdims[0];
+                    let mut vals = la.decode_values();
+                    vals.reserve(ra.cardinality());
+                    for v in ra.iter() {
+                        if v == Value::Null || target_dt.admits(&v) {
+                            vals.push(v);
+                        } else {
+                            vals.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
+                        }
+                    }
+                    let res = rizzdb_core::ArrayVal::from_values(elem, &ldims, &lbounds, &vals)?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
+                }
                 (Value::Text(lraw), Value::Text(rraw)) => {
                     let (mut la, _lg) = parse_pg_array_metered(rc, &lraw)?;
                     let (ra, _rg) = parse_pg_array_metered(rc, &rraw)?;
                     if la.dims.is_empty() {
-                        return Ok(Value::text(&ra.format_pg_text()));
+                        let res = rizzdb_core::ArrayVal::from_pg_array(
+                            rizzdb_core::ArrayElemType::Text,
+                            &ra,
+                        )?;
+                        return Ok(Value::Array(res));
                     }
                     if ra.dims.is_empty() {
-                        return Ok(Value::text(&la.format_pg_text()));
+                        let res = rizzdb_core::ArrayVal::from_pg_array(
+                            rizzdb_core::ArrayElemType::Text,
+                            &la,
+                        )?;
+                        return Ok(Value::Array(res));
                     }
                     if la.dims.len() != ra.dims.len() || la.dims[1..] != ra.dims[1..] {
                         return Err(invalid("cannot concatenate incompatible arrays"));
                     }
                     la.dims[0] += ra.dims[0];
                     la.elems.extend(ra.elems);
-                    let formatted = la.format_pg_text();
-                    let _guard = reserve_scalar_bytes(rc, formatted.len())?;
-                    Ok(Value::text(&formatted))
+                    let res = rizzdb_core::ArrayVal::from_pg_array(
+                        rizzdb_core::ArrayElemType::Text,
+                        &la,
+                    )?;
+                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    Ok(Value::Array(res))
                 }
                 _ => Err(invalid("ARRAY_CAT expects array arguments")),
             }
@@ -1872,14 +1954,17 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let arr = eval(&args[0])?;
             let idx = eval(&args[1])?;
-            let (Value::Text(raw), Some(i)) = (arr, idx.as_i64()) else {
+            let Some(idx) = idx.as_i64().and_then(|i| i32::try_from(i).ok()) else {
                 return Ok(Value::Null);
             };
-            let Ok(idx) = i32::try_from(i) else {
-                return Ok(Value::Null);
-            };
-            let (_parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-            rizzdb_core::array::array_subscript_1d(&raw, DataType::Text, idx)
+            match arr {
+                Value::Array(a) => a.subscript(&[idx]),
+                Value::Text(raw) => {
+                    let (_parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+                    rizzdb_core::array::array_subscript_1d(&raw, DataType::Text, idx)
+                }
+                _ => Ok(Value::Null),
+            }
         }
         "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
             "aggregate function STRING_AGG is not allowed in this clause",
@@ -1906,6 +1991,52 @@ pub(crate) fn eval_array_position(
         },
         None => None,
     };
+    if let Value::Array(a) = &args[0] {
+        if a.ndims() == 0 {
+            return Ok(Value::Null);
+        }
+        if a.ndims() != 1 {
+            return Err(invalid(
+                "searching for elements in multidimensional arrays is not supported",
+            ));
+        }
+        let lb = i64::from(a.dim_lower(1).unwrap_or(1));
+        let start_idx = match start {
+            Some(s) if s > lb => match s.checked_sub(lb).and_then(|d| usize::try_from(d).ok()) {
+                Some(idx) => idx,
+                None => return Ok(Value::Null),
+            },
+            _ => 0,
+        };
+        let target = &args[1];
+        if *target == Value::Null {
+            for (i, elem) in a.iter().enumerate().skip(start_idx) {
+                if (i & 0x3ff) == 0 {
+                    rc.check_cancel()?;
+                }
+                if elem == Value::Null {
+                    let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+                    return Ok(Value::Int32(pos));
+                }
+            }
+            return Ok(Value::Null);
+        }
+        let dt = elem_dt.unwrap_or_else(|| a.elem_type().to_data_type());
+        let target_val = match target {
+            Value::Text(s) if dt != DataType::Text => dt.parse_array_element(s)?,
+            other => other.clone(),
+        };
+        for (i, elem) in a.iter().enumerate().skip(start_idx) {
+            if (i & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
+            if elem != Value::Null && safe_sql_cmp(&elem, &target_val)? == Some(Ordering::Equal) {
+                let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+                return Ok(Value::Int32(pos));
+            }
+        }
+        return Ok(Value::Null);
+    }
     let Value::Text(raw) = &args[0] else {
         return Ok(Value::Null);
     };
@@ -1994,35 +2125,145 @@ fn reserve_scalar_bytes(rc: &dyn Resources, bytes: usize) -> Result<Reservation<
     Ok(guard)
 }
 
-/// Formats a sequence of SQL values into PostgreSQL text-array literal syntax (`{1,2,NULL}`)
-/// with cooperative cancellation and `QueryMemoryPool` + `MAX_SCALAR_STRING_BYTES` enforcement.
-pub fn format_pg_array_values(rc: &dyn Resources, values: &[Value]) -> Result<Value> {
-    let mut out = String::from("{");
+/// Infers an [`rizzdb_core::ArrayElemType`] from the first non-null value in `values`
+/// (defaulting to [`rizzdb_core::ArrayElemType::Text`]).
+pub(crate) fn infer_array_elem_type(values: &[Value]) -> rizzdb_core::ArrayElemType {
+    values
+        .iter()
+        .find_map(|v| {
+            if *v == Value::Null {
+                None
+            } else {
+                DataType::of_literal(v).and_then(rizzdb_core::ArrayElemType::from_data_type)
+            }
+        })
+        .unwrap_or(rizzdb_core::ArrayElemType::Text)
+}
+
+/// Builds a typed 1D [`Value::Array`] with cooperative cancellation and `QueryMemoryPool` +
+/// `MAX_SCALAR_STRING_BYTES` enforcement.
+pub(crate) fn build_pg_array_values(
+    rc: &dyn Resources,
+    elem: rizzdb_core::ArrayElemType,
+    values: &[Value],
+) -> Result<Value> {
+    let target_dt = elem.to_data_type();
+    let mut coerced = Vec::with_capacity(values.len());
+    let mut est_bytes = 12usize;
     let mut guard = Reservation::new(rc);
     for (idx, val) in values.iter().enumerate() {
         if (idx & 255) == 0 {
             rc.check_cancel()?;
         }
-        let piece = match val {
-            Value::Null => "NULL".to_owned(),
-            Value::Text(s) => format_pg_array_element(Some(s)),
-            other => format_pg_array_element(Some(&other.pg_text().unwrap_or_default())),
+        let v = if *val == Value::Null || target_dt.admits(val) {
+            val.clone()
+        } else {
+            rizzdb_core::CastRegistry::cast_scalar(val.clone(), target_dt)?
         };
-        let added = piece.len().saturating_add(usize::from(idx > 0));
-        let projected = out.len().saturating_add(added).saturating_add(1);
-        if projected > MAX_SCALAR_STRING_BYTES {
+        let added = rizzdb_core::query_memory::value_bytes(&v).max(8);
+        est_bytes = est_bytes.saturating_add(added);
+        if est_bytes > MAX_SCALAR_STRING_BYTES {
             return Err(invalid(format!(
                 "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
             )));
         }
         guard.grow(added)?;
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&piece);
+        coerced.push(v);
     }
-    out.push('}');
-    Ok(Value::text(&out))
+    let arr = rizzdb_core::ArrayVal::from_1d(elem, &coerced)?;
+    if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
+        return Err(invalid(format!(
+            "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+        )));
+    }
+    Ok(Value::Array(arr))
+}
+
+/// Builds a multidimensional [`Value::Array`] by stacking rectangular sub-arrays.
+pub(crate) fn build_multidim_array(
+    rc: &dyn Resources,
+    elem: rizzdb_core::ArrayElemType,
+    values: &[Value],
+) -> Result<Value> {
+    let target_dt = elem.to_data_type();
+    let mut sub_dims: Option<Vec<usize>> = None;
+    let mut sub_lbounds: Option<Vec<i32>> = None;
+    let mut flat: Vec<Value> = Vec::new();
+    let mut est_bytes = 12usize;
+    let mut guard = Reservation::new(rc);
+    for (idx, v) in values.iter().enumerate() {
+        if (idx & 63) == 0 {
+            rc.check_cancel()?;
+        }
+        let sub = match v {
+            Value::Array(a) => a.clone(),
+            Value::Text(s) => rizzdb_core::ArrayVal::parse_pg_text(elem, s)?,
+            Value::Null => {
+                return Err(invalid(
+                    "multidimensional arrays must have array expressions with matching dimensions",
+                ));
+            }
+            other => {
+                return Err(invalid(format!(
+                    "cannot mix array and scalar {:?} in ARRAY constructor",
+                    value_data_type(other)
+                )));
+            }
+        };
+        let d = sub.dims();
+        if let Some(ref expected) = sub_dims {
+            if *expected != d {
+                return Err(invalid(
+                    "multidimensional arrays must have array expressions with matching dimensions",
+                ));
+            }
+        } else {
+            sub_dims = Some(d);
+            sub_lbounds = Some(sub.lbounds());
+        }
+        let added = sub.byte_len();
+        est_bytes = est_bytes.saturating_add(added);
+        if est_bytes > MAX_SCALAR_STRING_BYTES {
+            return Err(invalid(format!(
+                "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+            )));
+        }
+        guard.grow(added)?;
+        for item in sub.iter() {
+            if item == Value::Null || target_dt.admits(&item) {
+                flat.push(item);
+            } else {
+                flat.push(rizzdb_core::CastRegistry::cast_scalar(item, target_dt)?);
+            }
+        }
+    }
+    let inner_dims = sub_dims.unwrap_or_default();
+    let inner_lbounds = sub_lbounds.unwrap_or_default();
+    if inner_dims.is_empty() {
+        return Ok(Value::Array(rizzdb_core::ArrayVal::empty(elem)));
+    }
+    let inner_card: usize = inner_dims.iter().product();
+    let outer_len = flat.len() / inner_card;
+    let mut dims = Vec::with_capacity(1 + inner_dims.len());
+    dims.push(outer_len);
+    dims.extend_from_slice(&inner_dims);
+    let mut lbounds = Vec::with_capacity(1 + inner_lbounds.len());
+    lbounds.push(1);
+    lbounds.extend_from_slice(&inner_lbounds);
+    let arr = rizzdb_core::ArrayVal::from_values(elem, &dims, &lbounds, &flat)?;
+    if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
+        return Err(invalid(format!(
+            "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+        )));
+    }
+    Ok(Value::Array(arr))
+}
+
+/// Builds a 1D [`Value::Array`] from a sequence of SQL values with cooperative cancellation and
+/// `QueryMemoryPool` + `MAX_SCALAR_STRING_BYTES` enforcement.
+pub fn format_pg_array_values(rc: &dyn Resources, values: &[Value]) -> Result<Value> {
+    let elem = infer_array_elem_type(values);
+    build_pg_array_values(rc, elem, values)
 }
 
 /// Performs `REPLACE(s, from, to)` while computing and charging the exact output size before
@@ -2276,6 +2517,41 @@ fn eval_pg_array_cmp(
 ) -> Result<Value> {
     if rhs == Value::Null {
         return Ok(Value::Null);
+    }
+    if let Value::Array(arr) = &rhs {
+        if arr.cardinality() == 0 {
+            return Ok(Value::Bool(is_all));
+        }
+        if lhs == Value::Null {
+            return Ok(Value::Null);
+        }
+        let mut saw_null = false;
+        for (idx, elem_val) in arr.iter().enumerate() {
+            if (idx & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
+            if elem_val == Value::Null {
+                saw_null = true;
+                continue;
+            }
+            match safe_sql_cmp(&lhs, &elem_val)? {
+                None => saw_null = true,
+                Some(ord) => {
+                    let holds = op.holds(ord);
+                    if !is_all && holds {
+                        return Ok(Value::Bool(true));
+                    }
+                    if is_all && !holds {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+            }
+        }
+        return if saw_null {
+            Ok(Value::Null)
+        } else {
+            Ok(Value::Bool(is_all))
+        };
     }
     let rhs_str = match &rhs {
         Value::Text(s) => s.as_ref(),

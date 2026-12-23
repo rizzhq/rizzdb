@@ -132,6 +132,83 @@ pub enum ArrayElemType {
 }
 
 impl ArrayElemType {
+    /// Binary `ArrayVal` element tag for `Bool` (`ADR-0104`).
+    pub const TAG_BOOL: u8 = 1;
+    /// Binary `ArrayVal` element tag for `Int16`.
+    pub const TAG_INT16: u8 = 2;
+    /// Binary `ArrayVal` element tag for `Int32`.
+    pub const TAG_INT32: u8 = 3;
+    /// Binary `ArrayVal` element tag for `Int64`.
+    pub const TAG_INT64: u8 = 4;
+    /// Binary `ArrayVal` element tag for `Float32`.
+    pub const TAG_FLOAT32: u8 = 5;
+    /// Binary `ArrayVal` element tag for `Float64`.
+    pub const TAG_FLOAT64: u8 = 6;
+    /// Binary `ArrayVal` element tag for `Text`.
+    pub const TAG_TEXT: u8 = 7;
+    /// Binary `ArrayVal` element tag for `Json`.
+    pub const TAG_JSON: u8 = 8;
+    /// Binary `ArrayVal` element tag for `Decimal`.
+    pub const TAG_DECIMAL: u8 = 9;
+    /// Binary `ArrayVal` element tag for `Date`.
+    pub const TAG_DATE: u8 = 10;
+    /// Binary `ArrayVal` element tag for `Timestamp`.
+    pub const TAG_TIMESTAMP: u8 = 11;
+    /// Binary `ArrayVal` element tag for `Timestamptz`.
+    pub const TAG_TIMESTAMPTZ: u8 = 12;
+    /// Binary `ArrayVal` element tag for `Bytes`.
+    pub const TAG_BYTES: u8 = 13;
+    /// Binary `ArrayVal` element tag for `Uuid`.
+    pub const TAG_UUID: u8 = 14;
+
+    /// Returns the compact 1-byte element tag stored in [`crate::ArrayVal`] headers (`ADR-0104`).
+    #[inline]
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Bool => Self::TAG_BOOL,
+            Self::Int16 => Self::TAG_INT16,
+            Self::Int32 => Self::TAG_INT32,
+            Self::Int64 => Self::TAG_INT64,
+            Self::Float32 => Self::TAG_FLOAT32,
+            Self::Float64 => Self::TAG_FLOAT64,
+            Self::Text => Self::TAG_TEXT,
+            Self::Json => Self::TAG_JSON,
+            Self::Decimal { .. } => Self::TAG_DECIMAL,
+            Self::Date => Self::TAG_DATE,
+            Self::Timestamp => Self::TAG_TIMESTAMP,
+            Self::Timestamptz => Self::TAG_TIMESTAMPTZ,
+            Self::Bytes => Self::TAG_BYTES,
+            Self::Uuid => Self::TAG_UUID,
+        }
+    }
+
+    /// Decodes a 1-byte element tag from [`crate::ArrayVal`] headers (`ADR-0104`).
+    #[inline]
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            Self::TAG_BOOL => Self::Bool,
+            Self::TAG_INT16 => Self::Int16,
+            Self::TAG_INT32 => Self::Int32,
+            Self::TAG_INT64 => Self::Int64,
+            Self::TAG_FLOAT32 => Self::Float32,
+            Self::TAG_FLOAT64 => Self::Float64,
+            Self::TAG_TEXT => Self::Text,
+            Self::TAG_JSON => Self::Json,
+            Self::TAG_DECIMAL => Self::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            Self::TAG_DATE => Self::Date,
+            Self::TAG_TIMESTAMP => Self::Timestamp,
+            Self::TAG_TIMESTAMPTZ => Self::Timestamptz,
+            Self::TAG_BYTES => Self::Bytes,
+            Self::TAG_UUID => Self::Uuid,
+            _ => return None,
+        })
+    }
+
     /// Converts a scalar [`DataType`] to an [`ArrayElemType`], or `None` if already an array.
     #[inline]
     pub const fn from_data_type(dt: DataType) -> Option<Self> {
@@ -184,9 +261,9 @@ pub enum PhysicalType {
     I16,
     /// `i32`: `Int32`.
     I32,
-    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp` (microseconds).
+    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz` (microseconds).
     I64,
-    /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units).
+    /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units), `Uuid`.
     I128,
     /// Canonical `f32`.
     F32,
@@ -200,6 +277,8 @@ pub enum PhysicalType {
     Json,
     /// Raw binary bytes.
     Bytes,
+    /// Compact binary PostgreSQL array (`ADR-0104`).
+    Array,
 }
 
 /// A data type without its parameters ([`Value::kind`], [`DataType::kind`]).
@@ -227,6 +306,8 @@ pub enum TypeKind {
     Date,
     /// [`DataType::Timestamp`].
     Timestamp,
+    /// [`DataType::Timestamptz`].
+    Timestamptz,
     /// [`DataType::Bytes`].
     Bytes,
     /// [`DataType::Uuid`].
@@ -260,6 +341,8 @@ pub enum Physical<'a> {
     Json(&'a Json),
     /// Raw binary bytes.
     Bytes(&'a [u8]),
+    /// Compact binary array (`ADR-0104`).
+    Array(&'a crate::array_val::ArrayVal),
 }
 
 /// An exact decimal value: `units × 10^-scale`, at most 38 digits (ADR-0026).
@@ -2247,7 +2330,8 @@ impl DataType {
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
-            DataType::Text | DataType::Array(_) => PhysicalType::Text,
+            DataType::Text => PhysicalType::Text,
+            DataType::Array(_) => PhysicalType::Array,
             DataType::Json => PhysicalType::Json,
             DataType::Bytes => PhysicalType::Bytes,
         }
@@ -2309,7 +2393,8 @@ impl DataType {
             DataType::Json => TypeKind::Json,
             DataType::Decimal { .. } => TypeKind::Decimal,
             DataType::Date => TypeKind::Date,
-            DataType::Timestamp | DataType::Timestamptz => TypeKind::Timestamp,
+            DataType::Timestamp => TypeKind::Timestamp,
+            DataType::Timestamptz => TypeKind::Timestamptz,
             DataType::Bytes => TypeKind::Bytes,
         }
     }
@@ -2399,11 +2484,10 @@ impl DataType {
             | (DataType::Uuid, Value::Uuid(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Date, Value::Date(_))
-            | (DataType::Timestamp | DataType::Timestamptz, Value::Timestamp(_))
+            | (DataType::Timestamp, Value::Timestamp(_))
+            | (DataType::Timestamptz, Value::Timestamptz(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
-            (DataType::Array(elem), Value::Text(raw)) => {
-                crate::array::validate_pg_array(raw, elem.to_data_type())
-            }
+            (DataType::Array(elem), Value::Array(arr)) => arr.matches_elem_type(elem),
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
                 max_units(precision, scale).is_some_and(|m| {
                     d.scale == scale && d.units().unsigned_abs() <= m.unsigned_abs()
@@ -2446,16 +2530,21 @@ impl DataType {
         )
     }
 
-    /// Whether the type can be a column of an ordered index (ADR-0029 decision 2): the key
-    /// types and `Float32` / `Float64`.
+    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`): the key
+    /// types, `Float32`/`Float64`, and `Array(T)` where `T != Json`.
     pub fn is_ordered_index_type(self) -> bool {
-        self.is_key_type() || matches!(self, DataType::Float32 | DataType::Float64)
+        self.is_key_type()
+            || matches!(self, DataType::Float32 | DataType::Float64)
+            || matches!(self, DataType::Array(elem) if !matches!(elem, ArrayElemType::Json))
     }
 
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
-    /// every type but `Json` and `Bytes`.
+    /// every type except `Json`, `Bytes`, and `Array(Json)` (`ADR-0104`).
     pub fn is_orderable(self) -> bool {
-        !matches!(self, DataType::Json | DataType::Bytes)
+        !matches!(
+            self,
+            DataType::Json | DataType::Bytes | DataType::Array(ArrayElemType::Json)
+        )
     }
 
     /// Whether values of `a` and `b` may be compared when a query is built: same kind and,
@@ -2749,8 +2838,10 @@ impl DataType {
             },
             Value::Date(_) => DataType::Date,
             Value::Timestamp(_) => DataType::Timestamp,
+            Value::Timestamptz(_) => DataType::Timestamptz,
             Value::Bytes(_) => DataType::Bytes,
             Value::Uuid(_) => DataType::Uuid,
+            Value::Array(a) => DataType::Array(a.elem_type()),
         })
     }
 
@@ -2985,7 +3076,7 @@ impl DataType {
             }
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
-            DataType::Timestamptz => Value::Timestamp(TimestampMicros::parse_pg_tz(text)?),
+            DataType::Timestamptz => Value::Timestamptz(TimestampMicros::parse_pg_tz(text)?),
             DataType::Uuid => Value::Uuid(parse_uuid_bytes(text)?),
             DataType::Bytes => {
                 let hex = text
@@ -3004,8 +3095,7 @@ impl DataType {
                 Value::bytes(out)
             }
             DataType::Array(elem) => {
-                let canonical = crate::array::canonicalize_pg_array(text, elem.to_data_type())?;
-                Value::text(&canonical)
+                Value::Array(crate::array_val::ArrayVal::parse_pg_text(elem, text)?)
             }
         })
     }
@@ -3616,6 +3706,12 @@ impl DataType {
         if oid == 17 {
             return Some(Self::parse_pg_bytea(text));
         }
+        if oid == 22 {
+            return Some(crate::array::parse_pg_int2vector(text).map(Value::Array));
+        }
+        if oid == 30 {
+            return Some(crate::array::parse_pg_oidvector(text).map(Value::Array));
+        }
         Self::from_pg_oid(oid).map(|dt| dt.parse_value(text))
     }
 
@@ -3673,9 +3769,14 @@ impl DataType {
         if *val == Value::Null {
             return Ok(false);
         }
-        if let (Self::Array(elem), Value::Text(raw)) = (self, val) {
+        if let Self::Array(elem) = self {
+            let Value::Array(arr) = val else {
+                return Err(invalid_value(format!(
+                    "expected binary ArrayVal for {self:?}, found {val:?}"
+                )));
+            };
             let start = out.len();
-            if let Err(e) = crate::array::encode_pg_binary_array(raw, elem.to_data_type(), out) {
+            if let Err(e) = arr.encode_pg_binary(elem.to_data_type(), out) {
                 out.truncate(start);
                 return Err(e);
             }
@@ -3692,8 +3793,8 @@ impl DataType {
 
         if let Some(Self::Array(elem)) = Self::from_pg_oid(oid) {
             return Some(
-                crate::array::decode_pg_binary_array(bytes, Some(elem.to_data_type()))
-                    .map(|s| Value::text(&s)),
+                crate::array::decode_pg_binary_array_val(bytes, Some(elem.to_data_type()))
+                    .map(Value::Array),
             );
         }
 
@@ -3741,11 +3842,19 @@ impl DataType {
                 .and_then(|arr: [u8; 4]| {
                     Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
                 }),
-            1114 | 1184 => bytes
+            1114 => bytes
                 .try_into()
                 .map_err(|_| invalid_value("binary TIMESTAMP expects 8 bytes"))
                 .and_then(|arr: [u8; 8]| {
                     Value::timestamp_micros(
+                        i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
+                    )
+                }),
+            1184 => bytes
+                .try_into()
+                .map_err(|_| invalid_value("binary TIMESTAMPTZ expects 8 bytes"))
+                .and_then(|arr: [u8; 8]| {
+                    Value::timestamptz_micros(
                         i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                     )
                 }),
@@ -3806,9 +3915,15 @@ impl DataType {
                 let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
                 Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
             }
-            Self::Timestamp | Self::Timestamptz if bytes.len() == 8 => {
+            Self::Timestamp if bytes.len() == 8 => {
                 let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
                 Value::timestamp_micros(
+                    i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
+                )
+            }
+            Self::Timestamptz if bytes.len() == 8 => {
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Value::timestamptz_micros(
                     i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                 )
             }
@@ -3822,8 +3937,8 @@ impl DataType {
             }
             Self::Text => decode_utf8_no_nul(bytes, "binary text").map(Value::text),
             Self::Array(elem) => {
-                let s = crate::array::decode_pg_binary_array(bytes, Some(elem.to_data_type()))?;
-                Ok(Value::text(&s))
+                crate::array::decode_pg_binary_array_val(bytes, Some(elem.to_data_type()))
+                    .map(Value::Array)
             }
             other => Err(invalid_value(format!(
                 "unsupported binary parameter length {} for {other:?}",
@@ -3935,9 +4050,10 @@ impl DataType {
             DataType::Json => Value::Json(Json::parse("null").expect("valid json")),
             DataType::Decimal { scale, .. } => Value::Decimal(Decimal::from_raw(scale, 0)),
             DataType::Date => Value::Date(Date(0)),
-            DataType::Timestamp | DataType::Timestamptz => Value::Timestamp(TimestampMicros(0)),
+            DataType::Timestamp => Value::Timestamp(TimestampMicros(0)),
+            DataType::Timestamptz => Value::Timestamptz(TimestampMicros(0)),
             DataType::Uuid => Value::Uuid([0u8; 16]),
-            DataType::Array(_) => Value::text("{}"),
+            DataType::Array(elem) => Value::Array(crate::array_val::ArrayVal::empty(elem)),
         }
     }
 
@@ -4220,7 +4336,7 @@ impl DataType {
                 }
             }
             DataType::Date => match val {
-                Value::Timestamp(ts) => {
+                Value::Timestamp(ts) | Value::Timestamptz(ts) => {
                     let days = i128::from(ts.micros().div_euclid(MICROS_PER_DAY));
                     let rem = ts.micros().rem_euclid(MICROS_PER_DAY);
                     let make =
@@ -4235,8 +4351,14 @@ impl DataType {
                 }
                 _ => TargetCmp::Unusable,
             },
-            DataType::Timestamp | DataType::Timestamptz => match val {
+            DataType::Timestamp => match val {
                 Value::Date(d) => TargetCmp::Exact(Value::Timestamp(d.to_timestamp_micros())),
+                Value::Timestamptz(t) => TargetCmp::Exact(Value::Timestamp(*t)),
+                _ => TargetCmp::Unusable,
+            },
+            DataType::Timestamptz => match val {
+                Value::Date(d) => TargetCmp::Exact(Value::Timestamptz(d.to_timestamp_micros())),
+                Value::Timestamp(t) => TargetCmp::Exact(Value::Timestamptz(*t)),
                 _ => TargetCmp::Unusable,
             },
             _ => TargetCmp::Unusable,
@@ -4316,7 +4438,7 @@ impl Value {
     pub fn temporal_micros_i128(&self) -> Option<i128> {
         match self {
             Value::Date(d) => Some(i128::from(d.days()).saturating_mul(i128::from(MICROS_PER_DAY))),
-            Value::Timestamp(t) => Some(i128::from(t.micros())),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(i128::from(t.micros())),
             _ => None,
         }
     }
@@ -4325,7 +4447,7 @@ impl Value {
     #[inline]
     pub fn format_pg_tz_str(&self) -> Option<String> {
         match self {
-            Value::Timestamp(t) => Some(t.format_pg_tz()),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(t.format_pg_tz()),
             _ => None,
         }
     }
@@ -4360,8 +4482,10 @@ impl Value {
             Value::Decimal(d) => Some(d.to_string()),
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.format_pg()),
+            Value::Timestamptz(t) => Some(t.format_pg_tz()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
             Value::Uuid(b) => Some(format_uuid_bytes(b)),
+            Value::Array(a) => Some(a.format_pg_text()),
         }
     }
 
@@ -4406,8 +4530,10 @@ impl Value {
             Value::Decimal(d) => d.to_string(),
             Value::Date(d) => format!("'{d}'"),
             Value::Timestamp(t) => format!("'{t}'"),
+            Value::Timestamptz(t) => format!("'{}'", t.format_pg_tz()),
             Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("'{}'::uuid", format_uuid_bytes(b)),
+            Value::Array(a) => format!("'{}'", a.format_pg_text().replace('\'', "''")),
         }
     }
 
@@ -4434,7 +4560,7 @@ impl Value {
                     .to_be_bytes()
                     .to_vec(),
             ),
-            Value::Timestamp(t) => Some(
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(
                 t.micros()
                     .saturating_sub(PG_EPOCH_MICROS_OFFSET)
                     .to_be_bytes()
@@ -4443,6 +4569,12 @@ impl Value {
             Value::Decimal(d) => {
                 let mut buf = Vec::with_capacity(28);
                 d.write_pg_binary(&mut buf);
+                Some(buf)
+            }
+            Value::Array(a) => {
+                let mut buf = Vec::new();
+                a.encode_pg_binary(a.elem_type().to_data_type(), &mut buf)
+                    .ok()?;
                 Some(buf)
             }
         }
@@ -4481,6 +4613,9 @@ impl Value {
             Value::Timestamp(t) => {
                 out.extend_from_slice(t.format_pg().as_bytes());
             }
+            Value::Timestamptz(t) => {
+                out.extend_from_slice(t.format_pg_tz().as_bytes());
+            }
             Value::Bytes(b) => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 out.extend_from_slice(b"\\x");
@@ -4492,6 +4627,9 @@ impl Value {
             }
             Value::Uuid(b) => {
                 out.extend_from_slice(format_uuid_bytes(b).as_bytes());
+            }
+            Value::Array(a) => {
+                out.extend_from_slice(a.format_pg_text().as_bytes());
             }
         }
         true
@@ -4517,12 +4655,21 @@ impl Value {
             Value::Date(d) => {
                 out.extend_from_slice(&d.days().saturating_sub(PG_EPOCH_DAYS_OFFSET).to_be_bytes())
             }
-            Value::Timestamp(t) => out.extend_from_slice(
+            Value::Timestamp(t) | Value::Timestamptz(t) => out.extend_from_slice(
                 &t.micros()
                     .saturating_sub(PG_EPOCH_MICROS_OFFSET)
                     .to_be_bytes(),
             ),
             Value::Decimal(d) => d.write_pg_binary(out),
+            Value::Array(a) => {
+                let start = out.len();
+                if a.encode_pg_binary(a.elem_type().to_data_type(), out)
+                    .is_err()
+                {
+                    out.truncate(start);
+                    return false;
+                }
+            }
         }
         true
     }
@@ -4550,9 +4697,10 @@ impl Value {
                 }
             }
             Value::Date(d) => Physical::I64(i64::from(d.0)),
-            Value::Timestamp(t) => Physical::I64(t.0),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Physical::I64(t.0),
             Value::Bytes(b) => Physical::Bytes(b),
             Value::Uuid(b) => Physical::I128(uuid_to_i128(*b)),
+            Value::Array(a) => Physical::Array(a),
         }
     }
 
@@ -4603,17 +4751,25 @@ impl Value {
                 #[allow(clippy::cast_possible_truncation)]
                 Value::Date(Date(days as i32))
             }
-            (DataType::Timestamp | DataType::Timestamptz, Physical::I64(us)) => {
+            (DataType::Timestamp, Physical::I64(us)) => {
                 debug_assert!(
                     TimestampMicros::from_micros(us).is_ok(),
                     "timestamp in range"
                 );
                 Value::Timestamp(TimestampMicros(us))
             }
+            (DataType::Timestamptz, Physical::I64(us)) => {
+                debug_assert!(
+                    TimestampMicros::from_micros(us).is_ok(),
+                    "timestamptz in range"
+                );
+                Value::Timestamptz(TimestampMicros(us))
+            }
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
-            (DataType::Text | DataType::Array(_), Physical::Text(s)) => Value::text(s),
+            (DataType::Text, Physical::Text(s)) => Value::text(s),
+            (DataType::Array(_), Physical::Array(a)) => Value::Array(a.clone()),
             (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
             (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
             (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
@@ -4641,8 +4797,11 @@ impl Value {
             (DataType::Date, Physical::I64(days)) => {
                 Value::Date(Date::from_days(i32::try_from(days).ok()?).ok()?)
             }
-            (DataType::Timestamp | DataType::Timestamptz, Physical::I64(us)) => {
+            (DataType::Timestamp, Physical::I64(us)) => {
                 Value::Timestamp(TimestampMicros::from_micros(us).ok()?)
+            }
+            (DataType::Timestamptz, Physical::I64(us)) => {
+                Value::Timestamptz(TimestampMicros::from_micros(us).ok()?)
             }
             (DataType::Int16, Physical::I16(_))
             | (DataType::Int32, Physical::I32(_))
@@ -4650,7 +4809,8 @@ impl Value {
             | (DataType::Float32, Physical::F32(_))
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
-            | (DataType::Text | DataType::Array(_), Physical::Text(_))
+            | (DataType::Text, Physical::Text(_))
+            | (DataType::Array(_), Physical::Array(_))
             | (DataType::Uuid, Physical::I128(_))
             | (DataType::Json, Physical::Json(_))
             | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
@@ -4661,7 +4821,8 @@ impl Value {
 
     /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
     /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
-    /// `timestamp'2024-10-04T12:00:00'`, `bytes'\x...'`, `uuid'...'`.
+    /// `timestamp'2024-10-04T12:00:00'`, `timestamptz'2024-10-04 12:00:00+00'`, `bytes'\x...'`,
+    /// `uuid'...'`, `array'{...}'`.
     pub fn literal_text(&self) -> String {
         match self {
             Value::Null => "NULL".to_owned(),
@@ -4676,8 +4837,10 @@ impl Value {
             Value::Decimal(d) => format!("decimal'{d}'"),
             Value::Date(d) => format!("date'{d}'"),
             Value::Timestamp(t) => format!("timestamp'{t}'"),
+            Value::Timestamptz(t) => format!("timestamptz'{}'", t.format_pg_tz()),
             Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("uuid'{}'", format_uuid_bytes(b)),
+            Value::Array(a) => format!("array'{}'", a.format_pg_text()),
         }
     }
 
@@ -4757,13 +4920,19 @@ impl Value {
             return Ok(Some(F64::new(f).cmp(&F64::new(canonical_dec_to_f64(*d)))));
         }
         match (self, other) {
-            (Value::Date(d), Value::Timestamp(t)) => {
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t)) => {
                 let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
                 return Ok(Some(dt.cmp(t)));
             }
-            (Value::Timestamp(t), Value::Date(d)) => {
+            (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
                 let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
                 return Ok(Some(t.cmp(&dt)));
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => {
+                return Ok(Some(a.cmp(b)));
             }
             _ => {}
         }
@@ -4812,8 +4981,16 @@ impl Value {
         }
         match (self, other) {
             (Value::Decimal(dx), Value::Decimal(dy)) => dx.cmp_mixed(*dy),
-            (Value::Date(d), Value::Timestamp(t)) => d.to_timestamp_micros().cmp(t),
-            (Value::Timestamp(t), Value::Date(d)) => t.cmp(&d.to_timestamp_micros()),
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t)) => {
+                d.to_timestamp_micros().cmp(t)
+            }
+            (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
+                t.cmp(&d.to_timestamp_micros())
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => a.cmp(b),
             _ => self.cmp(other),
         }
     }
@@ -4853,9 +5030,14 @@ impl Value {
         }
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
-            (Value::Date(d), Value::Timestamp(t)) | (Value::Timestamp(t), Value::Date(d)) => {
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t))
+            | (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
                 d.to_timestamp_micros() == *t
             }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => a == b,
             _ => self == other,
         }
     }
@@ -4894,7 +5076,7 @@ impl Value {
                 0xDF_u8.hash(state);
                 d.to_timestamp_micros().hash(state);
             }
-            Value::Timestamp(t) => {
+            Value::Timestamp(t) | Value::Timestamptz(t) => {
                 0xDF_u8.hash(state);
                 t.hash(state);
             }
@@ -4978,9 +5160,12 @@ impl Value {
                 }
             }
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
-            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
-                Ok(Value::Timestamp(d.to_timestamp_micros()))
+            (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
+            (Value::Date(d), DataType::Timestamptz) => {
+                Ok(Value::Timestamptz(d.to_timestamp_micros()))
             }
+            (Value::Timestamp(t), DataType::Timestamptz) => Ok(Value::Timestamptz(t)),
+            (Value::Timestamptz(t), DataType::Timestamp) => Ok(Value::Timestamp(t)),
             (other, target) => Err(invalid_value(format!(
                 "cannot coerce {other:?} to {target:?}"
             ))),
@@ -5096,16 +5281,36 @@ impl Value {
             return Ok(self);
         }
         if let (Value::Text(raw), DataType::Array(elem)) = (&self, target) {
-            let canonical = crate::array::canonicalize_pg_array(raw, elem.to_data_type())?;
-            return Ok(Value::text(&canonical));
+            return Ok(Value::Array(crate::array_val::ArrayVal::parse_pg_text(
+                elem, raw,
+            )?));
+        }
+        if let (Value::Array(arr), DataType::Array(elem)) = (&self, target) {
+            let elem_dt = elem.to_data_type();
+            if arr.matches_elem_type(elem) && !matches!(elem, ArrayElemType::Decimal { .. }) {
+                return Ok(self);
+            }
+            let mut coerced = Vec::with_capacity(arr.cardinality());
+            for v in arr.iter() {
+                coerced.push(v.coerce_for_assignment(elem_dt)?);
+            }
+            return Ok(Value::Array(crate::array_val::ArrayVal::from_values(
+                elem,
+                &arr.dims(),
+                &arr.lbounds(),
+                &coerced,
+            )?));
         }
         if target.admits(&self) {
             return Ok(self);
         }
         match (self, target) {
-            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
-                Ok(Value::Timestamp(d.to_timestamp_micros()))
+            (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
+            (Value::Date(d), DataType::Timestamptz) => {
+                Ok(Value::Timestamptz(d.to_timestamp_micros()))
             }
+            (Value::Timestamp(t), DataType::Timestamptz) => Ok(Value::Timestamptz(t)),
+            (Value::Timestamptz(t), DataType::Timestamp) => Ok(Value::Timestamp(t)),
             (other, _) => other.coerce_numeric_literal(target),
         }
     }
@@ -5164,9 +5369,14 @@ impl Value {
                 .and_then(|r| i64::try_from(r.units()).ok())
                 .map(Value::Int64),
             (Value::Decimal(d), DataType::Float64) => Some(Value::float(d.to_f64())),
-            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
+            (Value::Date(d), DataType::Timestamp) => {
                 Some(Value::Timestamp(d.to_timestamp_micros()))
             }
+            (Value::Date(d), DataType::Timestamptz) => {
+                Some(Value::Timestamptz(d.to_timestamp_micros()))
+            }
+            (Value::Timestamp(t), DataType::Timestamptz) => Some(Value::Timestamptz(*t)),
+            (Value::Timestamptz(t), DataType::Timestamp) => Some(Value::Timestamp(*t)),
             (Value::Float32(f), DataType::Float64) => Some(Value::float(f64::from(f.get()))),
             (Value::Float64(f), DataType::Float32) => {
                 let x = f.get();
@@ -5472,10 +5682,14 @@ impl Value {
     /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp` and `Date` values, returning
     /// `Timestamp` (`Value::Null` propagates; ADR-0026).
     pub fn eval_date_trunc(&self, field: &str) -> Result<Value> {
-        let ts = match self {
+        let (ts, is_tz) = match self {
             Value::Null => return Ok(Value::Null),
-            Value::Timestamp(t) => *t,
-            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+            Value::Timestamp(t) => (*t, false),
+            Value::Timestamptz(t) => (*t, true),
+            Value::Date(d) => (
+                TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+                false,
+            ),
             other => {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -5485,15 +5699,21 @@ impl Value {
                 });
             }
         };
-        ts.date_trunc(field).map(Value::Timestamp)
+        ts.date_trunc(field).map(|t| {
+            if is_tz {
+                Value::Timestamptz(t)
+            } else {
+                Value::Timestamp(t)
+            }
+        })
     }
 
-    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp` and
-    /// `Date` values, returning `Float64` (`Value::Null` propagates; ADR-0026).
+    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp`,
+    /// `Timestamptz`, and `Date` values, returning `Float64` (`Value::Null` propagates; ADR-0026).
     pub fn eval_extract(&self, field: &str) -> Result<Value> {
         let ts = match self {
             Value::Null => return Ok(Value::Null),
-            Value::Timestamp(t) => *t,
+            Value::Timestamp(t) | Value::Timestamptz(t) => *t,
             Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
             other => {
                 return Err(Error::InvalidQuery {
@@ -5507,10 +5727,10 @@ impl Value {
         ts.extract_field(field).map(Value::float)
     }
 
-    /// Builds a UTC `Timestamp` value from microseconds since Unix epoch (`CURRENT_TIMESTAMP` /
+    /// Builds a UTC `Timestamptz` value from microseconds since Unix epoch (`CURRENT_TIMESTAMP` /
     /// `NOW()`).
     pub fn from_utc_micros(micros: i64) -> Result<Value> {
-        TimestampMicros::from_micros(micros).map(Value::Timestamp)
+        TimestampMicros::from_micros(micros).map(Value::Timestamptz)
     }
 
     /// Builds a UTC `Date` value from microseconds since Unix epoch (`CURRENT_DATE`).
@@ -5636,11 +5856,17 @@ impl Value {
                 let text = f.get().to_string();
                 Some(Decimal::parse_rounded(&text, precision, scale).map(Value::Decimal))
             }
-            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => Some(
+            (Value::Date(d), DataType::Timestamp) => Some(
                 TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
                     .map(Value::Timestamp),
             ),
-            (Value::Timestamp(t), DataType::Date) => {
+            (Value::Date(d), DataType::Timestamptz) => Some(
+                TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
+                    .map(Value::Timestamptz),
+            ),
+            (Value::Timestamp(t), DataType::Timestamptz) => Some(Ok(Value::Timestamptz(*t))),
+            (Value::Timestamptz(t), DataType::Timestamp) => Some(Ok(Value::Timestamp(*t))),
+            (Value::Timestamp(t) | Value::Timestamptz(t), DataType::Date) => {
                 let days = t.micros().div_euclid(MICROS_PER_DAY);
                 Some(
                     i32::try_from(days)
@@ -5817,6 +6043,11 @@ impl Value {
     /// `InvalidValue` out of range.
     pub fn timestamp_micros(us: i64) -> Result<Value> {
         TimestampMicros::from_micros(us).map(Value::Timestamp)
+    }
+
+    /// Creates a `TIMESTAMPTZ` value from UTC microseconds since epoch (`ADR-0104`).
+    pub fn timestamptz_micros(us: i64) -> Result<Value> {
+        TimestampMicros::from_micros(us).map(Value::Timestamptz)
     }
 }
 

@@ -234,6 +234,7 @@ impl<'a> Lint<'a> {
         let skip = [
             self.root.join("crates/rizzdb-core/src/types.rs"),
             self.root.join("crates/rizzdb-core/src/value.rs"),
+            self.root.join("crates/rizzdb-core/src/array_val.rs"),
             codec.clone(),
         ];
         let bench = self.root.join("crates/rizzdb-bench");

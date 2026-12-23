@@ -27,6 +27,8 @@ pub enum BlobKind {
     Json = 2,
     /// Raw bytes (`Value::Bytes`).
     Bytes = 3,
+    /// Compact binary array (`Value::Array`; `ADR-0104`).
+    Array = 4,
 }
 
 impl BlobKind {
@@ -43,27 +45,31 @@ impl BlobKind {
             1 => Some(Self::Text),
             2 => Some(Self::Json),
             3 => Some(Self::Bytes),
+            4 => Some(Self::Array),
             _ => None,
         }
     }
 
-    /// Value tag byte used in row/WAL encoding (`codec.rs`: `11` Text, `12` Json, `13` Bytes).
+    /// Value tag byte used in row/WAL encoding (`codec.rs`: `11` Text, `12` Json, `13` Bytes,
+    /// `20` Array).
     #[must_use]
     pub const fn codec_tag(self) -> u8 {
         match self {
             Self::Text => 11,
             Self::Json => 12,
             Self::Bytes => 13,
+            Self::Array => 20,
         }
     }
 
-    /// Decodes a `codec.rs` value tag byte (`11..=13`).
+    /// Decodes a `codec.rs` value tag byte (`11..=13`, `20`).
     #[must_use]
     pub const fn from_codec_tag(tag: u8) -> Option<Self> {
         match tag {
             11 => Some(Self::Text),
             12 => Some(Self::Json),
             13 => Some(Self::Bytes),
+            20 => Some(Self::Array),
             _ => None,
         }
     }
@@ -73,9 +79,10 @@ impl BlobKind {
     pub const fn matches_data_type(self, dt: DataType) -> bool {
         matches!(
             (self, dt),
-            (Self::Text, DataType::Text | DataType::Array(_))
+            (Self::Text, DataType::Text)
                 | (Self::Json, DataType::Json)
                 | (Self::Bytes, DataType::Bytes)
+                | (Self::Array, DataType::Array(_))
         )
     }
 
@@ -83,9 +90,10 @@ impl BlobKind {
     #[must_use]
     pub const fn for_data_type(dt: DataType) -> Option<Self> {
         match dt {
-            DataType::Text | DataType::Array(_) => Some(Self::Text),
+            DataType::Text => Some(Self::Text),
             DataType::Json => Some(Self::Json),
             DataType::Bytes => Some(Self::Bytes),
+            DataType::Array(_) => Some(Self::Array),
             _ => None,
         }
     }
@@ -98,6 +106,7 @@ impl BlobKind {
             Value::Text(s) => Some((Self::Text, s.as_bytes())),
             Value::Json(j) => Some((Self::Json, j.as_str().as_bytes())),
             Value::Bytes(b) => Some((Self::Bytes, b.as_ref())),
+            Value::Array(a) => Some((Self::Array, a.as_bytes())),
             _ => None,
         }
     }

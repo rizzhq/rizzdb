@@ -334,6 +334,12 @@ fn appended_bytes(columns: &[Column], from: usize) -> usize {
                 .map(|j| j.as_str().len())
                 .sum(),
             ColumnVec::Bytes(v) => v.get(from..).unwrap_or(&[]).iter().map(|b| b.len()).sum(),
+            ColumnVec::Array(v) => v
+                .get(from..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| a.byte_len())
+                .sum(),
             _ => 0,
         };
         bytes = bytes.saturating_add(heap);
@@ -348,6 +354,7 @@ fn value_heap_bytes(v: &Value) -> usize {
         Value::Text(s) => s.len(),
         Value::Json(j) => j.as_str().len(),
         Value::Bytes(b) => b.len(),
+        Value::Array(a) => a.byte_len(),
         _ => 0,
     }
 }
