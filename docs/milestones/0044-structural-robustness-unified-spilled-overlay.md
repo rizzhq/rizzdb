@@ -164,3 +164,21 @@ are closed and pushed to `main` (`275bba2`..`7973d82`), accompanied by `ADR-0102
    `ISS-kcbg`, `b4dfaab`), culminating in a clean final verdict of **0 remaining P0/P1 defects**
    across all 6 areas.
 
+## Retrospective
+
+- **What worked well:** Grounding each structural fix in the reference architectures (`refs/pebble`,
+  `refs/foundationdb`, `refs/cockroach`, `refs/postgres`, `refs/duckdb`) paid off immediately —
+  sealing spilled writes behind `WriteOverlay` (`ADR-0102`) and scoping SQL caches to `Engine`
+  (`ADR-0103`) closed whole defect classes structurally instead of patching individual callers.
+  Running a true blind post-fix re-audit before sign-off proved its worth twice over, catching a
+  real P0 binary-array recursion vector plus 5 subtle P1 edge cases (`ISS-mh4r`, `ISS-kcbg`), and
+  gating closeout on 16/16 `nightly.yml` green surfaced two pre-existing bugs (`ISS-t4he` online
+  `verify` WAL cutoff and `ISS-7rsz` `wait_index_ready` `visible_ts` visibility race).
+- **What caused friction:** Duplicated `search_path` lookup loops across `pg_catalog.rs`,
+  `bound.rs`, `ddl.rs`, and `copy.rs` caused shadowing fixes to miss DML/DDL/`COPY` on the first
+  pass; nightly-only regimes (`lsm-tiny` sim and TSAN) and the hosted 600s command cap added
+  closeout round-trips; and testing-only `agreement::described_if_rows` initially dropped
+  `Statement` context. All 5 friction items are recorded in `docs/suggestions.md` for triage
+  alongside milestone sign-off.
+
+
