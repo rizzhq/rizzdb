@@ -1109,11 +1109,29 @@ impl<'a> SortedAggIter<'a> {
                     if *val == Value::Null && !keep_null {
                         continue;
                     }
+                    let sort_val = if matches!(plan_agg, PlanAgg::StringAgg { .. }) {
+                        match val {
+                            Value::Text(_) => val.clone(),
+                            other => {
+                                let text = other.format_text().ok_or_else(|| {
+                                    rizzdb_core::Error::InvalidQuery {
+                                        message: format!(
+                                            "STRING_AGG cannot convert {:?} to Text",
+                                            DataType::of_literal(other)
+                                        ),
+                                    }
+                                })?;
+                                Value::text(&text)
+                            }
+                        }
+                    } else {
+                        val.clone()
+                    };
                     let mut drow = Vec::with_capacity(
                         agg.groups + 1 + usize::from(ap.delim.is_some()) + ap.order.len(),
                     );
                     drow.extend_from_slice(&row[..agg.groups]);
-                    drow.push(val.clone());
+                    drow.push(sort_val);
                     if let Some(dp) = ap.delim {
                         drow.push(row[dp].clone());
                     }

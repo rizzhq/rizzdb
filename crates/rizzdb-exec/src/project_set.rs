@@ -5,11 +5,10 @@ use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
-    BoundOrderTarget, BoundProjection, BoundSelect, ColumnBinding, ExprType, ScopeId, SlotId,
-    TypedExpr, contains_srf, is_srf_func,
+    BoundOrderTarget, BoundSelect, ColumnBinding, ScopeId, SlotId, TypedExpr, contains_srf,
+    is_srf_func,
 };
 
-use crate::aggregate;
 use crate::expr::{self, Env};
 use crate::select::{self, SelectPlan, Source, covered};
 use crate::storage::Storage;
@@ -46,100 +45,7 @@ pub(crate) fn has_srfs(s: &BoundSelect) -> bool {
 /// Plans a `SELECT` containing one or more target-list set-returning functions (optionally on
 /// top of aggregation).
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
-    let (base_plan, base_types, mut outputs) = if aggregate::aggregates(s) {
-        let (agg, outputs, having) = aggregate::plan(s)?;
-        let base_types = agg.types().to_vec();
-        let base_cols: Vec<(String, DataType)> = base_types
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (format!("#b{i}"), *t))
-            .collect();
-        let identity: Vec<TypedExpr> = base_types
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                TypedExpr::Column(ColumnBinding {
-                    scope: s.input_scope.scope_id,
-                    slot: SlotId(i),
-                    depth: 0,
-                    data_type: *t,
-                })
-            })
-            .collect();
-        let mut shape = s.clone();
-        shape.distinct = false;
-        shape.order_by.clear();
-        (
-            shape.limit,
-            shape.offset,
-            shape.limit_expr,
-            shape.offset_expr,
-        ) = (None, None, None, None);
-        if let Some(h) = &having
-            && !covered(h)
-        {
-            return None;
-        }
-        let base_plan = select::finish(
-            Source::Aggregate(Box::new(agg)),
-            &shape,
-            &base_cols,
-            having,
-            identity,
-            Vec::new(),
-            None,
-        )?;
-        (base_plan, base_types, outputs)
-    } else {
-        let mut inner = s.clone();
-        inner.order_by.clear();
-        inner.distinct = false;
-        inner.wildcard = false;
-        (
-            inner.limit,
-            inner.offset,
-            inner.limit_expr,
-            inner.offset_expr,
-        ) = (None, None, None, None);
-        let base_types: Vec<DataType> = if inner.input_scope.entries.is_empty() {
-            inner.projections = vec![BoundProjection {
-                name: "#dummy".to_owned(),
-                expr: TypedExpr::Literal(Value::Int64(0), ExprType::Known(DataType::Int64)),
-                data_type: DataType::Int64,
-            }];
-            vec![DataType::Int64]
-        } else {
-            inner.projections = inner
-                .input_scope
-                .entries
-                .iter()
-                .map(|e| BoundProjection {
-                    name: e.name.clone(),
-                    expr: TypedExpr::Column(e.binding),
-                    data_type: e.binding.data_type,
-                })
-                .collect();
-            inner
-                .input_scope
-                .entries
-                .iter()
-                .map(|e| e.binding.data_type)
-                .collect()
-        };
-        let base_cols: Vec<(String, DataType)> = inner
-            .projections
-            .iter()
-            .map(|p| (p.name.clone(), p.data_type))
-            .collect();
-        let base_plan = select::plan_rows(&inner, &base_cols)?;
-        let mut outputs: Vec<TypedExpr> = s.projections.iter().map(|p| p.expr.clone()).collect();
-        for o in &s.order_by {
-            if let BoundOrderTarget::Expr(e) = &o.target {
-                outputs.push(e.clone());
-            }
-        }
-        (base_plan, base_types, outputs)
-    };
+    let (base_plan, base_types, mut outputs) = crate::post_proj::plan_base_and_outputs(s)?;
 
     let base_width = base_types.len();
     let scope_id = s.input_scope.scope_id;
@@ -169,18 +75,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
     let mut output_types = base_types;
     output_types.extend(calls.iter().map(|c| c.out_type));
 
-    let visible = columns.len();
-    let mut sort = Vec::new();
-    let mut extra = visible;
-    for o in &s.order_by {
-        match &o.target {
-            BoundOrderTarget::OutputSlot(slot) => sort.push((slot.0, o.order)),
-            BoundOrderTarget::Expr(_) => {
-                sort.push((extra, o.order));
-                extra += 1;
-            }
-        }
-    }
+    let sort = crate::post_proj::build_order_sort(s, columns.len());
 
     select::finish(
         Source::ProjectSet(Box::new(ProjectSet {

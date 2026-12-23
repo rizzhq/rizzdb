@@ -1,0 +1,505 @@
+//! Window frame bound calculation (`ROWS`, `RANGE`, `GROUPS`), peer-group indexing, and
+//! PostgreSQL interval parsing for temporal `RANGE` offsets.
+
+use std::cmp::Ordering;
+
+use rizzdb_core::{Error, Result, Value};
+use rizzdb_sql::{BoundWindowOrder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits};
+
+use crate::expr::{self, Env};
+
+/// Returns the SQL standard default frame for a window specification (`RANGE UNBOUNDED PRECEDING
+/// TO CURRENT ROW` when `ORDER BY` is present, or the entire partition otherwise).
+pub(crate) fn default_frame(has_order: bool) -> WindowFrame {
+    if has_order {
+        WindowFrame {
+            units: WindowFrameUnits::Range,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: WindowFrameBound::CurrentRow,
+        }
+    } else {
+        WindowFrame {
+            units: WindowFrameUnits::Range,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: WindowFrameBound::UnboundedFollowing,
+        }
+    }
+}
+
+/// Peer-equality on `ORDER BY` / `PARTITION BY` keys (`NULL == NULL`, `-0.0 == 0.0`,
+/// `NaN == NaN`, and mixed-scale `Decimal` equal).
+pub(crate) fn keys_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            matches!((x, y), (Value::Null, Value::Null)) || x.sql_eq(y).unwrap_or(false)
+        })
+}
+
+/// Computes peer-group ranges `peer_groups[g] = (start, end_exclusive)` and per-row peer group
+/// index `row_peer[i] = g` over a contiguous sorted partition of `m` rows.
+pub(crate) fn compute_peer_groups(
+    o_keys: &[Vec<Value>],
+    has_order: bool,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let m = o_keys.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if !has_order {
+        return (vec![(0, m)], vec![0; m]);
+    }
+    let mut peer_groups = Vec::new();
+    let mut row_peer = vec![0; m];
+    let mut g_start = 0usize;
+    while g_start < m {
+        let mut g_end = g_start + 1;
+        while g_end < m && keys_equal(&o_keys[g_start], &o_keys[g_end]) {
+            g_end += 1;
+        }
+        let gid = peer_groups.len();
+        row_peer[g_start..g_end].fill(gid);
+        peer_groups.push((g_start, g_end));
+        g_start = g_end;
+    }
+    (peer_groups, row_peer)
+}
+
+/// Precomputed contiguous non-NULL slice `[lo, hi)` of `o_keys[..][0]` within a sorted partition,
+/// enabling $O(\log m)$ binary search for `RANGE` offset bounds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NonNullRange {
+    lo: usize,
+    hi: usize,
+}
+
+impl NonNullRange {
+    pub(crate) fn from_keys(o_keys: &[Vec<Value>]) -> Self {
+        let lo = o_keys
+            .iter()
+            .position(|k| k.first().is_some_and(|v| *v != Value::Null))
+            .unwrap_or(o_keys.len());
+        let hi = o_keys
+            .iter()
+            .rposition(|k| k.first().is_some_and(|v| *v != Value::Null))
+            .map_or(lo, |idx| idx + 1);
+        Self { lo, hi }
+    }
+}
+
+/// Computes the inclusive `[start, end]` frame indices within a contiguous partition of length
+/// `rows.len()` for row `i`, or `None` if the frame is empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_bounds(
+    frame: &WindowFrame,
+    i: usize,
+    rows: &[Vec<Value>],
+    o_keys: &[Vec<Value>],
+    order_by: &[BoundWindowOrder],
+    peer_groups: &[(usize, usize)],
+    row_peer: &[usize],
+    non_null: NonNullRange,
+    env: &Env<'_>,
+) -> Result<Option<(usize, usize)>> {
+    let m = rows.len();
+    if m == 0 {
+        return Ok(None);
+    }
+    let cur_row = &rows[i];
+    let (fs, fe) = match frame.units {
+        WindowFrameUnits::Rows => rows_bounds(frame, i, m, cur_row, env)?,
+        WindowFrameUnits::Groups => {
+            let Some(pair) = groups_bounds(frame, i, cur_row, peer_groups, row_peer, env)? else {
+                return Ok(None);
+            };
+            pair
+        }
+        WindowFrameUnits::Range => range_bounds(
+            frame,
+            i,
+            cur_row,
+            o_keys,
+            order_by,
+            peer_groups,
+            row_peer,
+            non_null,
+            env,
+        )?,
+    };
+
+    let lo = fs.max(0);
+    let hi = fe.min((m as isize) - 1);
+    if lo > hi {
+        Ok(None)
+    } else {
+        Ok(Some((lo as usize, hi as usize)))
+    }
+}
+
+fn eval_bound_offset_index(
+    bound: &WindowFrameBound,
+    base: isize,
+    last: isize,
+    cur_row: &[Value],
+    env: &Env<'_>,
+) -> Result<isize> {
+    match bound {
+        WindowFrameBound::UnboundedPreceding => Ok(0),
+        WindowFrameBound::CurrentRow => Ok(base),
+        WindowFrameBound::Preceding(e) => {
+            Ok(base.saturating_sub(eval_nonneg_int_offset(e, cur_row, env)?))
+        }
+        WindowFrameBound::Following(e) => {
+            Ok(base.saturating_add(eval_nonneg_int_offset(e, cur_row, env)?))
+        }
+        WindowFrameBound::UnboundedFollowing => Ok(last),
+    }
+}
+
+fn rows_bounds(
+    frame: &WindowFrame,
+    i: usize,
+    m: usize,
+    cur_row: &[Value],
+    env: &Env<'_>,
+) -> Result<(isize, isize)> {
+    let last = (m as isize) - 1;
+    let start = eval_bound_offset_index(&frame.start, i as isize, last, cur_row, env)?;
+    let end = eval_bound_offset_index(&frame.end, i as isize, last, cur_row, env)?;
+    Ok((start, end))
+}
+
+fn groups_bounds(
+    frame: &WindowFrame,
+    i: usize,
+    cur_row: &[Value],
+    peer_groups: &[(usize, usize)],
+    row_peer: &[usize],
+    env: &Env<'_>,
+) -> Result<Option<(isize, isize)>> {
+    let cur_g = row_peer[i] as isize;
+    let ng = peer_groups.len() as isize;
+    let start_g = eval_bound_offset_index(&frame.start, cur_g, ng - 1, cur_row, env)?;
+    let end_g = eval_bound_offset_index(&frame.end, cur_g, ng - 1, cur_row, env)?;
+    if start_g >= ng || end_g < 0 || start_g > end_g {
+        return Ok(None);
+    }
+    let s_idx = peer_groups[start_g.max(0) as usize].0 as isize;
+    let e_idx = (peer_groups[end_g.min(ng - 1) as usize].1 as isize) - 1;
+    Ok(Some((s_idx, e_idx)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn range_bounds(
+    frame: &WindowFrame,
+    i: usize,
+    cur_row: &[Value],
+    o_keys: &[Vec<Value>],
+    order_by: &[BoundWindowOrder],
+    peer_groups: &[(usize, usize)],
+    row_peer: &[usize],
+    non_null: NonNullRange,
+    env: &Env<'_>,
+) -> Result<(isize, isize)> {
+    let m = o_keys.len();
+    let (ps, pe) = peer_groups[row_peer[i]];
+    let is_desc = order_by.first().is_some_and(|o| o.order.is_desc());
+    let start = match &frame.start {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::CurrentRow => ps as isize,
+        WindowFrameBound::UnboundedFollowing => (m as isize) - 1,
+        WindowFrameBound::Preceding(e) => {
+            let off = eval_range_offset(e, cur_row, env)?;
+            range_lower_bound(o_keys, i, ps, &off, true, is_desc, non_null)?
+        }
+        WindowFrameBound::Following(e) => {
+            let off = eval_range_offset(e, cur_row, env)?;
+            range_lower_bound(o_keys, i, ps, &off, false, is_desc, non_null)?
+        }
+    };
+    let end = match &frame.end {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::CurrentRow => (pe as isize) - 1,
+        WindowFrameBound::UnboundedFollowing => (m as isize) - 1,
+        WindowFrameBound::Preceding(e) => {
+            let off = eval_range_offset(e, cur_row, env)?;
+            range_upper_bound(o_keys, i, pe, &off, true, is_desc, non_null)?
+        }
+        WindowFrameBound::Following(e) => {
+            let off = eval_range_offset(e, cur_row, env)?;
+            range_upper_bound(o_keys, i, pe, &off, false, is_desc, non_null)?
+        }
+    };
+    Ok((start, end))
+}
+
+fn eval_range_offset(e: &TypedExpr, cur_row: &[Value], env: &Env<'_>) -> Result<Value> {
+    let off = expr::eval_row(e, cur_row, &[], env)?;
+    validate_nonneg_range_offset(&off)?;
+    Ok(off)
+}
+
+pub(crate) fn eval_nonneg_int_offset(e: &TypedExpr, row: &[Value], env: &Env<'_>) -> Result<isize> {
+    let v = expr::eval_row(e, row, &[], env)?;
+    if v == Value::Null {
+        return Err(Error::InvalidQuery {
+            message: "frame offset must not be null".to_owned(),
+        });
+    }
+    let n = v.as_i64().ok_or_else(|| Error::InvalidQuery {
+        message: "ROWS/GROUPS frame offset must be an integer".to_owned(),
+    })?;
+    if n < 0 {
+        return Err(Error::InvalidQuery {
+            message: "frame offset must not be negative".to_owned(),
+        });
+    }
+    Ok(isize::try_from(n).unwrap_or(isize::MAX / 2))
+}
+
+/// Evaluates a constant non-negative integer frame bound expression (returns `None` if it
+/// references input columns or is volatile).
+pub(crate) fn const_nonneg_int_offset(e: &TypedExpr, env: &Env<'_>) -> Result<Option<usize>> {
+    if e.is_volatile() || has_column_ref(e) {
+        return Ok(None);
+    }
+    let off = eval_nonneg_int_offset(e, &[], env)?;
+    Ok(Some(off.max(0) as usize))
+}
+
+fn has_column_ref(e: &TypedExpr) -> bool {
+    let mut found = false;
+    crate::select::walk(e, |n| {
+        if matches!(n, TypedExpr::Column(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn validate_nonneg_range_offset(v: &Value) -> Result<()> {
+    if *v == Value::Null {
+        return Err(Error::InvalidQuery {
+            message: "frame offset must not be null".to_owned(),
+        });
+    }
+    if v.is_negative_or_nan_numeric() {
+        return Err(Error::InvalidQuery {
+            message: "frame offset must not be negative or NaN".to_owned(),
+        });
+    }
+    if let Value::Text(s) = v {
+        let us = parse_pg_interval_micros(s)?;
+        if us < 0 {
+            return Err(Error::InvalidQuery {
+                message: "frame offset must not be negative".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// First index `j` in `o_keys` satisfying `cand >= bound` in sort order ($O(\log m)$).
+fn range_lower_bound(
+    o_keys: &[Vec<Value>],
+    i: usize,
+    ps: usize,
+    off: &Value,
+    preceding: bool,
+    is_desc: bool,
+    non_null: NonNullRange,
+) -> Result<isize> {
+    let cur = &o_keys[i][0];
+    if *cur == Value::Null {
+        return Ok(ps as isize);
+    }
+    let slice = &o_keys[non_null.lo..non_null.hi];
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc)?;
+        if cmp == Ordering::Less {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == slice.len() {
+        Ok(o_keys.len() as isize)
+    } else {
+        Ok((non_null.lo + lo) as isize)
+    }
+}
+
+/// Last index `j` in `o_keys` satisfying `cand <= bound` in sort order ($O(\log m)$).
+fn range_upper_bound(
+    o_keys: &[Vec<Value>],
+    i: usize,
+    pe: usize,
+    off: &Value,
+    preceding: bool,
+    is_desc: bool,
+    non_null: NonNullRange,
+) -> Result<isize> {
+    let cur = &o_keys[i][0];
+    if *cur == Value::Null {
+        return Ok((pe as isize) - 1);
+    }
+    let slice = &o_keys[non_null.lo..non_null.hi];
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc)?;
+        if cmp == Ordering::Greater {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if lo == 0 {
+        Ok(-1)
+    } else {
+        Ok((non_null.lo + lo - 1) as isize)
+    }
+}
+
+/// Compares `cand` against the target bound `cur ± off` in the sort direction (`ASC` or `DESC`).
+fn compare_cand_to_bound(
+    cand: &Value,
+    cur: &Value,
+    off: &Value,
+    preceding: bool,
+    is_desc: bool,
+) -> Result<Ordering> {
+    let add = preceding == is_desc;
+    let raw_cmp = if let (Some(c_us), Some(k_us)) =
+        (cand.temporal_micros_i128(), cur.temporal_micros_i128())
+    {
+        let off_us = match off {
+            Value::Text(s) => parse_pg_interval_micros(s)?,
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message:
+                        "RANGE with offset PRECEDING/FOLLOWING for temporal types requires an INTERVAL offset"
+                            .to_owned(),
+                });
+            }
+        };
+        let bound = if add {
+            k_us.saturating_add(off_us)
+        } else {
+            k_us.saturating_sub(off_us)
+        };
+        c_us.cmp(&bound)
+    } else if let (Some(ci), Some(ki), Some(oi)) = (cand.as_i64(), cur.as_i64(), off.as_i64()) {
+        let bound = if add {
+            i128::from(ki) + i128::from(oi)
+        } else {
+            i128::from(ki) - i128::from(oi)
+        };
+        i128::from(ci).cmp(&bound)
+    } else {
+        let cf = numeric_to_f64(cand)?;
+        let kf = numeric_to_f64(cur)?;
+        let of = numeric_to_f64(off)?;
+        let bound = if add { kf + of } else { kf - of };
+        cf.total_cmp(&bound)
+    };
+    Ok(if is_desc { raw_cmp.reverse() } else { raw_cmp })
+}
+
+fn numeric_to_f64(v: &Value) -> Result<f64> {
+    v.numeric_to_f64().ok_or_else(|| Error::InvalidQuery {
+        message: format!("unsupported RANGE offset value: {v:?}"),
+    })
+}
+
+/// Parses common PostgreSQL interval text formats into microseconds.
+fn parse_pg_interval_micros(s: &str) -> Result<i128> {
+    const US_PER_SEC: i128 = 1_000_000;
+    const US_PER_MIN: i128 = 60 * US_PER_SEC;
+    const US_PER_HOUR: i128 = 60 * US_PER_MIN;
+    const US_PER_DAY: i128 = 24 * US_PER_HOUR;
+
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: format!("invalid interval literal {s:?}"),
+        });
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut total: i128 = 0;
+    let mut i = 0usize;
+    while i < parts.len() {
+        let tok = parts[i];
+        if tok.contains(':') {
+            total += parse_hms_micros(tok, US_PER_HOUR, US_PER_MIN)?;
+            i += 1;
+            continue;
+        }
+        let val: f64 = tok.parse().map_err(|_| Error::InvalidQuery {
+            message: format!("invalid interval literal {s:?}"),
+        })?;
+        let unit = parts
+            .get(i + 1)
+            .copied()
+            .unwrap_or("days")
+            .to_ascii_lowercase();
+        let mult = interval_unit_micros(&unit, s, US_PER_SEC, US_PER_MIN, US_PER_HOUR, US_PER_DAY)?;
+        total += (val * mult).round() as i128;
+        i += if parts.get(i + 1).is_some() { 2 } else { 1 };
+    }
+    Ok(total)
+}
+
+fn parse_hms_micros(tok: &str, us_per_hour: i128, us_per_min: i128) -> Result<i128> {
+    let (neg, body) = match tok.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, tok.strip_prefix('+').unwrap_or(tok)),
+    };
+    let hms: Vec<&str> = body.split(':').collect();
+    if hms.len() < 2 || hms.len() > 3 {
+        return Err(Error::InvalidQuery {
+            message: format!("invalid interval time component {tok:?}"),
+        });
+    }
+    let h: i128 = hms[0].parse().map_err(|_| Error::InvalidQuery {
+        message: format!("invalid interval hours in {tok:?}"),
+    })?;
+    let m: i128 = hms[1].parse().map_err(|_| Error::InvalidQuery {
+        message: format!("invalid interval minutes in {tok:?}"),
+    })?;
+    let sec_us: i128 = if hms.len() == 3 {
+        let sf: f64 = hms[2].parse().map_err(|_| Error::InvalidQuery {
+            message: format!("invalid interval seconds in {tok:?}"),
+        })?;
+        (sf * 1_000_000.0).round() as i128
+    } else {
+        0
+    };
+    let mag = h * us_per_hour + m * us_per_min + sec_us;
+    Ok(if neg { -mag } else { mag })
+}
+
+fn interval_unit_micros(
+    unit: &str,
+    raw: &str,
+    us_per_sec: i128,
+    us_per_min: i128,
+    us_per_hour: i128,
+    us_per_day: i128,
+) -> Result<f64> {
+    match unit {
+        "us" | "usec" | "usecs" | "microsecond" | "microseconds" => Ok(1.0),
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Ok(1_000.0),
+        "s" | "sec" | "secs" | "second" | "seconds" => Ok(us_per_sec as f64),
+        "m" | "min" | "mins" | "minute" | "minutes" => Ok(us_per_min as f64),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Ok(us_per_hour as f64),
+        "d" | "day" | "days" => Ok(us_per_day as f64),
+        "w" | "week" | "weeks" => Ok((7 * us_per_day) as f64),
+        _ => Err(Error::InvalidQuery {
+            message: format!("unsupported interval unit {unit:?} in {raw:?}"),
+        }),
+    }
+}

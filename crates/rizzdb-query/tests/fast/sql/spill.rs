@@ -605,27 +605,42 @@ fn wide_row_sort_and_join_stream_bounded_batches_under_tight_pool() {
 #[test]
 fn recursive_cte_respects_memory_budget_and_cancellation() {
     let vfs = Arc::new(SimVfs::new(0x9ec7));
-    let engine = Engine::create(vfs, EngineConfig::default()).expect("create engine");
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
 
-    // Unbounded recursive CTE hits the MemoryManager budget cleanly without leaking reservations.
+    // Large finite recursive CTE (UNION ALL and UNION) spills cleanly under a tight 64 KiB pool
+    // and releases all reservations and spill files on completion.
     let pool = Arc::new(QueryMemoryPool::new(64 * 1024));
+    let sql_all = "WITH RECURSIVE r(n, pad) AS (\
+        SELECT 1, repeat('x', 80) \
+        UNION ALL \
+        SELECT n + 1, pad FROM r WHERE n < 1200\
+    ) SELECT COUNT(*), SUM(n) FROM r";
+    let (rows, spill_bytes, _) = stream_under_pool(&engine, &pool, sql_all);
+    assert_eq!(rows, vec![vec![Value::Int64(1200), Value::Int64(720_600)]]);
+    assert!(
+        spill_bytes > 0,
+        "expected recursive CTE UNION ALL to spill under 64 KiB pool"
+    );
+    assert_no_query_spill_files(&vfs, "recursive_cte_union_all");
+
+    let sql_distinct = "WITH RECURSIVE r(n, pad) AS (\
+        SELECT 1, repeat('y', 80) \
+        UNION \
+        SELECT CASE WHEN n < 900 THEN n + 1 ELSE 1 END, pad FROM r\
+    ) SELECT COUNT(*), SUM(n) FROM r";
+    let (rows_d, spill_bytes_d, _) = stream_under_pool(&engine, &pool, sql_distinct);
+    assert_eq!(rows_d, vec![vec![Value::Int64(900), Value::Int64(405_450)]]);
+    assert!(
+        spill_bytes_d > 0,
+        "expected recursive CTE UNION (distinct) to spill under 64 KiB pool"
+    );
+    assert_no_query_spill_files(&vfs, "recursive_cte_union_distinct");
+
+    // Pre-cancelled statement aborts immediately inside the fixpoint loop.
     let prep = prepare_sql(
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r",
     )
     .unwrap();
-    let st = Arc::new(Statement::new().metered(Some(&pool)));
-    let ro = engine.begin_read_only();
-    let err = st
-        .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
-        .expect_err("unbounded recursive CTE should hit memory limit");
-    drop(ro);
-    assert!(
-        matches!(err, Error::MemoryBudgetExceeded { .. }),
-        "expected MemoryBudgetExceeded, got {err:?}"
-    );
-    assert_eq!(pool.used(), 0, "recursive CTE leaked memory reservation");
-
-    // Pre-cancelled statement aborts immediately inside the fixpoint loop.
     let cancel = Arc::new(AtomicBool::new(true));
     let st_cancel = Arc::new(Statement::new().with_cancel_flag(cancel));
     let ro = engine.begin_read_only();
@@ -637,6 +652,7 @@ fn recursive_cte_respects_memory_budget_and_cancellation() {
         matches!(err, Error::QueryCancelled { .. }),
         "expected QueryCancelled, got {err:?}"
     );
+    assert_no_query_spill_files(&vfs, "recursive_cte_cancel");
 }
 
 #[test]
@@ -889,4 +905,131 @@ fn sorted_select_for_update_enforces_query_memory_pool_and_exists_srf_norec_and_
         ),
         vec![vec![Value::Int32(-4)]]
     );
+}
+
+#[test]
+fn single_huge_window_partition_spills_and_matches_in_memory() {
+    let vfs = Arc::new(SimVfs::new(0x51a9));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_big (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .expect("create win_big");
+    let pad = "p".repeat(64);
+    let vals: Vec<String> = (1..=6000_i64)
+        .map(|i| format!("({i}, {}, '{pad}-{i:04}')", (i * 37) % 100))
+        .collect();
+    insert_chunked(&engine, "win_big", &vals);
+
+    let sql = "SELECT id, \
+        ROW_NUMBER() OVER (ORDER BY id), \
+        SUM(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), \
+        MIN(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), \
+        MAX(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), \
+        LAG(v, 2, -1) OVER (ORDER BY id), \
+        LEAD(v, 2, -1) OVER (ORDER BY id) \
+        FROM win_big ORDER BY id";
+
+    let expected = query_rows(&engine, sql);
+    let tight_pool = QueryMemoryPool::new(256 * 1024);
+    let (spilled, spill_bytes, _) = stream_under_pool(&engine, &tight_pool, sql);
+    assert_eq!(
+        spilled, expected,
+        "spilled single-partition window mismatch"
+    );
+    assert!(
+        spill_bytes > 0,
+        "expected single huge window partition to spill under 256 KiB pool"
+    );
+    assert_no_query_spill_files(&vfs, "single_huge_window_partition");
+}
+
+#[test]
+fn volatile_cte_evaluated_once_and_materialized_cte_spills() {
+    let vfs = Arc::new(SimVfs::new(0xce7e));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    execute_sql(&engine, "CREATE SEQUENCE cte_seq START 1").unwrap();
+
+    // Volatile CTE must NOT be inlined even when referenced twice or marked NOT MATERIALIZED.
+    let rows = query_rows(
+        &engine,
+        "WITH v AS NOT MATERIALIZED (SELECT nextval('cte_seq') AS n) \
+         SELECT a.n, b.n FROM v a, v b",
+    );
+    assert_eq!(rows, vec![vec![Value::Int64(1), Value::Int64(1)]]);
+
+    // Multi-use materialized CTE spills cleanly under a tight 256 KiB pool and is scanned twice.
+    execute_sql(
+        &engine,
+        "CREATE TABLE cte_big (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "c".repeat(64);
+    let vals: Vec<String> = (1..=6000_i64)
+        .map(|i| format!("({i}, '{pad}-{i:04}')"))
+        .collect();
+    insert_chunked(&engine, "cte_big", &vals);
+
+    let sql = "WITH m AS MATERIALIZED (SELECT id, pad FROM cte_big) \
+               SELECT (SELECT COUNT(*) FROM m), (SELECT SUM(id) FROM m)";
+    let tight_pool = QueryMemoryPool::new(256 * 1024);
+    let (res, spill_bytes, _) = stream_under_pool(&engine, &tight_pool, sql);
+    assert_eq!(
+        res,
+        vec![vec![Value::Int64(6000), Value::Int64(18_003_000)]]
+    );
+    assert!(
+        spill_bytes > 0,
+        "expected materialized CTE to spill under 256 KiB pool"
+    );
+    assert_no_query_spill_files(&vfs, "materialized_cte_spill");
+}
+
+#[test]
+fn intersect_and_except_spill_under_tight_memory() {
+    let vfs = Arc::new(SimVfs::new(0x5e70));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE s_left (id INT PRIMARY KEY, k INT, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE s_right (id INT PRIMARY KEY, k INT, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "s".repeat(64);
+    let lvals: Vec<String> = (0..5000_i64)
+        .map(|i| format!("({i}, {}, '{pad}-{}')", i % 2000, i % 2000))
+        .collect();
+    let rvals: Vec<String> = (0..5000_i64)
+        .map(|i| {
+            format!(
+                "({i}, {}, '{pad}-{}')",
+                (i % 2000) + 1000,
+                (i % 2000) + 1000
+            )
+        })
+        .collect();
+    insert_chunked(&engine, "s_left", &lvals);
+    insert_chunked(&engine, "s_right", &rvals);
+
+    let tight_pool = QueryMemoryPool::new(256 * 1024);
+    for sql in [
+        "SELECT k, pad FROM s_left INTERSECT SELECT k, pad FROM s_right ORDER BY k",
+        "SELECT k, pad FROM s_left INTERSECT ALL SELECT k, pad FROM s_right ORDER BY k",
+        "SELECT k, pad FROM s_left EXCEPT SELECT k, pad FROM s_right ORDER BY k",
+        "SELECT k, pad FROM s_left EXCEPT ALL SELECT k, pad FROM s_right ORDER BY k",
+    ] {
+        let expected = query_rows(&engine, sql);
+        let (spilled, spill_bytes, _) = stream_under_pool(&engine, &tight_pool, sql);
+        assert_eq!(spilled, expected, "spilled set-op mismatch for `{sql}`");
+        assert!(
+            spill_bytes > 0,
+            "expected `{sql}` to spill under 256 KiB pool"
+        );
+    }
+    assert_no_query_spill_files(&vfs, "intersect_except_spill");
 }

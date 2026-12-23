@@ -28,13 +28,17 @@ mod join;
 pub mod kernels;
 mod keyset;
 pub mod meter;
+mod post_proj;
 mod project_set;
 mod regex;
 mod rules;
 mod select;
+mod set_op;
 mod spill;
 pub mod storage;
 mod subquery;
+#[doc(hidden)]
+pub use subquery::CteSpool;
 pub mod vector;
 mod window;
 

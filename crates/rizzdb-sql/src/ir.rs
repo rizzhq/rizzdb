@@ -1557,6 +1557,19 @@ pub struct BoundUnionBranch {
     pub select: BoundSelect,
 }
 
+/// PostgreSQL CTE materialization hint (`AS [NOT] MATERIALIZED`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CteMaterialized {
+    /// No explicit hint; planner chooses inline vs. shared spool by reference count and volatility.
+    #[default]
+    Default,
+    /// Explicit `AS MATERIALIZED` — always evaluate once into a shared spool.
+    Materialized,
+    /// Explicit `AS NOT MATERIALIZED` — inline up to the planner's node-expansion cap unless
+    /// recursive or volatile.
+    NotMaterialized,
+}
+
 /// One bound `WITH [RECURSIVE]` Common Table Expression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCte {
@@ -1566,10 +1579,165 @@ pub struct BoundCte {
     pub recursive: bool,
     /// For recursive CTEs: `true` for `UNION ALL`, `false` for `UNION`.
     pub union_all: bool,
+    /// Explicit `[NOT] MATERIALIZED` hint, if specified.
+    pub materialized: CteMaterialized,
     /// CTE query (or non-recursive anchor term when `recursive == true`).
     pub query: BoundSelect,
     /// Recursive step term (present iff `recursive == true`).
     pub recursive_term: Option<BoundSelect>,
+}
+
+/// Returns `true` if `name` (case-insensitive) is a PostgreSQL-compatible volatile function whose
+/// value may change across evaluations within the same query (`NEXTVAL`, `SETVAL`, `CURRVAL`,
+/// `LASTVAL`, `RANDOM`, `GEN_RANDOM_UUID`, `CLOCK_TIMESTAMP`, `TIMEOFDAY`).
+#[must_use]
+pub fn is_volatile_func(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "NEXTVAL"
+            | "SETVAL"
+            | "CURRVAL"
+            | "LASTVAL"
+            | "RANDOM"
+            | "GEN_RANDOM_UUID"
+            | "CLOCK_TIMESTAMP"
+            | "TIMEOFDAY"
+    )
+}
+
+impl WindowFrameBound {
+    /// Returns `true` if this frame bound contains a volatile expression.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        match self {
+            Self::UnboundedPreceding | Self::CurrentRow | Self::UnboundedFollowing => false,
+            Self::Preceding(e) | Self::Following(e) => e.is_volatile(),
+        }
+    }
+}
+
+impl TypedExpr {
+    /// Recursively checks whether this expression (or any nested subquery, aggregate, or window
+    /// specification) invokes a volatile function or side-effecting query (`FOR UPDATE`/`SHARE`).
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        match self {
+            Self::Column(_)
+            | Self::UnresolvedColumn(_)
+            | Self::Literal(_, _)
+            | Self::Param { .. } => false,
+            Self::Cast { expr, .. }
+            | Self::Neg { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull(expr)
+            | Self::InSet { expr, .. } => expr.is_volatile(),
+            Self::BinOp { lhs, rhs, .. }
+            | Self::Cmp { lhs, rhs, .. }
+            | Self::And(lhs, rhs)
+            | Self::Or(lhs, rhs) => lhs.is_volatile() || rhs.is_volatile(),
+            Self::Like { expr, pattern, .. } => expr.is_volatile() || pattern.is_volatile(),
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                operand.as_deref().is_some_and(Self::is_volatile)
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.is_volatile() || t.is_volatile())
+                    || else_expr.as_deref().is_some_and(Self::is_volatile)
+            }
+            Self::Func { name, args, .. } => {
+                is_volatile_func(name) || args.iter().any(Self::is_volatile)
+            }
+            Self::Agg {
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
+                arg.as_deref().is_some_and(Self::is_volatile)
+                    || delim.as_deref().is_some_and(Self::is_volatile)
+                    || filter.as_deref().is_some_and(Self::is_volatile)
+                    || order_by
+                        .as_deref()
+                        .is_some_and(|obs| obs.iter().any(|o| o.expr.is_volatile()))
+            }
+            Self::Window {
+                args, filter, over, ..
+            } => {
+                args.iter().any(Self::is_volatile)
+                    || filter.as_deref().is_some_and(Self::is_volatile)
+                    || over.partition_by.iter().any(Self::is_volatile)
+                    || over.order_by.iter().any(|o| o.expr.is_volatile())
+                    || over
+                        .frame
+                        .as_ref()
+                        .is_some_and(|f| f.start.is_volatile() || f.end.is_volatile())
+            }
+            Self::Exists { subquery, .. }
+            | Self::ScalarSubquery { subquery, .. }
+            | Self::ArraySubquery { subquery, .. } => subquery.is_volatile(),
+            Self::InSubquery { expr, subquery, .. } => expr.is_volatile() || subquery.is_volatile(),
+        }
+    }
+}
+
+impl BoundFrom {
+    /// Recursively checks whether this `FROM` item contains a volatile function or subquery.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        match self {
+            Self::Table { .. } | Self::CteRef { .. } | Self::Virtual { .. } => false,
+            Self::Subquery { query, .. } => query.is_volatile(),
+            Self::TableFunc { name, args, .. } => {
+                is_volatile_func(name) || args.iter().any(TypedExpr::is_volatile)
+            }
+        }
+    }
+}
+
+impl BoundCte {
+    /// Recursively checks whether this CTE's body (or recursive term) is volatile.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        self.query.is_volatile()
+            || self
+                .recursive_term
+                .as_ref()
+                .is_some_and(BoundSelect::is_volatile)
+    }
+}
+
+impl BoundSelect {
+    /// Recursively checks whether this query contains any volatile expression, volatile CTE,
+    /// volatile `FROM`/join/subquery/union arm, or row-locking clause (`FOR UPDATE`/`FOR SHARE`).
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        !self.locking.is_empty()
+            || self.ctes.iter().any(BoundCte::is_volatile)
+            || self.from.as_ref().is_some_and(BoundFrom::is_volatile)
+            || self
+                .joins
+                .iter()
+                .any(|j| j.right.is_volatile() || j.on.as_ref().is_some_and(TypedExpr::is_volatile))
+            || self.filter.as_ref().is_some_and(TypedExpr::is_volatile)
+            || self.group_by.iter().any(TypedExpr::is_volatile)
+            || self.having.as_ref().is_some_and(TypedExpr::is_volatile)
+            || self.projections.iter().any(|p| p.expr.is_volatile())
+            || self.order_by.iter().any(|o| match &o.target {
+                BoundOrderTarget::OutputSlot(_) => false,
+                BoundOrderTarget::Expr(e) => e.is_volatile(),
+            })
+            || self.limit_expr.as_ref().is_some_and(TypedExpr::is_volatile)
+            || self
+                .offset_expr
+                .as_ref()
+                .is_some_and(TypedExpr::is_volatile)
+            || self.unions.iter().any(|u| u.select.is_volatile())
+    }
 }
 
 /// A bound row-locking target on a [`BoundSelect`] (`ADR-0082`).
@@ -2192,6 +2360,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     name: cte.name.clone(),
                     recursive: true,
                     union_all: *union_all,
+                    materialized: cte.materialized,
                     query: bound_anchor,
                     recursive_term: Some(bound_step),
                 });
@@ -2210,6 +2379,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     name: cte.name.clone(),
                     recursive: false,
                     union_all: false,
+                    materialized: cte.materialized,
                     query: bound_cte,
                     recursive_term: None,
                 });
