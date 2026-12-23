@@ -14,7 +14,8 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-No active milestone — pick the next milestone from `## Next` below.
+**[MS-0044 — Structural robustness: unified spilled overlay, recovery lifecycle, hostile wire, and engine-scoped SQL](milestones/0044-structural-robustness-unified-spilled-overlay.md)** (`active`):
+Eliminate all six structural defect classes from the post-`MS-0042` blind Red-Team audit (7 P0 + 16 P1) via unified spilled write-set overlay (`TxnOverlay` + Pebble-style metamorphic oracle), derived-index recovery ordering & WAL/blob/quarantine/`verify`/lock hardening, hostile `pgwire` & parser hardening, engine-scoped SQL plan/write-template caches, transactional DDL/`search_path`/view/`IDENTITY` fixes, and SQL executor SRF/volatile/`ARRAY_POSITION`/`FOR UPDATE` memory bounds.
 
 ## Next
 
