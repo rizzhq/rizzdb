@@ -1877,3 +1877,92 @@ fn write_overlay_metamorphic_spill_equivalence_all_access_paths() {
         );
     }
 }
+
+#[test]
+fn spilled_write_and_own_key_read_faults_propagate_without_resurrection_or_panic() {
+    let vfs = SimVfs::new(0x44_0011);
+    let cfg = EngineConfig {
+        write_set_spill_bytes: 256,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (tid, _) = e
+        .create_table(TableDefInput {
+            name: "spill_fault_t".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    let pad = "p".repeat(180);
+    let mut tx = e.begin();
+    let mut rids = Vec::new();
+    for i in 1..=12i64 {
+        let rid = tx
+            .insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("row-{i}-{pad}")),
+                ]),
+            )
+            .unwrap();
+        rids.push((i, rid));
+    }
+    assert!(
+        vfs.list()
+            .unwrap()
+            .iter()
+            .any(|n| n.starts_with("txn-spill-")),
+        "expected spilled write-set file on disk"
+    );
+
+    // Update row 1 (which was spilled in run 0) so it lives in both memory and spill run 0,
+    // while row 2 lives only in spill run 0.
+    let sp = tx.savepoint();
+    tx.update(
+        tid,
+        rids[0].1,
+        Row::new(vec![Value::Int64(1), Value::text("in-mem-override")]),
+    )
+    .unwrap();
+
+    // Inject VFS read failures on spill files: deleting row 1 (in mem + spill) or row 2
+    // (spill-only) must propagate `Error::Io` instead of silently dropping the tombstone /
+    // resurrecting the spilled insert or panicking in `remove_own_key`.
+    vfs.fail_reads_matching("txn-spill-");
+    let err1 = tx.delete(tid, rids[0].1).unwrap_err();
+    assert!(
+        matches!(err1, Error::Io { .. }),
+        "expected Io error when deleting mem+spilled row under spill read fault, got {err1:?}"
+    );
+    let err2 = tx.delete(tid, rids[1].1).unwrap_err();
+    assert!(
+        matches!(err2, Error::Io { .. }),
+        "expected Io error when deleting spilled-only row under spill read fault, got {err2:?}"
+    );
+
+    // Clear the injected read fault and roll back to savepoint: row 1 and row 2 must remain
+    // cleanly readable and deletable with zero corrupted own_keys state.
+    vfs.clear_faults();
+    tx.rollback_to(sp);
+    tx.delete(tid, rids[0].1).unwrap();
+    tx.delete(tid, rids[1].1).unwrap();
+    assert_eq!(tx.get(tid, rids[0].1).unwrap(), None);
+    assert_eq!(tx.get(tid, rids[1].1).unwrap(), None);
+    assert_eq!(tx.get_by_pk(tid, &[Value::Int64(1)]).unwrap(), None);
+    assert_eq!(tx.get_by_pk(tid, &[Value::Int64(2)]).unwrap(), None);
+    tx.commit().unwrap();
+}

@@ -1423,7 +1423,7 @@ impl<'e> Txn<'e> {
             if self.remove_write(table, rid)?
                 && let Some(k) = &key
             {
-                self.remove_own_key(table, k, rid);
+                self.remove_own_key(table, k, rid)?;
             }
             self.state
                 .indexes
@@ -2425,7 +2425,7 @@ impl<'e> Txn<'e> {
                 if self.remove_write(old_tid, rid)?
                     && let Some(k) = &key
                 {
-                    self.remove_own_key(old_tid, k, rid);
+                    self.remove_own_key(old_tid, k, rid)?;
                 }
                 self.state.indexes.forget_with_undo(
                     old_tid,

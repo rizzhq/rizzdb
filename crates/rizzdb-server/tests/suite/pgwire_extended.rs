@@ -4350,6 +4350,44 @@ fn pgwire_hostile_binary_array_utf8_numeric_float_and_ddl_desync() {
         String::from_utf8_lossy(&err.body)
     );
 
+    // 6. Nested binary array element OID (stack-overflow vector) and element OID mismatch
+    //    must be rejected cleanly at Bind without crashing or returning corrupt array text.
+    let mut nested_int4 = Vec::new();
+    for level in (1..=64usize).rev() {
+        nested_int4.extend_from_slice(&1i32.to_be_bytes());
+        nested_int4.extend_from_slice(&0i32.to_be_bytes());
+        nested_int4.extend_from_slice(&1007i32.to_be_bytes()); // nested INT4[] OID
+        nested_int4.extend_from_slice(&1i32.to_be_bytes());
+        nested_int4.extend_from_slice(&1i32.to_be_bytes());
+        nested_int4.extend_from_slice(&(((level - 1) * 24) as i32).to_be_bytes());
+    }
+    c.send_parse("bad_arr_oid", "SELECT $1", &[1007]);
+    c.send_bind("", "bad_arr_oid", &[1], &[Some(&nested_int4)], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        msgs.iter().any(|m| m.tag == b'E') && !msgs.iter().any(|m| m.tag == b'D'),
+        "nested binary array element OID must fail cleanly"
+    );
+
+    let mut text_in_int4 = Vec::new();
+    text_in_int4.extend_from_slice(&1i32.to_be_bytes());
+    text_in_int4.extend_from_slice(&0i32.to_be_bytes());
+    text_in_int4.extend_from_slice(&25i32.to_be_bytes()); // TEXT OID inside INT4[]
+    text_in_int4.extend_from_slice(&1i32.to_be_bytes());
+    text_in_int4.extend_from_slice(&1i32.to_be_bytes());
+    text_in_int4.extend_from_slice(&10i32.to_be_bytes());
+    text_in_int4.extend_from_slice(b"not_an_int");
+    c.send_bind("", "bad_arr_oid", &[1], &[Some(&text_in_int4)], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        msgs.iter().any(|m| m.tag == b'E') && !msgs.iter().any(|m| m.tag == b'D'),
+        "mismatched TEXT element OID inside binary INT4[] must fail cleanly"
+    );
+
     c.terminate();
     handle.shutdown().expect("shutdown");
 }

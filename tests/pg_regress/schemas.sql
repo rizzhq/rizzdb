@@ -70,6 +70,17 @@ INSERT INTO s_beta.mix_rel VALUES (1, 'table-in-beta');
 CREATE VIEW s_alpha.mix_rel AS SELECT 1 AS id, 'view-in-alpha' AS src;
 SET search_path TO s_alpha, s_beta, public;
 SELECT id, src FROM mix_rel;
+-- DML/DDL targeting unqualified mix_rel resolves s_alpha.mix_rel (view), not s_beta.mix_rel (table)
+-- @error
+DROP TABLE mix_rel;
+SELECT id, src FROM s_beta.mix_rel;
+
+-- Symmetrically, a base table in s_alpha shadows a view in s_beta for DROP VIEW
+CREATE TABLE s_alpha.mix_tbl (id INT PRIMARY KEY);
+CREATE VIEW s_beta.mix_tbl AS SELECT 1 AS id;
+-- @error
+DROP VIEW mix_tbl;
+SELECT id FROM s_beta.mix_tbl;
 
 -- Canonical schema-qualified CREATE VIEW is invariant to later search_path changes
 CREATE VIEW v_pinned AS SELECT id, src FROM shadow_t;

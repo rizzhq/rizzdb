@@ -5749,3 +5749,106 @@ fn schema_first_search_path_qualified_views_and_generated_always_rules() {
         ]
     );
 }
+
+#[test]
+fn single_user_schema_search_path_cache_isolation_and_dml_ddl_shadowing() {
+    use rizzdb_query::{Statement, execute_sql_with};
+
+    let unwrap_rows = |res: SqlResult| match res {
+        SqlResult::Query(rs) => rs.rows().map(|r| r.to_vec()).collect::<Vec<Vec<Value>>>(),
+        other => panic!("expected query result, got {other:?}"),
+    };
+
+    let e = Engine::create(Arc::new(SimVfs::new(0x44_0010)), EngineConfig::default()).unwrap();
+
+    // 1. Single user schema (`rizzdb` matching `$user`) + `public`: switching between
+    //    `["$user", "public"]` and `["public"]` must never hit a stale PlanCache/WriteShapeCache
+    //    entry from the other schema.
+    execute_sql(&e, "CREATE SCHEMA rizzdb").unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE rizzdb.t (id BIGINT PRIMARY KEY, v BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&e, "INSERT INTO rizzdb.t VALUES (1, 10)").unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY, v BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&e, "INSERT INTO public.t VALUES (1, 20)").unwrap();
+
+    let sp_user_pub =
+        Arc::new(Statement::new().with_search_path(vec!["$user".to_owned(), "public".to_owned()]));
+    let sp_pub = Arc::new(Statement::new().with_search_path(vec!["public".to_owned()]));
+
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT v FROM t WHERE id = 1", &sp_user_pub).unwrap()),
+        vec![vec![Value::Int64(10)]]
+    );
+    assert_eq!(
+        unwrap_rows(execute_sql_with(&e, "SELECT v FROM t WHERE id = 1", &sp_pub).unwrap()),
+        vec![vec![Value::Int64(20)]]
+    );
+
+    execute_sql_with(&e, "UPDATE t SET v = 11 WHERE id = 1", &sp_user_pub).unwrap();
+    execute_sql_with(&e, "UPDATE t SET v = 22 WHERE id = 1", &sp_pub).unwrap();
+    assert_eq!(
+        query_rows(&e, "SELECT v FROM rizzdb.t WHERE id = 1"),
+        vec![vec![Value::Int64(11)]]
+    );
+    assert_eq!(
+        query_rows(&e, "SELECT v FROM public.t WHERE id = 1"),
+        vec![vec![Value::Int64(22)]]
+    );
+
+    execute_sql_with(&e, "DELETE FROM t WHERE id = 1", &sp_pub).unwrap();
+    assert_eq!(
+        query_rows(&e, "SELECT COUNT(*) FROM public.t"),
+        vec![vec![Value::Int64(0)]]
+    );
+    assert_eq!(
+        query_rows(&e, "SELECT v FROM rizzdb.t WHERE id = 1"),
+        vec![vec![Value::Int64(11)]]
+    );
+
+    // 2. Schema-first search_path for DML and DDL:
+    //    view `rizzdb.x` shadows base table `public.x`; table `rizzdb.y` shadows view `public.y`.
+    execute_sql(&e, "CREATE TABLE public.x (a BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&e, "INSERT INTO public.x VALUES (1)").unwrap();
+    execute_sql(&e, "CREATE VIEW rizzdb.x AS SELECT 2::BIGINT AS a").unwrap();
+    execute_sql(&e, "CREATE TABLE rizzdb.y (a BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&e, "CREATE VIEW public.y AS SELECT 1::BIGINT AS a").unwrap();
+
+    for bad_dml_or_ddl in [
+        "INSERT INTO x VALUES (99)",
+        "UPDATE x SET a = 99 WHERE a = 1",
+        "DELETE FROM x WHERE a = 1",
+        "TRUNCATE TABLE x",
+        "ALTER TABLE x ADD COLUMN b BIGINT",
+        "DROP TABLE x",
+        "DROP TABLE IF EXISTS x",
+    ] {
+        assert!(
+            execute_sql_with(&e, bad_dml_or_ddl, &sp_user_pub).is_err(),
+            "{bad_dml_or_ddl:?} must fail because rizzdb.x is a view shadowing public.x"
+        );
+    }
+    assert_eq!(
+        query_rows(&e, "SELECT a FROM public.x"),
+        vec![vec![Value::Int64(1)]],
+        "public.x must remain untouched"
+    );
+
+    for bad_drop_view in ["DROP VIEW y", "DROP VIEW IF EXISTS y"] {
+        assert!(
+            execute_sql_with(&e, bad_drop_view, &sp_user_pub).is_err(),
+            "{bad_drop_view:?} must fail because rizzdb.y is a table shadowing public.y"
+        );
+    }
+    assert_eq!(
+        query_rows(&e, "SELECT a FROM public.y"),
+        vec![vec![Value::Int64(1)]],
+        "public.y must remain untouched"
+    );
+}

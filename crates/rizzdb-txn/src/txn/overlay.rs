@@ -232,13 +232,6 @@ impl WriteOverlay {
         self.writes.contains_key(&(table, id))
     }
 
-    pub(super) fn spilled_has_active(&self, table: TableId, id: RowId) -> bool {
-        self.spilled.as_ref().is_some_and(|s| {
-            s.has_table(table)
-                && matches!(s.get_write(table, id), Ok(Some(o)) if !matches!(o, WriteOp::Cancelled))
-        })
-    }
-
     pub(super) fn insert_mem(&mut self, table: TableId, id: RowId, op: WriteOp) -> Option<WriteOp> {
         self.writes.insert((table, id), op)
     }

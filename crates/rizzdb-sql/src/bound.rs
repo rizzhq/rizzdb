@@ -531,6 +531,18 @@ type Target<X> = (
     Vec<DataType>,
 );
 
+fn resolve_writable_table_id(
+    catalog: &impl CatalogLookup,
+    table: &str,
+) -> Result<rizzdb_core::TableId> {
+    match catalog.resolve_relation(table)? {
+        crate::ResolvedRelation::Table { id, .. } => Ok(id),
+        crate::ResolvedRelation::View { .. } => Err(Error::InvalidQuery {
+            message: format!("cannot modify view {table:?}"),
+        }),
+    }
+}
+
 fn bind_target<X>(
     parsed: &Parsed,
     catalog: &impl CatalogLookup,
@@ -540,7 +552,7 @@ fn bind_target<X>(
     extra: impl Fn(&rizzdb_core::TableDef, &mut Vec<Option<DataType>>) -> Result<X>,
 ) -> Result<Option<Target<X>>> {
     // The row clauses bind before the filter, so their errors come first.
-    let def = catalog.table_def(catalog.table_id(table)?)?;
+    let def = catalog.table_def(resolve_writable_table_id(catalog, table)?)?;
     let select = target_select(table, filter);
     let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
     params[..param_hints.len()].copy_from_slice(param_hints);
@@ -796,7 +808,7 @@ fn bind_insert(
     returning: Option<&[crate::parser::SelectItem]>,
 ) -> Result<BoundStatement> {
     use crate::parser::{InsertSource, InsertValue, SqlExpr};
-    let table_id = catalog.table_id(table)?;
+    let table_id = resolve_writable_table_id(catalog, table)?;
     let def = catalog.table_def(table_id)?;
     let slots: Vec<rizzdb_core::ColumnId> = match columns {
         None => def.live_columns().map(|(id, _)| id).collect(),

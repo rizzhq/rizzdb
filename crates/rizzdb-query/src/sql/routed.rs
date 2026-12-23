@@ -117,7 +117,7 @@ pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
 /// made for the one run (`ADR-0103`).
 fn version_of(txn: &rizzdb_txn::Txn<'_>) -> Option<CatalogVersion> {
     let ver = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
-    if txn.live_schemas().len() > 1 {
+    if !txn.live_schemas().is_empty() {
         return None;
     }
     let shared = txn.statement();
