@@ -2916,13 +2916,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 qualifier,
             ));
         }
-        match self.catalog.table_id(&tr.name) {
-            Ok(tid) => {
+        match self.catalog.resolve_relation(&tr.name) {
+            Ok(crate::ResolvedRelation::Table { id: tid, schema }) => {
                 let def = self.catalog.table_def(tid)?;
                 self.record_dep(ViewDep::Table {
                     table_id: tid,
                     column_id: None,
                 });
+                if !tr.name.contains('.') {
+                    let (_, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let qualified =
+                        format!("{}.{}", quote_sql_ident(&schema), quote_sql_ident(bare));
+                    self.record_star_expansion(tr.name_span, qualified);
+                }
                 let mut cols: Vec<(String, DataType)> = def
                     .live_columns()
                     .map(|(_, c)| (c.name.clone(), c.data_type))
@@ -2938,9 +2944,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     qualifier,
                 ))
             }
-            Err(Error::UnknownTableName { .. })
-                if let Some(view) = self.catalog.view_def(&tr.name) =>
-            {
+            Ok(crate::ResolvedRelation::View { def: view, schema }) => {
                 let key = view.name.to_ascii_lowercase();
                 if self.view_stack.contains(&key) {
                     return Err(invalid(format!(
@@ -2954,6 +2958,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 self.record_dep(ViewDep::View {
                     name: view.name.clone(),
                 });
+                if !tr.name.contains('.') {
+                    let (_, bare) = rizzdb_core::split_schema_name(&view.name);
+                    let qualified =
+                        format!("{}.{}", quote_sql_ident(&schema), quote_sql_ident(bare));
+                    self.record_star_expansion(tr.name_span, qualified);
+                }
                 let view_stmt = crate::parser::parse_select_only(&view.sql)?;
                 // Views bind in an isolated lexical scope: outer CTEs and outer query
                 // columns must never leak into a persisted view definition.

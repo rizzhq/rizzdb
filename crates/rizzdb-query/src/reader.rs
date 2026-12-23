@@ -38,6 +38,30 @@ pub trait Reader {
         let _ = name;
         None
     }
+    /// Resolves `name` schema-by-schema across both base tables and user views in `search_path`
+    /// order so a view in an earlier schema shadows a table in a later schema.
+    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+        match self.table_id(name) {
+            Ok(id) => {
+                let def = self.table_def(id)?;
+                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+                Ok(rizzdb_sql::ResolvedRelation::Table {
+                    id,
+                    schema: schema.to_owned(),
+                })
+            }
+            Err(rizzdb_core::Error::UnknownTableName { .. }) => match self.view_def(name) {
+                Some(def) => {
+                    let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                    Ok(rizzdb_sql::ResolvedRelation::View { def, schema })
+                }
+                None => Err(rizzdb_core::Error::UnknownTableName {
+                    name: name.to_owned(),
+                }),
+            },
+            Err(e) => Err(e),
+        }
+    }
     /// All live (not dropped) user views in the snapshot, ordered by lowercased name.
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Vec::new()
@@ -1397,6 +1421,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
 
     fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
         self.0.view_def(name)
+    }
+
+    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+        self.0.resolve_relation(name)
     }
 }
 

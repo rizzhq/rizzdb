@@ -273,6 +273,8 @@ pub(crate) struct TableRef {
     pub with_ordinality: bool,
     /// Optional explicit column alias list (`AS alias(c1, c2, ...)`).
     pub column_aliases: Vec<String>,
+    /// Source byte span of the relation name token(s) for canonical view schema qualification.
+    pub name_span: Option<(usize, usize)>,
 }
 
 impl TableRef {
@@ -1888,9 +1890,12 @@ impl<'a> Parser<'a> {
                 table_func: None,
                 with_ordinality: false,
                 column_aliases,
+                name_span: None,
             });
         }
+        let name_start = self.spans.get(self.pos).map(|(s, _)| *s);
         let name = self.parse_table_name()?;
+        let name_end = self.spans.get(self.pos.saturating_sub(1)).map(|(_, e)| *e);
         if self.consume_if(&Token::LParen) {
             let mut args = Vec::new();
             if self.peek() != Some(&Token::RParen) {
@@ -1929,6 +1934,7 @@ impl<'a> Parser<'a> {
                 table_func: Some((func_name, args)),
                 with_ordinality,
                 column_aliases,
+                name_span: None,
             });
         }
         let alias = self.parse_optional_table_alias()?;
@@ -1939,6 +1945,7 @@ impl<'a> Parser<'a> {
             table_func: None,
             with_ordinality: false,
             column_aliases: Vec::new(),
+            name_span: name_start.zip(name_end),
         })
     }
 
@@ -5258,6 +5265,7 @@ fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
             table_func: None,
             with_ordinality: false,
             column_aliases: Vec::new(),
+            name_span: None,
         }),
         joins: Vec::new(),
         filter: None,

@@ -296,6 +296,8 @@ pub struct BoundInsert {
     pub slots: Vec<rizzdb_core::ColumnId>,
     /// Optional `OVERRIDING {SYSTEM | USER} VALUE` modifier.
     pub overriding: Option<crate::parser::OverridingKind>,
+    /// Identity columns whose `SELECT` source values are overridden with their `DEFAULT`.
+    pub overridden_slots: Vec<rizzdb_core::ColumnId>,
     /// The rows to insert.
     pub source: BoundInsertSource,
     /// The default expression of each column that has one (SQL text, bound constant).
@@ -501,6 +503,7 @@ fn target_select(
             table_func: None,
             with_ordinality: false,
             column_aliases: Vec::new(),
+            name_span: None,
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -979,6 +982,7 @@ fn bind_insert(
         def,
         slots,
         overriding,
+        overridden_slots: Vec::new(),
         source,
         defaults,
         on_conflict,

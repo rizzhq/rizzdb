@@ -445,20 +445,30 @@ pub(super) fn enforce_identity_rules(
                 return Ok(());
             }
             if ins.overriding == Some(rizzdb_sql::OverridingKind::User) {
-                if let rizzdb_sql::BoundInsertSource::Values(rows) = &mut ins.source {
-                    for (pos, &slot) in ins.slots.iter().enumerate() {
-                        if any_identity_cols.iter().any(|(cid, _)| *cid == slot) {
-                            for row in rows.iter_mut() {
-                                if let Some(cell) = row.get_mut(pos) {
-                                    *cell = rizzdb_sql::BoundAssign::Default(None);
+                match &mut ins.source {
+                    rizzdb_sql::BoundInsertSource::Values(rows) => {
+                        for (pos, &slot) in ins.slots.iter().enumerate() {
+                            if any_identity_cols.iter().any(|(cid, _)| *cid == slot) {
+                                for row in rows.iter_mut() {
+                                    if let Some(cell) = row.get_mut(pos) {
+                                        *cell = rizzdb_sql::BoundAssign::Default(None);
+                                    }
                                 }
                             }
                         }
                     }
+                    rizzdb_sql::BoundInsertSource::Select(_) => {
+                        for &slot in &ins.slots {
+                            if any_identity_cols.iter().any(|(cid, _)| *cid == slot)
+                                && !ins.overridden_slots.contains(&slot)
+                            {
+                                ins.overridden_slots.push(slot);
+                            }
+                        }
+                    }
                 }
-                return Ok(());
-            }
-            if ins.overriding != Some(rizzdb_sql::OverridingKind::System) && !always_cols.is_empty()
+            } else if ins.overriding != Some(rizzdb_sql::OverridingKind::System)
+                && !always_cols.is_empty()
             {
                 for (pos, &slot) in ins.slots.iter().enumerate() {
                     if let Some((_, col_name)) = always_cols.iter().find(|(cid, _)| *cid == slot) {
@@ -477,6 +487,25 @@ pub(super) fn enforce_identity_rules(
                                 ),
                             });
                         }
+                    }
+                }
+            }
+            // `ON CONFLICT DO UPDATE` follows the same `GENERATED ALWAYS` rule as `UPDATE`,
+            // regardless of any `OVERRIDING` clause on the `INSERT`.
+            if !always_cols.is_empty()
+                && let Some(oc) = &ins.on_conflict
+                && let Some((assigns, _)) = &oc.update
+            {
+                for (target_cid, assign) in assigns {
+                    if let Some((_, col_name)) =
+                        always_cols.iter().find(|(cid, _)| cid == target_cid)
+                        && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
+                    {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "column \"{col_name}\" can only be updated to DEFAULT"
+                            ),
+                        });
                     }
                 }
             }

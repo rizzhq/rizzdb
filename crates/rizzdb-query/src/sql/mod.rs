@@ -162,7 +162,11 @@ impl PreparedSql {
         statement: &std::sync::Arc<crate::Statement>,
     ) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
-        let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
+        let declared = {
+            let ro = engine.begin_read_only();
+            let _g = ro.enter_statement(statement.shared());
+            agreement::described_if_rows(&ro, &self.stmt, params)
+        };
         self.check_params(params)?;
         statement.check_now()?;
         let res = exec_stmt_on_engine(
@@ -471,7 +475,11 @@ pub fn execute_sql_with(
 ) -> Result<SqlResult> {
     let stmt = parse(sql)?;
     #[cfg(feature = "testing")]
-    let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
+    let declared = {
+        let ro = engine.begin_read_only();
+        let _g = ro.enter_statement(statement.shared());
+        agreement::described_if_rows(&ro, &stmt, &[])
+    };
     statement.check_now()?;
     let res = exec_stmt_on_engine(
         engine,

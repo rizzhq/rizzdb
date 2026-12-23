@@ -2435,3 +2435,99 @@ fn prepared_fts_and_json_deltas_work_across_dml_and_run_in_prepare() {
 
     engine.close().unwrap();
 }
+
+#[test]
+fn staged_ddl_truncates_future_views_schemas_and_sequences() {
+    let vfs = Arc::new(SimVfs::new(7741));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // Base table so snapshots start at CatalogVersion(1).
+    let base_schema = TableDefInput {
+        name: "base_t".into(),
+        columns: vec![ColumnDef {
+            name: "id".into(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }],
+        primary_key: vec![ColumnId::new(0)],
+    };
+    engine.create_table(base_schema).unwrap();
+
+    // T1 starts before T2 commits a view, schema, and sequence.
+    let mut t1 = engine.begin();
+
+    // T2 commits a new schema, view, and sequence after T1's snapshot.
+    {
+        let mut t2 = engine.begin();
+        t2.create_schema("future_schema", false).unwrap();
+        t2.create_view(
+            rizzdb_core::ViewDef {
+                name: "future_view".into(),
+                sql: "SELECT id FROM base_t".into(),
+                columns: vec![("id".into(), DataType::Int64)],
+                deps: vec![],
+            },
+            false,
+        )
+        .unwrap();
+        t2.create_sequence(
+            rizzdb_core::SequenceDef::new_default("future_seq".into(), DataType::Int64, None, None)
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+        t2.commit().unwrap();
+    }
+
+    // Trigger T1's `ensure_staged_ddl` AFTER T2 committed. T1's staged catalog MUST truncate
+    // T2's newer view/schema/sequence entries so T1 never sees T2's objects AND T1's own staged
+    // objects remain visible inside T1.
+    t1.create_schema("own_schema", false).unwrap();
+    t1.create_view(
+        rizzdb_core::ViewDef {
+            name: "own_view".into(),
+            sql: "SELECT id FROM base_t".into(),
+            columns: vec![("id".into(), DataType::Int64)],
+            deps: vec![],
+        },
+        false,
+    )
+    .unwrap();
+    t1.create_sequence(
+        rizzdb_core::SequenceDef::new_default("own_seq".into(), DataType::Int64, None, None)
+            .unwrap(),
+        false,
+    )
+    .unwrap();
+
+    // T2's post-snapshot objects must NOT leak into T1.
+    assert!(
+        !t1.schema_exists("future_schema"),
+        "future schema leaked into T1 staged DDL"
+    );
+    assert!(
+        t1.view("future_view").is_none(),
+        "future view leaked into T1 staged DDL"
+    );
+    assert!(
+        t1.sequence_def("future_seq").is_none(),
+        "future sequence leaked into T1 staged DDL"
+    );
+
+    // T1's own staged objects MUST remain visible (not shadowed by out-of-order versions).
+    assert!(
+        t1.schema_exists("own_schema"),
+        "T1's own staged schema vanished"
+    );
+    assert!(
+        t1.view("own_view").is_some(),
+        "T1's own staged view vanished"
+    );
+    assert!(
+        t1.sequence_def("own_seq").is_some(),
+        "T1's own staged sequence vanished"
+    );
+
+    drop(t1);
+    engine.close().unwrap();
+}

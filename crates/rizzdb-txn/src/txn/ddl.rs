@@ -209,6 +209,21 @@ impl<'e> Txn<'e> {
                 .lifecycle
                 .partition_point(|e| e.version <= base_version);
             overlay.catalog.lifecycle.truncate(l_end);
+            let v_end = overlay
+                .catalog
+                .views
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.views.truncate(v_end);
+            let s_end = overlay
+                .catalog
+                .schemas
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.schemas.truncate(s_end);
+            let q_end = overlay
+                .catalog
+                .sequences
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.sequences.truncate(q_end);
             let base_table_count = overlay
                 .catalog
                 .tables

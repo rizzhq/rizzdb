@@ -46,6 +46,25 @@ pub use parser::SqlArithOp;
 /// A column name as written, and the value set of an `IN` list, as the typed IR holds them.
 pub use parser::{ColRef, InValueSet, OverridingKind};
 
+/// Result of resolving a relation name in `search_path` order across both base tables and views.
+#[derive(Clone, Debug)]
+pub enum ResolvedRelation {
+    /// A base table or system catalog view, with its canonical schema name.
+    Table {
+        /// Resolved table identifier.
+        id: TableId,
+        /// Canonical schema name (`"public"`, user schema, `"pg_catalog"`, or `"information_schema"`).
+        schema: String,
+    },
+    /// A persisted user view, with its canonical schema name.
+    View {
+        /// Resolved view definition.
+        def: std::sync::Arc<rizzdb_core::ViewDef>,
+        /// Canonical schema name (`"public"` or user schema).
+        schema: String,
+    },
+}
+
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
 ///
 /// Implemented by `rizzdb-query`'s `Reader` types; keeps `rizzdb-sql` strictly below storage and
@@ -58,6 +77,30 @@ pub trait CatalogLookup {
     /// Returns the snapshot's [`rizzdb_core::ViewDef`] for `name`, if one exists.
     fn view_def(&self, _name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
         None
+    }
+    /// Resolves `name` schema-by-schema across both base tables and user views in `search_path`
+    /// order so a view in an earlier schema shadows a table in a later schema.
+    fn resolve_relation(&self, name: &str) -> Result<ResolvedRelation> {
+        match self.table_id(name) {
+            Ok(id) => {
+                let def = self.table_def(id)?;
+                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+                Ok(ResolvedRelation::Table {
+                    id,
+                    schema: schema.to_owned(),
+                })
+            }
+            Err(rizzdb_core::Error::UnknownTableName { .. }) => match self.view_def(name) {
+                Some(def) => {
+                    let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                    Ok(ResolvedRelation::View { def, schema })
+                }
+                None => Err(rizzdb_core::Error::UnknownTableName {
+                    name: name.to_owned(),
+                }),
+            },
+            Err(e) => Err(e),
+        }
     }
 }
 
