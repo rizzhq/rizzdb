@@ -1,0 +1,72 @@
+# Scheduled online backup CronJob (`BACKUP TO` -> offline verify -> GCS/S3 upload).
+# Set BACKUP_URI to your `gs://...` or `s3://...` bucket prefix and attach Workload Identity /
+# IRSA to the ServiceAccount before enabling (`suspend: false`).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rizzdb-backup
+  namespace: rizzdb
+  labels:
+    app.kubernetes.io/name: rizzdb-backup
+    app.kubernetes.io/part-of: rizzdb
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/rizzhq/rizzdb-server:latest
+              command:
+                - python3
+                - /scripts/rizzdb-backup.py
+                - backup
+                - --host
+                - rizzdb-rw.rizzdb.svc.cluster.local
+                - --port
+                - "5432"
+                - --user
+                - "$(RIZZDB_USER)"
+                - --staging-root
+                - /backups
+                - --uri
+                - "$(BACKUP_URI)"
+              env:
+                - name: RIZZDB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: rizzdb-auth
+                      key: username
+                - name: RIZZDB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: rizzdb-auth
+                      key: password
+                - name: BACKUP_URI
+                  value: "gs://CHANGE-ME-rizzdb-backups/prod"
+              securityContext:
+                privileged: false
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: backups-rizzdb-0
