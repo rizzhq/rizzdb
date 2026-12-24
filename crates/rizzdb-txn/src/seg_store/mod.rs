@@ -439,6 +439,38 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         self.load_snapshot()
     }
 
+    /// Parks on `ready_cv` until initial build completes, `timeout` elapses, or `closed()`
+    /// becomes true. Wakes immediately on `ready_cv.notify_all()` without spinning.
+    pub(crate) fn wait_ready_timeout(
+        &self,
+        timeout: Duration,
+        clock: &dyn crate::Clock,
+        closed: &dyn Fn() -> bool,
+    ) -> Option<Arc<F::Snapshot>> {
+        if let Some(snap) = self.load_snapshot() {
+            return Some(snap);
+        }
+        let deadline = clock.now().saturating_add(timeout);
+        let mut st = engine_lock(&self.state);
+        while st.build_state.is_active_scan() && !st.dropped && !closed() {
+            if let Some(snap) = self.load_snapshot() {
+                return Some(snap);
+            }
+            let now = clock.now();
+            if now >= deadline {
+                break;
+            }
+            let step = deadline.saturating_since(now).min(Duration::from_millis(5));
+            let (guard, _) = self
+                .ready_cv
+                .wait_timeout(st, step)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+        drop(st);
+        self.load_snapshot()
+    }
+
     /// Returns `(lower, upper, replay_from, delta_count, frozen_count, delta_bytes, building, dropped)`.
     pub(crate) fn status(
         &self,
@@ -1370,4 +1402,74 @@ impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
 /// Removes an uncommitted temp `.seg` file on disk (best-effort cleanup).
 pub(crate) fn remove_seg_file(vfs: &dyn Vfs, file_id: FileId) {
     let _ = vfs.remove(&file_name(file_id, FileKind::IndexSegment));
+}
+
+#[cfg(test)]
+mod wait_ready_tests {
+    use super::*;
+    use crate::Clock;
+    use crate::bitmap_segments::BitmapFamily;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn wait_ready_timeout_parks_and_wakes_immediately_on_notify() {
+        let clock = crate::SystemClock::new();
+        let def = IndexDef::bitmap(
+            IndexId::new(1),
+            "idx_test",
+            TableId::new(1),
+            ColumnId::new(0),
+        );
+        let state = SegmentIndexState::<BitmapFamily> {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: BitmapFamily::empty_delta(&Vec::new()),
+            replay_from: Timestamp::ZERO,
+            lower: Timestamp::ZERO,
+            upper: Timestamp::ZERO,
+            build_state: BuildState::ActiveScan {
+                scan_ts: Timestamp::ZERO,
+                staged_deltas: Vec::new(),
+            },
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        let live = Arc::new(LiveSegmentIndex::<BitmapFamily>::new(
+            def,
+            Vec::new(),
+            state,
+        ));
+        // 1. Timeout expires promptly when still building and not notified.
+        let t0 = clock.now();
+        let none = live.wait_ready_timeout(Duration::from_millis(20), &clock, &|| false);
+        assert!(none.is_none());
+        let elapsed = clock.now().saturating_since(t0);
+        assert!(
+            elapsed >= Duration::from_millis(15) && elapsed < Duration::from_secs(2),
+            "unexpected timeout wait duration: {elapsed:?}"
+        );
+
+        // 2. Wakes immediately when build completes and notifies `ready_cv`.
+        let live_bg = Arc::clone(&live);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let mut st = engine_lock(&live_bg.state);
+            st.build_state = BuildState::Live;
+            let snap = Arc::new(st.snapshot(&live_bg.def, &live_bg.spec));
+            *write(&live_bg.published) = Some(snap);
+            drop(st);
+            live_bg.ready_cv.notify_all();
+        });
+
+        let t1 = clock.now();
+        let got = live.wait_ready_timeout(Duration::from_secs(5), &clock, &|| false);
+        let wake_elapsed = clock.now().saturating_since(t1);
+        handle.join().unwrap();
+        assert!(got.is_some(), "expected snapshot after ready_cv wakeup");
+        assert!(
+            wake_elapsed < Duration::from_secs(1),
+            "wait_ready_timeout should wake immediately on notify, took {wake_elapsed:?}"
+        );
+    }
 }
