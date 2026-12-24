@@ -16,6 +16,15 @@ bulk seeding + index build), turning every bottleneck into a deterministic synth
 `rizzdb-bench` and optimizing the general-purpose engine (never special-casing demo schemas or
 queries).
 
+## Guardrails (Non-Negotiable)
+
+- **Zero compromise on correctness:** Every optimization must preserve exact MVCC snapshot
+  isolation, SQL semantics (`NULL`, types, tie-breaking, error codes), cancellation, and resource
+  bounds, verified by differential/oracle and spill tests.
+- **One unified path over special-case fast paths:** Always prefer strengthening one clean,
+  general-purpose planner/operator/index execution path rather than adding narrow special-case
+  branches for specific query shapes, schemas, or demo patterns.
+
 ## High-Level Design
 
 1. **Real-workload capture & profiling (local / dedicated bench host — never production demo):**
