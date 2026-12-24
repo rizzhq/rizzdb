@@ -1287,7 +1287,8 @@ fn query_profile_and_explain_analyze() {
     assert!(p.phase_calls(Phase::OrderedRead) >= 1, "{p}");
 
     // An aggregate over a join: a scan, a build, a probe, an aggregate; the phases are exclusive.
-    let sql = "SELECT c.name, COUNT(*) AS n, SUM(i.price) AS total \
+    // `AVG(i.price)` without `c.id` in `GROUP BY` exercises the standard HashJoin + HashAggregate path.
+    let sql = "SELECT c.name, COUNT(*) AS n, SUM(i.price) AS total, AVG(i.price) AS avg_p \
                FROM items i JOIN cats c ON i.cat = c.id GROUP BY c.name ORDER BY c.name ASC";
     let (rows, p) = profile::capture(|| db.query(sql));
     assert_eq!(rows.unwrap().len(), 3);

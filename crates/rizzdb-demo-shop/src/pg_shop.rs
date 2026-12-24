@@ -1332,37 +1332,60 @@ impl PgShopApp {
             return Err("checkout requires at least one item".to_owned());
         }
 
-        let mut conn = self.pool.get()?;
-        let t0 = Instant::now();
-        let start_ms = now_unix_ms();
-        let start_ns = now_unix_ns();
-        conn.query("BEGIN")?;
-
-        let mut total_cents = 0i64;
-        let mut resolved: Vec<(i64, i64, i64, i64)> = Vec::new();
+        // Parse and coalesce duplicate product IDs in deterministic sorted order for deadlock-free
+        // batch locking (`SELECT ... WHERE id IN (...) ORDER BY id FOR UPDATE`).
+        let mut requested: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
         for item in items {
             let pid = item
                 .get("product_id")
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| "invalid product_id".to_owned())?;
             let qty = item.get("qty").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-            let sel = conn.query(&format!(
-                "SELECT stock, price_cents, category_id FROM products WHERE id = {pid} FOR UPDATE"
-            ));
-            let res = match sel {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = conn.query("ROLLBACK");
-                    return Err(e);
-                }
-            };
-            let Some(row) = res.rows.first() else {
+            *requested.entry(pid).or_insert(0) += qty;
+        }
+        let id_list = requested
+            .keys()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut conn = self.pool.get()?;
+        let t0 = Instant::now();
+        let start_ms = now_unix_ms();
+        let start_ns = now_unix_ns();
+        conn.query("BEGIN")?;
+
+        let sel = conn.query(&format!(
+            "SELECT id, stock, price_cents, category_id FROM products WHERE id IN ({id_list}) ORDER BY id FOR UPDATE"
+        ));
+        let sel_res = match sel {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(e);
+            }
+        };
+        let mut by_id: std::collections::HashMap<i64, (i64, i64, i64)> =
+            std::collections::HashMap::with_capacity(sel_res.rows.len());
+        for row in &sel_res.rows {
+            let pid = row.get_i64("id").unwrap_or(0);
+            by_id.insert(
+                pid,
+                (
+                    row.get_i64("stock").unwrap_or(0),
+                    row.get_i64("price_cents").unwrap_or(0),
+                    row.get_i64("category_id").unwrap_or(1),
+                ),
+            );
+        }
+
+        let mut total_cents = 0i64;
+        let mut resolved: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(requested.len());
+        for (pid, qty) in requested {
+            let Some(&(stock, price, cid)) = by_id.get(&pid) else {
                 let _ = conn.query("ROLLBACK");
                 return Err(format!("product {pid} not found"));
             };
-            let stock = row.get_i64("stock").unwrap_or(0);
-            let price = row.get_i64("price_cents").unwrap_or(0);
-            let cid = row.get_i64("category_id").unwrap_or(1);
             if stock < qty {
                 let _ = conn.query("ROLLBACK");
                 return Err(format!("insufficient stock for product {pid}"));
@@ -1386,16 +1409,21 @@ impl PgShopApp {
             let _ = conn.query("ROLLBACK");
             return Err(e);
         }
+        let mut values_sql = Vec::with_capacity(resolved.len());
         for (pid, cid, qty, price) in &resolved {
             let item_id = self.next_item_id.fetch_add(1, Ordering::Relaxed);
             let line_total = price * qty;
-            if let Err(e) = conn.query(&format!(
-                "INSERT INTO order_items (id, order_id, product_id, category_id, qty, unit_price_cents, line_total_cents) \
-                 VALUES ({item_id}, {order_id}, {pid}, {cid}, {qty}, {price}, {line_total})"
-            )) {
-                let _ = conn.query("ROLLBACK");
-                return Err(e);
-            }
+            values_sql.push(format!(
+                "({item_id}, {order_id}, {pid}, {cid}, {qty}, {price}, {line_total})"
+            ));
+        }
+        if let Err(e) = conn.query(&format!(
+            "INSERT INTO order_items (id, order_id, product_id, category_id, qty, unit_price_cents, line_total_cents) \
+             VALUES {}",
+            values_sql.join(", ")
+        )) {
+            let _ = conn.query("ROLLBACK");
+            return Err(e);
         }
         conn.query("COMMIT")?;
 

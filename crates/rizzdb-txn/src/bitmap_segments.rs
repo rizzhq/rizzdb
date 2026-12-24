@@ -338,13 +338,9 @@ impl SegmentFamily for BitmapFamily {
         old_by_row: &BTreeMap<RowId, Vec<Value>>,
     ) -> (Vec<Self::RowChange>, Self::ChangeMeta) {
         let positions = def.bitmap_positions();
-        let pos_proj_idx: Vec<usize> = positions
+        let pos_proj_idx: Vec<Option<usize>> = positions
             .iter()
-            .map(|p| {
-                proj_cols
-                    .binary_search(&p.column)
-                    .expect("bitmap column in projection")
-            })
+            .map(|p| proj_cols.binary_search(&p.column).ok())
             .collect();
         let mut changes = Vec::with_capacity(ops.len());
         let mut skips = vec![0u64; positions.len()];
@@ -356,15 +352,26 @@ impl SegmentFamily for BitmapFamily {
             }
             let old_codes = match op {
                 WriteOp::Insert(_) | WriteOp::Cancelled => None,
-                WriteOp::Update(..) | WriteOp::Patch(..) | WriteOp::Delete(..) => {
-                    old_by_row.get(&id).map(|vals| {
-                        positions
-                            .iter()
-                            .zip(&pos_proj_idx)
-                            .map(|(p, &pi)| p.code_of(&vals[pi]))
-                            .collect::<Vec<Value>>()
-                    })
-                }
+                WriteOp::Update(..) | WriteOp::Delete(..) => old_by_row.get(&id).map(|vals| {
+                    positions
+                        .iter()
+                        .zip(&pos_proj_idx)
+                        .map(|(p, pi)| p.code_of(&vals[pi.expect("bitmap column in projection")]))
+                        .collect::<Vec<Value>>()
+                }),
+                WriteOp::Patch(row, changed, ..) => old_by_row.get(&id).map(|vals| {
+                    positions
+                        .iter()
+                        .zip(&pos_proj_idx)
+                        .map(|(p, pi)| {
+                            if changed.contains(&p.column) {
+                                p.code_of(&vals[pi.expect("bitmap column in projection")])
+                            } else {
+                                p.code_of(row.slot(table_def, p.column))
+                            }
+                        })
+                        .collect::<Vec<Value>>()
+                }),
             };
             let new_codes = match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {

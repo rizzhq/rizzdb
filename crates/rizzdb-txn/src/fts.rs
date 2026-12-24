@@ -473,13 +473,9 @@ impl SegmentFamily for FtsFamily {
         proj_cols: &[ColumnId],
         old_by_row: &BTreeMap<RowId, Vec<Value>>,
     ) -> (Vec<Self::RowChange>, Self::ChangeMeta) {
-        let col_indices: Vec<usize> = columns
+        let col_indices: Option<Vec<usize>> = columns
             .iter()
-            .map(|c| {
-                proj_cols
-                    .binary_search(c)
-                    .expect("fts column in projection")
-            })
+            .map(|c| proj_cols.binary_search(c).ok())
             .collect();
         let mut old_title = String::new();
         let mut old_body = String::new();
@@ -507,12 +503,8 @@ impl SegmentFamily for FtsFamily {
                     }
                     extract_title_body_into(row, table_def, columns, &mut new_title, &mut new_body);
                     if let Some(vals) = old_by_row.get(&rid) {
-                        extract_title_body_from_slice(
-                            vals,
-                            &col_indices,
-                            &mut old_title,
-                            &mut old_body,
-                        );
+                        let idxs = col_indices.as_deref().expect("fts column in projection");
+                        extract_title_body_from_slice(vals, idxs, &mut old_title, &mut old_body);
                         if old_title == new_title && old_body == new_body {
                             continue;
                         }
@@ -537,12 +529,8 @@ impl SegmentFamily for FtsFamily {
                     let Some(vals) = old_by_row.get(&rid) else {
                         continue;
                     };
-                    extract_title_body_from_slice(
-                        vals,
-                        &col_indices,
-                        &mut old_title,
-                        &mut old_body,
-                    );
+                    let idxs = col_indices.as_deref().expect("fts column in projection");
+                    extract_title_body_from_slice(vals, idxs, &mut old_title, &mut old_body);
                     let old_dl =
                         PreparedFtsDoc::doc_len_of_text(&old_title, &old_body, &mut scratch);
                     changes.push(FtsRowChange {

@@ -2384,6 +2384,54 @@ fn unified_bitmap_and_json_bitmap_aggregate_and_count_parity() {
                 "SELECT attrs->>'score', COUNT(*) FROM {t} GROUP BY attrs->>'score' ORDER BY 1 ASC NULLS LAST",
                 None,
             ),
+            // Discrete unbanded bitmap range predicates (`>=`, `<=`, empty range).
+            (
+                "SELECT COUNT(*) FROM {t} WHERE grp >= 2",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE grp >= 2 AND grp <= 3",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE grp >= 2",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT active, COUNT(*) FROM {t} WHERE grp >= 2 GROUP BY active ORDER BY active ASC",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE grp >= 2 GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            // Banded bitmap range predicates composed with extremes, scalar facets, and JSON facets.
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE stock >= 10 AND stock <= 50",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT grp, COUNT(*) FROM {t} WHERE stock >= 10 AND stock <= 50 GROUP BY grp ORDER BY grp ASC NULLS LAST",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE grp = 1 AND stock >= 10 AND stock <= 50 GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            // Conditional-count bitmap pushdown (SUM(CASE ...), COUNT(*) FILTER, COUNT(CASE ...),
+            // multi-column histograms, non-empty 0-match ELSE 0 vs ELSE NULL, and empty input).
+            (
+                "SELECT SUM(CASE WHEN grp >= 2 THEN 1 ELSE 0 END), SUM(CASE WHEN grp >= 3 THEN 1 ELSE 0 END), SUM(CASE WHEN grp >= 99 THEN 1 ELSE 0 END), SUM(CASE WHEN grp >= 99 THEN 1 END) FROM {t}",
+                Some("BitmapConditionalAggregate"),
+            ),
+            (
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE active = true), COUNT(CASE WHEN grp = 1 THEN 1 END) FROM {t} WHERE stock >= 10 AND stock <= 50",
+                Some("BitmapConditionalAggregate"),
+            ),
+            (
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE active = true), SUM(CASE WHEN grp >= 2 THEN 1 ELSE 0 END), SUM(CASE WHEN grp >= 2 THEN 1 END) FROM {t} WHERE grp = 999",
+                Some("BitmapConditionalAggregate"),
+            ),
         ];
 
         // 1. Committed snapshot parity + EXPLAIN verification.

@@ -996,8 +996,43 @@ impl crate::Txn<'_> {
         prefilter_exact: bool,
         predicate_columns: &[rizzdb_core::ColumnId],
         output_columns: &[rizzdb_core::ColumnId],
-        mut predicate: impl FnMut(&Row) -> bool,
+        predicate: impl FnMut(&Row) -> bool,
     ) -> rizzdb_core::Result<rizzdb_core::Batch> {
+        Ok(self
+            .index_range_filter_limit_columns_bounded(
+                i,
+                range,
+                desc,
+                limit,
+                tie,
+                prefilter,
+                prefilter_exact,
+                None,
+                predicate_columns,
+                output_columns,
+                predicate,
+            )?
+            .expect("unbounded filter limit never hits walk cap"))
+    }
+
+    /// Like [`Self::index_range_filter_limit_columns`], aborting and returning `Ok(None)` when
+    /// `max_walk` index entries have been examined without reaching `limit` or the end of `range`,
+    /// so the caller can fall back to scanning `prefilter` directly into a bounded Top-N sort.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_range_filter_limit_columns_bounded(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<crate::Prefilter<'_>>,
+        prefilter_exact: bool,
+        max_walk: Option<usize>,
+        predicate_columns: &[rizzdb_core::ColumnId],
+        output_columns: &[rizzdb_core::ColumnId],
+        mut predicate: impl FnMut(&Row) -> bool,
+    ) -> rizzdb_core::Result<Option<rizzdb_core::Batch>> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let def = self.def_of(table)?.clone();
@@ -1009,7 +1044,7 @@ impl crate::Txn<'_> {
                     .collect(),
             };
             if limit == 0 || range.is_empty() {
-                return Ok(empty_batch());
+                return Ok(Some(empty_batch()));
             }
             let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
             let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
@@ -1017,7 +1052,7 @@ impl crate::Txn<'_> {
                 && c.is_empty()
                 && (rows_includes_own || !self.has_writes_for_table(table))
             {
-                return Ok(empty_batch());
+                return Ok(Some(empty_batch()));
             }
             let dirty_if_exact = if prefilter_exact {
                 allowed.as_ref().and_then(|(_, d)| d.as_ref())
@@ -1039,6 +1074,7 @@ impl crate::Txn<'_> {
             };
             let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
             let mut cutoff_tie: Option<Vec<Value>> = None;
+            let mut total_walked = 0usize;
             loop {
                 let (ix, mut entries) = if desc {
                     self.index_read_rev(i, &cur_range, Some(chunk_size))?
@@ -1049,6 +1085,7 @@ impl crate::Txn<'_> {
                 if fetched_count == 0 {
                     break;
                 }
+                total_walked = total_walked.saturating_add(fetched_count);
                 let last_key = entries[fetched_count - 1].0.clone();
                 let mut done_after_chunk = false;
                 if let Some(ref at) = cutoff_tie
@@ -1080,6 +1117,9 @@ impl crate::Txn<'_> {
                 if done_after_chunk || fetched_count < chunk_size {
                     break;
                 }
+                if max_walk.is_some_and(|cap| total_walked >= cap) {
+                    return Ok(None);
+                }
                 if desc {
                     cur_range.upper = std::ops::Bound::Excluded(last_key);
                 } else {
@@ -1088,15 +1128,15 @@ impl crate::Txn<'_> {
                 chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
             }
             if accepted.is_empty() {
-                return Ok(empty_batch());
+                return Ok(Some(empty_batch()));
             }
             if output_columns.is_empty() {
                 let mut row_ids: Vec<RowId> = accepted.into_iter().map(|(_, id, _)| id).collect();
                 row_ids.sort_unstable();
-                return Ok(rizzdb_core::Batch {
+                return Ok(Some(rizzdb_core::Batch {
                     row_ids,
                     columns: Vec::new(),
-                });
+                }));
             }
             let mut own: Vec<(RowId, &Row)> = accepted
                 .iter()
@@ -1110,13 +1150,13 @@ impl crate::Txn<'_> {
                 .collect();
             ids.sort_unstable();
             let committed = self.fetch_from_store(&*authority, &def, &ids, output_columns)?;
-            crate::index::merge_batch(
+            Ok(Some(crate::index::merge_batch(
                 committed,
                 &own,
                 &def,
                 output_columns,
                 self.engine.blob_reader.as_ref(),
-            )
+            )?))
         })
     }
 

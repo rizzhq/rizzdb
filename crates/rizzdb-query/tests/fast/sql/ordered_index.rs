@@ -1520,3 +1520,260 @@ fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediat
         }
     }
 }
+
+#[test]
+fn planner_stop_prefilter_walk_cap_json_cost_and_patch_derived_skip() {
+    use rizzdb_core::{ColumnId, KeyRange, RowId};
+
+    let vfs = Arc::new(SimVfs::new(7744));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // 1. Un-prefiltered PK Read::Stop must NOT override a selective secondary equality index.
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            total BIGINT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
+    )
+    .unwrap();
+    wait_ordered_indexes_ready(&engine, "orders");
+    let order_vals: Vec<String> = (1..=5_000_i64)
+        .map(|id| {
+            let uid = if id == 10 || id == 20 {
+                1
+            } else {
+                (id % 500) + 2
+            };
+            format!("({id}, {uid}, {})", id * 100)
+        })
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO orders VALUES {}", order_vals.join(",")),
+    )
+    .unwrap();
+    engine.checkpoint_flushing().unwrap();
+
+    let order_sql = "SELECT id, total FROM orders WHERE user_id = 1 ORDER BY id DESC LIMIT 20";
+    let order_plan = match execute_sql(&engine, &format!("EXPLAIN {order_sql}")).unwrap() {
+        SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        order_plan.contains("OrderedIndex idx_orders_user"),
+        "expected OrderedIndex idx_orders_user over un-prefiltered PK Stop, got:\n{order_plan}"
+    );
+    assert_eq!(
+        query_rows(&engine, order_sql),
+        vec![
+            vec![Value::Int64(20), Value::Int64(2000)],
+            vec![Value::Int64(10), Value::Int64(1000)],
+        ]
+    );
+
+    // 2. Partition-scoped Prefilter::Rows selectivity, reverse bounded walk cap, unshredded JSON
+    //    reconstruction cost, and WriteOp::Patch skipping untouched JSON_BITMAP/FTS columns.
+    execute_sql(
+        &engine,
+        "CREATE TABLE catalog (
+            id BIGINT PRIMARY KEY,
+            category_id BIGINT NOT NULL,
+            rating BIGINT NOT NULL,
+            price BIGINT NOT NULL,
+            stock BIGINT NOT NULL,
+            in_stock BOOL NOT NULL,
+            name TEXT NOT NULL,
+            specs JSON NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_bm ON catalog USING BITMAP (category_id, in_stock, rating)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_specs ON catalog USING BITMAP (specs)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_fts ON catalog USING FULLTEXT (name)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_rating ON catalog USING ORDERED (category_id, rating, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_price ON catalog USING ORDERED (price, id)",
+    )
+    .unwrap();
+    wait_ordered_indexes_ready(&engine, "catalog");
+
+    let mut cat_vals = Vec::new();
+    for id in 1..=6_000_i64 {
+        let cid = (id % 6) + 1;
+        let rating = (id % 20) + 31;
+        // Put all 'wireless' items in category 4 with low prices so reverse price walk scans
+        // many non-matching entries first.
+        let (price, name) = if cid == 4 && id <= 600 {
+            (id * 10, format!("wireless headset {id}"))
+        } else {
+            (100_000 + id * 10, format!("laptop workstation {id}"))
+        };
+        let cpu = match (id / 6) % 3 {
+            0 => "M4",
+            1 => "Core",
+            _ => "Ryzen",
+        };
+        let ram = if id % 2 == 0 { 16 } else { 32 };
+        let brand = if id % 4 == 0 { "Alpha" } else { "Beta" };
+        cat_vals.push(format!(
+            "({id}, {cid}, {rating}, {price}, 50, true, '{name}', JSON '{{\"cpu\":\"{cpu}\",\"ram\":{ram},\"brand\":\"{brand}\"}}')"
+        ));
+    }
+    for chunk in cat_vals.chunks(500) {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO catalog VALUES {}", chunk.join(",")),
+        )
+        .unwrap();
+    }
+    engine.checkpoint_flushing().unwrap();
+
+    // 2a. Partition-scoped Prefilter::Rows chooses idx_cat_rating over full JsonBitmapScan + Sort.
+    let json_order_sql = "SELECT id, rating FROM catalog \
+                          WHERE category_id = 1 AND specs->>'brand' = 'Alpha' \
+                          ORDER BY rating DESC, id DESC LIMIT 5";
+    let json_order_plan = match execute_sql(&engine, &format!("EXPLAIN {json_order_sql}")).unwrap()
+    {
+        SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        json_order_plan.contains("OrderedIndex idx_cat_rating"),
+        "expected OrderedIndex idx_cat_rating with partition-scoped Prefilter::Rows, got:\n{json_order_plan}"
+    );
+    let mut expected_top5: Vec<(i64, i64)> = (1..=6_000_i64)
+        .filter(|&id| (id % 6) + 1 == 1 && id % 4 == 0)
+        .map(|id| (id, (id % 20) + 31))
+        .collect();
+    expected_top5.sort_by_key(|&(id, r)| (std::cmp::Reverse(r), std::cmp::Reverse(id)));
+    expected_top5.truncate(5);
+    assert_eq!(
+        query_rows(&engine, json_order_sql),
+        expected_top5
+            .into_iter()
+            .map(|(id, r)| vec![Value::Int64(id), Value::Int64(r)])
+            .collect::<Vec<_>>()
+    );
+
+    // 2b. Unshredded JSON reconstruction cost: large category_id=1 slice with shredded JSON
+    //     aggregation prefers TableColumnsScan over full-JSON BitmapScan.
+    let shredded_sql = "SELECT specs->>'cpu', COUNT(*), AVG(JSON_INT(specs, 'ram')) \
+                        FROM catalog WHERE category_id = 1 GROUP BY specs->>'cpu' ORDER BY 1 ASC";
+    let shredded_plan = match execute_sql(&engine, &format!("EXPLAIN {shredded_sql}")).unwrap() {
+        SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        shredded_plan.contains("TableColumnsScan") && !shredded_plan.contains("BitmapScan"),
+        "expected shredded TableColumnsScan over unshredded BitmapScan, got:\n{shredded_plan}"
+    );
+    assert_eq!(query_rows(&engine, shredded_sql).len(), 3);
+
+    // 2c. Reverse cursor (prev_key_into) + bounded walk cap returns None when exceeded and
+    //     exact descending results when uncapped.
+    let fts_rev_sql = "SELECT id, price FROM catalog \
+                       WHERE MATCH (name) AGAINST ('wireless') \
+                       ORDER BY price DESC, id DESC LIMIT 5";
+    let mut expected_wireless: Vec<(i64, i64)> = (1..=600_i64)
+        .filter(|&id| (id % 6) + 1 == 4)
+        .map(|id| (id, id * 10))
+        .collect();
+    expected_wireless.sort_by_key(|&(id, p)| (std::cmp::Reverse(p), std::cmp::Reverse(id)));
+    expected_wireless.truncate(5);
+    assert_eq!(
+        query_rows(&engine, fts_rev_sql),
+        expected_wireless
+            .into_iter()
+            .map(|(id, p)| vec![Value::Int64(id), Value::Int64(p)])
+            .collect::<Vec<_>>()
+    );
+    {
+        let ro = engine.begin_read_only();
+        let tid = ro.table("catalog").unwrap();
+        let price_idx = ro
+            .indexes_of(tid)
+            .into_iter()
+            .find(|i| i.name == "idx_cat_price")
+            .unwrap()
+            .id;
+        let keep_low = rizzdb_txn::Candidates::from_sorted([RowId::new(1).sequence]);
+        let capped = ro
+            .index_range_filter_limit_columns_bounded(
+                price_idx,
+                &KeyRange::all(),
+                true,
+                5,
+                &(0..2),
+                Some(rizzdb_txn::Prefilter::Rows(&keep_low)),
+                true,
+                Some(32),
+                &[],
+                &[ColumnId::new(0)],
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            capped.is_none(),
+            "expected None when reverse walk cap (32) is exceeded"
+        );
+    }
+
+    // 2d. WriteOp::Patch touching only stock or (stock, in_stock) preserves JSON_BITMAP and FTS
+    //     parity without needing untouched JSON/text pre-images, while patching specs updates it.
+    execute_sql(&engine, "UPDATE catalog SET stock = 49 WHERE id = 3").unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE catalog SET stock = 0, in_stock = false WHERE id = 3",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM catalog WHERE in_stock = false"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM catalog WHERE id = 3 AND MATCH (name) AGAINST ('wireless')"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    execute_sql(
+        &engine,
+        "UPDATE catalog SET specs = JSON '{\"cpu\":\"M5\",\"ram\":64,\"brand\":\"Zeta\"}' WHERE id = 3",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM catalog WHERE specs->>'brand' = 'Zeta'"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+}

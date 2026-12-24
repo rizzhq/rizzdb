@@ -20,10 +20,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rizzdb_core::ast::{CmpOp, Order};
+use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::profile::{self, Phase};
-use rizzdb_core::query_memory::columns_bytes;
+use rizzdb_core::query_memory::{columns_bytes, value_bytes};
 use rizzdb_core::{
     Column, ColumnId, DataType, Error, Result, ResultBatch, SqlSetKey, TableDef, TableId, Value,
 };
@@ -32,6 +32,7 @@ use rizzdb_sql::{
     PlanAgg, ScopeId, SlotId, TypedExpr,
 };
 
+use crate::agg::AggState;
 use crate::aggregate::{self, Aggregate};
 use crate::expr::{Env, eval_row};
 use crate::select::{OUT_BATCH_ROWS, walk};
@@ -40,6 +41,14 @@ use crate::storage::Storage;
 
 /// Maximum `offset + limit` for unconditional Top-N late PK lookup.
 const TOPN_LATE_LOOKUP_MAX_KEEP: usize = 4_096;
+/// Maximum dimension table size for star-schema pre-aggregation pushdown (aggregating a much
+/// larger fact table by `fact.fk` before probing `dim` by PK).
+const STAR_SCHEMA_MAX_DIM_ROWS: u64 = 65_536;
+/// Minimum `fact_rows / dim_rows` fan-in ratio to prefer star-schema pre-aggregation when
+/// `fact` is larger than `dim`.
+const STAR_SCHEMA_MIN_FANIN: u64 = 4;
+/// Fixed per-group overhead charged in Stage-2 re-aggregation.
+const REAGG_GROUP_BYTES: usize = 96;
 
 /// Planned pre-aggregation pushdown with late dimension primary-key lookup.
 #[derive(Clone, Debug)]
@@ -62,6 +71,9 @@ pub(crate) struct PreAggJoin {
     out_types: Vec<DataType>,
     /// Optional Top-N early-stop plan when `ORDER BY` + `HAVING` depend only on Stage-1 columns.
     top_n: Option<TopNPlan>,
+    /// Stage-2 algebraic combiners when `GROUP BY` omits `dim.pk` / `fact.fk`, so distinct
+    /// dimension PKs that map to the same `dim_groups` key are merged after probing `dim`.
+    reagg_ops: Option<Vec<AggFunc>>,
 }
 
 /// Stage-2 Top-N early-stop metadata over Stage-1 `[fk, agg_0, ..., agg_{m-1}]` columns.
@@ -76,7 +88,8 @@ struct TopNPlan {
 }
 
 impl PreAggJoin {
-    /// Attempts to plan functional-dependency pre-aggregation pushdown for `s` and `ap`.
+    /// Attempts to plan functional-dependency or two-stage star-schema pre-aggregation pushdown
+    /// for `s` and `ap`.
     pub(crate) fn plan(
         s: &BoundSelect,
         ap: &AggregatePlan,
@@ -155,7 +168,15 @@ impl PreAggJoin {
             .fact_table
             .and_then(|t| storage.table_rows_estimate(t))
             .unwrap_or(dim_rows);
-        dim_rows > 0 && fact_rows <= dim_rows
+        if dim_rows == 0 {
+            return false;
+        }
+        if fact_rows <= dim_rows {
+            return true;
+        }
+        self.dim_filter.is_none()
+            && dim_rows <= STAR_SCHEMA_MAX_DIM_ROWS
+            && fact_rows >= dim_rows.saturating_mul(STAR_SCHEMA_MIN_FANIN)
     }
 
     /// Pushes `EXPLAIN` lines for this pre-aggregation join (`ADR-0086`).
@@ -170,8 +191,13 @@ impl PreAggJoin {
             Some(tn) => format!(" top_n={}", tn.keep),
             None => String::new(),
         };
+        let reagg = if self.reagg_ops.is_some() {
+            " reagg"
+        } else {
+            ""
+        };
         out.push(format!(
-            "PreAggJoin {} on=({pk_name}){top}",
+            "PreAggJoin {} on=({pk_name}){top}{reagg}",
             self.dim_def.name
         ));
         out.nest(|out| self.fact_agg.explain(env, storage, out))
@@ -182,7 +208,8 @@ impl PreAggJoin {
         self.fact_agg.number_scans(next);
     }
 
-    /// Executes Stage 1 pre-aggregation and Stage 2 late PK lookup into `dim`.
+    /// Executes Stage 1 pre-aggregation and Stage 2 late PK lookup (with optional algebraic
+    /// re-aggregation when `GROUP BY` omits `dim.pk`).
     pub(crate) fn run<'a>(
         &'a self,
         env: Env<'a>,
@@ -191,6 +218,9 @@ impl PreAggJoin {
         if let Some(tn) = &self.top_n {
             return self.run_top_n(tn, env, storage);
         }
+        if let Some(combiners) = &self.reagg_ops {
+            return self.run_reagg(combiners, env, storage);
+        }
         let iter = self.fact_agg.fold(env, storage)?;
         Ok(Box::new(StreamingDimLookup {
             plan: self,
@@ -198,6 +228,93 @@ impl PreAggJoin {
             storage,
             inner: iter,
         }))
+    }
+
+    /// Stage-2 dimension PK lookup followed by algebraic re-aggregation for queries whose
+    /// `GROUP BY` depends on non-PK `dim` columns (e.g. `GROUP BY c.name`).
+    fn run_reagg<'a>(
+        &'a self,
+        combiners: &[AggFunc],
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let mut held = Reservation::new(env.rc);
+        let metered = env.rc.metered();
+        let gcount = self.dim_groups.len();
+        let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
+        let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+
+        for batch in self.fact_agg.fold(env, storage)? {
+            env.rc.check_cancel()?;
+            let batch = batch?;
+            let Some(probed) = self.probe_dim_batch(&batch, &env, storage)? else {
+                continue;
+            };
+            let _t = profile::timer(Phase::Aggregate);
+            let cols = probed.columns();
+            for r in 0..probed.len() {
+                let key: Vec<Value> = cols[..gcount].iter().map(|c| c.get(r)).collect();
+                if key.iter().any(|v| matches!(v, Value::Json(_))) {
+                    return Err(Error::InvalidQuery {
+                        message: "GROUP BY on Json".into(),
+                    });
+                }
+                let set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
+                let gid = match index.get(&set) {
+                    Some(&g) => g,
+                    None => {
+                        if metered {
+                            let kb: usize = key.iter().map(value_bytes).sum();
+                            let bytes = REAGG_GROUP_BYTES + kb * 2 + combiners.len() * 64;
+                            held.grow(bytes)?;
+                        }
+                        let states: Vec<AggState> =
+                            combiners.iter().copied().map(AggState::new).collect();
+                        let g = groups.len();
+                        index.insert(set, g);
+                        groups.push((key, states));
+                        g
+                    }
+                };
+                for (state, col) in groups[gid].1.iter_mut().zip(&cols[gcount..]) {
+                    state.push(col.get(r), &mut held)?;
+                }
+            }
+        }
+
+        if groups.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let mut out_batches = Vec::with_capacity(groups.len().div_ceil(OUT_BATCH_ROWS));
+        let mut iter = groups.into_iter();
+        loop {
+            let mut cols: Vec<Column> = self
+                .out_types
+                .iter()
+                .map(|t| Column::with_capacity(*t, OUT_BATCH_ROWS))
+                .collect();
+            let mut count = 0usize;
+            for (key, states) in iter.by_ref().take(OUT_BATCH_ROWS) {
+                env.rc.check_cancel()?;
+                for (i, gv) in key.into_iter().enumerate() {
+                    cols[i]
+                        .try_push(&gv)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                }
+                for (j, st) in states.into_iter().enumerate() {
+                    let v = st.finish()?;
+                    cols[gcount + j]
+                        .try_push(&v)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                }
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            out_batches.push(ResultBatch::new(cols));
+        }
+        Ok(Box::new(out_batches.into_iter().map(Ok)))
     }
 
     /// Stage 2 with Top-N early stop: order compact Stage-1 rows by `ORDER BY`, probe `dim` via
@@ -701,8 +818,9 @@ fn try_plan_oriented(
         return None;
     }
 
-    // Check GROUP BY: must contain dim.pk (or fact.fk) and every group expr must depend only on
-    // dim slots (or fact.fk, which equals dim.pk).
+    // Check GROUP BY: every group expr must depend only on `dim` slots (or `fact.fk`, which equals
+    // `dim.pk`). When `dim.pk` / `fact.fk` is absent from `GROUP BY`, Stage 2 re-aggregates
+    // matching `dim_groups` rows using algebraic combiners.
     let mut pk_group_positions: Vec<usize> = Vec::new();
     for (gi, g) in ap.groups.iter().enumerate() {
         if has_subquery_or_volatile_or_fts(g) {
@@ -720,9 +838,16 @@ fn try_plan_oriented(
             return None;
         }
     }
-    if pk_group_positions.is_empty() {
-        return None;
-    }
+    let reagg_ops = if pk_group_positions.is_empty() {
+        Some(
+            ap.aggs
+                .iter()
+                .map(stage2_combiner)
+                .collect::<Option<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
 
     // Check aggregates: every expression in every aggregate must reference only `fact` slots.
     let mut remapped_aggs: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
@@ -820,9 +945,13 @@ fn try_plan_oriented(
         _ => None,
     };
 
-    // Check optional Top-N early stop when LIMIT is constant and HAVING + ORDER BY depend only on
-    // `pk_group_positions` and aggregate outputs (`ap.groups.len()..`).
-    let top_n = plan_top_n(s, ap, &pk_group_positions);
+    // Check optional Top-N early stop when `dim.pk` is in `GROUP BY` (no Stage-2 re-aggregation),
+    // LIMIT is constant, and HAVING + ORDER BY depend only on `pk_group_positions` and aggregates.
+    let top_n = if reagg_ops.is_none() {
+        plan_top_n(s, ap, &pk_group_positions)
+    } else {
+        None
+    };
 
     Some(PreAggJoin {
         fact_agg,
@@ -835,7 +964,22 @@ fn try_plan_oriented(
         dim_groups,
         out_types: out_types.to_vec(),
         top_n,
+        reagg_ops,
     })
+}
+
+/// Returns the Stage-2 algebraic combiner for a non-`DISTINCT`, unordered aggregate when Stage 1
+/// pre-aggregates by `fact.fk` and Stage 2 re-aggregates by non-PK `dim` columns.
+fn stage2_combiner(agg: &PlanAgg) -> Option<AggFunc> {
+    match agg {
+        PlanAgg::Std(AggFunc::Count, _, _, obs) if obs.is_empty() => Some(AggFunc::Sum),
+        PlanAgg::Std(AggFunc::Sum, _, _, obs) if obs.is_empty() => Some(AggFunc::Sum),
+        PlanAgg::Std(AggFunc::Min, _, _, obs) if obs.is_empty() => Some(AggFunc::Min),
+        PlanAgg::Std(AggFunc::Max, _, _, obs) if obs.is_empty() => Some(AggFunc::Max),
+        PlanAgg::Std(AggFunc::BoolAnd, _, _, obs) if obs.is_empty() => Some(AggFunc::BoolAnd),
+        PlanAgg::Std(AggFunc::BoolOr, _, _, obs) if obs.is_empty() => Some(AggFunc::BoolOr),
+        _ => None,
+    }
 }
 
 fn plan_top_n(

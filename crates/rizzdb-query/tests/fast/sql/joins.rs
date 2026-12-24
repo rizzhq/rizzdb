@@ -1446,3 +1446,183 @@ fn pre_agg_join_late_pk_lookup_parity_spill_and_window_explain() {
         );
     }
 }
+
+#[test]
+fn star_schema_pre_agg_join_reagg_parity() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(9876)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE categories (
+                    id BIGINT PRIMARY KEY,
+                    name TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE products (
+                    id BIGINT PRIMARY KEY,
+                    category_id BIGINT NOT NULL,
+                    price_cents BIGINT NOT NULL,
+                    opt_val BIGINT,
+                    in_stock BOOL NOT NULL,
+                    flag BOOL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        // Duplicate category name across distinct PKs (1 and 3 both named 'Laptops') forces
+        // Stage-2 algebraic re-aggregation to merge partial COUNT/SUM/MIN/MAX/BOOL_AND/BOOL_OR.
+        execute_sql(
+            &e,
+            "INSERT INTO categories VALUES
+                (1, 'Laptops'),
+                (2, 'Audio'),
+                (3, 'Laptops'),
+                (4, 'Unused')",
+        )
+        .unwrap();
+        let mut rows_sql = Vec::new();
+        for id in 1..=48_i64 {
+            let cid = match id % 4 {
+                0 => 3,
+                1 => 1,
+                2 => 2,
+                _ => 1,
+            };
+            let price = 10_000 + id * 500;
+            // Make category 2 have all-NULL opt_val and flag to verify NULL preservation.
+            let opt_val = if cid == 2 || id % 5 == 0 {
+                "NULL".to_owned()
+            } else {
+                (id * 10).to_string()
+            };
+            let in_stock = id % 3 != 0;
+            let flag = if cid == 2 {
+                "NULL"
+            } else if cid == 1 {
+                "true"
+            } else if id % 8 == 0 {
+                "false"
+            } else {
+                "true"
+            };
+            rows_sql.push(format!(
+                "({id}, {cid}, {price}, {opt_val}, {in_stock}, {flag})"
+            ));
+        }
+        execute_sql(
+            &e,
+            &format!("INSERT INTO products VALUES {}", rows_sql.join(",")),
+        )
+        .unwrap();
+        e.checkpoint_flushing().unwrap();
+
+        let sql = "SELECT c.name, COUNT(*), COUNT(p.opt_val), SUM(p.opt_val), \
+                   MIN(p.price_cents) / 100, MAX(p.price_cents) / 100, \
+                   BOOL_AND(p.flag), BOOL_OR(p.flag) \
+                   FROM products p JOIN categories c ON p.category_id = c.id \
+                   GROUP BY c.name ORDER BY c.name ASC";
+        let plan_text = match execute_sql(&e, &format!("EXPLAIN {sql}")).unwrap() {
+            SqlResult::Explain(p) => p,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        assert!(
+            plan_text.contains("PreAggJoin categories on=(id) reagg"),
+            "storage={storage} expected star-schema PreAggJoin reagg in EXPLAIN, got:\n{plan_text}"
+        );
+
+        // Cross-check against a subquery forced onto standard HashAggregate (via AVG).
+        let got = query_rows(&e, sql);
+        let ref_sql = "SELECT c.name, COUNT(*), COUNT(p.opt_val), SUM(p.opt_val), \
+                       MIN(p.price_cents) / 100, MAX(p.price_cents) / 100, \
+                       BOOL_AND(p.flag), BOOL_OR(p.flag), AVG(p.price_cents) \
+                       FROM products p JOIN categories c ON p.category_id = c.id \
+                       GROUP BY c.name ORDER BY c.name ASC";
+        let ref_plan = match execute_sql(&e, &format!("EXPLAIN {ref_sql}")).unwrap() {
+            SqlResult::Explain(p) => p,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        assert!(
+            ref_plan.contains("HashAggregate") && !ref_plan.contains("PreAggJoin"),
+            "storage={storage} AVG without dim.pk must fall back to HashAggregate, got:\n{ref_plan}"
+        );
+        let expected: Vec<Vec<Value>> = query_rows(&e, ref_sql)
+            .into_iter()
+            .map(|mut r| {
+                r.pop();
+                r
+            })
+            .collect();
+        assert_eq!(
+            got, expected,
+            "storage={storage} star-schema reagg mismatch"
+        );
+
+        // Fact-only WHERE + HAVING + ORDER BY aggregate expression.
+        let filtered_sql = "SELECT c.name, COUNT(*) AS cnt, MIN(p.price_cents) / 100 AS lo \
+                            FROM products p JOIN categories c ON p.category_id = c.id \
+                            WHERE p.in_stock = true \
+                            GROUP BY c.name HAVING COUNT(*) > 5 ORDER BY cnt DESC, c.name ASC";
+        let filtered_plan = match execute_sql(&e, &format!("EXPLAIN {filtered_sql}")).unwrap() {
+            SqlResult::Explain(p) => p,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        assert!(
+            filtered_plan.contains("PreAggJoin categories on=(id) reagg"),
+            "storage={storage} expected PreAggJoin reagg with fact filter, got:\n{filtered_plan}"
+        );
+        let got_filtered = query_rows(&e, filtered_sql);
+        let ref_filtered: Vec<Vec<Value>> = query_rows(
+            &e,
+            "SELECT c.name, COUNT(*) AS cnt, MIN(p.price_cents) / 100 AS lo, AVG(p.price_cents) \
+             FROM products p JOIN categories c ON p.category_id = c.id \
+             WHERE p.in_stock = true \
+             GROUP BY c.name HAVING COUNT(*) > 5 ORDER BY cnt DESC, c.name ASC",
+        )
+        .into_iter()
+        .map(|mut r| {
+            r.pop();
+            r
+        })
+        .collect();
+        assert_eq!(
+            got_filtered, ref_filtered,
+            "storage={storage} filtered star-schema reagg mismatch"
+        );
+
+        // Uncommitted own-write overlay (renaming category 3 merges/splits groups live).
+        let mut rw = e.begin();
+        execute_sql_in_txn(
+            &mut rw,
+            "UPDATE categories SET name = 'Pro Laptops' WHERE id = 3",
+        )
+        .unwrap();
+        execute_sql_in_txn(
+            &mut rw,
+            "INSERT INTO products VALUES (999, 4, 50000, 777, true, false)",
+        )
+        .unwrap();
+        let a = match execute_sql_in_txn(&mut rw, sql).unwrap() {
+            SqlResult::Query(rs) => rs.to_rows(),
+            other => panic!("expected Query, got {other:?}"),
+        };
+        let b: Vec<Vec<Value>> = match execute_sql_in_txn(&mut rw, ref_sql).unwrap() {
+            SqlResult::Query(rs) => rs
+                .to_rows()
+                .into_iter()
+                .map(|mut r| {
+                    r.pop();
+                    r
+                })
+                .collect(),
+            other => panic!("expected Query, got {other:?}"),
+        };
+        assert_eq!(a, b, "storage={storage} uncommitted reagg overlay mismatch");
+        rw.abort();
+    }
+}

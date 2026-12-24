@@ -943,6 +943,27 @@ impl RevMergeCursor {
     ///
     /// A block's `StorageCorrupted` or `Io`.
     pub fn prev_key(&mut self, at: Timestamp) -> Result<Option<KeyVersion>> {
+        let mut buf = Vec::new();
+        let Some(version) = self.prev_key_into(at, &mut buf)? else {
+            return Ok(None);
+        };
+        Ok(Some(KeyVersion {
+            key: buf.into_boxed_slice(),
+            version,
+        }))
+    }
+
+    /// Like [`Self::prev_key`], reusing `key_out` instead of allocating a `Box<[u8]>` per key.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::type_complexity)]
+    pub fn prev_key_into(
+        &mut self,
+        at: Timestamp,
+        key_out: &mut Vec<u8>,
+    ) -> Result<Option<Option<(Timestamp, Option<RunValue>)>>> {
         let mut max_key: Option<&[u8]> = None;
         for src in &self.sources {
             if let Some(e) = src.entry()
@@ -954,11 +975,12 @@ impl RevMergeCursor {
         let Some(mk) = max_key else {
             return Ok(None);
         };
-        let key: Box<[u8]> = mk.into();
+        key_out.clear();
+        key_out.extend_from_slice(mk);
         let mut best: Option<(Timestamp, Option<RunValue>)> = None;
         for src in &mut self.sources {
             while let Some(e) = src.entry() {
-                if *e.key != *key {
+                if e.key != key_out.as_slice() {
                     break;
                 }
                 if e.ts <= at && best.as_ref().is_none_or(|(bt, _)| e.ts > *bt) {
@@ -967,7 +989,7 @@ impl RevMergeCursor {
                 src.retreat()?;
             }
         }
-        Ok(Some(KeyVersion { key, version: best }))
+        Ok(Some(best))
     }
 }
 

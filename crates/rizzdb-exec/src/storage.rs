@@ -167,7 +167,7 @@ pub trait Storage {
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
-    ) -> Result<Batch>;
+    ) -> Result<Option<Batch>>;
 
     /// Whether the ordered indexes' ends of `t` can be read ([`Storage::index_extreme`]).
     fn reads_extremes(&self, t: TableId) -> bool;
@@ -379,6 +379,9 @@ pub struct Cut<'a> {
     pub prefilter: Option<rizzdb_txn::Prefilter<'a>>,
     /// Whether every row of `prefilter` satisfies the filter.
     pub exact: bool,
+    /// Optional cap on index entries walked before aborting (`Ok(None)`) so the caller can fall
+    /// back to scanning `prefilter` directly.
+    pub max_walk: Option<usize>,
 }
 
 impl Storage for Txn<'_> {
@@ -550,9 +553,9 @@ impl Storage for Txn<'_> {
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
-    ) -> Result<Batch> {
+    ) -> Result<Option<Batch>> {
         let batch = profile::timed(Phase::OrderedRead, || {
-            Txn::index_range_filter_limit_columns(
+            Txn::index_range_filter_limit_columns_bounded(
                 self,
                 index,
                 range,
@@ -561,13 +564,16 @@ impl Storage for Txn<'_> {
                 &cut.tie,
                 cut.prefilter,
                 cut.exact,
+                cut.max_walk,
                 predicate_columns,
                 columns,
                 predicate,
             )
         })?;
-        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
-        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        if let Some(ref b) = batch {
+            profile::count(Counter::RowsFetched, b.row_ids.len() as u64);
+            profile::count(Counter::ScanRows, b.row_ids.len() as u64);
+        }
         Ok(batch)
     }
 

@@ -364,6 +364,14 @@ impl Aggregate {
             ));
             return Ok(());
         }
+        if let Some(specs) = self.bitmap_conditional_specs()
+            && let Some(line) = self
+                .input
+                .bitmap_conditional_explain(&specs, env, storage)?
+        {
+            out.push(format!("{line} aggs=[{}]", aggs.join(", ")));
+            return Ok(());
+        }
         if let Some(paj) = &self.pre_agg_join
             && paj.should_use(storage)
         {
@@ -442,6 +450,9 @@ impl Aggregate {
         }
         if let Some(batches) = self.bitmap_group_count(env, storage)? {
             return Ok(Box::new(batches.into_iter().map(Ok)));
+        }
+        if let Some(row) = self.bitmap_conditional_row(env, storage)? {
+            return Ok(Box::new(std::iter::once(Ok(row))));
         }
         if let Some(paj) = &self.pre_agg_join
             && paj.should_use(storage)
@@ -587,6 +598,72 @@ impl Aggregate {
             out.push(ResultBatch::new(cols));
         }
         Ok(Some(out))
+    }
+
+    /// Extracts conditional-count specs when every aggregate in an ungrouped aggregation is a
+    /// `COUNT(*)`, `COUNT(*) FILTER (WHERE ...)`, `COUNT(CASE ...)`, or `SUM(CASE ...)` over
+    /// `Int64`.
+    fn bitmap_conditional_specs(&self) -> Option<Vec<select::CondAggSpec>> {
+        use rizzdb_core::ast::AggFunc;
+        if self.groups != 0 || self.aggs.is_empty() {
+            return None;
+        }
+        let mut specs = Vec::with_capacity(self.aggs.len());
+        let mut has_cond = false;
+        for ((agg, ap), &ty) in self.aggs.iter().zip(&self.args).zip(&self.types) {
+            if !ap.order.is_empty() {
+                return None;
+            }
+            match agg {
+                PlanAgg::Std(AggFunc::Count, None, None, obs) if obs.is_empty() => {
+                    specs.push(select::CondAggSpec::CountStar);
+                }
+                PlanAgg::Std(AggFunc::Count, None, Some(_), obs) if obs.is_empty() => {
+                    specs.push(select::CondAggSpec::CountFilter(ap.filter?));
+                    has_cond = true;
+                }
+                PlanAgg::Std(AggFunc::Count, Some(_), None, obs) if obs.is_empty() => {
+                    specs.push(select::CondAggSpec::CountCase(ap.arg?));
+                    has_cond = true;
+                }
+                PlanAgg::Std(AggFunc::Sum, Some(_), None, obs)
+                    if obs.is_empty() && ty == DataType::Int64 =>
+                {
+                    specs.push(select::CondAggSpec::SumCase(ap.arg?));
+                    has_cond = true;
+                }
+                _ => return None,
+            }
+        }
+        has_cond.then_some(specs)
+    }
+
+    /// Evaluates an ungrouped conditional-count aggregation directly from bitmap histograms.
+    fn bitmap_conditional_row(
+        &self,
+        env: Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<ResultBatch>> {
+        let Some(specs) = self.bitmap_conditional_specs() else {
+            return Ok(None);
+        };
+        let Some(vals) = self
+            .input
+            .bitmap_conditional_counts(&specs, &env, storage)?
+        else {
+            return Ok(None);
+        };
+        let _t = profile::timer(Phase::Aggregate);
+        let mut cols: Vec<Column> = self
+            .types
+            .iter()
+            .map(|t| Column::with_capacity(*t, 1))
+            .collect();
+        for (c, v) in cols.iter_mut().zip(&vals) {
+            c.try_push(v)
+                .map_err(|message| Error::InvalidQuery { message })?;
+        }
+        Ok(Some(ResultBatch::new(cols)))
     }
 
     fn fold_kernel<'a>(
