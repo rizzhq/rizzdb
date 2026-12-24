@@ -1,9 +1,10 @@
 ---
 id: MS-0024
 title: "Production hosted-server ops and decoupled cloud demo"
-status: in-review
+status: done
 created: 2026-12-11
 activated: 2026-12-23
+closed: 2026-12-24
 ---
 
 # MS-0024 — Production hosted-server ops and decoupled cloud demo
