@@ -34,6 +34,9 @@ For application developers and operators running `rizzdb-server` or embedding `r
   memory bounds, `/metrics`, backup, verification), connecting from PostgreSQL drivers and ORMs,
   using `row`/`column` storage and ordered/bitmap/full-text/JSON indexes, and embedding `rizzdb`
   in Rust.
+- **[Operating `rizzdb-server`](server.md)** — production CLI configuration, TLS &
+  `SCRAM-SHA-256-PLUS`, `/healthz`/`/readyz`/`/metrics` probes, graceful `SIGTERM` drain,
+  non-root container image, and GCS/S3 backup & cold restore.
 - **[PostgreSQL Compatibility Matrix](postgresql-compatibility.md)** — exact data type, SQL,
   wire-protocol, and `SQLSTATE` reference.
 - **[Demo E-Shop Deployment](deploy-demo-shop.md)** — running the 1M-product demo e-shop on
