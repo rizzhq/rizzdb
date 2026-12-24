@@ -341,13 +341,18 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
                     bitmap_text(scan, &index_name),
                     if *exact { " exact" } else { "" }
                 ),
-                Some(crate::access::Prefilter::Rows(set, used)) => {
-                    let names: Vec<String> = used.iter().map(|i| index_name(*i)).collect();
-                    format!(
-                        ", prefilter=JsonBitmap {} candidates={}",
-                        names.join(" ∧ "),
-                        set.len()
-                    )
+                Some(crate::access::Prefilter::Rows(set, used, exact)) => {
+                    let ex = if *exact { " exact" } else { "" };
+                    if used.is_empty() {
+                        format!(", prefilter=Rows candidates={}{ex}", set.len())
+                    } else {
+                        let names: Vec<String> = used.iter().map(|i| index_name(*i)).collect();
+                        format!(
+                            ", prefilter=JsonBitmap {} candidates={}{ex}",
+                            names.join(" ∧ "),
+                            set.len()
+                        )
+                    }
                 }
                 None => String::new(),
             };

@@ -1308,6 +1308,87 @@ fn pgwire_bitmap_and_json_bitmap_aggregates_and_counts() {
 }
 
 #[test]
+fn pgwire_fts_ordered_stop_and_facet_pushdown() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute(
+        "CREATE TABLE products (
+            id BIGINT PRIMARY KEY,
+            grp BIGINT NOT NULL,
+            maker TEXT NOT NULL,
+            score BIGINT NOT NULL,
+            title TEXT NOT NULL,
+            attrs JSON
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    db.execute("CREATE INDEX idx_p_fts ON products USING FULLTEXT (title)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_p_grp ON products USING BITMAP (grp)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_p_maker ON products USING BITMAP (maker)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_p_score ON products USING ORDERED (score, id)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_p_attrs ON products USING BITMAP (attrs)")
+        .unwrap();
+    db.execute(
+        r#"INSERT INTO products VALUES
+            (1, 1, 'Alpha', 90, 'Pro Laptop 14', JSON '{"cpu":"M3"}'),
+            (2, 1, 'Alpha', 85, 'Pro Laptop 16', JSON '{"cpu":"M3"}'),
+            (3, 1, 'Beta',  95, 'Air Book 13',   JSON '{"cpu":"M2"}'),
+            (4, 1, 'Beta',  92, 'Pro Studio',    JSON '{"cpu":"i7"}'),
+            (5, 2, 'Alpha', 99, 'Pro Desktop',   JSON '{"cpu":"M3"}')"#,
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    let sug = c.query(
+        "SELECT id, score FROM products WHERE fts_match('pro') AND grp = 1 ORDER BY score DESC, id DESC LIMIT 2",
+    );
+    assert!(sug.errors.is_empty(), "{:?}", sug.errors);
+    assert_eq!(
+        sug.rows,
+        vec![
+            vec![Some("4".to_owned()), Some("92".to_owned())],
+            vec![Some("1".to_owned()), Some("90".to_owned())],
+        ]
+    );
+
+    let cnt = c.query("SELECT COUNT(*) FROM products WHERE fts_match('pro') AND grp = 1");
+    assert!(cnt.errors.is_empty(), "{:?}", cnt.errors);
+    assert_eq!(cnt.rows, vec![vec![Some("3".to_owned())]]);
+
+    let jf = c.query(
+        "SELECT attrs->>'cpu', COUNT(*) FROM products WHERE fts_match('pro') AND grp = 1 GROUP BY attrs->>'cpu' ORDER BY 1 ASC",
+    );
+    assert!(jf.errors.is_empty(), "{:?}", jf.errors);
+    assert_eq!(
+        jf.rows,
+        vec![
+            vec![Some("M3".to_owned()), Some("2".to_owned())],
+            vec![Some("i7".to_owned()), Some("1".to_owned())],
+        ]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
     let db = Database::in_memory_with(DatabaseConfig {
         workers: 0,

@@ -143,16 +143,24 @@ pub(crate) fn extract(
 /// The full-text calls of a statement and how its read uses them.
 #[derive(Clone, Debug)]
 pub(crate) struct Fts {
-    /// Each call, computed as the column after the read's table columns, in order.
+    /// Each call, computed as the column after the read's table columns (and any JSON-path
+    /// projections), in order.
     pub(crate) calls: Vec<Call>,
     /// The calls that are conjuncts of `WHERE`: the read takes the rows all of them match.
     pub(crate) wheres: Vec<usize>,
     /// The top-ranked page that answers the statement, when it has that shape.
     pub(crate) top_k: Option<TopK>,
+    /// Filter facts over the non-FTS conjuncts of `WHERE` (used for bitmap/JSON-bitmap
+    /// intersection, ordered-stop prefiltering, counts, and facets).
+    pub(crate) non_fts_facts: crate::access::Facts,
+    /// Non-FTS residual filter expression (remapped to `[columns..., projs...]`), if any.
+    pub(crate) non_fts_filter: Option<TypedExpr>,
+    /// Whether `non_fts_filter` still references an FTS call (e.g. inside `OR`/`NOT`).
+    pub(crate) non_fts_filter_has_fts: bool,
 }
 
 /// `ORDER BY bm25(...) DESC [, keys] LIMIT n [OFFSET m]` over the rows of one `WHERE` match
-/// and no other condition.
+/// (optionally intersected with bitmap/JSON-bitmap filters).
 #[derive(Clone, Debug)]
 pub(crate) struct TopK {
     /// The `bm25` call the order starts with.
@@ -224,17 +232,56 @@ enum Computed {
     Score(Option<HashMap<RowId, f32>>),
 }
 
-/// The table read by the full-text path: the rows of `t` that it selects (`fallback`, the
-/// statement's other access path, when no `WHERE` match does), each batch with the computed
-/// columns after `columns`.
+/// Resolves the intersection of all `WHERE` full-text match conjuncts to an exact `Candidates`
+/// set; returns `Ok(None)` when `fts.wheres` is empty, or `Ok(Some(empty))` if any query is `NULL`.
+pub(crate) fn resolve_where_candidates(
+    fts: &Fts,
+    t: TableId,
+    def: &TableDef,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<Candidates>> {
+    if fts.wheres.is_empty() {
+        return Ok(None);
+    }
+    let indexes = storage.indexes_of(t);
+    let mut specs: Vec<Spec> = Vec::with_capacity(fts.wheres.len());
+    for k in &fts.wheres {
+        match resolve(&fts.calls[*k], def, &indexes, Default::None, env)? {
+            Some(s) if !specs.contains(&s) => specs.push(s),
+            Some(_) => {}
+            None => return Ok(Some(Candidates::new())),
+        }
+    }
+    let mut matched: Option<Candidates> = None;
+    for s in &specs {
+        let set = storage.fts_matched(&s.index, &s.query, matched.as_ref())?;
+        matched = Some(match matched {
+            Some(m) => m.and(&set),
+            None => set,
+        });
+        if matched.as_ref().is_some_and(Candidates::is_empty) {
+            return Ok(matched);
+        }
+    }
+    Ok(matched)
+}
+
+/// The table read by the full-text path: uses `fts_ranked` with optional `within_top_k` when
+/// `top_k` applies, else delegates matched candidates to `read_matched` (which runs unified
+/// `choose_with_base` for bitmap/JSON-bitmap intersection and ordered-stop prefiltering) or
+/// `fallback` when no `WHERE` match applies. Each batch is decorated with the computed FTS columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open<'a>(
     fts: &'a Fts,
     t: TableId,
     def: &'a TableDef,
-    columns: &'a [ColumnId],
+    within_top_k: Option<&Candidates>,
+    top_k_empty: bool,
     env: &Env<'a>,
     storage: &'a dyn Storage,
+    fetch_ids: impl FnOnce(&[RowId]) -> Result<Batch>,
+    read_matched: impl FnOnce(&Candidates) -> Result<Batches<'a>>,
     fallback: impl FnOnce() -> Result<Batches<'a>>,
 ) -> Result<Batches<'a>> {
     let indexes = storage.indexes_of(t);
@@ -261,16 +308,19 @@ pub(crate) fn open<'a>(
         return Ok(Box::new(std::iter::empty()));
     }
     let mut held = Reservation::new(env.rc);
-    let top = fts
-        .top_k
-        .as_ref()
-        .filter(|tk| wheres.len() == 1 && specs[tk.order].as_ref() == Some(&wheres[0]));
+    let top_k_filter_ok = fts.non_fts_facts.conjuncts == 0 || within_top_k.is_some() || top_k_empty;
+    let top = fts.top_k.as_ref().filter(|tk| {
+        top_k_filter_ok && wheres.len() == 1 && specs[tk.order].as_ref() == Some(&wheres[0])
+    });
     if let Some(tk) = top {
+        if top_k_empty {
+            return Ok(Box::new(std::iter::empty()));
+        }
         let spec = &wheres[0];
         let page = if tk.ask == 0 {
             Vec::new()
         } else {
-            storage.fts_ranked(&spec.index, &spec.query, None, tk.ask, tk.ties)?
+            storage.fts_ranked(&spec.index, &spec.query, within_top_k, tk.ask, tk.ties)?
         };
         held.grow(page.len().saturating_mul(32))?;
         let mut set = Candidates::new();
@@ -308,7 +358,7 @@ pub(crate) fn open<'a>(
         } else {
             let mut ids = order.clone();
             ids.sort_unstable();
-            let batch = storage.rows_by_id(t, &ids, columns)?;
+            let batch = fetch_ids(&ids)?;
             Some(in_order(batch, &order))
         };
         let batches: Batches<'a> = Box::new(batch.into_iter().map(Ok));
@@ -359,10 +409,7 @@ pub(crate) fn open<'a>(
         })
         .collect();
     let batches: Batches<'a> = match matched {
-        Some(m) => {
-            let ids: Vec<RowId> = m.iter().map(RowId::new).collect();
-            crate::storage::rows_by_ids(storage, t, columns, ids, None)
-        }
+        Some(m) => read_matched(&m)?,
         None => fallback()?,
     };
     Ok(decorated(batches, computed, held))
