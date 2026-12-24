@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rizzdb_core::{ColumnId, Error, Key, Result, Row, RowId, TableId, Timestamp, Value};
+use rizzdb_core::{ColumnId, Error, IndexId, Key, Result, Row, RowId, TableId, Timestamp, Value};
 use rizzdb_index::ordered::{IndexWrite, OrderedIx};
 
 use super::{
@@ -16,6 +16,9 @@ use crate::table::Table;
 
 /// Return tuple of `Txn::delete_check`: `(pk_key, prev_encoded_len, ordered_index_write, optional_preimage)`.
 type DeleteCheck = (Option<Key>, Option<u32>, IndexWrite, Option<Row>);
+
+/// Return tuple of `Txn::update_columns_check`: `(overlaid, index_write, partial_touched_ids, pk_key)`.
+type UpdateColumnsCheck = (Overlaid, IndexWrite, Option<Vec<IndexId>>, Option<Key>);
 
 /// Precomputed in-memory update for `Txn::apply_remove_own_key`.
 enum PreparedOwnKeyRemove {
@@ -37,8 +40,10 @@ struct BatchUpdatePlan<'a> {
     changed: &'a [ColumnId],
     changed_sorted: Vec<ColumnId>,
     ixs: Vec<OrderedIx>,
+    touched_ixs: Vec<OrderedIx>,
+    touched_ids: Vec<IndexId>,
+    touched_has_unique: bool,
     has_unique: bool,
-    skip_index: bool,
 }
 
 /// Conservative lower bound on the WAL commit-record bytes contributed by a single buffered
@@ -688,7 +693,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_columns_check(t, id, changes);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let ((after, prev_len, base_ts), indexed, key) = checked?;
+        let ((after, prev_len, base_ts), indexed, partial_touched, key) = checked?;
         if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
             self.lock_row(
                 t,
@@ -735,21 +740,38 @@ impl<'e> Txn<'e> {
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.state
-            .indexes
-            .record_with_undo(t, id, indexed, !self.state.savepoints.is_empty());
+        let record_undo = !self.state.savepoints.is_empty();
+        match partial_touched {
+            Some(touched_ids) => {
+                if !touched_ids.is_empty() {
+                    self.state.indexes.record_subset_with_undo(
+                        t,
+                        id,
+                        &touched_ids,
+                        indexed,
+                        record_undo,
+                    );
+                }
+            }
+            None => {
+                self.state
+                    .indexes
+                    .record_with_undo(t, id, indexed, record_undo);
+            }
+        }
         Ok(())
     }
 
     /// The checks of [`Txn::update_columns`]: the slots (under the catalog hold), the table's
     /// storage, the row's read; returns the after-image and what `overlaid_with_prev` reports,
-    /// and the row's key if the row has no write yet (it enters `own_keys`).
+    /// the partial touched index ids (when keeping a `Patch`), and the row's key if the row has
+    /// no write yet (it enters `own_keys`).
     fn update_columns_check(
         &self,
         t: TableId,
         id: RowId,
         changes: &[(ColumnId, Value)],
-    ) -> Result<(Overlaid, IndexWrite, Option<Key>)> {
+    ) -> Result<UpdateColumnsCheck> {
         let (checks, authority) = self.resolve(t, |def| {
             if changes.is_empty() {
                 return Err(Error::InvalidSchema {
@@ -815,23 +837,36 @@ impl<'e> Txn<'e> {
             Row::new(values)
         };
         let threshold = self.engine.config.inline_value_threshold;
-        let will_externalize = changes
-            .iter()
-            .any(|(_, v)| crate::blobs::blob_payload(v, threshold).is_some());
+        let def_for_ext = self.def_of(t)?;
+        let will_externalize =
+            crate::blobs::StagedBlobs::row_will_externalize(def_for_ext, &after, threshold);
         let ixs = self.ordered_of(t)?;
-        let skip_index = prev_len.is_some()
-            && !will_externalize
-            && ixs.iter().all(|ix| {
-                !ix.unique
-                    && !ix
-                        .columns()
+        let (indexed, partial_touched) = if prev_len.is_some() && !will_externalize {
+            let touched_ixs: Vec<OrderedIx> = ixs
+                .into_iter()
+                .filter(|ix| {
+                    ix.columns()
                         .iter()
                         .any(|c| changes.iter().any(|(ch, _)| ch == c))
-            });
-        let indexed = if skip_index {
-            IndexWrite::default()
+                })
+                .collect();
+            let touched_ids: Vec<IndexId> = touched_ixs.iter().map(|ix| ix.id).collect();
+            let indexed = if touched_ixs.is_empty() {
+                IndexWrite::default()
+            } else {
+                self.index_check_with(
+                    t,
+                    Some(id),
+                    Some(&current),
+                    true,
+                    Some(&after),
+                    &authority,
+                    &touched_ixs,
+                )?
+            };
+            (indexed, Some(touched_ids))
         } else {
-            self.index_check_with(
+            let indexed = self.index_check_with(
                 t,
                 Some(id),
                 Some(&current),
@@ -839,18 +874,19 @@ impl<'e> Txn<'e> {
                 Some(&after),
                 &authority,
                 &ixs,
-            )?
+            )?;
+            (indexed, None)
         };
         let key = if self.has_write(t, id)? {
             None
         } else {
             self.def_of(t)?.key_of(&after)
         };
-        Ok(((after, prev_len, base_ts), indexed, key))
+        Ok(((after, prev_len, base_ts), indexed, partial_touched, key))
     }
 
-    /// Resolves schema, validates `changed` columns, and precomputes index-skip metadata shared
-    /// by [`Txn::update_batch_with`] and [`Txn::update_rows_where`].
+    /// Resolves schema, validates `changed` columns, and precomputes per-index touch metadata
+    /// shared by [`Txn::update_batch_with`] and [`Txn::update_rows_where`].
     fn prepare_batch_update<'a>(
         &self,
         t: TableId,
@@ -877,11 +913,13 @@ impl<'e> Txn<'e> {
         changed_sorted.sort_unstable();
         let ixs = self.ordered_of(t)?;
         let has_unique = ixs.iter().any(|ix| ix.unique);
-        let skip_index = ixs.is_empty()
-            || (!has_unique
-                && ixs
-                    .iter()
-                    .all(|ix| !ix.columns().iter().any(|c| changed_sorted.contains(c))));
+        let touched_ixs: Vec<OrderedIx> = ixs
+            .iter()
+            .filter(|ix| ix.columns().iter().any(|c| changed_sorted.contains(c)))
+            .cloned()
+            .collect();
+        let touched_ids: Vec<IndexId> = touched_ixs.iter().map(|ix| ix.id).collect();
+        let touched_has_unique = touched_ixs.iter().any(|ix| ix.unique);
         Ok(BatchUpdatePlan {
             t,
             def,
@@ -889,8 +927,10 @@ impl<'e> Txn<'e> {
             changed,
             changed_sorted,
             ixs,
+            touched_ixs,
+            touched_ids,
+            touched_has_unique,
             has_unique,
-            skip_index,
         })
     }
 
@@ -959,12 +999,27 @@ impl<'e> Txn<'e> {
             Row::new(values)
         };
         let threshold = self.engine.config.inline_value_threshold;
-        let will_externalize = new_vals
-            .iter()
-            .any(|v| crate::blobs::blob_payload(v, threshold).is_some());
-        let skip_index = plan.skip_index && !will_externalize;
-        let indexed = if skip_index && prev_len.is_some() {
-            IndexWrite::default()
+        let will_externalize =
+            crate::blobs::StagedBlobs::row_will_externalize(&plan.def, &after, threshold);
+        let is_partial = prev_len.is_some() && !will_externalize;
+        let indexed = if is_partial {
+            if plan.touched_ixs.is_empty() {
+                IndexWrite::default()
+            } else {
+                let w = self.index_check_with(
+                    plan.t,
+                    Some(id),
+                    Some(current),
+                    true,
+                    Some(&after),
+                    &plan.authority,
+                    &plan.touched_ixs,
+                )?;
+                if plan.touched_has_unique {
+                    self.pin.check_live()?;
+                }
+                w
+            }
         } else {
             let w = self.index_check_with(
                 plan.t,
@@ -1034,13 +1089,21 @@ impl<'e> Txn<'e> {
         if let Some(key) = key {
             self.add_own_key(plan.t, key, id);
         }
-        if !skip_index || prev_len.is_none() {
-            self.state.indexes.record_with_undo(
-                plan.t,
-                id,
-                indexed,
-                !self.state.savepoints.is_empty(),
-            );
+        let record_undo = !self.state.savepoints.is_empty();
+        if is_partial {
+            if !plan.touched_ids.is_empty() {
+                self.state.indexes.record_subset_with_undo(
+                    plan.t,
+                    id,
+                    &plan.touched_ids,
+                    indexed,
+                    record_undo,
+                );
+            }
+        } else {
+            self.state
+                .indexes
+                .record_with_undo(plan.t, id, indexed, record_undo);
         }
         Ok(())
     }
@@ -1074,8 +1137,13 @@ impl<'e> Txn<'e> {
                         rizzdb_core::LockWait::Wait,
                     )?;
                 }
-                let indexed = if !ixs.is_empty() && !self.state.indexes.has_old(t, id) {
-                    let ix_cols: Vec<ColumnId> = ixs
+                let missing_old_ixs: Vec<OrderedIx> = ixs
+                    .iter()
+                    .filter(|ix| !self.state.indexes.has_old_for(t, id, ix.id))
+                    .cloned()
+                    .collect();
+                let indexed = if !missing_old_ixs.is_empty() {
+                    let ix_cols: Vec<ColumnId> = missing_old_ixs
                         .iter()
                         .flat_map(|ix| ix.columns().iter().copied())
                         .collect();
@@ -1086,7 +1154,7 @@ impl<'e> Txn<'e> {
                     )?;
                     IndexWrite {
                         old: Some(rizzdb_index::ordered::old_entries(
-                            ixs,
+                            &missing_old_ixs,
                             def,
                             &cur_resolved,
                             id,
@@ -1652,6 +1720,24 @@ impl<'e> Txn<'e> {
         self.index_check_with(t, id, current, committed, after, authority, &ixs)
     }
 
+    /// Returns true when `owner`'s committed key for `ix` is still live in this transaction
+    /// (either `owner` has no buffered write, or its buffered write is a `WriteOp::Patch` that
+    /// left every column of `ix` untouched).
+    pub(super) fn committed_index_owner_unchanged(
+        &self,
+        t: TableId,
+        owner: RowId,
+        ix: &OrderedIx,
+    ) -> Result<bool> {
+        match self.get_write(t, owner)? {
+            None => Ok(true),
+            Some(WriteOp::Patch(_, changed, ..)) => {
+                Ok(!ix.columns().iter().any(|c| changed.contains(c)))
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn index_check_with(
         &self,
@@ -1692,23 +1778,38 @@ impl<'e> Txn<'e> {
         let mut w = IndexWrite::default();
         if let (Some(id), Some(current)) = (id, current)
             && committed
-            && !self.state.indexes.has_old(t, id)
         {
-            if !self.has_write(t, id)? {
-                w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
-            } else if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, id)? {
-                let conformed = def.conform(&base_row);
-                let base_resolved = crate::blobs::resolve_row_slots(
-                    &conformed,
-                    &ix_cols,
-                    self.engine.blob_reader.as_ref(),
-                )?;
-                w.old = Some(rizzdb_index::ordered::old_entries(
-                    ixs,
-                    def,
-                    &base_resolved,
-                    id,
-                ));
+            let missing_old_ixs: Vec<OrderedIx> = ixs
+                .iter()
+                .filter(|ix| !self.state.indexes.has_old_for(t, id, ix.id))
+                .cloned()
+                .collect();
+            if !missing_old_ixs.is_empty() {
+                if !self.has_write(t, id)? {
+                    w.old = Some(rizzdb_index::ordered::old_entries(
+                        &missing_old_ixs,
+                        def,
+                        current,
+                        id,
+                    ));
+                } else if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, id)? {
+                    let conformed = def.conform(&base_row);
+                    let missing_cols: Vec<ColumnId> = missing_old_ixs
+                        .iter()
+                        .flat_map(|ix| ix.columns().iter().copied())
+                        .collect();
+                    let base_resolved = crate::blobs::resolve_row_slots(
+                        &conformed,
+                        &missing_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    w.old = Some(rizzdb_index::ordered::old_entries(
+                        &missing_old_ixs,
+                        def,
+                        &base_resolved,
+                        id,
+                    ));
+                }
             }
         }
         let Some(after) = after else {
@@ -1751,7 +1852,9 @@ impl<'e> Txn<'e> {
                     .or_else(|| self.staged_unique_owner(ix.id, &prefix))
                     .filter(|owner| Some(*owner) != id)
                 {
-                    Some(owner) if !self.has_write(t, owner)? => Some(owner),
+                    Some(owner) if self.committed_index_owner_unchanged(t, owner, ix)? => {
+                        Some(owner)
+                    }
                     _ => None,
                 };
                 let own = self.state.indexes.own_holder(t, ix.id, &prefix, id);

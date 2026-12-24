@@ -248,7 +248,11 @@ impl<'e> Txn<'e> {
                 {
                     Ok(probed) => {
                         return Ok(match probed {
-                            Some(owner) if !self.has_write(t, owner)? => Some(owner),
+                            Some(owner)
+                                if self.committed_index_owner_unchanged(t, owner, ix)? =>
+                            {
+                                Some(owner)
+                            }
                             _ => None,
                         });
                     }
@@ -372,7 +376,7 @@ impl<'e> Txn<'e> {
                 {
                     Ok(probed) => {
                         let exists = match probed {
-                            Some(owner) => !self.has_write(t, owner)?,
+                            Some(owner) => self.committed_index_owner_unchanged(t, owner, ix)?,
                             None => false,
                         };
                         return Ok(exists.then_some(prefix));

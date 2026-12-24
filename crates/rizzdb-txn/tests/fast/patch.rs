@@ -531,3 +531,214 @@ fn patches_skip_indexes_on_other_columns() {
         );
     }
 }
+
+/// Per-index dirty-column skip on `WriteOp::Patch` for both `ORDERED` and `UNIQUE` secondary
+/// indexes: patching a column untouched by a `UNIQUE` or `ORDERED` index leaves that index
+/// uninvolved while preserving same-transaction unique checks, `row_id_by_unique_index`,
+/// multi-step patches, savepoint rollbacks, composite unique keys, and post-delete pre-images.
+#[test]
+fn patch_skips_untouched_ordered_and_unique_indexes_per_index() {
+    use rizzdb_core::KeyRange;
+
+    for storage in STORAGES {
+        let vfs = SimVfs::new(41);
+        let (e, t, ids) = engine(&vfs, storage, 10);
+        // Seed unique b values ("sku-0".."sku-9") before creating UNIQUE(b) and UNIQUE(a, b).
+        let mut seed = e.begin();
+        for (i, &id) in ids.iter().enumerate() {
+            seed.update_columns(t, id, &[(B, Value::Text(format!("sku-{i}").into()))])
+                .unwrap();
+        }
+        seed.commit().unwrap();
+
+        // Table schema: (k: Int64 PK, a: Int64, b: Text, c: Int64).
+        let (ix_uniq_b, _) = e
+            .create_ordered_index("ix_uniq_b", t, vec![B], true)
+            .unwrap();
+        let (ix_ord_a, _) = e
+            .create_ordered_index("ix_ord_a", t, vec![A], false)
+            .unwrap();
+        let (ix_ord_c, _) = e
+            .create_ordered_index("ix_ord_c", t, vec![C], false)
+            .unwrap();
+        let (ix_comp_ab, _) = e
+            .create_ordered_index("ix_comp_ab", t, vec![A, B], true)
+            .unwrap();
+        for ix in [ix_uniq_b, ix_ord_a, ix_ord_c, ix_comp_ab] {
+            e.wait_index_ready(ix, Duration::from_secs(10)).unwrap();
+        }
+
+        // 1. Patch `c` via `update_columns` and `update_batch_with` on a table with UNIQUE(b):
+        //    same-txn unique lookup & duplicate-insert detection must still see untouched `sku-0`.
+        let mut tx = e.begin();
+        tx.update_columns(t, ids[0], &[(C, int(77))]).unwrap();
+        tx.update_batch_with(t, &[ids[1]], &[C], |_, out| {
+            out[0] = int(88);
+            Ok(())
+        })
+        .unwrap();
+        // Same-txn lookup and FK-existence check by unchanged UNIQUE(b) must still find patched rows.
+        let probe_row0 = row(999, 0, Some("sku-0"), 0);
+        let probe_row1 = row(999, 0, Some("sku-1"), 0);
+        assert_eq!(
+            tx.row_id_by_unique_index(t, ix_uniq_b, &probe_row0)
+                .unwrap(),
+            Some(ids[0]),
+            "{storage:?}: unique lookup on patched row 0"
+        );
+        assert_eq!(
+            tx.row_id_by_unique_index(t, ix_uniq_b, &probe_row1)
+                .unwrap(),
+            Some(ids[1]),
+            "{storage:?}: unique lookup on batch-patched row 1"
+        );
+        assert!(
+            tx.assert_unique_index_exists(t, ix_uniq_b, &probe_row0)
+                .unwrap(),
+            "{storage:?}: assert_unique_index_exists on patched row 0"
+        );
+        assert!(
+            tx.assert_unique_index_exists(t, ix_uniq_b, &probe_row1)
+                .unwrap(),
+            "{storage:?}: assert_unique_index_exists on batch-patched row 1"
+        );
+        // Same-txn INSERT colliding with patched row 0's untouched UNIQUE(b) must fail.
+        let dup_err = tx
+            .insert(t, row(100, 100, Some("sku-0"), 0))
+            .expect_err("duplicate sku-0 against patched row must fail");
+        assert!(
+            matches!(dup_err, Error::UniqueViolation { index, .. } if index == ix_uniq_b),
+            "{storage:?}: expected UniqueViolation on ix_uniq_b, got {dup_err:?}"
+        );
+        // Same-txn composite UNIQUE(a, b): updating `b` on row 2 to `"sku-1"` fails.
+        let dup_b = tx
+            .update_columns(t, ids[2], &[(B, Value::Text("sku-1".into()))])
+            .expect_err("duplicate sku-1 via update_columns must fail");
+        assert!(
+            matches!(dup_b, Error::UniqueViolation { index, .. } if index == ix_uniq_b),
+            "{storage:?}: expected UniqueViolation on ix_uniq_b, got {dup_b:?}"
+        );
+        tx.commit().unwrap();
+
+        // 2. Multi-step patches on the same row (`c` -> `a` -> savepoint -> `b` -> rollback -> delete)
+        //    must capture every touched index's committed pre-image and clean up all indexes.
+        let mut tx = e.begin();
+        tx.update_columns(t, ids[3], &[(C, int(55))]).unwrap();
+        tx.update_columns(t, ids[3], &[(A, int(333))]).unwrap();
+        let sp = tx.savepoint();
+        tx.update_columns(t, ids[3], &[(B, Value::Text("sku-3-new".into()))])
+            .unwrap();
+        // Inside savepoint, old "sku-3" is freed and "sku-3-new" is held.
+        assert_eq!(
+            tx.row_id_by_unique_index(t, ix_uniq_b, &row(0, 0, Some("sku-3-new"), 0))
+                .unwrap(),
+            Some(ids[3])
+        );
+        assert_eq!(
+            tx.row_id_by_unique_index(t, ix_uniq_b, &row(0, 0, Some("sku-3"), 0))
+                .unwrap(),
+            None
+        );
+        tx.rollback_to(sp);
+        // After rollback, "sku-3" is live again and colliding insert must fail.
+        assert_eq!(
+            tx.row_id_by_unique_index(t, ix_uniq_b, &row(0, 0, Some("sku-3"), 0))
+                .unwrap(),
+            Some(ids[3])
+        );
+        assert!(matches!(
+            tx.insert(t, row(101, 101, Some("sku-3"), 0)),
+            Err(Error::UniqueViolation { index, .. }) if index == ix_uniq_b
+        ));
+        // Now delete patched row 3: must emit tombstones for ALL four ordered/unique indexes.
+        tx.delete(t, ids[3]).unwrap();
+        // Re-inserting "sku-3" after deleting row 3 must now succeed.
+        let r_re = tx.insert(t, row(102, 30, Some("sku-3"), 9)).unwrap();
+        tx.commit().unwrap();
+
+        // 3. Composite UNIQUE(a, c): patching only `a` on row 4 to match row 5's `(a, c)`
+        //    must still enforce UniqueViolation on the composite index.
+        let (ix_comp_ac, _) = e
+            .create_ordered_index("ix_comp_ac", t, vec![A, C], true)
+            .unwrap();
+        e.wait_index_ready(ix_comp_ac, Duration::from_secs(10))
+            .unwrap();
+        let mut tx = e.begin();
+        // Rows 4 and 5 both have c = 0; row 5 has a = 5.
+        let dup_comp = tx
+            .update_columns(t, ids[4], &[(A, int(5))])
+            .expect_err("single-column patch colliding on composite UNIQUE(a, c) must fail");
+        assert!(
+            matches!(dup_comp, Error::UniqueViolation { index, .. } if index == ix_comp_ac),
+            "{storage:?}: expected UniqueViolation on ix_comp_ac, got {dup_comp:?}"
+        );
+        tx.update_columns(t, ids[4], &[(A, int(444))]).unwrap();
+        tx.commit().unwrap();
+
+        // Verify exact ordered index contents and online structural integrity.
+        let ro = e.begin_read_only();
+        assert_eq!(
+            ro.row_id_by_unique_index(t, ix_uniq_b, &row(0, 0, Some("sku-3"), 0))
+                .unwrap(),
+            Some(r_re),
+            "{storage:?}: sku-3 belongs to re-inserted row"
+        );
+        let all_a = ro.index_range(ix_ord_a, &KeyRange::all(), None).unwrap();
+        assert_eq!(all_a.len(), 10, "{storage:?}: ix_ord_a exact cardinality");
+        assert!(
+            !all_a.iter().any(|(rid, _)| *rid == ids[3]),
+            "{storage:?}: deleted row 3 absent from ix_ord_a"
+        );
+        let all_c = ro.index_range(ix_ord_c, &KeyRange::all(), None).unwrap();
+        assert_eq!(all_c.len(), 10, "{storage:?}: ix_ord_c exact cardinality");
+        drop(ro);
+
+        // 4. Patch non-indexed col + staged non-unique CREATE INDEX + DROP COLUMN upgrading
+        //    Patch -> Update must keep untouched UNIQUE(b) enforced for subsequent inserts.
+        e.add_column(
+            t,
+            ColumnDef {
+                name: "extra".to_owned(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+            Value::Null,
+        )
+        .unwrap();
+        let extra = ColumnId::new(4);
+        let mut tx = e.begin();
+        tx.update_columns(t, ids[0], &[(extra, int(123))]).unwrap();
+        tx.create_index_def(
+            "ix_a_extra",
+            t,
+            rizzdb_core::IndexKind::Ordered {
+                columns: vec![A],
+                desc: vec![false],
+                unique: false,
+            },
+            false,
+        )
+        .unwrap();
+        tx.drop_column(t, extra).unwrap();
+        let dup_after_ddl = tx
+            .insert(
+                t,
+                Row::new(vec![
+                    int(900),
+                    int(900),
+                    Value::Text("sku-0".into()),
+                    int(0),
+                    Value::Null,
+                ]),
+            )
+            .expect_err("UNIQUE(b) must stay enforced after non-unique CREATE INDEX + DROP COLUMN");
+        assert!(
+            matches!(dup_after_ddl, Error::UniqueViolation { index, .. } if index == ix_uniq_b),
+            "{storage:?}: expected UniqueViolation on ix_uniq_b after DDL upgrade, got {dup_after_ddl:?}"
+        );
+        tx.commit().unwrap();
+
+        let report = e.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
+        assert!(report.is_ok(), "{storage:?}: verify failed: {report:?}");
+    }
+}
