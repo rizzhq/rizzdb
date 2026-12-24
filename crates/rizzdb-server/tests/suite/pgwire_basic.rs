@@ -1389,6 +1389,91 @@ fn pgwire_fts_ordered_stop_and_facet_pushdown() {
 }
 
 #[test]
+fn pgwire_htap_pre_agg_join_late_pk_lookup() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute(
+        "CREATE TABLE products (
+            id BIGINT PRIMARY KEY,
+            sku TEXT NOT NULL,
+            name TEXT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE order_items (
+            id BIGINT PRIMARY KEY,
+            product_id BIGINT,
+            qty BIGINT NOT NULL,
+            line_cents BIGINT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO products VALUES
+            (1, 'SKU-1', 'Alpha'),
+            (2, 'SKU-2', 'Beta'),
+            (3, 'SKU-3', 'Gamma')",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO order_items VALUES
+            (1, 1, 2, 500),
+            (2, 1, 3, 750),
+            (3, 2, 1, 2000),
+            (4, NULL, 9, 99999),
+            (5, 999, 9, 88888)",
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    let r = c.query(
+        "SELECT p.id, p.sku, p.name, SUM(oi.qty) AS units, SUM(oi.line_cents) AS rev
+         FROM order_items oi
+         JOIN products p ON p.id = oi.product_id
+         GROUP BY p.id, p.sku, p.name
+         ORDER BY rev DESC, p.id ASC
+         LIMIT 2",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![
+                Some("2".to_owned()),
+                Some("SKU-2".to_owned()),
+                Some("Beta".to_owned()),
+                Some("1".to_owned()),
+                Some("2000".to_owned()),
+            ],
+            vec![
+                Some("1".to_owned()),
+                Some("SKU-1".to_owned()),
+                Some("Alpha".to_owned()),
+                Some("5".to_owned()),
+                Some("1250".to_owned()),
+            ],
+        ]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
     let db = Database::in_memory_with(DatabaseConfig {
         workers: 0,

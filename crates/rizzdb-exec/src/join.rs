@@ -1502,19 +1502,27 @@ impl JoinPlan {
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        self.explain_upto(self.leaves.len() - 1, env, storage, out)
+        let window_want = self.window.as_ref().and_then(|(_, want)| {
+            let order = self.order(storage);
+            self.steps(&order, env.params)
+                .ok()
+                .filter(|(steps, _)| self.window_keys(steps))
+                .map(|_| *want)
+        });
+        self.explain_upto(self.leaves.len() - 1, window_want, env, storage, out)
     }
 
     /// The lines of the inputs up to leaf `last`, joined.
     fn explain_upto(
         &self,
         last: usize,
+        window_want: Option<usize>,
         env: &Env<'_>,
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
         if last == 0 {
-            return self.explain_leaf(0, env, storage, out);
+            return self.explain_leaf(0, window_want, env, storage, out);
         }
         let join = &self.joins[last - 1];
         let name = |s: usize| self.slot_name(s);
@@ -1523,25 +1531,35 @@ impl JoinPlan {
             .iter()
             .map(|e| crate::explain::expr(e, &name))
             .collect();
-        out.push(format!("Join {:?} on=[{}]", join.kind, on.join(", ")));
+        let win = match window_want {
+            Some(want) if last == self.leaves.len() - 1 => format!(" window={want}"),
+            _ => String::new(),
+        };
+        out.push(format!("Join {:?}{win} on=[{}]", join.kind, on.join(", ")));
         out.nest(|out| {
             for e in &join.after {
                 out.push(format!("Filter {}", crate::explain::expr(e, &name)));
             }
-            self.explain_upto(last - 1, env, storage, out)?;
-            self.explain_leaf(last, env, storage, out)
+            self.explain_upto(last - 1, window_want, env, storage, out)?;
+            self.explain_leaf(last, None, env, storage, out)
         })
     }
 
     fn explain_leaf(
         &self,
         l: usize,
+        window_want: Option<usize>,
         env: &Env<'_>,
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
         let leaf = &self.leaves[l];
-        match &leaf.plan {
+        let plan = if l == 0 && window_want.is_some() {
+            leaf.ordered.as_ref().or(leaf.plan.as_ref())
+        } else {
+            leaf.plan.as_ref()
+        };
+        match plan {
             Some(p) => p.explain(env, storage, None, out),
             None => {
                 out.push(format!("Input [{}]", leaf.names.join(", ")));
