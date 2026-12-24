@@ -189,6 +189,7 @@ impl StreamingPortal {
         conn_cancel: &AtomicBool,
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
+        disconnect_check: Option<rizzdb_query::DisconnectCheck>,
         global_counter: Arc<AtomicUsize>,
         max_global: usize,
     ) -> Result<Option<Self>> {
@@ -217,6 +218,7 @@ impl StreamingPortal {
                     rizzdb_query::Statement::new()
                         .metered(pool_bg.as_ref())
                         .with_cancel_flag(Arc::clone(&cancel_bg))
+                        .with_disconnect_check(disconnect_check)
                         .with_search_path(search_path)
                         .with_seq_state(seq_state),
                 );

@@ -2028,11 +2028,13 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
     .unwrap();
     db.execute("CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, k BIGINT NOT NULL)")
         .unwrap();
-    let mut rows = Vec::with_capacity(15_000);
-    for i in 0..15_000i64 {
-        rows.push(vec![Value::Int64(i), Value::Int64(i), Value::Int64(1)]);
+    for base in (0..15_000i64).step_by(2_500) {
+        let mut rows = Vec::with_capacity(2_500);
+        for i in base..(base + 2_500) {
+            rows.push(vec![Value::Int64(i), Value::Int64(i), Value::Int64(1)]);
+        }
+        db.insert_rows("big", rows).unwrap();
     }
-    db.insert_rows("big", rows).unwrap();
 
     // Heavy 225M-pair nested-loop join (non-equi ON filter evaluated inside cross_join before
     // output allocation -> 0 output bytes) must be interrupted promptly by statement_timeout.

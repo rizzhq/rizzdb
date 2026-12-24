@@ -328,6 +328,20 @@ fn handle_post_startup(
         let _ = stream.flush();
         return Ok(());
     };
+    if runtime.phase() != ShutdownPhase::Running {
+        drop(_active_guard);
+        runtime
+            .metrics
+            .connections_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(
+            stream,
+            "57P01",
+            "terminating connection due to administrator command",
+        );
+        let _ = stream.flush();
+        return Ok(());
+    }
 
     // 3. Startup completion.
     let secret_key = random_cancel_key();

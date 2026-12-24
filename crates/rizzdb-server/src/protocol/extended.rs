@@ -92,13 +92,8 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
     } else if let Some(cmd) = parse_control_command(stripped)? {
         StatementKind::Control(cmd)
     } else {
-        let prepared = match &state.query_pool {
-            Some(pool) => rizzdb_query::prepare_sql_with(
-                trimmed,
-                &rizzdb_query::Statement::new().metered(Some(pool)),
-            )?,
-            None => rizzdb_query::prepare_sql(trimmed)?,
-        };
+        let prepared =
+            rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
         let param_bytes = prepared
             .param_count()
             .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
@@ -202,7 +197,9 @@ fn describe_bound_statement(
                     }
                 })
                 .collect();
-            let stmt_ctx = session_statement(state, None);
+            #[allow(clippy::disallowed_methods)]
+            let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+            let stmt_ctx = session_statement(state, deadline);
             let desc = if let Some(tx) = state.sql.txn() {
                 stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
             } else {
@@ -588,6 +585,9 @@ pub(super) fn handle_bind(
                 Err(Error::Unsupported { message }) if message == RESULT_SHAPE_CHANGED => {
                     return Err(Error::Unsupported { message });
                 }
+                Err(err @ (Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. })) => {
+                    return Err(err);
+                }
                 Err(_) => None,
             }
         } else {
@@ -803,6 +803,7 @@ fn try_start_streaming_portal(
         &state.cancel_flag,
         &state.shutdown,
         stmt_deadline,
+        super::simple::build_disconnect_hook(state),
         Arc::clone(&runtime.streaming_portals),
         max_global,
     )

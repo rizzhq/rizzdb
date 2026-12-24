@@ -420,10 +420,79 @@ impl ScramVerifier {
     }
 }
 
-/// Computes the RFC 5929 `tls-server-end-point` channel-binding hash (`SHA-256(leaf_cert_der)`).
-#[cfg(feature = "tls")]
-pub(crate) fn tls_server_end_point_hash(leaf_cert_der: &[u8]) -> [u8; 32] {
-    sha256(leaf_cert_der)
+/// Reads one DER TLV `(tag, value_slice, rest_slice)` from `input`.
+#[cfg(any(feature = "tls", test))]
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len < 0x80 {
+        (first_len as usize, rest)
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &rest[..count] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// Extracts the `signatureAlgorithm` OID bytes from an X.509 DER `Certificate`.
+#[cfg(any(feature = "tls", test))]
+fn x509_signature_algorithm_oid(cert_der: &[u8]) -> Option<&[u8]> {
+    let (cert_tag, cert_body, _) = der_read_tlv(cert_der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    // Skip `tbsCertificate` (first element of Certificate SEQUENCE).
+    let (_, _, after_tbs) = der_read_tlv(cert_body)?;
+    // Read `signatureAlgorithm` (AlgorithmIdentifier SEQUENCE).
+    let (alg_tag, alg_body, _) = der_read_tlv(after_tbs)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    // First element of AlgorithmIdentifier is the OID (tag 0x06).
+    let (oid_tag, oid_bytes, _) = der_read_tlv(alg_body)?;
+    (oid_tag == 0x06).then_some(oid_bytes)
+}
+
+/// Computes the RFC 5929 §4.1 `tls-server-end-point` channel-binding hash when the leaf X.509
+/// certificate's `signatureAlgorithm` maps to SHA-256 (MD5, SHA-1, or SHA-256).
+///
+/// Returns `None` for certificates signed with SHA-384, SHA-512, Ed25519, or unknown algorithms
+/// so the server omits `SCRAM-SHA-256-PLUS` rather than advertising a mismatched binding hash.
+#[cfg(any(feature = "tls", test))]
+pub(crate) fn tls_server_end_point_hash(leaf_cert_der: &[u8]) -> Option<[u8; 32]> {
+    // RFC 5929 §4.1: MD5 and SHA-1 signatures map to SHA-256; SHA-256 maps to SHA-256.
+    const SHA256_COMPATIBLE_OIDS: &[&[u8]] = &[
+        // md5WithRSAEncryption (1.2.840.113549.1.1.4)
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04],
+        // sha1WithRSAEncryption (1.2.840.113549.1.1.5)
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05],
+        // sha256WithRSAEncryption (1.2.840.113549.1.1.11)
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+        // ecdsa-with-SHA1 (1.2.840.10045.4.1)
+        &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01],
+        // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+        &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+        // dsa-with-sha1 (1.2.840.10040.4.3)
+        &[0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03],
+        // dsa-with-sha256 (2.16.840.1.101.3.4.3.2)
+        &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x02],
+    ];
+    let oid = x509_signature_algorithm_oid(leaf_cert_der)?;
+    if SHA256_COMPATIBLE_OIDS.contains(&oid) {
+        Some(sha256(leaf_cert_der))
+    } else {
+        None
+    }
 }
 
 /// Parsed `SASLInitialResponse` client-first state held between `AuthenticationSASLContinue`
@@ -777,5 +846,50 @@ mod tests {
         assert!(keys.iter().all(|&k| k != 0));
         let unique: std::collections::HashSet<u32> = keys.iter().copied().collect();
         assert!(unique.len() >= 30, "keys should be random: {keys:?}");
+    }
+
+    fn fake_x509_cert_with_oid(oid: &[u8]) -> Vec<u8> {
+        let mut alg_body = vec![0x06, oid.len() as u8];
+        alg_body.extend_from_slice(oid);
+        let mut alg_seq = vec![0x30, alg_body.len() as u8];
+        alg_seq.extend_from_slice(&alg_body);
+
+        let tbs = [0x30, 0x02, 0x05, 0x00]; // minimal SEQUENCE { NULL }
+        let sig_val = [0x03, 0x02, 0x00, 0x00]; // minimal BIT STRING
+        let body_len = tbs.len() + alg_seq.len() + sig_val.len();
+        let mut cert = vec![0x30, body_len as u8];
+        cert.extend_from_slice(&tbs);
+        cert.extend_from_slice(&alg_seq);
+        cert.extend_from_slice(&sig_val);
+        cert
+    }
+
+    #[test]
+    fn rfc5929_tls_server_end_point_hash_respects_signature_oid() {
+        // sha256WithRSAEncryption -> SHA-256 hash returned
+        let rsa256 =
+            fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]);
+        assert_eq!(tls_server_end_point_hash(&rsa256), Some(sha256(&rsa256)));
+
+        // ecdsa-with-SHA256 -> SHA-256 hash returned
+        let ecdsa256 = fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+        assert_eq!(
+            tls_server_end_point_hash(&ecdsa256),
+            Some(sha256(&ecdsa256))
+        );
+
+        // sha1WithRSAEncryption -> RFC 5929 §4.1 maps SHA-1 to SHA-256
+        let rsa1 = fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05]);
+        assert_eq!(tls_server_end_point_hash(&rsa1), Some(sha256(&rsa1)));
+
+        // sha384WithRSAEncryption / ecdsa-with-SHA384 / sha512WithRSAEncryption -> None (no mismatch)
+        let rsa384 =
+            fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]);
+        let ecdsa384 = fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+        let rsa512 =
+            fake_x509_cert_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]);
+        assert_eq!(tls_server_end_point_hash(&rsa384), None);
+        assert_eq!(tls_server_end_point_hash(&ecdsa384), None);
+        assert_eq!(tls_server_end_point_hash(&rsa512), None);
     }
 }

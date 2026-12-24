@@ -165,13 +165,9 @@ fn execute_simple_statement(
         Some(pool) if pre_parse_bytes > 0 => Some(pool.reserve(pre_parse_bytes)?),
         _ => None,
     };
-    let prepared = match &state.query_pool {
-        Some(pool) => rizzdb_query::prepare_sql_with(
-            trimmed,
-            &rizzdb_query::Statement::new().metered(Some(pool)),
-        )?,
-        None => rizzdb_query::prepare_sql(trimmed)?,
-    };
+    #[allow(clippy::disallowed_methods)]
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let prepared = rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
     let ast_extra_bytes = prepared
         .estimated_ast_bytes()
         .saturating_sub(pre_parse_bytes);
@@ -182,8 +178,6 @@ fn execute_simple_statement(
     if prepared.is_select() && !prepared.is_locking_select() {
         return stream_prepared_select(stream, state, &prepared, &[], &[], true, None, is_multi);
     }
-    #[allow(clippy::disallowed_methods)]
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let res = execute_prepared_sql(state, &prepared, &[], &[], is_multi, is_multi, deadline)?;
     emit_portal_result_all(
         stream,
@@ -213,7 +207,7 @@ pub(super) fn session_statement(
     )
 }
 
-fn build_disconnect_hook(state: &SessionState) -> Option<rizzdb_query::DisconnectCheck> {
+pub(super) fn build_disconnect_hook(state: &SessionState) -> Option<rizzdb_query::DisconnectCheck> {
     build_disconnect_hook_parts(Arc::clone(&state.shutdown), state.disconnect_tcp.clone())
 }
 
