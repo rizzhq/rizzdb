@@ -335,7 +335,9 @@ export function SqlWorkbench({
               )}
 
               {isExplain ? (
-                <pre class="sql-explain-pre">{String(result.rows?.[0]?.[0] ?? "")}</pre>
+                <pre class="sql-explain-pre">
+                  {(result.rows ?? []).map((r) => String(r?.[0] ?? "")).join("\n")}
+                </pre>
               ) : (
                 <div class="table-wrap" style={{ maxHeight: "380px" }}>
                   <table>
