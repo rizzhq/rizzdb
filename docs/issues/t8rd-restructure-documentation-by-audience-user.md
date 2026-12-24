@@ -130,9 +130,9 @@ docs/
      `docs/records/experiments/README.md` (renaming `iss-*-results.md` → `is-*-results.md`).
    - Rename the issue prefix from `ISS-XXXX` to `IS-XXXX` across `scripts/records.py`,
      `scripts/tests/records_test.py`, `tools/xtask/src/refs.rs` (refusing legacy `ISS-XXXX` as
-     `OldIssue`, matching `#45` and `ADR 0034`), `tools/xtask/src/lint/runner.rs`, all non-archive
-     records under `docs/records/`, `docs/project/`, `AGENTS.md`, and helper scripts. Leave frozen
-     `docs/records/archive/` untouched (already excluded from `xtask` ref checks).
+     `OldIssue`, matching existing legacy-form rejections), `tools/xtask/src/lint/runner.rs`, all
+     non-archive records under `docs/records/`, `docs/project/`, `AGENTS.md`, and helper scripts.
+     Leave frozen `docs/records/archive/` untouched (already excluded from `xtask` ref checks).
 7. **Digestible sizing (progressive disclosure):**
    - `README.md`: ~60–80 lines.
    - Guides: ~80–150 lines each, single topic, no duplicated CLI flag dumps (link to `reference/`).
