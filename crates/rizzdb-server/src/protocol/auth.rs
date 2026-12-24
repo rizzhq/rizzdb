@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::scram::{ScramChallenge, constant_time_eq};
+use crate::scram::{ScramChallenge, ScramVerifier, constant_time_eq};
 use crate::wire::{
     ClientStream, MAX_STARTUP_MESSAGE_LEN, try_read_message_poll, write_auth_cleartext,
     write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final, write_fatal,
@@ -62,6 +62,8 @@ fn fail_auth(stream: &mut ClientStream, client_user: &str) -> io::Result<bool> {
 pub(super) fn authenticate(
     stream: &mut ClientStream,
     auth: &AuthConfig,
+    scram_verifier: Option<&ScramVerifier>,
+    tls_cert_hash: Option<&[u8]>,
     startup_params: &[(String, String)],
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
@@ -78,7 +80,15 @@ pub(super) fn authenticate(
 
     match auth.method {
         AuthMethod::ScramSha256 => {
-            write_auth_sasl(stream, &["SCRAM-SHA-256"])?;
+            let Some(verifier) = scram_verifier else {
+                return fail_auth(stream, client_user);
+            };
+            let active_cert_hash = if stream.is_tls() { tls_cert_hash } else { None };
+            if active_cert_hash.is_some() {
+                write_auth_sasl(stream, &["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"])?;
+            } else {
+                write_auth_sasl(stream, &["SCRAM-SHA-256"])?;
+            }
             stream.flush()?;
 
             let Some((tag, body)) = read_auth_message(stream, shutdown, deadline)? else {
@@ -89,7 +99,13 @@ pub(super) fn authenticate(
                 stream.flush()?;
                 return Ok(false);
             }
-            let Some(challenge) = ScramChallenge::from_initial_response(&body) else {
+            let Some(challenge) = ScramChallenge::from_initial_response(
+                &body,
+                verifier,
+                client_user,
+                user_ok,
+                active_cert_hash,
+            ) else {
                 return fail_auth(stream, client_user);
             };
             write_auth_sasl_continue(stream, challenge.server_first_message().as_bytes())?;
@@ -103,8 +119,7 @@ pub(super) fn authenticate(
                 stream.flush()?;
                 return Ok(false);
             }
-            let Some(server_final) = challenge.verify_client_final(&body, &auth.password, user_ok)
-            else {
+            let Some(server_final) = challenge.verify_client_final(&body, verifier) else {
                 return fail_auth(stream, client_user);
             };
             write_auth_sasl_final(stream, server_final.as_bytes())?;

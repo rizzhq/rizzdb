@@ -366,27 +366,105 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Pre-derived `SCRAM-SHA-256` verifier computed once at server startup so login attempts perform
+/// zero PBKDF2 work and do not retain the plaintext password (`ADR-0111`).
+pub(crate) struct ScramVerifier {
+    salt: [u8; 16],
+    iterations: u32,
+    stored_key: [u8; 32],
+    server_key: [u8; 32],
+    /// Per-process secret nonce used to derive deterministic anti-enumeration mock salts for
+    /// unknown usernames (`refs/pgbouncer/src/scram.c`, `refs/postgres/src/backend/libpq/auth-scram.c`).
+    mock_nonce: [u8; 32],
+}
+
+impl ScramVerifier {
+    /// Pre-derives `(salt, iterations, StoredKey, ServerKey)` once from `password`.
+    pub(crate) fn from_password(password: &str) -> Self {
+        let mut salt = [0u8; 16];
+        let mut mock_nonce = [0u8; 32];
+        fill_csprng(&mut salt);
+        fill_csprng(&mut mock_nonce);
+        Self::from_password_with_salt(password, salt, SCRAM_ITERATIONS, mock_nonce)
+    }
+
+    pub(crate) fn from_password_with_salt(
+        password: &str,
+        salt: [u8; 16],
+        iterations: u32,
+        mock_nonce: [u8; 32],
+    ) -> Self {
+        let salted_password = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+        let client_key = hmac_sha256(&salted_password, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let server_key = hmac_sha256(&salted_password, b"Server Key");
+        Self {
+            salt,
+            iterations,
+            stored_key,
+            server_key,
+            mock_nonce,
+        }
+    }
+
+    /// Derives a deterministic 16-byte mock salt for an unknown username so repeated login probes
+    /// cannot distinguish valid vs. unknown accounts by salt stability (`ADR-0111`).
+    pub(crate) fn mock_salt(&self, username: &str) -> [u8; 16] {
+        let mut input = Vec::with_capacity(username.len() + self.mock_nonce.len());
+        input.extend_from_slice(username.as_bytes());
+        input.extend_from_slice(&self.mock_nonce);
+        let digest = sha256(&input);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+}
+
+/// Computes the RFC 5929 `tls-server-end-point` channel-binding hash (`SHA-256(leaf_cert_der)`).
+#[cfg(feature = "tls")]
+pub(crate) fn tls_server_end_point_hash(leaf_cert_der: &[u8]) -> [u8; 32] {
+    sha256(leaf_cert_der)
+}
+
 /// Parsed `SASLInitialResponse` client-first state held between `AuthenticationSASLContinue`
 /// and `SASLResponse`.
 pub(crate) struct ScramChallenge {
-    gs2_header: String,
+    expected_c: String,
     client_first_bare: String,
     server_first: String,
     full_nonce: String,
-    salt: Vec<u8>,
-    iterations: u32,
+    /// When `true` (unknown user), the full SCRAM exchange runs to completion with a deterministic
+    /// mock salt and fails identically at `client-final` (`ADR-0111`).
+    doomed: bool,
 }
 
 impl ScramChallenge {
     /// Parses a PostgreSQL `SASLInitialResponse` body (`<mechanism>\0<i32 len><client-first>`)
-    /// and generates a fresh CSPRNG salt and server nonce.
-    pub(crate) fn from_initial_response(body: &[u8]) -> Option<Self> {
-        let mut salt = [0u8; 16];
+    /// using the pre-derived `verifier` (or deterministic mock salt when `!user_ok`) and optional
+    /// TLS leaf-certificate hash for `SCRAM-SHA-256-PLUS` (`ADR-0111`).
+    pub(crate) fn from_initial_response(
+        body: &[u8],
+        verifier: &ScramVerifier,
+        client_user: &str,
+        user_ok: bool,
+        tls_cert_hash: Option<&[u8]>,
+    ) -> Option<Self> {
         let mut server_nonce_raw = [0u8; 18];
-        fill_csprng(&mut salt);
         fill_csprng(&mut server_nonce_raw);
         let server_nonce = base64_encode(&server_nonce_raw);
-        Self::from_initial_response_with(body, &salt, &server_nonce, SCRAM_ITERATIONS)
+        let salt = if user_ok {
+            verifier.salt
+        } else {
+            verifier.mock_salt(client_user)
+        };
+        Self::from_initial_response_with(
+            body,
+            &salt,
+            &server_nonce,
+            verifier.iterations,
+            !user_ok,
+            tls_cert_hash,
+        )
     }
 
     fn from_initial_response_with(
@@ -394,12 +472,19 @@ impl ScramChallenge {
         salt: &[u8],
         server_nonce: &str,
         iterations: u32,
+        doomed: bool,
+        tls_cert_hash: Option<&[u8]>,
     ) -> Option<Self> {
         let nul = body.iter().position(|&b| b == 0)?;
         let mechanism = std::str::from_utf8(&body[..nul]).ok()?;
-        if mechanism != "SCRAM-SHA-256" {
-            return None;
-        }
+        let use_plus = match mechanism {
+            "SCRAM-SHA-256-PLUS" => {
+                tls_cert_hash?;
+                true
+            }
+            "SCRAM-SHA-256" => false,
+            _ => return None,
+        };
         let rest = body.get(nul + 1..)?;
         if rest.len() < 4 {
             return None;
@@ -414,7 +499,15 @@ impl ScramChallenge {
             return None;
         }
         let client_first = std::str::from_utf8(msg_bytes).ok()?;
-        Self::from_client_first(client_first, salt, server_nonce, iterations)
+        Self::from_client_first(
+            client_first,
+            salt,
+            server_nonce,
+            iterations,
+            doomed,
+            use_plus,
+            tls_cert_hash,
+        )
     }
 
     fn from_client_first(
@@ -422,16 +515,40 @@ impl ScramChallenge {
         salt: &[u8],
         server_nonce: &str,
         iterations: u32,
+        doomed: bool,
+        use_plus: bool,
+        tls_cert_hash: Option<&[u8]>,
     ) -> Option<Self> {
-        // GS2 header: `<flag>,<authzid>,` — only `n` or `y` are valid without channel binding.
         let mut commas = client_first.match_indices(',');
         let (c1, _) = commas.next()?;
         let (c2, _) = commas.next()?;
         let gs2_flag = &client_first[..c1];
-        if gs2_flag != "n" && gs2_flag != "y" {
-            return None;
-        }
-        let gs2_header = client_first[..=c2].to_owned();
+        let gs2_header = &client_first[..=c2];
+
+        // Enforce RFC 5802 §6 / RFC 5929 GS2 channel-binding rules:
+        // - `SCRAM-SHA-256-PLUS` requires `p=tls-server-end-point` and appends `tls_cert_hash`.
+        // - `SCRAM-SHA-256` over TLS rejects `y` (downgrade protection when server offers PLUS).
+        // - `SCRAM-SHA-256` without TLS accepts `n` or `y` and rejects `p=...`.
+        let expected_c = if use_plus {
+            if gs2_flag != "p=tls-server-end-point" {
+                return None;
+            }
+            let cert_hash = tls_cert_hash?;
+            let mut cbind = Vec::with_capacity(gs2_header.len() + cert_hash.len());
+            cbind.extend_from_slice(gs2_header.as_bytes());
+            cbind.extend_from_slice(cert_hash);
+            base64_encode(&cbind)
+        } else {
+            if tls_cert_hash.is_some() {
+                if gs2_flag != "n" {
+                    return None;
+                }
+            } else if gs2_flag != "n" && gs2_flag != "y" {
+                return None;
+            }
+            base64_encode(gs2_header.as_bytes())
+        };
+
         let client_first_bare = client_first[c2 + 1..].to_owned();
 
         // Extract `r=<client-nonce>` from client-first-message-bare.
@@ -453,12 +570,11 @@ impl ScramChallenge {
         let salt_b64 = base64_encode(salt);
         let server_first = format!("r={full_nonce},s={salt_b64},i={iterations}");
         Some(Self {
-            gs2_header,
+            expected_c,
             client_first_bare,
             server_first,
             full_nonce,
-            salt: salt.to_vec(),
-            iterations,
+            doomed,
         })
     }
 
@@ -467,13 +583,12 @@ impl ScramChallenge {
         &self.server_first
     }
 
-    /// Verifies the client's `SASLResponse` (`client-final-message`) against `password` and
-    /// `user_ok`, returning `Some(server_final_message)` (`v=...`) on success.
+    /// Verifies the client's `SASLResponse` (`client-final-message`) against the pre-derived
+    /// `verifier` (zero PBKDF2 work), returning `Some(server_final_message)` (`v=...`) on success.
     pub(crate) fn verify_client_final(
         &self,
         body: &[u8],
-        password: &str,
-        user_ok: bool,
+        verifier: &ScramVerifier,
     ) -> Option<String> {
         let client_final = std::str::from_utf8(body).ok()?;
         let (without_proof, proof_b64) = client_final.rsplit_once(",p=")?;
@@ -481,7 +596,6 @@ impl ScramChallenge {
         if client_proof.len() != 32 {
             return None;
         }
-        let expected_c = base64_encode(self.gs2_header.as_bytes());
         let mut c_val: Option<&str> = None;
         let mut r_val: Option<&str> = None;
         for attr in without_proof.split(',') {
@@ -491,7 +605,7 @@ impl ScramChallenge {
                 r_val = Some(v);
             }
         }
-        if c_val != Some(expected_c.as_str()) || r_val != Some(self.full_nonce.as_str()) {
+        if c_val != Some(self.expected_c.as_str()) || r_val != Some(self.full_nonce.as_str()) {
             return None;
         }
 
@@ -499,19 +613,16 @@ impl ScramChallenge {
             "{},{},{}",
             self.client_first_bare, self.server_first, without_proof
         );
-        let salted_password = pbkdf2_hmac_sha256(password.as_bytes(), &self.salt, self.iterations);
-        let client_key = hmac_sha256(&salted_password, b"Client Key");
-        let stored_key = sha256(&client_key);
-        let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
-        let mut expected_proof = [0u8; 32];
+        let client_sig = hmac_sha256(&verifier.stored_key, auth_message.as_bytes());
+        let mut recovered_client_key = [0u8; 32];
         for i in 0..32 {
-            expected_proof[i] = client_key[i] ^ client_sig[i];
+            recovered_client_key[i] = client_proof[i] ^ client_sig[i];
         }
-        if !(user_ok & constant_time_eq(&client_proof, &expected_proof)) {
+        let computed_stored_key = sha256(&recovered_client_key);
+        if !((!self.doomed) & constant_time_eq(&computed_stored_key, &verifier.stored_key)) {
             return None;
         }
-        let server_key = hmac_sha256(&salted_password, b"Server Key");
-        let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
+        let server_sig = hmac_sha256(&verifier.server_key, auth_message.as_bytes());
         Some(format!("v={}", base64_encode(&server_sig)))
     }
 }
@@ -521,13 +632,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc7677_scram_sha256_vector() {
+    fn rfc7677_scram_sha256_vector_with_pre_derived_verifier() {
         // RFC 7677 Section 3 official SCRAM-SHA-256 test vector.
-        let salt = base64_decode("W22ZaJ0SNY7soEsUEjb6gQ==").expect("valid salt");
+        let salt_vec = base64_decode("W22ZaJ0SNY7soEsUEjb6gQ==").expect("valid salt");
+        let salt: [u8; 16] = salt_vec.try_into().expect("16-byte salt");
+        let verifier = ScramVerifier::from_password_with_salt("pencil", salt, 4096, [0x42; 32]);
+        let wrong_verifier =
+            ScramVerifier::from_password_with_salt("wrong", salt, 4096, [0x42; 32]);
         let client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
         let server_nonce = "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
-        let challenge =
-            ScramChallenge::from_client_first(client_first, &salt, server_nonce, 4096).expect("ok");
+        let challenge = ScramChallenge::from_client_first(
+            client_first,
+            &salt,
+            server_nonce,
+            4096,
+            false,
+            false,
+            None,
+        )
+        .expect("ok");
         assert_eq!(
             challenge.server_first_message(),
             "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
@@ -535,23 +658,117 @@ mod tests {
         let client_final =
             b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
         let server_final = challenge
-            .verify_client_final(client_final, "pencil", true)
+            .verify_client_final(client_final, &verifier)
             .expect("RFC 7677 vector must authenticate");
         assert_eq!(
             server_final,
             "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
         );
-        // Wrong password or wrong username must fail.
+        // Wrong password or doomed (unknown user) challenge must fail.
         assert!(
             challenge
-                .verify_client_final(client_final, "wrong", true)
+                .verify_client_final(client_final, &wrong_verifier)
                 .is_none()
         );
+        let doomed = ScramChallenge::from_client_first(
+            client_first,
+            &salt,
+            server_nonce,
+            4096,
+            true,
+            false,
+            None,
+        )
+        .expect("doomed ok");
         assert!(
-            challenge
-                .verify_client_final(client_final, "pencil", false)
+            doomed
+                .verify_client_final(client_final, &verifier)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn scram_sha256_plus_channel_binding_and_gs2_downgrade_rejection() {
+        let salt = [0x11u8; 16];
+        let verifier = ScramVerifier::from_password_with_salt("s3cr3t", salt, 4096, [0x77; 32]);
+        let cert_hash = sha256(b"dummy-der-cert");
+
+        // 1. Over TLS, SCRAM-SHA-256 with GS2 `y` MUST be rejected (downgrade protection).
+        assert!(
+            ScramChallenge::from_client_first(
+                "y,,n=u,r=abc",
+                &salt,
+                "srv",
+                4096,
+                false,
+                false,
+                Some(&cert_hash),
+            )
+            .is_none()
+        );
+        // Over TLS, SCRAM-SHA-256 with GS2 `n` is accepted.
+        assert!(
+            ScramChallenge::from_client_first(
+                "n,,n=u,r=abc",
+                &salt,
+                "srv",
+                4096,
+                false,
+                false,
+                Some(&cert_hash),
+            )
+            .is_some()
+        );
+
+        // 2. SCRAM-SHA-256-PLUS verifies `c = base64("p=tls-server-end-point,," || cert_hash)`.
+        let gs2 = "p=tls-server-end-point,,";
+        let client_first = format!("{gs2}n=u,r=clnonce");
+        let ch = ScramChallenge::from_client_first(
+            &client_first,
+            &salt,
+            "srvnonce",
+            4096,
+            false,
+            true,
+            Some(&cert_hash),
+        )
+        .expect("plus challenge");
+        let mut cbind = Vec::new();
+        cbind.extend_from_slice(gs2.as_bytes());
+        cbind.extend_from_slice(&cert_hash);
+        let c_b64 = base64_encode(&cbind);
+        let without_proof = format!("c={c_b64},r=clnoncesrvnonce");
+        let auth_msg = format!(
+            "n=u,r=clnonce,{},{without_proof}",
+            ch.server_first_message()
+        );
+        let salted = pbkdf2_hmac_sha256(b"s3cr3t", &salt, 4096);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+        let mut proof = [0u8; 32];
+        for i in 0..32 {
+            proof[i] = client_key[i] ^ client_sig[i];
+        }
+        let client_final = format!("{without_proof},p={}", base64_encode(&proof));
+        assert!(
+            ch.verify_client_final(client_final.as_bytes(), &verifier)
+                .is_some()
+        );
+
+        // Wrong channel-binding hash must fail.
+        let bad_final = format!("c=biws,r=clnoncesrvnonce,p={}", base64_encode(&proof));
+        assert!(
+            ch.verify_client_final(bad_final.as_bytes(), &verifier)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mock_salt_is_deterministic_per_user_and_distinct() {
+        let v = ScramVerifier::from_password("pw");
+        assert_eq!(v.mock_salt("alice"), v.mock_salt("alice"));
+        assert_ne!(v.mock_salt("alice"), v.mock_salt("bob"));
     }
 
     #[test]

@@ -145,6 +145,134 @@ impl ExtClient {
         Ok(client)
     }
 
+    fn connect_tls_scram_plus(
+        addr: SocketAddr,
+        ca_cert_pem: &[u8],
+        user: &str,
+        password: &str,
+        downgrade_y: bool,
+    ) -> Result<Self, String> {
+        let mut tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("ok");
+
+        let mut req = Vec::with_capacity(8);
+        req.extend_from_slice(&8_i32.to_be_bytes());
+        req.extend_from_slice(&80_877_103_i32.to_be_bytes());
+        tcp.write_all(&req).expect("ok");
+        tcp.flush().expect("ok");
+
+        let mut reply = [0u8; 1];
+        tcp.read_exact(&mut reply).expect("ok");
+        if reply[0] != b'S' {
+            return Err(format!("server declined TLS with {:?}", reply[0] as char));
+        }
+
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_cert_pem) {
+            roots.add(cert.expect("valid cert")).expect("add root");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ok")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::try_from("localhost".to_owned()).expect("ok");
+        let conn = ClientConnection::new(tls_cfg, server_name).expect("ok");
+        let mut tls = StreamOwned::new(conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock).expect("TLS handshake");
+        }
+        let leaf_der = tls
+            .conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .expect("server leaf cert")
+            .as_ref()
+            .to_vec();
+        let cert_hash = scram_sha256(&leaf_der);
+
+        let mut client = Self {
+            stream: TestStream::Tls(Box::new(tls)),
+            backend_key: None,
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0");
+        body.extend_from_slice(user.as_bytes());
+        body.push(0);
+        body.extend_from_slice(b"database\0rizzdb\0\0");
+        let len = (body.len() + 4) as i32;
+        client.stream.write_all(&len.to_be_bytes()).expect("ok");
+        client.stream.write_all(&body).expect("ok");
+        client.stream.flush().expect("ok");
+
+        let bare = format!("n={user},r=plusClientNonce12345");
+        let mut expected_server_sig: Option<String> = None;
+        loop {
+            let msg = client.read_msg().expect("ok");
+            match msg.tag {
+                b'R' => {
+                    let code = i32::from_be_bytes(msg.body[0..4].try_into().expect("ok"));
+                    match code {
+                        0 => {}
+                        10 => {
+                            let mechs = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            assert!(
+                                mechs.split('\0').any(|m| m == "SCRAM-SHA-256-PLUS"),
+                                "expected SCRAM-SHA-256-PLUS over TLS, got {mechs:?}"
+                            );
+                            let (mech, gs2) = if downgrade_y {
+                                (&b"SCRAM-SHA-256\0"[..], "y,,")
+                            } else {
+                                (&b"SCRAM-SHA-256-PLUS\0"[..], "p=tls-server-end-point,,")
+                            };
+                            let client_first = format!("{gs2}{bare}");
+                            let mut init = Vec::new();
+                            init.extend_from_slice(mech);
+                            init.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+                            init.extend_from_slice(client_first.as_bytes());
+                            client.send_msg(b'p', &init);
+                            client.stream.flush().expect("ok");
+                        }
+                        11 => {
+                            let server_first = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            let mut c_raw = b"p=tls-server-end-point,,".to_vec();
+                            c_raw.extend_from_slice(&cert_hash);
+                            let c_b64 = scram_b64_encode(&c_raw);
+                            let (client_final, server_v) = scram_compute_client_final_cb(
+                                &bare,
+                                server_first,
+                                password,
+                                &c_b64,
+                            );
+                            expected_server_sig = Some(server_v);
+                            client.send_msg(b'p', client_final.as_bytes());
+                            client.stream.flush().expect("ok");
+                        }
+                        12 => {
+                            let server_final = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            assert_eq!(Some(server_final), expected_server_sig.as_deref());
+                        }
+                        other => panic!("unexpected auth code {other}"),
+                    }
+                }
+                b'K' => {
+                    let pid = u32::from_be_bytes(msg.body[0..4].try_into().expect("ok"));
+                    let key = u32::from_be_bytes(msg.body[4..8].try_into().expect("ok"));
+                    client.backend_key = Some((pid, key));
+                }
+                b'E' => return Err(parse_error_code_and_msg(&msg.body)),
+                b'Z' => return Ok(client),
+                _ => {}
+            }
+        }
+    }
+
     fn startup(&mut self, user: &str, password: Option<&str>) -> Result<(), String> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&196_608_i32.to_be_bytes());
@@ -809,6 +937,22 @@ fn auth_tls_handshake_and_require_tls_enforcement() {
 
     assert_eq!(handle.server_metrics().auth_failures, 3);
     c.terminate();
+
+    // 5. Over-the-wire TLS SCRAM-SHA-256-PLUS with tls-server-end-point channel binding succeeds.
+    let mut c_plus =
+        ExtClient::connect_tls_scram_plus(addr, &ca_pem, "rizz", "super-secret-password", false)
+            .expect("SCRAM-SHA-256-PLUS over TLS");
+    let (_, st) = c_plus.simple_query("SELECT 1");
+    assert_eq!(st, b'I');
+    c_plus.terminate();
+
+    // 6. Over-the-wire GS2 `y` downgrade on SCRAM-SHA-256 over TLS is rejected with 28P01.
+    let err =
+        ExtClient::connect_tls_scram_plus(addr, &ca_pem, "rizz", "super-secret-password", true)
+            .err()
+            .expect("GS2 y downgrade must fail");
+    assert!(err.starts_with("28P01:"), "got {err}");
+
     handle.shutdown().expect("ok");
 }
 
@@ -1292,6 +1436,15 @@ fn scram_compute_client_final(
     server_first: &str,
     password: &str,
 ) -> (String, String) {
+    scram_compute_client_final_cb(client_first_bare, server_first, password, "biws")
+}
+
+fn scram_compute_client_final_cb(
+    client_first_bare: &str,
+    server_first: &str,
+    password: &str,
+    c_b64: &str,
+) -> (String, String) {
     let mut full_nonce = "";
     let mut salt_b64 = "";
     let mut iterations = 0u32;
@@ -1316,7 +1469,7 @@ fn scram_compute_client_final(
             *dst ^= *src;
         }
     }
-    let without_proof = format!("c=biws,r={full_nonce}");
+    let without_proof = format!("c={c_b64},r={full_nonce}");
     let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
     let client_key = scram_hmac(&salted, b"Client Key");
     let stored_key = scram_sha256(&client_key);

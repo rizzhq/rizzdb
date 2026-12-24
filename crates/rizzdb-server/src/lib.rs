@@ -141,7 +141,7 @@ impl TlsConfig {
     }
 
     #[cfg(feature = "tls")]
-    fn build_rustls(&self) -> Result<Arc<RustlsServerConfig>> {
+    fn build_rustls(&self) -> Result<(Arc<RustlsServerConfig>, [u8; 32])> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&self.cert_pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::InvalidValue {
@@ -152,6 +152,7 @@ impl TlsConfig {
                 message: "TLS certificate PEM contains no certificates".to_owned(),
             });
         }
+        let cert_hash = scram::tls_server_end_point_hash(certs[0].as_ref());
         let key =
             PrivateKeyDer::from_pem_slice(&self.key_pem).map_err(|e| Error::InvalidValue {
                 message: format!("invalid TLS private key PEM: {e}"),
@@ -167,7 +168,7 @@ impl TlsConfig {
             .map_err(|e| Error::InvalidValue {
                 message: format!("TLS server config error: {e}"),
             })?;
-        Ok(Arc::new(cfg))
+        Ok((Arc::new(cfg), cert_hash))
     }
 }
 
@@ -346,8 +347,10 @@ pub(crate) struct ServerRuntime {
     pub(crate) active_zero_mu: Mutex<()>,
     pub(crate) active_zero_cv: Condvar,
     pub(crate) auth: Option<AuthConfig>,
+    pub(crate) scram_verifier: Option<Arc<scram::ScramVerifier>>,
     #[cfg(feature = "tls")]
     pub(crate) tls_config: Option<Arc<RustlsServerConfig>>,
+    pub(crate) tls_cert_hash: Option<[u8; 32]>,
     pub(crate) require_tls: bool,
     pub(crate) connection_timeout: Option<Duration>,
     pub(crate) idle_in_transaction_timeout: Option<Duration>,
@@ -572,17 +575,27 @@ impl Server {
             });
         }
         #[cfg(feature = "tls")]
-        let tls_config = config
+        let (tls_config, tls_cert_hash) = match config
             .tls
             .as_ref()
             .map(TlsConfig::build_rustls)
-            .transpose()?;
+            .transpose()?
+        {
+            Some((cfg, hash)) => (Some(cfg), Some(hash)),
+            None => (None, None),
+        };
+        #[cfg(not(feature = "tls"))]
+        let tls_cert_hash: Option<[u8; 32]> = None;
         #[cfg(not(feature = "tls"))]
         if config.tls.is_some() {
             return Err(Error::Unsupported {
                 message: "TLS support requires the `tls` crate feature".to_owned(),
             });
         }
+        let scram_verifier = config.auth.as_ref().and_then(|auth| {
+            (auth.method == AuthMethod::ScramSha256)
+                .then(|| Arc::new(scram::ScramVerifier::from_password(&auth.password)))
+        });
         let require_tls = config.tls.as_ref().is_some_and(|t| t.require_tls);
         if let Some(auth) = &config.auth
             && auth.method == AuthMethod::Cleartext
@@ -653,8 +666,10 @@ impl Server {
             active_zero_mu: Mutex::new(()),
             active_zero_cv: Condvar::new(),
             auth: config.auth,
+            scram_verifier,
             #[cfg(feature = "tls")]
             tls_config,
+            tls_cert_hash,
             require_tls,
             connection_timeout: config.connection_timeout,
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
@@ -960,6 +975,10 @@ pub fn fuzz_pgwire_bytes(
     let Ok(shutdown_wake) = WakeLatch::new() else {
         return Vec::new();
     };
+    let scram_verifier = auth.as_ref().and_then(|a| {
+        (a.method == AuthMethod::ScramSha256)
+            .then(|| Arc::new(scram::ScramVerifier::from_password(&a.password)))
+    });
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,
@@ -970,8 +989,10 @@ pub fn fuzz_pgwire_bytes(
         active_zero_mu: Mutex::new(()),
         active_zero_cv: Condvar::new(),
         auth,
+        scram_verifier,
         #[cfg(feature = "tls")]
         tls_config: None,
+        tls_cert_hash: None,
         require_tls: false,
         connection_timeout: Some(Duration::from_secs(1)),
         idle_in_transaction_timeout: Some(Duration::from_secs(1)),
