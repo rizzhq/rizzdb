@@ -1234,6 +1234,45 @@ def setup_vm(out_dir: Path | None) -> dict[str, str]:
     return info
 
 
+def run_demo_seed(
+    demo_bin: Path,
+    db_dir: Path,
+    scale: str,
+    cleanup: bool,
+) -> dict[str, Any]:
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [str(demo_bin), "--dir", str(db_dir), "--scale", scale, "--seed-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    out_chunks: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        out_chunks.append(line)
+    proc.stdout.close()
+    _, status, ru = os.wait4(proc.pid, 0)
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    exit_code = os.waitstatus_to_exitcode(status)
+    proc.returncode = exit_code
+    if exit_code != 0:
+        raise RuntimeError(f"rizzdb-demo-shop --scale {scale} exited with {exit_code}")
+    disk = dir_bytes(db_dir)
+    if cleanup and db_dir.exists():
+        shutil.rmtree(db_dir, ignore_errors=True)
+    return {
+        "scale": scale,
+        "seed_s": elapsed_s,
+        "peak_rss_kb": int(ru.ru_maxrss),
+        "disk_bytes": disk,
+        "output_tail": "".join(out_chunks[-20:]).strip(),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MS-0046 catalog benchmark & demo-shop profiler")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1274,6 +1313,13 @@ def main(argv: list[str] | None = None) -> int:
     p_demo.add_argument("--budget-ms", type=float, default=15000.0)
     p_demo.add_argument("--out-json", type=Path, default=None)
     p_demo.add_argument("--out-md", type=Path, default=None)
+
+    p_seed = sub.add_parser("demo-seed", help="Measure demo-shop seed time, peak RSS, and disk")
+    p_seed.add_argument("--db-dir", type=Path, required=True)
+    p_seed.add_argument("--demo-bin", type=Path, default=ROOT / "target/release/rizzdb-demo-shop")
+    p_seed.add_argument("--scale", default="10m")
+    p_seed.add_argument("--cleanup", action="store_true", help="Remove db-dir after measurement")
+    p_seed.add_argument("--out-json", type=Path, default=None)
 
     args = parser.parse_args(argv)
 
@@ -1365,6 +1411,14 @@ def main(argv: list[str] | None = None) -> int:
             args.out_md.parent.mkdir(parents=True, exist_ok=True)
             args.out_md.write_text(md, encoding="utf-8")
         print(md)
+        return 0
+
+    if args.cmd == "demo-seed":
+        res = run_demo_seed(args.demo_bin, args.db_dir, args.scale, args.cleanup)
+        if args.out_json:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(res, indent=2))
         return 0
 
     return 1
