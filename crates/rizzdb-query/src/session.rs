@@ -519,32 +519,16 @@ impl SessionGucs {
             });
         }
         let key_lower = raw_param.to_ascii_lowercase();
-        match key_lower.as_str() {
-            "standard_conforming_strings" => {
-                let is_on = value.is_none_or(|v| {
-                    v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
+        if key_lower.as_str() == "standard_conforming_strings" {
+            let is_on = value.is_none_or(|v| {
+                v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
+            });
+            if !is_on {
+                return Err(Error::Unsupported {
+                    message: "standard_conforming_strings cannot be disabled in RizzDB".to_owned(),
                 });
-                if !is_on {
-                    return Err(Error::Unsupported {
-                        message: "standard_conforming_strings cannot be disabled in RizzDB"
-                            .to_owned(),
-                    });
-                }
-                return Ok(Some(("standard_conforming_strings", "on".to_owned())));
             }
-            "default_transaction_read_only" => {
-                let is_off = value.is_none_or(|v| {
-                    v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0"
-                });
-                if !is_off {
-                    return Err(Error::Unsupported {
-                        message: "default_transaction_read_only = on is not supported in RizzDB"
-                            .to_owned(),
-                    });
-                }
-                return Ok(None);
-            }
-            _ => {}
+            return Ok(Some(("standard_conforming_strings", "on".to_owned())));
         }
 
         let (guc_key, new_val, report_always) = match key_lower.as_str() {

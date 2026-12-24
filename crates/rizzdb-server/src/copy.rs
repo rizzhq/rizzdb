@@ -15,8 +15,9 @@ use rizzdb_txn::{BulkLoadMode, Engine, OwnedTxn, Session};
 const MAX_COPY_ROW_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::wire::{
-    ClientStream, MAX_MESSAGE_LEN, try_read_message_poll, write_command_complete, write_copy_data,
-    write_copy_done, write_copy_in_response, write_copy_out_response,
+    ClientStream, MAX_MESSAGE_LEN, try_drain_message_poll, try_read_message_metered,
+    write_command_complete, write_copy_data, write_copy_done, write_copy_in_response,
+    write_copy_out_response,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1420,7 +1421,7 @@ impl<'a> CopyWireIter<'a> {
                 return false;
             }
             let rem = drain_deadline.saturating_duration_since(Instant::now());
-            match try_read_message_poll(
+            match try_drain_message_poll(
                 self.stream,
                 self.shutdown,
                 None,
@@ -1428,8 +1429,8 @@ impl<'a> CopyWireIter<'a> {
                 MAX_MESSAGE_LEN,
                 rem.max(Duration::from_millis(1)),
             ) {
-                Ok(Some((b'd' | b'H' | b'S', _))) => continue,
-                Ok(Some((b'c' | b'f', _))) => {
+                Ok(Some(b'd' | b'H' | b'S')) => continue,
+                Ok(Some(b'c' | b'f')) => {
                     self.done_on_wire = true;
                     return true;
                 }
@@ -1490,56 +1491,68 @@ impl Iterator for CopyWireIter<'_> {
                     (wait_start + self.frame_timeout)
                         .min(Instant::now() + read_timeout.min(Duration::from_millis(250))),
                 );
-                match try_read_message_poll(
+                match try_read_message_metered(
                     self.stream,
                     self.shutdown,
                     None,
                     poll_deadline,
                     MAX_MESSAGE_LEN,
                     read_timeout,
+                    self.query_pool,
                 ) {
-                    Ok(Some((b'd', body))) => {
-                        if let Err(e) = self.parser.push_chunk(&body, self.query_pool) {
+                    Ok(Some(frame)) => {
+                        if let Some(oom) = frame.oom {
                             self.emitted_error = true;
-                            return Some(Err(e));
+                            return Some(Err(oom));
                         }
-                        break;
-                    }
-                    Ok(Some((b'c', _))) => {
-                        self.done_on_wire = true;
-                        break;
-                    }
-                    Ok(Some((b'f', body))) => {
-                        self.done_on_wire = true;
-                        self.emitted_error = true;
-                        let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-                        let reason = match std::str::from_utf8(&body[..end]) {
-                            Ok(s) => s.to_owned(),
-                            Err(_) => {
-                                return Some(Err(Error::InvalidEncoding {
-                                    message:
-                                        "invalid byte sequence for encoding \"UTF8\" in CopyFail"
-                                            .to_owned(),
+                        match frame.tag {
+                            b'd' => {
+                                let res = self.parser.push_chunk(&frame.body, self.query_pool);
+                                drop(frame);
+                                if let Err(e) = res {
+                                    self.emitted_error = true;
+                                    return Some(Err(e));
+                                }
+                                break;
+                            }
+                            b'c' => {
+                                self.done_on_wire = true;
+                                break;
+                            }
+                            b'f' => {
+                                self.done_on_wire = true;
+                                self.emitted_error = true;
+                                let body = frame.body;
+                                let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                                let reason = match std::str::from_utf8(&body[..end]) {
+                                    Ok(s) => s.to_owned(),
+                                    Err(_) => {
+                                        return Some(Err(Error::InvalidEncoding {
+                                            message:
+                                                "invalid byte sequence for encoding \"UTF8\" in CopyFail"
+                                                    .to_owned(),
+                                        }));
+                                    }
+                                };
+                                return Some(Err(Error::QueryCancelled {
+                                    reason: if reason.is_empty() {
+                                        "COPY from stdin failed".to_owned()
+                                    } else {
+                                        format!("COPY from stdin failed: {reason}")
+                                    },
                                 }));
                             }
-                        };
-                        return Some(Err(Error::QueryCancelled {
-                            reason: if reason.is_empty() {
-                                "COPY from stdin failed".to_owned()
-                            } else {
-                                format!("COPY from stdin failed: {reason}")
-                            },
-                        }));
-                    }
-                    Ok(Some((b'H' | b'S', _))) => continue,
-                    Ok(Some((tag, _))) => {
-                        self.emitted_error = true;
-                        return Some(Err(Error::InvalidQuery {
-                            message: format!(
-                                "unexpected wire message {} during COPY FROM STDIN",
-                                crate::wire::format_wire_tag(tag)
-                            ),
-                        }));
+                            b'H' | b'S' => continue,
+                            tag => {
+                                self.emitted_error = true;
+                                return Some(Err(Error::InvalidQuery {
+                                    message: format!(
+                                        "unexpected wire message {} during COPY FROM STDIN",
+                                        crate::wire::format_wire_tag(tag)
+                                    ),
+                                }));
+                            }
+                        }
                     }
                     Ok(None) => {
                         if let Err(e) = self.check_cancelled() {

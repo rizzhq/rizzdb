@@ -981,6 +981,55 @@ pub(crate) fn try_read_message_poll(
     Ok(Some((frame.tag, frame.body)))
 }
 
+/// Reads and discards a single regular frontend message `(tag, body)` into a fixed stack buffer
+/// without heap allocation, returning its message tag byte (`ADR-0111`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn try_drain_message_poll(
+    stream: &mut ClientStream,
+    shutdown: &AtomicBool,
+    extra_wake: Option<&WakeLatch>,
+    idle_deadline: Option<Instant>,
+    max_len: usize,
+    body_timeout: Duration,
+) -> io::Result<Option<u8>> {
+    match stream.poll_readable(extra_wake, idle_deadline)? {
+        PollOutcome::Woken | PollOutcome::TimedOut => return Ok(None),
+        PollOutcome::Ready => {}
+    }
+    let mut tag = [0u8; 1];
+    match stream.read(&mut tag) {
+        Ok(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "client disconnected",
+            ));
+        }
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    }
+    let body_deadline = Some(Instant::now() + body_timeout);
+    let mut len_buf = [0u8; 4];
+    read_exact_polling(stream, &mut len_buf, shutdown, body_deadline)?;
+    let len = i32::from_be_bytes(len_buf);
+    if len < 4 || (len as usize) > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid PostgreSQL message length {len} (max {max_len})"),
+        ));
+    }
+    let body_len = (len as usize) - 4;
+    drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+    Ok(Some(tag[0]))
+}
+
 /// Like [`try_read_message_poll`], but reserves `body_len` from `query_pool` before reading
 /// frames of at least [`METERED_FRAME_MIN_BYTES`] so concurrent large frames cannot bypass the
 /// shared query memory budget (`ADR-0111`).

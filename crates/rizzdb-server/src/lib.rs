@@ -141,7 +141,7 @@ impl TlsConfig {
     }
 
     #[cfg(feature = "tls")]
-    fn build_rustls(&self) -> Result<(Arc<RustlsServerConfig>, [u8; 32])> {
+    fn build_rustls(&self) -> Result<(Arc<RustlsServerConfig>, Option<[u8; 32]>)> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&self.cert_pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::InvalidValue {
@@ -582,7 +582,7 @@ impl Server {
             .map(TlsConfig::build_rustls)
             .transpose()?
         {
-            Some((cfg, hash)) => (Some(cfg), Some(hash)),
+            Some((cfg, hash)) => (Some(cfg), hash),
             None => (None, None),
         };
         #[cfg(not(feature = "tls"))]
@@ -843,7 +843,11 @@ pub(crate) fn handle_metrics_http(
             Ok(0) => break,
             Ok(n) => {
                 read_len += n;
-                if buf[..read_len].contains(&b'\n') || read_len == buf.len() {
+                let head = &buf[..read_len];
+                if head.windows(4).any(|w| w == b"\r\n\r\n")
+                    || head.windows(2).any(|w| w == b"\n\n")
+                    || read_len == buf.len()
+                {
                     break;
                 }
             }

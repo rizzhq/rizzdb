@@ -890,3 +890,99 @@ fn connection_thread_survives_parser_depth_limits_in_debug_builds() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn copy_from_stdin_meters_large_frames_and_drains_without_oom_bypass() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        query_memory_limit: Some(128 * 1024),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut s = TcpStream::connect(handle.local_addr()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    send_startup(&mut s);
+    loop {
+        let (tag, _) = read_frame(&mut s).unwrap();
+        if tag == b'Z' {
+            break;
+        }
+    }
+
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE bulk_t (id INT PRIMARY KEY, body TEXT)",
+    );
+    assert!(read_query_errors(&mut s).is_empty());
+
+    send_simple_query(&mut s, "COPY bulk_t FROM STDIN");
+    let (tag, _) = read_frame(&mut s).unwrap();
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+
+    // Send a 256 KiB CopyData frame (exceeds 128 KiB QueryMemoryPool) followed by CopyDone.
+    let mut payload = b"1\t".to_vec();
+    payload.extend(std::iter::repeat_n(b'x', 256 * 1024));
+    payload.push(b'\n');
+    let len = i32::try_from(payload.len() + 4).unwrap();
+    s.write_all(b"d").unwrap();
+    s.write_all(&len.to_be_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    // Send CopyDone so drain_until_done completes cleanly on the wire.
+    s.write_all(&[b'c', 0, 0, 0, 4]).unwrap();
+    s.flush().unwrap();
+
+    let errs = read_query_errors(&mut s);
+    assert!(
+        errs.iter().any(|code| code == "53200"),
+        "expected 53200 MemoryBudgetExceeded from metered COPY frame, got {errs:?}"
+    );
+
+    // Session framing stays synchronized and usable after COPY OOM drain.
+    send_simple_query(&mut s, "SELECT 1");
+    assert!(read_query_errors(&mut s).is_empty());
+
+    drop(s);
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn http_ops_drains_multiline_headers_cleanly() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let metrics_addr = handle.metrics_addr().unwrap();
+
+    let mut s = TcpStream::connect(metrics_addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "GET /readyz HTTP/1.1\r\nHost: {metrics_addr}\r\nUser-Agent: kube-probe/1.31\r\nAccept: */*\r\nX-Extra-Padding: {}\r\n\r\n",
+        "a".repeat(1024)
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "unexpected resp: {resp}"
+    );
+    assert!(resp.ends_with("ready\n"), "unexpected body: {resp}");
+
+    handle.shutdown().unwrap();
+}
