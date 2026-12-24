@@ -831,3 +831,62 @@ fn isolation_level_and_read_only_enforced_across_startup_options_and_set() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn connection_thread_survives_parser_depth_limits_in_debug_builds() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (mut s, _, _) = connect_pg(handle.local_addr());
+
+    // 1. 60 nested derived tables (must either succeed or fail cleanly without stack overflow).
+    let mut nested = "SELECT 1 AS x".to_owned();
+    for i in 0..60 {
+        nested = format!("SELECT x FROM ({nested}) AS d{i}");
+    }
+    send_simple_query(&mut s, &nested);
+    let _ = read_query_errors(&mut s);
+
+    // 2. 180 `||` concatenation operands.
+    let concat_sql = format!(
+        "SELECT {}",
+        std::iter::repeat_n("'a'", 180)
+            .collect::<Vec<_>>()
+            .join(" || ")
+    );
+    send_simple_query(&mut s, &concat_sql);
+    let errs = read_query_errors(&mut s);
+    assert!(errs.is_empty(), "180 || operands failed: {errs:?}");
+
+    // 3. 200 arithmetic `+` operands.
+    let arith_sql = format!(
+        "SELECT {}",
+        std::iter::repeat_n("1", 200)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    );
+    send_simple_query(&mut s, &arith_sql);
+    let errs = read_query_errors(&mut s);
+    assert!(errs.is_empty(), "200 + operands failed: {errs:?}");
+
+    // 4. 200 chained casts.
+    let mut cast_expr = "1".to_owned();
+    for _ in 0..200 {
+        cast_expr = format!("({cast_expr})::INT");
+    }
+    send_simple_query(&mut s, &format!("SELECT {cast_expr}"));
+    let _ = read_query_errors(&mut s);
+
+    // Connection remains healthy after all depth-limit queries.
+    send_simple_query(&mut s, "SELECT 42");
+    assert!(read_query_errors(&mut s).is_empty());
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

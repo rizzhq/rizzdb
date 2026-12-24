@@ -611,12 +611,12 @@ fn spawn_client_worker(
         .metrics
         .connections_total
         .fetch_add(1, Ordering::Relaxed);
-    if let Ok(h) = thread::Builder::new()
-        .name(format!("rizzdb-conn-{pid}"))
-        .spawn(move || {
-            protocol::handle_client_handoff(stream, client_rt, pid, Some(pre_auth_guard), handoff);
-        })
-    {
+    let builder = thread::Builder::new().name(format!("rizzdb-conn-{pid}"));
+    #[cfg(debug_assertions)]
+    let builder = builder.stack_size(8 * 1024 * 1024);
+    if let Ok(h) = builder.spawn(move || {
+        protocol::handle_client_handoff(stream, client_rt, pid, Some(pre_auth_guard), handoff);
+    }) {
         workers.push(h);
     }
 }
