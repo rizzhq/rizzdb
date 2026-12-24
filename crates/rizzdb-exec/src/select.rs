@@ -727,7 +727,7 @@ impl SelectPlan {
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
         } else {
-            Box::new(Sorted::new(rows, self, storage)?)
+            Box::new(Sorted::new(rows, self, keep, storage)?)
         };
         Ok(Box::new(Emit {
             rows,
@@ -1175,7 +1175,7 @@ impl SelectPlan {
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
         } else {
-            Box::new(Sorted::new(rows, self, storage)?)
+            Box::new(Sorted::new(rows, self, Some(limit), storage)?)
         };
         Ok(Box::new(Emit {
             rows,
@@ -2267,9 +2267,14 @@ struct Sorted<'a> {
 }
 
 impl<'a> Sorted<'a> {
-    fn new(input: Rows<'a>, plan: &'a SelectPlan, storage: &'a dyn Storage) -> Result<Self> {
+    fn new(
+        input: Rows<'a>,
+        plan: &'a SelectPlan,
+        keep: Option<usize>,
+        storage: &'a dyn Storage,
+    ) -> Result<Self> {
         let rc = input.env.rc;
-        let mut sorter = crate::spill::RunSorter::new(plan.sort.clone(), rc, storage);
+        let mut sorter = crate::spill::RunSorter::new_bounded(plan.sort.clone(), keep, rc, storage);
         let mut types = Vec::new();
         let mut max_batch_bytes = 0usize;
         for batch in input {
@@ -2281,14 +2286,13 @@ impl<'a> Sorted<'a> {
                     .map(Column::data_type)
                     .collect();
             }
-            for i in 0..batch.len() {
-                let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                sorter.push(row)?;
-            }
+            sorter.push_batch(&batch)?;
+            drop(batch);
             sorter.ensure_headroom(
                 max_batch_bytes
-                    .max(rc.scan_batch_headroom())
-                    .saturating_add(8192),
+                    .saturating_mul(3)
+                    .max(rc.scan_batch_headroom().saturating_mul(2))
+                    .saturating_add(64 * 1024),
             )?;
         }
         let rows = sorter.finish()?;

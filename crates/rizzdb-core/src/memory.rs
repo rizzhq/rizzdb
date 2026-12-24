@@ -364,7 +364,12 @@ impl MemoryManager {
     #[inline]
     #[must_use]
     pub fn remaining(&self, class: MemoryClass) -> u64 {
-        self.share(class).saturating_sub(self.used(class))
+        let class_rem = self.share(class).saturating_sub(self.used(class));
+        if self.total_budget == u64::MAX {
+            class_rem
+        } else {
+            class_rem.min(self.total_budget.saturating_sub(self.total_used()))
+        }
     }
 
     /// Whether `class` currently exceeds its fixed share cap.

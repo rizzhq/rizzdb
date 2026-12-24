@@ -1148,6 +1148,88 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
 }
 
 #[test]
+fn pgwire_mixed_direction_top_n_and_spilled_sort_under_tight_budget() {
+    let budget = 512 * 1024;
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        query_memory_limit: Some(budget),
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute(
+        "CREATE TABLE catalog (id BIGINT PRIMARY KEY, price BIGINT NOT NULL, score BIGINT NOT NULL, payload TEXT NOT NULL)",
+    )
+    .unwrap();
+    db.execute("CREATE INDEX idx_catalog_price ON catalog USING ORDERED (price, id)")
+        .unwrap();
+    let payload = "q".repeat(1_200);
+    for chunk_start in (1..=1_500_i64).step_by(500) {
+        let mut sql = String::from("INSERT INTO catalog VALUES ");
+        for i in chunk_start..(chunk_start + 500).min(1_501) {
+            if i > chunk_start {
+                sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let price = ((i * 37) % 25) * 100;
+            let score = (i * 19) % 30;
+            let _ = write!(sql, "({i}, {price}, {score}, '{payload}')");
+        }
+        db.execute(&sql).unwrap();
+    }
+    db.checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(budget),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Mixed-direction indexed Top-N ORDER BY price DESC, id ASC LIMIT 24 succeeds with 0 OOM.
+    let indexed = c.query(
+        "SELECT id, price, payload FROM catalog ORDER BY price DESC, id ASC LIMIT 24 OFFSET 5",
+    );
+    assert!(indexed.errors.is_empty(), "{:?}", indexed.errors);
+    assert_eq!(indexed.rows.len(), 24);
+    for pair in indexed.rows.windows(2) {
+        let p0: i64 = pair[0][1].as_deref().unwrap().parse().unwrap();
+        let p1: i64 = pair[1][1].as_deref().unwrap().parse().unwrap();
+        let id0: i64 = pair[0][0].as_deref().unwrap().parse().unwrap();
+        let id1: i64 = pair[1][0].as_deref().unwrap().parse().unwrap();
+        assert!(p0 > p1 || (p0 == p1 && id0 < id1));
+    }
+
+    // 2. Unindexed Top-N ORDER BY score DESC, id ASC LIMIT 24 succeeds via bounded heap with 0 OOM.
+    let unindexed =
+        c.query("SELECT id, score, payload FROM catalog ORDER BY score DESC, id ASC LIMIT 24");
+    assert!(unindexed.errors.is_empty(), "{:?}", unindexed.errors);
+    assert_eq!(unindexed.rows.len(), 24);
+    for pair in unindexed.rows.windows(2) {
+        let s0: i64 = pair[0][1].as_deref().unwrap().parse().unwrap();
+        let s1: i64 = pair[1][1].as_deref().unwrap().parse().unwrap();
+        let id0: i64 = pair[0][0].as_deref().unwrap().parse().unwrap();
+        let id1: i64 = pair[1][0].as_deref().unwrap().parse().unwrap();
+        assert!(s0 > s1 || (s0 == s1 && id0 < id1));
+    }
+
+    // 3. Unbounded mixed-direction sort over ~1.8 MiB spills cleanly under the 512 KiB budget.
+    let full = c.query("SELECT id, score, payload FROM catalog ORDER BY score DESC, id ASC");
+    assert!(full.errors.is_empty(), "{:?}", full.errors);
+    assert_eq!(full.rows.len(), 1_500);
+    assert_eq!(
+        unindexed.rows.iter().map(|r| &r[0]).collect::<Vec<_>>(),
+        full.rows[..24].iter().map(|r| &r[0]).collect::<Vec<_>>()
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
     let db = Database::in_memory_with(DatabaseConfig {
         workers: 0,
