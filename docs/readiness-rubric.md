@@ -140,8 +140,8 @@ Starting from `10.0`, subtract bounded penalties:
 
 ## 5. Current Subsystem Scorecard (Measured Baseline)
 
-Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all 278 core production files
-(`194,077` prod LOC):
+Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all 287 core production files
+(`196,481` prod LOC; **0 oracle gaps** workspace-wide; all 13/13 core subsystems at `Readiness >= 7.0`):
 
 | Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` | Verdict |
 | --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -149,15 +149,15 @@ Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all 278 core
 | `log` Log, WAL, Manifest & VFS | 15,886 | 22 (2) | 63 (18) | 19 (27) | 13.2% / 1.9% | 0 | **7.3** | **8.5** | **8.2** | **Keep** (unified `FilePool`) |
 | `storage` LSM & Columnar Storage | 35,797 | 65 (5) | 76 (40) | 23 (66) | 18.8% / 1.7% | 0 | **6.6** | **8.0** | **7.8** | **Keep** |
 | `exec-subq` Exec Subqueries, CTE & Window | 6,517 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.7% | 0 | **8.0** | **7.5** | **7.8** | **Keep** (CTE DAG/spool, RAII `Reservation`, spilling `Window`/set-ops) |
-| `seg-orch` Derived `.seg` Orch & Recovery | 10,122 | 14 (0) | 100 (17) | 28 (21) | 14.4% / 2.1% | 0 | **6.8** | **7.5** | **7.2** | **Keep** (unified `SegmentedIndexStore<F>`, shared `FilePool`, 3-family `ENOSPC`) |
+| `server-ops` Server Runtime, Proto & Facade | 8,135 | 14 (0) | 123 (15) | 27 (16) | 13.2% / 1.3% | 0 | **7.2** | **7.5** | **7.5** | **Keep** (event-driven reactor, `SIGTERM` drain, `SCRAM-PLUS`, streaming portals, facade parity) |
+| `seg-orch` Derived `.seg` Orch & Recovery | 10,178 | 14 (0) | 100 (17) | 28 (21) | 14.0% / 2.2% | 0 | **6.8** | **7.5** | **7.2** | **Keep** (unified `SegmentedIndexStore<F>`, shared `FilePool`, 3-family `ENOSPC`) |
 | `core` Core Types, Values & Memory | 17,225 | 25 (2) | 66 (18) | 22 (33) | 21.0% / 3.4% | 0 | **5.7** | **7.5** | **7.2** | **Keep** (native `Array(T)`/`Timestamptz`, drift-free `MemoryManager`, `DecodeError`) |
-| `txn-core` Txn, MVCC, Locks & Pipeline | 30,322 | 43 (7) | 84 (45) | 27 (63) | 18.3% / 2.0% | 0 | **5.0** | **7.5** | **7.0** | **Keep** (chunked wait + drain, lazy `WaitGraph`, CRC spill framing; split `ddl.rs` later) |
-| `query` Query, Session, DDL & Catalog | 12,948 | 21 (1) | 77 (21) | 23 (25) | 21.1% / 3.2% | 0 | **6.6** | **7.5** | **7.2** | **Keep** (4-state `GucStack`, unified FK/DML, RAII savepoint guard) |
+| `txn-core` Txn, MVCC, Locks & Pipeline | 30,400 | 43 (7) | 84 (45) | 27 (63) | 18.3% / 2.1% | 0 | **5.0** | **7.5** | **7.0** | **Keep** (chunked wait + drain, lazy `WaitGraph`, CRC spill framing; split `ddl.rs` later) |
+| `query` Query, Session, DDL & Catalog | 13,024 | 21 (1) | 77 (21) | 23 (25) | 20.9% / 3.3% | 0 | **6.6** | **7.5** | **7.2** | **Keep** (4-state `GucStack`, unified FK/DML, RAII savepoint guard) |
 | `index-fmt` Index Formats & Evaluators | 14,328 | 20 (3) | 95 (23) | 33 (36) | 26.3% / 2.1% | 0 | **4.4** | **7.5** | **6.5** | **Keep** (share `.seg` format boilerplate later) |
-| `wire-copy` pgwire Framing, SCRAM & COPY | 3,873 | 3 (1) | 115 (8) | 40 (11) | 19.1% / 2.9% | 0 | **4.9** | **7.5** | **7.5** | **Keep** |
+| `wire-copy` pgwire Framing, SCRAM & COPY | 4,264 | 3 (2) | 123 (8) | 49 (11) | 20.4% / 2.7% | 0 | **4.2** | **7.5** | **7.2** | **Keep** (metered COPY/frames, RFC 5929 OID check; split `copy.rs` later) |
 | `sql` SQL Frontend, Parser & Binder | 14,547 | 13 (2) | 113 (29) | 38 (42) | 19.1% / 3.0% | 0 | **3.9** | **7.5** | **6.8** | **Keep** (split `parser.rs` later) |
 | `exec-core` Exec Core (Scan/Join/Agg/Vec) | 25,312 | 27 (7) | 110 (43) | 49 (75) | 19.8% / 1.9% | 0 | **4.3** | **7.5** | **7.2** | **Keep** (split `join.rs`/`funcs.rs` later) |
-| `server-ops` Server Runtime, Proto & Facade | 6,332 | 5 (1) | 114 (11) | 25 (10) | 19.5% / 1.7% | 1 | **5.2** | **4.0** | **4.5** | **Delete & Rewrite** (graceful shutdown, event-driven accept, CancelRequest fast-path, streaming portals, facade parity) |
 
 ### Top Measured DRY & Cognitive-Complexity Hotspots
 
@@ -174,4 +174,4 @@ shingles) and deeply nested control-flow hotspots (SonarSource Cognitive Complex
    - `crates/rizzdb-exec/src/funcs.rs` (`eval_scalar`), `crates/rizzdb-exec/src/join.rs` (`exec-core`).
    - `crates/rizzdb-sql/src/parser.rs` (5,074 LOC) and `crates/rizzdb-sql/src/ir.rs` (`sql`).
    - `crates/rizzdb-txn/src/txn/ddl.rs` (3,926 LOC) and `crates/rizzdb-txn/src/recovery.rs` (`txn-core`).
-   - `crates/rizzdb-server/src/protocol.rs` (3,250 LOC, `server-ops`).
+   - `crates/rizzdb-server/src/copy.rs` (2,142 LOC, `wire-copy`).
