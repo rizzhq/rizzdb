@@ -150,6 +150,15 @@ impl StagedBlobs {
         }
     }
 
+    /// Returns true if [`externalize_row`] will externalize at least one non-PK, non-dropped
+    /// column of `row` under `threshold`.
+    pub(crate) fn row_will_externalize(def: &TableDef, row: &Row, threshold: usize) -> bool {
+        row.values().iter().enumerate().any(|(i, v)| {
+            let cid = ColumnId::new(u16::try_from(i).expect("columns fit u16"));
+            !def.is_key_column(cid) && !def.is_dropped(cid) && blob_payload(v, threshold).is_some()
+        })
+    }
+
     /// Externalizes any non-PK `Text`/`Json`/`Bytes` value in `row` larger than `threshold`
     /// into a staged `.blb` file for `def.id`. Preserves any existing `BlobRef`s already on `row`.
     ///
@@ -162,18 +171,7 @@ impl StagedBlobs {
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<(Row, Vec<u16>)> {
         check_row_value_sizes(&row)?;
-        let mut any = false;
-        for (i, v) in row.values().iter().enumerate() {
-            let cid = ColumnId::new(u16::try_from(i).expect("columns fit u16"));
-            if !def.is_key_column(cid)
-                && !def.is_dropped(cid)
-                && blob_payload(v, threshold).is_some()
-            {
-                any = true;
-                break;
-            }
-        }
-        if !any {
+        if !Self::row_will_externalize(def, &row, threshold) {
             return Ok((row, Vec::new()));
         }
 

@@ -1774,15 +1774,21 @@ fn check_write_encoded_key_lens(
                 .saturating_add(rizzdb_core::key::ROW_SUFFIX),
         )?;
     }
-    if ixs.is_empty() || !ixs.iter().any(OrderedIx::has_variable_key_column) {
-        return Ok(());
-    }
-    if let WriteOp::Patch(_, changed, ..) = op
-        && !indexes.has_old(t, id)
-        && ixs
+    let active_ixs: Vec<OrderedIx>;
+    let ixs: &[OrderedIx] = if let WriteOp::Patch(_, changed, ..) = op {
+        active_ixs = ixs
             .iter()
-            .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
-    {
+            .filter(|ix| {
+                ix.columns().iter().any(|c| changed.contains(c))
+                    || indexes.has_old_for(t, id, ix.id)
+            })
+            .cloned()
+            .collect();
+        &active_ixs
+    } else {
+        ixs
+    };
+    if ixs.is_empty() || !ixs.iter().any(OrderedIx::has_variable_key_column) {
         return Ok(());
     }
     let after = match op {
@@ -1818,7 +1824,7 @@ fn check_write_encoded_key_lens(
 }
 
 /// Builds primary-key and secondary ordered-index deltas for one row mutation, enforcing the
-/// non-indexed `Patch` skip guard, blob slot resolution, and encoded key-length checks
+/// per-index `Patch` skip guard, blob slot resolution, and encoded key-length checks
 /// (`ADR-0029`, `ADR-0090`). Shared across normal, chunked, and DDL commits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row_ordered_index_deltas(
@@ -1841,16 +1847,25 @@ pub(super) fn row_ordered_index_deltas(
     if ixs.is_empty() {
         return Ok(pk_delta.into_iter().collect());
     }
-    // A non-indexed patch took the `skip_index` fast path (no pre-image recorded in
-    // `indexes`): emit zero secondary index deltas rather than synthesizing spurious adds.
-    if let WriteOp::Patch(_, changed, ..) = op
-        && !indexes.has_old(t, id)
-        && ixs
+    // Only evaluate secondary indexes touched by a `Patch` (or already carrying a pre-image in
+    // `indexes`), leaving untouched unique and non-unique ordered indexes completely uninvolved.
+    let active_ixs: Vec<OrderedIx>;
+    let ixs: &[OrderedIx] = if let WriteOp::Patch(_, changed, ..) = op {
+        active_ixs = ixs
             .iter()
-            .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
-    {
-        return Ok(pk_delta.into_iter().collect());
-    }
+            .filter(|ix| {
+                ix.columns().iter().any(|c| changed.contains(c))
+                    || indexes.has_old_for(t, id, ix.id)
+            })
+            .cloned()
+            .collect();
+        if active_ixs.is_empty() {
+            return Ok(pk_delta.into_iter().collect());
+        }
+        &active_ixs
+    } else {
+        ixs
+    };
     let after = match op {
         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => Some(row),
         WriteOp::Delete(..) | WriteOp::Cancelled => None,

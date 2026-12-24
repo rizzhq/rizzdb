@@ -286,6 +286,83 @@ impl TxnIndexes {
         }
     }
 
+    /// Like [`TxnIndexes::record_with_undo`], but replaces `tuples_of`/`own` and `probes` only
+    /// for indexes listed in `touched`, preserving buffered state for untouched secondary indexes
+    /// on partial-column `WriteOp::Patch` updates.
+    pub fn record_subset_with_undo(
+        &mut self,
+        table: TableId,
+        id: RowId,
+        touched: &[IndexId],
+        w: IndexWrite,
+        record_undo: bool,
+    ) {
+        if touched.is_empty() && w.old.is_none() && w.tuples.is_empty() && w.probes.is_empty() {
+            return;
+        }
+        let old_changed = if let Some(old) = w.old {
+            use std::collections::btree_map::Entry;
+            match self.old.entry((table, id)) {
+                Entry::Vacant(e) => {
+                    e.insert(old);
+                    Some(None)
+                }
+                Entry::Occupied(mut e) => {
+                    let mut missing: Vec<OldEntry> = old
+                        .into_iter()
+                        .filter(|cand| !e.get().iter().any(|ex| ex.index == cand.index))
+                        .collect();
+                    if missing.is_empty() {
+                        None
+                    } else {
+                        let prev = e.get().clone();
+                        e.get_mut().append(&mut missing);
+                        Some(Some(prev))
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let prev_tuples = self.tuples_of.get(&(table, id)).cloned();
+        let mut next_tuples = prev_tuples.clone().unwrap_or_default();
+        next_tuples.retain(|(index, key)| {
+            if touched.contains(index) {
+                self.own.remove(&(table, *index, key.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (index, key) in w.tuples {
+            self.own.insert((table, index, key.clone()), id);
+            next_tuples.push((index, key));
+        }
+        if next_tuples.is_empty() {
+            self.tuples_of.remove(&(table, id));
+        } else {
+            self.tuples_of.insert((table, id), next_tuples);
+        }
+        let prev_probes = self.probes.get(&(table, id)).cloned();
+        let mut next_probes = prev_probes.clone().unwrap_or_default();
+        next_probes.retain(|(index, _)| !touched.contains(index));
+        next_probes.extend(w.probes);
+        if next_probes.is_empty() {
+            self.probes.remove(&(table, id));
+        } else {
+            self.probes.insert((table, id), next_probes);
+        }
+        if record_undo {
+            self.undo.push(IndexUndo {
+                table,
+                id,
+                old: old_changed,
+                prev_tuples,
+                prev_probes,
+            });
+        }
+    }
+
     /// Merges committed pre-image [`OldEntry`] records for newly staged ordered indexes into
     /// `(table, id)` without altering existing tuples or probes, appending a reversible undo
     /// entry when `record_undo` is true.
@@ -332,6 +409,20 @@ impl TxnIndexes {
     /// Whether the committed version's old entries have been recorded for `(table, id)`.
     pub fn has_old(&self, table: TableId, id: RowId) -> bool {
         self.old.contains_key(&(table, id))
+    }
+
+    /// Whether the committed version's old entry has been recorded for `(table, id)` on `index`.
+    pub fn has_old_for(&self, table: TableId, id: RowId, index: IndexId) -> bool {
+        self.old
+            .get(&(table, id))
+            .is_some_and(|entries| entries.iter().any(|e| e.index == index))
+    }
+
+    /// Whether `(table, id)` already holds a buffered unique-index tuple for `index`.
+    pub fn has_tuple_for(&self, table: TableId, id: RowId, index: IndexId) -> bool {
+        self.tuples_of
+            .get(&(table, id))
+            .is_some_and(|entries| entries.iter().any(|(i, _)| *i == index))
     }
 
     /// Forgets a write dropped from the write set (the delete of an own insert): its tuples
