@@ -3,7 +3,7 @@ id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
 status: proposed
 created: 2026-12-24
-issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-dncb, IS-knzh]
+issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh]
 ---
 
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
@@ -51,7 +51,15 @@ enabling per-engine, per-class allocator accounting on stable Rust.
    `QueryMemoryPool::from_manager`, keep `MemoryShares` sums `<= total_budget` when overriding
    shares, remove `Option<MemoryManager>` / `Option<MemorySlot>` from production constructors,
    and make `*_bytes` estimators exhaustive over all variants (fixing `ColumnVec::Array`).
-4. **Four-layer enforcement (pragmatic >= 85% `O(N)` target, zero blind spots):**
+4. **Third-party allocating crates (wrap by default, replace only for architectural wins):**
+   - Never fork third-party crates solely for memory accounting. Keep `roaring` and `rustls` as
+     upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards (`serialized_size()`
+     + pre-reserve on deserialize for `roaring`; per-connection calibrated constant for `rustls`).
+   - Replace `serde_json::Value` DOM parsing in `rizzdb-core` with a pure-Rust zero-copy
+     streaming extractor (`O(depth)` heap) and `TrackedVec`-backed flat tape (`~1.5-2x` input
+     size), eliminating `10-20x` DOM amplification and per-row `BTreeMap` overhead while proving
+     RFC 8259 parity via a differential oracle + fuzzing against `serde_json`.
+5. **Four-layer enforcement (pragmatic >= 85% `O(N)` target, zero blind spots):**
    - **Types:** `TrackedBuf` / `TrackedVec` and non-optional `MemoryManager` parameters.
    - **`clippy.toml`:** disallow `MemoryManager::unlimited` and `MemoryManager::reserve_mandatory`
      outside tests and explicit audited `#[allow]` sites.
@@ -72,6 +80,8 @@ enabling per-engine, per-class allocator accounting on stable Rust.
   Rejected (`ADR-0045`, `ADR-0064`, `ADR-0088`); `GlobalAlloc` failure aborts Rust processes
   instead of returning `Result` or spilling, breaks embeddable library isolation, and suffers
   cross-thread ownership drift without per-allocation headers.
+- **Forking `roaring` or `rustls` to inject `Allocator`:** Rejected; maintenance and TLS
+  security/CVE burden far outweigh the cost of calibrated wrappers verified by the Drift Oracle.
 - **Byte-exact accounting on every small `Vec`/`String` (AST, planner, schema metadata):**
   Rejected; adds heavy churn and atomic contention for `< 10%` of heap while OS/allocator
   fragmentation remains `~15-20%`. Covering all `O(N)` data paths (`>= 85%` of live heap) and
