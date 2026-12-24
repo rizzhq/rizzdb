@@ -750,6 +750,64 @@ pub(super) fn handle_describe(
     }
 }
 
+fn try_start_streaming_portal(
+    state: &mut SessionState,
+    runtime: &ServerRuntime,
+    portal: &StoredPortal,
+    stmt_deadline: Option<Instant>,
+) -> Result<Option<super::portal_stream::StreamingPortal>> {
+    let BoundStatement::Sql { prepared, .. } = &portal.bound_stmt else {
+        return Ok(None);
+    };
+    if !prepared.is_select() || prepared.is_locking_select() {
+        return Ok(None);
+    }
+    let is_dirty = state
+        .sql
+        .txn()
+        .is_some_and(|tx| tx.has_writes() || tx.has_staged_ddl());
+    if is_dirty {
+        return Ok(None);
+    }
+    let open_streaming = state
+        .portals
+        .values()
+        .filter(|p| matches!(p.executed, Some(PortalResult::Streaming(_))))
+        .count();
+    if open_streaming >= super::portal_stream::MAX_STREAMING_PORTALS_PER_CONN {
+        return Ok(None);
+    }
+    check_not_aborted(state, false)?;
+    state.sql.ensure_implicit(true)?;
+    let owned_ro = if let Some(tx) = state.sql.txn() {
+        state.session.read_at(tx.snapshot().read_ts)?
+    } else {
+        state.session.begin_read_only()?
+    };
+    state.sql.mark_snapshot_used();
+    let max_global = runtime
+        .max_connections
+        .unwrap_or(64)
+        .saturating_mul(2)
+        .max(8);
+    let search_path = rizzdb_query::parse_search_path(state.sql.gucs().search_path());
+    super::portal_stream::StreamingPortal::try_start(
+        owned_ro,
+        Arc::clone(prepared),
+        portal.params.clone(),
+        &portal.result_formats,
+        portal.described.as_deref(),
+        state.query_pool.clone(),
+        search_path,
+        Arc::clone(state.sql.seq_state()),
+        &state.cancel_flag,
+        &state.shutdown,
+        stmt_deadline,
+        Arc::clone(&runtime.streaming_portals),
+        max_global,
+    )
+}
+
 pub(super) fn handle_execute(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -831,36 +889,43 @@ pub(super) fn handle_execute(
             }
             return res;
         }
-        let exec_res = match &portal.bound_stmt {
-            BoundStatement::Empty => Ok(PortalResult::Empty),
-            BoundStatement::Control(cmd) => {
-                let cmd = cmd.clone();
-                execute_control(state, runtime, &cmd, &portal.result_formats, false)
-            }
-            BoundStatement::Sql { prepared, .. } => {
-                let prepared = Arc::clone(prepared);
-                execute_prepared_sql(
-                    state,
-                    &prepared,
-                    &portal.params,
-                    &portal.result_formats,
-                    true,
-                    false,
-                    stmt_deadline,
-                )
-            }
-        };
-        if let (Ok(PortalResult::Rows { rs, .. }), described) = (&exec_res, &portal.described) {
-            check_described_shape(described.as_deref(), rs.columns())?;
+        if max_rows < usize::MAX
+            && let Some(sp) = try_start_streaming_portal(state, runtime, &portal, stmt_deadline)?
+        {
+            portal.executed = Some(PortalResult::Streaming(Box::new(sp)));
         }
-        match exec_res {
-            Ok(res) => portal.executed = Some(res),
-            Err(err) => {
-                // Only re-insert unexecuted portal if transaction didn't clear portals.
-                if !state.sql.is_aborted() {
-                    state.portals.insert(portal_name, portal);
+        if portal.executed.is_none() {
+            let exec_res = match &portal.bound_stmt {
+                BoundStatement::Empty => Ok(PortalResult::Empty),
+                BoundStatement::Control(cmd) => {
+                    let cmd = cmd.clone();
+                    execute_control(state, runtime, &cmd, &portal.result_formats, false)
                 }
-                return Err(err);
+                BoundStatement::Sql { prepared, .. } => {
+                    let prepared = Arc::clone(prepared);
+                    execute_prepared_sql(
+                        state,
+                        &prepared,
+                        &portal.params,
+                        &portal.result_formats,
+                        true,
+                        false,
+                        stmt_deadline,
+                    )
+                }
+            };
+            if let (Ok(PortalResult::Rows { rs, .. }), described) = (&exec_res, &portal.described) {
+                check_described_shape(described.as_deref(), rs.columns())?;
+            }
+            match exec_res {
+                Ok(res) => portal.executed = Some(res),
+                Err(err) => {
+                    // Only re-insert unexecuted portal if transaction didn't clear portals.
+                    if !state.sql.is_aborted() {
+                        state.portals.insert(portal_name, portal);
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -904,6 +969,20 @@ pub(super) fn handle_execute(
                 write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
                 write_command_complete(stream, tag)
                     .map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::Streaming(sp) => {
+                let finished = sp.emit_rows(
+                    stream,
+                    max_rows,
+                    state.query_pool.as_ref(),
+                    &state.cancel_flag,
+                    &state.shutdown,
+                    write_deadline,
+                    &mut state.row_scratch,
+                )?;
+                done = finished;
+                completed_is_query = true;
+                *result_bytes = 0;
             }
             PortalResult::Rows {
                 rs,

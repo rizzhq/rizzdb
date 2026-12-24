@@ -555,7 +555,7 @@ pub(super) fn emit_portal_result_all(
             write_command_complete(&mut *guarded, &tag)
                 .map_err(|e| crate::io_err("pgwire_write", e))
         }
-        PortalResult::Completed { .. } => {
+        PortalResult::Completed { .. } | PortalResult::Streaming(_) => {
             write_command_complete(stream, "SELECT 0").map_err(|e| crate::io_err("pgwire_write", e))
         }
     }

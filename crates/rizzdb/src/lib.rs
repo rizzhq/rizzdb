@@ -426,6 +426,7 @@ impl Database {
             engine,
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -570,21 +571,7 @@ impl Database {
             let mut count = 0usize;
             let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
             for vals in rows {
-                let mut full = if all_live {
-                    vals
-                } else {
-                    if vals.len() != live_slots.len() {
-                        return Err(Error::ArityMismatch {
-                            expected: live_slots.len(),
-                            actual: vals.len(),
-                        });
-                    }
-                    let mut full = vec![Value::Null; total_slots];
-                    for (&slot, v) in live_slots.iter().zip(vals) {
-                        full[slot] = v;
-                    }
-                    full
-                };
+                let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
                 def.apply_type_bounds(&mut full)?;
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
@@ -612,7 +599,8 @@ impl Database {
         }
 
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
-        let statement = rizzdb_query::Statement::new();
+        let statement = self.statement();
+        statement.check_now()?;
         let has_checks = !def.constraints.checks.is_empty();
         let has_bounds = !def.constraints.type_bounds.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
@@ -624,31 +612,27 @@ impl Database {
             self.engine.bulk_load_try_with_mode_checked(
                 table_id,
                 Some(cat_ver),
-                rows.into_iter().map(|v| Ok(rizzdb_core::Row::new(v))),
+                rows.into_iter().enumerate().map(|(i, v)| {
+                    if i.is_multiple_of(256) {
+                        statement.check_now()?;
+                    }
+                    Ok(rizzdb_core::Row::new(v))
+                }),
                 mode,
             )
         } else {
+            let mut idx = 0usize;
             let map_row = |vals: Vec<Value>| -> Result<rizzdb_core::Row> {
-                let mut full = if all_live {
-                    vals
-                } else {
-                    if vals.len() != live_slots.len() {
-                        return Err(Error::ArityMismatch {
-                            expected: live_slots.len(),
-                            actual: vals.len(),
-                        });
-                    }
-                    let mut full = vec![Value::Null; total_slots];
-                    for (&slot, v) in live_slots.iter().zip(vals) {
-                        full[slot] = v;
-                    }
-                    full
-                };
+                if idx.is_multiple_of(256) {
+                    statement.check_now()?;
+                }
+                idx += 1;
+                let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
                 def.apply_type_bounds(&mut full)?;
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row, &statement)?;
+                    compiled.check_row(&def, &row, statement.as_ref())?;
                 }
                 Ok(row)
             };
@@ -693,12 +677,13 @@ impl Database {
     where
         I: IntoIterator<Item = Vec<Value>>,
     {
+        let statement = self.statement();
+        statement.check_now()?;
         let mut tx = self.engine.begin();
         tx.set_durability(durability);
         let table_id = tx.table(table)?;
         let def = tx.table_def(table_id)?;
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
-        let statement = rizzdb_query::Statement::new();
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();
         let has_bounds = !def.constraints.type_bounds.is_empty();
@@ -711,22 +696,11 @@ impl Database {
                 tx.insert_batch(table_id, rows.into_iter().map(rizzdb_core::Row::new))?
             } else {
                 let mut mapped = Vec::new();
-                for vals in rows {
-                    let mut full = if all_live {
-                        vals
-                    } else {
-                        if vals.len() != live_slots.len() {
-                            return Err(Error::ArityMismatch {
-                                expected: live_slots.len(),
-                                actual: vals.len(),
-                            });
-                        }
-                        let mut full = vec![Value::Null; total_slots];
-                        for (&slot, v) in live_slots.iter().zip(vals) {
-                            full[slot] = v;
-                        }
-                        full
-                    };
+                for (i, vals) in rows.into_iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        statement.check_now()?;
+                    }
+                    let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
                     def.apply_type_bounds(&mut full)?;
                     mapped.push(rizzdb_core::Row::new(full));
                 }
@@ -741,26 +715,15 @@ impl Database {
             let mut count = 0usize;
             let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
             for vals in rows {
-                let mut full = if all_live {
-                    vals
-                } else {
-                    if vals.len() != live_slots.len() {
-                        return Err(Error::ArityMismatch {
-                            expected: live_slots.len(),
-                            actual: vals.len(),
-                        });
-                    }
-                    let mut full = vec![Value::Null; total_slots];
-                    for (&slot, v) in live_slots.iter().zip(vals) {
-                        full[slot] = v;
-                    }
-                    full
-                };
+                if count.is_multiple_of(256) {
+                    statement.check_now()?;
+                }
+                let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
                 def.apply_type_bounds(&mut full)?;
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row, &statement)?;
+                    compiled.check_row(&def, &row, statement.as_ref())?;
                 }
                 if has_fks && !has_self_ref_fk {
                     rizzdb_query::check_row_foreign_keys(&mut tx, &def, &row)?;
@@ -784,7 +747,10 @@ impl Database {
     /// Searches a live engine-managed `FULLTEXT` index by name, returning up to `limit`
     /// BM25-ranked visible rows at a consistent MVCC snapshot.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {
+        let statement = self.statement();
+        statement.check_now()?;
         let hits = self.engine.fts_search(index_name, query, limit)?;
+        statement.check_now()?;
         let live: Vec<(usize, (String, DataType))> = hits
             .table_def
             .live_columns()
@@ -793,15 +759,32 @@ impl Database {
         let columns: Vec<(String, DataType)> = live.iter().map(|(_, meta)| meta.clone()).collect();
         let mut scores = Vec::with_capacity(hits.rows.len());
         let mut raw_rows = Vec::with_capacity(hits.rows.len());
+        let mut est_bytes = 0usize;
         for (score, row) in hits.rows {
             scores.push(score);
             let vals = row.values();
-            let projected = live
+            let projected: Vec<Value> = live
                 .iter()
                 .map(|&(slot, _)| vals.get(slot).cloned().unwrap_or(Value::Null))
                 .collect();
+            est_bytes = est_bytes.saturating_add(
+                projected
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(s) => s.len() + 32,
+                        Value::Bytes(b) => b.len() + 32,
+                        Value::Json(j) => j.as_str().len() + 32,
+                        _ => 24,
+                    })
+                    .sum::<usize>(),
+            );
             raw_rows.push(projected);
         }
+        let _mem = if let Some(pool) = self.query_pool.as_ref() {
+            Some(pool.reserve(est_bytes)?)
+        } else {
+            None
+        };
         Ok(FtsRows {
             total_hits: hits.total_hits,
             used_typo_fallback: hits.used_typo_fallback,
@@ -1031,6 +1014,7 @@ pub struct Connection {
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
     sql: rizzdb_query::SqlSession,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Connection {
@@ -1038,12 +1022,86 @@ impl Connection {
         self.sql.engine()
     }
 
+    /// Returns a cloneable cooperative cancellation flag for this connection (`ADR-0112`).
+    /// Setting it to `true` from another thread aborts any in-flight statement on this connection
+    /// with [`Error::QueryCancelled`].
+    pub fn cancel_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    /// Current `search_path` GUC on this connection.
+    pub fn search_path(&self) -> &str {
+        self.sql.gucs().search_path()
+    }
+
+    /// Sets a session or transaction-local (`local = true`) GUC parameter (`ADR-0112`).
+    pub fn set_guc(&mut self, param: &str, value: Option<&str>, local: bool) -> Result<()> {
+        let action = if local {
+            rizzdb_query::GucAction::Local
+        } else {
+            rizzdb_query::GucAction::Set
+        };
+        if param.eq_ignore_ascii_case("statement_timeout") {
+            let parsed = match value {
+                None => None,
+                Some(v) => {
+                    let s = v.trim();
+                    let ms: u64 = if let Some(n) = s.strip_suffix("ms") {
+                        n.trim().parse().map_err(|_| Error::InvalidValue {
+                            message: format!("invalid statement_timeout {v:?}"),
+                        })?
+                    } else if let Some(n) = s.strip_suffix('s') {
+                        let secs: u64 = n.trim().parse().map_err(|_| Error::InvalidValue {
+                            message: format!("invalid statement_timeout {v:?}"),
+                        })?;
+                        secs.saturating_mul(1_000)
+                    } else {
+                        s.parse().map_err(|_| Error::InvalidValue {
+                            message: format!("invalid statement_timeout {v:?}"),
+                        })?
+                    };
+                    (ms > 0).then(|| Duration::from_millis(ms))
+                }
+            };
+            self.statement_timeout = parsed;
+            return Ok(());
+        }
+        let _ = self
+            .sql
+            .gucs_mut()
+            .set_param_with_action(param, value, action)?;
+        Ok(())
+    }
+
+    /// Resets one GUC parameter (or all parameters when `param` is `None`).
+    pub fn reset_guc(&mut self, param: Option<&str>) -> Result<()> {
+        match param {
+            None => {
+                let _ = self.sql.gucs_mut().reset_all();
+                Ok(())
+            }
+            Some(p) => self.set_guc(p, None, false),
+        }
+    }
+
+    /// Returns the current formatted value of GUC `param`.
+    pub fn show_guc(&self, param: &str) -> Result<String> {
+        self.sql.gucs().show_param(param, self.statement_timeout)
+    }
+
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
-        new_statement_with_seq(
-            self.query_pool.as_ref(),
-            self.statement_timeout,
-            Some(Arc::clone(self.sql.seq_state())),
-        )
+        let mut stmt = rizzdb_query::Statement::new()
+            .metered(self.query_pool.as_ref())
+            .with_cancel_flag(Arc::clone(&self.cancel_flag))
+            .with_search_path(rizzdb_query::parse_search_path(
+                self.sql.gucs().search_path(),
+            ))
+            .with_seq_state(Arc::clone(self.sql.seq_state()));
+        #[allow(clippy::disallowed_methods)]
+        if let Some(d) = self.statement_timeout {
+            stmt = stmt.with_deadline(Some(std::time::Instant::now() + d));
+        }
+        Arc::new(stmt)
     }
 
     /// Whether an explicit transaction is currently open on this connection.
@@ -1149,16 +1207,20 @@ impl Connection {
         params: &[Value],
     ) -> Result<SqlResult> {
         let pool = self.query_pool.clone();
+        let cancel_flag = Arc::clone(&self.cancel_flag);
         let deadline = self
             .statement_timeout
             .map(|d| std::time::Instant::now() + d);
         let (res, _stmt) =
             self.sql
-                .execute_prepared(prepared, params, false, |_gucs, seq_state| {
-                    new_statement_with_deadline_and_seq(
-                        pool.as_ref(),
-                        deadline,
-                        Some(Arc::clone(seq_state)),
+                .execute_prepared(prepared, params, false, |gucs, seq_state| {
+                    Arc::new(
+                        rizzdb_query::Statement::new()
+                            .metered(pool.as_ref())
+                            .with_deadline(deadline)
+                            .with_cancel_flag(Arc::clone(&cancel_flag))
+                            .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
+                            .with_seq_state(Arc::clone(seq_state)),
                     )
                 })?;
         Ok(res)
@@ -1167,13 +1229,21 @@ impl Connection {
     /// Executes a SQL statement on this connection.
     ///
     /// Supports SQL transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
-    /// `ROLLBACK TO SAVEPOINT`). If an explicit transaction is active, `SELECT`, DML, and catalog
+    /// `ROLLBACK TO SAVEPOINT`) and session GUC commands (`SET`, `SET LOCAL`, `RESET`, `SHOW`,
+    /// `DISCARD`). If an explicit transaction is active, `SELECT`, DML, and catalog
     /// DDL (`CREATE`/`DROP`/`ALTER`) run transactionally inside it (rolled back on `ROLLBACK` or
     /// `ROLLBACK TO SAVEPOINT`); otherwise each statement auto-commits. Maintenance statements
     /// (`CHECKPOINT`, `COMPACT`) are rejected inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let _ = self.engine()?;
         let first_word = rizzdb_query::peek_leading_sql_keyword(sql);
+        if first_word.eq_ignore_ascii_case("SET")
+            || first_word.eq_ignore_ascii_case("RESET")
+            || first_word.eq_ignore_ascii_case("SHOW")
+            || first_word.eq_ignore_ascii_case("DISCARD")
+        {
+            return self.execute_guc_sql(sql);
+        }
         if first_word.eq_ignore_ascii_case("BEGIN")
             || first_word.eq_ignore_ascii_case("START")
             || first_word.eq_ignore_ascii_case("COMMIT")
@@ -1213,6 +1283,108 @@ impl Connection {
         }
         let prepared = rizzdb_query::prepare_sql(sql)?;
         self.run_prepared_sql(&prepared, &[])
+    }
+
+    fn execute_guc_sql(&mut self, sql: &str) -> Result<SqlResult> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let mut parts = trimmed.split_whitespace();
+        let kw = parts.next().unwrap_or("");
+        if kw.eq_ignore_ascii_case("SHOW") {
+            let what = trimmed[kw.len()..].trim();
+            if what.eq_ignore_ascii_case("ALL") {
+                let rows = self
+                    .sql
+                    .gucs()
+                    .show_all(self.statement_timeout)
+                    .into_iter()
+                    .map(|(n, v, d)| vec![Value::text(n), Value::text(&v), Value::text(d)])
+                    .collect();
+                let rs = ResultSet::from_rows(
+                    vec![
+                        ("name".to_owned(), DataType::Text),
+                        ("setting".to_owned(), DataType::Text),
+                        ("description".to_owned(), DataType::Text),
+                    ],
+                    rows,
+                );
+                return Ok(SqlResult::Query(rs));
+            }
+            let val = self.show_guc(what)?;
+            let rs = ResultSet::from_rows(
+                vec![(what.to_ascii_lowercase(), DataType::Text)],
+                vec![vec![Value::text(&val)]],
+            );
+            return Ok(SqlResult::Query(rs));
+        }
+        if kw.eq_ignore_ascii_case("RESET") {
+            let what = trimmed[kw.len()..].trim();
+            if what.eq_ignore_ascii_case("ALL") {
+                self.reset_guc(None)?;
+            } else {
+                self.reset_guc(Some(what))?;
+            }
+            return Ok(SqlResult::Ddl);
+        }
+        if kw.eq_ignore_ascii_case("DISCARD") {
+            let what = trimmed[kw.len()..].trim();
+            if what.eq_ignore_ascii_case("ALL") {
+                if self.in_transaction() {
+                    return Err(Error::InvalidQuery {
+                        message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
+                    });
+                }
+                let _ = self.sql.gucs_mut().reset_all();
+                self.sql.reset_seq_state();
+            } else if what.eq_ignore_ascii_case("SEQUENCES") {
+                self.sql.reset_seq_state();
+            } else if !what.eq_ignore_ascii_case("PLANS") && !what.eq_ignore_ascii_case("TEMP") {
+                return Err(Error::InvalidQuery {
+                    message: format!("unsupported DISCARD target {what:?}"),
+                });
+            }
+            return Ok(SqlResult::Ddl);
+        }
+        // SET [SESSION | LOCAL] <param> (= | TO) <value | DEFAULT>
+        let mut rest = trimmed[kw.len()..].trim();
+        let mut local = false;
+        if let Some(after) = rest.get(..5).filter(|s| s.eq_ignore_ascii_case("LOCAL"))
+            && rest
+                .as_bytes()
+                .get(after.len())
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            local = true;
+            rest = rest[5..].trim();
+        } else if let Some(after) = rest.get(..7).filter(|s| s.eq_ignore_ascii_case("SESSION"))
+            && rest
+                .as_bytes()
+                .get(after.len())
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            rest = rest[7..].trim();
+        }
+        let (param, raw_val) = if let Some(eq) = rest.find('=') {
+            (rest[..eq].trim(), rest[eq + 1..].trim())
+        } else {
+            let mut split = rest.splitn(3, char::is_whitespace);
+            let p = split.next().unwrap_or("").trim();
+            let mid = split.next().unwrap_or("").trim();
+            let val = split.next().unwrap_or("").trim();
+            if mid.eq_ignore_ascii_case("TO") {
+                (p, val)
+            } else {
+                return Err(Error::InvalidQuery {
+                    message: format!("syntax error in SET command: {sql:?}"),
+                });
+            }
+        };
+        let val = if raw_val.eq_ignore_ascii_case("DEFAULT") {
+            None
+        } else {
+            Some(raw_val.trim_matches('\''))
+        };
+        self.set_guc(param, val, local)?;
+        Ok(SqlResult::Ddl)
     }
 
     /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
@@ -1459,4 +1631,26 @@ fn new_statement_with_deadline_and_seq(
         stmt = stmt.with_seq_state(seq);
     }
     Arc::new(stmt)
+}
+
+fn expand_live_row(
+    vals: Vec<Value>,
+    all_live: bool,
+    live_slots: &[usize],
+    total_slots: usize,
+) -> Result<Vec<Value>> {
+    if all_live {
+        return Ok(vals);
+    }
+    if vals.len() != live_slots.len() {
+        return Err(Error::ArityMismatch {
+            expected: live_slots.len(),
+            actual: vals.len(),
+        });
+    }
+    let mut full = vec![Value::Null; total_slots];
+    for (&slot, v) in live_slots.iter().zip(vals) {
+        full[slot] = v;
+    }
+    Ok(full)
 }

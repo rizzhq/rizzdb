@@ -105,6 +105,8 @@ pub(super) enum PortalResult {
         /// emission (and across portal suspension) until dropped.
         mem: Option<MemoryReservation>,
     },
+    /// Demand-driven pull-based streaming portal (`ADR-0112`).
+    Streaming(Box<super::portal_stream::StreamingPortal>),
     Command {
         tag: String,
         param_statuses: Vec<(&'static str, String)>,

@@ -101,6 +101,7 @@ enum OracleSpec {
     /// Not applicable to this subsystem (`-`).
     Na,
     /// Applicable to this subsystem, currently missing automated coverage (`.`).
+    #[allow(dead_code)] // kept for future subsystems; currently 0 oracle gaps workspace-wide
     Gap,
     /// Verified present when every listed repository-relative path exists (`Y`).
     Evidence(&'static [&'static str]),
@@ -301,7 +302,10 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
             OracleSpec::Evidence(&["crates/rizzdb-server/tests/suite"]),
             OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
             OracleSpec::Evidence(&["fuzz/fuzz_targets/pgwire_protocol.rs"]),
-            OracleSpec::Gap, // Blind spot: max_rows > 0 streaming portals & embedded memory bounds
+            OracleSpec::Evidence(&[
+                "crates/rizzdb-server/tests/suite/runtime_ops.rs",
+                "crates/rizzdb/tests/suite",
+            ]),
         ],
     },
 ];

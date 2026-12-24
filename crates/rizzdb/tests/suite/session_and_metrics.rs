@@ -607,3 +607,86 @@ fn embedded_autocommit_locking_select_dml_retry_atomic_truncate_and_seq_state() 
 
     Ok(())
 }
+
+#[test]
+fn embedded_facade_gucs_search_path_cancel_and_resource_bounds_parity() -> rizzdb::Result<()> {
+    // 1. Connection SET / SET LOCAL / RESET / SHOW / DISCARD + search_path resolution.
+    let db = Database::in_memory()?;
+    db.execute("CREATE SCHEMA app")?;
+    db.execute("CREATE TABLE app.items (id INT PRIMARY KEY, name TEXT NOT NULL)")?;
+    db.execute("INSERT INTO app.items VALUES (1, 'alpha')")?;
+
+    let mut conn = db.connect();
+    conn.execute("SET search_path = 'app'")?;
+    assert_eq!(conn.search_path(), "app");
+    assert_eq!(conn.show_guc("search_path")?, "app");
+    let rows = conn.query("SELECT name FROM items WHERE id = 1")?;
+    assert_eq!(rows.row(0).get_str("name")?, Some("alpha"));
+
+    // SET LOCAL reverts on ROLLBACK.
+    conn.begin()?;
+    conn.execute("SET LOCAL search_path = 'public'")?;
+    assert_eq!(conn.search_path(), "public");
+    conn.rollback()?;
+    assert_eq!(conn.search_path(), "app");
+
+    // RESET & DISCARD ALL restore default search_path.
+    conn.execute("RESET search_path")?;
+    assert!(conn.search_path().contains("public"));
+    conn.execute("SET search_path = 'app'")?;
+    conn.execute("DISCARD ALL")?;
+    assert!(conn.search_path().contains("public"));
+
+    // 2. Cooperative cancel_handle aborts execution with QueryCancelled.
+    let cancel = conn.cancel_handle();
+    cancel.store(true, std::sync::atomic::Ordering::Release);
+    let err = conn.query("SELECT 1").unwrap_err();
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+    cancel.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(conn.query("SELECT 1")?.len(), 1);
+
+    // 3. Database::bulk_load / insert_rows honor statement_timeout, and fts_search honors
+    //    query_memory_limit.
+    let timed_db = Database::in_memory_with(DatabaseConfig {
+        statement_timeout: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    })?;
+    let mut setup_conn = timed_db.connect();
+    setup_conn.execute("SET statement_timeout = 0")?;
+    setup_conn.execute("CREATE TABLE t_to (id BIGINT PRIMARY KEY)")?;
+    let err = timed_db
+        .bulk_load("t_to", vec![vec![rizzdb::Value::Int64(1)]])
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected timeout on bulk_load, got {err:?}"
+    );
+    let err = timed_db
+        .insert_rows("t_to", vec![vec![rizzdb::Value::Int64(1)]])
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected timeout on insert_rows, got {err:?}"
+    );
+
+    let tight_db = Database::in_memory_with(DatabaseConfig {
+        query_memory_limit: Some(64),
+        ..Default::default()
+    })?;
+    tight_db.execute("CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL)")?;
+    tight_db.execute("CREATE FULLTEXT INDEX idx_docs ON docs(body)")?;
+    tight_db.execute(&format!(
+        "INSERT INTO docs VALUES (1, 'needle {}')",
+        "x".repeat(512)
+    ))?;
+    let err = tight_db.fts_search("idx_docs", "needle", 10).unwrap_err();
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded on fts_search, got {err:?}"
+    );
+
+    Ok(())
+}
