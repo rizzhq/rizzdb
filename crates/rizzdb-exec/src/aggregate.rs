@@ -19,7 +19,7 @@ use crate::aggregator::Aggregator;
 use crate::expr::Env;
 use crate::kernels::Layout;
 use crate::meter::Meter;
-use crate::select::{self, SelectPlan, walk};
+use crate::select::{self, OUT_BATCH_ROWS, SelectPlan, walk};
 use crate::storage::Storage;
 
 /// Bytes counted per group besides its key and states.
@@ -121,9 +121,13 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
             }
         });
     }
-    // A plan reads at least one output: `COUNT(*)` alone reads a constant.
+    // A plan reads at least one output: `COUNT(*)` alone reads a typed constant so the
+    // vectorized compiler compiles it as `Const` rather than `Fallback`.
     if inputs.is_empty() {
-        inputs.push(TypedExpr::Literal(Value::Null, ExprType::Null));
+        inputs.push(TypedExpr::Literal(
+            Value::Int64(0),
+            ExprType::Known(DataType::Int64),
+        ));
     }
     let mut inner = s.clone();
     inner.group_by.clear();
@@ -336,6 +340,16 @@ impl Aggregate {
             out.push(line);
             return Ok(());
         }
+        if self.is_bitmap_group_count_shape()
+            && let Some(line) = self.input.bitmap_group_explain(0, env, storage)?
+        {
+            out.push(format!(
+                "{line} group=[{}] aggs=[{}]",
+                groups.join(", "),
+                aggs.join(", ")
+            ));
+            return Ok(());
+        }
         out.push(format!(
             "HashAggregate group=[{}] aggs=[{}]",
             groups.join(", "),
@@ -403,6 +417,9 @@ impl Aggregate {
                     .map_err(|message| Error::InvalidQuery { message })?;
             }
             return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
+        }
+        if let Some(batches) = self.bitmap_group_count(env, storage)? {
+            return Ok(Box::new(batches.into_iter().map(Ok)));
         }
         if let Some(q) = &self.kernel {
             match self.fold_kernel(q, env, storage, can_spill)? {
@@ -491,6 +508,58 @@ impl Aggregate {
             return Ok(None);
         }
         self.input.count_in_index(&env, storage)
+    }
+
+    /// Whether this aggregation groups by a single key and computes zero or more plain `COUNT(*)`
+    /// aggregates (no `FILTER`, no `ORDER BY`).
+    fn is_bitmap_group_count_shape(&self) -> bool {
+        let star = |a: &PlanAgg| {
+            matches!(
+                a,
+                PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None, None, obs) if obs.is_empty()
+            )
+        };
+        self.groups == 1 && self.aggs.iter().all(star)
+    }
+
+    /// Answers a single-key `GROUP BY ... COUNT(*)` directly from bitmap / JSON-path bitmap
+    /// indexes without scanning table rows when eligible.
+    fn bitmap_group_count(
+        &self,
+        env: Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<Vec<ResultBatch>>> {
+        if !self.is_bitmap_group_count_shape() {
+            return Ok(None);
+        }
+        let Some(counts) = self.input.bitmap_group_counts(0, &env, storage)? else {
+            return Ok(None);
+        };
+        let _t = profile::timer(Phase::Aggregate);
+        if counts.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::with_capacity(counts.len().div_ceil(OUT_BATCH_ROWS));
+        for chunk in counts.chunks(OUT_BATCH_ROWS) {
+            env.rc.check_cancel()?;
+            let mut cols: Vec<Column> = self
+                .types
+                .iter()
+                .map(|t| Column::with_capacity(*t, chunk.len()))
+                .collect();
+            for (val, cnt) in chunk {
+                cols[0]
+                    .try_push(val)
+                    .map_err(|message| Error::InvalidQuery { message })?;
+                let n = Value::Int64(i64::try_from(*cnt).unwrap_or(i64::MAX));
+                for c in &mut cols[1..] {
+                    c.try_push(&n)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                }
+            }
+            out.push(ResultBatch::new(cols));
+        }
+        Ok(Some(out))
     }
 
     fn fold_kernel<'a>(

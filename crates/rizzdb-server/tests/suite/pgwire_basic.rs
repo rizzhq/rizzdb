@@ -1230,6 +1230,84 @@ fn pgwire_mixed_direction_top_n_and_spilled_sort_under_tight_budget() {
 }
 
 #[test]
+fn pgwire_bitmap_and_json_bitmap_aggregates_and_counts() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute(
+        "CREATE TABLE catalog (
+            id BIGINT PRIMARY KEY,
+            grp BIGINT NOT NULL,
+            stock BIGINT NOT NULL,
+            amount BIGINT NOT NULL,
+            attrs JSON
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    db.execute("CREATE INDEX idx_cat_grp ON catalog USING BITMAP (grp)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_cat_stock ON catalog USING BITMAP (stock BANDS (1, 10, 20, 50))")
+        .unwrap();
+    db.execute("CREATE INDEX idx_cat_amt ON catalog USING ORDERED (amount, id)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_cat_attrs ON catalog USING BITMAP (attrs)")
+        .unwrap();
+    db.execute(
+        r#"INSERT INTO catalog VALUES
+            (1, 1, 0,  100, JSON '{"cpu":"M3","touch":true}'),
+            (2, 1, 15, 500, JSON '{"cpu":"M3","touch":false}'),
+            (3, 1, 20, 300, JSON '{"cpu":"i7","touch":true}'),
+            (4, 2, 25, 900, JSON '{"cpu":"i7","touch":false}'),
+            (5, 2, 60, 200, NULL)"#,
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    let cnt = c.query("SELECT COUNT(*) FROM catalog");
+    assert!(cnt.errors.is_empty(), "{:?}", cnt.errors);
+    assert_eq!(cnt.rows, vec![vec![Some("5".to_owned())]]);
+
+    let low = c.query("SELECT COUNT(*) FROM catalog WHERE stock <= 20");
+    assert!(low.errors.is_empty(), "{:?}", low.errors);
+    assert_eq!(low.rows, vec![vec![Some("3".to_owned())]]);
+
+    let mm = c.query("SELECT MIN(amount), MAX(amount) FROM catalog WHERE grp = 1");
+    assert!(mm.errors.is_empty(), "{:?}", mm.errors);
+    assert_eq!(
+        mm.rows,
+        vec![vec![Some("100".to_owned()), Some("500".to_owned())]]
+    );
+
+    let jgrp = c.query(
+        "SELECT attrs->>'cpu', COUNT(*) FROM catalog GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+    );
+    assert!(jgrp.errors.is_empty(), "{:?}", jgrp.errors);
+    assert_eq!(
+        jgrp.rows,
+        vec![
+            vec![Some("M3".to_owned()), Some("2".to_owned())],
+            vec![Some("i7".to_owned()), Some("2".to_owned())],
+            vec![None, Some("1".to_owned())],
+        ]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
     let db = Database::in_memory_with(DatabaseConfig {
         workers: 0,
