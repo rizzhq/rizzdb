@@ -30,7 +30,9 @@ below v1 readiness, excluding `experimental/`):
    Close unmetered `Array` / default `QueryMemoryPool` / `read_blob` gaps (`IS-eq89`), upgrade to
    Rust 1.100 and wrap `std::alloc::Allocator` in safe fallible `TrackedBuf` / `TrackedVec`
    primitives (`IS-xmnm`, `IS-s8mr`), add lock-free `try_grow` / `fair_budget` brakes across
-   `TxnSpill` and `MaintenanceRecovery` (`IS-cprc`), enforce rules via `clippy.toml` and
+   `TxnSpill` and `MaintenanceRecovery` (`IS-cprc`), account third-party crates via calibrated
+   `roaring`/`rustls` wrappers (`IS-qzbw`) and a zero-DOM streaming / `TrackedVec` flat-tape JSON
+   parser in `rizzdb-core` (`IS-p090`), enforce rules via `clippy.toml` and
    `cargo xtask check-disallowed` (`IS-dncb`), and verify `>= 85%` `O(N)` coverage with an
    exhaustive `N`-vs-`4N` Drift Coverage Oracle and server drift telemetry (`IS-knzh`, `ADR-0113`).
 2. **[MS-0010 — Single-node analytical scaling](../records/milestones/0010-scaling-on-one-node-and-beyond.md):**

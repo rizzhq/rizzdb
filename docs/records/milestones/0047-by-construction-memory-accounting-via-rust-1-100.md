@@ -31,6 +31,11 @@ $O(1)$ / $O(\text{schema})$ allocations ([ADR-0113](../adr/0113-per-collection-r
   `MemoryManager::register_consumer(class) -> ConsumerGuard` (`fair_budget()`), drive `TxnSpill`
   from shared-share `try_grow` + `fair_budget`, scale `MaintenanceRecovery` chunk/cluster sizing
   to concurrent consumers, and rename unconditional `reserve_tracked` to `reserve_mandatory`.
+- **Third-party allocating crates (`IS-qzbw`, `IS-p090`):** keep `roaring` and `rustls` as
+  upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards (no forks), and
+  replace `serde_json::Value` DOM parsing in `rizzdb-core` with a pure-Rust zero-copy streaming
+  extractor (`O(depth)` heap) and `TrackedVec`-backed flat tape verified against `serde_json`
+  via a differential oracle and fuzz target.
 - **Static and runtime enforcement (`IS-dncb`, `IS-knzh`):** enforce rules via `clippy.toml`
   (`MemoryManager::unlimited`, `reserve_mandatory`) and default-on allowlist-exempt rules in
   `cargo xtask check-disallowed` (requiring `Tracked*` or `// mem-bounded: <reason>` on data-path

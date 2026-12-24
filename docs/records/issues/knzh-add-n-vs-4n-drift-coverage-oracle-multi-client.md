@@ -4,7 +4,7 @@ title: "Add N-vs-4N Drift Coverage Oracle, multi-client pressure tests, and serv
 status: planned
 priority: P1
 milestone: MS-0047
-depends: [IS-eq89, IS-s8mr, IS-cprc]
+depends: [IS-eq89, IS-s8mr, IS-cprc, IS-qzbw, IS-p090]
 created: 2026-12-24
 adrs: [ADR-0113]
 ---
@@ -13,9 +13,9 @@ adrs: [ADR-0113]
 
 ## Goal
 
-Close the blind spots that static linting cannot see (third-party crates such as `roaring`,
-`serde_json`, and `rustls`; indirect `String`/`Arc` allocations; `std` `HashMap`/`BTreeMap`;
-and logical retention leaks) with runtime drift verification and server telemetry (`ADR-0113`,
+Close the blind spots that static linting cannot see (calibrated third-party crate regressions in
+`roaring` and `rustls`; indirect `String`/`Arc` allocations; `std` `HashMap`/`BTreeMap`; and
+logical retention leaks) with runtime drift verification and server telemetry (`ADR-0113`,
 inspired by `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`):
 
 1. **Exhaustive `N`-vs-`4N` Drift Coverage Oracle (`rizzdb-bench` under `CountingAlloc`):**
