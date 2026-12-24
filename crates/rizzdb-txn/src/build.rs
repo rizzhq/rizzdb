@@ -38,7 +38,7 @@ use rizzdb_sync::locks::ranked;
 use rizzdb_sync::sync::Ordering;
 
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
-const ENTRY_OVERHEAD: usize = 24;
+const ENTRY_OVERHEAD: usize = 16;
 
 /// Maximum number of temporary backfill spill runs merged in a single pass.
 ///
@@ -128,6 +128,34 @@ enum BuildStepAction {
     MarkFailed(Error),
 }
 
+/// Contiguous byte-arena sort buffer for ordered-index backfill (eliminates per-row `Box<[u8]>`
+/// heap allocations and halves per-entry memory overhead).
+#[derive(Default)]
+struct BackfillArena {
+    bytes: Vec<u8>,
+    entries: Vec<(u32, u32, u64)>,
+}
+
+impl BackfillArena {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn sort_unstable(&mut self) {
+        let bytes = &self.bytes;
+        self.entries.sort_unstable_by(|a, b| {
+            let ka = &bytes[a.0 as usize..a.0 as usize + a.1 as usize];
+            let kb = &bytes[b.0 as usize..b.0 as usize + b.1 as usize];
+            ka.cmp(kb).then_with(|| a.2.cmp(&b.2))
+        });
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.bytes = Vec::new();
+        self.entries = Vec::new();
+    }
+}
+
 enum Phase {
     Start,
     Scan {
@@ -135,7 +163,7 @@ enum Phase {
         /// The read of the index's columns, opened by the first step and kept between the
         /// steps ([`crate::TableReader::scan_columns_owned`]).
         scan: Option<Box<dyn crate::ChunkedRead + Send>>,
-        buffer: Vec<(Box<[u8]>, u64)>,
+        buffer: BackfillArena,
         charge: BackfillCharge,
         /// Temporary spill runs grouped by merge tier (`0` = raw buffer spill); whenever a tier
         /// reaches `fanin` runs, those `fanin` runs are compacted into one run of `tier + 1`.
@@ -533,7 +561,7 @@ impl EngineInner {
                 job.phase = Phase::Scan {
                     pin,
                     scan: None,
-                    buffer: Vec::new(),
+                    buffer: BackfillArena::default(),
                     charge: BackfillCharge::new(self.lsm_env.counters.clone()),
                     spills: Vec::new(),
                 };
@@ -580,16 +608,52 @@ impl EngineInner {
                     .fetched
                     .into_batch()
                     .expect("a read of columns gives a batch");
-                let mut tuple = Vec::with_capacity(batch.columns.len());
-                let mut chunk_bytes = 0usize;
-                for (j, id) in batch.row_ids.iter().enumerate() {
-                    tuple.clear();
-                    tuple.extend(batch.columns.iter().map(|c| c.get(j)));
-                    let key = job.ix.entry_of(&tuple, *id);
-                    rizzdb_core::check_encoded_key_len(key.as_bytes().len())?;
-                    chunk_bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
-                    buffer.push((key.as_bytes().into(), id.sequence));
-                }
+                let ix_cols = job.ix.cols();
+                let all_int64 = ix_cols.len() == batch.columns.len()
+                    && ix_cols.iter().zip(&batch.columns).all(|(ic, col)| {
+                        ic.data_type == rizzdb_core::DataType::Int64
+                            && matches!(col.data(), rizzdb_core::ColumnVec::Int64(_))
+                    });
+                let chunk_bytes = if all_int64 && !batch.row_ids.is_empty() {
+                    let slices: Vec<(&[i64], &[bool])> = batch
+                        .columns
+                        .iter()
+                        .map(|c| match c.data() {
+                            rizzdb_core::ColumnVec::Int64(v) => (v.as_slice(), c.validity()),
+                            _ => unreachable!("checked above"),
+                        })
+                        .collect();
+                    let encoded = rizzdb_core::Key::encode_int64_index_batch(
+                        ix_cols,
+                        &slices,
+                        &batch.row_ids,
+                        &mut buffer.bytes,
+                        &mut buffer.entries,
+                    )?;
+                    encoded.saturating_add(batch.row_ids.len().saturating_mul(ENTRY_OVERHEAD))
+                } else {
+                    let mut tuple = Vec::with_capacity(batch.columns.len());
+                    let mut acc_bytes = 0usize;
+                    for (j, id) in batch.row_ids.iter().enumerate() {
+                        tuple.clear();
+                        tuple.extend(batch.columns.iter().map(|c| c.get(j)));
+                        let off =
+                            u32::try_from(buffer.bytes.len()).map_err(|_| Error::InvalidQuery {
+                                message: "backfill key arena exceeds 4 GiB".to_owned(),
+                            })?;
+                        rizzdb_core::Key::encode_index_into(
+                            ix_cols,
+                            &tuple,
+                            *id,
+                            &mut buffer.bytes,
+                        )?;
+                        let len = buffer.bytes.len() - off as usize;
+                        rizzdb_core::check_encoded_key_len(len)?;
+                        acc_bytes = acc_bytes.saturating_add(len + ENTRY_OVERHEAD);
+                        buffer.entries.push((off, len as u32, id.sequence));
+                    }
+                    acc_bytes
+                };
                 charge.add(chunk_bytes);
                 let limit = lsm.config().backfill_buffer_bytes.max(1);
                 let fanin = lsm
@@ -598,15 +662,16 @@ impl EngineInner {
                     .clamp(2, MAX_BACKFILL_SPILL_FANIN);
                 if charge.bytes() >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
                     buffer.sort_unstable();
-                    let mut it = std::mem::take(&mut buffer).into_iter().map(Ok);
-                    let runs = lsm.backfill_write(
+                    let runs = lsm.backfill_write_arena(
                         job.index,
                         job.t0,
-                        &mut it,
+                        &buffer.bytes,
+                        &buffer.entries,
                         false,
                         &self.checkpoint.manifest,
                         &mut job.files,
                     )?;
+                    buffer.clear_and_shrink();
                     spills.extend(runs.into_iter().map(|r| (0u8, r)));
                     charge.clear();
                     // Keep the number of live spill runs logarithmically bounded via tiered
@@ -649,15 +714,16 @@ impl EngineInner {
                 // Step 3: the last level's runs, from the spills or the one buffer.
                 if spills.is_empty() {
                     buffer.sort_unstable();
-                    let mut it = buffer.into_iter().map(Ok);
-                    let runs = lsm.backfill_write(
+                    let runs = lsm.backfill_write_arena(
                         job.index,
                         job.t0,
-                        &mut it,
+                        &buffer.bytes,
+                        &buffer.entries,
                         true,
                         &self.checkpoint.manifest,
                         &mut job.files,
                     )?;
+                    buffer.clear_and_shrink();
                     charge.clear();
                     job.phase = Phase::Install { runs, scan_ts };
                 } else {

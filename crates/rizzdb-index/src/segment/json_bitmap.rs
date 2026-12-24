@@ -979,6 +979,37 @@ impl JsonBitmapDelta {
             .take_while(move |(k, _)| k.path == path)
     }
 
+    /// Merges a disjoint base-build worker [`JsonBitmapDelta`] into `self` via bitmap unions.
+    pub fn merge_from_bulk(&mut self, other: JsonBitmapDelta) {
+        if other.is_empty() {
+            return;
+        }
+        debug_assert!(other.del.is_empty(), "bulk shard must have empty del");
+        debug_assert!(
+            other.live_del.is_empty(),
+            "bulk shard must have empty live_del"
+        );
+        debug_assert!(
+            other.overflow_any_del.is_empty(),
+            "bulk shard must have empty overflow_any_del"
+        );
+        debug_assert!(
+            other.dirty_by_ts.is_empty(),
+            "bulk shard must have empty dirty_by_ts"
+        );
+        self.row_entries = self.row_entries.saturating_add(other.row_entries);
+        self.live_ins = self.live_ins.or(&other.live_ins);
+        self.overflow_any_add = self.overflow_any_add.or(&other.overflow_any_add);
+        for (k, bm) in other.add.iter() {
+            let merged = match self.add.get(k) {
+                Some(existing) => existing.or(bm),
+                None => bm.clone(),
+            };
+            self.add.insert(k.clone(), merged);
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(other.approx_bytes);
+    }
+
     /// Bulk-inserts one decoded shredded JSON subcolumn (`path`, `col`) aligned 1:1 with unique
     /// snapshot `row_ids` into a fresh base-build delta without reconstructing JSON strings.
     pub fn insert_shredded_column(&mut self, path: &str, col: &Column, row_ids: &[u64]) {

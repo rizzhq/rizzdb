@@ -886,7 +886,17 @@ impl RunWriter {
     /// # Panics
     ///
     /// Panics if no entry was pushed (a tree with no entries writes no run).
-    pub fn finish(mut self) -> Result<RunRef> {
+    pub fn finish(self) -> Result<RunRef> {
+        self.finish_inner(true)
+    }
+
+    /// Like [`Self::finish`], skipping `file.sync()` for temporary spill runs that are never
+    /// registered in the manifest and are retired on drop or merge.
+    pub fn finish_unsynced(self) -> Result<RunRef> {
+        self.finish_inner(false)
+    }
+
+    fn finish_inner(mut self, sync: bool) -> Result<RunRef> {
         assert!(!self.is_empty(), "a run holds at least one entry");
         self.check()?;
         if self.block_entries > 0 {
@@ -933,7 +943,7 @@ impl RunWriter {
         let footer_bytes = footer.encode();
         meta.extend_from_slice(&footer_bytes);
         self.append(&meta)?;
-        if let Err(e) = self.file.sync() {
+        if sync && let Err(e) = self.file.sync() {
             self.poisoned = true;
             return Err(e);
         }

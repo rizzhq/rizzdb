@@ -212,6 +212,7 @@ pub struct BitmapSegmentWriter {
     pending_entries: Vec<(Value, Candidates)>,
     pending_payload_est: usize,
     last_value_in_stream: Option<Value>,
+    sync_on_finish: bool,
 }
 
 impl BitmapSegmentWriter {
@@ -244,7 +245,15 @@ impl BitmapSegmentWriter {
             pending_entries: Vec::new(),
             pending_payload_est: 0,
             last_value_in_stream: None,
+            sync_on_finish: true,
         })
+    }
+
+    /// Configures whether [`Self::finish`] calls `sync()` (set `false` only for temporary spill
+    /// segments never registered in the manifest).
+    pub fn with_sync(mut self, sync: bool) -> Self {
+        self.sync_on_finish = sync;
+        self
     }
 
     /// Starts streaming sorted `(Value, Candidates)` entries for `(pos, polarity)`.
@@ -426,7 +435,9 @@ impl BitmapSegmentWriter {
 
         self.write_bytes(&footer)?;
         self.flush_buf()?;
-        self.file.sync()?;
+        if self.sync_on_finish {
+            self.file.sync()?;
+        }
 
         Ok(IndexSegmentRef {
             file: FileRef {

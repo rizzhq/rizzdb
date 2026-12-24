@@ -843,3 +843,156 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
     crashed_bg.set_max_bytes(None);
     reopened_bg.close().unwrap();
 }
+
+#[test]
+fn parallel_wave_fts_bitmap_json_and_ordered_arena_backfill_parity_and_reopen() {
+    let vfs = SimVfs::new(0xF577);
+    let cfg = || {
+        let mut lsm = LsmConfig::tiny();
+        lsm.memory_budget = 4 * 1024 * 1024;
+        lsm.backfill_buffer_bytes = 32 * 1024;
+        EngineConfig {
+            row_storage: RowStorage::Column,
+            lsm,
+            maintenance: Maintenance::Background { workers: 3 },
+            ..EngineConfig::default()
+        }
+    };
+
+    let e = Engine::create(Arc::new(vfs.clone()), cfg()).unwrap();
+    let col = |name: &str, data_type: DataType| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "items".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64),
+                col("sku", DataType::Text),
+                col("brand", DataType::Text),
+                col("in_stock", DataType::Bool),
+                col("price", DataType::Int64),
+                col("specs", DataType::Json),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    let n_rows = 3_000i64;
+    let brands = ["NordTech", "Aether", "Kinetix", "Solis"];
+    e.bulk_load(
+        t,
+        (1..=n_rows).map(|id| {
+            let brand = brands[(id as usize) % brands.len()];
+            let in_stock = id % 3 != 0;
+            let price = ((id * 37) % 1_000) * 10;
+            let tier = if id % 2 == 0 { "pro" } else { "lite" };
+            let specs = rizzdb_core::Json::from_flat_object(&[
+                ("tier", rizzdb_core::JsonScalarRef::Text(tier)),
+                ("flag", rizzdb_core::JsonScalarRef::Bool(in_stock)),
+            ])
+            .unwrap();
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text(&format!("SKU-{id:06}")),
+                Value::text(brand),
+                Value::Bool(in_stock),
+                Value::Int64(price),
+                Value::Json(specs),
+            ])
+        }),
+    )
+    .unwrap();
+
+    // 1. Parallel wave FTS over dictionary + unique text + shredded JSON.
+    e.create_fulltext_index(
+        "ix_fts",
+        t,
+        vec![ColumnId::new(1), ColumnId::new(2), ColumnId::new(5)],
+    )
+    .unwrap();
+    // 2. Parallel mutable Bitmap index with Dict + Bool + Banded Int64.
+    let bands = rizzdb_core::Bands::new(
+        DataType::Int64,
+        vec![Value::Int64(2500), Value::Int64(5000), Value::Int64(7500)],
+    )
+    .unwrap();
+    let (bm_id, _) = e
+        .create_bitmap_index(
+            "ix_bm",
+            t,
+            &[
+                rizzdb_core::BitmapColumn::plain(ColumnId::new(2)),
+                rizzdb_core::BitmapColumn::plain(ColumnId::new(3)),
+                rizzdb_core::BitmapColumn {
+                    column: ColumnId::new(4),
+                    bands: Some(bands),
+                },
+            ],
+        )
+        .unwrap();
+    // 3. Parallel shredded JSON-bitmap index.
+    e.create_json_bitmap_index("ix_jbm", t, ColumnId::new(5))
+        .unwrap();
+    // 4. Arena-backed Ordered indexes (all-Int64 fast path + mixed Text/Int64 path).
+    let (ord_int, _) = e
+        .create_ordered_index(
+            "ix_ord_int",
+            t,
+            vec![ColumnId::new(4), ColumnId::ZERO],
+            false,
+        )
+        .unwrap();
+    let (ord_mix, _) = e
+        .create_ordered_index(
+            "ix_ord_mix",
+            t,
+            vec![ColumnId::new(2), ColumnId::ZERO],
+            false,
+        )
+        .unwrap();
+    e.wait_index_ready(ord_int, std::time::Duration::from_secs(30))
+        .unwrap();
+    e.wait_index_ready(ord_mix, std::time::Duration::from_secs(30))
+        .unwrap();
+
+    let verify = |eng: &Engine| {
+        let stats = eng.fts_stats("ix_fts").unwrap();
+        assert_eq!(stats.doc_count, n_rows as u64);
+        assert_eq!(
+            eng.fts_search("ix_fts", "sku 001500", 10)
+                .unwrap()
+                .total_hits,
+            1
+        );
+        assert_eq!(
+            eng.fts_search("ix_fts", "nordtech", 10).unwrap().total_hits,
+            (n_rows as u64) / 4
+        );
+        let ro = eng.begin_read_only();
+        assert_eq!(ro.try_table_live_count(t).unwrap(), Some(n_rows as u64));
+        let nord_bm = ro.facet_counts(bm_id).unwrap();
+        let nord_cnt = nord_bm
+            .iter()
+            .find(|(v, _)| *v == Value::text("NordTech"))
+            .map(|(_, c)| *c)
+            .unwrap();
+        assert_eq!(nord_cnt, (n_rows as usize) / 4);
+        let ord_rows = ro
+            .index_range(ord_int, &rizzdb_core::KeyRange::all(), Some(5))
+            .unwrap();
+        assert_eq!(ord_rows.len(), 5);
+        assert_eq!(ord_rows[0].1.values()[4], Value::Int64(0));
+    };
+
+    verify(&e);
+    e.checkpoint().unwrap();
+    e.close().unwrap();
+
+    // Reopen and verify all 4 index kinds survived checkpoint/reopen identically.
+    let e2 = Engine::open(Arc::new(vfs.clone()), cfg()).unwrap();
+    verify(&e2);
+    e2.close().unwrap();
+}

@@ -993,3 +993,69 @@ fn bulk_load_fallback_paths_poll_cancel_hook() {
         "cancelled Atomic and first-batch BestEffort loads must leave only seed row"
     );
 }
+
+#[test]
+fn bulk_key_sorter_streaming_ascending_and_midstream_demotion_with_duplicate_detection() {
+    let make_cfg = || EngineConfig {
+        row_storage: RowStorage::Column,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+
+    // 1. Strictly ascending keys across multiple key-buffer flushes (streaming fast path).
+    let vfs_asc = SimVfs::new(0xB101);
+    let e = Engine::create(shared(&vfs_asc), make_cfg()).unwrap();
+    let (t, _) = e.create_table(kv_table("asc_t")).unwrap();
+    e.bulk_load(t, (1..=3_000i64).map(|k| kv_row(k, k * 3)))
+        .unwrap();
+    e.close().unwrap();
+    let e = Engine::open(shared(&vfs_asc), make_cfg()).unwrap();
+    let ro = e.begin_read_only();
+    assert_eq!(ro.scan(t).unwrap().len(), 3_000);
+    for probe in [1i64, 512, 1_500, 2_999, 3_000] {
+        let row = ro
+            .get_by_pk(t, &[Value::Int64(probe)])
+            .unwrap()
+            .expect("ascending PK must resolve after reopen");
+        assert_eq!(row.1.values()[1], Value::Int64(probe * 3));
+    }
+    drop(ro);
+    e.close().unwrap();
+
+    // 2. Ascending prefix followed by out-of-order keys (mid-stream demotion to k-way merge).
+    let vfs_mix = SimVfs::new(0xB102);
+    let e = Engine::create(shared(&vfs_mix), make_cfg()).unwrap();
+    let (t, _) = e.create_table(kv_table("mix_t")).unwrap();
+    let keys: Vec<i64> = (100..2_100i64).chain(1..100i64).collect();
+    e.bulk_load(t, keys.iter().map(|&k| kv_row(k, k + 7)))
+        .unwrap();
+    e.close().unwrap();
+    let e = Engine::open(shared(&vfs_mix), make_cfg()).unwrap();
+    let ro = e.begin_read_only();
+    assert_eq!(ro.scan(t).unwrap().len(), 2_099);
+    for probe in [1i64, 99, 100, 1_500, 2_099] {
+        let row = ro
+            .get_by_pk(t, &[Value::Int64(probe)])
+            .unwrap()
+            .expect("demoted PK must resolve after reopen");
+        assert_eq!(row.1.values()[1], Value::Int64(probe + 7));
+    }
+    drop(ro);
+    e.close().unwrap();
+
+    // 3. Ascending prefix followed by a duplicate key from an earlier streamed run must fail with
+    //    `DuplicateKey` and leave zero committed rows.
+    let vfs_dup = SimVfs::new(0xB103);
+    let e = Engine::create(shared(&vfs_dup), make_cfg()).unwrap();
+    let (t, _) = e.create_table(kv_table("dup_t")).unwrap();
+    let dup_keys: Vec<i64> = (1..=2_000i64).chain(std::iter::once(42i64)).collect();
+    let err = e
+        .bulk_load(t, dup_keys.iter().map(|&k| kv_row(k, k)))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::DuplicateKey { .. }),
+        "expected DuplicateKey after streaming prefix demotion, got {err:?}"
+    );
+    assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 0);
+    e.close().unwrap();
+}

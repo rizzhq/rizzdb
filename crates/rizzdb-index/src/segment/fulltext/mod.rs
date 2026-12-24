@@ -36,7 +36,8 @@ pub mod format;
 pub use eval::{FtsSearchResult64, FtsSnapshot, FtsTopKResult64};
 pub use format::{
     FtsSegmentExpect, FtsSegmentMeta, FtsSegmentReader, flush_fts_delta_to_segment,
-    merge_fts_segments, write_fts_shards_to_segment,
+    merge_fts_segments, merge_fts_segments_with_sync, write_fts_bulk_to_segment,
+    write_fts_scattered_to_segment, write_fts_shards_to_segment,
 };
 
 /// Number of sorted terms packed into each front-coded dictionary block.
@@ -1178,19 +1179,50 @@ pub struct SortedFtsShard64 {
     pub terms: Vec<ShardTermEntry64>,
 }
 
+/// Packed 16-byte occurrence entry inside [`FtsBulkBuilder64`].
+///
+/// Bit 31 of `pos_title` stores `is_title`; bits `0..31` store the 0-based word position.
+#[derive(Clone, Copy)]
+pub(crate) struct BulkOcc64 {
+    term_id: u32,
+    pos_title: u32,
+    doc_id: u64,
+}
+
+const HASH_EMPTY: u32 = u32::MAX;
+pub(crate) const POS_MASK: u32 = 0x7FFF_FFFF;
+pub(crate) const TITLE_BIT: u32 = 1 << 31;
+
+#[inline]
+fn hash_term_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (h >> 32)
+}
+
 /// Compact 64-bit bulk FTS shard builder supporting arbitrary `u64` `RowId`s and dictionary-column
-/// term interning (same fast pipeline as `FtsBulkBuilder`, upgraded to 64-bit `doc_id`s).
+/// term interning using a contiguous byte-arena vocabulary and `O(M)` counting-scatter.
 pub struct FtsBulkBuilder64 {
     tok: TokenizeScratch,
-    intern: HashMap<String, u32>,
-    vocab: Vec<String>,
-    /// Flat per-document occurrence list: `(term_id, doc_id, pos, is_title)`.
-    occurrences: Vec<(u32, u64, u32, bool)>,
-    doc_lengths: Vec<(u64, u16)>,
+    /// Open-addressed linear-probing hash table indexing into `vocab_spans` (`HASH_EMPTY` = empty).
+    hash_table: Vec<u32>,
+    /// Contiguous UTF-8 bytes of all interned terms (zero per-term `String` allocations).
+    vocab_buf: Vec<u8>,
+    /// `(byte_offset, byte_len)` per interned `term_id`.
+    vocab_spans: Vec<(u32, u16)>,
+    /// Total occurrences recorded per interned `term_id` (drives `O(M)` counting-scatter).
+    term_occ_counts: Vec<u32>,
+    /// Flat per-document packed 16-byte occurrence list.
+    occurrences: Vec<BulkOcc64>,
+    pub(crate) doc_lengths: Vec<(u64, u16)>,
+    last_doc_id: Option<u64>,
+    docs_sorted: bool,
     cur_doc_terms: Vec<(u32, u32, bool)>,
     cur_title_slots: u32,
     cur_body_slots: u32,
-    vocab_bytes: usize,
 }
 
 impl Default for FtsBulkBuilder64 {
@@ -1204,14 +1236,17 @@ impl FtsBulkBuilder64 {
     pub fn new() -> Self {
         Self {
             tok: TokenizeScratch::default(),
-            intern: HashMap::new(),
-            vocab: Vec::new(),
+            hash_table: Vec::new(),
+            vocab_buf: Vec::new(),
+            vocab_spans: Vec::new(),
+            term_occ_counts: Vec::new(),
             occurrences: Vec::new(),
             doc_lengths: Vec::new(),
+            last_doc_id: None,
+            docs_sorted: true,
             cur_doc_terms: Vec::new(),
             cur_title_slots: 0,
             cur_body_slots: 0,
-            vocab_bytes: 0,
         }
     }
 
@@ -1223,21 +1258,71 @@ impl FtsBulkBuilder64 {
 
     /// Approximate heap memory currently consumed by this builder in bytes.
     pub fn estimated_bytes(&self) -> usize {
-        self.vocab_bytes
-            .saturating_add(self.intern.len().saturating_mul(48))
-            .saturating_add(self.occurrences.len().saturating_mul(24))
+        self.vocab_buf
+            .len()
+            .saturating_add(self.vocab_spans.len().saturating_mul(12))
+            .saturating_add(self.hash_table.len().saturating_mul(4))
+            .saturating_add(
+                self.occurrences
+                    .len()
+                    .saturating_mul(std::mem::size_of::<BulkOcc64>()),
+            )
             .saturating_add(self.doc_lengths.len().saturating_mul(12))
     }
 
-    fn intern_term(&mut self, tok: &str) -> u32 {
-        if let Some(&id) = self.intern.get(tok) {
-            return id;
+    #[inline]
+    pub(crate) fn term_bytes(&self, id: u32) -> &[u8] {
+        let (off, len) = self.vocab_spans[id as usize];
+        let start = off as usize;
+        &self.vocab_buf[start..start + len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn term_str(&self, id: u32) -> &str {
+        std::str::from_utf8(self.term_bytes(id)).expect("interned terms are valid UTF-8")
+    }
+
+    fn grow_hash_table(&mut self) {
+        let new_cap = (self.hash_table.len().saturating_mul(2)).max(1024);
+        let mask = new_cap - 1;
+        let mut new_table = vec![HASH_EMPTY; new_cap];
+        for (id, &(off, len)) in self.vocab_spans.iter().enumerate() {
+            let bytes = &self.vocab_buf[off as usize..off as usize + len as usize];
+            let mut slot = (hash_term_bytes(bytes) as usize) & mask;
+            while new_table[slot] != HASH_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            new_table[slot] = id as u32;
         }
-        let id = self.vocab.len() as u32;
-        self.vocab_bytes = self.vocab_bytes.saturating_add(tok.len() + 32);
-        self.vocab.push(tok.to_owned());
-        self.intern.insert(tok.to_owned(), id);
-        id
+        self.hash_table = new_table;
+    }
+
+    #[inline]
+    fn intern_term_bytes(&mut self, bytes: &[u8]) -> u32 {
+        if (self.vocab_spans.len() + 1).saturating_mul(10)
+            >= self.hash_table.len().saturating_mul(7)
+        {
+            self.grow_hash_table();
+        }
+        let mask = self.hash_table.len() - 1;
+        let mut slot = (hash_term_bytes(bytes) as usize) & mask;
+        loop {
+            let entry = self.hash_table[slot];
+            if entry == HASH_EMPTY {
+                let id = self.vocab_spans.len() as u32;
+                let off = self.vocab_buf.len() as u32;
+                let len = bytes.len() as u16;
+                self.vocab_buf.extend_from_slice(bytes);
+                self.vocab_spans.push((off, len));
+                self.term_occ_counts.push(0);
+                self.hash_table[slot] = id;
+                return id;
+            }
+            if self.term_bytes(entry) == bytes {
+                return entry;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     /// Tokenizes and interns `text` once into `out` as `(term_id, rel_pos)` pairs (for
@@ -1246,19 +1331,18 @@ impl FtsBulkBuilder64 {
         self.tok.clear();
         let slots = self.tok.tokenize_field(text, false, 0);
         let tok_count = self.tok.doc_tokens.len();
+        let mut stack_buf = [0u8; MAX_TOKEN_BYTES];
         for idx in 0..tok_count {
             let (_, s, e, pos, _) = self.tok.doc_tokens[idx];
             let s = s as usize;
             let e = e as usize;
-            if e - s > MAX_TOKEN_BYTES {
+            let len = e - s;
+            if len > MAX_TOKEN_BYTES {
                 continue;
             }
-            let tid = if let Some(&id) = self.intern.get(&self.tok.tok_buf[s..e]) {
-                id
-            } else {
-                let owned = self.tok.tok_buf[s..e].to_owned();
-                self.intern_term(&owned)
-            };
+            // Copy short token bytes onto stack to avoid borrowing `self.tok` across interning.
+            stack_buf[..len].copy_from_slice(&self.tok.tok_buf.as_bytes()[s..e]);
+            let tid = self.intern_term_bytes(&stack_buf[..len]);
             out.push((tid, pos));
         }
         slots
@@ -1318,25 +1402,29 @@ impl FtsBulkBuilder64 {
             self.cur_body_slots = self.cur_body_slots.saturating_add(slots);
         }
         let tok_count = self.tok.doc_tokens.len();
+        let mut stack_buf = [0u8; MAX_TOKEN_BYTES];
         for idx in 0..tok_count {
             let (_, s, e, pos, is_t) = self.tok.doc_tokens[idx];
             let s = s as usize;
             let e = e as usize;
-            if e - s > MAX_TOKEN_BYTES {
+            let len = e - s;
+            if len > MAX_TOKEN_BYTES {
                 continue;
             }
-            let tid = if let Some(&id) = self.intern.get(&self.tok.tok_buf[s..e]) {
-                id
-            } else {
-                let owned = self.tok.tok_buf[s..e].to_owned();
-                self.intern_term(&owned)
-            };
+            stack_buf[..len].copy_from_slice(&self.tok.tok_buf.as_bytes()[s..e]);
+            let tid = self.intern_term_bytes(&stack_buf[..len]);
             self.cur_doc_terms.push((tid, pos, is_t));
         }
     }
 
     /// Finishes the current document under 64-bit `doc_id`.
     pub fn finish_doc(&mut self, doc_id: u64) {
+        if let Some(prev) = self.last_doc_id
+            && doc_id <= prev
+        {
+            self.docs_sorted = false;
+        }
+        self.last_doc_id = Some(doc_id);
         let total_slots = self.cur_title_slots.saturating_add(self.cur_body_slots);
         let dl = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
         self.doc_lengths.push((doc_id, dl));
@@ -1353,7 +1441,14 @@ impl FtsBulkBuilder64 {
         self.cur_doc_terms
             .dedup_by(|later, earlier| later.0 == earlier.0 && later.1 == earlier.1);
         for &(tid, pos, is_t) in &self.cur_doc_terms {
-            self.occurrences.push((tid, doc_id, pos, is_t));
+            let pos_title = (pos & POS_MASK) | if is_t { TITLE_BIT } else { 0 };
+            self.occurrences.push(BulkOcc64 {
+                term_id: tid,
+                pos_title,
+                doc_id,
+            });
+            self.term_occ_counts[tid as usize] =
+                self.term_occ_counts[tid as usize].saturating_add(1);
         }
     }
 
@@ -1365,39 +1460,71 @@ impl FtsBulkBuilder64 {
         self.finish_doc(doc_id);
     }
 
+    /// Orders vocabulary lexicographically and performs an `O(M)` linear counting-scatter of all
+    /// occurrences into per-term slices `(doc_id, pos_title)`, avoiding an `O(M log M)` global
+    /// occurrence sort when documents arrived in ascending `doc_id` order.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scatter_by_lex_term(&mut self) -> (Vec<u32>, Vec<usize>, Vec<(u64, u32)>, bool) {
+        if !self.docs_sorted {
+            self.doc_lengths.sort_unstable_by_key(|&(d, _)| d);
+            self.doc_lengths.dedup_by(|a, b| a.0 == b.0);
+        }
+        let n_vocab = self.vocab_spans.len();
+        if n_vocab == 0 || self.occurrences.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new(), self.docs_sorted);
+        }
+
+        // Release hash table before allocating the scatter buffer to keep peak RAM low.
+        self.hash_table = Vec::new();
+
+        let mut order: Vec<u32> = (0..n_vocab as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.term_bytes(a).cmp(self.term_bytes(b)));
+
+        let mut rank_starts = Vec::with_capacity(n_vocab + 1);
+        let mut cursor_by_tid = vec![0usize; n_vocab];
+        let mut total = 0usize;
+        for &tid in &order {
+            rank_starts.push(total);
+            cursor_by_tid[tid as usize] = total;
+            total += self.term_occ_counts[tid as usize] as usize;
+        }
+        rank_starts.push(total);
+
+        let mut scattered = vec![(0u64, 0u32); total];
+        let occs = std::mem::take(&mut self.occurrences);
+        for occ in occs {
+            let dst = &mut cursor_by_tid[occ.term_id as usize];
+            scattered[*dst] = (occ.doc_id, occ.pos_title);
+            *dst += 1;
+        }
+        (order, rank_starts, scattered, self.docs_sorted)
+    }
+
     /// Finalizes this builder into a sorted [`SortedFtsShard64`].
     pub fn into_sorted_shard(mut self) -> SortedFtsShard64 {
-        self.doc_lengths.sort_unstable_by_key(|&(d, _)| d);
-        self.doc_lengths.dedup_by(|a, b| a.0 == b.0);
-
-        if self.vocab.is_empty() || self.occurrences.is_empty() {
+        let (order, rank_starts, mut scattered, docs_sorted) = self.scatter_by_lex_term();
+        if order.is_empty() {
             return SortedFtsShard64 {
                 doc_lengths: self.doc_lengths,
                 terms: Vec::new(),
             };
         }
 
-        // Map interned term_ids into lexicographic order.
-        let mut order: Vec<u32> = (0..self.vocab.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| self.vocab[a as usize].cmp(&self.vocab[b as usize]));
-        let mut rank = vec![0u32; self.vocab.len()];
-        for (r, &old_id) in order.iter().enumerate() {
-            rank[old_id as usize] = r as u32;
-        }
-        for occ in &mut self.occurrences {
-            occ.0 = rank[occ.0 as usize];
-        }
-        self.occurrences.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-
-        let mut terms = Vec::with_capacity(self.vocab.len());
-        let mut i = 0usize;
-        while i < self.occurrences.len() {
-            let r = self.occurrences[i].0;
-            let term = std::mem::take(&mut self.vocab[order[r as usize] as usize]);
+        let mut terms = Vec::with_capacity(order.len());
+        for (r, &tid) in order.iter().enumerate() {
+            let start = rank_starts[r];
+            let end = rank_starts[r + 1];
+            if start == end {
+                continue;
+            }
+            let slice = &mut scattered[start..end];
+            if !docs_sorted && slice.len() > 1 {
+                slice.sort_unstable_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| (a.1 & POS_MASK).cmp(&(b.1 & POS_MASK)))
+                });
+            }
+            let term = self.term_str(tid).to_owned();
             let mut all_bm = Candidates::new();
             let mut all_extra = Vec::new();
             let mut pos_doc_ids = Vec::new();
@@ -1406,18 +1533,16 @@ impl FtsBulkBuilder64 {
             let mut title_bm = Candidates::new();
             let mut title_extra = Vec::new();
 
-            while i < self.occurrences.len() && self.occurrences[i].0 == r {
-                let doc_id = self.occurrences[i].1;
+            let mut i = 0usize;
+            while i < slice.len() {
+                let doc_id = slice[i].0;
                 let mut tf_all: u32 = 0;
                 let mut tf_title: u32 = 0;
-                while i < self.occurrences.len()
-                    && self.occurrences[i].0 == r
-                    && self.occurrences[i].1 == doc_id
-                {
-                    let (_, _, pos, is_t) = self.occurrences[i];
-                    pos_vals.push(pos);
+                while i < slice.len() && slice[i].0 == doc_id {
+                    let pt = slice[i].1;
+                    pos_vals.push(pt & POS_MASK);
                     tf_all = tf_all.saturating_add(1);
-                    if is_t {
+                    if (pt & TITLE_BIT) != 0 {
                         tf_title = tf_title.saturating_add(1);
                     }
                     i += 1;
@@ -1457,6 +1582,43 @@ impl FtsBulkBuilder64 {
         SortedFtsShard64 {
             doc_lengths: self.doc_lengths,
             terms,
+        }
+    }
+}
+
+/// Pre-sorted and counting-scattered output of [`FtsBulkBuilder64`] ready to stream directly into
+/// a `.seg` file without constructing intermediate `ShardTermEntry64` allocations.
+pub struct ScatteredFtsShard64 {
+    pub(crate) vocab_buf: Vec<u8>,
+    pub(crate) vocab_spans: Vec<(u32, u16)>,
+    pub(crate) order: Vec<u32>,
+    pub(crate) rank_starts: Vec<usize>,
+    pub(crate) scattered: Vec<(u64, u32)>,
+    pub(crate) doc_lengths: Vec<(u64, u16)>,
+    pub(crate) docs_sorted: bool,
+}
+
+impl ScatteredFtsShard64 {
+    /// Whether this shard contains zero documents.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.doc_lengths.is_empty()
+    }
+}
+
+impl FtsBulkBuilder64 {
+    /// Orders vocabulary lexicographically and performs an `O(M)` linear counting-scatter of all
+    /// occurrences into a [`ScatteredFtsShard64`] (safe to run concurrently across worker threads).
+    pub fn into_scattered_shard(mut self) -> ScatteredFtsShard64 {
+        let (order, rank_starts, scattered, docs_sorted) = self.scatter_by_lex_term();
+        ScatteredFtsShard64 {
+            vocab_buf: self.vocab_buf,
+            vocab_spans: self.vocab_spans,
+            order,
+            rank_starts,
+            scattered,
+            doc_lengths: self.doc_lengths,
+            docs_sorted,
         }
     }
 }

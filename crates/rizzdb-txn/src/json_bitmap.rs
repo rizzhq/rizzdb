@@ -341,7 +341,7 @@ impl SegmentFamily for JsonBitmapFamily {
         table_def: &TableDef,
         reader: &dyn TableReader,
         lsm_storage: Option<&LsmStorage>,
-        _executor: Option<&dyn Executor>,
+        executor: Option<&dyn Executor>,
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
@@ -350,8 +350,10 @@ impl SegmentFamily for JsonBitmapFamily {
         let mut spill = TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, &column, at_ts);
 
         let used_shredded = build_json_from_shredded_runs(
+            def.id,
             column,
             lsm_storage,
+            executor,
             at_ts,
             spill_cap,
             ctx,
@@ -433,9 +435,12 @@ impl SegmentFamily for JsonBitmapFamily {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_json_from_shredded_runs(
+    index_id: IndexId,
     column: ColumnId,
     lsm_storage: Option<&LsmStorage>,
+    executor: Option<&dyn Executor>,
     at_ts: Timestamp,
     spill_cap: u64,
     ctx: &BuildContext<'_>,
@@ -449,84 +454,52 @@ fn build_json_from_shredded_runs(
     let Some(runs) = lsm.clean_column_runs_at(at_ts, &[slot]) else {
         return Ok(false);
     };
-    let mut doc_ids_u32: Vec<u32> = Vec::new();
-    let mut row_ids: Vec<u64> = Vec::new();
-    let mut non_null_ids: Vec<u64> = Vec::new();
-
+    let mut all_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
     for run in &runs {
-        let dir = run.groups()?;
-        for (g_idx, g) in dir.as_slice().iter().enumerate() {
-            ctx.check_closing()?;
-            ctx.maybe_spill_concurrent_deltas()?;
-            crate::lsm::clean_group_doc_ids(run, g_idx, g, &mut doc_ids_u32)?;
-            if doc_ids_u32.is_empty() {
-                continue;
+        for g_idx in 0..run.group_count() {
+            all_groups.push((Arc::clone(run), g_idx));
+        }
+    }
+    if all_groups.is_empty() {
+        return Ok(true);
+    }
+
+    let workers = executor.map_or(0, Executor::concurrent_workers);
+    let max_workers = if workers >= 1 {
+        (1 + workers).min(8)
+    } else {
+        1
+    };
+    let groups_per_wave = (max_workers * 8).max(8);
+
+    for wave in all_groups.chunks(groups_per_wave) {
+        ctx.check_closing()?;
+        ctx.maybe_spill_concurrent_deltas()?;
+        let num_shards = max_workers.min(wave.len()).max(1);
+        if num_shards == 1 {
+            build_json_groups_into_delta(wave, slot_u16, delta)?;
+            if delta.approx_bytes() >= spill_cap {
+                delta.min_ts = at_ts;
+                delta.max_ts = at_ts;
+                spill.spill_delta(delta)?;
             }
-            row_ids.clear();
-            row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
-            delta.add_live_rows_bulk(&row_ids);
-            let chunk = run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
-            let vc = chunk.slot();
-            if let Some((subcols, residual)) = vc.shredded_parts() {
-                let nn_ids: &[u64] = if vc.has_nulls() {
-                    non_null_ids.clear();
-                    for (i, &id) in row_ids.iter().enumerate() {
-                        if vc.is_valid(i) {
-                            non_null_ids.push(id);
-                        }
-                    }
-                    &non_null_ids
-                } else {
-                    &row_ids
-                };
-                for sc in subcols {
-                    let col =
-                        sc.chunk
-                            .decode_all_column()
-                            .map_err(|reason| Error::StorageCorrupted {
-                                file: run.name().to_owned(),
-                                offset: 0,
-                                reason,
-                            })?;
-                    delta.insert_shredded_column(sc.path, &col, nn_ids);
-                }
-                if let Some(res_vc) = residual {
-                    let res_col =
-                        res_vc
-                            .decode_all_column()
-                            .map_err(|reason| Error::StorageCorrupted {
-                                file: run.name().to_owned(),
-                                offset: 0,
-                                reason,
-                            })?;
-                    if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
-                        for ((j_val, &valid), &id) in
-                            v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
-                        {
-                            if valid {
-                                delta.insert_residual_json_bulk(id, j_val);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let col = vc
-                    .decode_all_column()
-                    .map_err(|reason| Error::StorageCorrupted {
-                        file: run.name().to_owned(),
-                        offset: 0,
-                        reason,
-                    })?;
-                if let rizzdb_core::ColumnVec::Json(v) = col.data() {
-                    for ((j_val, &valid), &id) in
-                        v.iter().zip(col.validity().iter()).zip(row_ids.iter())
-                    {
-                        if valid {
-                            delta.insert_residual_json_bulk(id, j_val);
-                        }
-                    }
-                }
-            }
+            continue;
+        }
+        let mut tasks = Vec::with_capacity(num_shards);
+        for s in 0..num_shards {
+            let start = (s * wave.len()) / num_shards;
+            let end = ((s + 1) * wave.len()) / num_shards;
+            let slice = wave[start..end].to_vec();
+            tasks.push(move || {
+                let mut local = JsonBitmapDelta::empty();
+                build_json_groups_into_delta(&slice, slot_u16, &mut local)?;
+                Ok(local)
+            });
+        }
+        let shards =
+            crate::executor::run_parallel(executor, crate::TaskName::Build(index_id), tasks)?;
+        for shard in shards {
+            delta.merge_from_bulk(shard);
             if delta.approx_bytes() >= spill_cap {
                 delta.min_ts = at_ts;
                 delta.max_ts = at_ts;
@@ -535,6 +508,91 @@ fn build_json_from_shredded_runs(
         }
     }
     Ok(true)
+}
+
+fn build_json_groups_into_delta(
+    groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
+    slot_u16: u16,
+    delta: &mut JsonBitmapDelta,
+) -> Result<()> {
+    let mut doc_ids_u32: Vec<u32> = Vec::new();
+    let mut row_ids: Vec<u64> = Vec::new();
+    let mut non_null_ids: Vec<u64> = Vec::new();
+
+    for (run, g_idx) in groups {
+        let dir = run.groups()?;
+        let g = &dir[*g_idx];
+        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
+        if doc_ids_u32.is_empty() {
+            continue;
+        }
+        row_ids.clear();
+        row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
+        delta.add_live_rows_bulk(&row_ids);
+        let chunk = run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
+        let vc = chunk.slot();
+        if let Some((subcols, residual)) = vc.shredded_parts() {
+            let nn_ids: &[u64] = if vc.has_nulls() {
+                non_null_ids.clear();
+                for (i, &id) in row_ids.iter().enumerate() {
+                    if vc.is_valid(i) {
+                        non_null_ids.push(id);
+                    }
+                }
+                &non_null_ids
+            } else {
+                &row_ids
+            };
+            for sc in subcols {
+                let col =
+                    sc.chunk
+                        .decode_all_column()
+                        .map_err(|reason| Error::StorageCorrupted {
+                            file: run.name().to_owned(),
+                            offset: 0,
+                            reason,
+                        })?;
+                delta.insert_shredded_column(sc.path, &col, nn_ids);
+            }
+            if let Some(res_vc) = residual {
+                let res_col =
+                    res_vc
+                        .decode_all_column()
+                        .map_err(|reason| Error::StorageCorrupted {
+                            file: run.name().to_owned(),
+                            offset: 0,
+                            reason,
+                        })?;
+                if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
+                    for ((j_val, &valid), &id) in
+                        v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
+                    {
+                        if valid {
+                            delta.insert_residual_json_bulk(id, j_val);
+                        }
+                    }
+                }
+            }
+        } else {
+            let col = vc
+                .decode_all_column()
+                .map_err(|reason| Error::StorageCorrupted {
+                    file: run.name().to_owned(),
+                    offset: 0,
+                    reason,
+                })?;
+            if let rizzdb_core::ColumnVec::Json(v) = col.data() {
+                for ((j_val, &valid), &id) in
+                    v.iter().zip(col.validity().iter()).zip(row_ids.iter())
+                {
+                    if valid {
+                        delta.insert_residual_json_bulk(id, j_val);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

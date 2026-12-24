@@ -34,9 +34,9 @@ impl LsmAuthority {
 
     /// Writes `entries` (ADR-0030 decision 3; sorted, distinct keys, each with its
     /// owner) of index `index` as runs of entries at `t0`: one temporary run (`split = false`,
-    /// a spill), or runs closed at `run_target_bytes` (the tree's last level). The files are
-    /// synced, and the directory too. Every file created is in `files` (retired by the caller
-    /// on an error, or once merged).
+    /// an unsynced spill never registered in the manifest), or final synced runs closed at
+    /// `run_target_bytes` (`split = true`, synced along with the directory). Every file created
+    /// is in `files` (retired by the caller on an error, or once merged).
     ///
     /// # Errors
     ///
@@ -77,9 +77,65 @@ impl LsmAuthority {
             }
         }
         if let Some(w) = writer {
-            out.push(w.finish()?);
+            out.push(if split {
+                w.finish()?
+            } else {
+                w.finish_unsynced()?
+            });
         }
-        if !out.is_empty() {
+        if split && !out.is_empty() {
+            self.env.vfs.sync_dir()?;
+        }
+        Ok(out)
+    }
+
+    /// Like [`Self::backfill_write`], reading sorted keys directly from a contiguous byte arena
+    /// `bytes` indexed by `(offset, len, owner)` entries with zero per-entry heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backfill_write_arena(
+        &self,
+        index: rizzdb_core::IndexId,
+        t0: Timestamp,
+        bytes: &[u8],
+        entries: &[(u32, u32, u64)],
+        split: bool,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<Vec<RunRef>> {
+        let tree = Tree::Index(index);
+        let schema = self.schema();
+        let options = self.tuning_options(Origin::Backfill, &BlockFormat::Entries);
+        let target = self.config.compaction().run_target_bytes.max(1);
+        let mut out = Vec::new();
+        let mut writer: Option<rizzdb_lsm::RunWriter> = None;
+        for &(off, len, owner) in entries {
+            let key = &bytes[off as usize..off as usize + len as usize];
+            if writer.is_none() {
+                let id = Self::allocate(manifest)?;
+                files.push(id);
+                writer = Some(rizzdb_lsm::RunWriter::new(
+                    &*self.env.vfs,
+                    id,
+                    tree,
+                    self.def.id,
+                    schema.slot_count(),
+                    options.clone(),
+                )?);
+            }
+            let w = writer.as_mut().expect("created above");
+            w.push(key, t0, Some(&owner.to_le_bytes()))?;
+            if split && w.bytes() >= target {
+                out.push(writer.take().expect("open").finish()?);
+            }
+        }
+        if let Some(w) = writer {
+            out.push(if split {
+                w.finish()?
+            } else {
+                w.finish_unsynced()?
+            });
+        }
+        if split && !out.is_empty() {
             self.env.vfs.sync_dir()?;
         }
         Ok(out)
