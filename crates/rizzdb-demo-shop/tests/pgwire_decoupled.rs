@@ -142,6 +142,45 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
         "cursor pagination must advance to page 2"
     );
 
+    // Sorting: `price` (ASC), `-price` (DESC), and `-rating` (DESC).
+    let by_price_asc = get_json(&format!("{base}/api/products?sort=price&limit=10"));
+    let prices_asc: Vec<i64> = by_price_asc["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["price_cents"].as_i64().unwrap())
+        .collect();
+    assert!(
+        prices_asc.windows(2).all(|w| w[0] <= w[1]),
+        "sort=price must be ascending, got: {prices_asc:?}"
+    );
+    let by_price_desc = get_json(&format!("{base}/api/products?sort=-price&limit=10"));
+    let prices_desc: Vec<i64> = by_price_desc["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["price_cents"].as_i64().unwrap())
+        .collect();
+    assert!(
+        prices_desc.windows(2).all(|w| w[0] >= w[1]),
+        "sort=-price must be descending, got: {prices_desc:?}"
+    );
+    assert!(
+        prices_desc[0] > prices_asc[0],
+        "highest price must exceed lowest price"
+    );
+    let by_rating_desc = get_json(&format!("{base}/api/products?sort=-rating&limit=10"));
+    let ratings_desc: Vec<i64> = by_rating_desc["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["rating_tenths"].as_i64().unwrap())
+        .collect();
+    assert!(
+        ratings_desc.windows(2).all(|w| w[0] >= w[1]),
+        "sort=-rating must be descending, got: {ratings_desc:?}"
+    );
+
     // 6. Verify typeahead FTS suggest matches `SuggestResponse`.
     let suggest = get_json(&format!("{base}/api/suggest?q=NordTech"));
     assert_eq!(suggest["query"], "NordTech");

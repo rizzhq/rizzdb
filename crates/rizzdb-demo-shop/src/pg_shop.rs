@@ -351,7 +351,7 @@ impl PgShopApp {
         let sql = format!(
             "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months \
              FROM products WHERE fts_match('{esc}'){cat_clause} \
-             ORDER BY rating_tenths DESC, id ASC LIMIT 6"
+             ORDER BY rating_tenths DESC, id DESC LIMIT 6"
         );
         let res = self.timed_query("/api/suggest", &sql, ctx)?;
         let items: Vec<serde_json::Value> = res.rows.iter().map(product_row_json).collect();
@@ -398,11 +398,13 @@ impl PgShopApp {
             .clamp(1, 100);
         let page = params
             .get("after")
+            .or_else(|| params.get("before"))
             .or_else(|| params.get("page"))
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)
             .max(1);
         let offset = (page - 1) * limit;
+        let stock_filter = params.get("stock").map(String::as_str).unwrap_or("");
 
         // Tagged predicates so disjunctive facets can cleanly drop their own filter.
         let mut tagged: Vec<(&'static str, String)> = Vec::new();
@@ -437,6 +439,11 @@ impl PgShopApp {
             Some(true) => tagged.push(("in_stock", "in_stock = TRUE".to_owned())),
             Some(false) => tagged.push(("in_stock", "in_stock = FALSE".to_owned())),
             None => {}
+        }
+        match stock_filter {
+            "low" => tagged.push(("stock", "stock > 0 AND stock <= 10".to_owned())),
+            "out" => tagged.push(("stock", "stock <= 0".to_owned())),
+            _ => {}
         }
         if let Some(r) = min_rating {
             tagged.push(("rating", format!("rating_tenths >= {r}")));
@@ -516,11 +523,13 @@ impl PgShopApp {
 
         let where_sql = build_where(None);
         let order_sql = match sort {
-            "price_asc" => "ORDER BY price_cents ASC, id ASC",
-            "price_desc" => "ORDER BY price_cents DESC, id ASC",
-            "rating" => "ORDER BY rating_tenths DESC, id ASC",
-            "newest" => "ORDER BY id DESC",
-            _ => "ORDER BY rating_tenths DESC, id ASC",
+            "price" | "price_asc" => "ORDER BY price_cents ASC, id ASC",
+            "-price" | "price_desc" => "ORDER BY price_cents DESC, id DESC",
+            "rating" => "ORDER BY rating_tenths ASC, id ASC",
+            "-rating" => "ORDER BY rating_tenths DESC, id DESC",
+            "id" => "ORDER BY id ASC",
+            "-id" | "newest" => "ORDER BY id DESC",
+            _ => "ORDER BY rating_tenths DESC, id DESC",
         };
 
         let list_sql = format!(
@@ -1003,9 +1012,14 @@ impl PgShopApp {
         }))
     }
 
-    fn get_product(&self, id: i64, ctx: &mut RequestTraceCtx) -> Result<serde_json::Value, String> {
+    fn get_product(
+        &self,
+        id: i64,
+        manage: bool,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
         let sql = format!(
-            "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months, specs \
+            "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months, specs, tags \
              FROM products WHERE id = {id}"
         );
         let res = self.timed_query("/api/products/:id", &sql, ctx)?;
@@ -1013,10 +1027,127 @@ impl PgShopApp {
             return Err("product not found".to_owned());
         };
         let cid = r.get_i64("category_id").unwrap_or(1);
+        let raw_specs = r.get_str("specs").unwrap_or("{}");
         let mut product = product_row_json(r);
-        let specs_list = decode_specs_json(cid, r.get_str("specs").unwrap_or("{}"));
         if let Some(obj) = product.as_object_mut() {
-            obj.insert("specs".to_owned(), json!(specs_list));
+            obj.insert("tags".to_owned(), json!(r.get_str("tags").unwrap_or("")));
+            if manage {
+                let specs_obj: serde_json::Value =
+                    serde_json::from_str(raw_specs).unwrap_or_else(|_| json!({}));
+                obj.insert("specs".to_owned(), specs_obj);
+            } else {
+                let specs_list = decode_specs_json(cid, raw_specs);
+                obj.insert("specs".to_owned(), json!(specs_list));
+            }
+        }
+
+        if manage {
+            let (units_all, revenue_all) = self
+                .timed_query(
+                    "/api/products/:id",
+                    &format!(
+                        "SELECT SUM(qty) AS u, SUM(line_total_cents) AS r FROM order_items WHERE product_id = {id}"
+                    ),
+                    ctx,
+                )
+                .ok()
+                .and_then(|s| {
+                    s.rows
+                        .first()
+                        .map(|row| (row.get_i64("u").unwrap_or(0), row.get_i64("r").unwrap_or(0)))
+                })
+                .unwrap_or((0, 0));
+
+            let movements = self
+                .timed_query(
+                    "/api/products/:id",
+                    &format!(
+                        "SELECT m.id, m.delta_qty, m.reason, m.ref_order_id, m.created_at_ms, w.code AS warehouse_code \
+                         FROM inventory_movements m LEFT JOIN warehouses w ON w.id = m.warehouse_id \
+                         WHERE m.product_id = {id} ORDER BY m.id DESC LIMIT 20"
+                    ),
+                    ctx,
+                )
+                .map(|m| {
+                    m.rows
+                        .iter()
+                        .map(|row| {
+                            json!({
+                                "id": row.get_i64("id").unwrap_or(0),
+                                "warehouse_code": row.get_str("warehouse_code").unwrap_or("PRG-1"),
+                                "delta_qty": row.get_i64("delta_qty").unwrap_or(0),
+                                "reason": row.get_str("reason").unwrap_or("seed"),
+                                "ref_order_id": row.get_i64("ref_order_id").unwrap_or(0),
+                                "created_at_ms": row.get_i64("created_at_ms").unwrap_or(0),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            let reviews = self
+                .timed_query(
+                    "/api/products/:id",
+                    &format!(
+                        "SELECT r.id, r.user_id, r.rating, r.title, r.body, r.verified_purchase, r.status, u.name AS user_name \
+                         FROM reviews r LEFT JOIN users u ON u.id = r.user_id \
+                         WHERE r.product_id = {id} ORDER BY r.id DESC LIMIT 20"
+                    ),
+                    ctx,
+                )
+                .map(|rv| {
+                    rv.rows
+                        .iter()
+                        .map(|row| {
+                            let verified = matches!(
+                                row.get_str("verified_purchase").unwrap_or(""),
+                                "t" | "true" | "TRUE" | "1"
+                            );
+                            json!({
+                                "id": row.get_i64("id").unwrap_or(0),
+                                "user_id": row.get_i64("user_id").unwrap_or(1),
+                                "user_name": row.get_str("user_name").unwrap_or("Customer"),
+                                "rating": row.get_i64("rating").unwrap_or(5),
+                                "title": row.get_str("title").unwrap_or(""),
+                                "body": row.get_str("body").unwrap_or(""),
+                                "verified_purchase": verified,
+                                "status": row.get_str("status").unwrap_or("published"),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            let warehouses: Vec<serde_json::Value> = crate::seed::WAREHOUSES
+                .iter()
+                .map(|(wid, code, name, city, _)| {
+                    json!({ "id": wid, "code": code, "name": name, "city": city })
+                })
+                .collect();
+            let colors: Vec<serde_json::Value> = COLORS
+                .iter()
+                .map(|c| json!({ "name": c.name, "hex": c.hex }))
+                .collect();
+
+            return Ok(json!({
+                "product": product,
+                "sales": {
+                    "units_7d": units_all,
+                    "revenue_7d_cents": revenue_all,
+                    "units_30d": units_all,
+                    "revenue_30d_cents": revenue_all,
+                    "units_all": units_all,
+                    "revenue_all_cents": revenue_all,
+                },
+                "movements": movements,
+                "reviews": reviews,
+                "warehouses": warehouses,
+                "colors": colors,
+                "brands": BRANDS,
+                "warranties": WARRANTIES,
+                "related": [],
+                "queries": ctx.query_json,
+            }));
         }
 
         let related = self
@@ -1025,7 +1156,7 @@ impl PgShopApp {
                 &format!(
                     "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months \
                      FROM products WHERE category_id = {cid} AND id != {id} \
-                     ORDER BY rating_tenths DESC, id ASC LIMIT 4"
+                     ORDER BY rating_tenths DESC, id DESC LIMIT 4"
                 ),
                 ctx,
             )
@@ -1534,19 +1665,42 @@ impl PgShopApp {
             ),
             ctx,
         )?;
+        let mut active_orders = 0i64;
+        let mut cancelled_orders = 0i64;
+        let mut total_spend_cents = 0i64;
+        let mut last_order_ms = 0i64;
         let orders: Vec<serde_json::Value> = orders_res
             .rows
             .iter()
             .map(|o| {
+                let st = o.get_str("status").unwrap_or("paid");
+                let tot = o.get_i64("total_cents").unwrap_or(0);
+                let ts = o.get_i64("created_at_ms").unwrap_or(0);
+                if st == "cancelled" {
+                    cancelled_orders += 1;
+                } else {
+                    active_orders += 1;
+                    total_spend_cents += tot;
+                }
+                if ts > last_order_ms {
+                    last_order_ms = ts;
+                }
                 json!({
                     "id": o.get_i64("id").unwrap_or(0),
-                    "status": o.get_str("status").unwrap_or("paid"),
-                    "total_cents": o.get_i64("total_cents").unwrap_or(0),
+                    "status": st,
+                    "total_cents": tot,
                     "week": o.get_i64("week").unwrap_or(1),
-                    "created_at_ms": o.get_i64("created_at_ms").unwrap_or(0),
+                    "created_at_ms": ts,
+                    "items": [],
                 })
             })
             .collect();
+        let total_orders = active_orders + cancelled_orders;
+        let aov_cents = if active_orders > 0 {
+            total_spend_cents / active_orders
+        } else {
+            0
+        };
         Ok(json!({
             "customer": {
                 "id": r.get_i64("id").unwrap_or(id),
@@ -1559,6 +1713,15 @@ impl PgShopApp {
                 "role": r.get_str("role").unwrap_or("customer"),
                 "status": r.get_str("status").unwrap_or("active"),
                 "loyalty_tier": r.get_str("loyalty_tier").unwrap_or("silver"),
+            },
+            "stats": {
+                "active_orders": active_orders,
+                "cancelled_orders": cancelled_orders,
+                "total_orders": total_orders,
+                "total_spend_cents": total_spend_cents,
+                "aov_cents": aov_cents,
+                "last_order_ms": last_order_ms,
+                "events_count": 0,
             },
             "orders": orders,
             "events": [],
@@ -1593,10 +1756,13 @@ impl PgShopApp {
                     .collect()
             })
             .collect();
+        let total_rows = rows.len();
         Ok(json!({
             "columns": *res.columns,
             "rows": rows,
-            "row_count": rows.len(),
+            "row_count": total_rows,
+            "total_rows": total_rows,
+            "truncated": false,
             "queries": ctx.query_json,
         }))
     }
@@ -1839,11 +2005,41 @@ impl PgShopApp {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(50)
             .clamp(1, 200);
+        let q = params
+            .get("q")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let status_filter = params
+            .get("status")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let min_ms = params
+            .get("min_ms")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
         let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         let traces: Vec<serde_json::Value> = guard
             .traces
             .iter()
             .rev()
+            .filter(|t| {
+                if !q.is_empty()
+                    && !t.route.to_ascii_lowercase().contains(&q)
+                    && !t.trace_id.to_ascii_lowercase().contains(&q)
+                {
+                    return false;
+                }
+                if status_filter == "error" && t.ok {
+                    return false;
+                }
+                if status_filter == "ok" && !t.ok {
+                    return false;
+                }
+                if min_ms > 0.0 && t.duration_ms < min_ms {
+                    return false;
+                }
+                true
+            })
             .take(limit)
             .map(|t| {
                 json!({
@@ -1860,7 +2056,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        json!({ "traces": traces, "total": traces.len() })
+        json!({ "traces": traces, "total": traces.len(), "has_more": false, "next_cursor": null })
     }
 
     fn otel_trace_detail(&self, trace_id: &str) -> Result<serde_json::Value, String> {
@@ -1922,11 +2118,31 @@ impl PgShopApp {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(50)
             .clamp(1, 200);
+        let q = params
+            .get("q")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let sev = params
+            .get("severity")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
         let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         let logs: Vec<serde_json::Value> = guard
             .logs
             .iter()
             .rev()
+            .filter(|l| {
+                if !q.is_empty()
+                    && !l.body.to_ascii_lowercase().contains(&q)
+                    && !l.trace_id.to_ascii_lowercase().contains(&q)
+                {
+                    return false;
+                }
+                if !sev.is_empty() && l.severity != sev {
+                    return false;
+                }
+                true
+            })
             .take(limit)
             .map(|l| {
                 json!({
@@ -1943,7 +2159,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        json!({ "logs": logs, "total": logs.len() })
+        json!({ "logs": logs, "total": logs.len(), "has_more": false, "next_cursor": null })
     }
 
     fn get_cart(
@@ -2004,6 +2220,184 @@ impl PgShopApp {
             )?;
         }
         self.get_cart(user_id, ctx)
+    }
+
+    fn patch_product(
+        &self,
+        id: i64,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let mut sets = Vec::new();
+        if let Some(price) = body.get("price_cents").and_then(|v| v.as_i64()) {
+            sets.push(format!("price_cents = {}", price.max(100)));
+        }
+        if let Some(stock) = body.get("stock").and_then(|v| v.as_i64()) {
+            let s = stock.max(0);
+            sets.push(format!("stock = {s}"));
+            sets.push(format!(
+                "in_stock = {}",
+                if s > 0 { "TRUE" } else { "FALSE" }
+            ));
+        } else if let Some(delta) = body.get("stock_delta").and_then(|v| v.as_i64())
+            && delta != 0
+        {
+            sets.push(format!("stock = stock + ({delta})"));
+            sets.push(format!("in_stock = (stock + ({delta}) > 0)"));
+        }
+        if let Some(brand) = body.get("brand").and_then(|v| v.as_str()) {
+            let b = brand.trim();
+            if !b.is_empty() {
+                sets.push(format!("brand = '{}'", sql_escape(b)));
+            }
+        }
+        if let Some(color) = body.get("color").and_then(|v| v.as_str()) {
+            let c = color.trim();
+            if !c.is_empty() {
+                sets.push(format!("color = '{}'", sql_escape(c)));
+            }
+        }
+        if let Some(w) = body.get("warranty_months").and_then(|v| v.as_i64()) {
+            sets.push(format!("warranty_months = {}", w.max(6)));
+        }
+        if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
+            let n = name.trim();
+            if !n.is_empty() {
+                sets.push(format!("name = '{}'", sql_escape(n)));
+            }
+        }
+        if sets.is_empty() {
+            return Err("no updatable fields provided".to_owned());
+        }
+        self.timed_query(
+            "/api/products/:id",
+            &format!("UPDATE products SET {} WHERE id = {id}", sets.join(", ")),
+            ctx,
+        )?;
+        self.get_product(id, true, ctx)
+    }
+
+    fn patch_customer(
+        &self,
+        id: i64,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let mut sets = Vec::new();
+        if let Some(role) = body.get("role").and_then(|v| v.as_str()) {
+            sets.push(format!("role = '{}'", sql_escape(role.trim())));
+        }
+        if let Some(status) = body.get("status").and_then(|v| v.as_str()) {
+            sets.push(format!("status = '{}'", sql_escape(status.trim())));
+        }
+        if let Some(tier) = body.get("loyalty_tier").and_then(|v| v.as_str()) {
+            sets.push(format!("loyalty_tier = '{}'", sql_escape(tier.trim())));
+        }
+        if sets.is_empty() {
+            return Err("no updatable fields provided".to_owned());
+        }
+        self.timed_query(
+            "/api/customers/:id",
+            &format!(
+                "UPDATE user_profiles SET {} WHERE user_id = {id}",
+                sets.join(", ")
+            ),
+            ctx,
+        )?;
+        self.get_customer(id, ctx)
+    }
+
+    fn transition_order(
+        &self,
+        id: i64,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let to_status = body
+            .get("to_status")
+            .or_else(|| body.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if to_status.is_empty() {
+            return Err("missing to_status".to_owned());
+        }
+        self.timed_query(
+            "/api/orders/:id/transition",
+            &format!(
+                "UPDATE orders SET status = '{}' WHERE id = {id}",
+                sql_escape(to_status)
+            ),
+            ctx,
+        )?;
+        Ok(json!({ "order_id": id, "status": to_status, "queries": ctx.query_json }))
+    }
+
+    fn cancel_order(
+        &self,
+        id: i64,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let mut conn = self.pool.get()?;
+        conn.query("BEGIN")?;
+        let items_res = match conn.query(&format!(
+            "SELECT product_id, qty FROM order_items WHERE order_id = {id}"
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(e);
+            }
+        };
+        let mut restored = 0i64;
+        for row in &items_res.rows {
+            let pid = row.get_i64("product_id").unwrap_or(0);
+            let qty = row.get_i64("qty").unwrap_or(0);
+            if pid > 0 && qty > 0 {
+                if let Err(e) = conn.query(&format!(
+                    "UPDATE products SET stock = stock + {qty}, in_stock = TRUE WHERE id = {pid}"
+                )) {
+                    let _ = conn.query("ROLLBACK");
+                    return Err(e);
+                }
+                restored += qty;
+            }
+        }
+        if let Err(e) = conn.query(&format!(
+            "UPDATE orders SET status = 'cancelled' WHERE id = {id}"
+        )) {
+            let _ = conn.query("ROLLBACK");
+            return Err(e);
+        }
+        conn.query("COMMIT")?;
+        Ok(json!({
+            "order_id": id,
+            "status": "cancelled",
+            "stock_restored_units": restored,
+            "queries": ctx.query_json,
+        }))
+    }
+
+    fn moderate_review(
+        &self,
+        id: i64,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let status = body
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("published")
+            .trim();
+        self.timed_query(
+            "/api/reviews/:id/moderate",
+            &format!(
+                "UPDATE reviews SET status = '{}' WHERE id = {id}",
+                sql_escape(status)
+            ),
+            ctx,
+        )?;
+        Ok(json!({ "id": id, "status": status, "queries": ctx.query_json }))
     }
 }
 
@@ -2183,14 +2577,42 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             };
             ("/api/products/:id/reviews", resp)
         }
+        ("PATCH", p) if p.starts_with("/api/products/") => {
+            let id_str = p
+                .trim_start_matches("/api/products/")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let resp = match (
+                id_str.parse::<i64>(),
+                serde_json::from_slice::<serde_json::Value>(&req.body),
+            ) {
+                (Ok(id), Ok(v)) => json_res(app.patch_product(id, &v, &mut ctx)),
+                (Err(_), _) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid product id" }).to_string(),
+                ),
+                (_, Err(e)) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+            ("/api/products/:id", resp)
+        }
         ("GET", p) if p.starts_with("/api/products/") => {
             let id_str = p
                 .trim_start_matches("/api/products/")
                 .split('/')
                 .next()
                 .unwrap_or("");
+            let manage = parse_query_params(query_str)
+                .get("view")
+                .map(String::as_str)
+                == Some("manage");
             let resp = match id_str.parse::<i64>() {
-                Ok(id) => json_res(app.get_product(id, &mut ctx)),
+                Ok(id) => json_res(app.get_product(id, manage, &mut ctx)),
                 Err(_) => HttpResponse::json(
                     400,
                     "Bad Request",
@@ -2234,6 +2656,42 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             };
             ("/api/checkout", resp)
         }
+        ("POST", p) if p.starts_with("/api/orders/") && p.ends_with("/transition") => {
+            let id_str = p
+                .trim_start_matches("/api/orders/")
+                .trim_end_matches("/transition");
+            let resp = match (
+                id_str.parse::<i64>(),
+                serde_json::from_slice::<serde_json::Value>(&req.body),
+            ) {
+                (Ok(id), Ok(v)) => json_res(app.transition_order(id, &v, &mut ctx)),
+                (Err(_), _) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid order id" }).to_string(),
+                ),
+                (_, Err(e)) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+            ("/api/orders/:id/transition", resp)
+        }
+        ("POST", p) if p.starts_with("/api/orders/") && p.ends_with("/cancel") => {
+            let id_str = p
+                .trim_start_matches("/api/orders/")
+                .trim_end_matches("/cancel");
+            let resp = match id_str.parse::<i64>() {
+                Ok(id) => json_res(app.cancel_order(id, &mut ctx)),
+                Err(_) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid order id" }).to_string(),
+                ),
+            };
+            ("/api/orders/:id/cancel", resp)
+        }
         ("GET", p) if p.starts_with("/api/orders/") => {
             let id_str = p
                 .trim_start_matches("/api/orders/")
@@ -2254,6 +2712,30 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             "/api/orders",
             json_res(app.list_orders(query_str, &mut ctx)),
         ),
+        ("PATCH", p) if p.starts_with("/api/customers/") => {
+            let id_str = p
+                .trim_start_matches("/api/customers/")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let resp = match (
+                id_str.parse::<i64>(),
+                serde_json::from_slice::<serde_json::Value>(&req.body),
+            ) {
+                (Ok(id), Ok(v)) => json_res(app.patch_customer(id, &v, &mut ctx)),
+                (Err(_), _) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid customer id" }).to_string(),
+                ),
+                (_, Err(e)) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+            ("/api/customers/:id", resp)
+        }
         ("GET", p) if p.starts_with("/api/customers/") => {
             let id_str = p
                 .trim_start_matches("/api/customers/")
@@ -2274,6 +2756,28 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             "/api/customers",
             json_res(app.list_customers(query_str, &mut ctx)),
         ),
+        ("POST", p) if p.starts_with("/api/reviews/") && p.ends_with("/moderate") => {
+            let id_str = p
+                .trim_start_matches("/api/reviews/")
+                .trim_end_matches("/moderate");
+            let resp = match (
+                id_str.parse::<i64>(),
+                serde_json::from_slice::<serde_json::Value>(&req.body),
+            ) {
+                (Ok(id), Ok(v)) => json_res(app.moderate_review(id, &v, &mut ctx)),
+                (Err(_), _) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid review id" }).to_string(),
+                ),
+                (_, Err(e)) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+            ("/api/reviews/:id/moderate", resp)
+        }
         ("GET", "/api/session/customer") => {
             let qs = parse_query_params(query_str);
             let uid = qs.get("user_id").and_then(|s| s.parse::<i64>().ok());
@@ -2422,7 +2926,13 @@ fn serve_asset(assets_dir: &Path, name: &str, content_type: &'static str) -> Htt
 }
 
 fn serve_otel_asset(assets_dir: &Path, name: &str, content_type: &'static str) -> HttpResponse {
-    let candidates = [assets_dir.join("otel").join(name), assets_dir.join(name)];
+    let mut candidates = vec![assets_dir.join("otel").join(name)];
+    if let Some(parent) = assets_dir.parent() {
+        candidates.push(parent.join("otel").join(name));
+    }
+    if assets_dir.file_name().is_some_and(|n| n == "otel") {
+        candidates.push(assets_dir.join(name));
+    }
     for path in &candidates {
         if let Ok(bytes) = std::fs::read(path) {
             return HttpResponse::new(200, "OK", content_type, bytes);
