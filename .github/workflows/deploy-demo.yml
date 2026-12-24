@@ -1,35 +1,26 @@
 name: Deploy demo
 run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})"
 
-# Continuous deployment of the Demo E-shop (crates/rizzdb-demo-shop) to Cloud Run
-# (docs/deploy-demo-shop.md). It runs after every successful `CI` run started by a push to
-# `main` (so only code changes deploy, and only once the fast checks are green), or by hand:
-#   gh workflow run deploy-demo.yml
-#   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches -f ref=main
-# It builds the pre-seeded image, smoke-tests it on the runner, pushes it to Artifact Registry
-# and deploys it. GCP access is Workload Identity Federation (pool `github`, provider
-# `rizzdb-demo`), whose condition admits only this workflow on `main` of this repository,
-# started by `workflow_run` or `workflow_dispatch`; it impersonates `rizzdb-demo-deploy`, which
-# may push to the `rizzdb-demo` repository and deploy Cloud Run services, nothing else.
+# Continuous deployment of the stateless decoupled Demo E-shop (`rizzdb-demo-shop-pgwire`) to Cloud
+# Run in `us-east1` (backing `https://demo.rizzdb.com`, talking over Direct VPC Egress + `pgwire`
+# TLS/SCRAM to the standalone `rizzdb-demo-db` GCE VM).
 #
-# Started by hand with `measure`, it deploys nothing: it measures the deployed service by
-# MS-0006's protocol (scripts/demo-measure.py, a fresh instance per start as a new revision)
-# and uploads the readings as the artifact `demo-measure-<run id>`:
-#   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches \
-#     -f ref=main -F 'inputs[measure]=true' [-f 'inputs[only]=E3,E4']
-# Legacy embedded europe-west1 deploy workflow (kept manual-only via workflow_dispatch now that
-# demo.rizzdb.com runs decoupled on us-east1 rizzdb-demo-shop-pgwire + rizzdb-demo-db GCE VM).
+# Runs automatically after every successful `CI` run on `main`, or manually via:
+#   gh workflow run deploy-demo.yml
+#
+# GCP access uses Workload Identity Federation (pool `github`, provider `rizzdb-demo`), which
+# admits this workflow on `main` for `workflow_run` or `workflow_dispatch` and impersonates
+# `rizzdb-demo-deploy` (Artifact Registry push + Cloud Run update).
+#
+# Deployment uses `gcloud run services update --image=...` so Direct VPC Egress, `DATABASE_URL`,
+# and `RIZZDB_METRICS_URL` configured on the service are preserved without storing DB credentials
+# in GitHub Actions.
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      measure:
-        description: "Measure the deployed service (MS-0006's protocol) instead of deploying"
-        type: boolean
-        default: false
-      only:
-        description: "measure: the criteria (e.g. E3,E4); empty = E1-E5"
-        required: false
-        default: ""
 
 # Deploys run one at a time, in order; a queued one replaces an older queued one.
 concurrency:
@@ -43,26 +34,25 @@ permissions:
 
 env:
   GCP_PROJECT: jsedlacek-nexdb-bench
-  GCP_REGION: europe-west1
-  SERVICE: rizzdb-demo-shop
-  IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop
-  RUN_SA: rizzdb-demo-run@jsedlacek-nexdb-bench.iam.gserviceaccount.com
+  GCP_REGION: us-east1
+  AR_REGION: europe-west1
+  SERVICE: rizzdb-demo-shop-pgwire
+  IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop-pgwire
 
 jobs:
   deploy:
     if: >-
-      (github.event_name == 'workflow_dispatch' && !inputs.measure) ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
       name: demo
-      url: ${{ steps.deploy.outputs.url }}
+      url: https://demo.rizzdb.com
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The commit CI checked (workflow_run), else the head of main.
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Skip if superseded by a newer CI push run
@@ -104,8 +94,6 @@ jobs:
           PY
           rm -f ci_runs.json
 
-      # The binaries are built here, not in the image: the runner's build cache keeps the
-      # dependencies and the workspace crates that did not change since the cached build.
       - name: Install toolchain from rust-toolchain.toml
         if: steps.latest.outputs.skip != 'true'
         run: rustup show active-toolchain || rustup toolchain install
@@ -114,7 +102,6 @@ jobs:
         if: steps.latest.outputs.skip != 'true'
         with:
           cache-workspace-crates: true
-          # The stamp of the cached build (below), saved with `target/` in the same entry.
           cache-directories: ~/.rizzdb-deploy
 
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
@@ -122,11 +109,13 @@ jobs:
         with:
           tool: mold
 
-      # Cargo takes a workspace crate's cached build as fresh only if its sources are older than
-      # it, and a checkout makes every file new. The cache holds the commit it was built from
-      # (`~/.rizzdb-deploy/built-from`, saved with `target/`): the files unchanged since
-      # that commit get an old time, the changed ones keep the checkout's. Without the stamp, or
-      # without that commit, nothing is touched and every workspace crate is rebuilt.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
       - name: Date the sources unchanged since the cached build
         if: steps.latest.outputs.skip != 'true'
         run: |
@@ -137,13 +126,14 @@ jobs:
           import sys
 
 
-          def build_all(why):  # not an error: the build step then compiles every crate
+          def build_all(why):
               print(f"{why}: building every workspace crate")
               sys.exit(0)
 
 
           def git(*args):
               return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+
 
           stamp = pathlib.Path.home() / ".rizzdb-deploy/built-from"
           if not stamp.is_file():
@@ -155,7 +145,7 @@ jobs:
           if diff.returncode != 0:
               build_all(f"cannot diff against {built}")
           changed = set(diff.stdout.split("\n"))
-          old = 946684800  # 2000-01-01: older than any cached build
+          old = 946684800
           tracked = git("ls-files", "-z").stdout.split("\0")
           kept = [f for f in tracked if f and f not in changed and os.path.isfile(f)]
           for f in kept:
@@ -166,59 +156,49 @@ jobs:
           )
           PY
 
-      - name: Build the binaries
+      - name: Build demo-shop binary and frontend bundles
         if: steps.latest.outputs.skip != 'true'
         env:
-          # Stripped binaries (~2.8 MB smaller); both disable `rizzdb`'s default `tls` feature
-          # (ADR-0050) and share one unified build.
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
-          cargo build --release --locked \
-            -p rizzdb-demo-shop --bin rizzdb-demo-shop \
-            -p rizzdb-bench --bin rizzdb-sqlbench
-          mkdir -p target/demo-bin
-          cp target/release/rizzdb-demo-shop target/release/rizzdb-sqlbench target/demo-bin/
+          cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop
+          (cd web && npm ci && npm run build)
+          rm -rf target/pgwire-image
+          mkdir -p target/pgwire-image
+          cp target/release/rizzdb-demo-shop target/pgwire-image/rizzdb-demo-shop
+          cp -r web/dist target/pgwire-image/assets
+          cat >target/pgwire-image/Dockerfile <<'EOF'
+          FROM mirror.gcr.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+          RUN groupadd --system --gid 10001 rizzdb \
+              && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin rizzdb
+          COPY rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
+          COPY assets /usr/share/rizzdb/assets
+          ENV PORT=8080 \
+              RIZZDB_ASSETS_DIR=/usr/share/rizzdb/assets \
+              MALLOC_ARENA_MAX=2 \
+              MALLOC_MMAP_THRESHOLD_=131072 \
+              MALLOC_TRIM_THRESHOLD_=1048576
+          EXPOSE 8080
+          USER 10001:10001
+          ENTRYPOINT ["/usr/local/bin/rizzdb-demo-shop"]
+          EOF
           mkdir -p ~/.rizzdb-deploy
           git rev-parse HEAD >~/.rizzdb-deploy/built-from
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.latest.outputs.skip != 'true'
         with:
-          # Google's Docker Hub mirror: anonymous Docker Hub pulls have failed with `authentication required`.
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
-      - name: Build the image
+      - name: Build the stateless pgwire image
         if: steps.latest.outputs.skip != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: .
-          file: crates/rizzdb-demo-shop/Dockerfile
-          # The binaries built above (the Dockerfile's default compiles them in the image).
-          build-args: BINS=prebuilt
-          build-contexts: prebuilt-bins=target/demo-bin
+          context: target/pgwire-image
+          file: target/pgwire-image/Dockerfile
           load: true
           tags: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Smoke-test the image
-        if: steps.latest.outputs.skip != 'true'
-        env:
-          TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
-        run: |
-          docker run -d --name demo -p 8080:8080 "$TAG"
-          for _ in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8080/api/health -o health.json && break
-            sleep 1
-          done
-          docker logs demo
-          python3 -c 'import json; h = json.load(open("health.json")); assert h["ok"] and h["stats"]["orders"] > 0, h'
-          for path in / /styles.css /app.js /monitoring /otel.css /otel.js; do
-            body=$(curl -fsS "http://127.0.0.1:8080${path}")
-            test -n "$body" || { echo "empty response for ${path}"; exit 1; }
-          done
-          docker rm -f demo
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         if: steps.latest.outputs.skip != 'true'
@@ -235,82 +215,33 @@ jobs:
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
         run: |
-          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+          gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
           docker push "$TAG"
 
-      - name: Deploy to Cloud Run
+      - name: Update Cloud Run service
         id: deploy
         if: steps.latest.outputs.skip != 'true'
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
-        # Instance-based billing (--no-cpu-throttling): the OTLP exporter sends spans in the
-        # background, after the response, which needs the CPU between requests
-        # (docs/deploy-demo-shop.md, "Observability").
-        # 512 MiB: running read queries share a 128 MiB query memory pool (past it a query
-        # answers 503), joins under aggregates stream, and malloc is tuned in the image:
-        # 26 concurrent heavy queries peak at ~470 MiB on 1M products.
-        # gen2: faster cold database open on the pre-seeded image than gen1.
-        # Scale to zero, and a single instance: the embedded database is opened read-write by
-        # one process. Public access (allUsers invoker) is granted once by hand, not here.
         run: |
-          gcloud run deploy "$SERVICE" \
+          gcloud run services update "$SERVICE" \
             --project="$GCP_PROJECT" --region="$GCP_REGION" \
             --image="$TAG" \
-            --service-account="$RUN_SA" \
-            --port=8080 --cpu=1 --memory=512Mi \
-            --min-instances=0 --max-instances=1 --concurrency=80 \
-            --no-cpu-throttling \
-            --execution-environment=gen2 \
-            --set-env-vars="OTEL_SERVICE_NAME=${SERVICE},OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com,GCP_PROJECT=${GCP_PROJECT}" \
-            --labels=app=rizzdb-demo-shop,commit="${TAG##*:}" \
+            --update-labels=app=rizzdb-demo-shop-pgwire,commit="${TAG##*:}" \
             --quiet
           url=$(gcloud run services describe "$SERVICE" --project="$GCP_PROJECT" \
             --region="$GCP_REGION" --format='value(status.url)')
           echo "url=$url" >>"$GITHUB_OUTPUT"
-          echo "Deployed ${TAG##*:} to $url" >>"$GITHUB_STEP_SUMMARY"
+          echo "Deployed ${TAG##*:} to $url (https://demo.rizzdb.com)" >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Check the live service
+      - name: Check live service
         if: steps.latest.outputs.skip != 'true'
         env:
           URL: ${{ steps.deploy.outputs.url }}
         run: |
           for _ in $(seq 1 10); do
-            curl -fsS "$URL/api/health" && exit 0
+            curl -fsS "$URL/readyz" && curl -fsS "$URL/api/health" && exit 0
             sleep 3
           done
-          echo "::error::$URL/api/health did not answer 200"
+          echo "::error::$URL/readyz or /api/health did not answer 200"
           exit 1
-
-  measure:
-    if: github.event_name == 'workflow_dispatch' && inputs.measure
-    runs-on: ubuntu-latest
-    # 20 requests x 3 fresh starts (E2) at about a minute each, then E3-E5.
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          project_id: ${{ env.GCP_PROJECT }}
-          workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-demo
-          service_account: rizzdb-demo-deploy@jsedlacek-nexdb-bench.iam.gserviceaccount.com
-
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
-
-      - name: Measure
-        env:
-          ONLY: ${{ inputs.only }}
-        run: |
-          python3 scripts/demo-measure.py run --target cloudrun \
-            --service "$SERVICE" --region "$GCP_REGION" --project "$GCP_PROJECT" \
-            --only "${ONLY:-E1,E2,E3,E4,E5}" --label "deployed ${GITHUB_SHA:0:7}" \
-            --out demo-measure.json --report demo-measure.md
-          cat demo-measure.md >>"$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: demo-measure-${{ github.run_id }}
-          path: |
-            demo-measure.json
-            demo-measure.md

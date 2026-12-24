@@ -23,7 +23,12 @@ Upcoming milestones in priority order (high-level scope; refined at activation �
 milestones activate while core subsystems in [readiness-rubric.md](readiness-rubric.md) remain
 below v1 readiness, excluding `experimental/`):
 
-1. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
+1. **[MS-0046 — Demo-driven engine performance: real workloads to synthetic benchmarks](milestones/0046-demo-driven-engine-performance-real-workloads-to.md):**
+   Profile real slow queries from the 1M+ e-shop workload (`EXPLAIN ANALYZE` + reference DB
+   baselines vs. PostgreSQL/DuckDB), distill bottlenecks into deterministic synthetic benchmarks in
+   `rizzdb-bench`, and ship general-purpose engine optimizations (including bounded Top-N heap +
+   spill headroom `ISS-8kbr` and parallel bulk-load/index build toward 10M products `ISS-xsxs`).
+2. **[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
    multi-way join reordering, SIMD `LIKE`, zero-copy high-cardinality text `GROUP BY`, flat join
    hash tables, PK `LIMIT` early-stop, and idle regrouping of insert-only runs.
