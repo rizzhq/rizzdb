@@ -51,6 +51,7 @@ class CheckCloseoutTests(unittest.TestCase):
             [
                 "fmt",
                 "records check",
+                "check-closeout tests",
                 "xtask check-disallowed",
                 "xtask count-lines",
                 "xtask health --check-coverage",

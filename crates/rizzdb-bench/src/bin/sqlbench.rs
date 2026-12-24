@@ -250,9 +250,19 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
     // The phases after the rows, each to its end: where a load's time goes.
     let mut phases = Vec::new();
     let mut phase = |name: &str, t: Instant| phases.push(json!([name, t.elapsed().as_secs_f64()]));
+    let mut after_statements = Vec::new();
     let t = Instant::now();
     for s in statements(after) {
+        let ts = Instant::now();
         db.execute(s).map_err(|e| format!("{s}: {e}"))?;
+        let label = s
+            .split('(')
+            .next()
+            .unwrap_or(s)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        after_statements.push(json!([label, ts.elapsed().as_secs_f64()]));
     }
     phase("after", t);
     for name in &names {
@@ -277,6 +287,7 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
         "rows": rows,
         "load_s": loaded.as_secs_f64(),
         "phases_s": phases,
+        "after_statements_s": after_statements,
         "total_s": t0.elapsed().as_secs_f64(),
         "peak_rss_kb": peak_rss_kb(),
     }))
@@ -733,5 +744,32 @@ mod tests {
             ms(Duration::from_millis(12) + Duration::from_nanos(345_678)),
             12.345678
         );
+    }
+
+    #[test]
+    fn load_reports_after_statements_s() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tsv = dir.path().join("items.tsv");
+        std::fs::write(&tsv, "1\ta\n2\tb\n").expect("write tsv");
+        let db =
+            Database::create_with(dir.path().join("db"), DatabaseConfig::embedded()).expect("db");
+        let schema = "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL);";
+        let after = "CREATE INDEX idx_items_label ON items (label);\nCREATE INDEX idx_items_bm ON items USING BITMAP (label);";
+        let table = format!("items:it:{}", tsv.display());
+        let report = load(&db, schema, after, &[table]).expect("load");
+        let stmts = report["after_statements_s"]
+            .as_array()
+            .expect("after_statements_s array");
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(
+            stmts[0][0].as_str(),
+            Some("CREATE INDEX idx_items_label ON items")
+        );
+        assert_eq!(
+            stmts[1][0].as_str(),
+            Some("CREATE INDEX idx_items_bm ON items USING BITMAP")
+        );
+        assert!(stmts[0][1].as_f64().is_some_and(|v| v >= 0.0));
+        assert!(stmts[1][1].as_f64().is_some_and(|v| v >= 0.0));
     }
 }

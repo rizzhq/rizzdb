@@ -87,6 +87,7 @@ jobs:
       # Release type-check catches `#[cfg(debug_assertions)]` drift before downstream `Deploy demo`.
       - run: cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop
       - run: scripts/records.py check
+      - run: python3 scripts/tests/check_closeout_test.py
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Explicit `--test` targets match
       # the binaries executed by `[profile.ci]` so skipped `diff`/`slow`/`column_scan` binaries
