@@ -477,70 +477,80 @@ fn main() {
         }
     };
 
+    #[cfg(unix)]
+    let (sig_rx, sigint_flag) = {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use signal_hook::consts::signal::{SIGINT, SIGTERM};
+
+        let (rx, tx_term) = match UnixStream::pair() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("failed to create shutdown signal pipe: {e}");
+                let _ = handle.shutdown_fast();
+                process::exit(1);
+            }
+        };
+        let tx_int = match tx_term.try_clone() {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("failed to clone shutdown signal pipe: {e}");
+                let _ = handle.shutdown_fast();
+                process::exit(1);
+            }
+        };
+        let int_flag = Arc::new(AtomicBool::new(false));
+        if let Err(e) = signal_hook::flag::register(SIGINT, Arc::clone(&int_flag)) {
+            eprintln!("failed to register SIGINT flag: {e}");
+            let _ = handle.shutdown_fast();
+            process::exit(1);
+        }
+        if let Err(e) = signal_hook::low_level::pipe::register(SIGTERM, tx_term) {
+            eprintln!("failed to register SIGTERM handler: {e}");
+            let _ = handle.shutdown_fast();
+            process::exit(1);
+        }
+        if let Err(e) = signal_hook::low_level::pipe::register(SIGINT, tx_int) {
+            eprintln!("failed to register SIGINT handler: {e}");
+            let _ = handle.shutdown_fast();
+            process::exit(1);
+        }
+        (rx, int_flag)
+    };
+
     println!("rizzdb-server listening on {}", handle.local_addr());
     if let Some(maddr) = handle.metrics_addr() {
         println!("rizzdb-server metrics on http://{maddr}/metrics");
     }
+    #[cfg(unix)]
+    wait_for_shutdown_signal(handle, sig_rx, sigint_flag);
+    #[cfg(not(unix))]
     wait_for_shutdown_signal(handle);
 }
 
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods)] // OS signal self-pipe at binary entry point (ADR-0011, ADR-0110)
-fn wait_for_shutdown_signal(handle: rizzdb_server::ServerHandle) {
+#[allow(clippy::disallowed_methods)] // OS signal escalation thread at binary entry point (ADR-0011, ADR-0110)
+fn wait_for_shutdown_signal(
+    handle: rizzdb_server::ServerHandle,
+    mut sig_rx: std::os::unix::net::UnixStream,
+    sigint_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::io::Read;
-    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
 
-    use signal_hook::consts::signal::{SIGINT, SIGTERM};
-
-    let (mut term_rx, term_tx) = match UnixStream::pair() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("failed to create SIGTERM signal pipe: {e}");
-            let _ = handle.shutdown_fast();
-            process::exit(1);
+    // Block on standard `libc::read` (not raw `rustix::event::poll`) so TSan's deferred-signal
+    // interceptor delivers SIGTERM/SIGINT promptly while waiting.
+    let mut b = [0u8; 1];
+    loop {
+        match sig_rx.read(&mut b) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-    };
-    let (mut int_rx, int_tx) = match UnixStream::pair() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("failed to create SIGINT signal pipe: {e}");
-            let _ = handle.shutdown_fast();
-            process::exit(1);
-        }
-    };
-    if let Err(e) = signal_hook::low_level::pipe::register(SIGTERM, term_tx) {
-        eprintln!("failed to register SIGTERM handler: {e}");
-        let _ = handle.shutdown_fast();
-        process::exit(1);
     }
-    if let Err(e) = signal_hook::low_level::pipe::register(SIGINT, int_tx) {
-        eprintln!("failed to register SIGINT handler: {e}");
-        let _ = handle.shutdown_fast();
-        process::exit(1);
-    }
-
-    let mut fds = [
-        rustix::event::PollFd::new(&term_rx, rustix::event::PollFlags::IN),
-        rustix::event::PollFd::new(&int_rx, rustix::event::PollFlags::IN),
-    ];
-    let got_sigint = loop {
-        match rustix::event::poll(&mut fds, None) {
-            Ok(_) => {
-                if !fds[1].revents().is_empty() {
-                    let mut b = [0u8; 1];
-                    let _ = int_rx.read(&mut b);
-                    break true;
-                }
-                if !fds[0].revents().is_empty() {
-                    let mut b = [0u8; 1];
-                    let _ = term_rx.read(&mut b);
-                    break false;
-                }
-            }
-            Err(e) if e == rustix::io::Errno::INTR => continue,
-            Err(_) => break true,
-        }
-    };
+    let got_sigint = sigint_flag.load(Ordering::Acquire);
 
     let res = if got_sigint {
         eprintln!("rizzdb-server event=shutdown_signal signal=SIGINT phase=fast");
@@ -552,21 +562,15 @@ fn wait_for_shutdown_signal(handle: rizzdb_server::ServerHandle) {
             let _ = thread::Builder::new()
                 .name("rizzdb-sig-escalate".to_owned())
                 .spawn(move || {
-                    let mut efds = [
-                        rustix::event::PollFd::new(&term_rx, rustix::event::PollFlags::IN),
-                        rustix::event::PollFd::new(&int_rx, rustix::event::PollFlags::IN),
-                    ];
+                    let mut b2 = [0u8; 1];
                     loop {
-                        match rustix::event::poll(&mut efds, None) {
-                            Ok(_)
-                                if !efds[0].revents().is_empty()
-                                    || !efds[1].revents().is_empty() =>
-                            {
+                        match sig_rx.read(&mut b2) {
+                            Ok(n) if n > 0 => {
                                 eprintln!("rizzdb-server event=shutdown_escalate phase=fast");
                                 ctrl.escalate_fast_shutdown();
                                 break;
                             }
-                            Err(e) if e == rustix::io::Errno::INTR => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             _ => break,
                         }
                     }
