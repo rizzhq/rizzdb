@@ -4,8 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rizzdb_core::{ColumnId, IndexDef, IndexKind, Result, Row, RowId, TableDef, Timestamp, Value};
-use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
+use rizzdb_core::{
+    BitmapColumn, Column, ColumnId, ColumnVec, Error, IndexDef, IndexKind, Result, Row, RowId,
+    TableDef, Timestamp, Value,
+};
+use rizzdb_index::pbitmap::Candidates;
+use rizzdb_index::segment::bitmap::{
+    BitmapSegmentExpect, BitmapSegmentReader, BitmapSegmentWriter, Polarity, PositionHeader,
+};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
 use rizzdb_index::segment::eval::BitmapSnapshot;
@@ -394,58 +400,127 @@ impl SegmentFamily for BitmapFamily {
         spec: &Self::Spec,
         table_def: &TableDef,
         reader: &dyn TableReader,
-        _lsm_storage: Option<&LsmStorage>,
-        _executor: Option<&dyn Executor>,
+        lsm_storage: Option<&LsmStorage>,
+        executor: Option<&dyn Executor>,
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
-        let proj_cols: Vec<ColumnId> = def.bitmap_positions().iter().map(|p| p.column).collect();
-        let mut delta = BitmapDelta::empty(spec.len());
+        let positions = def.bitmap_positions();
+        let proj_cols: Vec<ColumnId> = positions.iter().map(|p| p.column).collect();
+        let proj_slots: Vec<usize> = proj_cols.iter().map(|c| c.index()).collect();
         let mut spill = TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts);
-        let mut batch_changes: Vec<BitmapRowChange> = Vec::with_capacity(ctx.work_batch.min(4096));
-        let mut any_row = false;
+        let mut acc = BitmapBulkBuilder::new(spec.len());
+        let spill_cap = ctx.max_delta_bytes;
 
-        let mut cursor = reader.scan(
-            at_ts,
-            crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &proj_cols, &[]),
-        )?;
-        loop {
-            ctx.check_closing()?;
-            ctx.maybe_spill_concurrent_deltas()?;
-            let chunk = cursor.next_chunk(ctx.work_batch)?;
-            let batch = chunk.fetched.into_batch().expect("a projected scan");
-            if !batch.row_ids.is_empty() {
-                any_row = true;
-                batch_changes.clear();
-                for (j, &rid) in batch.row_ids.iter().enumerate() {
-                    let codes: Vec<Value> = def
-                        .bitmap_positions()
-                        .iter()
-                        .enumerate()
-                        .map(|(p_idx, p)| p.code_of(&batch.columns[p_idx].get(j)))
-                        .collect();
-                    batch_changes.push(BitmapRowChange {
-                        row_seq: rid.sequence,
-                        old_codes: None,
-                        new_codes: Some(codes),
-                    });
+        let spill_bulk =
+            |builder: &mut BitmapBulkBuilder, spill: &mut TempSegSpill<'_, Self>| -> Result<()> {
+                if builder.is_empty() {
+                    return Ok(());
                 }
-                delta.apply_batch(at_ts, &batch_changes);
-                if delta.approx_bytes() >= ctx.max_delta_bytes {
-                    spill.spill_delta(&mut delta)?;
+                let taken = std::mem::replace(builder, BitmapBulkBuilder::new(spec.len()));
+                let fid = alloc_segment_file_id(ctx.manifest)?;
+                let seg_ref = match taken
+                    .write_segment(ctx.vfs, fid, def.id, def.table, spec, false, at_ts, false)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        remove_seg_file(ctx.vfs, fid);
+                        return Err(e);
+                    }
+                };
+                let r = match Self::open_reader_uncached(ctx.vfs, def, spec, &seg_ref) {
+                    Ok(r) => Arc::new(r),
+                    Err(e) => {
+                        remove_seg_file(ctx.vfs, fid);
+                        return Err(e);
+                    }
+                };
+                spill.push(seg_ref, r)
+            };
+
+        let mut used_clean_runs = false;
+        if let Some(lsm) = lsm_storage
+            && let Some(runs) = lsm.clean_column_runs_at(at_ts, &proj_slots)
+            && proj_slots.iter().all(|&s| u16::try_from(s).is_ok())
+        {
+            used_clean_runs = true;
+            let mut all_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
+            for run in runs {
+                for g_idx in 0..run.group_count() {
+                    all_groups.push((Arc::clone(&run), g_idx));
                 }
             }
-            if !chunk.more {
-                break;
+            if all_groups.is_empty() {
+                return Ok(None);
+            }
+            let workers = executor.map_or(0, Executor::concurrent_workers);
+            let max_workers = if workers >= 1 {
+                (1 + workers).min(8)
+            } else {
+                1
+            };
+            let groups_per_wave = (max_workers * 16).max(16);
+            let pos_owned: Vec<BitmapColumn> = positions.to_vec();
+
+            for wave in all_groups.chunks(groups_per_wave) {
+                ctx.check_closing()?;
+                ctx.maybe_spill_concurrent_deltas()?;
+                let num_shards = max_workers.min(wave.len()).max(1);
+                let mut tasks = Vec::with_capacity(num_shards);
+                for s in 0..num_shards {
+                    let start = (s * wave.len()) / num_shards;
+                    let end = ((s + 1) * wave.len()) / num_shards;
+                    let slice = wave[start..end].to_vec();
+                    let slots = proj_slots.clone();
+                    let pos_defs = pos_owned.clone();
+                    tasks.push(move || build_bitmap_shard_from_groups(&slice, &slots, &pos_defs));
+                }
+                let shards =
+                    crate::executor::run_parallel(executor, crate::TaskName::Build(def.id), tasks)?;
+                for shard in shards {
+                    acc.merge_from(shard);
+                    if acc.approx_bytes() >= spill_cap {
+                        spill_bulk(&mut acc, &mut spill)?;
+                    }
+                }
             }
         }
-        if !any_row {
+
+        if !used_clean_runs {
+            let mut cursor = reader.scan(
+                at_ts,
+                crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &proj_cols, &[]),
+            )?;
+            let mut row_ids: Vec<u64> = Vec::new();
+            loop {
+                ctx.check_closing()?;
+                ctx.maybe_spill_concurrent_deltas()?;
+                let chunk = cursor.next_chunk(ctx.work_batch)?;
+                let batch = chunk.fetched.into_batch().expect("a projected scan");
+                if !batch.row_ids.is_empty() {
+                    row_ids.clear();
+                    row_ids.extend(batch.row_ids.iter().map(|r| r.sequence));
+                    acc.add_live_rows(&row_ids);
+                    for (p_idx, pos_def) in positions.iter().enumerate() {
+                        acc.add_column_rows(p_idx, pos_def, &batch.columns[p_idx], &row_ids);
+                    }
+                    if acc.approx_bytes() >= spill_cap {
+                        spill_bulk(&mut acc, &mut spill)?;
+                    }
+                }
+                if !chunk.more {
+                    break;
+                }
+            }
+        }
+
+        if acc.is_empty() && spill.is_empty() {
             return Ok(None);
         }
 
         let base_ref = if spill.is_empty() {
             let fid = alloc_segment_file_id(ctx.manifest)?;
-            match Self::flush_delta(ctx.vfs, fid, def, spec, &delta, true, at_ts, at_ts) {
+            match acc.write_segment(ctx.vfs, fid, def.id, def.table, spec, true, at_ts, true) {
                 Ok(r) => r,
                 Err(e) => {
                     remove_seg_file(ctx.vfs, fid);
@@ -453,7 +528,7 @@ impl SegmentFamily for BitmapFamily {
                 }
             }
         } else {
-            spill.spill_delta(&mut delta)?;
+            spill_bulk(&mut acc, &mut spill)?;
             spill.finish_base()?
         };
 
@@ -495,4 +570,268 @@ impl SegmentFamily for BitmapFamily {
     fn count_build_stat() -> bool {
         true
     }
+}
+
+/// Plain mutable base-build accumulator for `BitmapFamily` (avoids per-row `Vec<Value>`
+/// allocations and persistent `PMap`/`PBitmap` CoW overhead during bulk index builds).
+struct BitmapBulkBuilder {
+    positions: Vec<BTreeMap<Value, Candidates>>,
+    live_ins: Candidates,
+    row_count: u64,
+    approx_bytes: u64,
+}
+
+impl BitmapBulkBuilder {
+    fn new(pos_count: usize) -> Self {
+        Self {
+            positions: (0..pos_count).map(|_| BTreeMap::new()).collect(),
+            live_ins: Candidates::new(),
+            row_count: 0,
+            approx_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.row_count == 0
+    }
+
+    #[inline]
+    fn approx_bytes(&self) -> u64 {
+        self.approx_bytes
+    }
+
+    fn add_live_rows(&mut self, row_ids: &[u64]) {
+        for &rid in row_ids {
+            self.live_ins.insert(rid);
+        }
+        self.row_count = self.row_count.saturating_add(row_ids.len() as u64);
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add((row_ids.len() as u64).saturating_mul(2));
+    }
+
+    fn merge_entry(&mut self, p_idx: usize, key: Value, bm: Candidates) {
+        if bm.is_empty() {
+            return;
+        }
+        let added = bm.len();
+        match self.positions[p_idx].entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                e.get_mut().or_assign(&bm);
+                self.approx_bytes = self.approx_bytes.saturating_add(added.saturating_mul(2));
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(bm);
+                self.approx_bytes = self
+                    .approx_bytes
+                    .saturating_add(64u64.saturating_add(added.saturating_mul(2)));
+            }
+        }
+    }
+
+    fn add_column_rows(
+        &mut self,
+        p_idx: usize,
+        pos_def: &BitmapColumn,
+        col: &Column,
+        row_ids: &[u64],
+    ) {
+        let validity = col.validity();
+        debug_assert_eq!(validity.len(), row_ids.len());
+        let dt = col.data_type();
+        let mut null_bm = Candidates::new();
+        match (&pos_def.bands, dt, col.data()) {
+            (None, rizzdb_core::DataType::Text, ColumnVec::Dict(d)) => {
+                let mut per_code = vec![Candidates::new(); d.code_count()];
+                for ((&code, &valid), &rid) in
+                    d.codes.iter().zip(validity.iter()).zip(row_ids.iter())
+                {
+                    if valid {
+                        per_code[code as usize].insert(rid);
+                    } else {
+                        null_bm.insert(rid);
+                    }
+                }
+                for (code, bm) in per_code.into_iter().enumerate() {
+                    if !bm.is_empty() {
+                        let s = Arc::clone(d.string(code as u32));
+                        self.merge_entry(p_idx, Value::Text(s), bm);
+                    }
+                }
+            }
+            (None, rizzdb_core::DataType::Bool, ColumnVec::Bool(v)) => {
+                let mut t_bm = Candidates::new();
+                let mut f_bm = Candidates::new();
+                for ((&b, &valid), &rid) in v.iter().zip(validity.iter()).zip(row_ids.iter()) {
+                    if valid {
+                        if b {
+                            t_bm.insert(rid);
+                        } else {
+                            f_bm.insert(rid);
+                        }
+                    } else {
+                        null_bm.insert(rid);
+                    }
+                }
+                self.merge_entry(p_idx, Value::Bool(false), f_bm);
+                self.merge_entry(p_idx, Value::Bool(true), t_bm);
+            }
+            (None, rizzdb_core::DataType::Int64, ColumnVec::Int64(v)) => {
+                let mut local: std::collections::HashMap<i64, Candidates> =
+                    std::collections::HashMap::new();
+                for ((&x, &valid), &rid) in v.iter().zip(validity.iter()).zip(row_ids.iter()) {
+                    if valid {
+                        local.entry(x).or_default().insert(rid);
+                    } else {
+                        null_bm.insert(rid);
+                    }
+                }
+                for (x, bm) in local {
+                    self.merge_entry(p_idx, Value::Int64(x), bm);
+                }
+            }
+            (Some(bands), rizzdb_core::DataType::Int64, ColumnVec::Int64(v)) => {
+                let i64_bounds: Option<Vec<i64>> = bands
+                    .bounds()
+                    .iter()
+                    .map(|b| match b {
+                        Value::Int64(x) => Some(*x),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(bounds) = i64_bounds {
+                    let mut per_band = vec![Candidates::new(); bounds.len() + 1];
+                    for ((&x, &valid), &rid) in v.iter().zip(validity.iter()).zip(row_ids.iter()) {
+                        if valid {
+                            let b = bounds.partition_point(|&bound| bound <= x);
+                            per_band[b].insert(rid);
+                        } else {
+                            null_bm.insert(rid);
+                        }
+                    }
+                    for (b, bm) in per_band.into_iter().enumerate() {
+                        if !bm.is_empty() {
+                            self.merge_entry(p_idx, Value::Int64(b as i64), bm);
+                        }
+                    }
+                } else {
+                    for (j, &rid) in row_ids.iter().enumerate() {
+                        let code = pos_def.code_of(&col.get(j));
+                        self.positions[p_idx].entry(code).or_default().insert(rid);
+                    }
+                    self.approx_bytes = self
+                        .approx_bytes
+                        .saturating_add((row_ids.len() as u64).saturating_mul(2));
+                    return;
+                }
+            }
+            _ => {
+                for (j, &rid) in row_ids.iter().enumerate() {
+                    let code = pos_def.code_of(&col.get(j));
+                    self.positions[p_idx].entry(code).or_default().insert(rid);
+                }
+                self.approx_bytes = self
+                    .approx_bytes
+                    .saturating_add((row_ids.len() as u64).saturating_mul(2));
+                return;
+            }
+        }
+        if !null_bm.is_empty() {
+            let null_code = pos_def.code_of(&Value::Null);
+            self.merge_entry(p_idx, null_code, null_bm);
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        self.live_ins.or_assign(&other.live_ins);
+        self.row_count = self.row_count.saturating_add(other.row_count);
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add(other.row_count.saturating_mul(2));
+        for (p_idx, map) in other.positions.into_iter().enumerate() {
+            for (k, bm) in map {
+                self.merge_entry(p_idx, k, bm);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_segment(
+        self,
+        vfs: &dyn Vfs,
+        file_id: FileId,
+        index: rizzdb_core::IndexId,
+        table: rizzdb_core::TableId,
+        spec: &[PositionHeader],
+        is_base: bool,
+        at_ts: Timestamp,
+        sync: bool,
+    ) -> Result<IndexSegmentRef> {
+        let mut writer = BitmapSegmentWriter::create(vfs, file_id, spec.to_vec())?.with_sync(sync);
+        for (p_idx, map) in self.positions.into_iter().enumerate() {
+            writer.begin_stream(p_idx, Polarity::Add)?;
+            for (val, bm) in map {
+                if !bm.is_empty() {
+                    writer.push_entry(val, bm)?;
+                }
+            }
+        }
+        let min_ts = if is_base { Timestamp::ZERO } else { at_ts };
+        let row_count = if is_base {
+            self.live_ins.len()
+        } else {
+            self.row_count
+        };
+        writer.finish(
+            index,
+            table,
+            is_base,
+            min_ts,
+            at_ts,
+            at_ts,
+            row_count,
+            self.live_ins,
+            Candidates::new(),
+        )
+    }
+}
+
+fn build_bitmap_shard_from_groups(
+    groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
+    proj_slots: &[usize],
+    positions: &[BitmapColumn],
+) -> Result<BitmapBulkBuilder> {
+    let mut builder = BitmapBulkBuilder::new(positions.len());
+    let mut doc_ids_u32: Vec<u32> = Vec::new();
+    let mut row_ids: Vec<u64> = Vec::new();
+    for (run, g_idx) in groups {
+        let dir = run.groups()?;
+        let g = &dir[*g_idx];
+        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
+        if doc_ids_u32.is_empty() {
+            continue;
+        }
+        row_ids.clear();
+        row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
+        builder.add_live_rows(&row_ids);
+        for (p_idx, (&slot, pos_def)) in proj_slots.iter().zip(positions.iter()).enumerate() {
+            let chunk =
+                run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+            let col =
+                chunk
+                    .slot()
+                    .decode_all_column()
+                    .map_err(|reason| Error::StorageCorrupted {
+                        file: run.name().to_owned(),
+                        offset: 0,
+                        reason,
+                    })?;
+            builder.add_column_rows(p_idx, pos_def, &col, &row_ids);
+        }
+    }
+    Ok(builder)
 }

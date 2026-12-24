@@ -23,10 +23,13 @@ pub enum Scale {
     Xl,
     /// Out-of-RAM 2.5M-product preset: 2,500,000 products, 25k users, 60k orders (~1.1-1.3 GB on disk).
     Xxl,
+    /// 10M-product scale preset: 10,000,000 products, 50k users, 100k orders.
+    TenM,
 }
 
 impl Scale {
-    /// Parses `"tiny"`, `"small"`, `"medium"`, `"large"`, `"xl"` / `"1m"`, or `"xxl"` / `"2.5m"` (ASCII case-insensitive).
+    /// Parses `"tiny"`, `"small"`, `"medium"`, `"large"`, `"xl"` / `"1m"`, `"xxl"` / `"2.5m"`, or
+    /// `"10m"` / `"tenm"` (ASCII case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "tiny" => Some(Self::Tiny),
@@ -35,6 +38,7 @@ impl Scale {
             "large" => Some(Self::Large),
             "xl" | "1m" => Some(Self::Xl),
             "xxl" | "2.5m" => Some(Self::Xxl),
+            "10m" | "tenm" => Some(Self::TenM),
             _ => None,
         }
     }
@@ -48,6 +52,7 @@ impl Scale {
             Self::Large => (50_000, 20_000, 100_000),
             Self::Xl => (1_000_000, 20_000, 50_000),
             Self::Xxl => (2_500_000, 25_000, 60_000),
+            Self::TenM => (10_000_000, 50_000, 100_000),
         }
     }
 }
@@ -484,7 +489,7 @@ pub fn seed_database(
         .iter()
         .map(|c| Value::text(&format!("{} {}", c.name, c.tags.join(" "))))
         .collect();
-    let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
+    let mut prod_meta: Vec<u32> = Vec::with_capacity(num_products);
     db.bulk_load(
         "products",
         (0..num_products).map(|i| {
@@ -576,7 +581,8 @@ pub fn seed_database(
             let specs_json = rizzdb::Json::from_flat_object(&fields)
                 .expect("flat text/int/bool specs JSON is always valid");
 
-            prod_meta.push((cat_id, price_cents));
+            let packed = ((cat_id as u32) << 28) | ((price_cents as u32) & 0x0FFF_FFFF);
+            prod_meta.push(packed);
             vec![
                 Value::Int64(id),
                 Value::text(&sku),
@@ -667,7 +673,9 @@ pub fn seed_database(
         for item_idx in 0..n_items {
             let prod_idx = rng.range(num_products);
             let prod_id = (prod_idx + 1) as i64;
-            let (cat_id, unit_price) = prod_meta[prod_idx];
+            let packed = prod_meta[prod_idx];
+            let cat_id = i64::from(packed >> 28);
+            let unit_price = i64::from(packed & 0x0FFF_FFFF);
             if item_idx == 0 {
                 first_prod_id = prod_id;
                 first_cat_id = cat_id;
@@ -743,6 +751,7 @@ pub fn seed_database(
             event_marks_buf.push(("purchase", week, user_id as u64));
         }
     }
+    drop(prod_meta);
     db.bulk_load("orders", orders_rows)?;
     db.bulk_load("order_items", items_rows)?;
     db.bulk_load("product_events", prod_ev_rows)?;
@@ -1275,9 +1284,23 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
 /// The demo's query memory limit (`DatabaseConfig::query_memory_limit`).
 pub const QUERY_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 
-/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
+/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`
+/// using up to 4 background maintenance workers matching host CPU parallelism.
 pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 4);
+    open_or_create_with_workers(dir, workers)
+}
+
+/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`
+/// with an explicit background worker count (`workers`).
+pub fn open_or_create_with_workers(
+    dir: &std::path::Path,
+    workers: usize,
+) -> Result<(Database, Arc<EventStore>)> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
+    cfg.workers = workers;
     // Cache caps safe in 512 MiB beside the query memory limit. The budget's half, a 64 MiB
     // block cache, holds the storefront's, the analytics page's and a playground preset's
     // chunks together (MS-0006 E3: at 32 or 48 MiB a preset after the other requests re-reads

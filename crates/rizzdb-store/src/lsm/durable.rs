@@ -1441,6 +1441,11 @@ struct BulkKeySorter<'a> {
     max_entry_bytes: usize,
     strictly_ascending: bool,
     spill_runs: Vec<rizzdb_log::manifest::RunRef>,
+    /// Direct-streamed runs written while keys arrive in strictly ascending order across buffers.
+    streamed_runs: Vec<rizzdb_log::manifest::RunRef>,
+    streamed_files: Vec<FileId>,
+    streamed_writer: Option<rizzdb_lsm::RunWriter>,
+    last_streamed_key: Option<rizzdb_core::Key>,
 }
 
 impl<'a> BulkKeySorter<'a> {
@@ -1477,6 +1482,10 @@ impl<'a> BulkKeySorter<'a> {
             max_entry_bytes: 0,
             strictly_ascending: true,
             spill_runs: Vec::new(),
+            streamed_runs: Vec::new(),
+            streamed_files: Vec::new(),
+            streamed_writer: None,
+            last_streamed_key: None,
         }
     }
 
@@ -1516,10 +1525,84 @@ impl<'a> BulkKeySorter<'a> {
         Ok(())
     }
 
+    fn can_stream_directly(&self) -> bool {
+        self.spill_runs.is_empty()
+            && self.strictly_ascending
+            && self.keys.first().is_some_and(|(first, _)| {
+                self.last_streamed_key
+                    .as_ref()
+                    .is_none_or(|prev| first > prev)
+            })
+    }
+
+    fn demote_streamed_to_spills(&mut self) -> Result<()> {
+        if let Some(w) = self.streamed_writer.take() {
+            self.streamed_runs.push(w.finish_unsynced()?);
+        }
+        if !self.streamed_runs.is_empty() {
+            self.spill_runs.append(&mut self.streamed_runs);
+        }
+        // `streamed_files` were already registered in `self.spill_files`, so cleanup and
+        // compaction ownership transfers seamlessly without duplicates.
+        self.streamed_files.clear();
+        self.last_streamed_key = None;
+        Ok(())
+    }
+
+    fn stream_keys_directly(&mut self) -> Result<()> {
+        let pk_tree = self.pk_tree.expect("keyed table has primary_key_index");
+        self.check_cancel()?;
+        let cancel = self.cancel;
+        let mut entry_buf = Vec::new();
+        let mut last_key: Option<rizzdb_core::Key> = None;
+        for (idx, (key, owner)) in self.keys.drain(..).enumerate() {
+            if idx & 0x3ff == 0
+                && let Some(check) = cancel
+            {
+                check()?;
+            }
+            if self.streamed_writer.is_none() {
+                let id = LsmAuthority::allocate(self.manifest)?;
+                self.spill_files.push(id);
+                self.streamed_files.push(id);
+                self.streamed_writer = Some(rizzdb_lsm::RunWriter::new(
+                    self.vfs,
+                    id,
+                    pk_tree,
+                    self.table_id,
+                    self.slot_count,
+                    self.keys_opts.clone(),
+                )?);
+            }
+            let w = self.streamed_writer.as_mut().expect("created above");
+            entry_buf.clear();
+            entry_buf.extend_from_slice(key.as_bytes());
+            entry_buf.extend_from_slice(&owner.to_be_bytes());
+            w.push(&entry_buf, self.load_ts, Some(&owner.to_le_bytes()))?;
+            if w.bytes() >= self.target_run_bytes {
+                self.streamed_runs
+                    .push(self.streamed_writer.take().expect("open").finish()?);
+            }
+            last_key = Some(key);
+        }
+        if let Some(k) = last_key {
+            self.last_streamed_key = Some(k);
+        }
+        self.keys.shrink_to(0);
+        self.keys_bytes = 0;
+        self.strictly_ascending = true;
+        Ok(())
+    }
+
     fn spill_buffer(&mut self) -> Result<()> {
         if self.keys.is_empty() {
             return Ok(());
         }
+        if self.can_stream_directly() {
+            return self.stream_keys_directly();
+        }
+        self.demote_streamed_to_spills()?;
+
         let pk_tree = self.pk_tree.expect("keyed table has primary_key_index");
         self.check_cancel()?;
         if !self.strictly_ascending {
@@ -1553,7 +1636,7 @@ impl<'a> BulkKeySorter<'a> {
             entry_buf.extend_from_slice(&owner.to_be_bytes());
             writer.push(&entry_buf, self.load_ts, Some(&owner.to_le_bytes()))?;
         }
-        let run_ref = writer.finish()?;
+        let run_ref = writer.finish_unsynced()?;
         self.keys.shrink_to(0);
         self.keys_bytes = 0;
         self.strictly_ascending = true;
@@ -1567,22 +1650,26 @@ impl<'a> BulkKeySorter<'a> {
     }
 
     fn compact_spill_runs(&mut self) -> Result<()> {
-        let inputs = std::mem::take(&mut self.spill_runs);
-        let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
-        let mut out_ids = Vec::new();
-        let merged_res = self.merge_runs(&inputs, None, &mut out_ids);
-        // Register any newly written output files before propagating an error so Drop always
-        // retires them instead of leaking orphaned `.run` files on DuplicateKey or cancellation.
-        self.spill_files.extend(out_ids);
-        let merged = merged_res?;
-        // Immediately retire superseded intermediate spill files to keep disk usage bounded.
-        self.spill_files.retain(|id| !old_ids.contains(id));
-        self.retire_queue.retire_all(
-            old_ids
-                .into_iter()
-                .map(|id| (id, rizzdb_log::files::FileKind::Run)),
-        );
-        self.spill_runs = merged;
+        let fanin = self.adaptive_fanin();
+        while self.spill_runs.len() >= fanin {
+            let count = fanin.min(self.spill_runs.len());
+            let inputs: Vec<_> = self.spill_runs.drain(..count).collect();
+            let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
+            let mut out_ids = Vec::new();
+            let merged_res = self.merge_runs(&inputs, None, &mut out_ids);
+            // Register any newly written output files before propagating an error so Drop always
+            // retires them instead of leaking orphaned `.run` files on DuplicateKey or cancellation.
+            self.spill_files.extend(out_ids);
+            let merged = merged_res?;
+            // Immediately retire superseded intermediate spill files to keep disk usage bounded.
+            self.spill_files.retain(|id| !old_ids.contains(id));
+            self.retire_queue.retire_all(
+                old_ids
+                    .into_iter()
+                    .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+            );
+            self.spill_runs.extend(merged);
+        }
         Ok(())
     }
 
@@ -1596,6 +1683,7 @@ impl<'a> BulkKeySorter<'a> {
         use std::collections::BinaryHeap;
 
         let pk_tree = self.pk_tree.expect("keyed table has primary_key_index");
+        let sync_out = split_target.is_some();
         let mut cursors = Vec::with_capacity(inputs.len());
         let mut heap: BinaryHeap<Reverse<SpillMergeItem>> = BinaryHeap::with_capacity(inputs.len());
         for (run_idx, r) in inputs.iter().enumerate() {
@@ -1660,7 +1748,12 @@ impl<'a> BulkKeySorter<'a> {
             if let Some(limit) = split_target
                 && w.bytes() >= limit
             {
-                out_runs.push(writer.take().expect("open").finish()?);
+                let finished = writer.take().expect("open");
+                out_runs.push(if sync_out {
+                    finished.finish()?
+                } else {
+                    finished.finish_unsynced()?
+                });
             }
             let mut p = item.key;
             p.truncate(p.len().saturating_sub(8));
@@ -1687,7 +1780,11 @@ impl<'a> BulkKeySorter<'a> {
             }
         }
         if let Some(w) = writer {
-            out_runs.push(w.finish()?);
+            out_runs.push(if sync_out {
+                w.finish()?
+            } else {
+                w.finish_unsynced()?
+            });
         }
         Ok(out_runs)
     }
@@ -1699,6 +1796,24 @@ impl<'a> BulkKeySorter<'a> {
         let Some(pk_tree) = self.pk_tree else {
             return Ok(Vec::new());
         };
+        if self.spill_runs.is_empty()
+            && (!self.streamed_runs.is_empty() || self.streamed_writer.is_some())
+        {
+            if self.keys.is_empty() || self.can_stream_directly() {
+                if !self.keys.is_empty() {
+                    self.stream_keys_directly()?;
+                }
+                if let Some(w) = self.streamed_writer.take() {
+                    self.streamed_runs.push(w.finish()?);
+                }
+                let streamed_ids = std::mem::take(&mut self.streamed_files);
+                self.spill_files.retain(|id| !streamed_ids.contains(id));
+                final_files.extend(streamed_ids);
+                return Ok(self.streamed_runs);
+            }
+            self.demote_streamed_to_spills()?;
+        }
+
         if self.spill_runs.is_empty() {
             self.check_cancel()?;
             if !self.strictly_ascending {
@@ -1749,6 +1864,7 @@ impl<'a> BulkKeySorter<'a> {
         if !self.keys.is_empty() {
             self.spill_buffer()?;
         }
+        self.compact_spill_runs()?;
         let inputs = std::mem::take(&mut self.spill_runs);
         self.merge_runs(&inputs, Some(self.target_run_bytes), final_files)
     }

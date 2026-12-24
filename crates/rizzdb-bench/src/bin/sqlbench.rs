@@ -73,8 +73,18 @@ fn real_main(args: &[String]) -> Res<()> {
         other => return Err(format!("--storage {other}: row or column")),
     };
     let query_memory_limit = parse_query_memory_limit(&opts)?;
+    let workers = match opts.get("workers").and_then(|v| v.first()) {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|e| format!("--workers {raw}: {e}"))?,
+        None if cmd == "load" => std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 4),
+        None => 1,
+    };
     let config = DatabaseConfig {
         storage,
+        workers,
         query_memory_limit,
         ..DatabaseConfig::embedded()
     };

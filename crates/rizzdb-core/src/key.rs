@@ -356,6 +356,85 @@ impl Key {
         Ok(out.into_key())
     }
 
+    /// Appends the encoded ordered-index entry of `(tuple, row)` directly into `dst`, avoiding a
+    /// per-row heap allocation during bulk index backfills.
+    pub fn encode_index_into(
+        cols: &[IndexColumn],
+        tuple: &[Value],
+        row: RowId,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
+        if tuple.len() != cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: tuple.len(),
+            });
+        }
+        let mut out = KeyBuf::new();
+        push_index_tuple(&mut out, cols, tuple)?;
+        out.extend_from_slice(&row.sequence.to_be_bytes());
+        match &out.heap {
+            Some(h) => dst.extend_from_slice(h),
+            None => dst.extend_from_slice(&out.stack[..out.len]),
+        }
+        Ok(())
+    }
+
+    /// Bulk-encodes a batch of all-`Int64` ordered-index rows directly from typed column slices
+    /// into a contiguous byte arena `dst` and `(offset, len, owner_seq)` `entries` vector with
+    /// zero per-row `Value` or heap allocations. Returns the total encoded bytes appended.
+    pub fn encode_int64_index_batch(
+        cols: &[IndexColumn],
+        slices: &[(&[i64], &[bool])],
+        row_ids: &[RowId],
+        dst: &mut Vec<u8>,
+        entries: &mut Vec<(u32, u32, u64)>,
+    ) -> Result<usize> {
+        if slices.len() != cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: slices.len(),
+            });
+        }
+        debug_assert!(cols.iter().all(|c| c.data_type == DataType::Int64));
+        let start_bytes = dst.len();
+        entries.reserve(row_ids.len());
+        let per_row_est = cols.len() * 9 + 8;
+        dst.reserve(row_ids.len().saturating_mul(per_row_est));
+        for (j, id) in row_ids.iter().enumerate() {
+            let off = u32::try_from(dst.len()).map_err(|_| Error::InvalidQuery {
+                message: "backfill key arena exceeds 4 GiB".to_owned(),
+            })?;
+            for (c_idx, (c, &(vals, valid))) in cols.iter().zip(slices).enumerate() {
+                let comp_start = dst.len();
+                if !valid[j] {
+                    if !c.nullable {
+                        return Err(Error::NullViolation {
+                            column: ColumnId::new(u16::try_from(c_idx).unwrap_or(u16::MAX)),
+                        });
+                    }
+                    dst.push(if c.desc { !NULL_MARK } else { NULL_MARK });
+                    continue;
+                }
+                if c.nullable {
+                    dst.push(PRESENT);
+                }
+                let enc = (u64::from_ne_bytes(vals[j].to_ne_bytes()) ^ SIGN).to_be_bytes();
+                dst.extend_from_slice(&enc);
+                if c.desc {
+                    for b in &mut dst[comp_start..] {
+                        *b = !*b;
+                    }
+                }
+            }
+            dst.extend_from_slice(&id.sequence.to_be_bytes());
+            let len = dst.len() - off as usize;
+            check_encoded_key_len(len)?;
+            entries.push((off, len as u32, id.sequence));
+        }
+        Ok(dst.len() - start_bytes)
+    }
+
     /// The encoding of a tuple prefix of an ordered index (`tuple.len() <= cols.len()`; the
     /// empty prefix is the empty key): a probe's or a range bound's bytes. Every entry whose
     /// tuple extends `tuple` starts with them.
@@ -1101,6 +1180,57 @@ pub(crate) mod tests {
             conflict(crate::ConflictTarget::Row(crate::RowId::new(5))),
             "write conflict in table 0 on row RowId(5)"
         );
+    }
+
+    #[test]
+    fn encode_int64_index_batch_matches_encode_index() {
+        let vals = [i64::MIN, -1, 0, 1, i64::MAX, 42];
+        let row_ids: Vec<RowId> = (0..vals.len() as u64).map(RowId::new).collect();
+        for nullable in [false, true] {
+            for desc in [false, true] {
+                let cols = [
+                    IndexColumn {
+                        data_type: DataType::Int64,
+                        nullable,
+                        desc,
+                    },
+                    IndexColumn {
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        desc: !desc,
+                    },
+                ];
+                let valid0: Vec<bool> = (0..vals.len()).map(|i| !(nullable && i == 5)).collect();
+                let valid1 = vec![true; vals.len()];
+                let mut bytes = Vec::new();
+                let mut entries = Vec::new();
+                Key::encode_int64_index_batch(
+                    &cols,
+                    &[(&vals, &valid0), (&vals, &valid1)],
+                    &row_ids,
+                    &mut bytes,
+                    &mut entries,
+                )
+                .unwrap();
+                assert_eq!(entries.len(), vals.len());
+                for (i, &(off, len, seq)) in entries.iter().enumerate() {
+                    let v0 = if valid0[i] {
+                        Value::Int64(vals[i])
+                    } else {
+                        Value::Null
+                    };
+                    let expected =
+                        Key::encode_index(&cols, &[v0, Value::Int64(vals[i])], row_ids[i]).unwrap();
+                    let actual = &bytes[off as usize..off as usize + len as usize];
+                    assert_eq!(
+                        actual,
+                        expected.as_bytes(),
+                        "nullable={nullable} desc={desc} i={i}"
+                    );
+                    assert_eq!(seq, row_ids[i].sequence);
+                }
+            }
+        }
     }
 
     /// An ordered-index column: a key type or `Float64`, nullable or not, ASC or DESC.

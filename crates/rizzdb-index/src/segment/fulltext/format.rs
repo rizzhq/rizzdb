@@ -250,6 +250,7 @@ struct FtsSegmentWriter {
     vocab_size: u64,
     global_min_dl: u16,
     tmp: Vec<u8>,
+    sync_on_finish: bool,
 }
 
 impl FtsSegmentWriter {
@@ -285,9 +286,15 @@ impl FtsSegmentWriter {
             vocab_size: 0,
             global_min_dl: 0,
             tmp: Vec::new(),
+            sync_on_finish: true,
         };
         w.write_bytes(&FileKind::IndexSegment.magic())?;
         Ok(w)
+    }
+
+    fn with_sync(mut self, sync: bool) -> Self {
+        self.sync_on_finish = sync;
+        self
     }
 
     fn flush_buf(&mut self) -> Result<()> {
@@ -391,6 +398,26 @@ impl FtsSegmentWriter {
             term: Box::from(term),
             all: all_ref,
             title: title_ref,
+        });
+        if self.pending_dict.len() >= DICT_BLOCK_TERMS {
+            self.flush_dict_block()?;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation fast path for singleton terms (`df == 1`, `tf == 1`).
+    fn push_singleton_term(
+        &mut self,
+        term: &str,
+        doc_id: u64,
+        pos: u32,
+        is_title: bool,
+    ) -> Result<()> {
+        self.vocab_size = self.vocab_size.saturating_add(1);
+        self.pending_dict.push(FtsDictEntry {
+            term: Box::from(term),
+            all: FtsAllRef::Singleton { doc_id, pos },
+            title: is_title.then_some(FtsTitleRef::SameAsAll),
         });
         if self.pending_dict.len() >= DICT_BLOCK_TERMS {
             self.flush_dict_block()?;
@@ -653,7 +680,9 @@ impl FtsSegmentWriter {
         self.write_bytes(&footer)?;
 
         self.flush_buf()?;
-        self.vfs_file.sync()?;
+        if self.sync_on_finish {
+            self.vfs_file.sync()?;
+        }
         let file_len = self.written;
 
         Ok(IndexSegmentRef {
@@ -1797,6 +1826,191 @@ pub fn write_fts_shards_to_segment(
     )
 }
 
+/// Streams a [`super::FtsBulkBuilder64`] directly into a `.seg` file using `O(M)` counting-scatter,
+/// zero-allocation singleton term emission, and reused scratch posting buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn write_fts_bulk_to_segment(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    builder: super::FtsBulkBuilder64,
+    as_base: bool,
+    at_ts: Timestamp,
+    sync: bool,
+) -> Result<IndexSegmentRef> {
+    write_fts_scattered_to_segment(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns,
+        builder.into_scattered_shard(),
+        as_base,
+        at_ts,
+        sync,
+    )
+}
+
+/// Streams a pre-scattered [`super::ScatteredFtsShard64`] directly into a `.seg` file with
+/// zero-allocation singleton term emission and reused scratch posting buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn write_fts_scattered_to_segment(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    shard: super::ScatteredFtsShard64,
+    as_base: bool,
+    at_ts: Timestamp,
+    sync: bool,
+) -> Result<IndexSegmentRef> {
+    let mut writer = FtsSegmentWriter::create(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns.to_vec(),
+        as_base,
+        at_ts,
+        at_ts,
+        at_ts,
+    )?
+    .with_sync(sync);
+
+    let super::ScatteredFtsShard64 {
+        vocab_buf,
+        vocab_spans,
+        order,
+        rank_starts,
+        mut scattered,
+        doc_lengths,
+        docs_sorted,
+    } = shard;
+
+    let mut all_extra: Vec<(u64, u16)> = Vec::new();
+    let mut pos_doc_ids: Vec<u64> = Vec::new();
+    let mut pos_offsets: Vec<u32> = Vec::new();
+    let mut pos_vals: Vec<u32> = Vec::new();
+    let mut title_extra: Vec<(u64, u16)> = Vec::new();
+
+    for (r, &tid) in order.iter().enumerate() {
+        let start = rank_starts[r];
+        let end = rank_starts[r + 1];
+        if start == end {
+            continue;
+        }
+        let (off, len) = vocab_spans[tid as usize];
+        let term = std::str::from_utf8(&vocab_buf[off as usize..off as usize + len as usize])
+            .expect("interned terms are valid UTF-8");
+        let slice = &mut scattered[start..end];
+        if slice.len() == 1 {
+            let (doc_id, pt) = slice[0];
+            writer.push_singleton_term(
+                term,
+                doc_id,
+                pt & super::POS_MASK,
+                (pt & super::TITLE_BIT) != 0,
+            )?;
+            continue;
+        }
+        if !docs_sorted {
+            slice.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| (a.1 & super::POS_MASK).cmp(&(b.1 & super::POS_MASK)))
+            });
+        }
+        let mut all_bm = Candidates::new();
+        all_extra.clear();
+        pos_doc_ids.clear();
+        pos_offsets.clear();
+        pos_offsets.push(0);
+        pos_vals.clear();
+        let mut title_bm = Candidates::new();
+        title_extra.clear();
+
+        let mut i = 0usize;
+        while i < slice.len() {
+            let doc_id = slice[i].0;
+            let mut tf_all: u32 = 0;
+            let mut tf_title: u32 = 0;
+            while i < slice.len() && slice[i].0 == doc_id {
+                let pt = slice[i].1;
+                pos_vals.push(pt & super::POS_MASK);
+                tf_all = tf_all.saturating_add(1);
+                if (pt & super::TITLE_BIT) != 0 {
+                    tf_title = tf_title.saturating_add(1);
+                }
+                i += 1;
+            }
+            all_bm.insert(doc_id);
+            let tf_a16 = tf_all.min(u32::from(u16::MAX)) as u16;
+            if tf_a16 >= 2 {
+                all_extra.push((doc_id, tf_a16));
+            }
+            pos_doc_ids.push(doc_id);
+            pos_offsets.push(pos_vals.len() as u32);
+            if tf_title > 0 {
+                title_bm.insert(doc_id);
+                let tf_t16 = tf_title.min(u32::from(u16::MAX)) as u16;
+                if tf_t16 >= 2 {
+                    title_extra.push((doc_id, tf_t16));
+                }
+            }
+        }
+        let all_pl = PostingList64::from_parts(all_bm, std::mem::take(&mut all_extra));
+        let positions = PositionList64 {
+            doc_ids: std::mem::take(&mut pos_doc_ids),
+            offsets: std::mem::take(&mut pos_offsets),
+            positions: std::mem::take(&mut pos_vals),
+        };
+        let title_pl = if title_bm.is_empty() {
+            None
+        } else {
+            Some(PostingList64::from_parts(
+                title_bm,
+                std::mem::take(&mut title_extra),
+            ))
+        };
+        writer.push_term(term, &all_pl, &positions, title_pl.as_ref())?;
+        // Reclaim Vec allocations for the next term.
+        if let Ok(ex) = Arc::try_unwrap(all_pl.extra_tf) {
+            all_extra = ex;
+        }
+        pos_doc_ids = positions.doc_ids;
+        pos_offsets = positions.offsets;
+        pos_vals = positions.positions;
+        if let Some(tpl) = title_pl
+            && let Ok(ex) = Arc::try_unwrap(tpl.extra_tf)
+        {
+            title_extra = ex;
+        }
+    }
+
+    let doc_count = doc_lengths.len() as u64;
+    let total_dl: u64 = doc_lengths.iter().map(|&(_, dl)| u64::from(dl)).sum();
+    let mut written_docs = Candidates::new();
+    for chunk in doc_lengths.chunks(DOC_LEN_BLOCK_DOCS) {
+        writer.write_doc_len_block(chunk)?;
+        if !as_base {
+            for &(d, _) in chunk {
+                written_docs.insert(d);
+            }
+        }
+    }
+
+    writer.finish(
+        doc_count,
+        doc_count as i64,
+        total_dl as i64,
+        &Candidates::new(),
+        &written_docs,
+        &BTreeMap::new(),
+    )
+}
+
 /// Streaming uncached term cursor over one [`FtsSegmentReader`].
 struct FtsTermCursor<'a> {
     reader: &'a FtsSegmentReader,
@@ -1887,6 +2101,38 @@ pub fn merge_fts_segments(
     into_base: bool,
     version_horizon: Timestamp,
 ) -> Result<IndexSegmentRef> {
+    merge_fts_segments_with_sync(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns,
+        base,
+        deltas,
+        into_base,
+        version_horizon,
+        true,
+        false,
+    )
+}
+
+/// Like [`merge_fts_segments`], allowing callers to skip `fsync` on temporary spill files
+/// (`sync = false`) and skip cross-segment overwrite masking when `disjoint = true` (e.g.
+/// parallel base-build shards from one MVCC snapshot with pairwise-disjoint `doc_id`s).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_fts_segments_with_sync(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    base: Option<&FtsSegmentReader>,
+    deltas: &[Arc<FtsSegmentReader>],
+    into_base: bool,
+    version_horizon: Timestamp,
+    sync: bool,
+    disjoint: bool,
+) -> Result<IndexSegmentRef> {
     if base.is_some() && !into_base {
         return Err(Error::InvalidQuery {
             message: "merge_fts_segments cannot include base segment when into_base is false"
@@ -1909,12 +2155,20 @@ pub fn merge_fts_segments(
 
     let n = inputs.len();
     // Compute `mask_above[i]`: documents deleted or rewritten in any strictly newer segment `j > i`.
+    // Disjoint snapshot base-build shards have zero deletes and pairwise-disjoint documents.
     let mut mask_above: Vec<Candidates> = vec![Candidates::new(); n];
-    let mut running = Candidates::new();
-    for i in (0..n).rev() {
-        mask_above[i] = running.clone();
-        running.or_assign(&inputs[i].meta.deleted);
-        running.or_assign(&inputs[i].meta.written_docs);
+    if disjoint {
+        debug_assert!(
+            inputs.iter().all(|r| r.meta.deleted.is_empty()),
+            "disjoint FTS merge inputs must have empty deleted bitmaps"
+        );
+    } else {
+        let mut running = Candidates::new();
+        for i in (0..n).rev() {
+            mask_above[i] = running.clone();
+            running.or_assign(&inputs[i].meta.deleted);
+            running.or_assign(&inputs[i].meta.written_docs);
+        }
     }
 
     let min_ts = inputs
@@ -1945,7 +2199,8 @@ pub fn merge_fts_segments(
         min_ts,
         max_ts,
         eff_lower,
-    )?;
+    )?
+    .with_sync(sync);
 
     // 1. Streaming k-way term merge (oldest -> newest so newer entries override masked older ones).
     #[derive(Eq, PartialEq)]
@@ -2014,6 +2269,16 @@ pub fn merge_fts_segments(
                 });
             }
         }
+        // Zero-allocation fast path for singleton terms appearing in only one source segment.
+        if srcs.len() == 1 {
+            let (src, ref entry) = srcs[0];
+            if let FtsAllRef::Singleton { doc_id, pos } = entry.all {
+                if !mask_above[src].contains(doc_id) {
+                    writer.push_singleton_term(&term, doc_id, pos, entry.title.is_some())?;
+                }
+                continue;
+            }
+        }
         // Sort ascending by `src` (oldest -> newest).
         srcs.sort_unstable_by_key(|(s, _)| *s);
 
@@ -2025,15 +2290,28 @@ pub fn merge_fts_segments(
             let reader = inputs[src];
             let mask = &mask_above[src];
             let raw_all = reader.read_all_posting_uncached(entry.all)?;
-            let Some(filtered_all) = raw_all.subtract_docs(mask) else {
-                continue;
+            let filtered_all = if mask.is_empty() {
+                raw_all.clone()
+            } else {
+                let Some(fa) = raw_all.subtract_docs(mask) else {
+                    continue;
+                };
+                fa
             };
             let raw_pos = reader.read_positions_uncached(entry.all)?;
-            let filtered_pos = raw_pos.filter_out(mask);
+            let filtered_pos = if mask.is_empty() {
+                raw_pos
+            } else {
+                raw_pos.filter_out(mask)
+            };
             let filtered_title = match entry.title {
                 Some(tr) => {
                     let raw_t = reader.read_title_posting_uncached(tr, &raw_all)?;
-                    raw_t.subtract_docs(mask)
+                    if mask.is_empty() {
+                        Some(raw_t)
+                    } else {
+                        raw_t.subtract_docs(mask)
+                    }
                 }
                 None => None,
             };

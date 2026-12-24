@@ -425,6 +425,23 @@ impl LsmStorage {
             .backfill_write(index, t0, entries, split, manifest, files)
     }
 
+    /// Writes sorted arena-backed backfill entries into ordered-index runs without per-row heap
+    /// allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backfill_write_arena(
+        &self,
+        index: IndexId,
+        t0: Timestamp,
+        bytes: &[u8],
+        entries: &[(u32, u32, u64)],
+        split: bool,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<Vec<RunRef>> {
+        self.0
+            .backfill_write_arena(index, t0, bytes, entries, split, manifest, files)
+    }
+
     /// Merges a backfill's spilled runs.
     ///
     /// # Errors

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rizzdb_demo_shop::http::{DemoHttpServer, default_assets_dir, record_open_ms};
-use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
+use rizzdb_demo_shop::seed::{Scale, open_or_create, open_or_create_with_workers, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 
 #[allow(clippy::disallowed_methods)] // standalone CLI binary outside deterministic simulation
@@ -24,6 +24,7 @@ fn main() {
     let mut assets_dir = default_assets_dir();
     let mut scale = Scale::Medium;
     let mut seed_only = false;
+    let mut workers: Option<usize> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -38,12 +39,16 @@ fn main() {
             "--scale" => {
                 let s = args.next().expect("missing --scale value");
                 scale = Scale::parse(&s)
-                    .expect("invalid --scale (expected small|medium|large|xl|1m|xxl|2.5m)");
+                    .expect("invalid --scale (expected small|medium|large|xl|1m|xxl|2.5m|10m)");
+            }
+            "--workers" => {
+                let raw = args.next().expect("missing --workers value");
+                workers = Some(raw.parse::<usize>().expect("invalid --workers integer"));
             }
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--database-url postgres://...] [--metrics-url http://...:9100/metrics] [--dir DIR] [--assets-dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
+                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--database-url postgres://...] [--metrics-url http://...:9100/metrics] [--dir DIR] [--assets-dir DIR] [--scale small|medium|large|xl|1m|xxl|2.5m|10m] [--workers N] [--seed-only]"
                 );
                 return;
             }
@@ -77,7 +82,11 @@ fn main() {
     let t0 = Instant::now();
     // The index files the open reads whole, read ahead in parallel with it (`prefetch`).
     let _prefetch = rizzdb_demo_shop::prefetch::start(&dir);
-    let (db, events) = open_or_create(&dir).expect("open_or_create");
+    let open = |p: &std::path::Path| match workers {
+        Some(w) => open_or_create_with_workers(p, w),
+        None => open_or_create(p),
+    };
+    let (db, events) = open(&dir).expect("open_or_create");
     let summary = seed_database(&db, &events, scale).expect("seed_database");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     record_open_ms(elapsed_ms);
@@ -94,7 +103,7 @@ fn main() {
         db.close().expect("db.close");
         // Reopened once: the open's new manifest lets the runs the seed's compaction replaced
         // be deleted, so the image holds none (every instance would delete them at its open).
-        let (db, events) = open_or_create(&dir).expect("reopen");
+        let (db, events) = open(&dir).expect("reopen");
         drop(events);
         db.close().expect("db.close");
         return;
