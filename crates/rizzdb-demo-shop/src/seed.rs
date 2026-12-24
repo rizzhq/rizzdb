@@ -21,10 +21,12 @@ pub enum Scale {
     Large,
     /// 1M-product challenge preset: 1,000,000 products, 20k users, 50k orders (~125k order items).
     Xl,
+    /// Out-of-RAM 2.5M-product preset: 2,500,000 products, 25k users, 60k orders (~1.1-1.3 GB on disk).
+    Xxl,
 }
 
 impl Scale {
-    /// Parses `"tiny"`, `"small"`, `"medium"`, `"large"`, or `"xl"` / `"1m"` (ASCII case-insensitive).
+    /// Parses `"tiny"`, `"small"`, `"medium"`, `"large"`, `"xl"` / `"1m"`, or `"xxl"` / `"2.5m"` (ASCII case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "tiny" => Some(Self::Tiny),
@@ -32,6 +34,7 @@ impl Scale {
             "medium" => Some(Self::Medium),
             "large" => Some(Self::Large),
             "xl" | "1m" => Some(Self::Xl),
+            "xxl" | "2.5m" => Some(Self::Xxl),
             _ => None,
         }
     }
@@ -44,6 +47,7 @@ impl Scale {
             Self::Medium => (10_000, 10_000, 40_000),
             Self::Large => (50_000, 20_000, 100_000),
             Self::Xl => (1_000_000, 20_000, 50_000),
+            Self::Xxl => (2_500_000, 25_000, 60_000),
         }
     }
 }
