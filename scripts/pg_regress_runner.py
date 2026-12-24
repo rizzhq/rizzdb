@@ -6,7 +6,7 @@ and `column` storage layouts, enforcing zero failures and machine-checked `@skip
 
 Supported comment directives inside `.sql` files:
   - `-- @skip[non-goal:<reason>]: <description>`
-  - `-- @skip[planned:ISS-XXXX]: <description>`
+  - `-- @skip[planned:IS-XXXX]: <description>`
   - `-- @unordered`      (next SELECT compares rows as an unordered multiset)
   - `-- @sqlstate`       (next statement enforces exact SQLSTATE match on error)
   - `-- @row_only`       (file-level: pure scalar tests without CREATE TABLE; run once)
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:ISS-[a-z0-9]{4})\]:\s+(\S.*)$")
+SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:IS-[a-z0-9]{4})\]:\s+(\S.*)$")
 CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
 HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE)
 
@@ -31,7 +31,7 @@ HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE
 class SkipTag:
     file: str
     line: int
-    category: str  # e.g. "non-goal:plpgsql" or "planned:ISS-bkqg"
+    category: str  # e.g. "non-goal:plpgsql" or "planned:IS-bkqg"
     detail: str
 
 
@@ -65,8 +65,8 @@ class FileOutcome:
 
 
 def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
-    """Validate that every `planned:ISS-XXXX` skip tag points to an existing open issue file."""
-    issues_dir = repo_root / "docs" / "issues"
+    """Validate that every `planned:IS-XXXX` skip tag points to an existing open issue file."""
+    issues_dir = repo_root / "docs" / "records" / "issues"
     issue_status: dict[str, str] = {}
     if issues_dir.is_dir():
         for p in issues_dir.glob("*.md"):
@@ -77,7 +77,7 @@ def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
                     if line.startswith("status:"):
                         status = line.split(":", 1)[1].strip()
                         break
-                issue_status[f"ISS-{prefix}"] = status
+                issue_status[f"IS-{prefix}"] = status
     for tag in tags:
         if tag.category.startswith("planned:"):
             issue_id = tag.category.split(":", 1)[1]
@@ -285,7 +285,7 @@ def parse_pg_regress_text(
             if not m:
                 raise ValueError(
                     f"{filename}:{lineno}: malformed @skip tag (must be "
-                    "`-- @skip[non-goal:<reason>]: <desc>` or `-- @skip[planned:ISS-XXXX]: <desc>`): "
+                    "`-- @skip[non-goal:<reason>]: <desc>` or `-- @skip[planned:IS-XXXX]: <desc>`): "
                     f"{stripped}"
                 )
             skip_tags.append(

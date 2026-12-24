@@ -1,0 +1,85 @@
+# SQL Reference
+
+RizzDB implements a coherent SQL dialect following PostgreSQL conventions (`$1` parameters, `::`
+casts, `->`/`->>`, `ILIKE`, `ON CONFLICT`, `RETURNING`, `COPY`) with non-conflicting extensions
+for per-table storage layouts, faceted bitmap indexes, and full-text search.
+
+For wire protocol compatibility and differences from PostgreSQL, see
+[PostgreSQL Compatibility](postgresql-compatibility.md).
+
+## Data Types
+
+| Category | Types | Notes |
+| --- | --- | --- |
+| Integers | `SMALLINT` (`INT2`), `INT` (`INTEGER`, `INT4`), `BIGINT` (`INT8`) | Width-preserving checked arithmetic |
+| Floating point | `REAL` (`FLOAT4`), `DOUBLE PRECISION` (`FLOAT8`) | Signed zero `-0.0` normalized to `0.0` |
+| Exact decimal | `DECIMAL(p, s)` / `NUMERIC(p, s)` | Exact 128-bit up to 38 digits (`1 ≤ p ≤ 38`, `0 ≤ s ≤ p`) |
+| Boolean | `BOOL` / `BOOLEAN` | Accepts `'t'`/`'f'`, `'yes'`/`'no'`, `'on'`/`'off'`, `'1'`/`'0'` |
+| Text & binary | `TEXT`, `VARCHAR(n)`, `CHAR(n)`, `BYTEA` | UTF-8 text; values up to 1 GiB |
+| Date & time | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Microsecond timestamps; `TIMESTAMPTZ` is UTC-only |
+| Identifiers | `UUID` | Native 16-byte RFC 4122; `gen_random_uuid()` |
+| Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>` |
+| Arrays | `T[]` (1D native arrays over any scalar type) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `unnest` |
+
+## Expressions & Built-in Functions
+
+- **Literals & casts:** `::type`, `CAST(expr AS type)`, typed literals (`DATE '...'`, `UUID '...'`,
+  etc.), dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), `E'...'` escapes, radix integer
+  literals (`0x`, `0o`, `0b`), and `_` digit separators.
+- **Comparison & logic:** `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `BETWEEN`,
+  `IN`, `LIKE` / `ILIKE` (with `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`), `CASE`,
+  `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`.
+- **String:** `||`, `TRIM`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`,
+  `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`, `CONCAT_WS`, `LOWER`,
+  `UPPER`.
+- **Math:** `+`, `-`, `*`, `/`, `%`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`.
+- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`.
+- **JSON:** `->`, `->>` (including negative array indexes), `json_extract`, `json_build_object` /
+  `jsonb_build_object`, and dot-path expressions (`col.key`).
+- **Arrays & set-returning functions:** `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`,
+  `array_position`, standalone `unnest(...)`, `generate_subscripts(...)`, and `generate_series(...)`.
+- **Introspection:** `pg_typeof`, `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`,
+  `pg_table_is_visible`, `pg_get_serial_sequence`, plus `pg_catalog` and `information_schema`.
+
+## DDL & Constraints
+
+- **Tables:** `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `ALTER TABLE ADD / DROP /
+  RENAME COLUMN`, `TRUNCATE [TABLE] ... [RESTART | CONTINUE IDENTITY]`. Tables with or without a
+  `PRIMARY KEY` (single or composite, up to 16 columns) are supported.
+- **Constraints:** `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY`
+  (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`).
+- **Schemas, views & sequences:** `CREATE` / `DROP SCHEMA [RESTRICT | CASCADE]` with
+  `SET search_path`, `CREATE [OR REPLACE] VIEW` / `DROP VIEW`, `CREATE` / `ALTER` / `DROP SEQUENCE`,
+  `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`
+  (`OVERRIDING {SYSTEM | USER} VALUE`), `nextval`/`currval`/`lastval`/`setval`.
+
+## Queries, DML & `COPY`
+
+- **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins, `GROUP BY`,
+  `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`), `DISTINCT`,
+  `LIMIT`/`OFFSET`, `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`), derived
+  tables, scalar/`IN`/`EXISTS` correlated subqueries, `FROM (VALUES ...)`, and window functions
+  (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, named `WINDOW`, `ROW_NUMBER`,
+  `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
+- **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT DO NOTHING |
+  DO UPDATE`, `UPDATE`, `DELETE`, and `RETURNING` on `INSERT`/`UPDATE`/`DELETE`.
+- **Bulk transfer:** `COPY table [(cols)] FROM STDIN [WITH (FORMAT text|csv, HEADER ...)]` and
+  `COPY table | (SELECT ...) TO STDOUT [WITH (FORMAT text|csv, HEADER ...)]`.
+- **Query plans:** `EXPLAIN` and `EXPLAIN ANALYZE`.
+
+## Transactions & Locking
+
+- `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`.
+- Transactional DDL (including interleaved DDL and DML inside `BEGIN ... COMMIT`).
+- Row locking: `SELECT ... FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE [NOWAIT |
+  SKIP LOCKED]`.
+
+## RizzDB-Native Extensions
+
+| Feature | Syntax | Purpose |
+| --- | --- | --- |
+| Per-table storage | `CREATE TABLE ... WITH (storage = 'row' \| 'column')` | Choose row-primary or column-primary storage per table |
+| Ordered index | `CREATE [UNIQUE] INDEX ... USING ORDERED (col ASC\|DESC, ...)` | Range/prefix lookups and `ORDER BY ... LIMIT` Top-N |
+| Bitmap / facet index | `CREATE INDEX ... USING BITMAP (col, num BANDS (...))` or `USING BITMAP (json_col)` | Disjunctive faceted filters over scalar columns, numeric bands, or dynamic JSON paths |
+| Full-text search | `CREATE INDEX ... USING FULLTEXT (col1, col2, ...)`, `fts_match('...')`, `MATCH (...) AGAINST ('...')`, `bm25()` | Disk-backed BM25 ranking, exact phrases, typo fallback |
+| Maintenance & backup | `CHECKPOINT`, `COMPACT [TABLE] name`, `VERIFY DATABASE`, `BACKUP TO 'name'` | Explicit flush, compaction, online verification, and snapshot backup (gated on server by `--allow-maintenance` / `--backup-root`) |

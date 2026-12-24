@@ -2,7 +2,7 @@
 -- Covers POSIX regex operators (~, ~*, !~, !~*), anchors, quantifiers, NULL propagation, and 2201B errors.
 
 -- @skip[non-goal:tcl-regex-extensions]: Tcl backreferences (\1), lookahead/lookbehind (?=/?<=), \m/\M word bounds
--- @skip[planned:ISS-0023]: regexp_match / regexp_matches (return text[] arrays)
+-- @skip[planned:IS-0023]: regexp_match / regexp_matches (return text[] arrays)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) pg_proc regex index-plan text checks
 
 -- Basic matching and anchors

@@ -1,5 +1,5 @@
 //! Live `pgwire` pinning tests for every intentional (`keep`) PostgreSQL behavioural difference
-//! and dialect contract catalogued in `docs/postgresql-compatibility.md` (`ADR-0005`, `ADR-0026`,
+//! and dialect contract catalogued in `docs/user/reference/postgresql-compatibility.md` (`ADR-0005`, `ADR-0026`,
 //! `ADR-0057`, `ADR-0058`, `ADR-0062`, `ADR-0082`).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]

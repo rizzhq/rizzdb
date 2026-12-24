@@ -1,0 +1,54 @@
+---
+id: ADR-0109
+title: "Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification"
+status: accepted
+created: 2026-12-23
+issues: [IS-ha3f]
+---
+
+# ADR-0109 — Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification
+
+## Context
+
+Previously, `SessionGucs` mutated fields in place with no transaction nesting stack (`SET LOCAL`
+was rejected with `0A000`, `ROLLBACK` and error-aborts left `SET`/`RESET` changes active, and
+`ParameterStatus` drifted on rollback), `rizzdb-query/src/sql/{fk,dml}.rs` duplicated row-level
+FK enforcement from `rizzdb-exec/src/fk.rs`, `CREATE VIEW` did not schema-qualify unqualified
+sequence literals (`nextval('seq')`), `parse_table_name` and `copy.rs` stripped explicit `public.`
+prefixes (allowing `search_path` to shadow `public.<table>`), and `with_stmt_savepoint` lacked an
+RAII unwind guard.
+
+## Decision
+
+1. **PostgreSQL 4-state transactional `GucStack`** (following
+   `refs/postgres/src/backend/utils/misc/guc.c:2042-2360`): `SessionGucs` maintains a per-GUC
+   stack of `(nest_level, state, prior, masked)` frames (`Save`, `Local`, `Set`, `SetLocal`)
+   driven by `SqlSession` transaction and savepoint lifecycle hooks (`at_start_txn`,
+   `new_nest_level`, `at_eoxact`). `SET LOCAL` outside an explicit transaction block emits notice
+   `25P01` and is a no-op; `RELEASE SAVEPOINT` merges frames into the parent nesting level;
+   `ROLLBACK`, `ROLLBACK TO SAVEPOINT`, error-abort, and `SET LOCAL` commits enqueue `GUC_REPORT`
+   updates drained as pgwire `ParameterStatus` frames before `ReadyForQuery`.
+2. **Single-source FK & constraint helpers:** `rizzdb-exec` exports `check_row_foreign_keys` and
+   `fk_display_name` as the sole runtime FK implementation; `rizzdb-query/src/sql/constraints.rs`
+   holds only DDL FK validation and `CompiledTableConstraints` / `InsertFkValidator` helpers
+   shared with `COPY FROM STDIN`, and duplicate `sql/{fk,dml}.rs` are removed.
+3. **Complete bind-time qualification & RAII statement savepoints:** `bind_view_definition`
+   qualifies unqualified sequence literals in `nextval`/`currval`/`setval` via
+   `CatalogLookup::resolve_sequence` alongside table and nested-view qualification; `parse_table_name`
+   and `COPY` preserve explicit `public.` qualification; `with_stmt_savepoint` uses an RAII
+   `StmtSavepointGuard` that rolls back on both error and panic unwind.
+
+## Alternatives considered
+
+- **Snapshot-copying the full `SessionGucs` struct per savepoint:** cannot distinguish `SET` vs
+  `SET LOCAL` (`SetLocal` + `masked` value restored on `COMMIT` vs `prior` restored on `ROLLBACK`)
+  or `RELEASE SAVEPOINT` merge semantics.
+- **Keeping separate FK validators in `rizzdb-query` and `rizzdb-exec`:** creates drift risk
+  between SQL DML and `COPY FROM STDIN`.
+
+## Consequences
+
+- `SET`, `SET LOCAL`, `RESET`, `RESET ALL`, savepoints, error-aborts, and `ParameterStatus` match
+  PostgreSQL 19 semantics over `pgwire`.
+- Explicit `public.<table>` references in SQL and `COPY` are immune to `search_path` shadowing.
+- Duplicate FK/DML code is eliminated (`-450+` lines of duplicate logic).

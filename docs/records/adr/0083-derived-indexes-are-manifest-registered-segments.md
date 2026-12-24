@@ -1,0 +1,150 @@
+---
+id: ADR-0083
+title: "Derived indexes are manifest-registered segments with signed deltas"
+status: accepted
+created: 2026-12-15
+issues: [IS-jcnp, IS-kjhz, IS-wwe3, IS-hxy9]
+---
+
+# ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
+
+## Context
+
+ADR-0077 gives bitmap, JSON path and full-text indexes one lifecycle of an in-memory delta and
+immutable segments, and leaves one question to a prototype: a separate segment per index, or
+an index section inside each data run. Today the bitmap index is fully resident, persisted as
+one whole-snapshot file registered in the manifest (ADR-0022), with a per-row latest-value
+table in the writer; full-text and JSON indexes are sidecar files outside the manifest that
+are rebuilt after an unclean shutdown.
+
+`experimental/rizzdb-bitmap-proto` reads the e-shop and `fts-probe` facet queries from 1 to 64
+immutable pieces and checks every answer against the resident index. Bench-host medians
+([iss-jcnp-results.md](../experiments/iss-jcnp-results.md), run `ms36-bitmap-2`, 200 000 rows):
+
+- One piece reads like the resident index (`fts-probe` facets: 66 vs 66–68 µs).
+- Pieces that only list the rows they wrote, so that readers mask older pieces, cost per
+  piece whatever their size: two pieces 1.2–3.8× of one, sixteen 2.4–18×, sixty-four 4–52×.
+  This is all an index inside data runs can offer, and its piece count is the run count of
+  the row tree (4 to 12 level-0 runs plus one per level).
+- Deltas that name the rows that lost each value cost by their content: one delta holding 1 %
+  of the rows costs 1.06–1.09× of one piece, one holding 25 % costs 1.14–1.33×.
+- Merging pieces costs 0.1–34 ms; building one from 200 000 rows costs 20–80 ms, and an in-run
+  index is built from rows at every compaction of its run.
+
+## Decision
+
+**Separate segments.** A derived index is a set of its own immutable segment files registered
+in the manifest. No index data is stored in data runs; the run format does not change.
+
+**Common lifecycle** (bitmap and facet, JSON path, full-text):
+
+- An in-memory delta with a fixed byte cap receives prepared changes at publish.
+- Flushing the delta writes a segment covering a commit-timestamp range. It is live once a
+  synced manifest edit (ADR-0036) references it; the edit names the index, the range and the
+  segments it replaces.
+- Merging runs in maintenance beside compaction, by the index's own policy, independent of
+  the row tree's shape.
+- Recovery loads the segments the manifest names and replays the WAL above the newest
+  segment's range into the delta. Nothing is rebuilt by a table scan.
+- Backup, drop and retirement treat segments as they treat run files (ADR-0040).
+- Segment blocks are read through the shared block cache; decoded bitmaps of hot values are
+  cached, since decoding per query costs 1.6–2.9×.
+
+**Bitmap segments.** One *base* segment holds value to row bitmap for every row up to its
+timestamp. A *delta* segment and the in-memory delta hold, per value, the rows that gained it
+and the rows that lost it. The lost value comes from the row's old image in commit
+preparation, so the writer keeps no per-row latest-value table and segments keep no
+written-row masks. A row whose value did not change is in neither set.
+
+**Merge policy.** At most one base and a bounded number of delta segments per index (first
+bound: 4). Deltas merge among themselves; when they hold more than a fixed share of the
+base's rows (first value: 2 %), they merge into a new base.
+
+**Snapshots.** The rule of ADR-0008 stays: the index answers exactly for rows outside the
+dirty set and rechecks dirty rows against the row version at the reader's snapshot. The
+dirty set covers changes above the version horizon and lives in the delta and in each
+segment's footer; a merge drops rows settled below the horizon.
+
+## Alternatives considered
+
+- **Index section inside each data run:** readers must mask across every run (2.4–52× at 16–64
+  pieces), a run cannot name lost values without reading older runs, the index is rebuilt
+  from rows at every compaction, and the run format changes for every index family.
+- **Segments with written-row masks instead of signed deltas:** no need for the old image, but
+  even a 1 % second piece costs 1.2–1.6×.
+- **Keep the resident whole-snapshot file:** memory proportional to the index and a full
+  rewrite per persist; the reason for MS-0040.
+
+## Consequences
+
+- MS-0040 depends on MS-0039's prepared index deltas for the old image.
+- Its facet criterion (within 10 % of the baseline) holds in the prototype only while deltas
+  hold about 1 % of the rows (1.06–1.09×). The merge thresholds above are set for that and must
+  be measured again with the real delta and snapshot recheck, which the prototype lacks.
+- JSON path segments use the bitmap format keyed by path and value. Full-text segments use the
+  same lifecycle; their content is decided in MS-0040.
+- The prototype's e-shop evaluator is 3.5× slower than the engine's on one piece. That is the
+  evaluator, not the format, but MS-0040 must keep the engine's evaluator when it moves it
+  onto segments.
+
+## Amendments
+
+### 2026-12-18, IS-kjhz
+
+Concrete storage, cache, and concurrency contracts adopted across all derived-index segment families:
+
+- **Manifest & file registration (`rizzdb-log`):** `FileKind::IndexSegment` (`<id:020>.seg`,
+  8-byte magic `RZSEG\0\0\x01`, fixed 48-byte `RZSF` CRC-32C footer), manifest record
+  `KIND_INDEX_SEGMENTS = 6` (`ManifestV2::index_segments: BTreeMap<IndexId, IndexSegmentsEntry>`),
+  and edit `OP_INDEX_SEGMENTS = 6` (`Set`, `Flush`, `Merge`, `RaiseReplayFrom`, `Remove`).
+  `IndexSegmentFamily` distinguishes `Bitmap`, `JsonBitmap`, and `Fulltext`. All registered `.seg`
+  files participate in `ManifestV2::files()`, `min_replay_from()`, online backup, orphan cleanup,
+  and file retirement identically to LSM runs.
+- **Shared block cache (`rizzdb-lsm`):** `BlockCache` stores opaque `Arc<dyn Any + Send + Sync>`
+  custom entries (`get_custom_any` / `insert_custom_any`) billed against the single
+  `MemoryManager`-governed LRU cache.
+- **Lock hierarchy & deferred retirement (`rizzdb-txn`, `rizzdb-index`):** Per-index I/O
+  serialization (`io_lock`, acquired in ascending `IndexId` order) sits above `manifest`, which
+  sits above leaf per-index `state`; `CommitSection` acquires only leaf `state`. Replaced `.seg`
+  files are retired via `defer_retire(RetireQueue)` on `BitmapSegmentReader`, closing the file
+  handle in `Drop` before queuing deletion (`ADR-0036`) so active snapshots remain readable.
+- **LSM GC coordination:** `cap_gc_horizon` caps LSM GC at `min(replay_from)` across all live
+  segmented indexes, and maintenance unblocks stalled GC horizons by flushing or emitting
+  `RaiseReplayFrom`.
+
+### 2026-12-18, IS-wwe3
+
+Full-text segment layout and query/lifecycle contracts (`IndexSegmentFamily::Fulltext = 2`):
+
+- **64-bit row identity & segment layout (`rizzdb-index`):** Every posting, position list,
+  document-length block, deleted-doc bitmap, and dirty-row set uses full 64-bit `RowId`
+  (`PostingList64`, `PositionList64`, `Roaring64`). Segments reuse `FileKind::IndexSegment`
+  (`RZSEG\0\0\x01` header + 48-byte `RZSF` CRC-32C footer) with 128-term front-coded CRC-32C
+  dictionary blocks, 1024-bit per-block Bloom filters, lazy per-term posting/position blobs, and
+  chunked `DocLenBlock::{Dense,Sparse}` blocks carrying 128-doc `sub_min_dl` bounds for exact
+  64-bit Block-Max WAND. All decoded blocks share `SegmentCache` (`BlockCache`).
+- **Signed multi-layer evaluation & BM25 statistics:** Queries read a wait-free `FtsSnapshot`
+  combining `base + deltas + frozen + active`. Corpus `doc_count` and `total_doc_len` are summed
+  across layers (`i64` signed deltas in delta segments/memtables); newer layers mask older layers
+  via `written_docs` / `deleted` bitmaps so BM25 scoring, 2× title boost, prefix (`0.75×`), typo
+  (`0.55×`), and phrase queries match single-layer semantics bit-for-bit.
+- **No size cap and no silent table-scan fallback:** The legacy 1 GiB `.fts` file cap and
+  `scan_fallback` table-scan mode are removed. Initial base builds and streaming k-way segment
+  merges spill/stream without holding the corpus in memory; dropped or unavailable indexes return
+  `Error::NotCovered` instead of silently scanning the base table.
+
+### 2026-12-18, IS-hxy9
+
+Deleted the legacy resident bitmap index writer, whole-snapshot `.idx` persistence, synchronous
+handover (`SyncReps`), and `.fts`/`.jbm` sidecar lifecycle across `rizzdb-index` and `rizzdb-txn`:
+
+- **Single derived-index lifecycle:** All three derived index families (`Bitmap`, `JsonBitmap`,
+  `Fulltext`) exist solely as manifest-registered `.seg` files and bounded in-memory signed deltas.
+  Unclean-shutdown recovery loads `.seg` metadata from the manifest and replays WAL from each
+  index's `replay_from` without full table-scan rebuilds.
+- **Maintenance & retirement invariants:** Background segment maintenance (`unblock_gc_horizon`,
+  `flush_oldest_frozen`, `merge_if_needed`) acquires per-index `io_lock` non-blockingly via
+  `try_lock_io()`, yielding immediately if a checkpoint or `CREATE INDEX` holds `io_lock`.
+  Checkpoints always drain `RetireQueue` via `manifest.cleanup()` even on the no-op fast path so
+  files retired after a concurrent drop + reader release are reclaimed promptly.
+

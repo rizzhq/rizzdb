@@ -1,5 +1,5 @@
 //! Single multi-engine driver binary for the standing comparison table
-//! (`docs/experiments/comparison-table.md`): runs RizzDB, PostgreSQL (Unix socket via `postgres`),
+//! (`docs/records/experiments/comparison-table.md`): runs RizzDB, PostgreSQL (Unix socket via `postgres`),
 //! and SQLite (in-process via bundled `rusqlite`) using the identical ChaCha8 generator, load,
 //! statements, latency accounting, and JSON reporting.
 

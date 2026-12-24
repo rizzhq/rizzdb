@@ -271,7 +271,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             f"from sqlalchemy.testing.suite import (  # noqa: F401\n{imports_body})\n",
             encoding="utf-8",
         )
-        # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:ISS-XXXX`).
+        # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:IS-XXXX`).
         deselect_reasons: dict[str, str] = {
             "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
             "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",

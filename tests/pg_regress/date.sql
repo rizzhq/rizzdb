@@ -2,7 +2,7 @@
 -- Covers DATE literals, leap years, comparisons, EXTRACT, DATE_TRUNC, casts, and invalid dates.
 
 -- @skip[non-goal:pg-special-datetime]: PG special date strings (infinity, -infinity, today, yesterday, tomorrow, BC dates, Julian/non-ISO DateStyle)
--- @skip[planned:ISS-0023]: INTERVAL arithmetic, generate_series(date, ...), make_date, date_bin
+-- @skip[planned:IS-0023]: INTERVAL arithmetic, generate_series(date, ...), make_date, date_bin
 
 DROP TABLE IF EXISTS pg_date_tbl;
 CREATE TABLE pg_date_tbl (id BIGINT PRIMARY KEY, f1 DATE);

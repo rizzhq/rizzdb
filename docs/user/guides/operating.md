@@ -1,0 +1,109 @@
+# Operating `rizzdb-server`
+
+`rizzdb-server` is RizzDB's standalone PostgreSQL v3.0 wire-protocol server. It exposes SQL over
+TCP/TLS (`--listen`), optional HTTP health/readiness/metrics endpoints (`--metrics-listen`), and
+an offline read-only integrity verifier (`rizzdb-server verify --data <dir>`).
+
+For the full table of CLI flags, environment variables, and metrics, see
+[Server CLI & Metrics](../reference/server-cli.md).
+
+## Production Startup Example
+
+```bash
+RIZZDB_PASSWORD=change-me rizzdb-server \
+  --data /var/lib/rizzdb \
+  --listen 0.0.0.0:5432 \
+  --metrics-listen 0.0.0.0:9100 \
+  --user rizzdb \
+  --tls-cert /etc/rizzdb/tls/tls.crt \
+  --tls-key /etc/rizzdb/tls/tls.key \
+  --require-tls \
+  --backup-root /backups \
+  --allow-maintenance \
+  --shutdown-drain-secs 30
+```
+
+## Authentication & TLS
+
+- Pass credentials via `--password-file <path>` or `RIZZDB_PASSWORD` rather than `--password` so
+  secrets stay out of process argument lists.
+- Default authentication is `SCRAM-SHA-256`. Over TLS, `rizzdb-server` also advertises
+  `SCRAM-SHA-256-PLUS` (`tls-server-end-point` channel binding) and rejects downgrade attempts.
+- Enable `--require-tls` on any non-loopback listener so cleartext startup packets are rejected
+  before authentication.
+
+## Health, Readiness & Metrics
+
+When `--metrics-listen <addr>` is configured, `rizzdb-server` serves HTTP/1.1:
+
+| Endpoint | Purpose | Response |
+| --- | --- | --- |
+| `GET /healthz` | Liveness probe | `200 OK` while the process is alive |
+| `GET /readyz` | Readiness probe | `200 OK` after WAL recovery; `503` while draining or shutting down |
+| `GET /metrics` | Prometheus scrape | Storage, WAL, MVCC, memory pool, connection, and scrub counters |
+
+## Graceful `SIGTERM` Shutdown
+
+On `SIGTERM` or `SIGINT`, `rizzdb-server` performs a two-phase drain:
+
+1. Flips `/readyz` to `503` and rejects new connections while keeping `CancelRequest` active.
+2. Closes idle connections and gives in-flight transactions up to `--shutdown-drain-secs` (default
+   `30` s) to finish.
+3. Escalates on deadline or a second signal, cancels remaining queries, seals the WAL, and closes
+   the database cleanly.
+
+## Container Image
+
+Build the non-root container image from the repository root:
+
+```bash
+docker build -f crates/rizzdb-server/Dockerfile -t rizzdb-server:latest .
+```
+
+The image runs as `UID 10001` (`rizzdb`), uses `STOPSIGNAL SIGTERM`, exposes ports `5432` and
+`9100`, and supports Kubernetes `readOnlyRootFilesystem: true` with `/data` and `/backups` mounted
+as writable volumes.
+
+## Maintenance, Backups & Integrity Verification
+
+### Online SQL maintenance (`--allow-maintenance`)
+
+Run outside a transaction block:
+
+```sql
+CHECKPOINT;                  -- Flush dirty state and advance WAL truncation
+COMPACT TABLE products;      -- Trigger compaction for a table
+VERIFY DATABASE;             -- Online read-only checksum & cross-structure verification
+```
+
+### Online backup & cold restore (`--backup-root <dir>`)
+
+`BACKUP TO '<subdir>'` writes a consistent point-in-time snapshot strictly inside `--backup-root`
+without blocking concurrent reads or writes. `scripts/rizzdb-backup.py` automates online backup,
+offline verification, upload to `gs://`, `s3://`, or `file://`, and cold restore onto a fresh node:
+
+```bash
+# Backup, verify, and upload to GCS or S3
+RIZZDB_PASSWORD=... python3 scripts/rizzdb-backup.py backup \
+  --host 127.0.0.1 --port 5432 --user rizzdb --tls \
+  --staging-root /backups \
+  --uri gs://my-bucket/rizzdb
+
+# Cold-bootstrap an empty data directory from the latest backup
+python3 scripts/rizzdb-backup.py restore \
+  --uri gs://my-bucket/rizzdb \
+  --target-dir /data
+```
+
+### Offline verification & background scrubbing
+
+Verify a stopped data directory or backup snapshot without mutating files (non-zero exit on any
+corruption):
+
+```bash
+rizzdb-server verify --data /var/lib/rizzdb --json
+```
+
+To continuously detect latent storage bit-rot while running, enable rate-limited background
+scrubbing (`--scrub-interval-secs 3600 --scrub-bytes-per-sec 10485760`) and monitor
+`rizzdb_scrub_*` metrics.

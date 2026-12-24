@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/bench/pg_extensions_bench.py (ISS-4v9c)."""
+"""Unit tests for scripts/bench/pg_extensions_bench.py (IS-4v9c)."""
 
 from __future__ import annotations
 

@@ -7,7 +7,7 @@
 //! and struct-field/call-site `VfsReadFile` tracking, paired with `proc-macro2` 60-token
 //! normalized shingling for DRY clone detection.
 //!
-//! See `docs/readiness-rubric.md` for the BARS 1–10 rubric paired with this telemetry.
+//! See `docs/project/readiness-rubric.md` for the BARS 1–10 rubric paired with this telemetry.
 
 use crate::count::{SUPPORT_FILES, test_files, tracked_rust_files};
 use crate::tokens::{Kind, Tok, lex};

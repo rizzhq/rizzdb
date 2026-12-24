@@ -4,7 +4,7 @@
 
 -- @skip[non-goal:exclude-constraint]: ON CONFLICT ON CONSTRAINT exclusion_constraint
 -- @skip[non-goal:partial-unique-index]: partial unique index inference predicates
--- @skip[planned:ISS-0020]: partitioned table ON CONFLICT routing
+-- @skip[planned:IS-0020]: partitioned table ON CONFLICT routing
 -- @skip[non-goal:trigger]: BEFORE/AFTER triggers firing on upsert
 
 DROP TABLE IF EXISTS pg_ic_tbl;
