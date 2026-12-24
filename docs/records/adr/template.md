@@ -3,7 +3,7 @@ id: ADR-NNNN
 title: "Title of the decision"
 status: proposed           # proposed | accepted | superseded | deprecated
 created: YYYY-MM-DD
-issues: [ISS-NNNN]         # the issues that make or amend it
+issues: [IS-XXXX]          # the issues that make or amend it
 # superseded-by: [ADR-NNNN]; superseded-in-part-by: [...]; amended-by: [...]; note: "..."
 ---
 
@@ -28,9 +28,13 @@ The decision, stated so that an implementer can follow it without further interp
 
 What becomes easier, what becomes harder, what we must revisit and when.
 
+## References
+
+- Verified `refs/<repo>/<path>` pointers studied for this decision (or `n/a`).
+
 ## Amendments
 
-Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, ISS-NNNN`),
+Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, IS-XXXX`),
 saying what no longer holds and where the change is recorded; the front matter gets
 `amended-by` or `superseded-in-part-by` when another ADR makes the change. Cite symbols, not
 line numbers.
