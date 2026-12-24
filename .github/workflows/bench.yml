@@ -1,6 +1,6 @@
 name: Bench
 
-# A measurement run on the GCP bench host (docs/bench-gcp.md), started by hand:
+# A measurement run on the GCP bench host (docs/project/bench-gcp.md), started by hand:
 #   gh workflow run bench.yml -f suite=smoke
 #   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches \
 #     -f ref=main -f 'inputs[suite]=smoke'

@@ -2,7 +2,7 @@
 -- Covers single/multi-row INSERT, column permutation, DEFAULT VALUES, INSERT ... SELECT,
 -- expression values, type coercion, and error atomicity.
 
--- @skip[planned:ISS-0020]: partitioned table routing (CREATE TABLE ... PARTITION BY)
+-- @skip[planned:IS-0020]: partitioned table routing (CREATE TABLE ... PARTITION BY)
 -- @skip[non-goal:array-subscript-assign]: array column subscript assignments
 -- @skip[non-goal:trigger]: BEFORE/AFTER INSERT triggers
 

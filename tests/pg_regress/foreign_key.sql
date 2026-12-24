@@ -5,7 +5,7 @@
 -- @skip[non-goal:deferrable-constraint]: DEFERRABLE / INITIALLY DEFERRED FK checks
 -- @skip[non-goal:match-full-partial]: MATCH FULL / MATCH PARTIAL composite FK clauses
 -- @skip[non-goal:trigger]: triggers interacting with cascading FK updates/deletes
--- @skip[planned:ISS-0020]: partitioned foreign key targets and children
+-- @skip[planned:IS-0020]: partitioned foreign key targets and children
 -- @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005; ON UPDATE tested on UNIQUE parent key)
 
 DROP TABLE IF EXISTS pg_fk_child_restrict;

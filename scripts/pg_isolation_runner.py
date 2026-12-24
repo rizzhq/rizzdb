@@ -2,7 +2,7 @@
 
 Parses adapted PostgreSQL isolation specifications (`tests/pg_isolation/*.spec`) supporting:
   - `# @skip[non-goal:<reason>]: <description>`
-  - `# @skip[planned:ISS-XXXX]: <description>`
+  - `# @skip[planned:IS-XXXX]: <description>`
   - `setup { <sql; ...> }`
   - `teardown { <sql; ...> }`
   - `session <name>` with optional `setup { ... }`, `teardown { ... }`, and `step <id> { <sql> }`
@@ -26,7 +26,7 @@ from typing import Any
 import pg_regress_runner
 
 ISO_SKIP_TAG_RE = re.compile(
-    r"^#\s*@skip\[(non-goal:[a-z0-9-]+|planned:ISS-[a-z0-9]{4})\]:\s+(\S.*)$"
+    r"^#\s*@skip\[(non-goal:[a-z0-9-]+|planned:IS-[a-z0-9]{4})\]:\s+(\S.*)$"
 )
 EXPECT_RE = re.compile(r"^#\s*@expect\s+([A-Za-z0-9_]+)\s*=\s*(\S.*)$")
 VERIFY_RE = re.compile(r"^#\s*@verify\s+(.+?)\s*==\s*(\[.*\])$")
@@ -143,7 +143,7 @@ def parse_isolation_spec_text(text: str, filename: str = "<memory>") -> Isolatio
                 if not m:
                     raise ValueError(
                         f"{filename}:{lineno}: malformed @skip tag (must be "
-                        "`# @skip[non-goal:<reason>]: <desc>` or `# @skip[planned:ISS-XXXX]: <desc>`): "
+                        "`# @skip[non-goal:<reason>]: <desc>` or `# @skip[planned:IS-XXXX]: <desc>`): "
                         f"{stripped}"
                     )
                 skip_tags.append(

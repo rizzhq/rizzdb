@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Raw output"): compares every file under docs/experiments/raw/<run>/ with
+"""Phase 28 (spec, "Raw output"): compares every file under docs/records/experiments/raw/<run>/ with
 the bench bucket's copy by SHA-256 (downloaded through the gateway by benchgw, as
 scripts/bench/fetch-run.py, into a temporary directory: sequential requests, one retry, then
 the script stops). Prints the counts `compared`, `equal`, `different`, `absent` and each file
@@ -103,7 +103,7 @@ def verify(raw: Path, work: Path, list_path: str) -> int:
 
 def main(argv: list[str]) -> int:
     list_path = argv[0] if argv and argv[0] else "/dev/null"
-    raw = ROOT / "docs" / "experiments" / "raw"
+    raw = ROOT / "docs" / "records" / "experiments" / "raw"
     with tempfile.TemporaryDirectory() as work:
         return verify(raw, Path(work), list_path)
 

@@ -2,7 +2,7 @@
 """Repeatable 12-category PostgreSQL Compatibility Index (PCI) scorecard & skip-manifest auditor.
 
 Evaluates RizzDB against the 12-category PostgreSQL Compatibility Index methodology, audits every
-machine-checked `@skip[non-goal:* | planned:ISS-XXXX]` tag across `tests/pg_regress/*.sql` and
+machine-checked `@skip[non-goal:* | planned:IS-XXXX]` tag across `tests/pg_regress/*.sql` and
 `tests/pg_isolation/*.spec`, and outputs a reproducible summary table (text, `--markdown`, or
 `--json`).
 """
@@ -67,7 +67,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Exact NUMERIC/DECIMAL(p, s) up to 38 digits + select_div_scale + AVG(numeric)",
                 "full",
-                "tests/pg_regress/numeric.sql, ISS-4zqk",
+                "tests/pg_regress/numeric.sql, IS-4zqk",
             ),
             PciItem(
                 "TEXT / VARCHAR / CHAR / BYTEA", "full", "tests/pg_regress/text.sql, strings.sql"
@@ -85,7 +85,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains",
                 "partial",
-                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:ISS-0023",
+                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:IS-0023",
             ),
         ),
     ),
@@ -183,7 +183,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "DEFERRABLE / EXCLUDE / INHERITS / PARTITION BY constraints",
                 "unsupported",
-                "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:ISS-0020",
+                "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:IS-0020",
             ),
         ),
     ),
@@ -300,12 +300,12 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Implicit transaction atomicity for Simple Query batches & Extended Query pipelines",
                 "full",
-                "ISS-f3ny, verify-pg-compat.py",
+                "IS-f3ny, verify-pg-compat.py",
             ),
             PciItem(
                 "SAVEPOINT, RELEASE, ROLLBACK TO SAVEPOINT (nested, shadowed, case-sensitive quoted names)",
                 "full",
-                "ISS-rqyp, tests/pg_regress/transactions.sql",
+                "IS-rqyp, tests/pg_regress/transactions.sql",
             ),
             PciItem(
                 "Snapshot Isolation (G0, G1a, G1b, G1c, OTV, PMP, P4 40001, G-single, G-SIa, G-SIb + Elle + SIGKILL)",
@@ -315,7 +315,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "SERIALIZABLE (SSI), READ COMMITTED row locks (FOR UPDATE), 2PC (PREPARE TRANSACTION)",
                 "partial",
-                "FOR UPDATE/SHARE row locks (NOWAIT, SKIP LOCKED, deadlock detection) full via ADR-0082; SSI planned:ISS-0023, 2PC non-goal",
+                "FOR UPDATE/SHARE row locks (NOWAIT, SKIP LOCKED, deadlock detection) full via ADR-0082; SSI planned:IS-0023, 2PC non-goal",
             ),
         ),
     ),
@@ -331,7 +331,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC, ARRAY, UUID, TIMESTAMPTZ + Parse OID hints",
                 "full",
-                "ISS-xeye, ADR-0095, ADR-0096, verify-pg-compat.py",
+                "IS-xeye, ADR-0095, ADR-0096, verify-pg-compat.py",
             ),
             PciItem(
                 "SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest", "full", "ADR-0055"
@@ -399,7 +399,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Expression indexes, partial indexes (WHERE), GIN/GiST/BRIN",
                 "unsupported",
-                "planned:ISS-0022, non-goal:partial-unique-index",
+                "planned:IS-0022, non-goal:partial-unique-index",
             ),
         ),
     ),
@@ -532,7 +532,7 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"Machine-checked skip manifest: **{m['pg_regress_files']}** `tests/pg_regress/*.sql` files + "
                 f"**{m['pg_isolation_specs']}** `tests/pg_isolation/*.spec` files, "
                 f"**{m['total_skip_tags']}** structured `@skip[...]` annotations "
-                f"(`non-goal:*`: {m['non_goal_tags']}, `planned:ISS-XXXX`: {m['planned_tags']})."
+                f"(`non-goal:*`: {m['non_goal_tags']}, `planned:IS-XXXX`: {m['planned_tags']})."
             ),
         ]
     )

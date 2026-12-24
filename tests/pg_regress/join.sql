@@ -3,7 +3,7 @@
 -- self-joins, multi-way outer join chains, ON vs WHERE filter placement, NULL key non-matching,
 -- and join + GROUP BY/ORDER BY.
 
--- @skip[planned:ISS-0023]: arbitrary LATERAL (SELECT ...) derived-table joins
+-- @skip[planned:IS-0023]: arbitrary LATERAL (SELECT ...) derived-table joins
 -- @skip[non-goal:natural-using-join]: JOIN ... USING (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) join-order and pushdown plan checks
 

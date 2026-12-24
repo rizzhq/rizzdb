@@ -5,7 +5,7 @@
 -- @skip[non-goal:inherits]: table inheritance (INHERITS, NO INHERIT constraints)
 -- @skip[non-goal:deferrable-constraint]: DEFERRABLE / INITIALLY DEFERRED / SET CONSTRAINTS
 -- @skip[non-goal:exclude-constraint]: EXCLUDE USING gist constraints
--- @skip[planned:ISS-0020]: partitioned table constraints
+-- @skip[planned:IS-0020]: partitioned table constraints
 -- @skip[non-goal:system-columns]: CHECK constraints referencing system column tableoid
 -- @skip[non-goal:pg17-plus-syntax]: ALTER CONSTRAINT [NOT] ENFORCED and NOT NULL NOT VALID (PG 17/18)
 

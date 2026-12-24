@@ -1,18 +1,18 @@
 //! References to milestones, decisions, issues and phases ([identifiers]): each names something that
 //! exists, each is written in its one form, and Rust code does not cite issues or phases.
 //!
-//! - `MS-NNNN` names a file `docs/milestones/NNNN-*.md`;
-//! - `ADR-NNNN` names a file `docs/adr/NNNN-*.md`;
-//! - `ISS-XXXX` names a file `docs/issues/XXXX-*.md` (4 lowercase Crockford Base32 chars for new
-//!   issues, or 4 digits for historical sequential issues);
-//! - `Phase N` names a phase spec `docs/archive/phases/phase-N-*.md` (a letter suffix may be
+//! - `MS-NNNN` names a file `docs/records/milestones/NNNN-*.md`;
+//! - `ADR-NNNN` names a file `docs/records/adr/NNNN-*.md`;
+//! - `IS-XXXX` names a file `docs/records/issues/XXXX-*.md` (4 lowercase Crockford Base32 chars for
+//!   new issues, or 4 digits for historical sequential issues);
+//! - `Phase N` names a phase spec `docs/records/archive/phases/phase-N-*.md` (a letter suffix may be
 //!   added or dropped: Phase 25b is in the spec of Phase 25, Phase 13 in those of 13a and 13b);
-//! - the old forms `ADR 0034` and `` `#45` `` are refused.
+//! - the old forms `ADR 0034`, `ISS-0045`, and `` `#45` `` are refused.
 //!
 //! A code comment cites a decision or a rule, not the issue or phase that wrote it: `Phase N`
-//! and `ISS-XXXX` references are disallowed in Rust under `crates/` and `tests/`.
+//! and `IS-XXXX` references are disallowed in Rust under `crates/` and `tests/`.
 //!
-//! [identifiers]: ../../../docs/development-process.md#identifiers
+//! [identifiers]: ../../../docs/project/development-process.md#identifiers
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -28,7 +28,7 @@ pub(crate) enum Ref {
     Phase(String),
     /// `ADR 0034` or `ADRs 0013`: the old form of `ADR-0034`.
     OldAdr(String),
-    /// `` `#45` ``: the old form of `ISS-0045`.
+    /// `` `#45` `` or `ISS-0045`: old forms of `IS-0045`.
     OldIssue(String),
 }
 
@@ -68,7 +68,7 @@ impl Known {
                 .map(|n| n[..4].to_owned())
                 .collect())
         };
-        let phases = names("docs/archive/phases")?
+        let phases = names("docs/records/archive/phases")?
             .into_iter()
             .filter_map(|n| {
                 let rest = n.strip_prefix("phase-")?;
@@ -76,9 +76,9 @@ impl Known {
             })
             .collect();
         Ok(Self::new(
-            prefixed("docs/milestones", u8::is_ascii_digit)?,
-            prefixed("docs/adr", u8::is_ascii_digit)?,
-            prefixed("docs/issues", |b| is_crockford_base32_lower(*b))?,
+            prefixed("docs/records/milestones", u8::is_ascii_digit)?,
+            prefixed("docs/records/adr", u8::is_ascii_digit)?,
+            prefixed("docs/records/issues", |b| is_crockford_base32_lower(*b))?,
             phases,
         ))
     }
@@ -169,15 +169,23 @@ fn issue_id(s: &str) -> Option<&str> {
 /// The references on `line`, in the order of their kinds.
 pub(crate) fn refs(line: &str) -> Vec<Ref> {
     let mut out = Vec::new();
-    for word in ["MS-", "ADR-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase "] {
+    for word in [
+        "MS-", "ADR-", "IS-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase ",
+    ] {
         for (at, _) in line.match_indices(word) {
             if !boundary_before(line, at) {
                 continue;
             }
             let rest = &line[at + word.len()..];
-            if word == "ISS-" {
+            if word == "IS-" {
                 if let Some(id) = issue_id(rest) {
                     out.push(Ref::Issue(id.to_owned()));
+                }
+                continue;
+            }
+            if word == "ISS-" {
+                if let Some(id) = issue_id(rest) {
+                    out.push(Ref::OldIssue(id.to_owned()));
                 }
                 continue;
             }
@@ -220,7 +228,7 @@ mod tests {
     fn references_are_read_at_word_boundaries() {
         assert_eq!(
             refs(
-                "see ADR-0034 decision 5, Phase 25b, ISS-0044 and ISS-4k9m (MS-0006); ADR-0013–ADR-0021"
+                "see ADR-0034 decision 5, Phase 25b, IS-0044 and IS-4k9m (MS-0006); ADR-0013–ADR-0021"
             ),
             [
                 Ref::Milestone("0006".into()),
@@ -233,8 +241,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            refs("Phases 67–69 (`#39`), ADRs 0013 and ADR 0021"),
+            refs("Phases 67–69 (`#39`), ISS-0044, ADRs 0013 and ADR 0021"),
             [
+                Ref::OldIssue("0044".into()),
                 Ref::OldAdr("0013".into()),
                 Ref::OldAdr("0021".into()),
                 Ref::Phase("67".into()),
@@ -245,14 +254,11 @@ mod tests {
         // non-Crockford letters (i/l/o/u), uppercase placeholders, a colour, a closure index.
         assert!(
             refs(
-                "XPhase 3, Phase 3x1, ADR-12, ISS-00451, ISS-4k9m1, ISS-ilou, ISS-4K9M, ISS-XXXX, XADR-0001, XISS-4k9m, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
+                "XPhase 3, Phase 3x1, ADR-12, IS-00451, IS-4k9m1, IS-ilou, IS-4K9M, IS-XXXX, ISS-XXXX, XADR-0001, XIS-4k9m, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
             )
             .is_empty()
         );
-        assert_eq!(
-            history_refs("Phase 61 (ISS-0036, ISS-4k9m) per ADR-0029"),
-            3
-        );
+        assert_eq!(history_refs("Phase 61 (IS-0036, IS-4k9m) per ADR-0029"), 3);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MS-0006's measurement protocol for the demo e-shop (docs/milestones/0006-demo-fast-and-robust.md).
+"""MS-0006's measurement protocol for the demo e-shop (docs/records/milestones/0006-demo-fast-and-robust.md).
 
 Runs the protocol against a demo instance and prints one table per exit criterion (E1-E5);
 `--out` writes every reading as JSON, which `report` prints again and compares with another
@@ -10,7 +10,7 @@ Where the instance is and how a fresh one is made (`--target`):
 - `cloudrun`: the deployed service. A fresh instance is a new revision (`gcloud run deploy` of
   its own image with `--update-env-vars=RIZZDB_MEASURE_START=...`), so the host needs gcloud
   with the right to deploy the service; each new instance reports its open time (E1) in /api/memory. The
-  workflow `deploy-demo.yml` runs it so when started with `measure` (docs/deploy-demo-shop.md).
+  workflow `deploy-demo.yml` runs it so when started with `measure` (docs/user/guides/demo-shop.md).
 - `local`: a binary this program starts itself (`--bin`, `--dir` with a seeded database), each
   start after a page-cache drop (`--drop-caches`) and, with `--limit`, under a cgroup of 1 CPU
   and 512 MiB like the deployed instance (`systemd-run --scope`), or `--cpus 1` pins it to one CPU (`taskset`) where there is no cgroup, as in a cloud session:

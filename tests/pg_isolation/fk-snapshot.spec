@@ -1,7 +1,7 @@
 # Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/fk-snapshot.spec
 # Tests Snapshot Isolation (REPEATABLE READ) visibility of parent rows vs concurrent child INSERTs.
 #
-# @skip[planned:ISS-0020]: partitioned parent/child FK tables in fk-snapshot.spec
+# @skip[planned:IS-0020]: partitioned parent/child FK tables in fk-snapshot.spec
 # @skip[non-goal:deferrable-constraint]: INITIALLY DEFERRED FK checks in fk-snapshot.spec
 
 setup

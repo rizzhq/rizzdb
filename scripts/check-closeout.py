@@ -90,6 +90,7 @@ CI_NEXTEST_TARGETS = (
     "sim_pages",
     "block_charge",
     "chunked_memory_bound",
+    "pgwire_decoupled",
 )
 
 CI_NEXTEST_DEFAULTS: dict[str, str] = {

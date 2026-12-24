@@ -1,6 +1,6 @@
 name: Records
 
-# Issues, ADRs and the references to them (docs/development-process.md#identifiers): on every
+# Issues, ADRs and the references to them (docs/project/development-process.md#identifiers): on every
 # push to `main` that changes the docs or the records script, which `ci.yml` does not run on,
 # and by hand. The same two checks run in `ci.yml` on code pushes.
 on:

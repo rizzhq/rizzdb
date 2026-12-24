@@ -2,7 +2,7 @@
 -- Covers multi-column UPDATE, self-referencing expressions, DEFAULT assignment, PK updates,
 -- UNIQUE/CHECK enforcement on UPDATE, and statement-level atomicity.
 
--- @skip[planned:ISS-0020]: partitioned table row movement on UPDATE
+-- @skip[planned:IS-0020]: partitioned table row movement on UPDATE
 -- @skip[non-goal:update-from]: UPDATE ... FROM join clause and multi-column SET (a, b) = (...)
 -- @skip[non-goal:trigger]: BEFORE/AFTER UPDATE triggers
 -- @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005)

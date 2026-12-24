@@ -1,0 +1,104 @@
+---
+id: ADR-0088
+title: "Unified MemoryManager for engine, query, txn-spill, and recovery budgets"
+status: accepted
+created: 2026-12-17
+issues: [IS-yerh, IS-gb38, IS-6tzv]
+---
+
+# ADR-0088 — Unified MemoryManager for engine, query, txn-spill, and recovery budgets
+
+## Context
+
+RizzDB previously enforced memory limits through three uncoordinated mechanisms:
+`LsmConfig::memory_budget` (`ADR-0014`, reconciling caches against resident metadata/index/conflict
+bytes), `QueryMemoryPool` (`ADR-0080`, metering SQL operators, portals, and `COPY`), and local
+constants for transaction write-set spill buffers (`ADR-0081`), `BulkKeySorter`, WAL replay, and
+flush/compaction cluster buffers. Because these budgets did not coordinate against one engine
+ceiling, overlapping workloads (such as large chunked DML with active background compaction, WAL
+replay, or concurrent queries) could stack caches and working buffers past `memory_budget`.
+
+## Decision
+
+1. **One `MemoryManager` per engine in `rizzdb-core`:** `rizzdb_core::MemoryManager` tracks live
+   and peak bytes across six lock-free atomic classes (`MemoryClass`):
+   - `Cache` (`BlockCache` + `RowCache`, evictable),
+   - `WriteBuffer` (LSM active/frozen memtables, `KeyLog`, online index backfill sort buffers),
+   - `ResidentMeta` (pinned run metadata, `ConflictTable`, attached bitmap/FTS/JSON index stores),
+   - `TxnSpill` (in-memory transaction write sets, `IdSpillBuffer`, `RowSpillBuffer`),
+   - `Query` (`QueryMemoryPool` statements, portals, `COPY`, and metered row-lock entries),
+   - `MaintenanceRecovery` (`FlushJob`, `Compaction`, `BulkKeySorter`, WAL replay segment buffers).
+2. **Lock-free accounting and `CommitSection`-safe reclamation:** Counters and RAII handles
+   (`MemoryGuard`, `MemorySlot`) use lock-free atomics with zero lock rank, so any layer
+   (including `CommitSection`, `Drop`, and `loom`/`shuttle` schedules) can update usage in O(1).
+   `LsmEnv` registers a `Weak<LsmEnv>` reclaim hook guarded by `!in_commit_section()` that
+   reconciles `RowCache` and `BlockCache` capacities whenever non-cache pressure grows.
+3. **Unified cache target and scaled working buffers:** Non-write-buffer pressure (`ResidentMeta +
+   TxnSpill + Query + MaintenanceRecovery`) shares the `total_budget - cache_bytes -
+   write_buffer_bytes` base slice; excess pressure shrinks `RowCache` and `BlockCache` first and
+   spills any remaining overage into `effective_write_buffer_bytes` (floored at `memtable_bytes`).
+   `QueryMemoryPool::with_manager` enforces both `query_memory_limit` and `total_budget`,
+   triggering cache reclamation before returning `MemoryBudgetExceeded`. Transient buffers
+   (`write_set_spill_bytes`, `cluster_bytes`, `BulkKeySorter`, multi-run read-ahead spans) scale
+   against `MemoryManager` instead of fixed constants, and recovery replay reserves a
+   `MaintenanceRecovery` guard in place of an ad-hoc cache fraction.
+
+## Alternatives considered
+
+- **Global tracking `#[global_allocator]`:** Rejected in `ADR-0045` and `ADR-0064`; couples
+  per-engine limits to process-wide state, breaks multi-instance isolation and `loom`/`shuttle`
+  schedules, and cannot separate evictable caches from mandatory working memory.
+- **Per-subsystem static fractions of `memory_budget`:** Wastes cache capacity during read-heavy
+  workloads and still fails when multiple transient subsystems overlap.
+
+## Consequences
+
+- New buffer-heavy subsystems (such as index storage in `MS-0040` or parallel query operators)
+  register one `MemoryClass` guard/slot and automatically coordinate with caches and the engine
+  ceiling without inventing local caps.
+- `EngineMetrics::memory` and Prometheus `rizzdb_memory_*` gauges expose per-class live usage,
+  peaks, and reclaim counts.
+- Exact allocator overhead (such as multi-arena glibc retention across process lifetime) remains
+  outside logical byte accounting (`ADR-0045`); scaling tests verify O(1) live heap via
+  `stats_alloc` across `N` vs `4*N` rows.
+
+## Amendments
+
+### 2026-12-18, IS-gb38
+
+Replaced cross-class cache/write-buffer shrinking with fixed per-component shares (`MemoryShares`):
+
+- `MemoryClass` gains `IndexDelta` for active and frozen derived index deltas (`BitmapSegmentStore`,
+  `JsonBitmapStore`, `FtsStore`), removing double-counting into `WriteBuffer` and `ResidentMeta`.
+- `MemoryShares::from_budget(total)` partitions `total_budget` across the four primary shares
+  (`Cache = 50%`, `WriteBuffer = 25%`, `IndexDelta = 12.5%`, `Query = 12.5%`, with explicit
+  override when `DatabaseConfig::query_memory_limit` or `EngineConfig::memory_shares` is set) and
+  sets explicit caps for auxiliary classes (`ResidentMeta`, `TxnSpill`, `MaintenanceRecovery`).
+- No component absorbs another's overage: `BlockCache`, `RowCache`, and `WriteBuffer` keep their
+  fixed shares regardless of pressure in other classes. `try_claim_bounded`, `try_reserve`, and
+  `reserve_hard` enforce the requested class's own fixed share atomically via CAS.
+- Each share enforces its cap via its own mechanism: LRU eviction (`Cache`), writer slowdown and
+  flush stall (`WriteBuffer` and `IndexDelta`), `MemoryBudgetExceeded` error (`Query`, later spill
+  trigger), and eager `ConflictTable` pruning plus L0 compaction pressure (`ResidentMeta`).
+- `MemorySnapshot` and Prometheus/JSON metrics expose each class's fixed `share` alongside live
+  `used` and `peak`.
+
+### 2026-12-23, IS-6tzv
+
+Hardened `MemoryManager` accounting against concurrent drift and global over-commitment:
+
+- **Signed `AtomicI64` counters:** `used[COUNT]`, `total_used`, and `MemorySlot::current` are
+  stored as signed `AtomicI64` and clamped to `>= 0` only on read. `sub_bytes` uses unconditional
+  `fetch_sub` (never `saturating_sub`), eliminating lost subtractions when concurrent
+  `MemorySlot::set` / `add` / `sub` calls interleave.
+- **100% partition across all 7 classes:** `MemoryShares::from_budget(total)` partitions
+  `total_budget` cleanly across all seven classes so their sum never exceeds `total_budget`:
+  `Cache = 37.5%` (`6/16`), `WriteBuffer = 18.75%` (`3/16`), `IndexDelta = 12.5%` (`2/16`),
+  `Query = 12.5%` (`2/16`), `ResidentMeta = 6.25%` (`1/16`), `TxnSpill = 6.25%` (`1/16`), and
+  `MaintenanceRecovery = 6.25%` (`1/16`).
+- **Hard global cap in `try_claim_bounded`:** bounded reservations enforce both the class share
+  (`used(class) + bytes <= share(class)`) and the engine-wide ceiling
+  (`total_used + bytes <= total_budget`) atomically, rolling back on contention or cap breach.
+- **Blob & overlay metering:** `VfsBlobReader` (`read_blob_metered`) meters out-of-row blob decode
+  buffers (and honors simulated OOM via `fail_allocations`), and `ReadOnlyOverlayVfs` meters
+  copy-on-write overlay file buffers via a `MemorySlot`.

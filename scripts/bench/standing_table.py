@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standing comparison table runner for GCE (docs/experiments/comparison-table.md).
+"""Standing comparison table runner for GCE (docs/records/experiments/comparison-table.md).
 
 Standard library only (runs on a fresh Debian 12 GCE VM). Orchestrates:
   - `setup`: installs Debian 12 PostgreSQL, builds `tools/standing-driver` in release mode

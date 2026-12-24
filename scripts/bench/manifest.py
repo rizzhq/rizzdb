@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Raw output"): writes docs/experiments/runs.tsv, the manifest of the bench
+"""Phase 28 (spec, "Raw output"): writes docs/records/experiments/runs.tsv, the manifest of the bench
 bucket: one line per file, `run<TAB>file<TAB>bytes<TAB>sha256`, sorted, for every run the
 gateway lists (`GET /runs`). Every file is downloaded (benchgw, as scripts/bench/fetch-run.py:
 sequential requests, one retry) into a temporary directory and hashed there. If any fetch
@@ -9,7 +9,7 @@ fetches, or a fetched run is gone, nothing is written. Every line is checked (fo
 fields) before the manifest replaces OUT. Re-run after every launch, in the commit that adds
 the results document (a run still active then gets its lines on a later run).
 
-Usage: scripts/bench/manifest.py [OUT]   (default docs/experiments/runs.tsv)
+Usage: scripts/bench/manifest.py [OUT]   (default docs/records/experiments/runs.tsv)
   RIZZDB_BENCH_GW overrides the gateway URL (read by benchgw).
 """
 
@@ -140,7 +140,7 @@ def build(out: Path, work: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    out = Path(argv[0]) if argv and argv[0] else ROOT / "docs/experiments/runs.tsv"
+    out = Path(argv[0]) if argv and argv[0] else ROOT / "docs/records/experiments/runs.tsv"
     with tempfile.TemporaryDirectory() as work:
         try:
             return build(out, Path(work))

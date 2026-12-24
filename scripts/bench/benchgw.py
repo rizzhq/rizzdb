@@ -127,7 +127,7 @@ def get(url: str, out, sleep=None) -> None:
             if kind == "key":
                 raise FetchError(
                     f"fetch-run: {url}: the gateway refused the key ({why}); run on the "
-                    "'rizzdb' environment, whose proxy injects it (docs/bench-gcp.md)"
+                    "'rizzdb' environment, whose proxy injects it (docs/project/bench-gcp.md)"
                 )
             if kind == "refused":
                 raise FetchError(

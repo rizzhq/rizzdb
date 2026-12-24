@@ -303,7 +303,7 @@ def norm_rows(rows: list[tuple[Any, ...]], *, ordered: bool = True) -> list[tupl
     return out
 
 
-# Documented `keep` wire-OID equivalences (docs/postgresql-compatibility.md):
+# Documented `keep` wire-OID equivalences (docs/user/reference/postgresql-compatibility.md):
 # - integer widths: int2(21)/int4(23)/int8(20)
 # - float widths: float4(700)/float8(701)
 # - string/catalog: text(25)/bpchar(1042, DIFF-06)/varchar(1043, DIFF-26)/name(19)/char(18)/unknown(705)

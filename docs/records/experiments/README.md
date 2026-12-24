@@ -1,0 +1,33 @@
+# Experiments & Benchmarks
+
+Comparative benchmark reports, point-in-time evaluations, and measurement host records. Early
+historical reports live in [`../archive/experiments/`](../archive/experiments/).
+
+## Standing Reports
+
+- **[Standing comparison table](comparison-table.md)** — head-to-head scans, OLTP, group commit,
+  and mixed workloads against PostgreSQL, SQLite, DuckDB, and ClickHouse.
+- **[RizzDB vs. PostgreSQL + extensions](pg-extensions-eval.md)** — containerized HTAP + Search +
+  JSON comparison against PostgreSQL 16, ParadeDB (`pg_search`), `pg_duckdb`, and `pg_mooncake`.
+- **[Cross-DB e-shop benchmark](eshop-crossdb-results.md)** — live e-shop OLTP + HTAP scenarios
+  over TCP `pgwire` vs. PostgreSQL and SQLite WAL.
+- **[Engine read comparison](engine-comparison.md)** — single-vCPU read breakdown across RizzDB,
+  DuckDB, SQLite, and ClickHouse.
+
+## Point-in-Time Issue Audits
+
+- [Multi-domain performance audit](perf-audit-2026-12.md)
+- [GCE standing comparison run](issue-13-results.md)
+- [Point-in-time measurement (`IS-jcnp`)](is-jcnp-results.md)
+- [Point-in-time measurement (`IS-pygb`)](is-pygb-results.md)
+
+## Raw Benchmark Output & Run Manifest
+
+Raw benchmark outputs are stored outside git in `gs://jsedlacek-nexdb-bench-results/runs/<run>/`
+(see [Measurement Host on Google Cloud](../../project/bench-gcp.md)):
+
+- **Fetch a run:** [`scripts/bench/fetch-run.py`](../../../scripts/bench/fetch-run.py) `<run> [DEST]`
+  downloads raw files (defaults to git-ignored `docs/records/experiments/raw/<run>/`).
+- **Run manifest:** [`runs.tsv`](runs.tsv) records every archived file (`run`, `file`, `bytes`,
+  `sha256`). Regenerate with [`scripts/bench/manifest.py`](../../../scripts/bench/manifest.py) and
+  verify local downloads with [`scripts/bench/verify-raw.py`](../../../scripts/bench/verify-raw.py).

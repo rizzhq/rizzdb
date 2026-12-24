@@ -213,7 +213,7 @@ fn runtime() -> &'static OtelRuntime {
 ///
 /// It needs the CPU after the response is written, so on Cloud Run the service runs with
 /// instance-based billing (`--no-cpu-throttling`); with request-based billing the CPU is throttled
-/// between requests and the export times out (docs/deploy-demo-shop.md, "Observability").
+/// between requests and the export times out (docs/user/guides/demo-shop.md, "Observability").
 struct Exporter {
     url: String,
     logs_url: Option<String>,

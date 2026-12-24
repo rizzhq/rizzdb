@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shallow-clone open-source databases used as design references into refs/ (gitignored).
-Re-running updates existing clones. See docs/references.md for what to study in each.
+Re-running updates existing clones. See docs/project/references.md for what to study in each.
 A repository that fails to clone is reported and skipped, so one unreachable upstream does not
 fail the cloud environment's setup script.
 """

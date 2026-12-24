@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The measurement job on Cloud Run (docs/bench-gcp.md, "Cloud Run job"), through the bench
+"""The measurement job on Cloud Run (docs/project/bench-gcp.md, "Cloud Run job"), through the bench
 gateway: launches it for a deployed demo image and prints its results.
 
   cloudrun_job.py launch --run RUN --commit SHA [--job compare] [--tasks N] [--wait]

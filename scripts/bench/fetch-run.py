@@ -5,7 +5,7 @@ are sequential; a failed request is retried once (after 2 s), then the script st
 is written to `<file>.part` and moved to its name only on HTTP 200 (removed otherwise), and
 DEST is created only once the listing has been read, so a failure leaves no error body under a
 result's name. The gateway needs the key the `rizzdb` environment's proxy injects
-(docs/bench-gcp.md). A failure message tells apart, as far as the status and body show: the
+(docs/project/bench-gcp.md). A failure message tells apart, as far as the status and body show: the
 egress proxy refusing the connection (CONNECT answered 403/407; not retried), the gateway
 refusing the key (HTTP 401 with its `unauthorized` body), and any other 401/403 after the
 connection was made (status and body start printed, no cause guessed). The gateway answers 404
@@ -13,7 +13,7 @@ for any storage error, so a 404 for a listed file is an error. HTTPS_PROXY and t
 bundle are honoured as urllib does by default.
 
 Usage: scripts/bench/fetch-run.py RUN [DEST]
-  DEST defaults to docs/experiments/raw/<run>/ (ignored by git).
+  DEST defaults to docs/records/experiments/raw/<run>/ (ignored by git).
        scripts/bench/fetch-run.py --runs OUT
   writes the gateway's run list (`GET /runs`) to OUT, with the same retry and messages (used
   by manifest.py and verify-raw.py).
@@ -48,7 +48,9 @@ def main(argv: list[str]) -> int:
         print(benchgw.RUN_USAGE, file=sys.stderr)
         return 2
     dest = (
-        argv[1] if len(argv) > 1 and argv[1] else str(benchgw.ROOT / "docs/experiments/raw" / run)
+        argv[1]
+        if len(argv) > 1 and argv[1]
+        else str(benchgw.ROOT / "docs/records/experiments/raw" / run)
     )
     try:
         files = benchgw.fetch_run(run, dest)

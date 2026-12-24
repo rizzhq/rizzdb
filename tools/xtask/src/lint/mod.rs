@@ -10,6 +10,7 @@
 //! fires: the rule must report exactly the fixture's lines marked `// VIOLATION:`.
 
 mod deps_rules;
+mod doc_rules;
 mod query_rules;
 mod runner;
 mod safety_rules;
@@ -17,6 +18,7 @@ mod safety_rules;
 mod tests;
 
 pub(crate) use deps_rules::{edge_lines, edge_violates, hidden_calls, lock_reexports};
+pub(crate) use doc_rules::{broken_links, user_doc_leaks};
 pub(crate) use query_rules::{
     CODEC_FNS, canonical_semantics, dispatch_uses, limit_uses, scope_rules, slot_reads,
     thread_locals, whole_reads,
@@ -239,5 +241,6 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.index_gates()?;
     lint.model()?;
     lint.references()?;
+    lint.user_docs()?;
     lint.foundation()
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shim: the measurement VM's startup program is scripts/bench/gce_startup.py. This file stays
 # because the deployed gateway's bootstrap ends with `exec bash scripts/bench/gce-startup.sh`
-# (docs/bench-gcp.md). It only makes sure python3 is there (the debian-12 image has it; the
+# (docs/project/bench-gcp.md). It only makes sure python3 is there (the debian-12 image has it; the
 # apt-get is a fallback) and starts the program. If it cannot, it reports status `failed` and
 # deletes the VM, as the program does for every later failure.
 set -euo pipefail

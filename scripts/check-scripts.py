@@ -180,7 +180,7 @@ def main() -> int:
     need("bash")
     need("ruff")
 
-    # docs/development-process.md, "Tooling": no shell beyond the listed entry shims.
+    # docs/project/development-process.md, "Tooling": no shell beyond the listed entry shims.
     tracked = subprocess.run(
         ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"],
         check=False,
@@ -194,7 +194,7 @@ def main() -> int:
         if name not in SHELL_SHIMS:
             print(
                 f"check-scripts: {name}: a new shell script; write it in Python, or in tools/xtask "
-                "if it reads Rust sources (docs/development-process.md, Tooling)",
+                "if it reads Rust sources (docs/project/development-process.md, Tooling)",
                 file=sys.stderr,
             )
             failed = True
@@ -303,7 +303,7 @@ def main() -> int:
             )
             print(
                 f"check-scripts: note: slow script test module(s) >= {SLOW_SCRIPT_TEST_SECONDS:.1f}s "
-                f"({items}) — prefer in-process unit tests (docs/testing.md)"
+                f"({items}) — prefer in-process unit tests (docs/internals/testing.md)"
             )
 
     if skip_shellcheck:

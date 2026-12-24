@@ -1,35 +1,35 @@
 #!/usr/bin/env python3
-"""The project's records: milestones (`MS-NNNN`, docs/milestones/), issues (`ISS-XXXX`,
-docs/issues/) and decisions (`ADR-NNNN`, docs/adr/). One file per record, `<id>-<slug>.md`, with
-its state in front matter; see `docs/development-process.md`.
+"""The project's records: milestones (`MS-NNNN`, docs/records/milestones/), issues (`IS-XXXX`,
+docs/records/issues/) and decisions (`ADR-NNNN`, docs/records/adr/). One file per record, `<id>-<slug>.md`, with
+its state in front matter; see `docs/project/development-process.md`.
 
 Usage:
   scripts/records.py issue list [--milestone MS-NNNN|active] [--status S[,S]] [--priority P1] [--all]
   scripts/records.py issue next
   scripts/records.py {milestone|adr} list [--status S[,S]] [--all]
   scripts/records.py {issue|milestone|adr} next-id
-  scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
-                     [--split-from ISS-0044]
-  scripts/records.py adr new TITLE [--issue ISS-XXXX[,...]] [--proposed]
+  scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends IS-0044,...]
+                     [--split-from IS-0044]
+  scripts/records.py adr new TITLE [--issue IS-XXXX[,...]] [--proposed]
       Write an accepted ADR (or `proposed` with `--proposed`) and link any `--issue` records.
       A `proposed` ADR may keep the template's text while one of its issues is open: it
       reserves the number for a later issue that writes it.
-  scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX[,...]
-      Append a dated `### YYYY-MM-DD, ISS-XXXX` stub under `## Amendments` and cross-link front matter.
+  scripts/records.py adr amend ADR-NNNN --issue IS-XXXX[,...]
+      Append a dated `### YYYY-MM-DD, IS-XXXX` stub under `## Amendments` and cross-link front matter.
   scripts/records.py milestone new TITLE
   scripts/records.py milestone review MS-NNNN
       Move an active milestone with 0 open issues to `in-review` (closeout gate & user sign-off).
   scripts/records.py milestone close MS-NNNN
       Set an active or in-review milestone `done` with `closed: YYYY-MM-DD` (requires 0 open issues
       and `## Outcome`).
-  scripts/records.py issue start ISS-XXXX
-  scripts/records.py issue close ISS-XXXX [--no-adr REASON]
+  scripts/records.py issue start IS-XXXX
+  scripts/records.py issue close IS-XXXX [--no-adr REASON]
       Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`); refuses to close
       when changes touch structural/architectural paths with no linked `ADR-NNNN` unless
       `--no-adr REASON` is supplied, and prints closeout reminders (open suggestions, milestone notes).
   scripts/records.py suggest CONTEXT TEXT
   scripts/records.py review list [--status open|triaged] [--reviewer NAME]
-      List independent reviews in docs/reviews/ with optional status/reviewer filters.
+      List independent reviews in docs/records/reviews/ with optional status/reviewer filters.
   scripts/records.py check
       Validate every record, cross-reference, template placeholder (open issues and ADRs),
       unpushed commit status, suggestion-box entry, and review front-matter consistency; print
@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE32 = "0123456789abcdefghjkmnpqrstvwxyz"
 SEQ_NAME = re.compile(r"(\d{4})-[a-z0-9-]+\.md")
 ISSUE_NAME = re.compile(r"([0-9a-hjkmnp-tv-z]{4})-[a-z0-9-]+\.md")
-REF = re.compile(r"\b((?:ADR|MS)-\d{4}|ISS-[0-9a-hjkmnp-tv-z]{4})\b")
+REF = re.compile(r"\b((?:ADR|MS)-\d{4}|IS-[0-9a-hjkmnp-tv-z]{4})\b")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 IGNORED_FILES = frozenset({"README.md", "template.md"})
 
@@ -75,27 +75,27 @@ class Kind:
 
 ISSUE = Kind(
     "issue",
-    "ISS",
-    ROOT / "docs/issues",
+    "IS",
+    ROOT / "docs/records/issues",
     ("in-progress", "planned", "done"),
-    {"milestone": "MS", "depends": "ISS", "split-from": "ISS", "adrs": "ADR"},
+    {"milestone": "MS", "depends": "IS", "split-from": "IS", "adrs": "ADR"},
     {"done": "## Outcome", "*": "## Goal"},
-    re.compile(r"ISS-[0-9a-hjkmnp-tv-z]{4}"),
+    re.compile(r"IS-[0-9a-hjkmnp-tv-z]{4}"),
     ISSUE_NAME,
-    "ISS-XXXX",
+    "IS-XXXX",
     "XXXX-<slug>.md",
     sequential=False,
 )
 ADR = Kind(
     "adr",
     "ADR",
-    ROOT / "docs/adr",
+    ROOT / "docs/records/adr",
     ("proposed", "accepted", "superseded", "deprecated"),
     {
         "superseded-by": "ADR",
         "superseded-in-part-by": "ADR",
         "amended-by": "ADR",
-        "issues": "ISS",
+        "issues": "IS",
     },
     {"*": "## Decision"},
     re.compile(r"ADR-\d{4}"),
@@ -106,7 +106,7 @@ ADR = Kind(
 MILESTONE = Kind(
     "milestone",
     "MS",
-    ROOT / "docs/milestones",
+    ROOT / "docs/records/milestones",
     ("active", "in-review", "planned", "done", "dropped"),
     {},
     {"done": "## Outcome", "dropped": "## Outcome", "*": "## Goal"},
@@ -243,7 +243,7 @@ def check(records: list[Record]) -> list[str]:
                 ):
                     errs.append(f"milestone is not one {prefix}-NNNN")
             elif listed or any(not x.startswith(prefix) for x in r.refs(key)):
-                form = "ISS-XXXX" if prefix == "ISS" else f"{prefix}-NNNN"
+                form = "IS-XXXX" if prefix == "IS" else f"{prefix}-NNNN"
                 errs.append(f"{key} is not a list of {form} ([] or [{prefix}-0001, ...])")
         if not r.body.lstrip().startswith(f"# {r.id} — "):
             errs.append(f"the heading is not '# {r.id} — <title>'")
@@ -290,7 +290,7 @@ ADR_PLACEHOLDERS = (
     "The decision, stated so that an implementer can follow it.",
     "Describe what changed and why.",
 )
-SUBJECT_ISSUE = re.compile(r"\((ISS-[0-9a-hjkmnp-tv-z]{4})\)\s*$")
+SUBJECT_ISSUE = re.compile(r"\((IS-[0-9a-hjkmnp-tv-z]{4})\)\s*$")
 
 
 def check_open_goals(records: list[Record]) -> list[str]:
@@ -353,7 +353,7 @@ def milestone_notes(records: list[Record]) -> list[str]:
 
 
 def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -> list[str]:
-    """A commit that works on an issue (its subject ends `(ISS-XXXX)`) finds the issue started:
+    """A commit that works on an issue (its subject ends `(IS-XXXX)`) finds the issue started:
     `in-progress` or `done`, not `planned` (`issue start`, committed with the first work).
     `commits` holds each commit's subject and the paths it changes. A commit that changes
     nothing but issue files, this issue's among them, files or plans it: not work on it."""
@@ -363,9 +363,9 @@ def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -
         m = SUBJECT_ISSUE.search(subject)
         if not m or status.get(m.group(1)) != "planned":
             continue
-        own = f"docs/issues/{m.group(1)[4:]}-"
+        own = f"docs/records/issues/{m.group(1)[3:]}-"
         if any(p.startswith(own) for p in paths) and all(
-            p.startswith("docs/issues/") for p in paths
+            p.startswith("docs/records/issues/") for p in paths
         ):
             continue
         errors.append(
@@ -546,7 +546,7 @@ def _open_suggestion_lines(text: str) -> tuple[bool, list[str]]:
 
 
 def count_suggestions(text: str) -> int:
-    """Number of open `- ` entries under `## Open` in docs/suggestions.md."""
+    """Number of open `- ` entries under `## Open` in docs/project/suggestions.md."""
     found, lines = _open_suggestion_lines(text)
     if not found:
         return 0
@@ -576,7 +576,7 @@ def check_suggestions(text: str, ids: set[str]) -> list[str]:
 def add_suggestion(
     path: Path, context: str, text: str, ids: set[str], today: str | None = None
 ) -> str:
-    """Append a dated entry under `## Open` in docs/suggestions.md and return the line written."""
+    """Append a dated entry under `## Open` in docs/project/suggestions.md and return the line written."""
     ctx = " ".join(context.split())
     body = " ".join(text.split())
     if not ctx or ")" in ctx:
@@ -706,8 +706,8 @@ def parse_review(path: Path) -> Review:
 
 
 def load_reviews(directory: Path | None = None) -> list[Review]:
-    """Return sorted Review entries for markdown reports under docs/reviews/."""
-    reviews_dir = directory if directory is not None else ROOT / "docs/reviews"
+    """Return sorted Review entries for markdown reports under docs/records/reviews/."""
+    reviews_dir = directory if directory is not None else ROOT / "docs/records/reviews"
     if not reviews_dir.is_dir():
         return []
     return [
@@ -718,18 +718,18 @@ def load_reviews(directory: Path | None = None) -> list[Review]:
 
 
 def check_reviews(directory: Path | None = None) -> list[str]:
-    """Validate front matter and `status` <-> `## Triage` consistency across docs/reviews/."""
+    """Validate front matter and `status` <-> `## Triage` consistency across docs/records/reviews/."""
     return [err for r in load_reviews(directory) for err in r.errors]
 
 
 def review_notes(directory: Path | None = None) -> list[str]:
-    """Non-blocking reminder when docs/reviews/ has open reviews awaiting triage."""
+    """Non-blocking reminder when docs/records/reviews/ has open reviews awaiting triage."""
     open_reviews = [r.path.name for r in load_reviews(directory) if r.status == "open"]
     if not open_reviews:
         return []
     return [
         (
-            f"{len(open_reviews)} open review(s) in docs/reviews/: "
+            f"{len(open_reviews)} open review(s) in docs/records/reviews/: "
             f"{', '.join(open_reviews)} (triage with `## Triage` and `status: triaged`)"
         )
     ]
@@ -785,8 +785,8 @@ def _parse_issue_ids(
 ) -> tuple[list[str], list[Record]]:
     issue_ids = REF.findall(raw)
     leftover = REF.sub("", raw).replace(",", "").strip()
-    if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
-        raise ValueError(f"--issue {raw!r} is not one or more ISS-XXXX")
+    if not issue_ids or leftover or any(not i.startswith("IS-") for i in issue_ids):
+        raise ValueError(f"--issue {raw!r} is not one or more IS-XXXX")
     linked: list[Record] = []
     if issues_records is not None:
         by_id = {r.id: r for r in issues_records if r.kind is ISSUE}
@@ -879,7 +879,7 @@ def close_reminders(
     if compat:
         notes.append(
             f"linked {', '.join(compat)} — if the issue changed PostgreSQL-visible behavior, "
-            "update docs/postgresql-compatibility.md"
+            "update docs/user/reference/postgresql-compatibility.md"
         )
     notes.append(
         f"suggestions box has {open_suggestions} open (triage at milestone close); include "
@@ -950,7 +950,7 @@ def new_issue_code(existing_ids: set[str], rng: Callable[[str], str] = secrets.c
     """Return a free 4-char lowercase Crockford Base32 issue code with at least one letter."""
     for _ in range(1000):
         code = "".join(rng(BASE32) for _ in range(4))
-        if not code.isdigit() and f"ISS-{code}" not in existing_ids:
+        if not code.isdigit() and f"IS-{code}" not in existing_ids:
             return code
     raise RuntimeError("failed to generate a unique issue id")
 
@@ -1160,7 +1160,7 @@ def main(argv: list[str]) -> int:
             errors = check(records) + check_open_goals(records) + check_adr_placeholders(records)
             errors += check_commits(records, unpushed_commits())
             errors += check_reviews()
-            suggestions = ROOT / "docs/suggestions.md"
+            suggestions = ROOT / "docs/project/suggestions.md"
             open_suggestions = 0
             if suggestions.exists():
                 sug_text = suggestions.read_text(encoding="utf-8")
@@ -1177,7 +1177,7 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ["suggest"]:
             if len(argv) != 3:
                 raise ValueError("suggest takes CONTEXT TEXT")
-            suggestions = ROOT / "docs/suggestions.md"
+            suggestions = ROOT / "docs/project/suggestions.md"
             ids = {r.id for r in load_all()}
             print(add_suggestion(suggestions, argv[1], argv[2], ids))
             return 0
@@ -1233,7 +1233,7 @@ def main(argv: list[str]) -> int:
             )
         elif cmd == "start" and kind is ISSUE:
             if len(args) != 1:
-                raise ValueError("start takes one ISS-XXXX")
+                raise ValueError("start takes one IS-XXXX")
             path, others = start(records, args[0])
             print(path.relative_to(ROOT))
             if others:
@@ -1243,12 +1243,12 @@ def main(argv: list[str]) -> int:
         elif cmd == "close" and kind is ISSUE:
             no_adr = option(args, "--no-adr")
             if len(args) != 1:
-                raise ValueError("close takes one ISS-XXXX [--no-adr REASON]")
+                raise ValueError("close takes one IS-XXXX [--no-adr REASON]")
             paths = working_paths()
             path = close(records, args[0], paths=paths, no_adr=no_adr)
             print(path.relative_to(ROOT))
             closed_rec = parse(ISSUE, path)
-            suggestions = ROOT / "docs/suggestions.md"
+            suggestions = ROOT / "docs/project/suggestions.md"
             open_suggestions = (
                 count_suggestions(suggestions.read_text(encoding="utf-8"))
                 if suggestions.exists()
@@ -1265,7 +1265,7 @@ def main(argv: list[str]) -> int:
             path = review_milestone(load(ISSUE) + records, args[0])
             print(path.relative_to(ROOT))
             rec = parse(MILESTONE, path)
-            suggestions = ROOT / "docs/suggestions.md"
+            suggestions = ROOT / "docs/project/suggestions.md"
             open_suggestions = (
                 count_suggestions(suggestions.read_text(encoding="utf-8"))
                 if suggestions.exists()
@@ -1296,7 +1296,7 @@ def main(argv: list[str]) -> int:
             )
             print(
                 "review: run `cargo xtask health`, record before -> after structural delta in "
-                "## Retrospective, and update docs/readiness-rubric.md",
+                "## Retrospective, and update docs/project/readiness-rubric.md",
                 file=sys.stderr,
             )
             for note in review_notes():
@@ -1306,7 +1306,7 @@ def main(argv: list[str]) -> int:
                 raise ValueError("close takes one MS-NNNN")
             path = close_milestone(load(ISSUE) + records, args[0])
             print(path.relative_to(ROOT))
-            suggestions = ROOT / "docs/suggestions.md"
+            suggestions = ROOT / "docs/project/suggestions.md"
             open_suggestions = (
                 count_suggestions(suggestions.read_text(encoding="utf-8"))
                 if suggestions.exists()
@@ -1318,19 +1318,19 @@ def main(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
             print(
-                "closeout: verify docs/readiness-rubric.md scorecard reflects current "
+                "closeout: verify docs/project/readiness-rubric.md scorecard reflects current "
                 "`cargo xtask health` metrics and BARS ratings",
                 file=sys.stderr,
             )
             print(
-                "closeout: update docs/roadmap.md to move the milestone to Done; "
+                "closeout: update docs/project/roadmap.md to move the milestone to Done; "
                 "start the next milestone in a fresh session",
                 file=sys.stderr,
             )
         elif cmd == "amend" and kind is ADR:
             raw_issue = option(args, "--issue")
             if not raw_issue or len(args) != 1:
-                raise ValueError("amend takes ADR-NNNN --issue ISS-XXXX[,...]")
+                raise ValueError("amend takes ADR-NNNN --issue IS-XXXX[,...]")
             path = amend_adr(records, args[0], raw_issue, load(ISSUE))
             print(path.relative_to(ROOT))
         elif cmd == "next-id":

@@ -1,28 +1,31 @@
 # AGENTS.md
 
 - **Project:** renamed from **nexdb** to **rizzdb** on 2026-11-30 (older logs and GCP bench
-  resources in `docs/bench-gcp.md` still use `nexdb`). High-level architecture:
-  [docs/architecture.md](docs/architecture.md). Overview & status: [README.md](README.md).
-- **Process (single source of truth):** [docs/development-process.md](docs/development-process.md).
-  Docs index by audience: [docs/README.md](docs/README.md). Testing architecture & commands:
-  [docs/testing.md](docs/testing.md). Readiness rubric & telemetry:
-  [docs/readiness-rubric.md](docs/readiness-rubric.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
-  History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
-- **Records (`scripts/records.py`):** Milestones `MS-NNNN` (`docs/milestones/`), issues `ISS-XXXX`
-  (`docs/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN` (`docs/adr/`). `planned`
-  milestones keep high-level design only (attaching issues before activation is optional; full
-  issue breakdown, exit criteria, and protocol are finalized at activation). Run
-  `scripts/records.py issue next` to pick work, `issue start ISS-XXXX` before the first commit,
-  and end commit subjects with `(ISS-XXXX)`.
+  resources in [docs/project/bench-gcp.md](docs/project/bench-gcp.md) still use `nexdb`).
+  High-level architecture: [docs/internals/architecture.md](docs/internals/architecture.md).
+  Overview & status: [README.md](README.md).
+- **Process (single source of truth):** [docs/project/development-process.md](docs/project/development-process.md).
+  Docs index by audience: [docs/README.md](docs/README.md) (`docs/user/`, `docs/internals/`,
+  `docs/project/`, `docs/records/`). Testing architecture & commands:
+  [docs/internals/testing.md](docs/internals/testing.md). Readiness rubric & telemetry:
+  [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md). Strategy:
+  [docs/project/roadmap.md](docs/project/roadmap.md). History (P0–P4, Phases 0–71, old reviews):
+  `docs/records/archive/`.
+- **Records (`scripts/records.py`):** Milestones `MS-NNNN` (`docs/records/milestones/`), issues
+  `IS-XXXX` (`docs/records/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN`
+  (`docs/records/adr/`). `planned` milestones keep high-level design only (attaching issues before
+  activation is optional; full issue breakdown, exit criteria, and protocol are finalized at
+  activation). Run `scripts/records.py issue next` to pick work, `issue start IS-XXXX` before the
+  first commit, and end commit subjects with `(IS-XXXX)`.
 - **ADRs (`ADR-NNNN`):** In the same commit as any lasting architectural, format, contract, API,
-  or stack decision, run `scripts/records.py adr new "Title" --issue ISS-XXXX` (~30–60 lines,
-  defaults to `accepted`) or `scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX` (never
+  or stack decision, run `scripts/records.py adr new "Title" --issue IS-XXXX` (~30–60 lines,
+  defaults to `accepted`) or `scripts/records.py adr amend ADR-NNNN --issue IS-XXXX` (never
   rewrite an accepted ADR's body). Skip ADRs for local optimizations, bug fixes, and UI polish.
-- **Identifiers & code comments:** Always write `MS-NNNN`, `ISS-XXXX`, `ADR-NNNN`, `G7`. Code
-  comments cite decisions (`ADR-NNNN`) or rules, never `ISS-XXXX` or `Phase N`.
-- **Suggestion box ([docs/suggestions.md](docs/suggestions.md)):** Log any unexpected friction,
+- **Identifiers & code comments:** Always write `MS-NNNN`, `IS-XXXX`, `ADR-NNNN`, `G7`. Code
+  comments cite decisions (`ADR-NNNN`) or rules, never `IS-XXXX` or `Phase N`.
+- **Suggestion box ([docs/project/suggestions.md](docs/project/suggestions.md)):** Log any unexpected friction,
   slowdown, workaround, ambiguity, or mismatch in process, tooling, tests, environment, or docs
-  right away via `scripts/records.py suggest ISS-XXXX "..."` (do not fix out-of-scope nits in the
+  right away via `scripts/records.py suggest IS-XXXX "..."` (do not fix out-of-scope nits in the
   current issue). Concrete triggers that are **never** normal noise: repeated CI/`nightly.yml`
   round-trips for regressions missed by local/push checks, broken or misleading reproduce commands
   (e.g. `RIZZDB_SEED=` skipping the failing branch), slow-test timeouts or command caps, and
@@ -30,51 +33,55 @@
   **milestone close**.
 - **Issue close checklist:** Run closeout checks, pause to review the whole session (including
   verification and CI retries) and log any friction via `scripts/records.py suggest`, write
-  `## Outcome`, add/amend an ADR if warranted, update `README.md` / `docs/architecture.md` if
-  crates/architecture/public capabilities changed, run `scripts/records.py issue close ISS-XXXX`
-  (read its closeout reminders) and `scripts/records.py check`, commit & push, and include a 1-line
-  `Friction / suggestions:` line in the close report (`none` only after verifying zero retries or
-  workarounds occurred).
+  `## Outcome`, add/amend an ADR if warranted, update `README.md` / `docs/user/` /
+  `docs/internals/architecture.md` if crates/architecture/public capabilities changed, run
+  `scripts/records.py issue close IS-XXXX` (read its closeout reminders) and
+  `scripts/records.py check`, commit & push, and include a 1-line `Friction / suggestions:` line
+  in the close report (`none` only after verifying zero retries or workarounds occurred).
 - **Milestone review checklist:** Before requesting sign-off on `in-review`, (1) audit the entire
   milestone including `nightly.yml` closeout, reproducers, and tooling for unlogged friction and
   append entries via `scripts/records.py suggest` **before** proposing triage, (2) give every exit
   criterion in `## Outcome` an explicit `MET` or `NOT MET` verdict (with user-waiver note if
   applicable) — never soften an unmet criterion into a euphemism, and (3) run `cargo xtask health`,
   record the `before → after` structural delta in `## Retrospective`, and update the live scorecard
-  in [docs/readiness-rubric.md](docs/readiness-rubric.md) (mandatory at every milestone close).
+  in [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md) (mandatory at every
+  milestone close).
 - **Guardrails:**
   - **Readiness before new features:** Do not activate new feature milestones while existing core
     production subsystems (excluding `experimental/`) remain below target production readiness
-    (`Readiness < 7.0` in [docs/readiness-rubric.md](docs/readiness-rubric.md)).
+    (`Readiness < 7.0` in [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md)).
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
-    ([Measurements](docs/development-process.md#measurements)).
+    ([Measurements](docs/project/development-process.md#measurements)).
   - **Continuous milestone execution:** Once a milestone is active, work through all of its issues
     sequentially in one continuous run without stopping between issues (push each completed issue,
     watch CI in the background, and immediately proceed to the next issue), pausing only for a
     fundamental blocker, milestone review sign-off, or a checkpoint below.
   - Stop and ask the user before: changing a milestone exit criterion, filing a safety/liveness/
     resource-bound defect below P0, or spending above plan limits.
-  - Independent reviews ([docs/reviews/README.md](docs/reviews/README.md)): do not read existing
-    reviews (`docs/reviews/` or `docs/archive/reviews/`) when writing a new one unless explicitly
-    asked; put any reproducer scripts (`*.py`/`*.sql`, no `*.sh`) and evidence in
-    `docs/reviews/YYYY-MM-DD-<reviewer>/`.
+  - Independent reviews ([docs/records/reviews/README.md](docs/records/reviews/README.md)): do not
+    read existing reviews (`docs/records/reviews/` or `docs/records/archive/reviews/`) when writing
+    a new one unless explicitly asked; put any reproducer scripts (`*.py`/`*.sql`, no `*.sh`) and
+    evidence in `docs/records/reviews/YYYY-MM-DD-<reviewer>/`.
   - **Reference-first design:** Before designing any architectural change, rewrite, new subsystem,
     or non-trivial implementation, inspect relevant reference projects in `refs/`
-    ([docs/references.md](docs/references.md), `./scripts/fetch-refs.py`) for proven designs,
-    invariants, and failure modes (study, don't copy; if the domain lacks a strong clone, propose
-    adding one first; verify all `refs/` citations in the spec/ADR).
-  - Performance questions: test the same query/data on a reference DB first ([docs/references.md](docs/references.md),
-    `./scripts/fetch-refs.py`); measure on a dedicated bench host, never the production demo.
+    ([docs/project/references.md](docs/project/references.md), `./scripts/fetch-refs.py`) for
+    proven designs, invariants, and failure modes (study, don't copy; if the domain lacks a strong
+    clone, propose adding one first; verify all `refs/` citations in the spec/ADR).
+  - Performance questions: test the same query/data on a reference DB first
+    ([docs/project/references.md](docs/project/references.md), `./scripts/fetch-refs.py`); measure
+    on a dedicated bench host, never the production demo.
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
     or session branches; this rule overrides any default session branch named by the cloud harness).
-    All docs are in English; living docs (process, guides, READMEs) state current rules and
-    behavior only — no historical dates, decision-log provenance, or milestone/phase anecdotes
-    (history belongs in ADRs, issues, milestones, and `git log`).
+    All docs are in English; living docs state current rules and behavior only — no historical
+    dates, decision-log provenance, or milestone/phase anecdotes (history belongs in
+    `docs/records/` and `git log`). User-facing docs (`README.md` and `docs/user/`) must contain
+    zero internal IDs (`ADR-`/`MS-`/`IS-`), internal workspace crate names, or engine-internal
+    jargon (enforced by `cargo xtask check-disallowed`).
 
 ## Commands
 
 Full testing architecture, tier placement, and verification suites live in
-[docs/testing.md](docs/testing.md). Setup (once): `cargo install cargo-nextest --locked`; optional
+[docs/internals/testing.md](docs/internals/testing.md). Setup (once): `cargo install cargo-nextest --locked`; optional
 fast linker (`mold`/`lld`, auto-detected by `scripts/check-closeout.py` on Linux `x86_64`, never
 hardcoded in `.cargo/config.toml` — pass `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"`
 on direct `cargo`/`nextest` calls to reuse `check-closeout.py`'s warm `target/` cache); script
@@ -97,7 +104,7 @@ RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized
 - Source lints, line count & subsystem health are Rust (`tools/xtask`): `cargo xtask check-disallowed`,
   `cargo xtask count-lines`, `cargo xtask health` (`--json`, `--subsystem <slug>`,
   `--check-coverage`). Scripts are Python; **do not add shell scripts or awk/sed over source
-  code** ([Tooling](docs/development-process.md#tooling)).
+  code** ([Tooling](docs/project/development-process.md#tooling)).
 - **After every push to `main`:** start `scripts/watch-ci.py` in the background (Antigravity:
   `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`
   — hosted non-daemon commands cap at 600 s, so resume watching for >10 min `nightly.yml` runs;

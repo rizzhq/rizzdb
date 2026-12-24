@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Launches one bench run through the gateway and waits for it (the bench workflow,
-.github/workflows/bench.yml; docs/bench-gcp.md).
+.github/workflows/bench.yml; docs/project/bench-gcp.md).
 
 Environment: RUN, SUITE, COMMIT (40 hex); RIZZDB_BENCH_KEY (the gateway key);
 RIZZDB_BENCH_GW (the gateway URL); optional GITHUB_STEP_SUMMARY (a Markdown summary is

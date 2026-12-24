@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Startup program of a one-shot RizzDB measurement VM (docs/bench-gcp.md, Phase 18 spec
+"""Startup program of a one-shot RizzDB measurement VM (docs/project/bench-gcp.md, Phase 18 spec
 "Suites"). It reads its job from instance metadata, prepares the disks, installs the tools,
 builds, runs one named suite of benchmark commands, uploads the run directory to Cloud Storage
 after every command and deletes the VM.
@@ -634,7 +634,7 @@ MS36_BITMAP = (
     ),
 )
 
-# Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
+# Standing comparison table (docs/records/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
 # 1-thread embedded vs SQLite (bundled rusqlite), and 10M order_lines analytics vs DuckDB
 # (v1.5.6 default/1-thread and v1.1.3 1-thread), 3 seeds/runs each, plus per-command wall times.
 STANDING = "scripts/bench/standing_table.py"

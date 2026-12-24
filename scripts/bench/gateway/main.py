@@ -1,4 +1,4 @@
-"""RizzDB bench gateway: a narrow HTTP front for measurement VMs (docs/bench-gcp.md).
+"""RizzDB bench gateway: a narrow HTTP front for measurement VMs (docs/project/bench-gcp.md).
 
 The only way agent sessions reach GCP. A shared key (header X-Bench-Key, injected by the
 session environment's proxy) authorizes; the gateway itself limits what can happen:
@@ -40,7 +40,7 @@ SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 
-# The Cloud Run measurement job (docs/bench-gcp.md, "Cloud Run job"): one job, built from the
+# The Cloud Run measurement job (docs/project/bench-gcp.md, "Cloud Run job"): one job, built from the
 # demo's image of a commit and the caller's sources, executed once per launch.
 JOB_REGION = os.environ.get("BENCH_JOB_REGION", "europe-west1")
 JOB_REPO = f"{JOB_REGION}-docker.pkg.dev/{PROJECT}/rizzdb-demo"

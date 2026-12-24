@@ -2,7 +2,7 @@
 -- Verifies multi-way joins, correlated subqueries, GROUP BY, HAVING, ORDER BY, CASE, and
 -- DECIMAL(12,2) precision across both row and column storage against live PostgreSQL.
 
--- @skip[planned:ISS-0023]: TPC-H date INTERVAL arithmetic (DATE '1998-12-01' - INTERVAL '90' DAY rewritten to exact literal date bounds)
+-- @skip[planned:IS-0023]: TPC-H date INTERVAL arithmetic (DATE '1998-12-01' - INTERVAL '90' DAY rewritten to exact literal date bounds)
 
 DROP TABLE IF EXISTS tpch_lineitem;
 DROP TABLE IF EXISTS tpch_orders;

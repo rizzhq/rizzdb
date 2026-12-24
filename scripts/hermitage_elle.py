@@ -568,7 +568,7 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
         else:
             res.fail(f"hermitage/G-SIb/{storage}", f"expected 40001, got {sib_state}")
 
-        # Documented SI boundary: G2-item (Write Skew) is allowed under Snapshot Isolation (ADR-0005 / ISS-0023).
+        # Documented SI boundary: G2-item (Write Skew) is allowed under Snapshot Isolation (ADR-0005 / IS-0023).
         tbl = reset_kv()
         with (
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
@@ -587,7 +587,7 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
         else:
             res.fail(f"hermitage/G2-item-boundary/{storage}", f"s=({s1},{s2}) after={after}")
 
-        # Documented SI boundary: G2 (Phantom write skew) is allowed under Snapshot Isolation (ISS-0023).
+        # Documented SI boundary: G2 (Phantom write skew) is allowed under Snapshot Isolation (IS-0023).
         tbl = reset_kv()
         with (
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,

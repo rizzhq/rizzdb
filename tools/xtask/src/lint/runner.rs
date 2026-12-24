@@ -9,11 +9,11 @@ use std::rc::Rc;
 use super::deps_rules::is_workspace_crate;
 use super::query_rules::THREAD_LOCAL_CRATES;
 use super::{
-    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, canonical_semantics, crate_srcs,
-    dispatch_uses, edge_lines, edge_violates, files, has_word, hidden_calls, index_gates,
-    is_production_name, is_rust, limit_uses, lock_reexports, loom_names, model_uses,
+    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links, canonical_semantics,
+    crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word, hidden_calls,
+    index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names, model_uses,
     raw_parts_uses, scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates,
-    thread_locals, tree_features, unsafe_words, whole_reads,
+    thread_locals, tree_features, unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -659,7 +659,7 @@ impl Lint<'_> {
         };
         let fixture = self.fixture("reference", &["references/references.txt"], &dangling)?;
         let fixtures = self.root.join("tests/fixtures");
-        let archive = self.root.join("docs/archive");
+        let archive = self.root.join("docs/records/archive");
         let code = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
             is_rust(p) && !p.starts_with(&fixtures)
         })?;
@@ -681,14 +681,14 @@ impl Lint<'_> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "a reference to an ADR, issue or phase that does not exist, or in an old form (ADR 0034, `#45`; write ADR-0034, ISS-0045) ({}):\n{}",
+                "a reference to an ADR, issue or phase that does not exist, or in an old form (ADR 0034, ISS-0045, `#45`; write ADR-0034, IS-0045) ({}):\n{}",
                 known.summary(),
                 report.join("\n")
             ));
         }
         if !history.is_empty() {
             return Err(format!(
-                "'Phase N' or 'ISS-XXXX' reference in Rust under crates/ or tests/ (a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it; docs/development-process.md#identifiers):\n{}",
+                "'Phase N' or 'IS-XXXX' reference in Rust under crates/ or tests/ (a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it; docs/project/development-process.md#identifiers):\n{}",
                 history.join("\n")
             ));
         }
@@ -696,6 +696,68 @@ impl Lint<'_> {
             "check-disallowed: references ok ({} files, {}; fixture: {fixture} flagged)",
             code.len() + docs.len(),
             known.summary()
+        );
+        Ok(())
+    }
+
+    /// Enforces zero internal leakage (record IDs, internal workspace crates, engine-internal
+    /// jargon) in `README.md` and `docs/user/**/*.md`, and checks local relative markdown links
+    /// across all living documentation files.
+    pub(super) fn user_docs(&self) -> Res<()> {
+        let fixture = self.fixture("user-docs", &["docs/user_docs.md"], &user_doc_leaks)?;
+        let mut user_paths = vec![self.root.join("README.md")];
+        let user_dir = self.root.join("docs/user");
+        if user_dir.is_dir() {
+            user_paths.extend(files(&[user_dir], &|p| {
+                p.extension().is_some_and(|e| e == "md")
+            })?);
+        }
+        let mut leak_report = Vec::new();
+        for path in &user_paths {
+            let src = Source::text(self.root, path)?;
+            leak_report.extend(user_doc_leaks(&src).into_iter().map(|l| src.report(l)));
+        }
+        if !leak_report.is_empty() {
+            return Err(format!(
+                "internal record ID, crate name, or engine jargon in user-facing docs (README.md / docs/user/):\n{}",
+                leak_report.join("\n")
+            ));
+        }
+
+        let mut link_paths = Vec::new();
+        for top in [
+            "README.md",
+            "AGENTS.md",
+            "docs/README.md",
+            "docs/records/README.md",
+            "docs/records/experiments/README.md",
+        ] {
+            let p = self.root.join(top);
+            if p.is_file() {
+                link_paths.push(p);
+            }
+        }
+        for dir in ["docs/user", "docs/internals", "docs/project"] {
+            let d = self.root.join(dir);
+            if d.is_dir() {
+                link_paths.extend(files(&[d], &|p| p.extension().is_some_and(|e| e == "md"))?);
+            }
+        }
+        let mut broken = Vec::new();
+        for path in &link_paths {
+            let src = Source::text(self.root, path)?;
+            broken.extend(broken_links(path, &src));
+        }
+        if !broken.is_empty() {
+            return Err(format!(
+                "broken local markdown link(s) in living docs:\n{}",
+                broken.join("\n")
+            ));
+        }
+        println!(
+            "check-disallowed: user docs ok ({} user files, {} link-checked files; fixture: {fixture} flagged)",
+            user_paths.len(),
+            link_paths.len()
         );
         Ok(())
     }
