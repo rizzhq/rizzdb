@@ -14,7 +14,7 @@ use rizzdb_core::{
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
-use crate::access::{Facts, PkKey, Points, Read, Target, choose};
+use crate::access::{Facts, PkKey, Points, Read, Target, choose, choose_with_base};
 use crate::aggregate::{self, Aggregate};
 use crate::expr::{Env, eval_row};
 use crate::fts::{self, Fts, TopK};
@@ -289,26 +289,27 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
         return plan_join(s, columns, outputs, sort);
     }
     let mut filter = s.filter.clone();
-    // Full-text calls become columns computed after the table's (slot `base + k`).
-    let mut calls = Vec::new();
+    // Scalar JSON-path reads of the table become columns read after the table's, followed by
+    // any full-text calls.
+    let mut projs = Vec::new();
+    if let Some(BoundFrom::Table { def, .. }) = &s.from {
+        let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        for e in outputs.iter_mut().chain(filter.iter_mut()) {
+            json_projs(e, slots.len(), &slots, &mut projs);
+        }
+    }
     let has_fts = outputs.iter().chain(filter.iter()).any(has_fts);
+    let mut calls = Vec::new();
     if has_fts {
         let Some(BoundFrom::Table { def, .. }) = &s.from else {
             return None;
         };
         let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        let fts_base = slots.len() + projs.len();
         for e in outputs.iter_mut().chain(filter.iter_mut()) {
-            if !fts::extract(e, slots.len(), &slots, &mut calls) {
+            if !fts::extract(e, fts_base, &slots, &mut calls) {
                 return None;
             }
-        }
-    }
-    // Scalar JSON-path reads of the table become columns read after the table's.
-    let mut projs = Vec::new();
-    if !has_fts && let Some(BoundFrom::Table { def, .. }) = &s.from {
-        let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
-        for e in outputs.iter_mut().chain(filter.iter_mut()) {
-            json_projs(e, slots.len(), &slots, &mut projs);
         }
     }
     let all = outputs.iter().chain(filter.iter());
@@ -328,13 +329,13 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             }
             // Outputs that read no column (a count) need no read once the read answers the
             // filter.
-            let outputs_read = read.iter().any(|s| *s < base + projs.len());
+            let outputs_read = !read.is_empty();
             if let Some(e) = &filter {
                 collect_slots(e, &mut read);
             }
             read.sort_unstable();
             read.dedup();
-            let order = sort
+            let order: Option<Vec<(usize, Order)>> = sort
                 .iter()
                 .map(|(pos, o)| match &outputs[*pos] {
                     TypedExpr::Column(b) if b.depth == 0 && b.slot.0 < base => Some((b.slot.0, *o)),
@@ -342,7 +343,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 })
                 .collect();
             let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
-            let facts = Facts::new(s.filter.as_ref(), order, limited);
+            let facts = Facts::new(s.filter.as_ref(), order.clone(), limited);
             let columns: Vec<ColumnId> = read
                 .iter()
                 .filter(|s| **s < base)
@@ -362,10 +363,27 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                         })
                 })
                 .collect();
+            let fts_base = base + projs.len();
             scan.projs = projs;
-            let fts = has_fts.then(|| fts_of(s, calls, filter.as_ref(), &outputs, &sort, base));
+            let mut fts = has_fts.then(|| {
+                fts_of(
+                    s,
+                    calls,
+                    filter.as_ref(),
+                    &outputs,
+                    &sort,
+                    fts_base,
+                    order,
+                    limited,
+                )
+            });
             for e in outputs.iter_mut().chain(filter.iter_mut()) {
                 remap(e, &read);
+            }
+            if let Some(f) = &mut fts
+                && let Some(nf) = &mut f.non_fts_filter
+            {
+                remap(nf, &read);
             }
             Source::Table(Box::new(TableSource {
                 table: *table_id,
@@ -502,37 +520,67 @@ pub(crate) fn finish(
     })
 }
 
-/// The full-text read of `s`, whose calls `calls` are the columns from slot `base` of the
+/// The full-text read of `s`, whose calls `calls` are the columns from slot `fts_base` of the
 /// rewritten `filter` and `outputs`.
+#[allow(clippy::too_many_arguments)]
 fn fts_of(
     s: &BoundSelect,
     calls: Vec<fts::Call>,
     filter: Option<&TypedExpr>,
     outputs: &[TypedExpr],
     sort: &[(usize, Order)],
-    base: usize,
+    fts_base: usize,
+    order: Option<Vec<(usize, Order)>>,
+    limited: bool,
 ) -> Fts {
     let call_at = |e: &TypedExpr| match e {
-        TypedExpr::Column(b) if b.depth == 0 && b.slot.0 >= base => Some(b.slot.0 - base),
+        TypedExpr::Column(b) if b.depth == 0 && b.slot.0 >= fts_base => Some(b.slot.0 - fts_base),
         _ => None,
     };
     let mut conjuncts = Vec::new();
     if let Some(f) = filter {
         split_and(f, &mut conjuncts);
     }
-    let wheres: Vec<usize> = conjuncts
-        .iter()
-        .filter_map(|c| call_at(c).filter(|k| calls[*k].is_match()))
-        .collect();
-    let only_wheres = !wheres.is_empty() && wheres.len() == conjuncts.len();
+    let mut orig_conjuncts = Vec::new();
+    if let Some(f) = s.filter.as_ref() {
+        split_and(f, &mut orig_conjuncts);
+    }
+    let mut wheres = Vec::new();
+    let mut non_fts_rewritten: Vec<&TypedExpr> = Vec::new();
+    let mut non_fts_orig: Vec<&TypedExpr> = Vec::new();
+    for (idx, c) in conjuncts.iter().enumerate() {
+        if let Some(k) = call_at(c).filter(|k| calls[*k].is_match()) {
+            wheres.push(k);
+        } else {
+            non_fts_rewritten.push(*c);
+            if let Some(oc) = orig_conjuncts.get(idx) {
+                non_fts_orig.push(*oc);
+            }
+        }
+    }
+    let combine_and = |items: &[&TypedExpr]| -> Option<TypedExpr> {
+        items
+            .iter()
+            .copied()
+            .cloned()
+            .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
+    };
+    let non_fts_filter = combine_and(&non_fts_rewritten);
+    let non_fts_orig_expr = combine_and(&non_fts_orig);
+    let non_fts_facts = Facts::new(non_fts_orig_expr.as_ref(), order, limited);
     let reads_call = |e: &TypedExpr| {
         let mut found = false;
         walk(e, |n| found |= call_at(n).is_some());
         found
     };
+    let non_fts_filter_has_fts = non_fts_filter.as_ref().is_some_and(reads_call);
     let top_k = match (sort.split_first(), s.limit, s.offset_expr.is_none()) {
         (Some(((pos, order), rest)), Some(limit), true)
-            if only_wheres && !s.distinct && s.limit_expr.is_none() && order.is_desc() =>
+            if !wheres.is_empty()
+                && !non_fts_filter_has_fts
+                && !s.distinct
+                && s.limit_expr.is_none()
+                && order.is_desc() =>
         {
             let bm25 = call_at(&outputs[*pos]).filter(|k| !calls[*k].is_match());
             let ties_ok = rest.iter().all(|(p, _)| {
@@ -550,6 +598,9 @@ fn fts_of(
         calls,
         wheres,
         top_k,
+        non_fts_facts,
+        non_fts_filter,
+        non_fts_filter_has_fts,
     }
 }
 
@@ -1359,6 +1410,31 @@ impl SelectPlan {
                 out.push(f.line(&t.def.name, self.sort.len().saturating_sub(1)));
                 if f.wheres.is_empty() {
                     out.nest(|out| out.push(line));
+                } else if f.top_k.is_none()
+                    && !f.non_fts_filter_has_fts
+                    && let Ok(Some(cands)) =
+                        fts::resolve_where_candidates(f, t.table, &t.def, env, storage)
+                {
+                    let target = Target {
+                        def: &t.def,
+                        slots: &t.slots,
+                        read_cols: t.fetch.len(),
+                        pk: t.pk.as_ref(),
+                        filters: true,
+                    };
+                    if let Ok((fts_read, _)) = choose_with_base(
+                        &f.non_fts_facts,
+                        &target,
+                        keep,
+                        Some(&cands),
+                        env,
+                        storage,
+                    ) && !matches!(fts_read, Read::Rows(..))
+                    {
+                        let sub =
+                            crate::explain::read(&fts_read, &t.def, &storage.indexes_of(t.table));
+                        out.nest(|out| out.push(sub));
+                    }
                 }
             }
             None => out.push(line),
@@ -1369,18 +1445,22 @@ impl SelectPlan {
     /// The name `EXPLAIN` gives slot `i` of the plan's input.
     fn slot_name(&self, i: usize) -> String {
         match &self.source {
-            // The plan's expressions read the columns it reads, in order, then its full-text
-            // calls.
+            // The plan's expressions read the columns it reads, in order, then its JSON-path
+            // projections, then its full-text calls.
             Source::Table(t) => match t.columns.get(i) {
                 Some(c) => t.def.columns[c.index()].name.clone(),
-                None => match (&t.fts, t.scan.projs.get(i - t.columns.len())) {
-                    (Some(f), _) => f
-                        .calls
-                        .get(i - t.columns.len())
-                        .map_or_else(|| format!("${i}"), crate::fts::Call::label),
-                    (None, Some(p)) => crate::explain::json_path_text(p, &t.def),
-                    (None, None) => format!("${i}"),
-                },
+                None => {
+                    let off = i - t.columns.len();
+                    if let Some(p) = t.scan.projs.get(off) {
+                        crate::explain::json_path_text(p, &t.def)
+                    } else if let Some(f) = &t.fts
+                        && let Some(c) = f.calls.get(off - t.scan.projs.len())
+                    {
+                        c.label()
+                    } else {
+                        format!("${i}")
+                    }
+                }
             },
             Source::Join(j) => j.output_slot_name(i),
             _ => format!("${i}"),
@@ -1497,8 +1577,36 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if t.fts.is_some() || t.outputs_read || self.distinct {
+        if t.outputs_read || self.distinct {
             return Ok(None);
+        }
+        if let Some(f) = &t.fts {
+            if f.wheres.is_empty() {
+                return Ok(None);
+            }
+            let target = Target {
+                def: &t.def,
+                slots: &t.slots,
+                read_cols: 0,
+                pk: t.pk.as_ref(),
+                filters: false,
+            };
+            if f.non_fts_facts.conjuncts == 0 {
+                return Ok(Some(format!("FtsIndexScan {}", t.def.name)));
+            }
+            let indexes = storage.indexes_of(t.table);
+            if crate::access::exact_bitmap_filter_rows(
+                &f.non_fts_facts,
+                &target,
+                &indexes,
+                env,
+                storage,
+            )?
+            .is_some()
+            {
+                return Ok(Some(format!("FtsIndexScan {} + BitmapScan", t.def.name)));
+            }
+            return crate::access::banded_bitmap_explain(&f.non_fts_facts, &target, env, storage);
         }
         if t.facts.conjuncts == 0 && storage.table_row_count(t.table)?.is_some() {
             return Ok(Some(format!("BitmapLiveCount {}", t.def.name)));
@@ -1513,8 +1621,9 @@ impl SelectPlan {
         crate::access::banded_bitmap_explain(&t.facts, &target, env, storage)
     }
 
-    /// How many rows a table plan without outputs reads, when an index, live bitmap, or banded
-    /// bitmap answers the count without scanning the full table; else `None`.
+    /// How many rows a table plan without outputs reads, when an index, live bitmap, banded
+    /// bitmap, or FTS candidate intersection answers the count without scanning the full table;
+    /// else `None`.
     pub(crate) fn count_in_index(
         &self,
         env: &Env<'_>,
@@ -1546,8 +1655,47 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if t.fts.is_some() || t.outputs_read || self.distinct {
+        if t.outputs_read || self.distinct {
             return Ok(None);
+        }
+        if let Some(f) = &t.fts {
+            let Some(fts_cands) = fts::resolve_where_candidates(f, t.table, &t.def, env, storage)?
+            else {
+                return Ok(None);
+            };
+            if fts_cands.is_empty() {
+                return Ok(Some(0));
+            }
+            if f.non_fts_facts.conjuncts == 0 {
+                return Ok(Some(fts_cands.len()));
+            }
+            let target = Target {
+                def: &t.def,
+                slots: &t.slots,
+                read_cols: 0,
+                pk: t.pk.as_ref(),
+                filters: false,
+            };
+            let indexes = storage.indexes_of(t.table);
+            if let Some(res) = crate::access::exact_bitmap_filter_rows(
+                &f.non_fts_facts,
+                &target,
+                &indexes,
+                env,
+                storage,
+            )? {
+                return Ok(Some(match res {
+                    Ok(bm) => fts_cands.and(&bm).len(),
+                    Err(()) => 0,
+                }));
+            }
+            return crate::access::banded_bitmap_count(
+                &f.non_fts_facts,
+                &target,
+                Some(&fts_cands),
+                env,
+                storage,
+            );
         }
         if t.facts.conjuncts == 0
             && let Some(n) = storage.table_row_count(t.table)?
@@ -1573,7 +1721,12 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return None;
         };
-        if t.fts.is_some() || self.distinct {
+        if self.distinct {
+            return None;
+        }
+        if let Some(f) = &t.fts
+            && f.wheres.is_empty()
+        {
             return None;
         }
         let TypedExpr::Column(b) = self.outputs.get(pos)? else {
@@ -1613,11 +1766,21 @@ impl SelectPlan {
             pk: t.pk.as_ref(),
             filters: false,
         };
-        crate::access::bitmap_group_explain(&t.facts, &target, &group, env, storage)
+        let facts = t.fts.as_ref().map_or(&t.facts, |f| &f.non_fts_facts);
+        let Some(mut line) =
+            crate::access::bitmap_group_explain(facts, &target, &group, env, storage)?
+        else {
+            return Ok(None);
+        };
+        if t.fts.is_some() {
+            line.push_str(" + FtsIndexScan");
+        }
+        Ok(Some(line))
     }
 
     /// Computes exact `(group_value, count)` pairs for `GROUP BY` output `pos` via bitmap /
-    /// JSON-path bitmap indexes; `None` when not eligible or not covered.
+    /// JSON-path bitmap indexes (optionally intersected with FTS candidates); `None` when not
+    /// eligible or not covered.
     pub(crate) fn bitmap_group_counts(
         &self,
         pos: usize,
@@ -1634,6 +1797,20 @@ impl SelectPlan {
             pk: t.pk.as_ref(),
             filters: false,
         };
+        if let Some(f) = &t.fts {
+            let Some(fts_cands) = fts::resolve_where_candidates(f, t.table, &t.def, env, storage)?
+            else {
+                return Ok(None);
+            };
+            return crate::access::bitmap_group_counts(
+                &f.non_fts_facts,
+                &target,
+                &group,
+                Some(&fts_cands),
+                env,
+                storage,
+            );
+        }
         crate::access::bitmap_group_counts(&t.facts, &target, &group, None, env, storage)
     }
 
@@ -1689,11 +1866,70 @@ impl SelectPlan {
             filters: false,
         };
         if let Some(f) = &t.fts {
-            let batches = fts::open(f, t.table, &t.def, columns, env, storage, || {
-                let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
-                Self::read(t, read, columns, None, env, storage)
-            })?;
-            return Ok((Input::Table(batches), false));
+            let (within_top_k, top_k_empty) = if f.top_k.is_some() && f.non_fts_facts.conjuncts > 0
+            {
+                let indexes = storage.indexes_of(t.table);
+                match crate::access::exact_bitmap_filter_rows(
+                    &f.non_fts_facts,
+                    &target,
+                    &indexes,
+                    env,
+                    storage,
+                )? {
+                    Some(Ok(c)) => (Some(c), false),
+                    Some(Err(())) => (None, true),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            let fetch_ids = |ids: &[RowId]| -> Result<Batch> {
+                if t.scan.projs.is_empty() {
+                    storage.rows_by_id(t.table, ids, columns)
+                } else {
+                    let batch = storage.rows_by_id(t.table, ids, &t.fetch)?;
+                    Ok(crate::storage::project_json(
+                        batch,
+                        columns.len(),
+                        &t.scan.projs,
+                        &t.sources,
+                    ))
+                }
+            };
+            let read_matched = |matched: &rizzdb_txn::Candidates| -> Result<Batches<'a>> {
+                let matched_target = Target {
+                    def: &t.def,
+                    slots: &t.slots,
+                    read_cols: t.fetch.len(),
+                    pk: t.pk.as_ref(),
+                    filters: !f.non_fts_filter_has_fts,
+                };
+                let (read, _) = choose_with_base(
+                    &f.non_fts_facts,
+                    &matched_target,
+                    keep,
+                    Some(matched),
+                    env,
+                    storage,
+                )?;
+                Self::read(t, read, columns, f.non_fts_filter.as_ref(), env, storage)
+            };
+            let batches = fts::open(
+                f,
+                t.table,
+                &t.def,
+                within_top_k.as_ref(),
+                top_k_empty,
+                env,
+                storage,
+                fetch_ids,
+                read_matched,
+                || {
+                    let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
+                    Self::read(t, read, columns, None, env, storage)
+                },
+            )?;
+            return Ok((Input::Table(charged(batches, env.rc)), false));
         }
         target.filters = self.filter.is_some();
         let keyed = keys.map(|(slot, values)| t.facts.with_in(slot, values));
@@ -1721,8 +1957,22 @@ impl SelectPlan {
         env: &Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Batches<'a>> {
-        let scanned =
-            matches!(read, Read::Full) || matches!(read, Read::Stop(..)) && filter.is_none();
+        let stop_exact = matches!(
+            &read,
+            Read::Stop(
+                _,
+                _,
+                crate::access::Stop {
+                    prefilter: Some(
+                        crate::access::Prefilter::Bitmap(_, true)
+                            | crate::access::Prefilter::Rows(_, _, true)
+                    ),
+                    ..
+                }
+            )
+        );
+        let scanned = matches!(read, Read::Full)
+            || (matches!(read, Read::Stop(..)) && filter.is_none() && !stop_exact);
         if t.scan.projs.is_empty() || columns.len() != t.columns.len() || scanned {
             return Self::read_rows(t, read, columns, filter, env, storage);
         }
@@ -1744,10 +1994,17 @@ impl SelectPlan {
     ) -> Result<Batches<'a>> {
         Ok(match read {
             Read::Stop(index, ranges, stop) => {
-                // Without the filter, the scan's rows (the filter runs after either read).
-                let Some(filter) = filter else {
+                let prefilter_exact = matches!(
+                    stop.prefilter,
+                    Some(
+                        crate::access::Prefilter::Bitmap(_, true)
+                            | crate::access::Prefilter::Rows(_, _, true)
+                    )
+                );
+                // Without the filter (and without an exact prefilter), the scan's rows.
+                if filter.is_none() && !prefilter_exact {
                     return storage.scan(t.table, columns, t.scan_filters(env));
-                };
+                }
                 let batches = stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?;
                 Box::new(batches.into_iter().map(Ok))
             }
@@ -2540,7 +2797,7 @@ fn stop_read(
     ranges: &[rizzdb_core::KeyRange],
     stop: &crate::access::Stop,
     columns: &[ColumnId],
-    filter: &TypedExpr,
+    filter: Option<&TypedExpr>,
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<Vec<Batch>> {
@@ -2548,14 +2805,16 @@ fn stop_read(
     // JSON-path reads.
     let base = t.columns.len();
     let mut used = vec![false; base + t.scan.projs.len()];
-    walk(filter, |n| {
-        if let TypedExpr::Column(b) = n
-            && b.depth == 0
-            && let Some(u) = used.get_mut(b.slot.0)
-        {
-            *u = true;
-        }
-    });
+    if let Some(filter) = filter {
+        walk(filter, |n| {
+            if let TypedExpr::Column(b) = n
+                && b.depth == 0
+                && let Some(u) = used.get_mut(b.slot.0)
+            {
+                *u = true;
+            }
+        });
+    }
     let mut predicate_columns: Vec<ColumnId> = t
         .columns
         .iter()
@@ -2574,16 +2833,22 @@ fn stop_read(
         tie: stop.tie.clone(),
         prefilter: stop.prefilter.as_ref().map(|p| match p {
             crate::access::Prefilter::Bitmap(s, _) => rizzdb_txn::Prefilter::Bitmap(s),
-            crate::access::Prefilter::Rows(set, _) => rizzdb_txn::Prefilter::Rows(set),
+            crate::access::Prefilter::Rows(set, _, _) => rizzdb_txn::Prefilter::Rows(set),
         }),
         exact: matches!(
             stop.prefilter,
-            Some(crate::access::Prefilter::Bitmap(_, true))
+            Some(
+                crate::access::Prefilter::Bitmap(_, true)
+                    | crate::access::Prefilter::Rows(_, _, true)
+            )
         ),
     };
     let failed = std::cell::Cell::new(None);
     let mut values = vec![Value::Null; used.len()];
     let mut predicate = |row: &rizzdb_core::Row| {
+        let Some(filter) = filter else {
+            return true;
+        };
         // After an error (a cancel among them), every row passes: the read reaches its count
         // and ends, and the error is returned in place of its rows.
         if let Some(e) = failed.take() {

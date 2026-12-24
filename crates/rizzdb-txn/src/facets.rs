@@ -403,7 +403,10 @@ impl Txn<'_> {
             Prefilter::Bitmap(s) => self
                 .bitmap_prefilter_with_dirty(s)
                 .map(|(c, d)| (std::borrow::Cow::Owned(c), Some(d))),
-            Prefilter::Rows(c) => Some((std::borrow::Cow::Borrowed(c), None)),
+            Prefilter::Rows(c) => Some((
+                std::borrow::Cow::Borrowed(c),
+                Some(rizzdb_index::pbitmap::Candidates::new()),
+            )),
         }
     }
 

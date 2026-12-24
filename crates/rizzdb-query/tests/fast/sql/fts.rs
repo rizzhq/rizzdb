@@ -2321,3 +2321,246 @@ fn verification_round4_p0_regressions() {
         "ordered-index facet range scan must honor the statement's cancellation"
     );
 }
+
+#[test]
+fn fts_unified_intersection_ordered_stop_counts_and_facets_parity() {
+    use super::wait_ordered_indexes_ready;
+    use rizzdb_query::execute_sql_in_txn;
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(6640 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        for tbl in ["docs", "docs_plain"] {
+            execute_sql(
+                &e,
+                &format!(
+                    "CREATE TABLE {tbl} (
+                        id BIGINT PRIMARY KEY,
+                        grp BIGINT NOT NULL,
+                        maker TEXT NOT NULL,
+                        stock BIGINT NOT NULL,
+                        score BIGINT NOT NULL,
+                        label TEXT NOT NULL,
+                        attrs JSON
+                    ) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+            execute_sql(
+                &e,
+                &format!("CREATE INDEX idx_{tbl}_fts ON {tbl} USING FULLTEXT (label)"),
+            )
+            .unwrap();
+        }
+        // Only `docs` gets bitmap, banded bitmap, ordered, and JSON-bitmap indexes.
+        execute_sql(&e, "CREATE INDEX idx_docs_grp ON docs USING BITMAP (grp)").unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_docs_maker ON docs USING BITMAP (maker)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_docs_stock ON docs USING BITMAP (stock BANDS (1, 10, 20, 50))",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_docs_score ON docs USING ORDERED (score, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_docs_attrs ON docs USING BITMAP (attrs)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&e, "docs");
+
+        let mut rows_sql = Vec::new();
+        for i in 1_i64..=2_000 {
+            let grp = (i % 4) + 1;
+            let maker = match i % 5 {
+                0 => "Alpha",
+                1 => "Beta",
+                2 => "Gamma",
+                3 => "Delta",
+                _ => "Omega",
+            };
+            let stock = (i * 9) % 80;
+            let score = (i * 17) % 25;
+            let label = match i % 6 {
+                0 => format!("Pro Laptop Ultra {i}"),
+                1 => format!("Pro Studio Workstation {i}"),
+                2 => format!("Air Slim Notebook {i}"),
+                3 => format!("Pro Mini Compact {i}"),
+                4 => format!("Gaming Tower Pro {i}"),
+                _ => format!("Budget Tablet {i}"),
+            };
+            let attrs = match i % 5 {
+                0 => "NULL".to_owned(),
+                1 => r#"JSON '{"cpu":"M3","touch":true}'"#.to_owned(),
+                2 => r#"JSON '{"cpu":"M3","touch":false}'"#.to_owned(),
+                3 => r#"JSON '{"cpu":"i7","touch":true}'"#.to_owned(),
+                _ => r#"JSON '{"cpu":"Ryzen","touch":false}'"#.to_owned(),
+            };
+            rows_sql.push(format!(
+                "({i}, {grp}, '{maker}', {stock}, {score}, '{label}', {attrs})"
+            ));
+        }
+        let values = rows_sql.join(",");
+        for tbl in ["docs", "docs_plain"] {
+            execute_sql(&e, &format!("INSERT INTO {tbl} VALUES {values}")).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+
+        let queries: &[(&str, Option<&str>)] = &[
+            (
+                "SELECT id, label, score FROM {t} WHERE fts_match('pro') AND grp = 1 ORDER BY score DESC, id DESC LIMIT 6",
+                Some("OrderedIndex idx_docs_score"),
+            ),
+            (
+                "SELECT id, label, score FROM {t} WHERE fts_match('pro') AND grp = 1 ORDER BY score DESC, id ASC LIMIT 6 OFFSET 3",
+                None,
+            ),
+            (
+                "SELECT id, label, score FROM {t} WHERE fts_match('pro') ORDER BY score DESC, id DESC LIMIT 8",
+                Some("OrderedIndex idx_docs_score"),
+            ),
+            (
+                "SELECT id, attrs->>'cpu', score FROM {t} WHERE fts_match('pro') AND grp = 1 ORDER BY score DESC, id DESC LIMIT 6",
+                Some("OrderedIndex idx_docs_score"),
+            ),
+            (
+                "SELECT id, label, score FROM {t} WHERE fts_match('pro') AND grp = 1 AND label LIKE 'Pro%' ORDER BY score DESC, id DESC LIMIT 5",
+                None,
+            ),
+            (
+                "SELECT id, label, bm25() FROM {t} WHERE fts_match('pro') AND grp = 1 ORDER BY bm25() DESC, id ASC LIMIT 8",
+                None,
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE fts_match('pro')",
+                Some("FtsIndexScan docs"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE fts_match('pro') AND grp = 1",
+                Some("FtsIndexScan docs + BitmapScan"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE fts_match('pro') AND stock <= 20",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT maker, COUNT(*) FROM {t} WHERE fts_match('pro') AND grp = 1 GROUP BY maker ORDER BY maker ASC",
+                Some("BitmapFacetAggregate docs"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE fts_match('pro') AND grp = 1 GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate docs"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE fts_match('nonexistentterm') AND grp = 1 GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate docs"),
+            ),
+        ];
+
+        // 1. Committed snapshot parity + EXPLAIN checks.
+        let ro = e.begin();
+        for (tpl, expected_plan) in queries {
+            let q_idx = tpl.replace("{t}", "docs");
+            let q_plain = tpl.replace("{t}", "docs_plain");
+            let a = rizzdb_query::execute_sql_query_with_stats(&ro, &q_idx)
+                .unwrap_or_else(|err| panic!("failed {q_idx}: {err}"))
+                .0
+                .to_rows();
+            let b = rizzdb_query::execute_sql_query_with_stats(&ro, &q_plain)
+                .unwrap()
+                .0
+                .to_rows();
+            assert_eq!(a, b, "storage={storage} committed mismatch on: {q_idx}");
+            if let Some(want) = expected_plan {
+                let plan_text = match execute_sql(&e, &format!("EXPLAIN {q_idx}")).unwrap() {
+                    SqlResult::Explain(p) => p,
+                    other => panic!("expected Explain, got {other:?}"),
+                };
+                assert!(
+                    plan_text.contains(want),
+                    "storage={storage} expected `{want}` in EXPLAIN for `{q_idx}`, got:\n{plan_text}"
+                );
+            }
+        }
+
+        // 2. Uncommitted own-write overlay (INSERT, UPDATE, DELETE) + MVCC isolation for `ro`.
+        let mut rw = e.begin();
+        for tbl in ["docs", "docs_plain"] {
+            execute_sql_in_txn(
+                &mut rw,
+                &format!(
+                    "INSERT INTO {tbl} VALUES
+                        (9001, 1, 'Alpha', 5, 99, 'Pro Extreme Edition', JSON '{{\"cpu\":\"M4\",\"touch\":true}}'),
+                        (9002, 1, 'Beta', 15, 99, 'Air Basic NonMatch', JSON '{{\"cpu\":\"M4\",\"touch\":false}}')"
+                ),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("UPDATE {tbl} SET score = 98, maker = 'Omega', attrs = JSON '{{\"cpu\":\"M4\",\"touch\":true}}' WHERE id = 4"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("DELETE FROM {tbl} WHERE id IN (1, 12, 24)"),
+            )
+            .unwrap();
+        }
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "docs");
+            let q_plain = tpl.replace("{t}", "docs_plain");
+            let a = match execute_sql_in_txn(&mut rw, &q_idx).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected query, got {other:?}"),
+            };
+            let b = match execute_sql_in_txn(&mut rw, &q_plain).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected query, got {other:?}"),
+            };
+            assert_eq!(
+                a, b,
+                "storage={storage} uncommitted overlay mismatch on: {q_idx}"
+            );
+        }
+        rw.commit().unwrap();
+
+        // Older snapshot `ro` remains isolated.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "docs");
+            let q_plain = tpl.replace("{t}", "docs_plain");
+            let a = rizzdb_query::execute_sql_query_with_stats(&ro, &q_idx)
+                .unwrap()
+                .0
+                .to_rows();
+            let b = rizzdb_query::execute_sql_query_with_stats(&ro, &q_plain)
+                .unwrap()
+                .0
+                .to_rows();
+            assert_eq!(
+                a, b,
+                "storage={storage} older snapshot mismatch on: {q_idx}"
+            );
+        }
+        drop(ro);
+
+        // Fresh snapshot post-commit parity.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "docs");
+            let q_plain = tpl.replace("{t}", "docs_plain");
+            assert_eq!(
+                query_rows(&e, &q_idx),
+                query_rows(&e, &q_plain),
+                "storage={storage} post-commit mismatch on: {q_idx}"
+            );
+        }
+    }
+}

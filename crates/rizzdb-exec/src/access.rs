@@ -706,8 +706,9 @@ pub(crate) struct Stop {
 pub(crate) enum Prefilter {
     /// The rows of a bitmap scan; with the `bool`, they satisfy the whole filter.
     Bitmap(BitmapScan, bool),
-    /// The rows the JSON-path bitmap indexes (and the bitmap indexes of the equalities) keep.
-    Rows(Arc<Candidates>, Vec<IndexId>),
+    /// Exact candidate rows (own writes included, dirty rows rechecked); with the `bool`, they
+    /// satisfy the whole filter so clean rows need no predicate evaluation.
+    Rows(Arc<Candidates>, Vec<IndexId>, bool),
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -1072,9 +1073,30 @@ pub(crate) fn choose(
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<(Read, bool)> {
+    choose_with_base(facts, t, keep, None, env, storage)
+}
+
+/// Like [`choose`], intersecting every candidate set with an exact `base_rows` set (e.g.,
+/// full-text search matches) and restricting ordered reads to [`Read::Stop`] prefiltered by the
+/// intersected candidates.
+pub(crate) fn choose_with_base(
+    facts: &Facts,
+    t: &Target<'_>,
+    keep: Option<usize>,
+    base_rows: Option<&Candidates>,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<(Read, bool)> {
+    if let Some(base) = base_rows
+        && base.is_empty()
+    {
+        return Ok((Read::Nothing, true));
+    }
     let def = t.def;
     // Primary key: single-column points (`=` or `IN`) or full composite equality need no price.
-    if let Some(key) = t.pk {
+    if base_rows.is_none()
+        && let Some(key) = t.pk
+    {
         let u = key_use(facts, &key.slots, &key.icols);
         let m = u.eq.len();
         if m == key.dts.len() {
@@ -1121,7 +1143,7 @@ pub(crate) fn choose(
             scan_cols: t.read_cols,
             fetch_cols: t.read_cols,
             filter_conjuncts: facts.conjuncts,
-            residual_conjuncts: facts.conjuncts - answered,
+            residual_conjuncts: facts.conjuncts.saturating_sub(answered),
             count_only: t.read_cols == 0 && answered >= facts.conjuncts,
         });
         (c.bitmap, c.scan)
@@ -1145,11 +1167,13 @@ pub(crate) fn choose(
 
     let indexes = storage.indexes_of(def.id);
     let bitmap = match bitmap_conds(facts, t, &indexes, env, storage)? {
-        Some(Err(read)) => return Ok((read, false)),
+        Some(Err(read)) => return Ok((read, base_rows.is_some())),
         Some(Ok(b)) => Some(b),
         None => None,
     };
-    if let Some(b) = bitmap.as_ref() {
+    if base_rows.is_none()
+        && let Some(b) = bitmap.as_ref()
+    {
         let bitmap_exact = b.slots.len() == facts.conjuncts;
         if t.read_cols == 0 && bitmap_exact {
             best = (walk(1), Read::Bitmap(b.scan.clone()), true);
@@ -1207,27 +1231,69 @@ pub(crate) fn choose(
                 }
             }
         };
-    // The rows of the JSON-path tests, and how many conjuncts they answer: read by row id, or
-    // the rows a read in order takes.
-    let mut json_rows: Option<(Arc<Candidates>, Vec<IndexId>, usize)> = None;
+    // The rows of the JSON-path tests (and base_rows when given), how many conjuncts they answer,
+    // and whether they answer every conjunct of `facts`.
+    let mut cand_rows: Option<(Arc<Candidates>, Vec<IndexId>, usize, bool)> = None;
     match json_read(facts, t, &indexes, rows, bitmap.as_ref(), env, storage)? {
-        Some(Err(read)) => return Ok((read, false)),
+        Some(Err(read)) => return Ok((read, base_rows.is_some())),
         Some(Ok(j)) => {
-            if j.cost < best.0 {
+            if base_rows.is_none() && j.cost < best.0 {
                 let ids = j.set.iter().map(RowId::new).collect();
                 best = (j.cost, Read::Rows(ids, j.used.clone()), j.exact);
             }
-            json_rows = Some((Arc::new(j.set), j.used, j.answered));
+            cand_rows = Some((Arc::new(j.set), j.used, j.answered, j.exact));
         }
         None => {}
     }
-    // A read in order takes the JSON-path tests' rows over the bitmap scan's: they hold the
-    // bitmap scan's conditions too.
-    let prefilter = |key: &[usize], fixed: usize, answered: usize| match &json_rows {
-        Some((set, used, n)) => {
+    if let Some(base) = base_rows {
+        let (set, used, answered) = match cand_rows.take() {
+            Some((jset, jused, jans, _)) => (base.and(&jset), jused, jans),
+            None => {
+                if let Some(b) = bitmap.as_ref()
+                    && let Some(bm_rows) = storage.bitmap_rows(&b.scan)?
+                {
+                    let mut used = Vec::new();
+                    for c in &b.scan.conds {
+                        if !used.contains(&c.index) {
+                            used.push(c.index);
+                        }
+                    }
+                    (base.and(&bm_rows), used, b.slots.len())
+                } else {
+                    (base.clone(), Vec::new(), 0)
+                }
+            }
+        };
+        if set.is_empty() {
+            return Ok((Read::Nothing, true));
+        }
+        let exact_base = answered == facts.conjuncts;
+        let base_cost = estimate_bitmap_vs_scan(BitmapCostInput {
+            storage: t.def.storage,
+            rows,
+            candidates: set.len(),
+            scan_cols: t.read_cols,
+            fetch_cols: t.read_cols,
+            filter_conjuncts: facts.conjuncts,
+            residual_conjuncts: facts.conjuncts.saturating_sub(answered),
+            is_facet_fetch: false,
+        })
+        .bitmap;
+        let ids = set.iter().map(RowId::new).collect();
+        best = (base_cost, Read::Rows(ids, used.clone()), exact_base);
+        cand_rows = Some((Arc::new(set), used, answered, exact_base));
+    }
+    // A read in order takes the pre-computed candidate rows over the bitmap scan's: they hold the
+    // bitmap scan's conditions (and any `base_rows`) too.
+    let prefilter = |key: &[usize], fixed: usize, answered: usize| match &cand_rows {
+        Some((set, used, n, exact_base)) => {
             #[allow(clippy::cast_precision_loss)]
             let kept = set.len() as f64 / rows.max(1) as f64;
-            Some((Prefilter::Rows(set.clone(), used.clone()), *n, kept))
+            Some((
+                Prefilter::Rows(set.clone(), used.clone(), *exact_base),
+                *n,
+                kept,
+            ))
         }
         None => prefilter(key, fixed, answered),
     };
@@ -1253,7 +1319,7 @@ pub(crate) fn choose(
             continue;
         };
         let Some(ranges) = ranges else {
-            return Ok((Read::Nothing, false));
+            return Ok((Read::Nothing, base_rows.is_some()));
         };
         // The estimate counts whole blocks of entries: below `RANGE_ESTIMATE_MIN_ENTRIES` over
         // all the ranges it says nothing, and each range is taken as one entry — unless the read
@@ -1270,11 +1336,17 @@ pub(crate) fn choose(
         } else {
             (false, estimated)
         };
-        if let Some((n, reverse, tie, true)) = keep_rows.clone() {
+        let stop_rule = match keep_rows.clone() {
+            Some((n, reverse, tie, has_residual)) if has_residual || base_rows.is_some() => {
+                Some((n, reverse, tie))
+            }
+            _ => None,
+        };
+        if let Some((n, reverse, tie)) = stop_rule {
             if !t.filters {
                 // Without the filter the read keeps every row of its ranges: none when they
                 // are the whole index.
-                if u.answered == 0 {
+                if u.answered == 0 || base_rows.is_some() {
                     continue;
                 }
             } else {
@@ -1308,6 +1380,9 @@ pub(crate) fn choose(
                 }
                 continue;
             }
+        }
+        if base_rows.is_some() {
+            continue;
         }
         let keep_rule = match keep_rows {
             Some((n, reverse, tie, false)) => {
