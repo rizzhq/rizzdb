@@ -39,7 +39,7 @@ impl Lines {
     /// The first line that names a table read, else the first line (the statement's
     /// `SqlQueryStats::plan`).
     pub(crate) fn read_line(&self) -> String {
-        const READS: [&str; 12] = [
+        const READS: [&str; 13] = [
             "RowPointLookup",
             "RowRangeScan",
             "OrderedIndex",
@@ -49,6 +49,7 @@ impl Lines {
             "JsonBitmapFacetAggregate",
             "BitmapLiveCount",
             "BandedBitmapCount",
+            "PreAggJoin",
             "TableColumnsScan",
             "FtsIndexScan",
             "Empty",

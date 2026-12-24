@@ -30,6 +30,7 @@ pub mod kernels;
 mod keyset;
 pub mod meter;
 mod post_proj;
+mod pre_agg_join;
 mod project_set;
 mod regex;
 mod rules;

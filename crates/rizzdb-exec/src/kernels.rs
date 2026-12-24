@@ -2694,17 +2694,24 @@ impl Kernel {
             }
             let key = keys[stop];
             // Before growing the dense window by a wide jump on very few rows, check whether
-            // the remaining batch already exceeds `MAX_SPAN`; if so, hand straight to the
-            // sparse table without allocating a multi-megabyte dense array that will overflow.
-            let wide_jump = if self.slots > 0 && self.since_rebase < 256 && len - stop >= 64 {
+            // the remaining batch already exceeds `MAX_SPAN` or whether the key span is much
+            // sparser than the rows available to amortize a multi-megabyte dense array; if so,
+            // hand straight to the sparse table.
+            let (wide_jump, too_sparse) = if self.slots > 0 {
                 let base = i128::from(self.base);
                 let top = base + self.slots as i128 - 1;
                 let span = top.max(i128::from(key)) - base.min(i128::from(key)) + 1;
-                span > 256 && span <= MAX_SPAN as i128
+                let rows_seen_and_left = self.since_rebase.saturating_add((len - stop) as u64);
+                let wide = self.since_rebase < 256
+                    && len - stop >= 64
+                    && span > 256
+                    && span <= MAX_SPAN as i128;
+                let sparse = span > 1024 && span > 4 * i128::from(rows_seen_and_left);
+                (wide, sparse)
             } else {
-                false
+                (false, false)
             };
-            if wide_jump && batch_span_within_max(&keys[stop..]).is_none() {
+            if too_sparse || (wide_jump && batch_span_within_max(&keys[stop..]).is_none()) {
                 return Step::Rest { from: stop };
             }
             if !self.grow(key) {

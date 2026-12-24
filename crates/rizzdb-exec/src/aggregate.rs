@@ -50,6 +50,8 @@ pub(crate) struct Aggregate {
     kernel: Option<BoundQuery>,
     /// The input positions as the kernels name them.
     positions: Vec<ColumnId>,
+    /// Optional functional-dependency pre-aggregation pushdown over a `fact JOIN dim` on `dim.pk`.
+    pre_agg_join: Option<Box<crate::pre_agg_join::PreAggJoin>>,
 }
 
 /// Whether `s` aggregates: grouping, `HAVING`, or an aggregate call in its select list or
@@ -72,17 +74,19 @@ pub(crate) fn aggregates(s: &BoundSelect) -> bool {
     found
 }
 
-/// The aggregation of `s` and the plan's view of it: the select list and `ORDER BY`
-/// expressions and the `HAVING` predicate over the aggregate row.
-pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option<TypedExpr>)> {
-    let ap = AggregatePlan::from_bound(s).ok()?;
-    let mut inputs = ap.groups.clone();
-    let mut args = Vec::with_capacity(ap.aggs.len());
+/// Plans an [`Aggregate`] directly from an already-decomposed `groups` and `aggs` over `s`.
+pub(crate) fn plan_from_parts(
+    s: &BoundSelect,
+    groups: Vec<TypedExpr>,
+    aggs: Vec<PlanAgg>,
+) -> Option<Aggregate> {
+    let mut inputs = groups.clone();
+    let mut args = Vec::with_capacity(aggs.len());
     let push = |e: &TypedExpr, inputs: &mut Vec<TypedExpr>| {
         inputs.push(e.clone());
         inputs.len() - 1
     };
-    for a in &ap.aggs {
+    for a in &aggs {
         args.push(match a {
             PlanAgg::Std(_, arg, flt, order_by) => {
                 let arg_pos = arg.as_ref().map(|e| push(e, &mut inputs));
@@ -156,30 +160,40 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let input = select::plan_rows(&inner, &columns)?;
-    let mut outputs: Vec<TypedExpr> = ap.items.into_iter().map(|(_, e)| e).collect();
-    for o in &ap.order_by {
-        if let rizzdb_sql::BoundOrderTarget::Expr(e) = &o.target {
-            outputs.push(e.clone());
-        }
-    }
-    let types: Vec<DataType> = ap
-        .groups
+    let types: Vec<DataType> = groups
         .iter()
         .map(|g| g.describe_data_type().unwrap_or(DataType::Int64))
-        .chain(ap.aggs.iter().map(PlanAgg::data_type))
+        .chain(aggs.iter().map(PlanAgg::data_type))
         .collect();
-    let kernel = kernel_query(&columns, ap.groups.len(), &ap.aggs, &args, &types);
-    let aggregate = Aggregate {
+    let kernel = kernel_query(&columns, groups.len(), &aggs, &args, &types);
+    Some(Aggregate {
         input,
-        groups: ap.groups.len(),
-        aggs: ap.aggs,
+        groups: groups.len(),
+        aggs,
         args,
         types,
         kernel,
         positions: (0..columns.len())
             .map_while(|i| u16::try_from(i).ok().map(ColumnId::new))
             .collect(),
-    };
+        pre_agg_join: None,
+    })
+}
+
+/// The aggregation of `s` and the plan's view of it: the select list and `ORDER BY`
+/// expressions and the `HAVING` predicate over the aggregate row.
+pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option<TypedExpr>)> {
+    let ap = AggregatePlan::from_bound(s).ok()?;
+    let mut aggregate = plan_from_parts(s, ap.groups.clone(), ap.aggs.clone())?;
+    if let Some(paj) = crate::pre_agg_join::PreAggJoin::plan(s, &ap, &aggregate.types) {
+        aggregate.pre_agg_join = Some(Box::new(paj));
+    }
+    let mut outputs: Vec<TypedExpr> = ap.items.into_iter().map(|(_, e)| e).collect();
+    for o in &ap.order_by {
+        if let rizzdb_sql::BoundOrderTarget::Expr(e) = &o.target {
+            outputs.push(e.clone());
+        }
+    }
     Some((aggregate, outputs, ap.having))
 }
 
@@ -350,6 +364,11 @@ impl Aggregate {
             ));
             return Ok(());
         }
+        if let Some(paj) = &self.pre_agg_join
+            && paj.should_use(storage)
+        {
+            return paj.explain(env, storage, out);
+        }
         out.push(format!(
             "HashAggregate group=[{}] aggs=[{}]",
             groups.join(", "),
@@ -368,6 +387,9 @@ impl Aggregate {
 
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         self.input.number_scans(next);
+        if let Some(paj) = &mut self.pre_agg_join {
+            paj.number_scans(next);
+        }
     }
 
     /// The aggregate rows and the memory they hold: by the column kernels where they fold
@@ -420,6 +442,11 @@ impl Aggregate {
         }
         if let Some(batches) = self.bitmap_group_count(env, storage)? {
             return Ok(Box::new(batches.into_iter().map(Ok)));
+        }
+        if let Some(paj) = &self.pre_agg_join
+            && paj.should_use(storage)
+        {
+            return paj.run(env, storage);
         }
         if let Some(q) = &self.kernel {
             match self.fold_kernel(q, env, storage, can_spill)? {

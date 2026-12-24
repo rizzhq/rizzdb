@@ -1222,3 +1222,227 @@ fn streamed_join_aggregates_match_materialized_results() {
         assert_eq!(rows, want, "{sql}");
     }
 }
+
+#[test]
+fn pre_agg_join_late_pk_lookup_parity_spill_and_window_explain() {
+    use rizzdb_query::{QueryMemoryPool, SqlResult, execute_sql_in_txn};
+
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(7310 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        // `dim` has a 1-col PK (eligible for PreAggJoin); `dim_nopk` is keyless/composite-PK
+        // reference table with identical rows so we compare PreAggJoin against standard HashJoin!
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE dim (
+                    id BIGINT PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    grp BIGINT NOT NULL,
+                    label TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE dim_ref (
+                    id BIGINT NOT NULL,
+                    code TEXT NOT NULL,
+                    grp BIGINT NOT NULL,
+                    label TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE fact (
+                    seq BIGINT PRIMARY KEY,
+                    dim_id BIGINT,
+                    qty BIGINT NOT NULL,
+                    rev BIGINT NOT NULL,
+                    tag TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+
+        let mut dim_vals = Vec::new();
+        for i in 1_i64..=400 {
+            let grp = (i % 4) + 1;
+            dim_vals.push(format!("({i}, 'C{i:04}', {grp}, 'Item-{i}')"));
+        }
+        let dim_v = dim_vals.join(",");
+        execute_sql(&e, &format!("INSERT INTO dim VALUES {dim_v}")).unwrap();
+        execute_sql(&e, &format!("INSERT INTO dim_ref VALUES {dim_v}")).unwrap();
+
+        let mut fact_vals = Vec::new();
+        for s in 1_i64..=1_500 {
+            // Mix valid FKs, NULL FKs, and dangling FKs (> 400) with high rev to exercise skipping.
+            let dim_id = if s % 23 == 0 {
+                "NULL".to_owned()
+            } else if s % 17 == 0 {
+                format!("{}", 500 + (s % 15))
+            } else {
+                format!("{}", ((s * 37) % 180) + 1)
+            };
+            let qty = (s % 7) + 1;
+            let rev = if s % 17 == 0 {
+                100_000
+            } else {
+                ((s * 53) % 40) * 100
+            };
+            let tag = if s % 3 == 0 { "promo" } else { "std" };
+            fact_vals.push(format!("({s}, {dim_id}, {qty}, {rev}, '{tag}')"));
+        }
+        execute_sql(
+            &e,
+            &format!("INSERT INTO fact VALUES {}", fact_vals.join(",")),
+        )
+        .unwrap();
+        e.checkpoint_flushing().unwrap();
+
+        let queries: &[(&str, Option<&str>)] = &[
+            // 1. Classic HTAP fact JOIN dim Top-N (dim on right).
+            (
+                "SELECT d.id, d.code, d.label, SUM(f.qty) AS units, SUM(f.rev) AS total_rev \
+                 FROM fact f JOIN {d} d ON d.id = f.dim_id \
+                 GROUP BY d.id, d.code, d.label \
+                 ORDER BY total_rev DESC, d.id ASC LIMIT 10",
+                Some("PreAggJoin dim on=(id) top_n=10"),
+            ),
+            // 2. Dim on left, fact on right, with OFFSET + LIMIT.
+            (
+                "SELECT d.id, d.grp, d.label, COUNT(*) AS cnt, SUM(f.rev) AS total_rev \
+                 FROM {d} d JOIN fact f ON d.id = f.dim_id \
+                 GROUP BY d.id, d.grp, d.label \
+                 ORDER BY total_rev DESC, d.id DESC LIMIT 8 OFFSET 4",
+                Some("PreAggJoin dim on=(id) top_n=12"),
+            ),
+            // 3. With WHERE on fact AND WHERE on dim (dangling + filtered dim rows skipped).
+            (
+                "SELECT d.id, d.code, SUM(f.rev) AS total_rev \
+                 FROM fact f JOIN {d} d ON d.id = f.dim_id \
+                 WHERE f.tag = 'promo' AND d.grp = 2 \
+                 GROUP BY d.id, d.code \
+                 ORDER BY total_rev DESC, d.id ASC LIMIT 12",
+                Some("PreAggJoin dim on=(id) top_n=12"),
+            ),
+            // 4. With HAVING referencing aggregates and dim.pk.
+            (
+                "SELECT d.id, d.label, SUM(f.qty) AS units, SUM(f.rev) AS total_rev \
+                 FROM fact f JOIN {d} d ON d.id = f.dim_id \
+                 GROUP BY d.id, d.label \
+                 HAVING SUM(f.rev) > 5000 AND d.id <= 150 \
+                 ORDER BY total_rev DESC, d.id ASC LIMIT 15",
+                Some("PreAggJoin dim on=(id) top_n=15"),
+            ),
+            // 5. General (non-Top-N) ORDER BY dim column with no LIMIT.
+            (
+                "SELECT d.id, d.label, SUM(f.qty) AS units \
+                 FROM fact f JOIN {d} d ON d.id = f.dim_id \
+                 WHERE f.seq <= 300 \
+                 GROUP BY d.id, d.label \
+                 ORDER BY d.label ASC",
+                None,
+            ),
+            // 6. Empty dim match set (WHERE d.grp = 999).
+            (
+                "SELECT d.id, d.label, SUM(f.rev) AS total_rev \
+                 FROM fact f JOIN {d} d ON d.id = f.dim_id \
+                 WHERE d.grp = 999 \
+                 GROUP BY d.id, d.label \
+                 ORDER BY total_rev DESC LIMIT 5",
+                Some("PreAggJoin dim on=(id) top_n=5"),
+            ),
+        ];
+
+        for (tpl, want_plan) in queries {
+            let q_idx = tpl.replace("{d}", "dim");
+            let q_ref = tpl.replace("{d}", "dim_ref");
+            assert_eq!(
+                query_rows(&e, &q_idx),
+                query_rows(&e, &q_ref),
+                "storage={storage} mismatch on: {q_idx}"
+            );
+            if let Some(want) = want_plan {
+                let plan_text = match execute_sql(&e, &format!("EXPLAIN {q_idx}")).unwrap() {
+                    SqlResult::Explain(p) => p,
+                    other => panic!("expected Explain, got {other:?}"),
+                };
+                assert!(
+                    plan_text.contains(want),
+                    "storage={storage} expected `{want}` in EXPLAIN for `{q_idx}`, got:\n{plan_text}"
+                );
+            }
+        }
+
+        // 7. Tight QueryMemoryPool spill equivalence for PreAggJoin Top-N.
+        let spill_sql = "SELECT d.id, d.code, d.label, SUM(f.qty) AS units, SUM(f.rev) AS total_rev \
+                         FROM fact f JOIN dim d ON d.id = f.dim_id \
+                         GROUP BY d.id, d.code, d.label \
+                         ORDER BY total_rev DESC, d.id ASC LIMIT 10";
+        let expected = query_rows(&e, spill_sql);
+        let pool = QueryMemoryPool::new(128 * 1024);
+        let ro = e.begin_read_only();
+        let spilled_rows = pool
+            .statement()
+            .run(&ro, || {
+                rizzdb_query::execute_sql_query_with_stats(&ro, spill_sql)
+            })
+            .unwrap()
+            .0
+            .to_rows();
+        drop(ro);
+        assert_eq!(spilled_rows, expected, "storage={storage} spilled mismatch");
+        assert_eq!(pool.used(), 0, "storage={storage} memory pool leak");
+
+        // 8. Uncommitted own-write overlay (INSERT/UPDATE/DELETE in one txn).
+        let mut rw = e.begin();
+        execute_sql_in_txn(
+            &mut rw,
+            "INSERT INTO dim VALUES (501, 'C0501', 2, 'NewDim501')",
+        )
+        .unwrap();
+        execute_sql_in_txn(
+            &mut rw,
+            "INSERT INTO dim_ref VALUES (501, 'C0501', 2, 'NewDim501')",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut rw, "DELETE FROM dim WHERE id = 1").unwrap();
+        execute_sql_in_txn(&mut rw, "DELETE FROM dim_ref WHERE id = 1").unwrap();
+        let q1_idx = queries[0].0.replace("{d}", "dim");
+        let q1_ref = queries[0].0.replace("{d}", "dim_ref");
+        let a = match execute_sql_in_txn(&mut rw, &q1_idx).unwrap() {
+            SqlResult::Query(rs) => rs.to_rows(),
+            other => panic!("expected Query, got {other:?}"),
+        };
+        let b = match execute_sql_in_txn(&mut rw, &q1_ref).unwrap() {
+            SqlResult::Query(rs) => rs.to_rows(),
+            other => panic!("expected Query, got {other:?}"),
+        };
+        assert_eq!(a, b, "storage={storage} uncommitted overlay mismatch");
+        rw.abort();
+
+        // 9. Window join EXPLAIN reports `window=` when ordered index + PK lookup applies.
+        let win_plan = match execute_sql(
+            &e,
+            "EXPLAIN SELECT f.seq, d.label FROM fact f JOIN dim d ON d.id = f.dim_id ORDER BY f.seq ASC LIMIT 5",
+        )
+        .unwrap()
+        {
+            SqlResult::Explain(p) => p,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        assert!(
+            win_plan.contains("window=5"),
+            "storage={storage} expected window=5 in window join EXPLAIN, got:\n{win_plan}"
+        );
+    }
+}
