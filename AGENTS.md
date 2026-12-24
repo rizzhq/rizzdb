@@ -62,11 +62,16 @@
     read existing reviews (`docs/records/reviews/` or `docs/records/archive/reviews/`) when writing
     a new one unless explicitly asked; put any reproducer scripts (`*.py`/`*.sql`, no `*.sh`) and
     evidence in `docs/records/reviews/YYYY-MM-DD-<reviewer>/`.
-  - **Reference-first design:** Before designing any architectural change, rewrite, new subsystem,
-    or non-trivial implementation, inspect relevant reference projects in `refs/`
+  - **Reference-first design (mechanically enforced):** Before designing any architectural change,
+    rewrite, new subsystem, query/planner/storage/write-path optimization, or non-trivial
+    implementation, inspect 2–3 relevant engines in `refs/`
     ([docs/project/references.md](docs/project/references.md), `./scripts/fetch-refs.py`) for
-    proven designs, invariants, and failure modes (study, don't copy; if the domain lacks a strong
-    clone, propose adding one first; verify all `refs/` citations in the spec/ADR).
+    proven algorithms, invariants, and failure modes (study, don't copy; if the domain lacks a
+    strong clone, propose adding one first). Cite verified `refs/<repo>/<path>` pointers under
+    `## References` in the issue or linked ADR — `scripts/records.py issue close` rejects engine
+    `src/` changes without a verified local `refs/` citation (unless `--no-refs "reason"` is
+    passed for trivial/mechanical fixes), and `records.py check` verifies every cited path on
+    `in-progress` issues against `refs/`.
   - Performance questions: test the same query/data on a reference DB first
     ([docs/project/references.md](docs/project/references.md), `./scripts/fetch-refs.py`); measure
     on a dedicated bench host, never the production demo.

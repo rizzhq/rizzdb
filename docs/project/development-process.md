@@ -145,15 +145,19 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Work
 
-- **Reference-first design ([Reference implementations](references.md)):** before a non-trivial
-  design, rewrite, or milestone activation, inspect 2–3 relevant engines in `refs/`
-  (`./scripts/fetch-refs.py [name ...]`; add a missing repo or sparse path first) for invariants,
-  failure modes, and trade-offs against RizzDB's constraints
+- **Reference-first design ([Reference implementations](references.md)):** before any
+  architectural change, rewrite, query/planner/storage/write-path optimization, non-trivial
+  implementation, or milestone activation, inspect 2–3 relevant engines in `refs/`
+  (`./scripts/fetch-refs.py [name ...]`; add a missing repo or sparse path first) for proven
+  algorithms, invariants, failure modes, and trade-offs against RizzDB's constraints
   ([ADR-0011](../records/adr/0011-deterministic-io-and-simulation.md),
   [ADR-0050](../records/adr/0050-minimal-runtime-dependency-surface-and-optional.md), `unsafe_code = "deny"`).
   For multi-area milestones, split the study across parallel read-only subagents. Study — never
-  copy code; cite verified `refs/` paths in the spec/ADR and append useful new pointers to
-  [`docs/project/references.md`](references.md).
+  copy code; cite verified `refs/<repo>/<path>` paths under `## References` in the issue or linked
+  ADR and append useful new pointers to [`docs/project/references.md`](references.md).
+  `scripts/records.py issue close` enforces a verified `refs/` citation (or explicit
+  `--no-refs "reason"` for trivial/mechanical fixes) whenever engine `src/` files change, and
+  `scripts/records.py check` verifies local `refs/` paths on `in-progress` issues.
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests ([Testing & Verification Guide](../internals/testing.md)):** new behaviour has a test; a defect's fix has a test in

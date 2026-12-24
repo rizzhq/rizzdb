@@ -878,6 +878,7 @@ class RecordsTest(unittest.TestCase):
             today="2026-12-19",
             paths=["crates/rizzdb-query/src/sql/mod.rs"],
             no_adr="local bug fix within existing SQL contract",
+            no_refs="trivial local bug fix",
         )
         self.assertIn("status: done\n", p2.read_text(encoding="utf-8"))
         notes = records.close_reminders(
@@ -885,9 +886,17 @@ class RecordsTest(unittest.TestCase):
             0,
             paths=["crates/rizzdb-query/src/sql/mod.rs"],
             no_adr="local bug fix within existing SQL contract",
+            no_refs="trivial local bug fix",
         )
         self.assertTrue(
             any("ADR check acknowledged (--no-adr): local bug fix" in n for n in notes), notes
+        )
+        self.assertTrue(
+            any(
+                "Reference check acknowledged (--no-refs): trivial local bug fix" in n
+                for n in notes
+            ),
+            notes,
         )
 
         # Linked ADR closes structural paths without --no-adr.
@@ -908,6 +917,131 @@ class RecordsTest(unittest.TestCase):
             paths=["crates/rizzdb/src/lib.rs"],
         )
         self.assertIn("status: done\n", p3.read_text(encoding="utf-8"))
+
+    def test_close_enforces_refs_and_verifies_local_paths(self) -> None:
+        refs_root = Path(self.tmp.name) / "refs"
+        (refs_root / "duckdb/src/optimizer").mkdir(parents=True)
+        (refs_root / "duckdb/src/optimizer/late_materialization.cpp").write_text(
+            "// ok\n", encoding="utf-8"
+        )
+
+        # Citation extractor ignores code fences and strips trailing punctuation.
+        sample = (
+            "Studied `refs/duckdb/src/optimizer/late_materialization.cpp`::Run and "
+            "refs/postgres/src/backend/access/heap/README.HOT.\n"
+            "```markdown\nrefs/fake/inside_fence.rs\n```\n"
+        )
+        self.assertEqual(
+            records.extract_ref_citations(sample),
+            [
+                ("duckdb", "src/optimizer/late_materialization.cpp"),
+                ("postgres", "src/backend/access/heap/README.HOT"),
+            ],
+        )
+
+        # Engine src change without refs/ citation or --no-refs fails.
+        self.write(
+            self.issues,
+            "4k9m-a.md",
+            issue("4k9m", "in-progress", section="## Outcome\n\nDone.\n"),
+        )
+        with self.assertRaises(ValueError) as cm:
+            records.close(
+                self.loaded(),
+                "IS-4k9m",
+                today="2026-12-24",
+                paths=["crates/rizzdb-exec/src/select.rs"],
+                refs_root=refs_root,
+            )
+        self.assertIn("--no-refs", str(cm.exception))
+        self.assertIn("crates/rizzdb-exec/src/select.rs", str(cm.exception))
+
+        # Blank --no-refs is rejected.
+        with self.assertRaises(ValueError):
+            records.close(
+                self.loaded(),
+                "IS-4k9m",
+                today="2026-12-24",
+                paths=["crates/rizzdb-exec/src/select.rs"],
+                no_refs="   ",
+                refs_root=refs_root,
+            )
+
+        # Verified refs/ citation in issue closes cleanly; uncloned repo citations are allowed.
+        self.write(
+            self.issues,
+            "4k9m-a.md",
+            issue(
+                "4k9m",
+                "in-progress",
+                section=(
+                    "## References\n\n"
+                    "- `refs/duckdb/src/optimizer/late_materialization.cpp`\n"
+                    "- `refs/uncloned/src/foo.rs`\n\n"
+                    "## Outcome\n\nDone.\n"
+                ),
+            ),
+        )
+        self.assertEqual(records.check_ref_citations(self.loaded(), refs_root=refs_root), [])
+        p = records.close(
+            self.loaded(),
+            "IS-4k9m",
+            today="2026-12-24",
+            paths=["crates/rizzdb-exec/src/select.rs"],
+            refs_root=refs_root,
+        )
+        self.assertIn("status: done\n", p.read_text(encoding="utf-8"))
+
+        # Citation in a linked ADR also satisfies the reference gate.
+        self.write(
+            self.adrs,
+            "0001-a.md",
+            adr(1) + "\n## References\n\n- `refs/duckdb/src/optimizer/late_materialization.cpp`\n",
+        )
+        self.write(
+            self.issues,
+            "7p2c-b.md",
+            issue(
+                "7p2c",
+                "in-progress",
+                extra="adrs: [ADR-0001]\n",
+                section="## Outcome\n\nDone.\n",
+            ),
+        )
+        p2 = records.close(
+            self.loaded(),
+            "IS-7p2c",
+            today="2026-12-24",
+            paths=["crates/rizzdb-txn/src/txn/write.rs"],
+            refs_root=refs_root,
+        )
+        self.assertIn("status: done\n", p2.read_text(encoding="utf-8"))
+
+        # Broken path inside a locally cloned repo fails both check_ref_citations and close.
+        self.write(
+            self.issues,
+            "9x3z-c.md",
+            issue(
+                "9x3z",
+                "in-progress",
+                section=(
+                    "## References\n\n- `refs/duckdb/src/does_not_exist.cpp`\n\n"
+                    "## Outcome\n\nDone.\n"
+                ),
+            ),
+        )
+        errs = records.check_ref_citations(self.loaded(), refs_root=refs_root)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("refs/duckdb/src/does_not_exist.cpp", errs[0])
+        with self.assertRaises(ValueError) as cm2:
+            records.close(
+                self.loaded(),
+                "IS-9x3z",
+                today="2026-12-24",
+                paths=["crates/rizzdb-exec/src/select.rs"],
+                refs_root=refs_root,
+            )
+        self.assertIn("does_not_exist.cpp", str(cm2.exception))
 
 
 if __name__ == "__main__":
