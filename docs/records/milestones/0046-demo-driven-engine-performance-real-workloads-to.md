@@ -1,7 +1,7 @@
 ---
 id: MS-0046
 title: "Demo-driven engine performance: real workloads to synthetic benchmarks"
-status: active
+status: in-review
 created: 2026-12-24
 activated: 2026-12-24
 ---
@@ -97,3 +97,113 @@ In scope (6 issues executed sequentially):
 
 Out of scope: multi-core morsel-parallel query execution (`MS-0010`), native vector search
 (`MS-0043`), external app stacks (`MS-0035`), and on-disk format freeze / replication (`MS-0025`).
+
+## Outcome
+
+All 6 issues (`IS-2wp7`, `IS-8kbr`, `IS-b3s7`, `IS-6tyv`, `IS-t3px`, `IS-xsxs`) are closed and
+verified on GCE `c3-standard-4-lssd` (`ms46-baseline` run `51610284879` on `b3ac7dc` vs `ms46-close`
+run `51638126393` on `3dc5d40`) and `.github/workflows/nightly.yml` (run `51638131313` on `3dc5d40`,
+15/15 jobs green).
+
+### Exit Criteria Verdicts
+
+1. **Real-workload profile, reference baselines, and synthetic suite landed (`IS-2wp7`) — `MET`:**
+   - Profiled all 26 user-facing `demo-shop` 1M flows over `pgwire` (`--query-memory-limit-mb 256`),
+     landed schema-independent `crates/rizzdb-bench/suites/catalog/`, and measured head-to-head
+     against PostgreSQL 19 and DuckDB `v1.5.6` with 100% SHA-256 row-digest parity across all 19
+     catalog queries (`ms46-baseline` `51610284879` & `ms46-close` `51638126393`).
+2. **Bounded Top-N heap sort, mixed-direction prefix stop, and tight-memory spill (`IS-8kbr`) — `MET`:**
+   - `topn_mixed_dir` (`catalog-1m` `pgwire` 256 MiB): `53200 OOM -> 4.12 ms` (`0` OOM errors;
+     `3.86 ms` column vs PG 19 `1.72 ms`, DuckDB `5.00 ms`).
+   - `topn_filtered_mixed` (`catalog-1m` `pgwire` 256 MiB): `245.84 ms -> 1.42 ms` (**173.1×**
+     speedup vs `>= 10x` target).
+   - `storefront_list_price_mixed` (`demo-shop` 1M `pgwire` 256 MiB): `53200 OOM -> 1.16 ms`.
+   - Tight 32 MiB bounded Top-N and shared-budget unbounded `ORDER BY` spill tests pass in CI and
+     `nightly.yml`.
+3. **Facet, JSON-facet, FTS, and HTAP join speedups via general-purpose unified paths (`IS-b3s7`, `IS-6tyv`, `IS-t3px`) — `MET`:**
+   - **Scalar & JSON facets (`>= 10x` & `< 50 ms` target, `catalog-1m` `pgwire`):**
+     - `facet_scalar_unfiltered`: `7.32 ms -> 0.13 ms` (**55.4×**; PG 19 `195.47 ms`, DuckDB `3.00 ms`)
+     - `facet_scalar_filtered`: `23.92 ms -> 0.39 ms` (**60.7×**; PG 19 `96.69 ms`, DuckDB `4.00 ms`)
+     - `facet_json_text`: `449.85 ms -> 0.73 ms` (**614.5×**; PG 19 `135.03 ms`, DuckDB `49.00 ms`)
+     - `facet_json_bool`: `447.10 ms -> 0.17 ms` (**2,710×**; PG 19 `130.63 ms`, DuckDB `55.00 ms`)
+     - `facet_json_filtered`: `123.00 ms -> 0.81 ms` (**151.8×**; PG 19 `123.00 ms`, DuckDB `84.00 ms`)
+     - `count_all`: `174.53 ms -> 0.06 ms` (**3,009×**); `count_scalar_bitmap`: `10.48 ms -> 0.40 ms` (**26.5×**); `count_banded_amount`: `66.70 ms -> 2.73 ms` (**24.4×**); `facet_minmax_filtered`: `14.55 ms -> 0.20 ms` (**72.4×**).
+     - Verified on 1M `demo-shop` `pgwire`: `cat1_facet_json_processor` `1,431.85 ms -> 0.24 ms` (**5,844×**), `cat1_facet_json_ram` `1,433.66 ms -> 0.24 ms` (**5,974×**), `cat1_facet_json_bool` `1,438.84 ms -> 0.17 ms` (**8,414×**), `cat1_facet_brand` `23.55 ms -> 0.32 ms` (**74.3×**).
+   - **Filtered FTS + sort & FTS + facets (`>= 5x` target, `catalog-1m` `pgwire`):**
+     - `fts_suggest_ordered`: `108.73 ms -> 0.72 ms` (**151.2×**)
+     - `fts_count_filtered`: `16.95 ms -> 0.30 ms` (**55.6×**; PG 19 `46.06 ms`)
+     - `fts_facet_maker`: `18.08 ms -> 0.62 ms` (**29.1×**; PG 19 `46.95 ms`)
+     - `fts_facet_json`: `211.26 ms -> 0.98 ms` (**214.9×**; PG 19 `53.94 ms`)
+     - Verified on 1M `demo-shop` `pgwire`: `suggest_fts_cat1` `136.62 ms -> 0.74 ms` (**183.6×**), `fts_search_count` `18.64 ms -> 0.32 ms` (**58.8×**), `fts_search_facet_brand` `18.83 ms -> 0.62 ms` (**30.3×**), `fts_search_facet_json_processor` `1,413.88 ms -> 0.57 ms` (**2,468×**).
+   - **HTAP `JOIN + GROUP BY + ORDER BY ... LIMIT` (`>= 5x` target):**
+     - `htap_join_group_topn` (`catalog-1m` `pgwire`): `485.60 ms -> 20.87 ms` (**23.3×**; **30× faster than PG 19** `624.88 ms`, **3.5× faster than DuckDB** `73.00 ms`).
+     - `dashboard_top_products_join` (`demo-shop` 1M `pgwire`): `521.37 ms -> 26.13 ms` (**20.0×**).
+   - Server peak RSS on 1M `demo-shop` dropped `216.4 MiB -> 77.1 MiB` (**2.8× lower**), with `0`
+     errors across all 26 flows (slowest flow is `storefront_facet_ratings` at `37.28 ms`).
+4. **Fast bulk-load & parallel single-pass index build (`IS-xsxs`) — `MET`:**
+   - **1M `demo-shop` seed (`c3-standard-4-lssd`):** `134 s -> 25.44 s` (**5.27× faster** than GCE
+     baseline, ~11.8× faster than ~5 min 2-vCPU baseline; target `<= 60 s` & `>= 5x`), peak RSS
+     `264.4 MiB`, disk `266.8 MiB`.
+   - **1M `catalog` load + indexes head-to-head (`c3-standard-4-lssd`):**
+     - `rizzdb-column`: Load `5.70 s` + Indexes `17.88 s` = **`23.58 s`** (down from `105.75 s` =
+       **4.48× total**, **5.54× index build**; disk `216.7 MiB`, peak RSS `246.3 MiB`).
+     - PostgreSQL 19: Load `6.45 s` + Indexes `58.24 s` = **`64.69 s`** (disk `2,203.7 MiB`) —
+       RizzDB is **2.74× faster** than PG 19 with **10.2× smaller** disk footprint.
+     - DuckDB `v1.5.6` (no secondary/FTS indexes): Load **`2.91 s`** (disk `65.8 MiB`).
+   - **10M `demo-shop` seed (`ms46-demo-seed-10m`, `c3-standard-4-lssd`):** completed cleanly
+     end-to-end in **`1,202.9 s`** (`20 min 03 s`), peak RSS **`732.5 MiB`** (`750,040 KiB`), disk
+     **`2,517 MiB`** (`2.46 GiB` for 10,000,000 products + 42 indexes + 50k users + 100k orders +
+     249,430 order items + 373,141 event marks).
+5. **Zero correctness, performance, or readiness regressions — `MET`:**
+   - Interleaved `scripts/bench-smoke.py` A/B (`ms46-ab`, 5 rounds against pre-MS-0046 `16ccf46`,
+     noise-calibrated against `ms46-aa-deltas.json`): `bench-smoke: no regression over 10.0%`,
+     zero `explain_*` plan regressions, 100% row-digest parity (`sql/sql_json_attr_filter` at
+     `+10.4%` / `+6.6 µs` within `10.0% + 1.1%` A/A noise bar; `dml/dml_update_point` `+14.5%`
+     within `NOISY A/A 16.2%`).
+   - Full `.github/workflows/nightly.yml` run `51638131313` on `3dc5d40`: **15/15 jobs green**
+     (`differentials`, `sanitizers-asan`, `sanitizers-tsan`, `miri`, `ltm-oracle` 64 MiB/2 GiB,
+     `sim` >=1M ops, `fuzz-smoke`, `pg-compat` live PG 19, `lsm-tiny`, `storage-column`, `full` +
+     `loom` + `shuttle` + docs, `blackbox`/ENOSPC, `pg-drivers`, `orm-compat`, `real-fs-crash`
+     1,000 SIGKILL + LazyFS).
+   - All 13/13 core subsystems remain `Readiness >= 7.0` with **0 oracle gaps** workspace-wide;
+     `docs/project/readiness-rubric.md` updated.
+
+## Retrospective
+
+### Structural Health Delta (`cargo xtask health`: `16ccf46` → `3dc5d40`)
+
+Total core production code grew `+4,228` LOC (`196,482 -> 200,710`, `287 -> 288` files, **0 → 0
+oracle gaps**, all 13/13 subsystems `Readiness >= 7.0`):
+
+| Subsystem | Prod LOC (`before → after`) | Files `>1.5k` | `fn p95` | `Cog p95` | `Det-Struct` | Notes |
+| --- | --- | :---: | :---: | :---: | :---: | --- |
+| `storage` | `35,797 → 35,964` (`+167`) | `5 → 5` | `76 → 76` | `23 → 24` | `6.6 → 6.6` (`0.0`) | Streaming ascending `BulkKeySorter` + arena backfill |
+| `index-fmt` | `14,328 → 14,758` (`+430`) | `3 → 3` | `95 → 95` | `33 → 33` | `4.4 → 4.4` (`0.0`) | `FtsBulkBuilder64` byte arena + counting-scatter |
+| `core` | `17,225 → 17,302` (`+77`) | `2 → 2` | `66 → 66` | `22 → 22` | `5.7 → 5.7` (`0.0`) | `Key::encode_int64_index_batch` / `encode_index_into` |
+| `txn-core` | `30,400 → 30,533` (`+133`) | `7 → 7` | `84 → 84` | `27 → 27` | `5.0 → 5.0` (`0.0`) | `BackfillArena` + `Read::Bitmap` count/extremes |
+| `seg-orch` | `10,178 → 10,876` (`+698`) | `0 → 1` | `100 → 105` | `28 → 34` | `6.8 → 6.1` (`-0.7`) | Parallel FTS/bitmap/JSON waves; `fts.rs` just crossed 1,500 LOC (`1,521` LOC) — split candidate |
+| `exec-core` | `25,312 → 27,994` (`+2,682`) | `7 → 7` | `110 → 117` | `49 → 51` | `4.3 → 4.4` (`+0.1`) | New `pre_agg_join.rs` + unified Top-N/bitmap/FTS pushdowns improved modularity slightly |
+| `query` | `13,024 → 13,065` (`+41`) | `1 → 1` | `77 → 75` | `23 → 22` | `6.6 → 6.7` (`+0.1`) | Cleaner helper extraction |
+
+Unchanged subsystems (`sync` `8.4`, `log` `7.3`, `exec-subq` `8.0`, `server-ops` `7.2`, `wire-copy`
+`4.2`, `sql` `3.9`) had zero delta.
+
+### What Worked Well & Follow-Ups
+
+- **Real workload → schema-independent synthetic suite → reference cross-check** worked cleanly:
+  every single multi-second bottleneck on 1M `demo-shop` was eliminated via general-purpose
+  planner/operator/index paths (no schema special cases), turning 26 real flows from up to `1.44 s`
+  + `53200 OOM` into `0.05–37.28 ms` with `0` errors and 2.8× lower server RSS, while passing all
+  15/15 `nightly.yml` verification jobs on the first attempt.
+- **Independent concurrency/durability review on `IS-xsxs`** caught an unbounded spill fan-in edge
+  case on mid-stream `BulkKeySorter` demotion before merge, reinforcing the value of adversarial
+  review on parallel backfill / spill paths.
+- **10M seed superlinear scaling observation:** While 1M `demo-shop` seed dropped `134 s -> 25.44 s`
+  and 10M completed cleanly within `732.5 MiB` peak RSS and `2.46 GiB` disk, 10M wall time
+  (`1,202.9 s`, ~47× 1M for 10× rows) indicates superlinear overhead at 10M scale (likely multi-tier
+  FTS/LSM compaction or non-parallelized `demo-shop` bulk insert / multi-pass ordered index scans)
+  — worth a dedicated profiling follow-up when pushing 10M seed speed further.
+- **`seg-orch` modularity follow-up:** `crates/rizzdb-txn/src/fts.rs` reached `1,521` LOC (`+21`
+  over the 1,500 LOC threshold); extracting its parallel bulk-build wave logic into a sibling module
+  will restore `seg-orch` `Det-Struct` from `6.1` back toward `6.8`.
+
