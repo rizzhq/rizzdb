@@ -2932,15 +2932,19 @@ fn pgwire_extended_protocol_edge_cases_match_postgresql() {
     );
     c.simple_query("COMMIT");
 
-    // 2. Re-Execute of a completed suspended SELECT portal returns SELECT 0.
+    // 2. Exact-boundary Execute(1) on 1-row SELECT returns PortalSuspended without premature
+    //    peek (PostgreSQL PortalRunSelect), then SELECT 0 on EOF, then SELECT 0 on re-Execute.
     c.send_parse("", "SELECT 1", &[]);
     c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 1);
     c.send_execute("", 1);
     c.send_execute("", 1);
     c.send_sync();
     let (msgs, status) = c.read_until_ready();
     assert_eq!(status, b'I');
     assert!(!msgs.iter().any(|m| m.tag == b'E'));
+    assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 1);
+    assert_eq!(msgs.iter().filter(|m| m.tag == b's').count(), 1);
     let tags: Vec<String> = msgs
         .iter()
         .filter(|m| m.tag == b'C')
@@ -2950,7 +2954,7 @@ fn pgwire_extended_protocol_edge_cases_match_postgresql() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(tags, vec!["SELECT 1", "SELECT 0"]);
+    assert_eq!(tags, vec!["SELECT 0", "SELECT 0"]);
 
     // 3. Re-Execute of a completed non-query command portal fails with 55000.
     c.send_parse("", "INSERT INTO ext_t VALUES (1, 'a')", &[]);

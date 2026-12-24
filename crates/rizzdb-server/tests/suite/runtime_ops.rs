@@ -617,3 +617,113 @@ fn parse_respects_statement_timeout() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn streaming_portal_max_rows_streams_under_tight_memory_budget_and_releases_on_close() {
+    let db = Database::in_memory().unwrap();
+    db.execute("CREATE TABLE big_stream (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)")
+        .unwrap();
+    let pad = "x".repeat(2048);
+    // 2,000 rows × 2 KiB ≈ 4 MiB total — far exceeds the 512 KiB QueryMemoryPool if materialized.
+    let rows: Vec<Vec<rizzdb::Value>> = (1..=2_000_i64)
+        .map(|i| vec![rizzdb::Value::Int64(i), rizzdb::Value::text(&pad)])
+        .collect();
+    db.bulk_load("big_stream", rows).unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(512 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (mut s, _, _) = connect_pg(handle.local_addr());
+
+    // Open explicit txn so named portal stays alive across Syncs.
+    send_simple_query(&mut s, "BEGIN");
+    assert!(read_query_errors(&mut s).is_empty());
+
+    // Parse + Bind named portal `p_stream`.
+    let mut pbody = Vec::new();
+    pbody.extend_from_slice(b"s_stream\0SELECT id, payload FROM big_stream\0");
+    pbody.extend_from_slice(&0_i16.to_be_bytes());
+    let plen = i32::try_from(pbody.len() + 4).unwrap();
+    s.write_all(b"P").unwrap();
+    s.write_all(&plen.to_be_bytes()).unwrap();
+    s.write_all(&pbody).unwrap();
+
+    let mut bbody = Vec::new();
+    bbody.extend_from_slice(b"p_stream\0s_stream\0");
+    bbody.extend_from_slice(&0_i16.to_be_bytes());
+    bbody.extend_from_slice(&0_i16.to_be_bytes());
+    bbody.extend_from_slice(&0_i16.to_be_bytes());
+    let blen = i32::try_from(bbody.len() + 4).unwrap();
+    s.write_all(b"B").unwrap();
+    s.write_all(&blen.to_be_bytes()).unwrap();
+    s.write_all(&bbody).unwrap();
+
+    // Fetch 10 rows via Execute(max_rows = 10) + Sync — must succeed with PortalSuspended ('s')
+    // under the 512 KiB pool without materializing the 4 MiB result set.
+    let mut ebody = Vec::new();
+    ebody.extend_from_slice(b"p_stream\0");
+    ebody.extend_from_slice(&10_i32.to_be_bytes());
+    let elen = i32::try_from(ebody.len() + 4).unwrap();
+    s.write_all(b"E").unwrap();
+    s.write_all(&elen.to_be_bytes()).unwrap();
+    s.write_all(&ebody).unwrap();
+    s.write_all(b"S").unwrap();
+    s.write_all(&4_i32.to_be_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let mut data_rows = 0usize;
+    let mut saw_suspended = false;
+    loop {
+        let (tag, body) = read_frame(&mut s).unwrap();
+        match tag {
+            b'D' => data_rows += 1,
+            b's' => saw_suspended = true,
+            b'E' => panic!(
+                "streaming Execute(10) failed unexpectedly: {:?}",
+                extract_sqlstate(&body)
+            ),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(data_rows, 10);
+    assert!(saw_suspended, "expected PortalSuspended ('s')");
+
+    // Close portal and prepared statement; verify pool memory returns to 0 immediately.
+    let mut cbody = Vec::new();
+    cbody.push(b'P');
+    cbody.extend_from_slice(b"p_stream\0");
+    let clen = i32::try_from(cbody.len() + 4).unwrap();
+    s.write_all(b"C").unwrap();
+    s.write_all(&clen.to_be_bytes()).unwrap();
+    s.write_all(&cbody).unwrap();
+
+    let mut sbody = Vec::new();
+    sbody.push(b'S');
+    sbody.extend_from_slice(b"s_stream\0");
+    let slen = i32::try_from(sbody.len() + 4).unwrap();
+    s.write_all(b"C").unwrap();
+    s.write_all(&slen.to_be_bytes()).unwrap();
+    s.write_all(&sbody).unwrap();
+    s.write_all(b"S").unwrap();
+    s.write_all(&4_i32.to_be_bytes()).unwrap();
+    s.flush().unwrap();
+    assert!(read_query_errors(&mut s).is_empty());
+
+    assert_eq!(
+        handle.database_metrics().query_memory_used_bytes,
+        0,
+        "closing streaming portal and statement must release memory immediately"
+    );
+
+    send_simple_query(&mut s, "COMMIT");
+    assert!(read_query_errors(&mut s).is_empty());
+    drop(s);
+    handle.shutdown().unwrap();
+}

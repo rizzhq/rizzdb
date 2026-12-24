@@ -10,6 +10,7 @@ mod auth;
 mod conn;
 mod control;
 mod extended;
+mod portal_stream;
 mod session;
 mod simple;
 
