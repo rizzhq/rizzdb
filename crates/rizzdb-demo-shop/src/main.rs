@@ -15,6 +15,12 @@ fn main() {
     let mut dir = PathBuf::from(
         std::env::var("RIZZDB_DEMO_DIR").unwrap_or_else(|_| "rizzdb-demo-shop.db".to_owned()),
     );
+    let mut database_url = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut metrics_url = std::env::var("RIZZDB_METRICS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut assets_dir = default_assets_dir();
     let mut scale = Scale::Medium;
     let mut seed_only = false;
@@ -24,6 +30,8 @@ fn main() {
         match arg.as_str() {
             "--addr" => addr = args.next().expect("missing --addr value"),
             "--dir" => dir = PathBuf::from(args.next().expect("missing --dir value")),
+            "--database-url" => database_url = Some(args.next().expect("missing --database-url")),
+            "--metrics-url" => metrics_url = Some(args.next().expect("missing --metrics-url")),
             "--assets-dir" => {
                 assets_dir = PathBuf::from(args.next().expect("missing --assets-dir value"));
             }
@@ -35,11 +43,33 @@ fn main() {
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--assets-dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
+                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--database-url postgres://...] [--metrics-url http://...:9100/metrics] [--dir DIR] [--assets-dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
                 );
                 return;
             }
             other => panic!("unknown argument {other:?}"),
+        }
+    }
+
+    if !seed_only && let Some(url) = database_url {
+        let cfg = rizzdb_demo_shop::pg_pool::PgConfig::parse_url(&url)
+            .expect("invalid --database-url / DATABASE_URL");
+        let app = Arc::new(
+            rizzdb_demo_shop::pg_shop::PgShopApp::connect(cfg, metrics_url)
+                .expect("connect to rizzdb-server over pgwire"),
+        );
+        let srv = rizzdb_demo_shop::pg_shop::PgDemoHttpServer::bind_with_assets(
+            &addr,
+            Arc::clone(&app),
+            assets_dir,
+        )
+        .expect("PgDemoHttpServer::bind_with_assets");
+        println!(
+            "rizzdb-demo-shop (pgwire) listening on http://{}",
+            srv.local_addr()
+        );
+        loop {
+            std::thread::park();
         }
     }
 

@@ -1,0 +1,83 @@
+# Local / single-node VM Docker Compose blueprint for standalone `rizzdb-server`
+# + stateless `rizzdb-demo-shop` communicating strictly over PostgreSQL wire protocol (`pgwire`).
+#
+# Usage:
+#   cp .env.example .env
+#   docker compose up --build
+
+services:
+  rizzdb-seed:
+    build:
+      context: ../..
+      dockerfile: crates/rizzdb-demo-shop/Dockerfile
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/rizzdb-demo-shop"]
+    command: ["--dir", "/data", "--scale", "${RIZZDB_SEED_SCALE:-medium}", "--seed-only"]
+    volumes:
+      - rizzdb-data:/data
+    restart: "no"
+
+  rizzdb-server:
+    build:
+      context: ../..
+      dockerfile: crates/rizzdb-server/Dockerfile
+    depends_on:
+      rizzdb-seed:
+        condition: service_completed_successfully
+    user: "10001:10001"
+    read_only: true
+    environment:
+      RIZZDB_PASSWORD: ${RIZZDB_PASSWORD:-change-me-in-production}
+    command:
+      - "--data"
+      - "/data"
+      - "--listen"
+      - "0.0.0.0:5432"
+      - "--metrics-listen"
+      - "0.0.0.0:9100"
+      - "--user"
+      - "${RIZZDB_USER:-rizzdb}"
+      - "--backup-root"
+      - "/backups"
+      - "--allow-maintenance"
+      - "--shutdown-drain-secs"
+      - "30"
+    ports:
+      - "${RIZZDB_PG_PORT:-5432}:5432"
+      - "${RIZZDB_METRICS_PORT:-9100}:9100"
+    volumes:
+      - rizzdb-data:/data
+      - rizzdb-backups:/backups
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9100 && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  demo-shop:
+    build:
+      context: ../..
+      dockerfile: crates/rizzdb-demo-shop/Dockerfile
+    depends_on:
+      rizzdb-server:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    entrypoint: ["/usr/local/bin/rizzdb-demo-shop"]
+    environment:
+      PORT: "8080"
+      RIZZDB_ASSETS_DIR: /usr/share/rizzdb/assets
+      DATABASE_URL: postgres://${RIZZDB_USER:-rizzdb}:${RIZZDB_PASSWORD:-change-me-in-production}@rizzdb-server:5432/rizzdb?sslmode=disable
+      RIZZDB_METRICS_URL: http://rizzdb-server:9100/metrics
+      RIZZDB_PG_POOL_SIZE: "8"
+    ports:
+      - "${DEMO_SHOP_PORT:-8080}:8080"
+    restart: unless-stopped
+
+volumes:
+  rizzdb-data:
+  rizzdb-backups:

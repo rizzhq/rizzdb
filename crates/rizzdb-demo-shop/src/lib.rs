@@ -7,6 +7,8 @@ pub mod admin;
 pub mod facets;
 pub mod http;
 pub mod otel;
+pub mod pg_pool;
+pub mod pg_shop;
 pub mod prefetch;
 pub mod readahead;
 pub mod seed;

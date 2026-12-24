@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: rizzdb-rw
+  namespace: rizzdb
+  labels:
+    app.kubernetes.io/name: rizzdb-server
+    app.kubernetes.io/part-of: rizzdb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rizzdb-server
+  ports:
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+    - name: metrics
+      port: 9100
+      targetPort: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rizzdb-hl
+  namespace: rizzdb
+  labels:
+    app.kubernetes.io/name: rizzdb-server
+    app.kubernetes.io/part-of: rizzdb
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: rizzdb-server
+  ports:
+    - name: pgwire
+      port: 5432
+      targetPort: pgwire
+    - name: metrics
+      port: 9100
+      targetPort: metrics

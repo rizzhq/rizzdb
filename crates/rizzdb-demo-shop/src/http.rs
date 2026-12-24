@@ -137,7 +137,7 @@ pub fn default_assets_dir() -> PathBuf {
     rizzdb_otel::http::default_assets_dir()
 }
 
-fn resolve_shop_asset_path(assets_dir: &Path, filename: &str) -> PathBuf {
+pub(crate) fn resolve_shop_asset_path(assets_dir: &Path, filename: &str) -> PathBuf {
     let nested = assets_dir.join("shop").join(filename);
     if nested.is_file() {
         return nested;
