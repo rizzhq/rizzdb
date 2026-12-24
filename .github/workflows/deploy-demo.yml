@@ -17,12 +17,9 @@ run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})
 # and uploads the readings as the artifact `demo-measure-<run id>`:
 #   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches \
 #     -f ref=main -F 'inputs[measure]=true' [-f 'inputs[only]=E3,E4']
-# It shares the deploys' concurrency group, so no deploy replaces the service while it runs.
+# Legacy embedded europe-west1 deploy workflow (kept manual-only via workflow_dispatch now that
+# demo.rizzdb.com runs decoupled on us-east1 rizzdb-demo-shop-pgwire + rizzdb-demo-db GCE VM).
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       measure:

@@ -13,9 +13,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rizzdb_http::{HttpRequest, HttpResponse, HttpServer, HttpServerConfig};
 use serde_json::json;
 
-use crate::facets::{CATEGORY_SCHEMAS, category_by_id, color_hex};
+use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
 use crate::http::resolve_shop_asset_path;
 use crate::pg_pool::{PgConfig, PgPool, PgResult};
+use crate::seed::BRANDS;
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
 
 /// Recorded SQL span for the UI SQL inspector and `/api/otel/*` views.
 #[derive(Clone, Debug)]
@@ -128,23 +131,38 @@ impl PgShopApp {
             &mut traces,
         )?;
         let mut counts = std::collections::HashMap::new();
+        let mut total_products: i64 = 0;
         for row in &res.rows {
             if let (Some(cid), Some(cnt)) = (row.get_i64("category_id"), row.get_i64("cnt")) {
                 counts.insert(cid, cnt);
+                total_products += cnt;
             }
         }
         let cats: Vec<serde_json::Value> = CATEGORY_SCHEMAS
             .iter()
             .map(|c| {
-                json!({
-                    "id": c.id,
-                    "name": c.name,
-                    "slug": c.slug,
-                    "product_count": counts.get(&c.id).copied().unwrap_or(0),
-                })
+                let mut v = c.to_json();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "product_count".to_owned(),
+                        json!(counts.get(&c.id).copied().unwrap_or(0)),
+                    );
+                }
+                v
             })
             .collect();
-        Ok(json!({ "categories": cats, "queries": traces }))
+        let colors: Vec<serde_json::Value> = COLORS
+            .iter()
+            .map(|c| json!({ "name": c.name, "hex": c.hex }))
+            .collect();
+        Ok(json!({
+            "total_products": total_products,
+            "categories": cats,
+            "brands": BRANDS,
+            "colors": colors,
+            "warranties": WARRANTIES,
+            "queries": traces,
+        }))
     }
 
     fn suggest(&self, q: &str, cat: Option<i64>) -> Result<serde_json::Value, String> {
@@ -281,15 +299,22 @@ impl PgShopApp {
             .map(|r| {
                 let cid = r.get_i64("category_id").unwrap_or(1);
                 let color = r.get_str("color").unwrap_or("Obsidian");
+                let stock = r.get_i64("stock").unwrap_or(0);
+                let cat_schema = category_by_id(cid);
+                let cat_name = cat_schema.map_or("Catalog", |c| c.name);
+                let cat_slug = cat_schema.map_or("catalog", |c| c.slug);
                 json!({
                     "id": r.get_i64("id").unwrap_or(0),
                     "sku": r.get_str("sku").unwrap_or(""),
                     "name": r.get_str("name").unwrap_or(""),
                     "brand": r.get_str("brand").unwrap_or(""),
                     "category_id": cid,
-                    "category": category_by_id(cid).map_or("Catalog", |c| c.name),
+                    "category": cat_name,
+                    "category_name": cat_name,
+                    "category_slug": cat_slug,
                     "price_cents": r.get_i64("price_cents").unwrap_or(0),
-                    "stock": r.get_i64("stock").unwrap_or(0),
+                    "stock": stock,
+                    "in_stock": stock > 0,
                     "rating_tenths": r.get_i64("rating_tenths").unwrap_or(45),
                     "color": color,
                     "color_hex": color_hex(color),
@@ -298,12 +323,80 @@ impl PgShopApp {
             })
             .collect();
 
+        let has_more = (offset + products.len()) < usize::try_from(total).unwrap_or(0);
+        let next_cursor = has_more.then(|| (page + 1).to_string());
+
         Ok(json!({
+            "items": products,
             "products": products,
             "total": total,
             "page": page,
             "limit": limit,
-            "facets": { "brands": brand_facets },
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "facets": {
+                "brands": brand_facets,
+                "brand": brand_facets,
+            },
+            "queries": traces,
+        }))
+    }
+
+    fn session_customer(&self, requested_id: Option<i64>) -> Result<serde_json::Value, String> {
+        let mut traces = Vec::new();
+        let uid = requested_id.filter(|&id| id > 0).unwrap_or(1);
+        let sql = format!("SELECT id, name, email, city FROM users WHERE id = {uid} LIMIT 1");
+        let res = self.timed_query("/api/session/customer", &sql, &mut traces)?;
+        let customer = if let Some(r) = res.rows.first() {
+            json!({
+                "id": r.get_i64("id").unwrap_or(uid),
+                "name": r.get_str("name").unwrap_or("Demo Customer"),
+                "email": r.get_str("email").unwrap_or("demo@rizzdb.com"),
+                "city": r.get_str("city").unwrap_or("Prague"),
+            })
+        } else {
+            json!({
+                "id": 1,
+                "name": "Demo Customer",
+                "email": "demo@rizzdb.com",
+                "city": "Prague",
+            })
+        };
+        Ok(json!({ "customer": customer, "queries": traces }))
+    }
+
+    fn list_orders(&self, query_str: &str) -> Result<serde_json::Value, String> {
+        let mut traces = Vec::new();
+        let params = parse_query_params(query_str);
+        let uid = params.get("user_id").and_then(|s| s.parse::<i64>().ok());
+        let limit = params
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(20)
+            .clamp(1, 100);
+        let where_sql = uid.map_or_else(String::new, |id| format!(" WHERE user_id = {id}"));
+        let sql = format!(
+            "SELECT id, user_id, status, total_cents, created_at FROM orders{where_sql} ORDER BY id DESC LIMIT {limit}"
+        );
+        let res = self.timed_query("/api/orders", &sql, &mut traces)?;
+        let items: Vec<serde_json::Value> = res
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_i64("id").unwrap_or(0),
+                    "user_id": r.get_i64("user_id").unwrap_or(1),
+                    "status": r.get_str("status").unwrap_or("paid"),
+                    "total_cents": r.get_i64("total_cents").unwrap_or(0),
+                    "created_at": r.get_str("created_at").unwrap_or(""),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "orders": items,
+            "has_more": false,
+            "next_cursor": serde_json::Value::Null,
             "queries": traces,
         }))
     }
@@ -320,6 +413,10 @@ impl PgShopApp {
         };
         let cid = r.get_i64("category_id").unwrap_or(1);
         let color = r.get_str("color").unwrap_or("Obsidian");
+        let stock = r.get_i64("stock").unwrap_or(0);
+        let cat_schema = category_by_id(cid);
+        let cat_name = cat_schema.map_or("Catalog", |c| c.name);
+        let cat_slug = cat_schema.map_or("catalog", |c| c.slug);
         Ok(json!({
             "product": {
                 "id": r.get_i64("id").unwrap_or(id),
@@ -327,9 +424,12 @@ impl PgShopApp {
                 "name": r.get_str("name").unwrap_or(""),
                 "brand": r.get_str("brand").unwrap_or(""),
                 "category_id": cid,
-                "category": category_by_id(cid).map_or("Catalog", |c| c.name),
+                "category": cat_name,
+                "category_name": cat_name,
+                "category_slug": cat_slug,
                 "price_cents": r.get_i64("price_cents").unwrap_or(0),
-                "stock": r.get_i64("stock").unwrap_or(0),
+                "stock": stock,
+                "in_stock": stock > 0,
                 "rating_tenths": r.get_i64("rating_tenths").unwrap_or(45),
                 "color": color,
                 "color_hex": color_hex(color),
@@ -670,8 +770,23 @@ fn handle_pg_request(
                 json!({ "ready": false, "error": e }).to_string(),
             ),
         },
-        ("GET", "/" | "/admin" | "/otel") => {
-            serve_asset(assets_dir, "index.html", "text/html; charset=utf-8")
+        (
+            "GET",
+            "/" | "/index.html" | "/analytics" | "/sql" | "/orders" | "/admin" | "/otel"
+            | "/monitoring",
+        ) => HttpResponse::new(
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            INDEX_HTML.as_bytes().to_vec(),
+        ),
+        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") || p.starts_with("/admin/") => {
+            HttpResponse::new(
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                INDEX_HTML.as_bytes().to_vec(),
+            )
         }
         ("GET", "/app.js") => serve_asset(
             assets_dir,
@@ -680,6 +795,9 @@ fn handle_pg_request(
         ),
         ("GET", "/styles.css") => serve_asset(assets_dir, "styles.css", "text/css; charset=utf-8"),
         ("GET", "/api/health") => json_res(app.health()),
+        ("GET", "/api/memory") => {
+            HttpResponse::json(200, "OK", json!({ "mode": "pgwire" }).to_string())
+        }
         ("GET", "/api/categories") => json_res(app.categories()),
         ("GET", "/api/suggest") => {
             let qs = parse_query_params(query_str);
@@ -734,22 +852,29 @@ fn handle_pg_request(
                 json!({ "error": e.to_string() }).to_string(),
             ),
         },
+        ("GET", "/api/orders") => json_res(app.list_orders(query_str)),
+        ("GET", "/api/session/customer") => {
+            let qs = parse_query_params(query_str);
+            let uid = qs.get("user_id").and_then(|s| s.parse::<i64>().ok());
+            json_res(app.session_customer(uid))
+        }
+        ("POST", "/api/events/track" | "/api/cart/event") => {
+            HttpResponse::json(200, "OK", json!({ "ok": true }).to_string())
+        }
         (
             "GET",
             "/api/analytics"
             | "/api/analytics/overview"
             | "/api/analytics/products"
-            | "/api/admin/dashboard",
+            | "/api/admin/dashboard"
+            | "/api/dashboard",
         ) => json_res(app.analytics()),
-        ("GET", "/api/otel/summary" | "/api/otel/spans" | "/api/otel/metrics") => {
-            HttpResponse::json(200, "OK", app.otel_summary().to_string())
-        }
-        ("GET", "/api/session") => HttpResponse::json(
-            200,
-            "OK",
-            json!({ "user": { "id": 1, "name": "Demo Customer", "email": "demo@rizzdb.com" } })
-                .to_string(),
-        ),
+        (
+            "GET",
+            "/api/otel/summary" | "/api/otel/spans" | "/api/otel/metrics" | "/api/otel/overview"
+            | "/api/otel/traces" | "/api/otel/logs",
+        ) => HttpResponse::json(200, "OK", app.otel_summary().to_string()),
+        ("GET", "/api/session") => json_res(app.session_customer(Some(1))),
         ("POST", "/api/sql") => match serde_json::from_slice::<serde_json::Value>(&req.body) {
             Ok(v) => {
                 let sql = v.get("sql").and_then(|s| s.as_str()).unwrap_or("");
