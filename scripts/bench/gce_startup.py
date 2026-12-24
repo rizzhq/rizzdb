@@ -1012,6 +1012,23 @@ MS46_CLOSE = (
             "{out}/ms46-aa-deltas.json",
         ),
     ),
+    Cmd(
+        "ms46-demo-seed-10m",
+        (
+            "python3",
+            "scripts/bench/catalog_bench.py",
+            "demo-seed",
+            "--db-dir",
+            "{nvme}/demo-10m",
+            "--demo-bin",
+            "{bin}/rizzdb-demo-shop",
+            "--scale",
+            "10m",
+            "--cleanup",
+            "--out-json",
+            "{out}/ms46-demo-seed-10m.json",
+        ),
+    ),
 )
 
 SUITES = {

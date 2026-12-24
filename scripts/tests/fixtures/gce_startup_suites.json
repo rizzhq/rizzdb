@@ -6202,6 +6202,25 @@
       "upload"
      ],
      [
+      "cmd",
+      "ms46-demo-seed-10m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-seed",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-10m",
+      "--demo-bin",
+      "{root}/bin/rizzdb-demo-shop",
+      "--scale",
+      "10m",
+      "--cleanup",
+      "--out-json",
+      "{root}/out/ms46-demo-seed-10m.json"
+     ],
+     [
+      "upload"
+     ],
+     [
       "returned",
       "0"
      ]
@@ -6221,6 +6240,8 @@
      "ms46-catalog-1m.txt": null,
      "ms46-demo-profile-1m.time": null,
      "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-10m.time": null,
+     "ms46-demo-seed-10m.txt": null,
      "ms46-demo-seed-1m.time": null,
      "ms46-demo-seed-1m.txt": null,
      "ms46-setup.time": null,
@@ -6406,12 +6427,31 @@
       "upload"
      ],
      [
+      "cmd",
+      "ms46-demo-seed-10m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-seed",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-10m",
+      "--demo-bin",
+      "{root}/bin/rizzdb-demo-shop",
+      "--scale",
+      "10m",
+      "--cleanup",
+      "--out-json",
+      "{root}/out/ms46-demo-seed-10m.json"
+     ],
+     [
+      "upload"
+     ],
+     [
       "returned",
       "0"
      ]
     ],
     "files": {
-     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\n",
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\nms46-demo-seed-10m exit 3\n",
      "ms46-aa.time": null,
      "ms46-aa.txt": null,
      "ms46-ab.time": null,
@@ -6426,6 +6466,8 @@
      "ms46-catalog-1m.txt": null,
      "ms46-demo-profile-1m.time": null,
      "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-10m.time": null,
+     "ms46-demo-seed-10m.txt": null,
      "ms46-demo-seed-1m.time": null,
      "ms46-demo-seed-1m.txt": null,
      "ms46-setup.time": null,
@@ -6442,7 +6484,8 @@
     "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
     "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
     "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
-    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json"
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
+    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/nexdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
    ]
   },
   {
@@ -6632,6 +6675,25 @@
       "upload"
      ],
      [
+      "cmd",
+      "ms46-demo-seed-10m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-seed",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-10m",
+      "--demo-bin",
+      "{root}/bin/rizzdb-demo-shop",
+      "--scale",
+      "10m",
+      "--cleanup",
+      "--out-json",
+      "{root}/out/ms46-demo-seed-10m.json"
+     ],
+     [
+      "upload"
+     ],
+     [
       "returned",
       "0"
      ]
@@ -6651,6 +6713,8 @@
      "ms46-catalog-1m.txt": null,
      "ms46-demo-profile-1m.time": null,
      "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-10m.time": null,
+     "ms46-demo-seed-10m.txt": null,
      "ms46-demo-seed-1m.time": null,
      "ms46-demo-seed-1m.txt": null,
      "ms46-setup.time": null,
@@ -6836,12 +6900,31 @@
       "upload"
      ],
      [
+      "cmd",
+      "ms46-demo-seed-10m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-seed",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-10m",
+      "--demo-bin",
+      "{root}/bin/rizzdb-demo-shop",
+      "--scale",
+      "10m",
+      "--cleanup",
+      "--out-json",
+      "{root}/out/ms46-demo-seed-10m.json"
+     ],
+     [
+      "upload"
+     ],
+     [
       "returned",
       "0"
      ]
     ],
     "files": {
-     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\n",
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\nms46-demo-seed-10m exit 3\n",
      "ms46-aa.time": null,
      "ms46-aa.txt": null,
      "ms46-ab.time": null,
@@ -6856,6 +6939,8 @@
      "ms46-catalog-1m.txt": null,
      "ms46-demo-profile-1m.time": null,
      "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-10m.time": null,
+     "ms46-demo-seed-10m.txt": null,
      "ms46-demo-seed-1m.time": null,
      "ms46-demo-seed-1m.txt": null,
      "ms46-setup.time": null,
@@ -6872,7 +6957,8 @@
     "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
     "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
     "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
-    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json"
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
+    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/nexdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
    ]
   },
   {
