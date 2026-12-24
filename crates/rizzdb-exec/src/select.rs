@@ -56,6 +56,19 @@ enum Count {
     Expr(TypedExpr),
 }
 
+/// Conditional-count aggregate specification referencing positions in [`SelectPlan::outputs`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CondAggSpec {
+    /// Plain `COUNT(*)`.
+    CountStar,
+    /// `COUNT(*) FILTER (WHERE outputs[pos])`.
+    CountFilter(usize),
+    /// `COUNT(CASE WHEN pred THEN <non-null> [ELSE NULL] END)` at `outputs[pos]`.
+    CountCase(usize),
+    /// `SUM(CASE WHEN pred THEN 1 [ELSE 0 | ELSE NULL] END)` at `outputs[pos]`.
+    SumCase(usize),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Source {
     /// One empty row (`SELECT` without `FROM`).
@@ -116,6 +129,27 @@ pub(crate) struct TableSource {
 }
 
 impl TableSource {
+    /// Builds a planner [`Target`] for this table, charging full JSON document reconstruction when
+    /// a columnar table's shredded JSON projections (`scan.projs`) fall back to `&self.fetch`.
+    fn target(&self, read_cols: usize, filters: bool) -> Target<'_> {
+        let unshredded_json = self.fetch.len().saturating_sub(self.columns.len());
+        let fetch_cols = if read_cols == 0 {
+            0
+        } else if self.def.storage == rizzdb_core::TableStorage::Column && unshredded_json > 0 {
+            read_cols.saturating_add(unshredded_json.saturating_mul(40))
+        } else {
+            read_cols
+        };
+        Target {
+            def: &self.def,
+            slots: &self.slots,
+            read_cols,
+            fetch_cols,
+            pk: self.pk.as_ref(),
+            filters,
+        }
+    }
+
     /// Whether the scan's filters are the whole filter and the storage keeps only the rows
     /// that pass them.
     fn scan_answers(&self, env: &Env<'_>, storage: &dyn Storage) -> bool {
@@ -1381,13 +1415,7 @@ impl SelectPlan {
         let (read, exact) = match point {
             Some(keys) => (Read::Points(keys), true),
             None => {
-                let target = Target {
-                    def: &t.def,
-                    slots: &t.slots,
-                    read_cols: t.columns.len(),
-                    pk: t.pk.as_ref(),
-                    filters: t.fts.is_none() && self.filter.is_some(),
-                };
+                let target = t.target(t.columns.len(), t.fts.is_none() && self.filter.is_some());
                 choose(&t.facts, &target, keep, env, storage)?
             }
         };
@@ -1415,13 +1443,7 @@ impl SelectPlan {
                     && let Ok(Some(cands)) =
                         fts::resolve_where_candidates(f, t.table, &t.def, env, storage)
                 {
-                    let target = Target {
-                        def: &t.def,
-                        slots: &t.slots,
-                        read_cols: t.fetch.len(),
-                        pk: t.pk.as_ref(),
-                        filters: true,
-                    };
+                    let target = t.target(t.fetch.len(), true);
                     if let Ok((fts_read, _)) = choose_with_base(
                         &f.non_fts_facts,
                         &target,
@@ -1517,13 +1539,7 @@ impl SelectPlan {
             };
             cols.push((c, max));
         }
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: t.columns.len(),
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(t.columns.len(), false);
         Ok(crate::access::extremes(&t.facts, &target, &cols, env, storage)?.map(|e| (t.table, e)))
     }
 
@@ -1541,13 +1557,7 @@ impl SelectPlan {
         if t.fts.is_some() || t.outputs_read || self.distinct {
             return Ok(None);
         }
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: 0,
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(0, false);
         let (read, exact) = choose(&t.facts, &target, None, env, storage)?;
         Ok((exact
             && matches!(
@@ -1584,26 +1594,19 @@ impl SelectPlan {
             if f.wheres.is_empty() {
                 return Ok(None);
             }
-            let target = Target {
-                def: &t.def,
-                slots: &t.slots,
-                read_cols: 0,
-                pk: t.pk.as_ref(),
-                filters: false,
-            };
+            let target = t.target(0, false);
             if f.non_fts_facts.conjuncts == 0 {
                 return Ok(Some(format!("FtsIndexScan {}", t.def.name)));
             }
             let indexes = storage.indexes_of(t.table);
-            if crate::access::exact_bitmap_filter_rows(
+            if crate::access::can_exact_bitmap_filter(
                 &f.non_fts_facts,
                 &target,
                 &indexes,
+                false,
                 env,
                 storage,
-            )?
-            .is_some()
-            {
+            )? {
                 return Ok(Some(format!("FtsIndexScan {} + BitmapScan", t.def.name)));
             }
             return crate::access::banded_bitmap_explain(&f.non_fts_facts, &target, env, storage);
@@ -1611,13 +1614,7 @@ impl SelectPlan {
         if t.facts.conjuncts == 0 && storage.table_row_count(t.table)?.is_some() {
             return Ok(Some(format!("BitmapLiveCount {}", t.def.name)));
         }
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: 0,
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(0, false);
         crate::access::banded_bitmap_explain(&t.facts, &target, env, storage)
     }
 
@@ -1669,46 +1666,29 @@ impl SelectPlan {
             if f.non_fts_facts.conjuncts == 0 {
                 return Ok(Some(fts_cands.len()));
             }
-            let target = Target {
-                def: &t.def,
-                slots: &t.slots,
-                read_cols: 0,
-                pk: t.pk.as_ref(),
-                filters: false,
-            };
+            let target = t.target(0, false);
             let indexes = storage.indexes_of(t.table);
-            if let Some(res) = crate::access::exact_bitmap_filter_rows(
+            if let Some(res) = crate::access::exact_bitmap_filter_rows_with_base(
                 &f.non_fts_facts,
                 &target,
                 &indexes,
+                Some(&fts_cands),
                 env,
                 storage,
             )? {
                 return Ok(Some(match res {
-                    Ok(bm) => fts_cands.and(&bm).len(),
+                    Ok(bm) => bm.len(),
                     Err(()) => 0,
                 }));
             }
-            return crate::access::banded_bitmap_count(
-                &f.non_fts_facts,
-                &target,
-                Some(&fts_cands),
-                env,
-                storage,
-            );
+            return Ok(None);
         }
         if t.facts.conjuncts == 0
             && let Some(n) = storage.table_row_count(t.table)?
         {
             return Ok(Some(n));
         }
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: 0,
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(0, false);
         crate::access::banded_bitmap_count(&t.facts, &target, None, env, storage)
     }
 
@@ -1759,13 +1739,7 @@ impl SelectPlan {
         let Some((t, group)) = self.bitmap_group_target(pos) else {
             return Ok(None);
         };
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: t.columns.len(),
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(t.columns.len(), false);
         let facts = t.fts.as_ref().map_or(&t.facts, |f| &f.non_fts_facts);
         let Some(mut line) =
             crate::access::bitmap_group_explain(facts, &target, &group, env, storage)?
@@ -1790,13 +1764,7 @@ impl SelectPlan {
         let Some((t, group)) = self.bitmap_group_target(pos) else {
             return Ok(None);
         };
-        let target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: t.columns.len(),
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let target = t.target(t.columns.len(), false);
         if let Some(f) = &t.fts {
             let Some(fts_cands) = fts::resolve_where_candidates(f, t.table, &t.def, env, storage)?
             else {
@@ -1812,6 +1780,215 @@ impl SelectPlan {
             );
         }
         crate::access::bitmap_group_counts(&t.facts, &target, &group, None, env, storage)
+    }
+
+    /// Resolves conditional-count aggregate specs against a single-table source's `outputs`.
+    fn resolve_bitmap_cond_aggs<'a>(
+        &'a self,
+        specs: &[CondAggSpec],
+    ) -> Option<(&'a TableSource, Vec<crate::access::BitmapCondAgg<'a>>)> {
+        let Source::Table(t) = &self.source else {
+            return None;
+        };
+        if self.distinct {
+            return None;
+        }
+        if let Some(f) = &t.fts
+            && f.wheres.is_empty()
+        {
+            return None;
+        }
+        let unwrap_int_const = |mut e: &TypedExpr| -> Option<i64> {
+            loop {
+                match e {
+                    TypedExpr::Literal(Value::Int16(n), _) => return Some(i64::from(*n)),
+                    TypedExpr::Literal(Value::Int32(n), _) => return Some(i64::from(*n)),
+                    TypedExpr::Literal(Value::Int64(n), _) => return Some(*n),
+                    TypedExpr::Cast {
+                        expr,
+                        target:
+                            rizzdb_core::CastTarget::Scalar {
+                                data_type: DataType::Int16 | DataType::Int32 | DataType::Int64,
+                                ..
+                            },
+                    } => e = expr,
+                    _ => return None,
+                }
+            }
+        };
+        let is_null_const = |mut e: &TypedExpr| -> bool {
+            loop {
+                match e {
+                    TypedExpr::Literal(Value::Null, _) => return true,
+                    TypedExpr::Cast { expr, .. } => e = expr,
+                    _ => return false,
+                }
+            }
+        };
+        let is_non_null_const = |mut e: &TypedExpr| -> bool {
+            loop {
+                match e {
+                    TypedExpr::Literal(v, _) => return *v != Value::Null,
+                    TypedExpr::Cast { expr, .. } => e = expr,
+                    _ => return false,
+                }
+            }
+        };
+        let single_scalar_slot = |pred: &TypedExpr| -> Option<(ColumnId, usize)> {
+            const VOLATILE_OR_FTS: &[&str] = &[
+                "NEXTVAL",
+                "SETVAL",
+                "CURRVAL",
+                "LASTVAL",
+                "RANDOM",
+                "GEN_RANDOM_UUID",
+            ];
+            let mut bad = false;
+            let mut slot_found: Option<usize> = None;
+            walk(pred, |n| match n {
+                TypedExpr::ScalarSubquery { .. }
+                | TypedExpr::ArraySubquery { .. }
+                | TypedExpr::Exists { .. }
+                | TypedExpr::InSubquery { .. }
+                | TypedExpr::Window { .. } => bad = true,
+                TypedExpr::Func { name, .. }
+                    if crate::fts::is_fts(name)
+                        || VOLATILE_OR_FTS.iter().any(|v| name.eq_ignore_ascii_case(v)) =>
+                {
+                    bad = true;
+                }
+                TypedExpr::Column(b) => {
+                    if b.depth != 0 {
+                        bad = true;
+                    } else {
+                        match slot_found {
+                            None => slot_found = Some(b.slot.0),
+                            Some(prev) if prev == b.slot.0 => {}
+                            Some(_) => bad = true,
+                        }
+                    }
+                }
+                _ => {}
+            });
+            if bad {
+                return None;
+            }
+            let slot = slot_found?;
+            let &col = t.columns.get(slot)?;
+            Some((col, slot))
+        };
+
+        let mut items = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match *spec {
+                CondAggSpec::CountStar => items.push(crate::access::BitmapCondAgg::CountStar),
+                CondAggSpec::CountFilter(pos) => {
+                    let pred = self.outputs.get(pos)?;
+                    let (col, slot) = single_scalar_slot(pred)?;
+                    items.push(crate::access::BitmapCondAgg::CountCond { col, slot, pred });
+                }
+                CondAggSpec::CountCase(pos) => {
+                    let TypedExpr::Case {
+                        operand: None,
+                        branches,
+                        else_expr,
+                        ..
+                    } = self.outputs.get(pos)?
+                    else {
+                        return None;
+                    };
+                    if branches.len() != 1
+                        || !is_non_null_const(&branches[0].1)
+                        || !else_expr.as_deref().is_none_or(is_null_const)
+                    {
+                        return None;
+                    }
+                    let pred = &branches[0].0;
+                    let (col, slot) = single_scalar_slot(pred)?;
+                    items.push(crate::access::BitmapCondAgg::CountCond { col, slot, pred });
+                }
+                CondAggSpec::SumCase(pos) => {
+                    let TypedExpr::Case {
+                        operand: None,
+                        branches,
+                        else_expr,
+                        ..
+                    } = self.outputs.get(pos)?
+                    else {
+                        return None;
+                    };
+                    if branches.len() != 1 || unwrap_int_const(&branches[0].1) != Some(1) {
+                        return None;
+                    }
+                    let else_zero = match else_expr.as_deref() {
+                        None => false,
+                        Some(e) if is_null_const(e) => false,
+                        Some(e) if unwrap_int_const(e) == Some(0) => true,
+                        _ => return None,
+                    };
+                    let pred = &branches[0].0;
+                    let (col, slot) = single_scalar_slot(pred)?;
+                    items.push(crate::access::BitmapCondAgg::SumCond {
+                        col,
+                        slot,
+                        pred,
+                        else_zero,
+                    });
+                }
+            }
+        }
+        Some((t, items))
+    }
+
+    /// Returns the `EXPLAIN` operator line for bitmap-backed conditional counts, if applicable.
+    pub(crate) fn bitmap_conditional_explain(
+        &self,
+        specs: &[CondAggSpec],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<String>> {
+        let Some((t, items)) = self.resolve_bitmap_cond_aggs(specs) else {
+            return Ok(None);
+        };
+        let target = t.target(t.columns.len(), false);
+        let facts = t.fts.as_ref().map_or(&t.facts, |f| &f.non_fts_facts);
+        let Some(mut line) =
+            crate::access::bitmap_conditional_explain(facts, &target, &items, env, storage)?
+        else {
+            return Ok(None);
+        };
+        if t.fts.is_some() {
+            line.push_str(" + FtsIndexScan");
+        }
+        Ok(Some(line))
+    }
+
+    /// Evaluates ungrouped conditional-count aggregates directly over bitmap histograms.
+    pub(crate) fn bitmap_conditional_counts(
+        &self,
+        specs: &[CondAggSpec],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some((t, items)) = self.resolve_bitmap_cond_aggs(specs) else {
+            return Ok(None);
+        };
+        let target = t.target(t.columns.len(), false);
+        if let Some(f) = &t.fts {
+            let Some(fts_cands) = fts::resolve_where_candidates(f, t.table, &t.def, env, storage)?
+            else {
+                return Ok(None);
+            };
+            return crate::access::bitmap_conditional_counts(
+                &f.non_fts_facts,
+                &target,
+                &items,
+                Some(&fts_cands),
+                env,
+                storage,
+            );
+        }
+        crate::access::bitmap_conditional_counts(&t.facts, &target, &items, None, env, storage)
     }
 
     /// The source's batches of input rows, and whether its read answers the whole filter;
@@ -1858,13 +2035,7 @@ impl SelectPlan {
             }
         };
         let columns: &'a [ColumnId] = &t.columns;
-        let mut target = Target {
-            def: &t.def,
-            slots: &t.slots,
-            read_cols: columns.len(),
-            pk: t.pk.as_ref(),
-            filters: false,
-        };
+        let mut target = t.target(columns.len(), false);
         if let Some(f) = &t.fts {
             let (within_top_k, top_k_empty) = if f.top_k.is_some() && f.non_fts_facts.conjuncts > 0
             {
@@ -1897,13 +2068,7 @@ impl SelectPlan {
                 }
             };
             let read_matched = |matched: &rizzdb_txn::Candidates| -> Result<Batches<'a>> {
-                let matched_target = Target {
-                    def: &t.def,
-                    slots: &t.slots,
-                    read_cols: t.fetch.len(),
-                    pk: t.pk.as_ref(),
-                    filters: !f.non_fts_filter_has_fts,
-                };
+                let matched_target = t.target(t.fetch.len(), !f.non_fts_filter_has_fts);
                 let (read, _) = choose_with_base(
                     &f.non_fts_facts,
                     &matched_target,
@@ -2005,8 +2170,18 @@ impl SelectPlan {
                 if filter.is_none() && !prefilter_exact {
                     return storage.scan(t.table, columns, t.scan_filters(env));
                 }
-                let batches = stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?;
-                Box::new(batches.into_iter().map(Ok))
+                if let Some(batches) =
+                    stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?
+                {
+                    Box::new(batches.into_iter().map(Ok))
+                } else if let Some(crate::access::Prefilter::Rows(set, _, _)) = &stop.prefilter {
+                    let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
+                    let mut held = Reservation::new(env.rc);
+                    held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                    crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))
+                } else {
+                    storage.scan(t.table, columns, t.scan_filters(env))?
+                }
             }
             Read::Full => storage.scan(t.table, columns, t.scan_filters(env))?,
             Read::Nothing => Box::new(std::iter::empty()),
@@ -2800,7 +2975,7 @@ fn stop_read(
     filter: Option<&TypedExpr>,
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Vec<Batch>> {
+) -> Result<Option<Vec<Batch>>> {
     // The columns the filter reads, at their positions among `t.columns` and then the scan's
     // JSON-path reads.
     let base = t.columns.len();
@@ -2827,6 +3002,20 @@ fn stop_read(
             predicate_columns.push(p.column);
         }
     }
+    let fallback_safe = filter.is_some()
+        || ranges.iter().all(|r| {
+            matches!(r.lower, std::ops::Bound::Unbounded)
+                && matches!(r.upper, std::ops::Bound::Unbounded)
+        });
+    let max_walk = match &stop.prefilter {
+        Some(crate::access::Prefilter::Rows(set, _, _)) if fallback_safe => Some(
+            usize::try_from(set.len())
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2)
+                .max(65_536),
+        ),
+        _ => None,
+    };
     let cut = crate::storage::Cut {
         reverse: stop.reverse,
         n: stop.n,
@@ -2842,6 +3031,7 @@ fn stop_read(
                     | crate::access::Prefilter::Rows(_, _, true)
             )
         ),
+        max_walk,
     };
     let failed = std::cell::Cell::new(None);
     let mut values = vec![Value::Null; used.len()];
@@ -2879,7 +3069,7 @@ fn stop_read(
         if range.is_empty() {
             continue;
         }
-        let batch = storage.ordered_filter_limit(
+        let Some(batch) = storage.ordered_filter_limit(
             t.table,
             index,
             range,
@@ -2887,13 +3077,19 @@ fn stop_read(
             &predicate_columns,
             columns,
             &mut predicate,
-        )?;
+        )?
+        else {
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+            return Ok(None);
+        };
         if let Some(e) = failed.take() {
             return Err(e);
         }
         out.push(batch);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// `batches`, each charged to `rc`'s memory pool while it is handed out: a read whose batch

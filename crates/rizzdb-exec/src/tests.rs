@@ -312,7 +312,7 @@ impl Storage for Spy<'_> {
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<rizzdb_core::Batch> {
+    ) -> Result<Option<rizzdb_core::Batch>> {
         let what = format!("index {index:?}");
         let pre = match cut.prefilter {
             Some(rizzdb_txn::Prefilter::Rows(c)) => format!(" of {} rows", c.len()),

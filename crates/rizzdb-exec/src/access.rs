@@ -1024,8 +1024,11 @@ fn bound_of(b: Option<&(Value, bool)>) -> Bound<&Value> {
 pub(crate) struct Target<'a> {
     pub def: &'a TableDef,
     pub slots: &'a [ColumnId],
-    /// Columns the scan reads.
+    /// Columns the columnar scan reads (including shredded JSON sub-columns).
     pub read_cols: usize,
+    /// Effective per-row fetch column weight for non-scan point/bitmap/index reads (includes
+    /// full JSON document reconstruction when shredded projections fall back to `&t.fetch`).
+    pub fetch_cols: usize,
     /// Its primary key, as [`PkKey::of`] gives it.
     pub pk: Option<&'a PkKey>,
     /// Whether the read may run the filter on the rows it reads ([`Read::Stop`]).
@@ -1141,7 +1144,7 @@ pub(crate) fn choose_with_base(
             rows,
             candidates: entries.min(rows),
             scan_cols: t.read_cols,
-            fetch_cols: t.read_cols,
+            fetch_cols: t.fetch_cols,
             filter_conjuncts: facts.conjuncts,
             residual_conjuncts: facts.conjuncts.saturating_sub(answered),
             count_only: t.read_cols == 0 && answered >= facts.conjuncts,
@@ -1174,7 +1177,7 @@ pub(crate) fn choose_with_base(
     if base_rows.is_none()
         && let Some(b) = bitmap.as_ref()
     {
-        let bitmap_exact = b.slots.len() == facts.conjuncts;
+        let bitmap_exact = b.answered() == facts.conjuncts;
         if t.read_cols == 0 && bitmap_exact {
             best = (walk(1), Read::Bitmap(b.scan.clone()), true);
         } else if let Some((scan, cost)) = bitmap_price(facts, t, b)
@@ -1187,28 +1190,41 @@ pub(crate) fn choose_with_base(
     // which runs the filter reads only the rows of; whether its rows then satisfy the filter
     // (its conjuncts and the key's are all of them); how many conjuncts it answers; and the
     // share of the table's rows it keeps.
-    let prefilter = |key: &[usize], fixed: usize, answered: usize| {
-        let b = bitmap.as_ref()?;
-        let (conds, slots): (Vec<_>, Vec<_>) = b
-            .scan
-            .conds
-            .iter()
-            .zip(&b.slots)
-            .filter(|(_, s)| !key[..fixed].contains(s))
-            .map(|(c, s)| (c.clone(), *s))
-            .unzip();
-        if conds.is_empty() {
-            return None;
-        }
-        let exact = slots.len() + answered == facts.conjuncts;
-        #[allow(clippy::cast_precision_loss)]
-        let kept = b.candidates as f64 / b.rows.max(1) as f64;
-        let scan = BitmapScan {
-            table: def.id,
-            conds,
+    let prefilter =
+        |key: &[usize], fixed: usize, key_bound_end: usize, answered: usize, bounds_exact: bool| {
+            let b = bitmap.as_ref()?;
+            let mut conds = Vec::new();
+            let mut extra_answered = 0usize;
+            let mut kept_cands: Option<u64> = None;
+            for (((c, &s), &ans), &cands) in b
+                .scan
+                .conds
+                .iter()
+                .zip(&b.slots)
+                .zip(&b.cond_answered)
+                .zip(&b.cond_candidates)
+            {
+                if key[..fixed].contains(&s) {
+                    continue;
+                }
+                conds.push(c.clone());
+                if !key[..key_bound_end].contains(&s) {
+                    extra_answered += ans;
+                }
+                kept_cands = Some(kept_cands.map_or(cands, |prev| prev.min(cands)));
+            }
+            if conds.is_empty() {
+                return None;
+            }
+            let exact = bounds_exact && extra_answered + answered == facts.conjuncts;
+            #[allow(clippy::cast_precision_loss)]
+            let kept = kept_cands.unwrap_or(b.candidates) as f64 / b.rows.max(1) as f64;
+            let scan = BitmapScan {
+                table: def.id,
+                conds,
+            };
+            Some((Prefilter::Bitmap(scan, exact), extra_answered, kept))
         };
-        Some((Prefilter::Bitmap(scan, exact), slots.len(), kept))
-    };
     // The cost of a read in order that runs the filter until `n` rows of each of `ranges`
     // ranges pass it, `entries` in them: walking the entries, and fetching the rows the
     // prefilter keeps of them.
@@ -1232,8 +1248,16 @@ pub(crate) fn choose_with_base(
             }
         };
     // The rows of the JSON-path tests (and base_rows when given), how many conjuncts they answer,
-    // and whether they answer every conjunct of `facts`.
-    let mut cand_rows: Option<(Arc<Candidates>, Vec<IndexId>, usize, bool)> = None;
+    // which table slots their scalar bitmap conjuncts already cover, and whether they answer every
+    // conjunct of `facts`.
+    struct CandRows {
+        set: Arc<Candidates>,
+        used: Vec<IndexId>,
+        answered: usize,
+        exact: bool,
+        slots: Vec<usize>,
+    }
+    let mut cand_rows: Option<CandRows> = None;
     match json_read(facts, t, &indexes, rows, bitmap.as_ref(), env, storage)? {
         Some(Err(read)) => return Ok((read, base_rows.is_some())),
         Some(Ok(j)) => {
@@ -1241,13 +1265,19 @@ pub(crate) fn choose_with_base(
                 let ids = j.set.iter().map(RowId::new).collect();
                 best = (j.cost, Read::Rows(ids, j.used.clone()), j.exact);
             }
-            cand_rows = Some((Arc::new(j.set), j.used, j.answered, j.exact));
+            cand_rows = Some(CandRows {
+                set: Arc::new(j.set),
+                used: j.used,
+                answered: j.answered,
+                exact: j.exact,
+                slots: j.slots,
+            });
         }
         None => {}
     }
     if let Some(base) = base_rows {
-        let (set, used, answered) = match cand_rows.take() {
-            Some((jset, jused, jans, _)) => (base.and(&jset), jused, jans),
+        let (set, used, answered, slots) = match cand_rows.take() {
+            Some(c) => (base.and(&c.set), c.used, c.answered, c.slots),
             None => {
                 if let Some(b) = bitmap.as_ref()
                     && let Some(bm_rows) = storage.bitmap_rows(&b.scan)?
@@ -1258,9 +1288,9 @@ pub(crate) fn choose_with_base(
                             used.push(c.index);
                         }
                     }
-                    (base.and(&bm_rows), used, b.slots.len())
+                    (base.and(&bm_rows), used, b.answered(), b.slots.clone())
                 } else {
-                    (base.clone(), Vec::new(), 0)
+                    (base.clone(), Vec::new(), 0, Vec::new())
                 }
             }
         };
@@ -1273,7 +1303,7 @@ pub(crate) fn choose_with_base(
             rows,
             candidates: set.len(),
             scan_cols: t.read_cols,
-            fetch_cols: t.read_cols,
+            fetch_cols: t.fetch_cols,
             filter_conjuncts: facts.conjuncts,
             residual_conjuncts: facts.conjuncts.saturating_sub(answered),
             is_facet_fetch: false,
@@ -1281,21 +1311,41 @@ pub(crate) fn choose_with_base(
         .bitmap;
         let ids = set.iter().map(RowId::new).collect();
         best = (base_cost, Read::Rows(ids, used.clone()), exact_base);
-        cand_rows = Some((Arc::new(set), used, answered, exact_base));
+        cand_rows = Some(CandRows {
+            set: Arc::new(set),
+            used,
+            answered,
+            exact: exact_base,
+            slots,
+        });
     }
     // A read in order takes the pre-computed candidate rows over the bitmap scan's: they hold the
-    // bitmap scan's conditions (and any `base_rows`) too.
-    let prefilter = |key: &[usize], fixed: usize, answered: usize| match &cand_rows {
-        Some((set, used, n, exact_base)) => {
+    // bitmap scan's conditions (and any `base_rows`) too. When the ordered index's fixed prefix
+    // slots are already subsumed by `cand_rows`, conditional hit rate within the partition is
+    // `|set| / max(entries, |set|)` rather than `|set| / rows`.
+    let prefilter = |key: &[usize],
+                     fixed: usize,
+                     key_bound_end: usize,
+                     answered: usize,
+                     bounds_exact: bool,
+                     entries: u64| match &cand_rows {
+        Some(c) => {
+            let prefix_subsumed =
+                fixed > 0 && answered > 0 && key[..fixed].iter().all(|s| c.slots.contains(s));
+            let denom = if prefix_subsumed && entries > 0 && entries < rows {
+                entries.max(c.set.len())
+            } else {
+                rows.max(1)
+            };
             #[allow(clippy::cast_precision_loss)]
-            let kept = set.len() as f64 / rows.max(1) as f64;
+            let kept = (c.set.len() as f64 / denom.max(1) as f64).min(1.0);
             Some((
-                Prefilter::Rows(set.clone(), used.clone(), *exact_base),
-                *n,
+                Prefilter::Rows(c.set.clone(), c.used.clone(), c.exact),
+                c.answered,
                 kept,
             ))
         }
-        None => prefilter(key, fixed, answered),
+        None => prefilter(key, fixed, key_bound_end, answered, bounds_exact),
     };
 
     // Ordered indexes (including the primary-key ordered unique index). Whether the best read is
@@ -1329,7 +1379,7 @@ pub(crate) fn choose_with_base(
             let e = storage.index_range_estimate(idx.id, r).unwrap_or(0);
             estimated = estimated.saturating_add(e);
         }
-        let (unknown, mut entries) = if u.answered == 0 {
+        let (mut unknown, mut entries) = if u.answered == 0 {
             (false, rows)
         } else if estimated < RANGE_ESTIMATE_MIN_ENTRIES {
             (true, ranges.len() as u64)
@@ -1350,7 +1400,21 @@ pub(crate) fn choose_with_base(
                     continue;
                 }
             } else {
-                let pre = prefilter(&key, tie.start, u.answered);
+                let bounded_cols = u
+                    .keyset
+                    .as_ref()
+                    .map_or(usize::from(u.lower.is_some() || u.upper.is_some()), |k| {
+                        k.values.len()
+                    });
+                let key_bound_end = (u.fixed() + bounded_cols).min(key.len());
+                let pre = prefilter(
+                    &key,
+                    tie.start,
+                    key_bound_end,
+                    u.answered,
+                    bounds_exact,
+                    entries,
+                );
                 let answered = (u.answered + pre.as_ref().map_or(0, |p| p.1)).min(facts.conjuncts);
                 let eqs = facts.equalities_off(&key[..tie.start]);
                 let cost = stop_cost(
@@ -1363,10 +1427,13 @@ pub(crate) fn choose_with_base(
                 );
                 // At an equal cost, the read in the sort's order that stops wins; and over a
                 // read of ranges without an estimate (up to `RANGE_ESTIMATE_MIN_ENTRIES`
-                // entries), one that stops before as many.
+                // entries), one that stops before as many — except an un-prefiltered stop scan
+                // with residual equality filters, whose true selectivity can be arbitrarily low
+                // (e.g. a selective foreign-key lookup like `user_id = 1` over a 50k-row PK scan).
                 let bound = stop_entries(n, facts.conjuncts - u.answered, eqs, u64::MAX)
                     .saturating_mul(ranges.len() as u64);
-                let bounded = bound < RANGE_ESTIMATE_MIN_ENTRIES;
+                let has_unprefiltered_eq = pre.is_none() && eqs > 0;
+                let bounded = !has_unprefiltered_eq && bound < RANGE_ESTIMATE_MIN_ENTRIES;
                 if cost <= best.0 || (bounded && unestimated_best) {
                     bounded_stop_best = bounded;
                     unestimated_best = false;
@@ -1394,7 +1461,25 @@ pub(crate) fn choose_with_base(
                     IndexKeep::First { n, tie }
                 }
             }
-            _ => IndexKeep::All,
+            _ => {
+                // For an unbounded range scan whose block estimate is below
+                // `RANGE_ESTIMATE_MIN_ENTRIES`, refine a single-column equality prefix with an
+                // unbanded bitmap's exact cardinality when available so wide partitions do not
+                // under-price as 1 entry against shredded columnar scans.
+                if unknown
+                    && u.fixed() == 1
+                    && u.lower.is_none()
+                    && u.upper.is_none()
+                    && u.keyset.is_none()
+                    && let Some(b) = bitmap.as_ref()
+                    && let Some(pos) = b.slots.iter().position(|&s| s == key[0])
+                    && b.cond_answered[pos] == 1
+                {
+                    entries = b.cond_candidates[pos].max(ranges.len() as u64);
+                    unknown = false;
+                }
+                IndexKeep::All
+            }
         };
         let (cost, _) = price(entries, u.answered);
         let unestimated = unknown && matches!(keep_rule, IndexKeep::All);
@@ -1422,9 +1507,13 @@ pub(crate) fn choose_with_base(
     Ok((best.1, best.2))
 }
 
-/// The bitmap scan of every equality and `IN` set on a column a bitmap index holds unbanded
-/// (their intersection) and its cost on the full scan's scale; `Err(Nothing)` when one of
-/// them matches nothing, `None` when there is none or no index of them covers the snapshot.
+/// Maximum distinct values in an unbanded bitmap position to expand a range predicate into a
+/// `FacetSelect` value list.
+const DISCRETE_BITMAP_RANGE_MAX_VALUES: usize = 256;
+
+/// The bitmap scan of every equality, `IN` set, and discrete range on a column a bitmap index
+/// holds unbanded (their intersection) and its cost on the full scan's scale; `Err(Nothing)` when
+/// one of them matches nothing, `None` when there is none or no index of them covers the snapshot.
 fn bitmap_conds(
     facts: &Facts,
     t: &Target<'_>,
@@ -1432,6 +1521,7 @@ fn bitmap_conds(
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<Option<std::result::Result<BitmapConds, Read>>> {
+    use rizzdb_core::TargetCmp;
     let def = t.def;
     let position = |slot: usize| {
         let col = *t.slots.get(slot)?;
@@ -1454,6 +1544,8 @@ fn bitmap_conds(
     };
     let mut conds = Vec::new();
     let mut slots = Vec::new();
+    let mut cond_answered = Vec::new();
+    let mut cond_candidates = Vec::new();
     let mut estimate: Option<(u64, u64)> = None;
     let eqs = facts
         .cmps
@@ -1490,8 +1582,108 @@ fn bitmap_conds(
             });
             conds.push(cond);
             slots.push(slot);
+            cond_answered.push(1);
+            cond_candidates.push(e.candidates);
         }
     }
+
+    // Coalesce range predicates (`>`, `>=`, `<`, `<=`) per unbanded bitmap slot and expand
+    // low-cardinality domains (<= 256 distinct values) into exact `FacetSelect` value lists.
+    let mut range_slots: Vec<usize> = Vec::new();
+    for (slot, op, _) in &facts.cmps {
+        if matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+            && position(*slot).is_some()
+            && !range_slots.contains(slot)
+        {
+            range_slots.push(*slot);
+        }
+    }
+    for slot in range_slots {
+        let Some((index, pos)) = position(slot) else {
+            continue;
+        };
+        let col = t.slots[slot];
+        let dt = def.columns[col.index()].data_type;
+        let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+        let mut range_conjuncts = 0usize;
+        for (s, op, e) in &facts.cmps {
+            if *s != slot || !matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le) {
+                continue;
+            }
+            let v = eval_row(e, &[], &[], env)?;
+            if v == Value::Null {
+                return Ok(Some(Err(Read::Nothing)));
+            }
+            match dt.coerce_cmp_for_target(&v, *op) {
+                TargetCmp::Exact(ev) => match op {
+                    CmpOp::Gt => lower = tighter(lower, Bound::Excluded(ev), true),
+                    CmpOp::Ge => lower = tighter(lower, Bound::Included(ev), true),
+                    CmpOp::Lt => upper = tighter(upper, Bound::Excluded(ev), false),
+                    CmpOp::Le => upper = tighter(upper, Bound::Included(ev), false),
+                    _ => continue,
+                },
+                TargetCmp::Bound { value, op: bop } => match bop {
+                    CmpOp::Gt => lower = tighter(lower, Bound::Excluded(value), true),
+                    CmpOp::Ge => lower = tighter(lower, Bound::Included(value), true),
+                    CmpOp::Lt => upper = tighter(upper, Bound::Excluded(value), false),
+                    CmpOp::Le => upper = tighter(upper, Bound::Included(value), false),
+                    _ => continue,
+                },
+                TargetCmp::AlwaysFalse => return Ok(Some(Err(Read::Nothing))),
+                TargetCmp::AlwaysTrue | TargetCmp::Unusable => continue,
+            }
+            range_conjuncts += 1;
+        }
+        if range_conjuncts == 0 {
+            continue;
+        }
+        let req = FacetRequest {
+            table: def.id,
+            rows: None,
+            rows_not: None,
+            filters: Vec::new(),
+            selections: Vec::new(),
+            counts: vec![FacetIndexColumn {
+                index,
+                position: pos,
+            }],
+        };
+        let Some(fc) = storage.facet_counts(&req)? else {
+            continue;
+        };
+        let Some(col_counts) = fc.columns.into_iter().next() else {
+            continue;
+        };
+        if col_counts.len() > DISCRETE_BITMAP_RANGE_MAX_VALUES {
+            continue;
+        }
+        let range = ValueRange {
+            column: col,
+            lower,
+            upper,
+        };
+        let mut values = Vec::new();
+        let mut matched = 0u64;
+        for (v, n) in col_counts {
+            if n > 0 && v != Value::Null && range.matches(&v) {
+                values.push(v);
+                matched = matched.saturating_add(n as u64);
+            }
+        }
+        if values.is_empty() {
+            return Ok(Some(Err(Read::Nothing)));
+        }
+        let total_rows = fc.matched as u64;
+        estimate = Some(match estimate {
+            None => (matched, total_rows),
+            Some((c, r)) => (c.min(matched), r.min(total_rows)),
+        });
+        conds.push(FacetSelect::new(index, pos, values));
+        slots.push(slot);
+        cond_answered.push(range_conjuncts);
+        cond_candidates.push(matched);
+    }
+
     let Some((candidates, rows)) = estimate else {
         return Ok(None);
     };
@@ -1501,18 +1693,28 @@ fn bitmap_conds(
             conds,
         },
         slots,
+        cond_answered,
+        cond_candidates,
         candidates,
         rows,
     })))
 }
 
-/// The bitmap conditions of a table's filter: their scan, the slot of each, and the
-/// estimated candidates and table rows.
+/// The bitmap conditions of a table's filter: their scan, the slot and conjunct count of each,
+/// and the estimated candidates and table rows.
 struct BitmapConds {
     scan: BitmapScan,
     slots: Vec<usize>,
+    cond_answered: Vec<usize>,
+    cond_candidates: Vec<u64>,
     candidates: u64,
     rows: u64,
+}
+
+impl BitmapConds {
+    fn answered(&self) -> usize {
+        self.cond_answered.iter().sum()
+    }
 }
 
 /// The bitmap scan of `b` and its cost on the full scan's scale, `None` when the scan is
@@ -1523,9 +1725,9 @@ fn bitmap_price(facts: &Facts, t: &Target<'_>, b: &BitmapConds) -> Option<(Bitma
         rows: b.rows,
         candidates: b.candidates,
         scan_cols: t.read_cols,
-        fetch_cols: t.read_cols,
+        fetch_cols: t.fetch_cols,
         filter_conjuncts: facts.conjuncts,
-        residual_conjuncts: facts.conjuncts.saturating_sub(b.scan.conds.len()),
+        residual_conjuncts: facts.conjuncts.saturating_sub(b.answered()),
         is_facet_fetch: false,
     });
     (c.bitmap <= c.scan).then(|| (b.scan.clone(), c.bitmap))
@@ -1548,6 +1750,7 @@ fn stop_entries(n: usize, residual: usize, eqs: usize, entries: u64) -> u64 {
 struct JsonRows {
     set: Candidates,
     used: Vec<IndexId>,
+    slots: Vec<usize>,
     answered: usize,
     exact: bool,
     cost: f64,
@@ -1653,12 +1856,14 @@ fn json_read(
     };
     // The rows the bitmap indexes of the other equalities keep narrow the set: those
     // indexes hold exactly the rows that pass their tests.
+    let mut slots = Vec::new();
     if !set.is_empty()
         && let Some(b) = scalar
         && let Some(rows) = storage.bitmap_rows(&b.scan)?
     {
         set = set.and(&rows);
-        answered += b.slots.len();
+        answered += b.answered();
+        slots.extend_from_slice(&b.slots);
         for c in &b.scan.conds {
             if !used.contains(&c.index) {
                 used.push(c.index);
@@ -1673,7 +1878,7 @@ fn json_read(
         rows,
         candidates: set.len(),
         scan_cols: t.read_cols,
-        fetch_cols: t.read_cols,
+        fetch_cols: t.fetch_cols,
         filter_conjuncts: facts.conjuncts,
         residual_conjuncts: facts.conjuncts.saturating_sub(answered),
         is_facet_fetch: false,
@@ -1689,6 +1894,7 @@ fn json_read(
     Ok(Some(Ok(JsonRows {
         set,
         used,
+        slots,
         answered,
         exact,
         cost,
@@ -2060,18 +2266,25 @@ pub(crate) fn extremes(
     Ok(None)
 }
 
-/// Resolves all filter conjuncts of `facts` to an exact bitmap/JSON-path-bitmap candidate set.
-/// Returns `Ok(None)` when at least one conjunct is not answered by a covering bitmap index,
-/// `Ok(Some(Err(())))` when a conjunct is provably unsatisfiable (0 rows), or `Ok(Some(Ok(set)))`.
-pub(crate) fn exact_bitmap_filter_rows(
+/// Resolves all filter conjuncts of `facts` (intersected with optional `extra_base`) to an exact
+/// bitmap/JSON-path/banded-bitmap candidate set. Returns `Ok(None)` when at least one conjunct is
+/// not answered by a covering bitmap index, `Ok(Some(Err(())))` when provably empty, or
+/// `Ok(Some(Ok(set)))`.
+pub(crate) fn exact_bitmap_filter_rows_with_base(
     facts: &Facts,
     t: &Target<'_>,
     indexes: &[rizzdb_core::IndexDef],
+    extra_base: Option<&Candidates>,
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<Option<std::result::Result<Candidates, ()>>> {
     if facts.conjuncts == 0 {
         return Ok(None);
+    }
+    if let Some(eb) = extra_base
+        && eb.is_empty()
+    {
+        return Ok(Some(Err(())));
     }
     let scalar = match bitmap_conds(facts, t, indexes, env, storage)? {
         Some(Err(_)) => return Ok(Some(Err(()))),
@@ -2082,26 +2295,80 @@ pub(crate) fn exact_bitmap_filter_rows(
         let rows = storage
             .table_rows_estimate(t.def.id)
             .unwrap_or(ASSUMED_ROWS);
-        return match json_read(facts, t, indexes, rows, scalar.as_ref(), env, storage)? {
-            Some(Err(_)) => Ok(Some(Err(()))),
-            Some(Ok(j)) if j.exact => Ok(Some(Ok(j.set))),
-            _ => Ok(None),
-        };
-    }
-    let Some(b) = scalar else {
+        match json_read(facts, t, indexes, rows, scalar.as_ref(), env, storage)? {
+            Some(Err(_)) => return Ok(Some(Err(()))),
+            Some(Ok(j)) if j.exact => {
+                let set = match extra_base {
+                    Some(eb) => j.set.and(eb),
+                    None => j.set,
+                };
+                return Ok(Some(if set.is_empty() { Err(()) } else { Ok(set) }));
+            }
+            _ => {}
+        }
+    } else if let Some(b) = scalar
+        && b.answered() == facts.conjuncts
+    {
+        if let Some(set) = storage.bitmap_rows(&b.scan)? {
+            let set = match extra_base {
+                Some(eb) => set.and(eb),
+                None => set,
+            };
+            return Ok(Some(if set.is_empty() { Err(()) } else { Ok(set) }));
+        }
         return Ok(None);
+    }
+    banded_bitmap_rows(facts, t, indexes, extra_base, env, storage)
+}
+
+/// Resolves all filter conjuncts of `facts` to an exact bitmap/JSON-path/banded-bitmap candidate
+/// set without an external base set.
+pub(crate) fn exact_bitmap_filter_rows(
+    facts: &Facts,
+    t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<std::result::Result<Candidates, ()>>> {
+    exact_bitmap_filter_rows_with_base(facts, t, indexes, None, env, storage)
+}
+
+/// Zero-row-fetch check for `EXPLAIN`: whether `facts` is fully answered by unbanded, JSON-path,
+/// or (when `allow_banded`) banded bitmap indexes.
+pub(crate) fn can_exact_bitmap_filter(
+    facts: &Facts,
+    t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
+    allow_banded: bool,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<bool> {
+    if facts.conjuncts == 0 {
+        return Ok(true);
+    }
+    let scalar = match bitmap_conds(facts, t, indexes, env, storage)? {
+        Some(Err(_)) => return Ok(true),
+        Some(Ok(b)) => Some(b),
+        None => None,
     };
-    if b.slots.len() != facts.conjuncts {
-        return Ok(None);
+    if !facts.json.is_empty() {
+        let rows = storage
+            .table_rows_estimate(t.def.id)
+            .unwrap_or(ASSUMED_ROWS);
+        match json_read(facts, t, indexes, rows, scalar.as_ref(), env, storage)? {
+            Some(Err(_)) => return Ok(true),
+            Some(Ok(j)) if j.exact => return Ok(true),
+            _ => {}
+        }
+    } else if let Some(b) = scalar
+        && b.answered() == facts.conjuncts
+    {
+        return Ok(true);
     }
-    let Some(set) = storage.bitmap_rows(&b.scan)? else {
-        return Ok(None);
-    };
-    if set.is_empty() {
-        Ok(Some(Err(())))
-    } else {
-        Ok(Some(Ok(set)))
+    if allow_banded {
+        return Ok(plan_banded_bitmap_count(facts, t, indexes, env, storage)?.is_some());
     }
+    Ok(false)
 }
 
 /// Grouping target for bitmap-backed `GROUP BY ... COUNT(*)`.
@@ -2229,9 +2496,7 @@ pub(crate) fn bitmap_group_explain(
             let Some((_, _, idx_name)) = scalar_bitmap_pos(t.def, &indexes, *col) else {
                 return Ok(None);
             };
-            if facts.conjuncts == 0
-                || exact_bitmap_filter_rows(facts, t, &indexes, env, storage)?.is_some()
-            {
+            if can_exact_bitmap_filter(facts, t, &indexes, true, env, storage)? {
                 return Ok(Some(format!(
                     "BitmapFacetAggregate {} via {idx_name}",
                     t.def.name
@@ -2250,9 +2515,7 @@ pub(crate) fn bitmap_group_explain(
             let Some((_, idx_name)) = json_bitmap_idx(&indexes, *column) else {
                 return Ok(None);
             };
-            if facts.conjuncts == 0
-                || exact_bitmap_filter_rows(facts, t, &indexes, env, storage)?.is_some()
-            {
+            if can_exact_bitmap_filter(facts, t, &indexes, true, env, storage)? {
                 return Ok(Some(format!(
                     "JsonBitmapFacetAggregate {} via {idx_name} path=$.{path}",
                     t.def.name
@@ -2288,37 +2551,29 @@ pub(crate) fn bitmap_group_counts(
             let Some((idx_id, pos, _)) = scalar_bitmap_pos(t.def, &indexes, *col) else {
                 return Ok(None);
             };
-            let scalar = match bitmap_conds(facts, t, &indexes, env, storage)? {
-                Some(Err(_)) => return Ok(Some(Vec::new())),
-                Some(Ok(b)) => Some(b),
-                None => None,
-            };
-            let (rows_base, filters) = if !facts.json.is_empty() {
-                let rows = storage
-                    .table_rows_estimate(t.def.id)
-                    .unwrap_or(ASSUMED_ROWS);
-                match json_read(facts, t, &indexes, rows, scalar.as_ref(), env, storage)? {
-                    Some(Err(_)) => return Ok(Some(Vec::new())),
-                    Some(Ok(j)) if j.exact => {
-                        let base = match extra_base {
-                            Some(eb) => j.set.and(eb),
-                            None => j.set,
-                        };
-                        if base.is_empty() {
-                            return Ok(Some(Vec::new()));
-                        }
-                        (Some(base), Vec::new())
-                    }
-                    _ => return Ok(None),
-                }
-            } else if facts.conjuncts == 0 {
+            let (rows_base, filters) = if facts.conjuncts == 0 {
                 (extra_base.cloned(), Vec::new())
-            } else if let Some(b) = scalar
-                && b.slots.len() == facts.conjuncts
-            {
-                (extra_base.cloned(), b.scan.conds)
             } else {
-                return Ok(None);
+                let scalar = if facts.json.is_empty() {
+                    match bitmap_conds(facts, t, &indexes, env, storage)? {
+                        Some(Err(_)) => return Ok(Some(Vec::new())),
+                        Some(Ok(b)) if b.answered() == facts.conjuncts => Some(b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(b) = scalar {
+                    (extra_base.cloned(), b.scan.conds)
+                } else {
+                    match exact_bitmap_filter_rows_with_base(
+                        facts, t, &indexes, extra_base, env, storage,
+                    )? {
+                        Some(Err(())) => return Ok(Some(Vec::new())),
+                        Some(Ok(base)) => (Some(base), Vec::new()),
+                        None => return Ok(None),
+                    }
+                }
             };
             let req = FacetRequest {
                 table: t.def.id,
@@ -2363,9 +2618,10 @@ pub(crate) fn bitmap_group_counts(
                 Ok(v) => v,
             };
             // Check whether every JSON predicate is on `column` (so `json_sql_group_counts` can
-            // evaluate them directly), else intersect all predicates via `exact_bitmap_filter_rows`.
+            // evaluate them directly), else intersect all predicates via
+            // `exact_bitmap_filter_rows_with_base`.
             let all_json_on_col = asked.len() == facts.json.len();
-            let scalar_answered = scalar.as_ref().map_or(0, |b| b.slots.len());
+            let scalar_answered = scalar.as_ref().map_or(0, BitmapConds::answered);
             let (base, use_ranges, use_selections) =
                 if all_json_on_col && scalar_answered + asked.len() == facts.conjuncts {
                     let scalar_base = match scalar {
@@ -2396,21 +2652,11 @@ pub(crate) fn bitmap_group_counts(
                 } else if facts.conjuncts == 0 {
                     (extra_base.cloned(), Vec::new(), Vec::new())
                 } else {
-                    match exact_bitmap_filter_rows(facts, t, &indexes, env, storage)? {
+                    match exact_bitmap_filter_rows_with_base(
+                        facts, t, &indexes, extra_base, env, storage,
+                    )? {
                         Some(Err(())) => return Ok(Some(Vec::new())),
-                        Some(Ok(set)) => {
-                            let combined = match extra_base {
-                                Some(eb) => {
-                                    let c = set.and(eb);
-                                    if c.is_empty() {
-                                        return Ok(Some(Vec::new()));
-                                    }
-                                    c
-                                }
-                                None => set,
-                            };
-                            (Some(combined), Vec::new(), Vec::new())
-                        }
+                        Some(Ok(combined)) => (Some(combined), Vec::new(), Vec::new()),
                         None => return Ok(None),
                     }
                 };
@@ -2425,6 +2671,231 @@ pub(crate) fn bitmap_group_counts(
             )
         }
     }
+}
+
+/// One conditional-count aggregate item evaluated over a bitmap-indexed scalar column histogram.
+pub(crate) enum BitmapCondAgg<'a> {
+    /// Plain `COUNT(*)`: returns `fc.matched`.
+    CountStar,
+    /// `COUNT(*) FILTER (WHERE pred)` or `COUNT(CASE WHEN pred THEN <non-null> [ELSE NULL] END)`.
+    CountCond {
+        col: ColumnId,
+        slot: usize,
+        pred: &'a TypedExpr,
+    },
+    /// `SUM(CASE WHEN pred THEN 1 [ELSE 0 | ELSE NULL] END)` returning `Int64` (or `NULL`).
+    SumCond {
+        col: ColumnId,
+        slot: usize,
+        pred: &'a TypedExpr,
+        else_zero: bool,
+    },
+}
+
+/// Resolved bitmap histogram positions for a batch of [`BitmapCondAgg`] items.
+struct ResolvedCondAggs {
+    counts: Vec<FacetIndexColumn>,
+    item_col_idx: Vec<Option<usize>>,
+    names: Vec<String>,
+}
+
+/// Resolves the distinct unbanded bitmap index positions needed by `items`.
+fn resolve_cond_agg_columns(
+    t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
+    items: &[BitmapCondAgg<'_>],
+) -> Option<ResolvedCondAggs> {
+    let mut counts: Vec<FacetIndexColumn> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut item_col_idx: Vec<Option<usize>> = Vec::with_capacity(items.len());
+    for item in items {
+        let col = match item {
+            BitmapCondAgg::CountStar => {
+                item_col_idx.push(None);
+                continue;
+            }
+            BitmapCondAgg::CountCond { col, .. } | BitmapCondAgg::SumCond { col, .. } => *col,
+        };
+        let (idx_id, pos, idx_name) = scalar_bitmap_pos(t.def, indexes, col)?;
+        let key = FacetIndexColumn {
+            index: idx_id,
+            position: pos,
+        };
+        let k = match counts.iter().position(|c| *c == key) {
+            Some(k) => k,
+            None => {
+                counts.push(key);
+                if !names.contains(&idx_name) {
+                    names.push(idx_name);
+                }
+                counts.len() - 1
+            }
+        };
+        item_col_idx.push(Some(k));
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    Some(ResolvedCondAggs {
+        counts,
+        item_col_idx,
+        names,
+    })
+}
+
+/// Returns the `EXPLAIN` operator name when `bitmap_conditional_counts` can answer `items`.
+pub(crate) fn bitmap_conditional_explain(
+    facts: &Facts,
+    t: &Target<'_>,
+    items: &[BitmapCondAgg<'_>],
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<String>> {
+    let indexes = storage.indexes_of(t.def.id);
+    let Some(resolved) = resolve_cond_agg_columns(t, &indexes, items) else {
+        return Ok(None);
+    };
+    if !can_exact_bitmap_filter(facts, t, &indexes, true, env, storage)? {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "BitmapConditionalAggregate {} via {}",
+        t.def.name,
+        resolved.names.join(", ")
+    )))
+}
+
+/// Evaluates ungrouped conditional-count aggregates (`SUM(CASE WHEN ...)`, `COUNT(*) FILTER`,
+/// `COUNT(*)`) in one `Storage::facet_counts` call over unbanded bitmap columns, preserving exact
+/// SQL `NULL` semantics.
+pub(crate) fn bitmap_conditional_counts(
+    facts: &Facts,
+    t: &Target<'_>,
+    items: &[BitmapCondAgg<'_>],
+    extra_base: Option<&Candidates>,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<Vec<Value>>> {
+    let indexes = storage.indexes_of(t.def.id);
+    let Some(ResolvedCondAggs {
+        counts,
+        item_col_idx,
+        ..
+    }) = resolve_cond_agg_columns(t, &indexes, items)
+    else {
+        return Ok(None);
+    };
+    let empty_row = || -> Vec<Value> {
+        items
+            .iter()
+            .map(|item| match item {
+                BitmapCondAgg::CountStar | BitmapCondAgg::CountCond { .. } => Value::Int64(0),
+                BitmapCondAgg::SumCond { .. } => Value::Null,
+            })
+            .collect()
+    };
+    if let Some(eb) = extra_base
+        && eb.is_empty()
+    {
+        return Ok(Some(empty_row()));
+    }
+    let (rows_base, filters) = if facts.conjuncts == 0 {
+        (extra_base.cloned(), Vec::new())
+    } else {
+        let scalar = if facts.json.is_empty() {
+            match bitmap_conds(facts, t, &indexes, env, storage)? {
+                Some(Err(_)) => return Ok(Some(empty_row())),
+                Some(Ok(b)) if b.answered() == facts.conjuncts => Some(b),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(b) = scalar {
+            (extra_base.cloned(), b.scan.conds)
+        } else {
+            match exact_bitmap_filter_rows_with_base(facts, t, &indexes, extra_base, env, storage)?
+            {
+                Some(Err(())) => return Ok(Some(empty_row())),
+                Some(Ok(base)) => (Some(base), Vec::new()),
+                None => return Ok(None),
+            }
+        }
+    };
+    let req = FacetRequest {
+        table: t.def.id,
+        rows: rows_base,
+        rows_not: None,
+        filters,
+        selections: Vec::new(),
+        counts,
+    };
+    let Some(fc) = storage.facet_counts(&req)? else {
+        return Ok(None);
+    };
+    let total_rows = fc.matched as u64;
+    if total_rows == 0 {
+        return Ok(Some(empty_row()));
+    }
+    let max_slot = items
+        .iter()
+        .filter_map(|it| match it {
+            BitmapCondAgg::CountStar => None,
+            BitmapCondAgg::CountCond { slot, .. } | BitmapCondAgg::SumCond { slot, .. } => {
+                Some(*slot)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let mut row_buf = vec![Value::Null; max_slot + 1];
+    let mut out = Vec::with_capacity(items.len());
+    for (item, col_idx) in items.iter().zip(&item_col_idx) {
+        match item {
+            BitmapCondAgg::CountStar => {
+                out.push(Value::Int64(i64::try_from(total_rows).unwrap_or(i64::MAX)));
+            }
+            BitmapCondAgg::CountCond { slot, pred, .. } => {
+                let hist = &fc.columns[col_idx.expect("resolved bitmap column")];
+                let mut matched = 0u64;
+                for (val, cnt) in hist {
+                    if *cnt == 0 {
+                        continue;
+                    }
+                    row_buf[*slot] = val.clone();
+                    if eval_row(pred, &row_buf, &[], env)? == Value::Bool(true) {
+                        matched = matched.saturating_add(*cnt as u64);
+                    }
+                }
+                row_buf[*slot] = Value::Null;
+                out.push(Value::Int64(i64::try_from(matched).unwrap_or(i64::MAX)));
+            }
+            BitmapCondAgg::SumCond {
+                slot,
+                pred,
+                else_zero,
+                ..
+            } => {
+                let hist = &fc.columns[col_idx.expect("resolved bitmap column")];
+                let mut matched = 0u64;
+                for (val, cnt) in hist {
+                    if *cnt == 0 {
+                        continue;
+                    }
+                    row_buf[*slot] = val.clone();
+                    if eval_row(pred, &row_buf, &[], env)? == Value::Bool(true) {
+                        matched = matched.saturating_add(*cnt as u64);
+                    }
+                }
+                row_buf[*slot] = Value::Null;
+                if matched == 0 && !*else_zero {
+                    out.push(Value::Null);
+                } else {
+                    out.push(Value::Int64(i64::try_from(matched).unwrap_or(i64::MAX)));
+                }
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Resolved banded-bitmap range plan for `COUNT(*)`.
@@ -2534,10 +3005,10 @@ fn plan_banded_bitmap_count(
     let mut other_conds = Vec::new();
     let mut other_answered = 0usize;
     if let Some(b) = scalar {
-        for (slot, cond) in b.slots.into_iter().zip(b.scan.conds) {
+        for ((slot, cond), ans) in b.slots.into_iter().zip(b.scan.conds).zip(b.cond_answered) {
             if slot != band_slot {
                 other_conds.push(cond);
-                other_answered += 1;
+                other_answered += ans;
             }
         }
     }
@@ -2634,19 +3105,21 @@ pub(crate) fn banded_bitmap_explain(
     }
 }
 
-/// Executes `COUNT(*)` over a `BANDS(...)` bitmap index: interior bands are counted from bitmaps
-/// with zero row fetches, and at most 2 edge bands are fetched and filtered on the single column.
-pub(crate) fn banded_bitmap_count(
+/// Resolves exact matching `Candidates` over a `BANDS(...)` bitmap index: interior bands are
+/// unioned from bitmaps with zero row fetches, and at most 2 edge bands are fetched and filtered
+/// on the single banded column (with a vectorized `Int64` fast path).
+pub(crate) fn banded_bitmap_rows(
     facts: &Facts,
     t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
     extra_base: Option<&Candidates>,
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Option<u64>> {
-    let indexes = storage.indexes_of(t.def.id);
-    let plan = match plan_banded_bitmap_count(facts, t, &indexes, env, storage)? {
+) -> Result<Option<std::result::Result<Candidates, ()>>> {
+    let plan = match plan_banded_bitmap_count(facts, t, indexes, env, storage)? {
         None => return Ok(None),
-        Some(Err(n)) => return Ok(Some(n)),
+        Some(Err(0)) => return Ok(Some(Err(()))),
+        Some(Err(_)) => return Ok(None),
         Some(Ok(p)) => p,
     };
     let mut base: Option<Candidates> = extra_base.cloned();
@@ -2654,8 +3127,8 @@ pub(crate) fn banded_bitmap_count(
         let rows = storage
             .table_rows_estimate(t.def.id)
             .unwrap_or(ASSUMED_ROWS);
-        match json_read(facts, t, &indexes, rows, None, env, storage)? {
-            Some(Err(_)) => return Ok(Some(0)),
+        match json_read(facts, t, indexes, rows, None, env, storage)? {
+            Some(Err(_)) => return Ok(Some(Err(()))),
             Some(Ok(j)) if j.answered == facts.json.len() => {
                 base = Some(match base {
                     Some(prev) => prev.and(&j.set),
@@ -2681,10 +3154,10 @@ pub(crate) fn banded_bitmap_count(
     if let Some(ref b) = base
         && b.is_empty()
     {
-        return Ok(Some(0));
+        return Ok(Some(Err(())));
     }
 
-    let mut total = 0u64;
+    let mut out: Option<Candidates> = None;
     if !plan.interior_bands.is_empty() {
         let scan = BitmapScan {
             table: t.def.id,
@@ -2700,7 +3173,9 @@ pub(crate) fn banded_bitmap_count(
         if let Some(ref b) = base {
             rows = rows.and(b);
         }
-        total = total.saturating_add(rows.len());
+        if !rows.is_empty() {
+            out = Some(rows);
+        }
     }
 
     if !plan.edge_bands.is_empty() {
@@ -2722,22 +3197,63 @@ pub(crate) fn banded_bitmap_count(
         }
         const CHUNK: usize = 4096;
         let mut ids = Vec::with_capacity(CHUNK);
+        let i64_bounds: Option<Option<(i64, i64)>> = {
+            let lo = match &plan.lower {
+                Bound::Unbounded => Some(Some(i64::MIN)),
+                Bound::Included(Value::Int64(x)) => Some(Some(*x)),
+                Bound::Excluded(Value::Int64(x)) => Some(x.checked_add(1)),
+                _ => None,
+            };
+            let hi = match &plan.upper {
+                Bound::Unbounded => Some(Some(i64::MAX)),
+                Bound::Included(Value::Int64(x)) => Some(Some(*x)),
+                Bound::Excluded(Value::Int64(x)) => Some(x.checked_sub(1)),
+                _ => None,
+            };
+            match (lo, hi) {
+                (Some(Some(l)), Some(Some(h))) if l <= h => Some(Some((l, h))),
+                (Some(_), Some(_)) => Some(None),
+                _ => None,
+            }
+        };
         let range = ValueRange {
             column: plan.col,
             lower: plan.lower,
             upper: plan.upper,
         };
-        let flush = |ids: &mut Vec<RowId>, total: &mut u64| -> Result<()> {
+        let mut matched_seqs: Vec<u64> = Vec::new();
+        let flush = |ids: &mut Vec<RowId>, matched_seqs: &mut Vec<u64>| -> Result<()> {
             if ids.is_empty() {
                 return Ok(());
             }
             let batch = storage.rows_by_id(t.def.id, ids, &[plan.col])?;
             ids.clear();
             if let Some(c) = batch.columns.first() {
-                for i in 0..batch.row_ids.len() {
-                    let v = c.get(i);
-                    if v != Value::Null && range.matches(&v) {
-                        *total = total.saturating_add(1);
+                match (c.data(), i64_bounds) {
+                    (rizzdb_core::ColumnVec::Int64(vals), Some(Some((lo, hi)))) => {
+                        let valid = c.validity();
+                        if valid.iter().all(|&v| v) {
+                            for (i, &v) in vals.iter().enumerate() {
+                                if v >= lo && v <= hi {
+                                    matched_seqs.push(batch.row_ids[i].sequence);
+                                }
+                            }
+                        } else {
+                            for (i, &v) in vals.iter().enumerate() {
+                                if valid[i] && v >= lo && v <= hi {
+                                    matched_seqs.push(batch.row_ids[i].sequence);
+                                }
+                            }
+                        }
+                    }
+                    (rizzdb_core::ColumnVec::Int64(_), Some(None)) => {}
+                    _ => {
+                        for i in 0..batch.row_ids.len() {
+                            let v = c.get(i);
+                            if v != Value::Null && range.matches(&v) {
+                                matched_seqs.push(batch.row_ids[i].sequence);
+                            }
+                        }
                     }
                 }
             }
@@ -2747,13 +3263,40 @@ pub(crate) fn banded_bitmap_count(
             env.rc.check_cancel()?;
             ids.push(RowId::new(seq));
             if ids.len() >= CHUNK {
-                flush(&mut ids, &mut total)?;
+                flush(&mut ids, &mut matched_seqs)?;
             }
         }
-        flush(&mut ids, &mut total)?;
+        flush(&mut ids, &mut matched_seqs)?;
+        if !matched_seqs.is_empty() {
+            let edge_cands = Candidates::from_sorted(matched_seqs);
+            out = Some(match out {
+                Some(prev) => prev.or(&edge_cands),
+                None => edge_cands,
+            });
+        }
     }
 
-    Ok(Some(total))
+    Ok(Some(match out {
+        Some(c) if !c.is_empty() => Ok(c),
+        _ => Err(()),
+    }))
+}
+
+/// Executes `COUNT(*)` over a `BANDS(...)` bitmap index: interior bands are counted from bitmaps
+/// with zero row fetches, and at most 2 edge bands are fetched and filtered on the single column.
+pub(crate) fn banded_bitmap_count(
+    facts: &Facts,
+    t: &Target<'_>,
+    extra_base: Option<&Candidates>,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<u64>> {
+    let indexes = storage.indexes_of(t.def.id);
+    match banded_bitmap_rows(facts, t, &indexes, extra_base, env, storage)? {
+        None => Ok(None),
+        Some(Err(())) => Ok(Some(0)),
+        Some(Ok(c)) => Ok(Some(c.len())),
+    }
 }
 
 /// The equality prefix of `cols[..slot]` and the bounds of `cols[slot]` that answer every

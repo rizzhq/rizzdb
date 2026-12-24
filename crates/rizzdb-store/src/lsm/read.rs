@@ -178,6 +178,14 @@ fn in_upper_bound(upper: &Bound<Key>, key: &[u8]) -> bool {
     }
 }
 
+fn in_lower_bound(lower: &Bound<Key>, key: &[u8]) -> bool {
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => key >= l.as_bytes(),
+        Bound::Excluded(l) => key > l.as_bytes(),
+    }
+}
+
 impl LsmAuthority {
     /// Keys walked per root load in `scan_key_range` (tests lower it).
     pub fn with_batch(mut self, batch: usize) -> Self {
@@ -930,21 +938,25 @@ impl TableReader for LsmAuthority {
                     None => bound_key(range.upper.as_ref()),
                 };
                 let mut cursor = RevMergeCursor::new(&root.log_mems(tree), levels, lower, upper)?;
+                let mut key_buf = Vec::new();
+                let mut last_key_buf = Vec::new();
                 let mut walked = 0;
-                while let Some(kv) = cursor.prev_key(ts)? {
-                    let key = Key::from_bytes(&kv.key);
-                    if !range.contains(&key) {
+                while let Some(version) = cursor.prev_key_into(ts, &mut key_buf)? {
+                    if !in_lower_bound(&range.lower, &key_buf) {
                         break; // below the lower bound (the walk starts inside the range)
                     }
                     walked += 1;
-                    if let Some(RunValue::Owner(seq)) = kv.visible() {
-                        chunk.entries.push((key.clone(), row_id(*seq)));
+                    if let Some((_, Some(RunValue::Owner(seq)))) = version {
+                        chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
                     }
-                    chunk.last = Some(key);
+                    std::mem::swap(&mut last_key_buf, &mut key_buf);
                     if walked == limit {
                         chunk.more = true;
                         break;
                     }
+                }
+                if walked > 0 {
+                    chunk.last = Some(Key::from_bytes(&last_key_buf));
                 }
             }
         }

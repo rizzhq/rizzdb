@@ -532,11 +532,22 @@ impl<'e> Txn<'e> {
                 }
             }
 
+            let has_non_patch_old = ops
+                .iter()
+                .any(|(_, op)| matches!(op, WriteOp::Update(..) | WriteOp::Delete(..)));
+            let col_touched_by_patch = |col: rizzdb_core::ColumnId| {
+                ops.iter().any(|(_, op)| match op {
+                    WriteOp::Patch(_, changed, ..) => changed.contains(&col),
+                    _ => false,
+                })
+            };
             let mut proj_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
             let mut all_derived_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
             for live in &bm_ixs {
                 for p in live.def.bitmap_positions() {
-                    proj_cols.push(p.column);
+                    if has_non_patch_old || col_touched_by_patch(p.column) {
+                        proj_cols.push(p.column);
+                    }
                     all_derived_cols.push(p.column);
                 }
             }
@@ -544,18 +555,19 @@ impl<'e> Txn<'e> {
                 all_derived_cols.extend(ix.spec.iter().copied());
             }
             for ix in &fallback_fts {
-                proj_cols.extend(ix.spec.iter().copied());
+                if has_non_patch_old || ix.spec.iter().any(|&c| col_touched_by_patch(c)) {
+                    proj_cols.extend(ix.spec.iter().copied());
+                }
                 all_derived_cols.extend(ix.spec.iter().copied());
             }
             for ix in &jbm_ixs {
                 all_derived_cols.push(ix.spec);
-            }
-            let has_jbm_update = !jbm_ixs.is_empty()
-                && ops
-                    .iter()
-                    .any(|(_, op)| matches!(op, WriteOp::Update(..) | WriteOp::Patch(..)));
-            if has_jbm_update {
-                for ix in &jbm_ixs {
+                let need_jbm_old = ops.iter().any(|(_, op)| match op {
+                    WriteOp::Update(..) => true,
+                    WriteOp::Patch(_, changed, ..) => changed.contains(&ix.spec),
+                    _ => false,
+                });
+                if need_jbm_old {
                     proj_cols.push(ix.spec);
                 }
             }
@@ -617,17 +629,53 @@ impl<'e> Txn<'e> {
                 }
             }
 
+            // Collect columns of derived indexes touched by a Patch so multi-column indexes
+            // (e.g. FTS (title, body)) still resolve sibling columns when one column changes,
+            // while completely untouched indexes (e.g. JSON_BITMAP on specs) resolve zero blobs.
+            let patch_derived_cols = |changed: &[rizzdb_core::ColumnId]| {
+                let mut cols = Vec::new();
+                for live in &bm_ixs {
+                    let positions = live.def.bitmap_positions();
+                    if positions.iter().any(|p| changed.contains(&p.column)) {
+                        cols.extend(positions.iter().map(|p| p.column));
+                    }
+                }
+                for (ix, _) in &ready_fts {
+                    if ix.spec.iter().any(|c| changed.contains(c)) {
+                        cols.extend(ix.spec.iter().copied());
+                    }
+                }
+                for ix in &fallback_fts {
+                    if ix.spec.iter().any(|c| changed.contains(c)) {
+                        cols.extend(ix.spec.iter().copied());
+                    }
+                }
+                for ix in &jbm_ixs {
+                    if changed.contains(&ix.spec) {
+                        cols.push(ix.spec);
+                    }
+                }
+                cols.sort();
+                cols.dedup();
+                cols
+            };
+
             // Resolve any out-of-row blobs on derived-indexed columns in `ops` (zero-copy when
-            // no indexed slot is externalized).
-            let any_indexed_blob = ops.iter().any(|(_, op)| {
-                let row = match op {
-                    WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
-                    WriteOp::Delete(..) | WriteOp::Cancelled => return false,
-                };
-                row.has_blobs()
-                    && all_derived_cols
-                        .iter()
-                        .any(|c| row.blob_at(c.index()).is_some())
+            // no indexed slot is externalized; patches only resolve touched derived indexes).
+            let any_indexed_blob = ops.iter().any(|(_, op)| match op {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) => {
+                    r.has_blobs()
+                        && all_derived_cols
+                            .iter()
+                            .any(|c| r.blob_at(c.index()).is_some())
+                }
+                WriteOp::Patch(r, changed, ..) => {
+                    r.has_blobs()
+                        && patch_derived_cols(changed)
+                            .iter()
+                            .any(|c| r.blob_at(c.index()).is_some())
+                }
+                WriteOp::Delete(..) | WriteOp::Cancelled => false,
             });
             let resolved_owned: Vec<(RowId, WriteOp)> = if any_indexed_blob {
                 let mut v = Vec::with_capacity(ops.len());
@@ -642,13 +690,16 @@ impl<'e> Txn<'e> {
                                 .into_owned(),
                             *len,
                         ),
-                        WriteOp::Patch(r, changed, len, base) => WriteOp::Patch(
-                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
-                                .into_owned(),
-                            changed.clone(),
-                            *len,
-                            *base,
-                        ),
+                        WriteOp::Patch(r, changed, len, base) => {
+                            let touched = patch_derived_cols(changed);
+                            WriteOp::Patch(
+                                crate::blobs::resolve_row_slots(r, &touched, blob_reader)?
+                                    .into_owned(),
+                                changed.clone(),
+                                *len,
+                                *base,
+                            )
+                        }
                         other => other.clone(),
                     };
                     v.push((rid, resolved));

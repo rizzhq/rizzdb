@@ -143,7 +143,7 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
-    ) -> Result<Batch> {
+    ) -> Result<Option<Batch>> {
         self.txn
             .ordered_filter_limit(t, index, range, cut, predicate_columns, columns, predicate)
     }
