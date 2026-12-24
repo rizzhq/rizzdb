@@ -780,11 +780,14 @@ impl QueryMemoryPool {
     }
 
     /// Remaining bytes available before hitting either `self.limit` or the attached
-    /// `MemoryManager`'s fixed `MemoryClass::Query` share.
+    /// `MemoryManager`'s `MemoryClass::Query` share / global `total_budget`.
     fn remaining_bytes(&self) -> usize {
         let pool_rem = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
         match &self.manager {
-            Some(mgr) if mgr.share(rizzdb_core::MemoryClass::Query) != u64::MAX => {
+            Some(mgr)
+                if mgr.share(rizzdb_core::MemoryClass::Query) != u64::MAX
+                    || mgr.total_budget() != u64::MAX =>
+            {
                 let mgr_rem = usize::try_from(mgr.remaining(rizzdb_core::MemoryClass::Query))
                     .unwrap_or(usize::MAX);
                 pool_rem.min(mgr_rem)

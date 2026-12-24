@@ -206,19 +206,130 @@ fn sort_spills_multi_pass_matches_in_memory_and_cleans_up_files() {
     insert_chunked(&engine, "items", &vals);
 
     let pool = QueryMemoryPool::new(256 * 1024);
-    for sql in [
-        "SELECT id, grp, score, pad FROM items ORDER BY grp ASC NULLS FIRST, score DESC NULLS LAST, id ASC",
-        "SELECT id, grp, pad FROM items ORDER BY score DESC NULLS FIRST, id DESC LIMIT 25 OFFSET 10",
+    for (sql, expect_spill) in [
+        (
+            "SELECT id, grp, score, pad FROM items ORDER BY grp ASC NULLS FIRST, score DESC NULLS LAST, id ASC",
+            true,
+        ),
+        (
+            "SELECT id, grp, pad FROM items ORDER BY score DESC NULLS FIRST, id DESC LIMIT 25 OFFSET 10",
+            false,
+        ),
+        (
+            "SELECT id, grp, pad FROM items ORDER BY score DESC NULLS FIRST, id DESC LIMIT 2000 OFFSET 2000",
+            true,
+        ),
     ] {
         let expected = query_rows(&engine, sql);
         let (got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
         assert_eq!(got, expected, "mismatch on {sql}");
-        assert!(
-            spill_bytes > 0 && spill_files > 0,
-            "expected sort to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+        if expect_spill {
+            assert!(
+                spill_bytes > 0 && spill_files > 0,
+                "expected sort to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+            );
+        } else {
+            assert_eq!(
+                (spill_bytes, spill_files),
+                (0, 0),
+                "expected bounded Top-N sort to stay in memory on {sql}"
+            );
+        }
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn top_n_mixed_direction_prefix_stop_and_shared_memory_manager_spill() {
+    use rizzdb_core::{MemoryClass, MemoryManager};
+
+    let vfs = Arc::new(SimVfs::new(4988));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE catalog (id BIGINT PRIMARY KEY, price BIGINT NOT NULL, score BIGINT, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_catalog_price ON catalog USING ORDERED (price, id)",
+    )
+    .unwrap();
+
+    let pad = "x".repeat(80);
+    let mut vals = Vec::with_capacity(4000);
+    for i in 1..=4000_i64 {
+        let price = ((i * 73) % 40) * 100; // heavy ties on boundary price
+        let score = if i % 17 == 0 {
+            "NULL".to_owned()
+        } else {
+            ((i * 29) % 50).to_string()
+        };
+        vals.push(format!("({i}, {price}, {score}, 'item-{i:05}-{pad}')"));
+    }
+    insert_chunked(&engine, "catalog", &vals);
+
+    // Confirm mixed-direction ORDER BY price DESC, id ASC LIMIT 24 uses the ordered index prefix.
+    let explain = execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price, label FROM catalog ORDER BY price DESC, id ASC LIMIT 24",
+    )
+    .unwrap();
+    let plan = match explain {
+        rizzdb_query::SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan.contains("OrderedIndex idx_catalog_price"),
+        "expected mixed-direction LIMIT query to use ordered index prefix stop, got:\n{plan}"
+    );
+
+    // Simulate a shared MemoryManager where resident secondary indexes consume most of
+    // `total_budget`, leaving only ~384 KiB of headroom while Query's own share is larger.
+    let total_budget = 2 * 1024 * 1024;
+    let mgr = MemoryManager::new(total_budget);
+    let held_indexes = 1664 * 1024;
+    mgr.add_bytes(MemoryClass::Cache, held_indexes);
+    assert_eq!(
+        mgr.remaining(MemoryClass::Query),
+        (total_budget - held_indexes).min(mgr.share(MemoryClass::Query))
+    );
+
+    let pool = QueryMemoryPool::with_manager(total_budget as usize, Arc::clone(&mgr));
+
+    // 1. Mixed-direction indexed Top-N, unindexed Top-N, OFFSET, LIMIT 0/1, and NULL ordering all
+    //    complete with zero spill bytes and match exact full results.
+    for sql in [
+        "SELECT id, price, label FROM catalog ORDER BY price DESC, id ASC LIMIT 24",
+        "SELECT id, price, label FROM catalog ORDER BY price DESC, id ASC LIMIT 24 OFFSET 50",
+        "SELECT id, price, label FROM catalog ORDER BY price DESC, id ASC LIMIT 0",
+        "SELECT id, price, label FROM catalog ORDER BY price DESC, id ASC LIMIT 1",
+        "SELECT id, score, label FROM catalog ORDER BY score DESC NULLS FIRST, id ASC LIMIT 24",
+        "SELECT id, score, label FROM catalog ORDER BY score DESC NULLS LAST, id ASC LIMIT 24",
+    ] {
+        let expected = query_rows(&engine, sql);
+        let (got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        assert_eq!(got, expected, "mismatch on {sql}");
+        assert_eq!(
+            (spill_bytes, spill_files),
+            (0, 0),
+            "expected Top-N query to stay within heap without spilling: {sql}"
         );
         assert_no_query_spill_files(&vfs, sql);
     }
+
+    // 2. Unbounded ORDER BY under the same tight shared MemoryManager spills cleanly to disk
+    //    instead of failing with `53200: memory budget exceeded`.
+    let unbounded = "SELECT id, score, label FROM catalog ORDER BY score DESC NULLS LAST, id ASC";
+    let expected = query_rows(&engine, unbounded);
+    let (got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, unbounded);
+    assert_eq!(got, expected, "mismatch on unbounded spilled sort");
+    assert!(
+        spill_bytes > 0 && spill_files > 0,
+        "expected unbounded sort under shared MemoryManager pressure to spill: bytes={spill_bytes}, files={spill_files}"
+    );
+    assert_no_query_spill_files(&vfs, unbounded);
+    mgr.sub_bytes(MemoryClass::Cache, held_indexes);
 }
 
 #[test]

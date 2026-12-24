@@ -858,11 +858,11 @@ fn key_order(
         // A bound on the column leaves its NULLs out, wherever the sort places them.
         let exact = matches!(o, Order::Asc | Order::Desc) || (bounded && next == m);
         if !exact && col.nullable {
-            return None;
+            break;
         }
         let r = o.is_desc() != col.desc;
         if *reverse.get_or_insert(r) != r {
-            return None;
+            break;
         }
         next += 1;
     }
