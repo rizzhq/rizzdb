@@ -17,7 +17,7 @@ run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})
 # in GitHub Actions.
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: [CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:
