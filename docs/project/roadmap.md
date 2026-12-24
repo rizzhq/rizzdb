@@ -12,13 +12,7 @@ scripts/records.py issue next                       # what to work on next
 
 ## Now
 
-- **[MS-0046 — Demo-driven engine performance: real workloads to synthetic benchmarks](../records/milestones/0046-demo-driven-engine-performance-real-workloads-to.md)** (`active`):
-  Profile real slow queries from the 1M+ e-shop workload over `pgwire` (`EXPLAIN ANALYZE` +
-  PostgreSQL 19 / DuckDB baselines), distill bottlenecks into a deterministic synthetic benchmark
-  suite in `rizzdb-bench`, and ship general-purpose engine optimizations across Top-N heap sort &
-  spill headroom (`IS-8kbr`), unified bitmap/JSON-bitmap SQL pushdown (`IS-b3s7`), unified FTS
-  candidate intersection (`IS-6tyv`), HTAP join+aggregate pushdown (`IS-t3px`), and single-pass
-  parallel bulk-load/index build toward 10M products (`IS-xsxs`).
+No active milestone — pick the next milestone from **Next** below (`scripts/records.py milestone activate MS-NNNN`).
 
 ## Next
 

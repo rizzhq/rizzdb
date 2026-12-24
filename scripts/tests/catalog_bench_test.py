@@ -57,7 +57,12 @@ class CatalogBenchTests(unittest.TestCase):
             "dataset": {"rows": 1000, "line_records": 125},
             "engines": {
                 "rizzdb-column": {
-                    "load": {"load_s": 0.1, "total_s": 0.3, "peak_rss_kb": 10240},
+                    "load": {
+                        "load_s": 0.1,
+                        "total_s": 0.3,
+                        "peak_rss_kb": 10240,
+                        "per_index_s": [["CREATE INDEX idx_fts ON entries USING FULLTEXT", 0.18]],
+                    },
                     "disk_bytes": 1048576,
                     "queries": {
                         "q1": {"p50_ms": 1.2, "digest": "abcdef0123456789"},
@@ -75,6 +80,8 @@ class CatalogBenchTests(unittest.TestCase):
         md = catalog_bench.format_markdown_report(report)
         self.assertIn("OK (abcdef01)", md)
         self.assertIn("`q1`", md)
+        self.assertIn("## Index Build Breakdown (s)", md)
+        self.assertIn("CREATE INDEX idx_fts ON entries USING FULLTEXT", md)
 
 
 if __name__ == "__main__":

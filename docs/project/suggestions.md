@@ -29,5 +29,3 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](../record
 
 ## Open
 
-- 2026-12-24 (IS-t8rd): check-closeout.py --pre-push does not run check_closeout_test.py, so adding a new integration test target (pgwire_decoupled) broke scripts.yml without failing --pre-push locally.
-- 2026-12-24 (IS-xsxs): rizzdb-sqlbench load only records an aggregate 'after' phase duration in JSON instead of per-DDL-statement timings (unlike catalog_bench.py's postgres runner), forcing manual local probes to see per-index build times on GCE runs; recording per-statement 'after_statements_s' in sqlbench load JSON would surface per-index breakdowns automatically.

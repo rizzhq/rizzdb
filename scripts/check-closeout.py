@@ -415,6 +415,7 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
     return [
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
+        ("check-closeout tests", [sys.executable, "scripts/tests/check_closeout_test.py"], {}),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], xtask_env),
         ("xtask count-lines", ["cargo", "xtask", "count-lines"], {}),
         ("xtask health --check-coverage", ["cargo", "xtask", "health", "--check-coverage"], {}),

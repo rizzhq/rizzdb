@@ -464,6 +464,11 @@ def run_rizzdb_column(
     ]
     load_res = subprocess.run(load_cmd, check=True, capture_output=True, text=True)
     load_json = json.loads(load_res.stdout.strip().splitlines()[-1])
+    if "after_statements_s" in load_json and "per_index_s" not in load_json:
+        load_json["per_index_s"] = [
+            [str(label)[:48], round(float(secs), 3)]
+            for label, secs in load_json["after_statements_s"]
+        ]
 
     plan = json.loads((suite_dir / "read.json").read_text(encoding="utf-8"))
     plan["warmups"] = warmups
@@ -1007,6 +1012,21 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         else:
             parity = "MISMATCH: " + ", ".join(f"{k}={v[:6]}" for k, v in digests.items())
         lines.append(f"| `{q}` | " + " | ".join(cells) + f" | {parity} |")
+
+    breakdown_rows = [
+        (eng, stmt, secs)
+        for eng, data in engines.items()
+        if "skipped" not in data
+        for stmt, secs in data.get("load", {}).get("per_index_s", [])
+    ]
+    if breakdown_rows:
+        lines.append("")
+        lines.append("## Index Build Breakdown (s)")
+        lines.append("")
+        lines.append("| Engine | Statement | Time (s) |")
+        lines.append("| --- | --- | ---: |")
+        for eng, stmt, secs in breakdown_rows:
+            lines.append(f"| {eng} | `{stmt}` | {float(secs):.3f} |")
 
     lines.append("")
     return "\n".join(lines)

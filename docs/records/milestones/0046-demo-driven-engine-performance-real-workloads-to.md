@@ -1,9 +1,10 @@
 ---
 id: MS-0046
 title: "Demo-driven engine performance: real workloads to synthetic benchmarks"
-status: in-review
+status: done
 created: 2026-12-24
 activated: 2026-12-24
+closed: 2026-12-24
 ---
 
 # MS-0046 — Demo-driven engine performance: real workloads to synthetic benchmarks
