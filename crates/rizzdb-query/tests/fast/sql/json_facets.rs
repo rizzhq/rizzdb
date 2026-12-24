@@ -1171,15 +1171,15 @@ fn sql_json_bitmap_scan_vs_table_columns_scan() {
         ]
     );
 
-    // 2. Wide analytical GROUP BY -> planner stays on TableColumnsScan (shredded subcolumns).
+    // 2. JSON-path COUNT(*) GROUP BY -> planner pushes down to JsonBitmapFacetAggregate.
     let (agg_rs, agg_stats) = rizzdb_query::execute_sql_query_with_stats(
         &ro,
         "SELECT specs->>'processor', COUNT(*) FROM gear GROUP BY specs->>'processor' ORDER BY 1 ASC",
     )
     .unwrap();
     assert!(
-        agg_stats.plan.contains("TableColumnsScan gear"),
-        "expected TableColumnsScan, got: {}",
+        agg_stats.plan.contains("JsonBitmapFacetAggregate gear"),
+        "expected JsonBitmapFacetAggregate, got: {}",
         agg_stats.plan
     );
     let total: i64 = agg_rs
@@ -1191,6 +1191,19 @@ fn sql_json_bitmap_scan_vs_table_columns_scan() {
         })
         .sum();
     assert_eq!(total, 300);
+
+    // 3. Wide analytical GROUP BY with SUM(id) -> planner stays on TableColumnsScan (shredded).
+    let (sum_rs, sum_stats) = rizzdb_query::execute_sql_query_with_stats(
+        &ro,
+        "SELECT specs->>'processor', SUM(id) FROM gear GROUP BY specs->>'processor' ORDER BY 1 ASC",
+    )
+    .unwrap();
+    assert!(
+        sum_stats.plan.contains("TableColumnsScan gear"),
+        "expected TableColumnsScan, got: {}",
+        sum_stats.plan
+    );
+    assert_eq!(sum_rs.to_rows().len(), agg_rs.to_rows().len());
 }
 
 #[test]
@@ -2205,4 +2218,274 @@ fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
         query_rows(&engine, "SELECT qty FROM order_items WHERE id = 1"),
         vec![vec![Value::Int64(3)]]
     );
+}
+
+#[test]
+fn unified_bitmap_and_json_bitmap_aggregate_and_count_parity() {
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(4670 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        for tbl in ["items", "items_plain"] {
+            execute_sql(
+                &e,
+                &format!(
+                    "CREATE TABLE {tbl} (
+                        id BIGINT PRIMARY KEY,
+                        grp BIGINT NOT NULL,
+                        stock BIGINT NOT NULL,
+                        amount BIGINT,
+                        active BOOLEAN NOT NULL,
+                        attrs JSON
+                    ) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+        }
+        // Only `items` gets bitmap, banded bitmap, JSON bitmap, and ordered indexes.
+        execute_sql(&e, "CREATE INDEX idx_items_grp ON items USING BITMAP (grp)").unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_items_active ON items USING BITMAP (active)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_items_stock ON items USING BITMAP (stock BANDS (1, 10, 20, 50, 100))",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_items_amount ON items USING ORDERED (amount, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_items_attrs ON items USING BITMAP (attrs)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&e, "items");
+
+        let mut rows_sql = Vec::new();
+        for i in 1_i64..=320 {
+            let grp = (i % 5) + 1;
+            let stock = (i * 7) % 120;
+            let amount = if i % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}", (i * 131) % 10_000)
+            };
+            let active = if i % 3 == 0 { "false" } else { "true" };
+            let attrs = match i % 10 {
+                0 => "NULL".to_owned(),
+                1 => r#"JSON '{"cpu":"M3","ram":16,"touch":true,"score":1.5}'"#.to_owned(),
+                2 => r#"JSON '{"cpu":"M3","ram":32,"touch":false,"score":2.0}'"#.to_owned(),
+                3 => r#"JSON '{"cpu":"i7","ram":16,"touch":true,"tags":[1,2]}'"#.to_owned(),
+                4 => r#"JSON '{"cpu":"i7","ram":"32","touch":"yes"}'"#.to_owned(),
+                5 => r#"JSON '{"cpu":null,"ram":64,"touch":false}'"#.to_owned(),
+                6 => r#"JSON '{"ram":16}'"#.to_owned(),
+                7 => r#"JSON '{"cpu":["arr"],"ram":8,"touch":true}'"#.to_owned(),
+                8 => r#"JSON '{"cpu":{"nested":1},"ram":16,"touch":false}'"#.to_owned(),
+                _ => r#"JSON '{"cpu":"Ryzen","ram":32,"touch":true,"score":3.25}'"#.to_owned(),
+            };
+            rows_sql.push(format!(
+                "({i}, {grp}, {stock}, {amount}, {active}, {attrs})"
+            ));
+        }
+        let values = rows_sql.join(",");
+        for tbl in ["items", "items_plain"] {
+            execute_sql(&e, &format!("INSERT INTO {tbl} VALUES {values}")).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+
+        let queries: &[(&str, Option<&str>)] = &[
+            ("SELECT COUNT(*) FROM {t}", Some("BitmapLiveCount")),
+            ("SELECT COUNT(*) FROM {t} WHERE grp = 1", Some("BitmapScan")),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE grp = 1 AND active = true",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock <= 20",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock < 20",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock >= 10 AND stock <= 50 AND grp = 2",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock < 1",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock > 500",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE stock > 50 AND stock < 10",
+                Some("Empty"),
+            ),
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE grp = 1",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE grp = 1 AND active = true",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE grp = 999",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT MIN(amount), MAX(amount) FROM {t} WHERE grp = 1 AND attrs->>'cpu' = 'M3'",
+                Some("IndexExtremes"),
+            ),
+            (
+                "SELECT grp, COUNT(*) FROM {t} GROUP BY grp ORDER BY grp ASC NULLS LAST",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT grp, COUNT(*) FROM {t} WHERE active = true GROUP BY grp ORDER BY grp ASC NULLS LAST",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT active, COUNT(*) FROM {t} WHERE grp = 1 GROUP BY active ORDER BY active ASC",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE grp = 1 GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            (
+                "SELECT JSON_INT(attrs, 'ram'), COUNT(*) FROM {t} WHERE grp = 2 GROUP BY JSON_INT(attrs, 'ram') ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            (
+                "SELECT JSON_BOOL(attrs, 'touch'), COUNT(*) FROM {t} WHERE active = true GROUP BY JSON_BOOL(attrs, 'touch') ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            (
+                "SELECT attrs->>'cpu', COUNT(*) FROM {t} WHERE grp = 1 AND JSON_BOOL(attrs, 'touch') = true GROUP BY attrs->>'cpu' ORDER BY 1 ASC NULLS LAST",
+                Some("JsonBitmapFacetAggregate"),
+            ),
+            // Float path as text falls back cleanly to HashAggregate to avoid formatting drift.
+            (
+                "SELECT attrs->>'score', COUNT(*) FROM {t} GROUP BY attrs->>'score' ORDER BY 1 ASC NULLS LAST",
+                None,
+            ),
+        ];
+
+        // 1. Committed snapshot parity + EXPLAIN verification.
+        let ro = e.begin();
+        for (tpl, expected_plan) in queries {
+            let q_idx = tpl.replace("{t}", "items");
+            let q_plain = tpl.replace("{t}", "items_plain");
+            let (rs_idx, stats_idx) = rizzdb_query::execute_sql_query_with_stats(&ro, &q_idx)
+                .unwrap_or_else(|err| panic!("failed {q_idx}: {err}"));
+            let rs_plain = rizzdb_query::execute_sql_query_with_stats(&ro, &q_plain)
+                .unwrap()
+                .0;
+            assert_eq!(
+                rs_idx.to_rows(),
+                rs_plain.to_rows(),
+                "storage={storage} committed mismatch on: {q_idx}"
+            );
+            if let Some(want) = expected_plan {
+                let plan_text = match execute_sql(&e, &format!("EXPLAIN {q_idx}")).unwrap() {
+                    SqlResult::Explain(p) => p,
+                    other => panic!("expected Explain for `{q_idx}`, got {other:?}"),
+                };
+                assert!(
+                    plan_text.contains(want) || stats_idx.plan.contains(want),
+                    "storage={storage} expected {want} in EXPLAIN for `{q_idx}`, got:\n{plan_text}\nstats.plan={}",
+                    stats_idx.plan
+                );
+            }
+        }
+
+        // 2. Uncommitted own-write overlay parity (INSERT, UPDATE, DELETE inside one txn) AND
+        //    older MVCC snapshot isolation (`ro` still sees pre-commit values after `rw` commits).
+        let mut rw = e.begin();
+        for tbl in ["items", "items_plain"] {
+            execute_sql_in_txn(
+                &mut rw,
+                &format!(
+                    "INSERT INTO {tbl} VALUES
+                        (901, 1, 5, 1, true, JSON '{{\"cpu\":\"M4\",\"ram\":128,\"touch\":true}}'),
+                        (902, 2, 20, 99999, false, JSON '{{\"cpu\":\"M3\",\"ram\":16,\"touch\":false}}')"
+                ),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!(
+                    "UPDATE {tbl} SET grp = 1, amount = 50000, attrs = JSON '{{\"cpu\":\"M4\",\"ram\":64,\"touch\":true}}' WHERE id = 2"
+                ),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("DELETE FROM {tbl} WHERE id IN (1, 11, 17)"),
+            )
+            .unwrap();
+        }
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "items");
+            let q_plain = tpl.replace("{t}", "items_plain");
+            let a = match execute_sql_in_txn(&mut rw, &q_idx).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected query result, got {other:?}"),
+            };
+            let b = match execute_sql_in_txn(&mut rw, &q_plain).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected query result, got {other:?}"),
+            };
+            assert_eq!(
+                a, b,
+                "storage={storage} uncommitted overlay mismatch on: {q_idx}"
+            );
+        }
+        rw.commit().unwrap();
+
+        // Older snapshot `ro` MUST remain isolated from `rw`'s committed mutations.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "items");
+            let q_plain = tpl.replace("{t}", "items_plain");
+            let a = rizzdb_query::execute_sql_query_with_stats(&ro, &q_idx)
+                .unwrap()
+                .0
+                .to_rows();
+            let b = rizzdb_query::execute_sql_query_with_stats(&ro, &q_plain)
+                .unwrap()
+                .0
+                .to_rows();
+            assert_eq!(
+                a, b,
+                "storage={storage} older snapshot mismatch on: {q_idx}"
+            );
+        }
+        drop(ro);
+
+        // Fresh snapshot sees post-commit state identically on indexed and plain tables.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "items");
+            let q_plain = tpl.replace("{t}", "items_plain");
+            assert_eq!(
+                query_rows(&e, &q_idx),
+                query_rows(&e, &q_plain),
+                "storage={storage} post-commit mismatch on: {q_idx}"
+            );
+        }
+    }
 }

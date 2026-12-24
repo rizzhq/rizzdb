@@ -7,8 +7,8 @@ use std::sync::Arc;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{
-    Batch, CatalogVersion, ColumnId, Error, IndexDef, IndexId, KeyRange, Result, RowId, TableDef,
-    TableId, Value, ValueRange,
+    Batch, CatalogVersion, ColumnId, DataType, Error, IndexDef, IndexId, KeyRange, Result, RowId,
+    TableDef, TableId, Value, ValueRange,
 };
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
 use rizzdb_txn::{Candidates, JsonBitmapPred, Txn};
@@ -185,6 +185,24 @@ pub trait Storage {
         reverse: bool,
     ) -> Result<Option<Vec<Value>>>;
 
+    /// The first (`!reverse`) or last (`reverse`) visible tuple of ordered index `i` in `range`
+    /// whose row sequence is in `allowed`. Returns `Ok(None)` if `max_walk` is exceeded or
+    /// unsupported so the caller can fall back to fetching `allowed`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Storage::index_extreme`].
+    fn index_extreme_within(
+        &self,
+        _i: IndexId,
+        _range: &KeyRange,
+        _reverse: bool,
+        _allowed: &Candidates,
+        _max_walk: usize,
+    ) -> Result<Option<Option<Vec<Value>>>> {
+        Ok(None)
+    }
+
     /// How many visible entries of ordered index `i` fall in `range`, without reading rows.
     ///
     /// # Errors
@@ -206,6 +224,48 @@ pub trait Storage {
     ///
     /// The read's error.
     fn bitmap_rows(&self, s: &BitmapScan) -> Result<Option<Candidates>>;
+
+    /// Exact visible row count of `t` without scanning rows when a covered index can answer it;
+    /// `None` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn table_row_count(&self, _t: TableId) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Exact MVCC-visible scalar bitmap facet counts for `r`; `None` when an involved index does
+    /// not cover the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn facet_counts(
+        &self,
+        _r: &rizzdb_txn::FacetRequest,
+    ) -> Result<Option<rizzdb_txn::FacetCounts>> {
+        Ok(None)
+    }
+
+    /// Exact SQL `GROUP BY` counts for JSON path `path` (typed as `target`) over JSON-path bitmap
+    /// index `i`; `None` when the index does not cover the snapshot or cannot guarantee exact SQL
+    /// formatting.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn json_sql_group_counts(
+        &self,
+        _i: IndexId,
+        _base: Option<&Candidates>,
+        _ranges: &[(String, DataType, ValueRange)],
+        _selections: &[(String, Vec<Value>)],
+        _path: &str,
+        _target: DataType,
+    ) -> Result<Option<Vec<(Value, usize)>>> {
+        Ok(None)
+    }
 
     /// The rows (sequences) the full-text `query` matches in index `index`, among `within`.
     ///
@@ -526,6 +586,19 @@ impl Storage for Txn<'_> {
         })
     }
 
+    fn index_extreme_within(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+        allowed: &Candidates,
+        max_walk: usize,
+    ) -> Result<Option<Option<Vec<Value>>>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_extreme_within(self, i, range, reverse, allowed, max_walk)
+        })
+    }
+
     fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
         profile::timed(Phase::OrderedRead, || {
             Txn::index_range_count(self, i, range)
@@ -547,6 +620,40 @@ impl Storage for Txn<'_> {
         };
         profile::timed(Phase::FacetCandidates, || {
             Txn::try_facet_matched_rows(self, &r)
+        })
+    }
+
+    fn table_row_count(&self, t: TableId) -> Result<Option<u64>> {
+        profile::timed(Phase::FacetCandidates, || {
+            Txn::try_table_live_count(self, t)
+        })
+    }
+
+    fn facet_counts(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<Option<rizzdb_txn::FacetCounts>> {
+        profile::timed(
+            Phase::FacetCandidates,
+            || match Txn::try_facet_counts_filtered(self, r) {
+                Ok(fc) => Ok(Some(fc)),
+                Err(rizzdb_core::Error::NotCovered { .. }) => Ok(None),
+                Err(e) => Err(e),
+            },
+        )
+    }
+
+    fn json_sql_group_counts(
+        &self,
+        i: IndexId,
+        base: Option<&Candidates>,
+        ranges: &[(String, DataType, ValueRange)],
+        selections: &[(String, Vec<Value>)],
+        path: &str,
+        target: DataType,
+    ) -> Result<Option<Vec<(Value, usize)>>> {
+        profile::timed(Phase::FacetCandidates, || {
+            Txn::json_bitmap_sql_group_counts(self, i, base, None, ranges, selections, path, target)
         })
     }
 

@@ -1448,8 +1448,8 @@ impl SelectPlan {
     }
 
     /// The read a table plan without outputs is counted from, when it answers the whole
-    /// filter without reading rows: an ordered index's ranges, counted in the index, the rows a
-    /// JSON-path bitmap gives, or nothing; else `None`.
+    /// filter without reading rows: an ordered index's ranges, an exact scalar bitmap scan, the
+    /// rows a JSON-path bitmap gives, or nothing; else `None`.
     fn count_read(
         &self,
         env: &Env<'_>,
@@ -1472,51 +1472,169 @@ impl SelectPlan {
         Ok((exact
             && matches!(
                 read,
-                Read::Index(_, _, rizzdb_txn::IndexKeep::All) | Read::Rows(..) | Read::Nothing
+                Read::Index(_, _, rizzdb_txn::IndexKeep::All)
+                    | Read::Bitmap(..)
+                    | Read::Rows(..)
+                    | Read::Nothing
             ))
         .then_some((t, read)))
     }
 
-    /// The `EXPLAIN` line of the read [`Self::count_read`] gives, if it gives one.
+    /// The `EXPLAIN` line of the read [`Self::count_read`] (or a live-count / banded-bitmap count)
+    /// gives, if any.
     pub(crate) fn count_read_line(
         &self,
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Option<String>> {
-        Ok(self
-            .count_read(env, storage)?
-            .map(|(t, read)| crate::explain::read(&read, &t.def, &storage.indexes_of(t.table))))
+        if let Some((t, read)) = self.count_read(env, storage)? {
+            return Ok(Some(crate::explain::read(
+                &read,
+                &t.def,
+                &storage.indexes_of(t.table),
+            )));
+        }
+        let Source::Table(t) = &self.source else {
+            return Ok(None);
+        };
+        if t.fts.is_some() || t.outputs_read || self.distinct {
+            return Ok(None);
+        }
+        if t.facts.conjuncts == 0 && storage.table_row_count(t.table)?.is_some() {
+            return Ok(Some(format!("BitmapLiveCount {}", t.def.name)));
+        }
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: 0,
+            pk: t.pk.as_ref(),
+            filters: false,
+        };
+        crate::access::banded_bitmap_explain(&t.facts, &target, env, storage)
     }
 
-    /// How many rows a table plan without outputs reads, when [`Self::count_read`] gives the
-    /// read to count; else `None`.
+    /// How many rows a table plan without outputs reads, when an index, live bitmap, or banded
+    /// bitmap answers the count without scanning the full table; else `None`.
     pub(crate) fn count_in_index(
         &self,
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Option<u64>> {
-        let Some((_, read)) = self.count_read(env, storage)? else {
-            return Ok(None);
-        };
-        let (i, ranges) = match read {
-            Read::Index(i, ranges, rizzdb_txn::IndexKeep::All) => (i, ranges),
-            Read::Rows(ids, _) => return Ok(Some(ids.len() as u64)),
-            Read::Nothing => return Ok(Some(0)),
-            _ => return Ok(None),
-        };
-        let mut n = 0u64;
-        for r in &ranges {
-            env.rc.check_cancel()?;
-            if !r.is_empty() {
-                match storage.index_range_count(i, r) {
-                    Ok(c) => n = n.saturating_add(c),
-                    // An index that stopped covering the snapshot: the rows are read instead.
-                    Err(Error::NotCovered { .. }) => return Ok(None),
-                    Err(e) => return Err(e),
+        if let Some((_, read)) = self.count_read(env, storage)? {
+            match read {
+                Read::Index(i, ranges, rizzdb_txn::IndexKeep::All) => {
+                    let mut n = 0u64;
+                    for r in &ranges {
+                        env.rc.check_cancel()?;
+                        if !r.is_empty() {
+                            match storage.index_range_count(i, r) {
+                                Ok(c) => n = n.saturating_add(c),
+                                // An index that stopped covering the snapshot: the rows are read instead.
+                                Err(Error::NotCovered { .. }) => return Ok(None),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    return Ok(Some(n));
                 }
+                Read::Bitmap(scan) => return Ok(storage.bitmap_rows(&scan)?.map(|c| c.len())),
+                Read::Rows(ids, _) => return Ok(Some(ids.len() as u64)),
+                Read::Nothing => return Ok(Some(0)),
+                _ => {}
             }
         }
-        Ok(Some(n))
+        let Source::Table(t) = &self.source else {
+            return Ok(None);
+        };
+        if t.fts.is_some() || t.outputs_read || self.distinct {
+            return Ok(None);
+        }
+        if t.facts.conjuncts == 0
+            && let Some(n) = storage.table_row_count(t.table)?
+        {
+            return Ok(Some(n));
+        }
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: 0,
+            pk: t.pk.as_ref(),
+            filters: false,
+        };
+        crate::access::banded_bitmap_count(&t.facts, &target, None, env, storage)
+    }
+
+    /// Resolves output position `pos` to a single-column scalar or JSON-path bitmap grouping
+    /// target on a single-table source without `DISTINCT`.
+    fn bitmap_group_target(
+        &self,
+        pos: usize,
+    ) -> Option<(&TableSource, crate::access::BitmapGroupTarget)> {
+        let Source::Table(t) = &self.source else {
+            return None;
+        };
+        if t.fts.is_some() || self.distinct {
+            return None;
+        }
+        let TypedExpr::Column(b) = self.outputs.get(pos)? else {
+            return None;
+        };
+        if b.depth != 0 {
+            return None;
+        }
+        if let Some(&col) = t.columns.get(b.slot.0) {
+            return Some((t, crate::access::BitmapGroupTarget::Scalar(col)));
+        }
+        let proj = t.scan.projs.get(b.slot.0.checked_sub(t.columns.len())?)?;
+        Some((
+            t,
+            crate::access::BitmapGroupTarget::Json {
+                column: proj.column,
+                path: proj.path.clone(),
+                target: proj.target_type,
+            },
+        ))
+    }
+
+    /// Returns the `EXPLAIN` operator line for a bitmap-backed `GROUP BY` count, if applicable.
+    pub(crate) fn bitmap_group_explain(
+        &self,
+        pos: usize,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<String>> {
+        let Some((t, group)) = self.bitmap_group_target(pos) else {
+            return Ok(None);
+        };
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: t.columns.len(),
+            pk: t.pk.as_ref(),
+            filters: false,
+        };
+        crate::access::bitmap_group_explain(&t.facts, &target, &group, env, storage)
+    }
+
+    /// Computes exact `(group_value, count)` pairs for `GROUP BY` output `pos` via bitmap /
+    /// JSON-path bitmap indexes; `None` when not eligible or not covered.
+    pub(crate) fn bitmap_group_counts(
+        &self,
+        pos: usize,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<Vec<(Value, usize)>>> {
+        let Some((t, group)) = self.bitmap_group_target(pos) else {
+            return Ok(None);
+        };
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: t.columns.len(),
+            pk: t.pk.as_ref(),
+            filters: false,
+        };
+        crate::access::bitmap_group_counts(&t.facts, &target, &group, None, env, storage)
     }
 
     /// The source's batches of input rows, and whether its read answers the whole filter;

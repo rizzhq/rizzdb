@@ -161,12 +161,54 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         self.txn.index_extreme(i, range, reverse)
     }
 
+    fn index_extreme_within(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+        allowed: &Candidates,
+        max_walk: usize,
+    ) -> Result<Option<Option<Vec<Value>>>> {
+        self.txn
+            .index_extreme_within(i, range, reverse, allowed, max_walk)
+    }
+
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
         self.txn.json_bitmap(i, preds)
     }
 
     fn bitmap_rows(&self, s: &rizzdb_exec::storage::BitmapScan) -> Result<Option<Candidates>> {
         self.txn.bitmap_rows(s)
+    }
+
+    fn table_row_count(&self, t: TableId) -> Result<Option<u64>> {
+        if CatalogView::is_view(t) {
+            return Ok(None);
+        }
+        self.txn.table_row_count(t)
+    }
+
+    fn facet_counts(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<Option<rizzdb_txn::FacetCounts>> {
+        if CatalogView::is_view(r.table) {
+            return Ok(None);
+        }
+        self.txn.facet_counts(r)
+    }
+
+    fn json_sql_group_counts(
+        &self,
+        i: IndexId,
+        base: Option<&Candidates>,
+        ranges: &[(String, rizzdb_core::DataType, rizzdb_core::ValueRange)],
+        selections: &[(String, Vec<Value>)],
+        path: &str,
+        target: rizzdb_core::DataType,
+    ) -> Result<Option<Vec<(Value, usize)>>> {
+        self.txn
+            .json_sql_group_counts(i, base, ranges, selections, path, target)
     }
 
     fn fts_matched(

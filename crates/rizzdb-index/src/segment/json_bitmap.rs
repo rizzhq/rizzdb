@@ -2430,6 +2430,11 @@ impl JsonBitmapSnapshot {
         mask
     }
 
+    /// Whether any segment or in-memory delta has recorded a `Float64` value at `path`.
+    pub fn path_has_float(&self, path: &str) -> bool {
+        (self.path_type_mask(normalize_json_path(path)) & TYPE_FLOAT64) != 0
+    }
+
     /// Exact set of rows whose `path` overflowed (global `overflow_any` unioned with per-path
     /// `JsonSubKey::Overflow`) as of `self.upper`.
     pub fn path_uncertain_at_upper(&self, path: &str) -> Result<Candidates> {

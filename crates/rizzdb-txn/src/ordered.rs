@@ -512,6 +512,73 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// The first (`!reverse`) or last (`reverse`) visible entry tuple of ordered index `i` in
+    /// `range` whose row sequence is in `allowed`, without reading rows.
+    ///
+    /// Returns `Ok(Some(Some(tuple)))` on match, `Ok(Some(None))` when `range` holds no entry in
+    /// `allowed`, and `Ok(None)` if `max_walk` entries were inspected without finding a match so
+    /// the caller can fall back to scanning `allowed`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_extreme`].
+    pub fn index_extreme_within(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        reverse: bool,
+        allowed: &rizzdb_index::pbitmap::Candidates,
+        max_walk: usize,
+    ) -> rizzdb_core::Result<Option<Option<Vec<Value>>>> {
+        if range.is_empty() || allowed.is_empty() {
+            return Ok(Some(None));
+        }
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let mut cur_range = range.clone();
+            let mut chunk = 64usize;
+            let mut walked = 0usize;
+            loop {
+                self.check_cancel()?;
+                let (ix, entries) = if reverse {
+                    self.index_read_rev(i, &cur_range, Some(chunk))?
+                } else {
+                    self.index_read(i, &cur_range, Some(chunk))?
+                };
+                let fetched = entries.len();
+                if fetched == 0 {
+                    return Ok(Some(None));
+                }
+                for (key, id, _) in &entries {
+                    walked += 1;
+                    if allowed.contains(id.sequence) {
+                        let tuple = ix.decode(key).map(|(tuple, _)| tuple).ok_or_else(|| {
+                            rizzdb_core::Error::StorageCorrupted {
+                                file: format!("index {i}"),
+                                offset: 0,
+                                reason: "an undecodable ordered-index entry".to_owned(),
+                            }
+                        })?;
+                        return Ok(Some(Some(tuple)));
+                    }
+                    if walked >= max_walk {
+                        return Ok(None);
+                    }
+                }
+                if fetched < chunk {
+                    return Ok(Some(None));
+                }
+                let last_key = entries[fetched - 1].0.clone();
+                if reverse {
+                    cur_range.upper = std::ops::Bound::Excluded(last_key);
+                } else {
+                    cur_range.lower = std::ops::Bound::Excluded(last_key);
+                }
+                chunk = chunk.saturating_mul(2).min(8192);
+            }
+        })
+    }
+
     /// About how many entries of ordered index `i` lie in `range` (committed runs' metadata,
     /// no I/O; the write set and memtables not counted), for the planner's cost model; `None`
     /// when the index is not readable or its storage cannot tell.

@@ -1069,4 +1069,145 @@ impl crate::Txn<'_> {
             })
         })
     }
+
+    /// Computes exact SQL `GROUP BY` counts for one JSON path extraction (`JSON_TEXT` / `->>`,
+    /// `JSON_INT`, `JSON_BOOL`) over a covered JSON-path bitmap index, preserving exact SQL `NULL`
+    /// groups, MVCC visibility, uncommitted writes, and non-scalar overflow rechecks.
+    ///
+    /// Returns `Ok(None)` when the index does not cover the snapshot or when `target` is
+    /// `DataType::Text` on a path containing `Float64` scalars (whose JSON source spelling can
+    /// differ from `f64::to_string`).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex`, `InvalidQuery`, `SnapshotTooOld`, or storage read errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn json_bitmap_sql_group_counts(
+        &self,
+        index: IndexId,
+        base: Option<&Candidates>,
+        base_not: Option<&Candidates>,
+        ranges: &[(String, DataType, ValueRange)],
+        selections: &[(String, Vec<Value>)],
+        path: &str,
+        target: DataType,
+    ) -> Result<Option<Vec<(Value, usize)>>> {
+        if !matches!(target, DataType::Text | DataType::Int64 | DataType::Bool) {
+            return Ok(None);
+        }
+        let (table, col, staged_dropped) = self.resolve_json_bitmap_meta(index)?;
+        let read_ts = self.snapshot.read_ts;
+        self.guarded(Some(table), || {
+            let snap = match self.load_covered_json_bitmap_snapshot(index, table, staged_dropped) {
+                Ok(s) => s,
+                Err(Error::NotCovered { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // Avoid float text-formatting drift (`1.0` vs `1`) when grouping as text.
+            if target == DataType::Text && snap.path_has_float(path) {
+                return Ok(None);
+            }
+            let (own_bm, own_map) = self.own_json_writes(table, col)?;
+            let dirty = snap.dirty_after(read_ts);
+
+            let mut uncertain = Candidates::new();
+            let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
+            for (p, ty, range) in ranges {
+                let (h, u) = snap.match_range(p, *ty, range)?;
+                uncertain.or_assign(&u);
+                range_bms.push(h);
+            }
+            let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
+            for (p, values) in selections {
+                let (h, u) = snap.match_values(p, values)?;
+                uncertain.or_assign(&u);
+                sel_bms.push(h);
+            }
+
+            let mut live_or_base = match base {
+                Some(b) => b.and(&snap.live_rows_at_upper()),
+                None => snap.live_rows_at_upper(),
+            };
+            if let Some(not) = base_not {
+                live_or_base.and_not_assign(not);
+            }
+
+            let path_u = snap.path_uncertain_at_upper(path)?;
+            if !path_u.is_empty() {
+                uncertain.or_assign(&path_u.and(&live_or_base));
+            }
+
+            let mut recheck = dirty;
+            recheck.or_assign(&own_bm);
+            recheck.or_assign(&uncertain);
+            if let Some(b) = base {
+                recheck = recheck.and(b);
+            }
+            if let Some(not) = base_not {
+                recheck.and_not_assign(not);
+            }
+
+            let mut clean_base = live_or_base;
+            clean_base.and_not_assign(&recheck);
+            for rbm in &range_bms {
+                clean_base = clean_base.and(rbm);
+            }
+            for sbm in &sel_bms {
+                clean_base = clean_base.and(sbm);
+            }
+
+            let clean_matched = usize::try_from(clean_base.len()).unwrap_or(usize::MAX);
+            let mut groups: BTreeMap<Value, usize> = BTreeMap::new();
+            if clean_matched > 0 {
+                let dense = DenseCandidates::new(&clean_base);
+                let raw_counts = snap.clean_path_counts(path, &dense)?;
+                let mut accounted = 0usize;
+                for (val, cnt) in raw_counts {
+                    if cnt == 0 {
+                        continue;
+                    }
+                    accounted = accounted.saturating_add(cnt);
+                    let out_v = rizzdb_core::coerce_shredded_scalar(&val, target);
+                    *groups.entry(out_v).or_default() += cnt;
+                }
+                if clean_matched > accounted {
+                    *groups.entry(Value::Null).or_default() += clean_matched - accounted;
+                }
+            }
+
+            if !recheck.is_empty() {
+                let mut eval_row = |val: &Value| {
+                    for (p, ty, range) in ranges {
+                        if !match_json_range_row(val, p, *ty, range) {
+                            return;
+                        }
+                    }
+                    for (p, vals) in selections {
+                        if !match_json_values_row(val, p, vals) {
+                            return;
+                        }
+                    }
+                    let out_v = match val {
+                        Value::Json(j) => {
+                            rizzdb_core::json_extract_typed(j, path, target).unwrap_or(Value::Null)
+                        }
+                        _ => Value::Null,
+                    };
+                    *groups.entry(out_v).or_default() += 1;
+                };
+
+                let to_fetch = recheck.and_not(&own_bm);
+                self.for_each_recheck_json_row(table, col, &to_fetch, |_, val| eval_row(&val))?;
+                for (seq, opt_val) in own_map {
+                    if recheck.contains(seq)
+                        && let Some(val) = opt_val
+                    {
+                        eval_row(&val);
+                    }
+                }
+            }
+
+            Ok(Some(groups.into_iter().filter(|(_, n)| *n > 0).collect()))
+        })
+    }
 }

@@ -87,6 +87,41 @@ impl Txn<'_> {
         })
     }
 
+    /// Returns the exact visible row count of `table` in O(1) when a covered bitmap index has no
+    /// dirty rows after `read_ts` and the transaction has no uncommitted writes on `table`; `None`
+    /// otherwise so the caller falls back to a scan.
+    ///
+    /// # Errors
+    ///
+    /// `SnapshotTooOld` or storage read errors.
+    pub fn try_table_live_count(&self, table: TableId) -> Result<Option<u64>> {
+        if self.state.overlay.has_table(table) {
+            return Ok(None);
+        }
+        self.guarded(Some(table), || {
+            let version = self.effective_catalog_version();
+            let cat = &self.catalog_view().catalog;
+            let Some(def) = cat
+                .live_indexes_of(version, table)
+                .into_iter()
+                .filter_map(|id| cat.index_def(version, id).ok())
+                .find(|i| !i.bitmap_positions().is_empty())
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let snap = match self.bitmap_capture(&def, false) {
+                Ok(s) => s,
+                Err(rizzdb_core::Error::NotCovered { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !snap.dirty_after(0, self.snapshot.read_ts).is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(snap.live_rows_at_upper().len()))
+        })
+    }
+
     /// The table's definition and the plan of `r` (`FacetPlan::new` with the snapshot's
     /// catalog): the table is looked up first, as before any index.
     fn facet_plan(&self, r: &FacetRequest) -> Result<(TableDef, FacetPlan)> {
