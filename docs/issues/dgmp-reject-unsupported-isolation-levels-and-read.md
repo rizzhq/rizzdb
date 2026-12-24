@@ -1,11 +1,12 @@
 ---
 id: ISS-dgmp
 title: "Reject unsupported isolation levels and read-only mode across startup parameters, options, and SET statements"
-status: planned
+status: done
 priority: P1
 milestone: MS-0024
 depends: []
 created: 2026-12-13
+closed: 2026-12-24
 ---
 
 # ISS-dgmp — Reject unsupported isolation levels and read-only mode across startup parameters, options, and SET statements
@@ -44,3 +45,20 @@ When this issue closes:
 3. Regression tests cover startup parameters, `PGOPTIONS` (`options`), `SET`, `SET TRANSACTION`,
    `SET SESSION CHARACTERISTICS`, and `BEGIN` for both accepted (`REPEATABLE READ`) and rejected
    (`SERIALIZABLE`, `READ COMMITTED`, `READ ONLY`) cases.
+
+## Outcome
+
+- Updated `SessionGucs::try_from_startup` (`crates/rizzdb-query/src/session.rs`) to propagate
+  errors for `default_transaction_isolation`, `transaction_isolation`,
+  `default_transaction_read_only`, and `transaction_read_only` across both top-level startup
+  parameters and `options` (`-c` / `--`), rejecting unsupported isolation levels and `READ ONLY`
+  with `Error::Unsupported` (`0A000`) instead of silently downgrading.
+- Added `default_transaction_isolation` / `transaction_isolation` / `default_transaction_read_only`
+  / `transaction_read_only` handling in `SessionGucs::set_param_with_action` and shared
+  `validate_transaction_modes` used by both `rizzdb-server` (`protocol/control.rs`) and embedded
+  `Connection` (`crates/rizzdb/src/lib.rs`) for `SET TRANSACTION` and
+  `SET SESSION CHARACTERISTICS AS TRANSACTION`.
+- Verified with `isolation_level_and_read_only_enforced_across_startup_options_and_set` (over the
+  wire), embedded `Connection` assertions in `session_and_metrics.rs`, and full
+  `scripts/check-closeout.py --pre-push`.
+

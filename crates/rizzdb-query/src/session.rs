@@ -184,11 +184,7 @@ impl SessionGucs {
                     message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
                 });
             }
-            if k.eq_ignore_ascii_case("timezone")
-                || k.eq_ignore_ascii_case("time zone")
-                || k.eq_ignore_ascii_case("client_encoding")
-                || k.eq_ignore_ascii_case("names")
-            {
+            if Self::is_strict_startup_param(k) {
                 gucs.set_param(k, Some(v))?;
             } else if k.eq_ignore_ascii_case("options") {
                 for (opt_k, opt_v) in parse_pg_startup_options(v) {
@@ -201,6 +197,8 @@ impl SessionGucs {
                         || opt_k.eq_ignore_ascii_case("names")
                     {
                         gucs.set_param("client_encoding", Some(&opt_v))?;
+                    } else if Self::is_strict_startup_param(&opt_k) {
+                        gucs.set_param(&opt_k, Some(&opt_v))?;
                     } else {
                         let _ = gucs.set_param(&opt_k, Some(&opt_v));
                     }
@@ -211,6 +209,18 @@ impl SessionGucs {
         }
         gucs.defaults = gucs.cur.clone();
         Ok(gucs)
+    }
+
+    fn is_strict_startup_param(k: &str) -> bool {
+        k.eq_ignore_ascii_case("timezone")
+            || k.eq_ignore_ascii_case("time_zone")
+            || k.eq_ignore_ascii_case("time zone")
+            || k.eq_ignore_ascii_case("client_encoding")
+            || k.eq_ignore_ascii_case("names")
+            || k.eq_ignore_ascii_case("default_transaction_isolation")
+            || k.eq_ignore_ascii_case("transaction_isolation")
+            || k.eq_ignore_ascii_case("default_transaction_read_only")
+            || k.eq_ignore_ascii_case("transaction_read_only")
     }
 
     /// Returns whether `raw` denotes UTC (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`, `GMT0`, `GMT+0`,
@@ -621,6 +631,49 @@ impl SessionGucs {
                 };
                 (GucKey::LockTimeout, GucValue::Timeout(next), false)
             }
+            "default_transaction_isolation" | "transaction_isolation" => {
+                if let Some(v) = value {
+                    let norm = v
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_ascii_lowercase();
+                    if norm != "repeatable read" && norm != "default" {
+                        return Err(Error::Unsupported {
+                            message: format!(
+                                "isolation level {v:?} is not supported (only REPEATABLE READ is supported)"
+                            ),
+                        });
+                    }
+                }
+                return Ok(None);
+            }
+            "default_transaction_read_only" | "transaction_read_only" => {
+                if let Some(v) = value {
+                    let norm = v.trim().trim_matches('\'').to_ascii_lowercase();
+                    match norm.as_str() {
+                        "off" | "false" | "0" | "no" | "f" | "default" => {}
+                        "on" | "true" | "1" | "yes" | "t" => {
+                            return Err(Error::Unsupported {
+                                message: format!(
+                                    "{key_lower} = on (READ ONLY transactions) is not supported"
+                                ),
+                            });
+                        }
+                        _ => {
+                            return Err(Error::InvalidParameterValue {
+                                message: format!(
+                                    "invalid value for parameter \"{key_lower}\": {v:?}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             _ => {
                 return Err(Error::Unsupported {
                     message: format!("unsupported SET/RESET parameter {raw_param:?}"),
@@ -905,6 +958,44 @@ fn parse_pg_startup_options(raw: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Validates a comma-separated list of PostgreSQL transaction modes (from `SET TRANSACTION ...` or
+/// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), accepting `ISOLATION LEVEL REPEATABLE READ`,
+/// `READ WRITE`, and `NOT DEFERRABLE`, and rejecting all other isolation levels or `READ ONLY`
+/// with [`Error::Unsupported`] (`0A000`).
+pub fn validate_transaction_modes(raw: &str) -> Result<()> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: "expected transaction mode after TRANSACTION".to_owned(),
+        });
+    }
+    for part in trimmed.split(',') {
+        let words: Vec<String> = part
+            .split_whitespace()
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        match refs.as_slice() {
+            ["ISOLATION", "LEVEL", "REPEATABLE", "READ"]
+            | ["READ", "WRITE"]
+            | ["NOT", "DEFERRABLE"] => {}
+            ["ISOLATION", "LEVEL", ..] | ["READ", "ONLY"] | ["DEFERRABLE"] => {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "unsupported transaction mode {part:?} (only REPEATABLE READ / READ WRITE is supported)"
+                    ),
+                });
+            }
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message: format!("invalid transaction mode: {part:?}"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// PostgreSQL-style transaction block state (`TBlockState` in `xact.c`).
