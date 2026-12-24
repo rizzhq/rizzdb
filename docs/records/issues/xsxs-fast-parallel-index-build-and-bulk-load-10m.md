@@ -2,8 +2,9 @@
 id: IS-xsxs
 title: "Fast parallel index build and bulk-load (10M-product seed target vs PG/DuckDB)"
 status: planned
-priority: P2
-depends: []
+priority: P1
+milestone: MS-0046
+depends: [IS-t3px]
 created: 2026-12-24
 ---
 

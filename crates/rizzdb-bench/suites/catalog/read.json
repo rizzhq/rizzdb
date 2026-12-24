@@ -1,0 +1,161 @@
+{
+ "warmups": 3,
+ "repeats": 15,
+ "budget_ms": 15000,
+ "queries": [
+  {
+   "name": "topn_mixed_dir",
+   "sql": [
+    "SELECT id, code, label, maker, amount, score FROM entries ORDER BY amount DESC, id ASC LIMIT 24"
+   ]
+  },
+  {
+   "name": "topn_filtered_mixed",
+   "sql": [
+    "SELECT id, code, label, maker, amount, score FROM entries WHERE group_id = 1 AND active = true ORDER BY amount DESC, id ASC LIMIT 24"
+   ]
+  },
+  {
+   "name": "topn_same_dir_rev",
+   "sql": [
+    "SELECT id, code, label, maker, amount, score FROM entries WHERE group_id = 1 ORDER BY score DESC, id DESC LIMIT 24"
+   ]
+  },
+  {
+   "name": "count_all",
+   "sql": [
+    "SELECT COUNT(*) AS c FROM entries"
+   ]
+  },
+  {
+   "name": "count_scalar_bitmap",
+   "sql": [
+    "SELECT COUNT(*) AS c FROM entries WHERE group_id = 1 AND maker = 'maker_0' AND active = true"
+   ]
+  },
+  {
+   "name": "count_banded_stock",
+   "sql": [
+    "SELECT COUNT(*) AS c FROM entries WHERE stock <= 5"
+   ]
+  },
+  {
+   "name": "count_banded_amount",
+   "sql": [
+    "SELECT COUNT(*) AS c FROM entries WHERE amount >= 20000 AND amount <= 80000"
+   ]
+  },
+  {
+   "name": "facet_scalar_unfiltered",
+   "sql": [
+    "SELECT maker, COUNT(*) AS cnt FROM entries GROUP BY maker ORDER BY cnt DESC, maker ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "facet_scalar_filtered",
+   "sql": [
+    "SELECT finish, COUNT(*) AS cnt FROM entries WHERE group_id = 1 AND active = true GROUP BY finish ORDER BY cnt DESC, finish ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "facet_json_text",
+   "sql": [
+    "SELECT attrs->>'k0' AS v, COUNT(*) AS cnt FROM entries WHERE group_id = 1 GROUP BY attrs->>'k0' ORDER BY cnt DESC, v ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "facet_json_bool",
+   "sql": [
+    "SELECT attrs->>'b0' AS v, COUNT(*) AS cnt FROM entries WHERE group_id = 1 GROUP BY attrs->>'b0' ORDER BY v ASC"
+   ]
+  },
+  {
+   "name": "facet_json_filtered",
+   "sql": [
+    "SELECT attrs->>'k1' AS v, COUNT(*) AS cnt FROM entries WHERE group_id = 1 AND attrs->>'k0' = 'g1_k0_0' GROUP BY attrs->>'k1' ORDER BY cnt DESC, v ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "facet_minmax_filtered",
+   "sql": [
+    "SELECT MIN(amount) AS mn, MAX(amount) AS mx FROM entries WHERE group_id = 1 AND active = true"
+   ]
+  },
+  {
+   "name": "facet_score_buckets",
+   "sql": [
+    "SELECT SUM(CASE WHEN score >= 45 THEN 1 ELSE 0 END) AS s45, SUM(CASE WHEN score >= 40 THEN 1 ELSE 0 END) AS s40, SUM(CASE WHEN score >= 35 THEN 1 ELSE 0 END) AS s35 FROM entries WHERE group_id = 1"
+   ]
+  },
+  {
+   "name": "fts_suggest_ordered",
+   "sql": [
+    "SELECT id, code, label, maker, amount, score FROM entries WHERE fts_match('alpha') AND group_id = 1 ORDER BY score DESC, id DESC LIMIT 6"
+   ]
+  },
+  {
+   "name": "fts_count_filtered",
+   "sql": [
+    "SELECT COUNT(*) AS c FROM entries WHERE fts_match('alpha') AND group_id = 1"
+   ]
+  },
+  {
+   "name": "fts_facet_maker",
+   "sql": [
+    "SELECT maker, COUNT(*) AS cnt FROM entries WHERE fts_match('alpha') AND group_id = 1 GROUP BY maker ORDER BY cnt DESC, maker ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "fts_facet_json",
+   "sql": [
+    "SELECT attrs->>'k0' AS v, COUNT(*) AS cnt FROM entries WHERE fts_match('alpha') AND group_id = 1 GROUP BY attrs->>'k0' ORDER BY cnt DESC, v ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "htap_join_group_topn",
+   "sql": [
+    "SELECT e.id, e.code, e.label, e.group_id, e.maker, e.amount, e.stock, SUM(l.qty) AS units, SUM(l.line_amount) AS rev FROM line_records l JOIN entries e ON e.id = l.entry_id GROUP BY e.id, e.code, e.label, e.group_id, e.maker, e.amount, e.stock ORDER BY rev DESC, e.id ASC LIMIT 10"
+   ]
+  },
+  {
+   "name": "explain_topn_mixed_dir",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT id, code, label, maker, amount, score FROM entries ORDER BY amount DESC, id ASC LIMIT 24"
+   ]
+  },
+  {
+   "name": "explain_facet_scalar_filtered",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT finish, COUNT(*) AS cnt FROM entries WHERE group_id = 1 AND active = true GROUP BY finish ORDER BY cnt DESC, finish ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "explain_facet_json_text",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT attrs->>'k0' AS v, COUNT(*) AS cnt FROM entries WHERE group_id = 1 GROUP BY attrs->>'k0' ORDER BY cnt DESC, v ASC LIMIT 12"
+   ]
+  },
+  {
+   "name": "explain_fts_suggest_ordered",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT id, code, label, maker, amount, score FROM entries WHERE fts_match('alpha') AND group_id = 1 ORDER BY score DESC, id DESC LIMIT 6"
+   ]
+  },
+  {
+   "name": "explain_htap_join_group_topn",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT e.id, e.code, e.label, e.group_id, e.maker, e.amount, e.stock, SUM(l.qty) AS units, SUM(l.line_amount) AS rev FROM line_records l JOIN entries e ON e.id = l.entry_id GROUP BY e.id, e.code, e.label, e.group_id, e.maker, e.amount, e.stock ORDER BY rev DESC, e.id ASC LIMIT 10"
+   ]
+  }
+ ]
+}

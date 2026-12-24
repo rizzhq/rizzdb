@@ -22,6 +22,8 @@
   "ms36-pipeline",
   "ms39-close",
   "ms40-close",
+  "ms46-baseline",
+  "ms46-close",
   "ops",
   "ops-pre",
   "ops-reads",
@@ -5494,6 +5496,1386 @@
    ]
   },
   {
+   "suite": "ms46-baseline",
+   "env": {},
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\n",
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
+    "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
+   ]
+  },
+  {
+   "suite": "ms46-baseline",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\n",
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
+    "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
+   ]
+  },
+  {
+   "suite": "ms46-close",
+   "env": {},
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms46-base",
+      "16ccf463350762fe6701dd80cdccec377e516cfd"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms46-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms46-aa-deltas.json",
+      "--calibrate-noise"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms46-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms46-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "ms46-aa.time": null,
+     "ms46-aa.txt": null,
+     "ms46-ab.time": null,
+     "ms46-ab.txt": null,
+     "ms46-base-build.time": null,
+     "ms46-base-build.txt": null,
+     "ms46-base-worktree.time": null,
+     "ms46-base-worktree.txt": null,
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms46-base",
+      "16ccf463350762fe6701dd80cdccec377e516cfd"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms46-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms46-aa-deltas.json",
+      "--calibrate-noise"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms46-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms46-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\n",
+     "ms46-aa.time": null,
+     "ms46-aa.txt": null,
+     "ms46-ab.time": null,
+     "ms46-ab.txt": null,
+     "ms46-base-build.time": null,
+     "ms46-base-build.txt": null,
+     "ms46-base-worktree.time": null,
+     "ms46-base-worktree.txt": null,
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
+    "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
+    "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
+    "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json"
+   ]
+  },
+  {
+   "suite": "ms46-close",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms46-base",
+      "16ccf463350762fe6701dd80cdccec377e516cfd"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms46-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms46-aa-deltas.json",
+      "--calibrate-noise"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms46-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms46-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "ms46-aa.time": null,
+     "ms46-aa.txt": null,
+     "ms46-ab.time": null,
+     "ms46-ab.txt": null,
+     "ms46-base-build.time": null,
+     "ms46-base-build.txt": null,
+     "ms46-base-worktree.time": null,
+     "ms46-base-worktree.txt": null,
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "ms46-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-server",
+      "--bin",
+      "rizzdb-server",
+      "-p",
+      "rizzdb-demo-shop",
+      "--bin",
+      "rizzdb-demo-shop"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-setup",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "setup-vm",
+      "--out",
+      "{root}/out"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-catalog-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "run",
+      "--rows",
+      "1000000",
+      "--data-dir",
+      "{root}/mnt/nvme/catalog-1m-data",
+      "--work-dir",
+      "{root}/mnt/nvme/catalog-1m-work",
+      "--engines",
+      "rizzdb-column,rizzdb-pgwire,postgres,duckdb",
+      "--sqlbench-bin",
+      "{root}/bin/rizzdb-sqlbench",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--duckdb-bin",
+      "/opt/duckdb-current/duckdb",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "3",
+      "--repeats",
+      "15",
+      "--out-json",
+      "{root}/out/ms46-catalog-1m.json",
+      "--out-md",
+      "{root}/out/ms46-catalog-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-seed-1m",
+      "{root}/bin/rizzdb-demo-shop",
+      "--dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--scale",
+      "xl",
+      "--seed-only"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-demo-profile-1m",
+      "python3",
+      "scripts/bench/catalog_bench.py",
+      "demo-profile",
+      "--db-dir",
+      "{root}/mnt/nvme/demo-1m",
+      "--server-bin",
+      "{root}/bin/rizzdb-server",
+      "--memory-mb",
+      "256",
+      "--warmups",
+      "2",
+      "--repeats",
+      "7",
+      "--out-json",
+      "{root}/out/ms46-demo-profile-1m.json",
+      "--out-md",
+      "{root}/out/ms46-demo-profile-1m.md"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms46-base",
+      "16ccf463350762fe6701dd80cdccec377e516cfd"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms46-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms46-aa-deltas.json",
+      "--calibrate-noise"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms46-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms46-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms46-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "ms46-build exit 3\nms46-setup exit 3\nms46-catalog-1m exit 3\nms46-demo-seed-1m exit 3\nms46-demo-profile-1m exit 3\nms46-base-worktree exit 3\nms46-base-build exit 3\nms46-aa exit 3\nms46-ab exit 3\n",
+     "ms46-aa.time": null,
+     "ms46-aa.txt": null,
+     "ms46-ab.time": null,
+     "ms46-ab.txt": null,
+     "ms46-base-build.time": null,
+     "ms46-base-build.txt": null,
+     "ms46-base-worktree.time": null,
+     "ms46-base-worktree.txt": null,
+     "ms46-build.time": null,
+     "ms46-build.txt": null,
+     "ms46-catalog-1m.time": null,
+     "ms46-catalog-1m.txt": null,
+     "ms46-demo-profile-1m.time": null,
+     "ms46-demo-profile-1m.txt": null,
+     "ms46-demo-seed-1m.time": null,
+     "ms46-demo-seed-1m.txt": null,
+     "ms46-setup.time": null,
+     "ms46-setup.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
+    "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
+    "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
+    "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json"
+   ]
+  },
+  {
    "suite": "list",
    "env": {},
    "dry": [
@@ -5512,6 +6894,8 @@
     "ms36-pipeline",
     "ms39-close",
     "ms40-close",
+    "ms46-baseline",
+    "ms46-close",
     "ops",
     "ops-pre",
     "ops-reads",
@@ -5549,6 +6933,8 @@
     "ms36-pipeline",
     "ms39-close",
     "ms40-close",
+    "ms46-baseline",
+    "ms46-close",
     "ops",
     "ops-pre",
     "ops-reads",

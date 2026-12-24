@@ -1,0 +1,11 @@
+CREATE INDEX idx_entries_facets ON entries USING BITMAP (group_id, maker, finish, tier, active, score, amount BANDS (2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000, 22000, 24000, 26000, 28000, 30000, 32000, 34000, 36000, 38000, 40000, 42000, 44000, 46000, 48000, 50000, 52000, 54000, 56000, 58000, 60000, 62000, 64000, 66000, 68000, 70000, 72000, 74000, 76000, 78000, 80000, 82000, 84000, 86000, 88000, 90000, 92000, 94000, 96000, 98000, 100000, 110000, 120000, 130000, 140000, 150000, 160000, 170000, 180000, 190000, 200000, 220000, 240000, 260000, 280000, 300000, 350000, 400000, 450000, 500000));
+CREATE INDEX idx_entries_attrs ON entries USING BITMAP (attrs);
+CREATE INDEX idx_entries_amount ON entries USING ORDERED (amount, id);
+CREATE INDEX idx_entries_group_amount ON entries USING ORDERED (group_id, amount, id);
+CREATE INDEX idx_entries_score ON entries USING ORDERED (score, id);
+CREATE INDEX idx_entries_group_score ON entries USING ORDERED (group_id, score, id);
+CREATE INDEX idx_entries_stock ON entries USING ORDERED (stock, id);
+CREATE INDEX idx_entries_stock_bands ON entries USING BITMAP (stock BANDS (1, 11));
+CREATE INDEX idx_entries_fts ON entries USING FULLTEXT (code, label, maker, finish, keywords, attrs);
+CREATE INDEX idx_lines_entry ON line_records USING ORDERED (entry_id, id);
+CREATE INDEX idx_lines_group ON line_records USING BITMAP (group_id);
