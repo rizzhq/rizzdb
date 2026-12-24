@@ -395,15 +395,16 @@ impl EngineInner {
         self.wake_rep(RepId::Index(i), None);
     }
 
-    /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
-    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned or closed.
-    pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, _timeout: std::time::Duration) -> bool {
+    /// Waits until `ts` is covered by index `i`, parking on the index's condition variable up to
+    /// `timeout`. Returns `false` at once when `ts` is below the coverage lower bound (permanent),
+    /// above `visible_ts`, or the engine is poisoned or closed.
+    pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
         if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
             return false;
         }
         let closed = || self.poisoned() || self.close.is_closed();
         if let Some(live) = self.bitmap_segments.get(i) {
-            let Some(snap) = live.wait_ready(&closed) else {
+            let Some(snap) = live.wait_ready_timeout(timeout, &*self.config.clock, &closed) else {
                 return false;
             };
             return snap.lower <= ts && ts <= self.visible_ts();
