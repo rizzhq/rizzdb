@@ -27,7 +27,10 @@ use crate::wire::{
     write_row_view,
 };
 
+#[allow(clippy::disallowed_methods)] // Wall-clock statement_timeout at network boundary (ADR-0011)
 pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let mut off = 0;
     let stmt_name = read_cstr(body, &mut off)?;
     let query = read_cstr(body, &mut off)?;
@@ -308,7 +311,11 @@ fn describe_statement_with_params(
             }
         })
         .collect();
-    let stmt_ctx = session_statement(state, None);
+    #[allow(clippy::disallowed_methods)]
+    // Wall-clock statement_timeout at network boundary (ADR-0011)
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
+    let stmt_ctx = session_statement(state, deadline);
     let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
         stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
     } else {
@@ -317,6 +324,7 @@ fn describe_statement_with_params(
             prepared.describe_with_param_hints(&ro, &param_hints)
         })?
     };
+    check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let n = desc.param_types.len().max(declared_param_oids.len());
     let mut oids = Vec::with_capacity(n);
     for idx in 0..n {
@@ -415,7 +423,11 @@ fn describe_statement_with_params(
     Ok((result, desc.param_types))
 }
 
-pub(super) fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
+pub(super) fn handle_bind(
+    state: &mut SessionState,
+    body: &[u8],
+    frame_mem: Option<rizzdb_query::MemoryReservation>,
+) -> Result<()> {
     let mut off = 0;
     let portal_name = read_cstr(body, &mut off)?;
     let stmt_name = read_cstr(body, &mut off)?;
@@ -640,9 +652,10 @@ pub(super) fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             budget: MAX_PORTAL_PARAMS_BYTES_PER_CONN,
         });
     }
-    // Drop any previous portal with the same name before reserving for the replacement so
-    // replacing the unnamed portal does not temporarily double-charge the pool.
+    // Drop any previous portal with the same name and release the incoming wire-frame reservation
+    // before reserving for the replacement so Bind never double-charges the pool (`ADR-0111`).
     state.portals.remove(&portal_name);
+    drop(frame_mem);
     let param_mem = match &state.query_pool {
         Some(pool) if params_bytes > 0 => Some(pool.reserve(params_bytes)?),
         _ => None,

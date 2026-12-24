@@ -453,3 +453,167 @@ fn real_binary_sigterm_exits_cleanly_with_zero_orphans() {
         String::from_utf8_lossy(&verify.stderr)
     );
 }
+
+#[test]
+fn scram_unknown_user_gets_deterministic_mock_salt_and_fails_28p01() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(rizzdb_server::AuthConfig::scram_sha256(
+                Some("admin".to_owned()),
+                "topsecret",
+            )),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let probe_salt = |user: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0");
+        body.extend_from_slice(user.as_bytes());
+        body.extend_from_slice(b"\0database\0rizzdb\0\0");
+        let len = i32::try_from(body.len() + 4).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        s.flush().unwrap();
+
+        // Expect AuthenticationSASL (tag 'R', auth code 10).
+        let (tag, rbody) = read_frame(&mut s).unwrap();
+        assert_eq!(tag, b'R');
+        assert_eq!(i32::from_be_bytes(rbody[0..4].try_into().unwrap()), 10);
+
+        // Send SASLInitialResponse for SCRAM-SHA-256.
+        let cfirst = b"n,,n=,r=clientnonce123";
+        let mut init = Vec::new();
+        init.extend_from_slice(b"SCRAM-SHA-256\0");
+        init.extend_from_slice(&(i32::try_from(cfirst.len()).unwrap()).to_be_bytes());
+        init.extend_from_slice(cfirst);
+        let init_len = i32::try_from(init.len() + 4).unwrap();
+        s.write_all(b"p").unwrap();
+        s.write_all(&init_len.to_be_bytes()).unwrap();
+        s.write_all(&init).unwrap();
+        s.flush().unwrap();
+
+        // Expect AuthenticationSASLContinue (tag 'R', auth code 11) with server-first.
+        let (tag, cbody) = read_frame(&mut s).unwrap();
+        assert_eq!(tag, b'R');
+        assert_eq!(i32::from_be_bytes(cbody[0..4].try_into().unwrap()), 11);
+        let sfirst = std::str::from_utf8(&cbody[4..]).unwrap().to_owned();
+        let salt = sfirst
+            .split(',')
+            .find_map(|p| p.strip_prefix("s="))
+            .expect("server-first must contain s=")
+            .to_owned();
+        let full_nonce = sfirst
+            .split(',')
+            .find_map(|p| p.strip_prefix("r="))
+            .expect("server-first must contain r=");
+
+        // Send dummy client-final and verify server rejects with 28P01.
+        let cfinal =
+            format!("c=biws,r={full_nonce},p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        let cf_len = i32::try_from(cfinal.len() + 4).unwrap();
+        s.write_all(b"p").unwrap();
+        s.write_all(&cf_len.to_be_bytes()).unwrap();
+        s.write_all(cfinal.as_bytes()).unwrap();
+        s.flush().unwrap();
+
+        let (etag, ebody) = read_frame(&mut s).unwrap();
+        assert_eq!(etag, b'E');
+        assert_eq!(extract_sqlstate(&ebody).as_deref(), Some("28P01"));
+        salt
+    };
+
+    let ghost1 = probe_salt("ghost");
+    let ghost2 = probe_salt("ghost");
+    let other = probe_salt("other_ghost");
+    let admin = probe_salt("admin");
+    assert_eq!(
+        ghost1, ghost2,
+        "unknown user must receive deterministic mock salt"
+    );
+    assert_ne!(
+        ghost1, other,
+        "distinct unknown users must get distinct mock salts"
+    );
+    assert_ne!(ghost1, admin);
+
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn metered_large_wire_frame_rejected_with_53200_under_tight_pool() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(128 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (mut s, _, _) = connect_pg(handle.local_addr());
+
+    // Send a 256 KiB Simple Query frame — exceeds the 128 KiB QueryMemoryPool before heap read;
+    // the server drains unread bytes into a stack buffer and replies with recoverable 53200.
+    let payload = vec![b' '; 256 * 1024];
+    let declared_len = i32::try_from(payload.len() + 4).unwrap();
+    s.write_all(b"Q").unwrap();
+    s.write_all(&declared_len.to_be_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    let errs = read_query_errors(&mut s);
+    assert_eq!(errs, vec!["53200".to_owned()]);
+
+    // Connection stays alive and usable after the recoverable 53200.
+    send_simple_query(&mut s, "SELECT 1");
+    let errs2 = read_query_errors(&mut s);
+    assert!(
+        errs2.is_empty(),
+        "follow-up query should succeed: {errs2:?}"
+    );
+
+    drop(s);
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn parse_respects_statement_timeout() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            statement_timeout: Some(Duration::ZERO),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (mut s, _, _) = connect_pg(handle.local_addr());
+
+    // Send Parse ('P') + Sync ('S').
+    let mut pbody = Vec::new();
+    pbody.extend_from_slice(b"\0SELECT 1\0");
+    pbody.extend_from_slice(&0_i16.to_be_bytes());
+    let plen = i32::try_from(pbody.len() + 4).unwrap();
+    s.write_all(b"P").unwrap();
+    s.write_all(&plen.to_be_bytes()).unwrap();
+    s.write_all(&pbody).unwrap();
+    s.write_all(b"S").unwrap();
+    s.write_all(&4_i32.to_be_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let errs = read_query_errors(&mut s);
+    assert_eq!(errs, vec!["57014".to_owned()]);
+    drop(s);
+    handle.shutdown().unwrap();
+}

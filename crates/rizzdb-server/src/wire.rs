@@ -919,6 +919,38 @@ fn read_incremental_polling(
     Ok(out)
 }
 
+/// Threshold above which incoming wire frame bodies reserve bytes from the shared
+/// `QueryMemoryPool` before allocating (`ADR-0111`).
+const METERED_FRAME_MIN_BYTES: usize = 64 * 1024;
+
+/// A decoded wire message paired with its optional `QueryMemoryPool` reservation (`ADR-0111`).
+pub(crate) struct WireFrame {
+    pub(crate) tag: u8,
+    pub(crate) body: Vec<u8>,
+    pub(crate) mem: Option<rizzdb_query::MemoryReservation>,
+    /// Populated when the frame's body exceeded `QueryMemoryPool` and was drained into a fixed
+    /// stack buffer without heap allocation.
+    pub(crate) oom: Option<Error>,
+}
+
+/// Drains `total_len` bytes from `stream` into a fixed stack buffer without heap allocation so
+/// wire framing remains synchronized after rejecting an oversized/OOM message (`ADR-0111`).
+#[allow(clippy::disallowed_methods)]
+fn drain_exact_polling(
+    stream: &mut ClientStream,
+    mut remaining: usize,
+    shutdown: &AtomicBool,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let mut scratch = [0u8; READ_CHUNK_CAP];
+    while remaining > 0 {
+        let want = remaining.min(READ_CHUNK_CAP);
+        read_exact_polling(stream, &mut scratch[..want], shutdown, deadline)?;
+        remaining -= want;
+    }
+    Ok(())
+}
+
 /// Reads a single regular frontend message `(tag, body)`, waiting via `poll_readable` until
 /// socket input, `extra_wake` (drain latch when idle), shutdown, or `idle_deadline`.
 ///
@@ -934,6 +966,34 @@ pub(crate) fn try_read_message_poll(
     max_len: usize,
     body_timeout: Duration,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let Some(frame) = try_read_message_metered(
+        stream,
+        shutdown,
+        extra_wake,
+        idle_deadline,
+        max_len,
+        body_timeout,
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((frame.tag, frame.body)))
+}
+
+/// Like [`try_read_message_poll`], but reserves `body_len` from `query_pool` before reading
+/// frames of at least [`METERED_FRAME_MIN_BYTES`] so concurrent large frames cannot bypass the
+/// shared query memory budget (`ADR-0111`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn try_read_message_metered(
+    stream: &mut ClientStream,
+    shutdown: &AtomicBool,
+    extra_wake: Option<&WakeLatch>,
+    idle_deadline: Option<Instant>,
+    max_len: usize,
+    body_timeout: Duration,
+    query_pool: Option<&Arc<rizzdb_query::QueryMemoryPool>>,
+) -> io::Result<Option<WireFrame>> {
     match stream.poll_readable(extra_wake, idle_deadline)? {
         PollOutcome::Woken | PollOutcome::TimedOut => return Ok(None),
         PollOutcome::Ready => {}
@@ -968,8 +1028,31 @@ pub(crate) fn try_read_message_poll(
         ));
     }
     let body_len = (len as usize) - 4;
+    let mem = if body_len >= METERED_FRAME_MIN_BYTES
+        && let Some(pool) = query_pool
+    {
+        match pool.reserve(body_len) {
+            Ok(res) => Some(res),
+            Err(err) => {
+                drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+                return Ok(Some(WireFrame {
+                    tag: tag[0],
+                    body: Vec::new(),
+                    mem: None,
+                    oom: Some(err),
+                }));
+            }
+        }
+    } else {
+        None
+    };
     let body = read_incremental_polling(stream, body_len, shutdown, body_deadline)?;
-    Ok(Some((tag[0], body)))
+    Ok(Some(WireFrame {
+        tag: tag[0],
+        body,
+        mem,
+        oom: None,
+    }))
 }
 
 /// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.

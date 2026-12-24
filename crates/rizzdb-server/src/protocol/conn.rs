@@ -14,9 +14,8 @@ use rizzdb_query::{SessionGucs, SqlSession};
 use crate::scram::{constant_time_eq, random_cancel_key};
 use crate::wire::{
     ClientStream, MAX_MESSAGE_LEN, StartupPacket, format_wire_tag, read_startup_packet, sqlstate,
-    try_read_message_poll, write_auth_ok, write_backend_key, write_bind_complete,
-    write_close_complete, write_error, write_fatal, write_param_status, write_parse_complete,
-    write_ready,
+    write_auth_ok, write_backend_key, write_bind_complete, write_close_complete, write_error,
+    write_fatal, write_param_status, write_parse_complete, write_ready,
 };
 use crate::{DEFAULT_AUTH_TIMEOUT, PreAuthGuard, ServerRuntime, ShutdownPhase};
 
@@ -290,6 +289,8 @@ fn handle_post_startup(
         && !authenticate(
             stream,
             auth,
+            runtime.scram_verifier.as_deref(),
+            runtime.tls_cert_hash.as_ref().map(|h| h.as_slice()),
             &startup_params,
             &runtime.shutdown,
             startup_deadline,
@@ -449,23 +450,31 @@ fn run_session_loop(
         // while finishing during `ShutdownPhase::Draining` (`ADR-0110`).
         let drain_wake = (!state.in_transaction()).then_some(runtime.drain_wake.as_ref());
 
-        let msg = match try_read_message_poll(
+        let frame = match crate::wire::try_read_message_metered(
             stream,
             &runtime.shutdown,
             drain_wake,
             idle_deadline,
             MAX_MESSAGE_LEN,
             frame_timeout,
+            state.query_pool.as_ref(),
         ) {
-            Ok(Some(m)) => {
+            Ok(Some(f)) => {
                 last_activity = Instant::now();
-                m
+                f
             }
             Ok(None) => {
                 if handle_idle_wakeup(stream, &mut state, runtime, last_activity) {
                     break;
                 }
                 continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                state.sql.rollback_explicit();
+                state.portals.clear();
+                let _ = write_fatal(stream, "53200", &e.to_string());
+                let _ = stream.flush();
+                break;
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 state.sql.rollback_explicit();
@@ -485,11 +494,10 @@ fn run_session_loop(
             Err(_) => break,
         };
 
-        let (tag, body) = msg;
-        if tag == b'X' {
+        if frame.tag == b'X' {
             break;
         }
-        if !dispatch_message(stream, &mut state, runtime, pid, tag, &body)? {
+        if !dispatch_message(stream, &mut state, runtime, pid, frame)? {
             break;
         }
     }
@@ -586,9 +594,9 @@ fn dispatch_message(
     state: &mut SessionState,
     runtime: &ServerRuntime,
     pid: u32,
-    tag: u8,
-    body: &[u8],
+    mut frame: crate::wire::WireFrame,
 ) -> io::Result<bool> {
+    let tag = frame.tag;
     if state.skip_until_sync {
         if tag == b'S' {
             state.skip_until_sync = false;
@@ -604,17 +612,31 @@ fn dispatch_message(
         return Ok(true);
     }
 
+    if let Some(err) = frame.oom.take() {
+        if tag == b'Q' {
+            state.mark_error();
+            write_error(stream, sqlstate(&err), &err.to_string())?;
+            flush_param_statuses(stream, state)?;
+            write_ready(stream, state.ready_status())?;
+            stream.flush()?;
+        } else {
+            send_extended_error(stream, state, &err)?;
+        }
+        return Ok(true);
+    }
+
     if !state.in_implicit_transaction() {
         state.cancel_flag.store(false, Ordering::Release);
     }
 
+    let body = &frame.body;
     match tag {
         b'Q' => dispatch_simple_query(stream, state, runtime, body)?,
         b'P' => match handle_parse(state, body) {
             Ok(()) => write_parse_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
-        b'B' => match handle_bind(state, body) {
+        b'B' => match handle_bind(state, body, frame.mem.take()) {
             Ok(()) => write_bind_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
