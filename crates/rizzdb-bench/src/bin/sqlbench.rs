@@ -268,6 +268,7 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
         "load_s": loaded.as_secs_f64(),
         "phases_s": phases,
         "total_s": t0.elapsed().as_secs_f64(),
+        "peak_rss_kb": peak_rss_kb(),
     }))
 }
 
