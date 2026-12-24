@@ -1,6 +1,10 @@
 //! End-to-end integration test for the decoupled stateless `demo-shop` web backend talking to a
 //! standalone `rizzdb-server` over PostgreSQL wire protocol (`pgwire`) with SCRAM-SHA-256 auth and
 //! `/metrics` scraping.
+//!
+//! Covers every user-facing storefront, facet combination, product detail + reviews, cart,
+//! checkout, orders, admin dashboard/customers, SQL explorer, and OTel TelemetryDock + `/monitoring`
+//! endpoint so regressions cannot slip into the live Cloud Run demo.
 
 use std::sync::Arc;
 
@@ -10,25 +14,29 @@ use rizzdb_demo_shop::pg_shop::{PgDemoHttpServer, PgShopApp};
 use rizzdb_demo_shop::seed::{Scale, seed_database};
 use rizzdb_server::{AuthConfig, Server, ServerConfig};
 
-fn get_json(url: &str) -> serde_json::Value {
-    let text = ureq::get(url)
+fn get_text(url: &str) -> String {
+    ureq::get(url)
         .call()
-        .expect("GET request should succeed")
+        .unwrap_or_else(|e| panic!("GET {url} failed: {e}"))
         .body_mut()
         .read_to_string()
-        .expect("GET response body should read as UTF-8");
-    serde_json::from_str(&text).expect("GET response body should be valid JSON")
+        .expect("GET response body should read as UTF-8")
+}
+
+fn get_json(url: &str) -> serde_json::Value {
+    let text = get_text(url);
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("GET {url} invalid JSON ({e}): {text}"))
 }
 
 fn post_json(url: &str, body: serde_json::Value) -> serde_json::Value {
     let text = ureq::post(url)
         .header("Content-Type", "application/json")
         .send(body.to_string())
-        .expect("POST request should succeed")
+        .unwrap_or_else(|e| panic!("POST {url} failed: {e}"))
         .body_mut()
         .read_to_string()
         .expect("POST response body should read as UTF-8");
-    serde_json::from_str(&text).expect("POST response body should be valid JSON")
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("POST {url} invalid JSON ({e}): {text}"))
 }
 
 #[test]
@@ -68,7 +76,7 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
     let web = PgDemoHttpServer::bind_with_assets("127.0.0.1:0", app, default_assets_dir()).unwrap();
     let base = format!("http://{}", web.local_addr());
 
-    // 4. Verify `/healthz`, `/readyz`, `/api/health`, `/api/categories`.
+    // 4. Verify `/healthz`, `/readyz`, `/api/health`, `/api/categories`, and HTML entrypoints.
     let ready = get_json(&format!("{base}/readyz"));
     assert_eq!(ready["ready"], true);
 
@@ -77,20 +85,109 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
     assert!(health["stats"]["products"].as_i64().unwrap() > 0);
 
     let cats = get_json(&format!("{base}/api/categories"));
-    assert!(!cats["categories"].as_array().unwrap().is_empty());
+    assert_eq!(cats["categories"].as_array().unwrap().len(), 8);
 
-    // 5. Verify catalog listing + disjunctive brand facets + typeahead FTS search.
+    let home_html = get_text(&format!("{base}/"));
+    assert!(home_html.contains("/app.js"));
+    let mon_html = get_text(&format!("{base}/monitoring"));
+    assert!(mon_html.contains("/otel.js") && mon_html.contains("/otel.css"));
+
+    // 5. Verify catalog listing, URL-encoded multi-value facets, combined filters, and pagination.
     let prods = get_json(&format!("{base}/api/products?limit=5&in_stock=true"));
     let list = prods["products"].as_array().unwrap();
     assert_eq!(list.len(), 5);
     assert!(!prods["facets"]["brands"].as_array().unwrap().is_empty());
+    assert!(!prods["facets"]["colors"].as_array().unwrap().is_empty());
+    assert!(!prods["facets"]["warranties"].as_array().unwrap().is_empty());
+    assert!(prods["facets"]["in_stock"]["true"].as_i64().unwrap() > 0);
+    assert!(prods["facets"]["price"]["max_cents"].as_i64().unwrap() > 0);
+    assert_eq!(prods["facets"]["ratings"].as_array().unwrap().len(), 3);
     let first_id = list[0]["id"].as_i64().unwrap();
     let initial_stock = list[0]["stock"].as_i64().unwrap();
 
-    let suggest = get_json(&format!("{base}/api/suggest?q=pro"));
-    assert!(suggest["suggestions"].is_array());
+    // URL-encoded multi-brand + multi-color + warranty + rating + in_stock combination.
+    let multi = get_json(&format!(
+        "{base}/api/products?brand=NordTech%2CAether&color=Obsidian+Black%2CSpace+Gray%2CSilver+Frost&warranty=12%2C24%2C36%2C60&in_stock=true&min_rating=35&limit=10"
+    ));
+    let multi_total = multi["total"].as_i64().unwrap();
+    assert!(
+        multi_total > 0,
+        "combined URL-encoded facet filters must match products, got: {multi}"
+    );
+    for p in multi["products"].as_array().unwrap() {
+        let b = p["brand"].as_str().unwrap();
+        assert!(b == "NordTech" || b == "Aether", "unexpected brand {b}");
+        assert!(p["in_stock"].as_bool().unwrap());
+        assert!(p["rating_tenths"].as_i64().unwrap() >= 35);
+    }
 
-    // 6. Verify ACID hot-SKU checkout decrements stock and creates an order over `pgwire`.
+    // Category-specific JSON `specs` facets + cursor pagination (`after=2`).
+    let cat1 = get_json(&format!("{base}/api/products?category=1&limit=5"));
+    assert!(cat1["total"].as_i64().unwrap() > 5);
+    let s1_facets = cat1["facets"]["text"]["s1"].as_array().unwrap();
+    assert!(
+        !s1_facets.is_empty(),
+        "category 1 must expose s1 JSON facet"
+    );
+    let first_s1_val = s1_facets[0]["value"].as_str().unwrap();
+    let cat1_filtered = get_json(&format!(
+        "{base}/api/products?category=1&s1={}&limit=5",
+        first_s1_val.replace(' ', "+")
+    ));
+    assert!(cat1_filtered["total"].as_i64().unwrap() > 0);
+    let page2 = get_json(&format!("{base}/api/products?category=1&limit=5&after=2"));
+    assert_ne!(
+        cat1["products"][0]["id"].as_i64(),
+        page2["products"][0]["id"].as_i64(),
+        "cursor pagination must advance to page 2"
+    );
+
+    // 6. Verify typeahead FTS suggest matches `SuggestResponse`.
+    let suggest = get_json(&format!("{base}/api/suggest?q=NordTech"));
+    assert_eq!(suggest["query"], "NordTech");
+    assert!(!suggest["brands"].as_array().unwrap().is_empty());
+    assert!(suggest["products"].is_array());
+
+    // 7. Verify product detail (`/api/products/:id`) with `specs` & `related`, plus GET/POST reviews.
+    let detail = get_json(&format!("{base}/api/products/{first_id}?user_id=1"));
+    assert_eq!(detail["product"]["id"].as_i64().unwrap(), first_id);
+    assert!(
+        !detail["product"]["specs"].as_array().unwrap().is_empty(),
+        "product detail must include decoded specs"
+    );
+    assert!(
+        !detail["related"].as_array().unwrap().is_empty(),
+        "product detail must include related products"
+    );
+
+    let reviews_before = get_json(&format!("{base}/api/products/{first_id}/reviews?limit=20"));
+    assert!(
+        reviews_before["reviews"].is_array(),
+        "reviews endpoint must return reviews array, got: {reviews_before}"
+    );
+    let count_before = reviews_before["count"].as_i64().unwrap();
+
+    let created_review = post_json(
+        &format!("{base}/api/products/{first_id}/reviews"),
+        serde_json::json!({
+            "user_id": 1,
+            "rating": 5,
+            "title": "Rock-solid pgwire test review",
+            "body": "Verified end-to-end over PostgreSQL wire protocol."
+        }),
+    );
+    assert!(created_review["new_rating_tenths"].as_i64().unwrap() >= 10);
+
+    let reviews_after = get_json(&format!("{base}/api/products/{first_id}/reviews?limit=20"));
+    assert_eq!(reviews_after["count"].as_i64().unwrap(), count_before + 1);
+
+    // 8. Verify cart upsert + ACID checkout + orders list + order detail over `pgwire`.
+    let cart = post_json(
+        &format!("{base}/api/cart/items"),
+        serde_json::json!({ "user_id": 1, "product_id": first_id, "qty": 1 }),
+    );
+    assert_eq!(cart["items"].as_array().unwrap().len(), 1);
+
     let checkout_resp = post_json(
         &format!("{base}/api/checkout"),
         serde_json::json!({
@@ -99,7 +196,8 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
         }),
     );
     assert_eq!(checkout_resp["status"], "paid");
-    assert!(checkout_resp["order_id"].as_i64().unwrap() > 0);
+    let order_id = checkout_resp["order_id"].as_i64().unwrap();
+    assert!(order_id > 0);
 
     let after_prod = get_json(&format!("{base}/api/products/{first_id}"));
     assert_eq!(
@@ -107,9 +205,30 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
         initial_stock - 1
     );
 
-    // 7. Verify HTAP analytics, read-only SQL explorer, and OTel summary + `/metrics` scrape.
-    let analytics = get_json(&format!("{base}/api/analytics"));
-    assert!(!analytics["by_status"].as_array().unwrap().is_empty());
+    let orders = get_json(&format!("{base}/api/orders?user_id=1&limit=25"));
+    assert!(
+        orders["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"].as_i64() == Some(order_id)),
+        "new order must appear in /api/orders"
+    );
+
+    let order_detail = get_json(&format!("{base}/api/orders/{order_id}"));
+    assert_eq!(order_detail["order"]["id"].as_i64().unwrap(), order_id);
+    assert_eq!(order_detail["items"].as_array().unwrap().len(), 1);
+
+    // 9. Verify Admin dashboard, customers, and read-only SQL explorer.
+    let dashboard = get_json(&format!("{base}/api/dashboard?window=7d"));
+    assert!(dashboard["kpis"]["revenue_cents"].as_i64().unwrap() > 0);
+    assert!(!dashboard["top_categories"].as_array().unwrap().is_empty());
+    assert!(!dashboard["top_products"].as_array().unwrap().is_empty());
+
+    let customers = get_json(&format!("{base}/api/customers?limit=10"));
+    assert!(!customers["customers"].as_array().unwrap().is_empty());
+    let cust1 = get_json(&format!("{base}/api/customers/1"));
+    assert_eq!(cust1["customer"]["id"].as_i64().unwrap(), 1);
 
     let sql_res = post_json(
         &format!("{base}/api/sql"),
@@ -117,10 +236,31 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
     );
     assert_eq!(sql_res["row_count"], 1);
 
-    let otel = get_json(&format!("{base}/api/otel/summary"));
-    assert_eq!(otel["mode"], "pgwire");
-    assert_eq!(otel["server_metrics_reachable"], true);
-    assert!(otel["spans_recorded"].as_u64().unwrap() >= 5);
+    // 10. Verify TelemetryDock + `/monitoring` OTel endpoints (overview, traces, trace detail, logs).
+    let overview = get_json(&format!("{base}/api/otel/overview?window_secs=900"));
+    assert_eq!(overview["mode"], "pgwire");
+    assert_eq!(overview["server_metrics_reachable"], true);
+    assert!(overview["kpis"]["total_requests"].as_u64().unwrap() >= 10);
+    assert!(overview["kpis"]["db_spans"].as_u64().unwrap() >= 10);
+    assert!(overview["kpis"]["total_logs"].as_u64().unwrap() >= 10);
+    assert_eq!(overview["engine"]["status"], "healthy");
+    assert!(!overview["routes"].as_array().unwrap().is_empty());
+    assert!(!overview["buckets"].as_array().unwrap().is_empty());
+
+    let traces = get_json(&format!("{base}/api/otel/traces?window_secs=900&limit=18"));
+    let trace_list = traces["traces"].as_array().unwrap();
+    assert!(!trace_list.is_empty(), "traces list must be populated");
+    let sample_tid = trace_list[0]["trace_id"].as_str().unwrap();
+    let trace_detail = get_json(&format!("{base}/api/otel/traces/{sample_tid}"));
+    assert!(
+        !trace_detail["spans"].as_array().unwrap().is_empty(),
+        "trace detail must return root + DB spans"
+    );
+
+    let logs = get_json(&format!("{base}/api/otel/logs?window_secs=900&limit=25"));
+    let log_list = logs["logs"].as_array().unwrap();
+    assert!(!log_list.is_empty(), "logs list must be populated");
+    assert!(log_list[0]["body"].as_str().unwrap().contains("pgwire SQL"));
 
     drop(web);
     srv.shutdown().unwrap();

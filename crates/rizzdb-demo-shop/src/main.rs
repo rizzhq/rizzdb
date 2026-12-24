@@ -37,8 +37,8 @@ fn main() {
             }
             "--scale" => {
                 let s = args.next().expect("missing --scale value");
-                scale =
-                    Scale::parse(&s).expect("invalid --scale (expected small|medium|large|xl|1m)");
+                scale = Scale::parse(&s)
+                    .expect("invalid --scale (expected small|medium|large|xl|1m|xxl|2.5m)");
             }
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
