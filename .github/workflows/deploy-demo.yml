@@ -1,9 +1,9 @@
 name: Deploy demo
 run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})"
 
-# Continuous deployment of the stateless decoupled Demo E-shop (`rizzdb-demo-shop-pgwire`) to Cloud
-# Run in `us-east1` (backing `https://demo.rizzdb.com`, talking over Direct VPC Egress + `pgwire`
-# TLS/SCRAM to the standalone `rizzdb-demo-db` GCE VM).
+# Continuous deployment of the decoupled Demo E-shop (`rizzdb-demo-shop-pgwire` on Cloud Run in
+# `us-east1` + `rizzdb-server` image pulled by the standalone `rizzdb-demo-db` GCE VM) backing
+# `https://demo.rizzdb.com`.
 #
 # Runs automatically after every successful `CI` run on `main`, or manually via:
 #   gh workflow run deploy-demo.yml
@@ -14,7 +14,8 @@ run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})
 #
 # Deployment uses `gcloud run services update --image=...` so Direct VPC Egress, `DATABASE_URL`,
 # and `RIZZDB_METRICS_URL` configured on the service are preserved without storing DB credentials
-# in GitHub Actions.
+# in GitHub Actions. `rizzdb-demo-db` watches `rizzdb-server:latest` via a systemd timer and
+# performs a graceful container rollout (`--shutdown-drain-secs 15`) whenever the digest changes.
 on:
   workflow_run:
     workflows: [CI]
@@ -38,6 +39,7 @@ env:
   AR_REGION: europe-west1
   SERVICE: rizzdb-demo-shop-pgwire
   IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop-pgwire
+  SERVER_IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-server
 
 jobs:
   deploy:
@@ -156,17 +158,20 @@ jobs:
           )
           PY
 
-      - name: Build demo-shop binary and frontend bundles
+      - name: Build demo-shop, rizzdb-server, and frontend bundles
         if: steps.latest.outputs.skip != 'true'
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
-          cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop
+          cargo build --release --locked \
+            -p rizzdb-demo-shop --bin rizzdb-demo-shop \
+            -p rizzdb-server --bin rizzdb-server
           (cd web && npm ci && npm run build)
-          rm -rf target/pgwire-image
-          mkdir -p target/pgwire-image
+          rm -rf target/pgwire-image target/server-image
+          mkdir -p target/pgwire-image target/server-image
           cp target/release/rizzdb-demo-shop target/pgwire-image/rizzdb-demo-shop
+          cp target/release/rizzdb-server target/server-image/rizzdb-server
           cp -r web/dist target/pgwire-image/assets
           cat >target/pgwire-image/Dockerfile <<'EOF'
           FROM mirror.gcr.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
@@ -200,6 +205,21 @@ jobs:
           load: true
           tags: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
 
+      - name: Build the standalone rizzdb-server image
+        if: steps.latest.outputs.skip != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: target/server-image
+          file: crates/rizzdb-server/Dockerfile
+          build-args: |
+            BINS=prebuilt
+          build-contexts: |
+            prebuilt-bins=target/server-image
+          load: true
+          tags: |
+            ${{ env.SERVER_IMAGE }}:${{ steps.latest.outputs.sha }}
+            ${{ env.SERVER_IMAGE }}:latest
+
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         if: steps.latest.outputs.skip != 'true'
         with:
@@ -210,13 +230,17 @@ jobs:
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
         if: steps.latest.outputs.skip != 'true'
 
-      - name: Push the image
+      - name: Push the images
         if: steps.latest.outputs.skip != 'true'
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
+          SERVER_TAG: ${{ env.SERVER_IMAGE }}:${{ steps.latest.outputs.sha }}
+          SERVER_LATEST: ${{ env.SERVER_IMAGE }}:latest
         run: |
           gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
           docker push "$TAG"
+          docker push "$SERVER_TAG"
+          docker push "$SERVER_LATEST"
 
       - name: Update Cloud Run service
         id: deploy
