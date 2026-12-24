@@ -431,12 +431,31 @@ fn unquote_guc_value(raw: &str) -> Option<String> {
 
 fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     let target = words.get(1).copied().unwrap_or("");
-    // Reject transaction-level / session-characteristics SETs that alter isolation or read-only mode.
-    if target == "TRANSACTION"
-        || (target == "SESSION" && words.get(2).copied() == Some("CHARACTERISTICS"))
-    {
-        return Err(Error::Unsupported {
-            message: format!("unsupported SET statement: {raw}"),
+    if target == "TRANSACTION" {
+        let rest = strip_leading_keyword(raw, "SET")
+            .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
+            .unwrap_or("");
+        rizzdb_query::validate_transaction_modes(rest)?;
+        return Ok(ControlCommand::Set {
+            param: "transaction_isolation".to_owned(),
+            value: Some("repeatable read".to_owned()),
+            local: true,
+        });
+    }
+    if target == "SESSION" && words.get(2).copied() == Some("CHARACTERISTICS") {
+        let rest = strip_leading_keyword(raw, "SET")
+            .and_then(|s| strip_leading_keyword(s, "SESSION"))
+            .and_then(|s| strip_leading_keyword(s, "CHARACTERISTICS"))
+            .and_then(|s| strip_leading_keyword(s, "AS"))
+            .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
+            .ok_or_else(|| Error::InvalidQuery {
+                message: format!("invalid SET SESSION CHARACTERISTICS statement: {raw}"),
+            })?;
+        rizzdb_query::validate_transaction_modes(rest)?;
+        return Ok(ControlCommand::Set {
+            param: "default_transaction_isolation".to_owned(),
+            value: Some("repeatable read".to_owned()),
+            local: false,
         });
     }
     let mut rest = strip_leading_keyword(raw, "SET").unwrap_or("");

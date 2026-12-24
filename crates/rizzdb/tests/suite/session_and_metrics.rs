@@ -688,5 +688,24 @@ fn embedded_facade_gucs_search_path_cancel_and_resource_bounds_parity() -> rizzd
         "expected MemoryBudgetExceeded on fts_search, got {err:?}"
     );
 
+    // 4. Embedded Connection accepts REPEATABLE READ / READ WRITE and rejects SERIALIZABLE / READ ONLY.
+    conn.execute("SET default_transaction_isolation = 'repeatable read'")?;
+    conn.execute("SET default_transaction_read_only = off")?;
+    conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE")?;
+    for bad_sql in [
+        "SET default_transaction_isolation = 'serializable'",
+        "SET default_transaction_read_only = on",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET TRANSACTION READ ONLY",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+    ] {
+        let err = conn.execute(bad_sql).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported { .. }),
+            "expected Unsupported for {bad_sql}, got {err:?}"
+        );
+    }
+
     Ok(())
 }

@@ -1345,7 +1345,35 @@ impl Connection {
             return Ok(SqlResult::Ddl);
         }
         // SET [SESSION | LOCAL] <param> (= | TO) <value | DEFAULT>
+        // Also accept SET TRANSACTION <modes> and SET SESSION CHARACTERISTICS AS TRANSACTION <modes>.
         let mut rest = trimmed[kw.len()..].trim();
+        let words_upper: Vec<String> = rest
+            .split_whitespace()
+            .take(5)
+            .map(str::to_ascii_uppercase)
+            .collect();
+        if words_upper.first().map(String::as_str) == Some("TRANSACTION") {
+            let modes = rest["TRANSACTION".len()..].trim();
+            rizzdb_query::validate_transaction_modes(modes)?;
+            return Ok(SqlResult::Ddl);
+        }
+        if words_upper.get(0..4)
+            == Some(
+                &[
+                    "SESSION".to_owned(),
+                    "CHARACTERISTICS".to_owned(),
+                    "AS".to_owned(),
+                    "TRANSACTION".to_owned(),
+                ][..],
+            )
+        {
+            let mut rem = rest;
+            for tok in ["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"] {
+                rem = rem[tok.len()..].trim();
+            }
+            rizzdb_query::validate_transaction_modes(rem)?;
+            return Ok(SqlResult::Ddl);
+        }
         let mut local = false;
         if let Some(after) = rest.get(..5).filter(|s| s.eq_ignore_ascii_case("LOCAL"))
             && rest

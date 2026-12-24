@@ -727,3 +727,107 @@ fn streaming_portal_max_rows_streams_under_tight_memory_budget_and_releases_on_c
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn isolation_level_and_read_only_enforced_across_startup_options_and_set() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let try_startup = |extra: &[(&str, &str)]| -> std::result::Result<TcpStream, String> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0");
+        for (k, v) in extra {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let len = i32::try_from(body.len() + 4).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        s.flush().unwrap();
+        loop {
+            let (tag, rbody) = read_frame(&mut s).unwrap();
+            match tag {
+                b'E' => return Err(extract_sqlstate(&rbody).unwrap_or_default()),
+                b'Z' => return Ok(s),
+                _ => {}
+            }
+        }
+    };
+
+    // 1. Startup parameters and `options` reject unsupported isolation levels and READ ONLY with 0A000.
+    for bad in [
+        ("default_transaction_isolation", "serializable"),
+        ("default_transaction_isolation", "read committed"),
+        ("transaction_isolation", "read uncommitted"),
+        ("default_transaction_read_only", "on"),
+        ("transaction_read_only", "true"),
+        ("options", "-c default_transaction_isolation=serializable"),
+        ("options", "--default_transaction_read_only=on"),
+    ] {
+        let err = try_startup(&[bad]).unwrap_err();
+        assert_eq!(err, "0A000", "expected 0A000 for startup param {bad:?}");
+    }
+
+    // 2. Startup parameters and `options` accept REPEATABLE READ and READ WRITE / off.
+    let mut s = try_startup(&[
+        ("default_transaction_isolation", "repeatable read"),
+        ("default_transaction_read_only", "off"),
+        (
+            "options",
+            "-c default_transaction_isolation=repeatable\\ read --default_transaction_read_only=off",
+        ),
+    ])
+    .expect("repeatable read + read_only=off startup should succeed");
+
+    // 3. SET / SET TRANSACTION / SET SESSION CHARACTERISTICS / BEGIN accept REPEATABLE READ & READ WRITE.
+    for ok_sql in [
+        "SET default_transaction_isolation = 'repeatable read'",
+        "SET default_transaction_read_only = off",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+        "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+        "COMMIT",
+    ] {
+        send_simple_query(&mut s, ok_sql);
+        let errs = read_query_errors(&mut s);
+        assert!(errs.is_empty(), "{ok_sql} failed unexpectedly: {errs:?}");
+    }
+
+    // 4. Unsupported isolation levels and READ ONLY fail with 0A000.
+    for bad_sql in [
+        "SET default_transaction_isolation = 'serializable'",
+        "SET default_transaction_isolation = 'read committed'",
+        "SET default_transaction_read_only = on",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET TRANSACTION READ ONLY",
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        "BEGIN READ ONLY",
+    ] {
+        send_simple_query(&mut s, bad_sql);
+        let errs = read_query_errors(&mut s);
+        assert_eq!(
+            errs,
+            vec!["0A000".to_owned()],
+            "expected 0A000 for {bad_sql}"
+        );
+    }
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

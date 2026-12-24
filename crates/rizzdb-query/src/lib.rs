@@ -81,6 +81,7 @@ pub use rizzdb_sql::scanner::{
 pub use session::{
     BeginOutcome, CommitOutcome, GucAction, GucValues, MAX_GUC_VALUE_BYTES, MAX_LOCK_WAIT_RETRIES,
     MAX_SAVEPOINT_NAME_BYTES, MAX_SAVEPOINTS_PER_TXN, SessionGucs, SqlSession, TxnBlockState,
+    validate_transaction_modes,
 };
 pub use sql::{
     CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator, Parsed,
