@@ -258,6 +258,50 @@ impl Value {
         Self::Array(arr)
     }
 
+    /// Estimated heap bytes owned by this value beyond `size_of::<Value>()` (`ADR-0113`).
+    ///
+    /// Kept exhaustive inside `value.rs` (`ADR-0026`) so adding a new `Value` variant forces its
+    /// heap footprint to be classified at compile time.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let oh = crate::query_memory::VALUE_OVERHEAD;
+        match self {
+            Self::Text(s) => s.len().saturating_add(oh),
+            Self::Json(j) => j.as_str().len().saturating_add(oh),
+            Self::Bytes(b) => b.len().saturating_add(oh),
+            Self::Array(a) => a.byte_len().saturating_add(oh),
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int16(_)
+            | Self::Int32(_)
+            | Self::Int64(_)
+            | Self::Float32(_)
+            | Self::Float64(_)
+            | Self::Decimal(_)
+            | Self::Date(_)
+            | Self::Timestamp(_)
+            | Self::Timestamptz(_)
+            | Self::Uuid(_) => 0,
+        }
+    }
+
+    /// Approximate logical payload bytes for schema-evolved default size bounding.
+    #[must_use]
+    pub fn evolved_default_bytes(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int16(_) => 2,
+            Self::Int32(_) | Self::Float32(_) | Self::Date(_) => 4,
+            Self::Int64(_) | Self::Float64(_) | Self::Timestamp(_) | Self::Timestamptz(_) => 8,
+            Self::Decimal(_) | Self::Uuid(_) => 16,
+            Self::Text(s) => s.len(),
+            Self::Json(j) => j.as_str().len(),
+            Self::Bytes(b) => b.len(),
+            Self::Array(a) => a.byte_len(),
+        }
+    }
+
     /// Widens any integer value (`Int16`, `Int32`, `Int64`) to `i64`.
     #[inline]
     pub const fn as_i64(&self) -> Option<i64> {

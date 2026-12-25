@@ -44,8 +44,9 @@ pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default cooperative statement timeout for [`ServerConfig::default`].
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default shared query memory limit for [`ServerConfig::default`] (256 MiB).
-pub const DEFAULT_QUERY_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+/// Default shared query memory limit for [`ServerConfig::default`] (32 MiB, matching the
+/// default 256 MiB engine `memory_budget` `MemoryClass::Query` share; `ADR-0113`).
+pub const DEFAULT_QUERY_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 /// Default graceful `SIGTERM` drain window for [`ServerConfig::default`] (30 seconds).
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -641,11 +642,17 @@ impl Server {
             rec.derived_rebuilt.len(),
         );
 
-        let query_pool = db.query_memory_pool().cloned().or_else(|| {
-            config
-                .query_memory_limit
-                .map(|limit| QueryMemoryPool::with_manager(limit, db.engine_arc().memory_manager()))
-        });
+        let query_pool = match (db.query_memory_pool().cloned(), config.query_memory_limit) {
+            (Some(db_pool), Some(limit)) if limit < db_pool.limit() => Some(
+                QueryMemoryPool::with_manager(limit, db.engine_arc().memory_manager()),
+            ),
+            (Some(db_pool), _) => Some(db_pool),
+            (None, Some(limit)) => Some(QueryMemoryPool::with_manager(
+                limit,
+                db.engine_arc().memory_manager(),
+            )),
+            (None, None) => None,
+        };
         let statement_timeout = match (config.statement_timeout, db.statement_timeout()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -969,12 +976,14 @@ pub fn fuzz_pgwire_bytes(
     if data.len() > MAX_FUZZ_WIRE_BYTES {
         return Vec::new();
     }
-    let query_pool = db.query_memory_pool().cloned().or_else(|| {
-        Some(QueryMemoryPool::with_manager(
-            4 * 1024 * 1024,
+    const FUZZ_QUERY_LIMIT: usize = 4 * 1024 * 1024;
+    let query_pool = match db.query_memory_pool().cloned() {
+        Some(p) if p.limit() <= FUZZ_QUERY_LIMIT => Some(p),
+        _ => Some(QueryMemoryPool::with_manager(
+            FUZZ_QUERY_LIMIT,
             db.engine_arc().memory_manager(),
-        ))
-    });
+        )),
+    };
     let Ok(drain_wake) = WakeLatch::new() else {
         return Vec::new();
     };

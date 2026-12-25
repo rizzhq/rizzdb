@@ -550,13 +550,7 @@ pub fn read_blob_metered(
 
     let _mem_guard = if let Some(mem) = memory {
         let need = u64::from(bref.len);
-        if need > 0 && mem.fail_allocations() {
-            return Err(Error::MemoryBudgetExceeded {
-                used: usize::try_from(mem.total_used().saturating_add(need)).unwrap_or(usize::MAX),
-                budget: usize::try_from(mem.total_budget()).unwrap_or(usize::MAX),
-            });
-        }
-        Some(mem.reserve_tracked(rizzdb_core::MemoryClass::Query, need))
+        Some(mem.reserve_hard(rizzdb_core::MemoryClass::Query, need)?)
     } else {
         None
     };
@@ -738,5 +732,28 @@ mod tests {
             Err(Error::MemoryBudgetExceeded { .. })
         ));
         mem.set_fail_allocations(false);
+        assert_eq!(mem.used(rizzdb_core::MemoryClass::Query), 0);
+
+        // Hard Query share cap rejects blobs larger than the remaining Query share (4096 > 2048).
+        let tight = rizzdb_core::MemoryManager::with_shares(
+            64 * 1024,
+            rizzdb_core::MemoryShares::from_budget(64 * 1024).with_query(2048),
+        );
+        let tight_reader = VfsBlobReader::with_memory(vfs.clone(), Arc::clone(&tight));
+        assert!(matches!(
+            tight_reader.read_blob(BlobKind::Text, bref),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used(rizzdb_core::MemoryClass::Query), 0);
+
+        // Global total_budget cap rejects when other classes consume headroom.
+        let global_tight = rizzdb_core::MemoryManager::new(64 * 1024);
+        let _hold = global_tight.reserve_tracked(rizzdb_core::MemoryClass::Cache, 64 * 1024 - 1024);
+        let global_reader = VfsBlobReader::with_memory(vfs, Arc::clone(&global_tight));
+        assert!(matches!(
+            global_reader.read_blob(BlobKind::Text, bref),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(global_tight.used(rizzdb_core::MemoryClass::Query), 0);
     }
 }

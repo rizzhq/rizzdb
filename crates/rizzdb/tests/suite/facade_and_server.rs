@@ -2329,3 +2329,85 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
     );
     db.close().unwrap();
 }
+
+#[test]
+fn default_query_pool_array_metering_and_share_sum_bounds() {
+    // 1. Default Database::in_memory() wires QueryMemoryPool::from_manager out of the box,
+    //    and all share caps stay <= total_budget.
+    let default_db = Database::in_memory().unwrap();
+    let default_pool = default_db
+        .query_memory_pool()
+        .expect("default Database must wire QueryMemoryPool");
+    let snap = default_db.engine_arc().memory_manager().snapshot();
+    assert_eq!(
+        default_pool.limit() as u64,
+        snap.share(rizzdb_core::MemoryClass::Query)
+    );
+    let share_sum: u64 = snap.shares.iter().copied().sum();
+    assert!(
+        share_sum <= snap.total_budget,
+        "default shares sum {share_sum} > total_budget {}",
+        snap.total_budget
+    );
+    default_db.close().unwrap();
+
+    // 2. Explicit memory_budget + query_memory_limit rebalances so share sum <= total_budget.
+    let rebalanced = Database::in_memory_with(DatabaseConfig {
+        memory_budget: Some(16 * 1024 * 1024),
+        query_memory_limit: Some(8 * 1024 * 1024),
+        workers: 0,
+        ..DatabaseConfig::default()
+    })
+    .unwrap();
+    let rsnap = rebalanced.engine_arc().memory_manager().snapshot();
+    assert_eq!(rsnap.total_budget, 16 * 1024 * 1024);
+    assert_eq!(
+        rsnap.share(rizzdb_core::MemoryClass::Query),
+        8 * 1024 * 1024
+    );
+    assert!(rsnap.shares.iter().copied().sum::<u64>() <= rsnap.total_budget);
+    rebalanced.close().unwrap();
+
+    // 3. query_memory_limit without explicit memory_budget expands total_budget so shares fit.
+    let expanded = Database::in_memory_with(DatabaseConfig {
+        memory_budget: None,
+        query_memory_limit: Some(128 * 1024 * 1024),
+        workers: 0,
+        ..DatabaseConfig::default()
+    })
+    .unwrap();
+    let esnap = expanded.engine_arc().memory_manager().snapshot();
+    assert_eq!(
+        esnap.share(rizzdb_core::MemoryClass::Query),
+        128 * 1024 * 1024
+    );
+    assert!(esnap.shares.iter().copied().sum::<u64>() <= esnap.total_budget);
+    expanded.close().unwrap();
+
+    // 4. ColumnVec::Array payloads are metered under QueryMemoryPool on both Row and Column storage.
+    for storage in [StorageKind::Row, StorageKind::Column] {
+        let db = Database::in_memory_with(DatabaseConfig {
+            storage,
+            workers: 0,
+            memory_budget: Some(8 * 1024 * 1024),
+            query_memory_limit: Some(512 * 1024),
+            ..DatabaseConfig::default()
+        })
+        .unwrap();
+        db.execute("CREATE TABLE arr_big (id INT PRIMARY KEY, tags TEXT[])")
+            .unwrap();
+        let big = "x".repeat(40_000);
+        for id in 0..30 {
+            db.execute(&format!(
+                "INSERT INTO arr_big VALUES ({id}, ARRAY['{big}', '{big}'])"
+            ))
+            .unwrap();
+        }
+        let err = db.query("SELECT id, tags FROM arr_big");
+        assert!(
+            matches!(err, Err(Error::MemoryBudgetExceeded { .. })),
+            "expected MemoryBudgetExceeded materializing large Array column on {storage:?}, got {err:?}"
+        );
+        db.close().unwrap();
+    }
+}

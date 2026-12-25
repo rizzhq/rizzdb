@@ -1061,7 +1061,9 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
 
     // Direct-run bulk_load on an empty column-primary table externalizes values above
     // `inline_value_threshold` into `.blb` files (`ADR-0089`), so a single > 16 MiB non-PK text
-    // value now succeeds cleanly and reads back intact without exceeding `MAX_GROUP_BYTES`.
+    // value succeeds without exceeding `MAX_GROUP_BYTES`. Reading that > 16 MiB blob back under
+    // this 128 KiB engine's 16 KiB `Query` share must fail cleanly with `MemoryBudgetExceeded`
+    // (`ADR-0113`), while reopening or reading under a standard `memory_budget` reads back intact.
     let (bulk_tbl, _) = e.create_table(table("bulk_cap")).unwrap();
     let huge = "x".repeat(rizzdb_log::wal::MAX_RECORD + 128);
     let report = e
@@ -1076,10 +1078,40 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         .unwrap();
     assert_eq!(report, 1);
     let tx = e.begin();
-    let rows = tx.scan(bulk_tbl).unwrap();
+    assert!(
+        matches!(
+            tx.scan(bulk_tbl),
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+        ),
+        "16 MiB blob decode must be bounded by the 128 KiB engine's Query share"
+    );
+    drop(tx);
+
+    // On a standard-budget engine (32 MiB Query share), the same > 16 MiB blob reads back intact.
+    let bulk_vfs = SimVfs::new(4305);
+    let bulk_engine = Engine::create(
+        shared(&bulk_vfs),
+        config(RowStorage::Column, LsmConfig::standard()),
+    )
+    .unwrap();
+    let (bulk_tbl_std, _) = bulk_engine.create_table(table("bulk_cap_std")).unwrap();
+    let std_report = bulk_engine
+        .bulk_load(
+            bulk_tbl_std,
+            vec![Row::new(vec![
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::text(&huge),
+            ])],
+        )
+        .unwrap();
+    assert_eq!(std_report, 1);
+    let std_tx = bulk_engine.begin();
+    let rows = std_tx.scan(bulk_tbl_std).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.values()[2], Value::text(&huge));
-    drop(tx);
+    drop(std_tx);
+    bulk_engine.close().unwrap();
 
     // Two tables both accumulate ~22 KiB active memtables (`22 + 22 = 44 KiB > 32 KiB` fixed
     // write buffer). Writing to `t2` must wake `t1` and then `t2` as `Stall::Budget` rotates,

@@ -17,14 +17,17 @@ Enforce `ADR-0113`'s memory-accounting invariants statically in CI and `--pre-pu
 operators, codecs, index stores, and server handlers cannot silently reintroduce untracked
 `O(N)` allocations or brake-free accounting:
 
-1. **`clippy.toml` workspace-wide bans:**
-   - Disallow `rizzdb_core::MemoryManager::unlimited` outside tests.
-   - Disallow `rizzdb_core::MemoryManager::reserve_mandatory`, `MemoryGuard::grow_mandatory`,
-     and `MemoryGuard::resize_mandatory` outside explicit audited `#[allow]` sites (startup WAL
-     replay).
-   - Disallow `rizzdb_query::QueryMemoryPool::new` outside tests (production code must bind to
-     the engine `MemoryManager` via `with_manager` / `from_manager`).
-2. **`cargo xtask check-disallowed` (default-on crate coverage + small explicit allowlist):**
+1. **Workspace-internal memory method bans in `cargo xtask check-disallowed` (AST-aware,
+   production code only — excludes `#[cfg(test)]` without bloating standalone
+   `tests/fixtures/disallowed`):**
+   - Disallow `MemoryManager::unlimited` outside tests.
+   - Disallow `MemoryManager::reserve_mandatory`, `MemoryGuard::grow_mandatory`, and
+     `MemoryGuard::resize_mandatory` outside explicit audited `// mem-mandatory: <reason>` sites
+     (startup WAL replay).
+   - Disallow `QueryMemoryPool::new` outside tests (production code must bind to the engine
+     `MemoryManager` via `with_manager` / `from_manager`).
+2. **Data-path structural rules in `cargo xtask check-disallowed` (default-on crate coverage +
+   small explicit allowlist):**
    - **Data-path struct collection fields:** across `rizzdb-exec`, `rizzdb-lsm`, `rizzdb-txn`,
      `rizzdb-store`, `rizzdb-index`, and `rizzdb-server` (excluding a small explicit file
      allowlist such as `explain.rs`, `cost.rs`, `testing/`), require `Vec`, `HashMap`,
@@ -33,7 +36,8 @@ operators, codecs, index stores, and server handlers cannot silently reintroduce
      justification marker (mirroring `// thread-local:` and `// lock:`).
    - **Exhaustive byte estimators:** forbid `_ =>` wildcard arms inside `*_bytes` / `approx_bytes`
      functions in `rizzdb-core` and `rizzdb-index` so new enum variants cannot default to `0 B`.
-   - **Single `unsafe impl Allocator` site:** keep `unsafe_code()` tightly allowlisted to
-     `crates/rizzdb-bench/src/peak.rs` and `crates/rizzdb-core/src/memory/alloc.rs`.
+   - **Single `unsafe` allocator site:** keep `unsafe_code()` tightly allowlisted to the audited
+     allocator module(s) (`crates/rizzdb-core/src/memory/alloc.rs`, and
+     `crates/rizzdb-bench/src/peak.rs` if kept).
 3. **Tests:** fixture-backed unit tests in `tools/xtask/src/lint/tests.rs` proving every new rule
-   flags violations and accepts valid allowlisted / `// mem-bounded:` code.
+   flags violations and accepts valid allowlisted / `// mem-bounded:` / `// mem-mandatory:` code.

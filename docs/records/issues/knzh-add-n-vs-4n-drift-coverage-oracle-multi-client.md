@@ -40,8 +40,20 @@ inspired by `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`):
      to `MemoryManager` (default `None` in the embedded library so `loom` and embedders remain
      unaffected).
    - Install a thin, abort-free `CountingAlloc<A = std::alloc::System>` generic over any
-     `GlobalAlloc` in the `rizzdb-server` binary (no hard abort cap) wired to `MemoryManager`,
-     exposing `rizzdb_memory_untracked_bytes` in Prometheus/JSON metrics and an optional soft
-     admission-control ceiling that triggers `reclaim()` or rejects new allocations with
-     `MemoryBudgetExceeded` before the Linux OOM killer fires (keeping the backing allocator
-     trivially swappable for `MS-0048` standalone `musl` + allocator evaluation).
+     `GlobalAlloc` (hosted in `rizzdb-core::memory::alloc`) in the `rizzdb-server` binary (no hard
+     abort cap) wired to `MemoryManager`, exposing `rizzdb_memory_untracked_bytes` (and unified
+     `MemoryManager` fields) in both Prometheus (`/metrics`) and JSON (`/metrics.json`) metrics,
+     plus an optional soft admission-control ceiling that triggers `reclaim()` or rejects new
+     allocations with `MemoryBudgetExceeded` before the Linux OOM killer fires (comparing against
+     live allocated bytes, never raw OS RSS, and keeping the backing allocator trivially swappable
+     for `MS-0048`).
+4. **Per-query real allocation telemetry (`QueryAllocScope` + `EXPLAIN ANALYZE`):**
+   - Add a lightweight thread-local `QueryAllocScope` (and `PauseScope` around shared
+     `BlockCache`/`RowCache` allocations/evictions, with thread-local batching to avoid atomic RMW
+     overhead on every small allocation) observed by `CountingAlloc<A>` so every query running on
+     a thread (including `rizzdb-server` thread-per-connection and `portal_stream` worker threads)
+     records real `alloc_bytes`, `alloc_count`, and `peak_live_bytes` alongside `QueryMemoryPool`
+     tracked peak.
+   - Surface these real per-query allocation stats in `EXPLAIN ANALYZE` output (verified over
+     `pgwire` against `rizzdb-server`) and per-query drift diagnostics, with zero overhead when no
+     `CountingAlloc` is installed in embedded usage.

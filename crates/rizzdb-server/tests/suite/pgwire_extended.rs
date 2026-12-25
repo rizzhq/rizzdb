@@ -4578,3 +4578,42 @@ fn pgwire_hostile_binary_array_utf8_numeric_float_and_ddl_desync() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_array_column_materialization_enforces_query_memory_limit() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(512 * 1024),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    assert_eq!(
+        handle.database_metrics().query_memory_limit_bytes,
+        Some(512 * 1024)
+    );
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+    c.simple_query("CREATE TABLE arr_wire (id INT PRIMARY KEY, tags TEXT[])");
+    let big = "a".repeat(40_000);
+    for id in 0..30 {
+        c.simple_query(&format!(
+            "INSERT INTO arr_wire VALUES ({id}, ARRAY['{big}', '{big}'])"
+        ));
+    }
+    let (msgs, status) = c.simple_query("SELECT id, tags FROM arr_wire");
+    assert_eq!(status, b'I');
+    let err = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .expect("oversized Array query over pgwire must fail with 53200");
+    let code_msg = parse_error_code_and_msg(&err.body);
+    assert!(
+        code_msg.starts_with("53200:"),
+        "expected SQLSTATE 53200, got {code_msg}"
+    );
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

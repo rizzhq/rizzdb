@@ -156,7 +156,31 @@ impl DatabaseConfig {
             cfg.durable.segment_size = seg;
         }
         if let Some(limit) = self.query_memory_limit {
-            cfg.memory_shares = Some(cfg.lsm.memory_shares().with_query(limit as u64));
+            let limit_u64 = limit as u64;
+            let mut shares = if self.memory_budget.is_none() {
+                let default_shares = cfg.lsm.memory_shares();
+                if cfg.lsm.memory_budget != u64::MAX && limit_u64 > default_shares.query {
+                    let extra = limit_u64.saturating_sub(default_shares.query);
+                    cfg.lsm.memory_budget = cfg.lsm.memory_budget.saturating_add(extra);
+                }
+                default_shares.with_query(limit_u64)
+            } else {
+                let mut s = rizzdb_core::MemoryShares::from_budget_with_query(
+                    cfg.lsm.memory_budget,
+                    limit_u64,
+                );
+                if !cfg.lsm.block_cache_enabled() {
+                    s.cache = 0;
+                }
+                s
+            };
+            if cfg.lsm.memory_budget != u64::MAX {
+                debug_assert!(shares.total() <= cfg.lsm.memory_budget);
+                if shares.query > cfg.lsm.memory_budget {
+                    shares.query = cfg.lsm.memory_budget;
+                }
+            }
+            cfg.memory_shares = Some(shares);
         }
         if let Some(spill) = self.write_set_spill_bytes {
             cfg.write_set_spill_bytes = spill;
@@ -171,7 +195,8 @@ impl DatabaseConfig {
 /// background maintenance error.
 pub struct Database {
     engine: Arc<Engine>,
-    /// The read queries' memory pool (`DatabaseConfig::query_memory_limit`).
+    /// The read queries' memory pool (`DatabaseConfig::query_memory_limit` or the engine's
+    /// default `MemoryClass::Query` share; `ADR-0113`).
     query_pool: Option<Arc<QueryMemoryPool>>,
     /// Cooperative per-statement deadline (`DatabaseConfig::statement_timeout`).
     statement_timeout: Option<Duration>,
@@ -262,11 +287,22 @@ impl Database {
 
     fn with_engine(engine: Engine, config: &DatabaseConfig) -> Self {
         let memory = engine.memory_manager();
+        let query_share = memory.share(rizzdb_core::MemoryClass::Query);
+        let query_pool = match config.query_memory_limit {
+            Some(limit) => {
+                let effective = if query_share == u64::MAX {
+                    limit
+                } else {
+                    limit.min(usize::try_from(query_share).unwrap_or(usize::MAX))
+                };
+                Some(QueryMemoryPool::with_manager(effective, memory))
+            }
+            None if query_share != u64::MAX => Some(QueryMemoryPool::from_manager(memory)),
+            None => None,
+        };
         Self {
             engine: Arc::new(engine),
-            query_pool: config
-                .query_memory_limit
-                .map(|limit| QueryMemoryPool::with_manager(limit, memory)),
+            query_pool,
             statement_timeout: config.statement_timeout,
             seq_state: Arc::new(std::sync::Mutex::new(
                 rizzdb_query::SessionSeqState::default(),

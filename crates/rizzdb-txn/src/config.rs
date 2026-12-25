@@ -287,8 +287,8 @@ pub struct EngineConfig {
     /// LSM settings.
     pub lsm: LsmConfig,
     /// Optional explicit per-component fixed memory shares (`ADR-0088`). When `None`, derived
-    /// from [`LsmConfig::memory_shares`] (`50%` cache, `25%` write buffer, `12.5%` index deltas,
-    /// `12.5%` query pool).
+    /// from [`LsmConfig::memory_shares`] (`37.5%` cache, `18.75%` write buffer, `12.5%` index
+    /// deltas, `12.5%` query pool, `6.25%` each for resident meta, txn spill, and maintenance).
     pub memory_shares: Option<rizzdb_core::MemoryShares>,
     /// Maximum distinct live values per bitmap-index position (`16_777_216` default, capped at
     /// `u32::MAX − 1`; exceeding it fails the build or disconnects the index without panicking).

@@ -14,7 +14,7 @@ mod otel_monitoring;
 /// `otel_monitoring` and `seed::tests::seed_small_and_reopen_idempotent`).
 pub(crate) fn open_in_memory() -> (Database, Arc<EventStore>) {
     let mut cfg = DatabaseConfig::embedded();
-    cfg.memory_budget = Some(128 * 1024 * 1024);
+    cfg.memory_budget = Some(256 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
     let db = Database::in_memory_with(cfg).expect("in_memory_with");
