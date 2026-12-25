@@ -10,6 +10,7 @@ use crate::authority::{ComponentEdit, lock_manifest};
 use crate::{EngineInner, locks};
 
 /// Retires files created by an aborted direct-run bulk load when dropped without installation.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct BulkFileGuard {
     queue: rizzdb_log::checkpoint::RetireQueue,
     files: Vec<(rizzdb_log::files::FileId, rizzdb_log::files::FileKind)>,

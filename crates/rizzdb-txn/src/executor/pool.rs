@@ -80,6 +80,7 @@ struct Entry {
 }
 
 /// The pool's state (one mutex).
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct State {
     tasks: BTreeMap<TaskId, Entry>,
     ready: VecDeque<TaskId>,
@@ -508,6 +509,7 @@ pub struct PoolStats {
 /// The engine's executor (ADR-0042 decision 2): `workers` threads take ready tasks from one
 /// queue; an idle task parks until it is woken, its timer passes or the fallback tick. Keeps a
 /// task's panic message instead of losing it; stops and joins its threads on shutdown or drop.
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct WorkerPool {
     shared: std::sync::Arc<Shared>,
     workers: usize,

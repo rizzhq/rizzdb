@@ -462,17 +462,6 @@ pub fn validate_blob_file_unreferenced(vfs: &dyn Vfs, id: FileId) -> Result<(Fil
     Ok((fref, footer))
 }
 
-/// Reads, CRC-verifies, and decodes one out-of-row blob referenced by `(kind, bref)` from `vfs`.
-///
-/// # Errors
-///
-/// `Error::CheckpointCorrupted` or VFS I/O errors on framing, bounds, checksum, or UTF-8/JSON
-/// failure.
-pub fn read_blob(vfs: &dyn Vfs, kind: BlobKind, bref: BlobRef) -> Result<Value> {
-    let unlimited = rizzdb_core::MemoryManager::unlimited();
-    read_blob_metered(vfs, kind, bref, &unlimited)
-}
-
 /// Reads, CRC-verifies, and decodes one out-of-row blob referenced by `(kind, bref)` from `vfs`,
 /// backing the decode output buffer with a [`rizzdb_core::TrackedBuf`] bounded by `memory`
 /// (`MemoryClass::Query`, `ADR-0088`, `ADR-0113`).

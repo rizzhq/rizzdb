@@ -36,6 +36,7 @@ pub(crate) use crate::seg_store::{
 
 /// Per-position atomic metrics for a live segmented bitmap index.
 #[derive(Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct BitmapMetrics {
     /// Per-position count of row mutations applied to this index's dirty sets.
     pub(crate) dirty_inserts: Vec<AtomicU64>,
@@ -581,6 +582,7 @@ impl SegmentFamily for BitmapFamily {
 
 /// Plain mutable base-build accumulator for `BitmapFamily` (avoids per-row `Vec<Value>`
 /// allocations and persistent `PMap`/`PBitmap` CoW overhead during bulk index builds).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct BitmapBulkBuilder {
     positions: Vec<BTreeMap<Value, Candidates>>,
     live_ins: Candidates,

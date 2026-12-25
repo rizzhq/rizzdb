@@ -38,6 +38,7 @@ const MAX_CHUNKED_KEY_REFS_PER_INDEX: usize = 4_096;
 
 /// Compact conflict summary recorded for one chunked transaction (`ADR-0081`).
 #[derive(Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct ChunkedCommitConflict {
     pub commit_ts: Timestamp,
     /// Per-table roaring bitmap of modified `RowId.sequence` values (`<= u32::MAX`).
@@ -145,6 +146,7 @@ impl ChunkedCommitConflict {
 /// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
 /// section (inside the commit mutex), so it has no lock of its own.
 #[derive(Debug, Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
     rows: HashMap<(TableId, RowId), Timestamp>,

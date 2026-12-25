@@ -222,6 +222,7 @@ impl std::fmt::Debug for Maintenance {
 
 /// Engine configuration.
 #[derive(Clone)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct EngineConfig {
     /// Durable layer configuration (`durable.preallocate` is set from
     /// [`EngineConfig::wal_preallocation`] when the engine is created or opened).

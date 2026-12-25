@@ -362,6 +362,7 @@ pub fn droppable(levels: &Levels, l: usize, i: usize, horizon: Timestamp) -> u64
 /// A planned compaction: its inputs, output level and the drop rule's horizon and base-level
 /// sources, fixed when picked.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct CompactionPlan {
     /// The tree.
     pub tree: Tree,
@@ -558,6 +559,7 @@ fn key_disjoint(runs: &[Arc<RunHandle>]) -> bool {
 
 /// Picks compactions of one tree; holds the per-level round-robin cursors (in memory).
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Picker {
     cursors: Vec<Option<Box<[u8]>>>,
 }
@@ -875,6 +877,7 @@ pub struct CompactionOutput {
 /// far. Every file it creates is listed by [`Compaction::files`] (retired by the caller if the
 /// compaction fails, is cancelled or its install is stale). After a step's error the
 /// compaction is failed: further steps return an error.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Compaction {
     plan: CompactionPlan,
     options: RunOptions,

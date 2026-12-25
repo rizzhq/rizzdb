@@ -25,6 +25,7 @@ const FIRST_BATCH_ROWS: usize = 4;
 
 /// The rows of a range as bounded batches in `RowId` order ([`Txn::scan_range_cursor`],
 /// [`Txn::index_ranges_cursor`]). An iterator of batches; after an error it ends.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RowCursor<'t> {
     txn: &'t Txn<'t>,
     table: TableId,

@@ -33,6 +33,7 @@ const RANGE_ESTIMATE_MIN_ENTRIES: u64 = 4096;
 
 /// What the filter and the sort say about the table's columns.
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Facts {
     /// Conjuncts comparing a column with a constant or parameter: `(slot, op, value)`, the
     /// operator as seen from the column.
@@ -223,6 +224,7 @@ enum Member {
 /// The keys of a point read that answers the whole filter: its only conjunct pins one
 /// column (`col = v`, `col IN (...)`).
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Points(Vec<Member>);
 
 impl Points {
@@ -717,6 +719,7 @@ pub(crate) enum Prefilter {
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
 /// conjuncts bind it: equalities on a prefix, then an `IN` set or bounds on the next column
 /// (after an `IN` set, bounds on the column after it).
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct KeyUse<'f> {
     eq: Vec<&'f TypedExpr>,
     lead_in: Option<&'f [Member]>,
@@ -1041,6 +1044,7 @@ pub(crate) struct Target<'a> {
 /// A table's primary key as the key read uses it: the key columns' slots, index columns and
 /// types.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PkKey {
     slots: Vec<usize>,
     icols: Vec<IndexColumn>,
@@ -1261,6 +1265,7 @@ pub(crate) fn choose_with_base(
     // The rows of the JSON-path tests (and base_rows when given), how many conjuncts they answer,
     // which table slots their scalar bitmap conjuncts already cover, and whether they answer every
     // conjunct of `facts`.
+    // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
     struct CandRows {
         set: Arc<Candidates>,
         used: Vec<IndexId>,
@@ -1704,6 +1709,7 @@ fn bitmap_conds(
 
 /// The bitmap conditions of a table's filter: their scan, the slot and conjunct count of each,
 /// and the estimated candidates and table rows.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct BitmapConds {
     scan: BitmapScan,
     slots: Vec<usize>,
@@ -1749,6 +1755,7 @@ fn stop_entries(n: usize, residual: usize, eqs: usize, entries: u64) -> u64 {
 
 /// The rows the JSON-path bitmap indexes keep, the indexes, how many conjuncts they answer,
 /// whether that is all of them, and the cost of reading the rows by id.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct JsonRows {
     set: Candidates,
     used: Vec<IndexId>,
@@ -2695,6 +2702,7 @@ pub(crate) enum BitmapCondAgg<'a> {
 }
 
 /// Resolved bitmap histogram positions for a batch of [`BitmapCondAgg`] items.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct ResolvedCondAggs {
     counts: Vec<FacetIndexColumn>,
     item_col_idx: Vec<Option<usize>>,
@@ -2901,6 +2909,7 @@ pub(crate) fn bitmap_conditional_counts(
 }
 
 /// Resolved banded-bitmap range plan for `COUNT(*)`.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct BandedCountPlan {
     index_id: IndexId,
     index_name: String,

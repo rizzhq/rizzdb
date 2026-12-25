@@ -232,6 +232,7 @@ fn equi_join_pair<'a>(
 
 /// One input of the `FROM` clause: a table or a derived table.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Leaf {
     from: BoundFrom,
     /// The table, when the input is one.
@@ -562,6 +563,7 @@ fn i64_at(col: &Column, i: usize) -> Option<i64> {
 }
 
 /// Build rows grouped by key: group `g`'s rows are `rows[start[g]..start[g + 1]]`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Groups<K> {
     map: HashMap<K, u32, Fx>,
     start: rizzdb_core::TrackedVec<usize>,
@@ -769,6 +771,7 @@ impl KeyTable {
 }
 
 /// Looks up the build rows of each probe row of `keys`.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct Prober<'a> {
     table: &'a KeyTable,
     keys: Vec<&'a Column>,
@@ -813,6 +816,7 @@ impl<'a> Prober<'a> {
 }
 
 /// A hashed side.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Build {
     cols: Vec<Column>,
     len: usize,
@@ -881,6 +885,7 @@ impl Build {
 }
 
 /// One join of the chain, as it runs.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct Step {
     kind: JoinKind,
     /// The key columns or expressions of a probe batch.
@@ -894,6 +899,7 @@ struct Step {
 }
 
 /// A step's hashed side.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Hashed {
     build: Build,
     /// The build side is the first table and the probe side the second (an inner join whose
@@ -1125,6 +1131,7 @@ fn probe_chunk(
 
 /// One join as bound: its kind and the conjuncts it runs (statement slots).
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct Join {
     kind: JoinKind,
     /// `ON`, and the inner join's `WHERE` conjuncts that first have their columns here.
@@ -1135,6 +1142,7 @@ struct Join {
 
 /// A planned join of a statement's `FROM` tables, producing the columns of `read`.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct JoinPlan {
     leaves: Vec<Leaf>,
     /// The leaf and its slot of each statement slot.
@@ -2054,6 +2062,7 @@ struct Pending {
 }
 
 /// The joined rows of a [`JoinPlan`], as batches of its `read` columns.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct Joined<'a> {
     plan: &'a JoinPlan,
     env: Env<'a>,
@@ -2448,6 +2457,7 @@ enum GraceJoinStep<'a> {
     Spilled(Box<SpilledJoinState<'a>>),
 }
 
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct InMemoryJoinStep<'a> {
     env: Env<'a>,
     step: Step,
@@ -2460,6 +2470,7 @@ struct InMemoryJoinStep<'a> {
     unmatched_cursor: usize,
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SpilledJoinState<'a> {
     env: Env<'a>,
     storage: &'a dyn Storage,
@@ -2495,6 +2506,7 @@ enum ActiveJoinPart<'a> {
     ChunkedBnl(Box<ChunkedBnlPart<'a>>),
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct ChunkedBnlPart<'a> {
     /// Kept alive until `build_reader` finishes so Drop deletes the file only after reading.
     _build_sf: rizzdb_txn::SpillFile,

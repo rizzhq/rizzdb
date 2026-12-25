@@ -12,7 +12,7 @@ use rizzdb_core::{
     TableId, Timestamp, Value, ValueRange,
 };
 use rizzdb_log::SimVfs;
-use rizzdb_log::blob::{BlobFileWriter, read_blob};
+use rizzdb_log::blob::BlobFileWriter;
 use rizzdb_log::files::FileId;
 use rizzdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use rizzdb_lsm::colscan::{ColumnChunks, ColumnScanInput, ColumnScanStats, LsmColumnScan};
@@ -49,7 +49,12 @@ impl CountingBlobReader {
 impl BlobReader for CountingBlobReader {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        read_blob(self.vfs.as_ref(), kind, bref)
+        rizzdb_log::blob::read_blob_metered(
+            self.vfs.as_ref(),
+            kind,
+            bref,
+            &rizzdb_core::MemoryManager::unlimited(),
+        )
     }
 }
 

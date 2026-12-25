@@ -133,6 +133,7 @@ pub fn value_decoded_bytes(val: &Value) -> usize {
 /// Byte buffer whose every write enforces a hard upper bound (`MAX_DECOMPRESSED_BYTES` by
 /// default) **before** growing the underlying `Vec<u8>`.
 #[derive(Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct BoundedByteSink {
     buf: Vec<u8>,
     limit: usize,

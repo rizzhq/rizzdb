@@ -27,6 +27,7 @@ pub(crate) const OUT_BATCH_ROWS: usize = 1024;
 
 /// A planned single-table `SELECT`.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct SelectPlan {
     source: Source,
     filter: Option<TypedExpr>,
@@ -90,6 +91,7 @@ pub(crate) enum Source {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Union {
     arms: Vec<crate::subquery::Statement>,
     /// Set operator and `ALL` flag for each arm after the first (`ops.len() + 1 == arms.len()`).
@@ -99,6 +101,7 @@ pub(crate) struct Union {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct TableSource {
     table: TableId,
     def: Arc<TableDef>,
@@ -2811,6 +2814,7 @@ impl SelectPlan {
 /// A read of primary-key points that is the whole statement: the filter only pins the
 /// single-column key, and the outputs are read columns.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PointGet {
     points: Points,
     /// The key's type.
@@ -2896,6 +2900,7 @@ impl PointGet {
 
 /// The compiled filter and outputs of a plan.
 #[derive(Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct Compiled {
     filter: Option<Arc<CompiledExpr>>,
     outputs: Vec<Arc<CompiledExpr>>,
@@ -3058,6 +3063,7 @@ impl Iterator for Input<'_> {
 }
 
 /// The rows of a union's arms, one arm after the other.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct UnionRows<'a> {
     arms: &'a [crate::subquery::Statement],
     distinct_arms: usize,
@@ -3234,6 +3240,7 @@ fn nulls(n: usize) -> ResultBatch {
 }
 
 /// Filtered and projected batches, distinct when the plan asks, in input order.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct Rows<'a> {
     visible: usize,
     distinct: bool,
@@ -3412,6 +3419,7 @@ fn row_bytes(row: &[Value]) -> usize {
 /// Every row of its input, sorted by the plan's keys (a stable sort keeps input order among
 /// equal keys, spilling sorted runs to disk when exceeding the memory budget; ADR-0080), in
 /// batches of the visible columns.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct Sorted<'a> {
     rows: crate::spill::SortedRowIter<'a>,
     types: Vec<DataType>,
@@ -3745,6 +3753,7 @@ impl Iterator for HeldLockingBatches<'_> {
 
 /// Bounded max-heap entry for two-phase Top-N late materialization: compares by `(keys, seq)`
 /// using [`cmp_order`], so `BinaryHeap::peek` holds the worst row currently in the top `k`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct LateTopEntry {
     keys: Vec<Value>,
     seq: u64,
@@ -3808,6 +3817,7 @@ fn remap_slot_map(e: &mut TypedExpr, slot_map: &std::collections::HashMap<usize,
 /// Phase-2 streaming iterator for two-phase Top-N late materialization: fetches full columns,
 /// JSON projections, and FTS columns in bounded `RowId` chunks (`LATE_FETCH_CHUNK`) so wide-row
 /// high-`LIMIT` queries stay within tight query memory budgets.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct LateMaterializeIter<'a> {
     plan: &'a SelectPlan,
     table: &'a TableSource,

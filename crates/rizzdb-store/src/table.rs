@@ -565,6 +565,7 @@ pub fn read_all(
 
 /// One chunk of [`TableReader::index_entries`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct IndexChunk {
     /// Visible entries and their rows, in entry order.
     pub entries: Vec<(Key, RowId)>,

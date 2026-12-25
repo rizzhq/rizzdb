@@ -15,6 +15,7 @@ type Version = (Timestamp, Option<u32>);
 /// Versions per row, ascending timestamp, with their values in typed columns. Text columns are
 /// dictionary codes.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct DeltaStore {
     versions: BTreeMap<RowId, VecDeque<Version>>,
     /// One typed column per column; slot `k` of each holds one version's values.

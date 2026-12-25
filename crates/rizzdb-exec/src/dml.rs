@@ -25,6 +25,7 @@ pub(crate) enum Write {
 
 /// `INSERT`: rows from `VALUES` or a query, completed with defaults and checked.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Insert {
     table: TableId,
     def: Arc<TableDef>,
@@ -60,6 +61,7 @@ enum Arbiter {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct ConflictUpdate {
     changed: Vec<ColumnId>,
     assigns: Vec<Assign>,
@@ -74,6 +76,7 @@ enum InsertSource {
 
 /// `UPDATE`: the rows of `target`, found by their primary key, get new values of `changed`.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Update {
     table: TableId,
     def: Arc<TableDef>,
@@ -103,6 +106,7 @@ enum Assign {
 /// An expression over a stored row (and, in `ON CONFLICT`, the `EXCLUDED` row); its slot `i`
 /// reads column `inputs[i].1` of the `EXCLUDED` row when `inputs[i].0`.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct RowSlots {
     plan: RowExprPlan,
     inputs: Vec<(bool, ColumnId)>,
@@ -155,6 +159,7 @@ impl RowSlots {
 
 /// `DELETE`: the rows of `target`, found by their primary key.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Delete {
     table: TableId,
     def: Arc<TableDef>,
@@ -168,6 +173,7 @@ pub(crate) struct Delete {
 
 /// A `RETURNING` list over a row of the table's live columns.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Returning {
     columns: Vec<(String, DataType)>,
     items: Vec<Item>,
@@ -186,6 +192,7 @@ enum Item {
 
 /// What a write did: the rows it affected, and its `RETURNING` rows.
 #[derive(Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct WriteResult {
     /// The rows inserted, updated or deleted.
     pub affected: usize,
@@ -202,6 +209,7 @@ pub struct WriteResult {
 const MAX_CAPTURED: usize = 256;
 
 /// The keys of rows written, when a run records them.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct Capture(Option<Vec<Vec<Value>>>);
 
 impl Capture {

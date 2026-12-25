@@ -142,6 +142,7 @@ pub(crate) fn extract(
 
 /// The full-text calls of a statement and how its read uses them.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Fts {
     /// Each call, computed as the column after the read's table columns (and any JSON-path
     /// projections), in order.

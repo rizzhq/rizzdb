@@ -177,6 +177,7 @@ impl JsonKey {
 /// Deduplicated set of indexable keys extracted from one row's JSON column value outside the
 /// global commit lock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct PreparedJsonKeySet {
     /// Document exceeded flatten depth or `MAX_JSON_BITMAP_PATH_LEN`.
     pub overflow_any: bool,
@@ -1197,6 +1198,7 @@ impl JsonBitmapDelta {
 
 /// One cached decoded data block of a JSON bitmap segment: sorted `(JsonKey, Candidates)` pairs.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct JsonBitmapBlock {
     /// Strictly ascending keys with non-empty bitmaps.
     pub entries: Vec<(JsonKey, Candidates)>,
@@ -1255,6 +1257,7 @@ pub struct JsonBlockDirEntry {
 
 /// Fixed metadata of a JSON bitmap `.seg` file.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct JsonSegmentMeta {
     /// Index identifier.
     pub index: IndexId,
@@ -1306,6 +1309,7 @@ pub struct JsonSegmentExpect {
 }
 
 /// Streaming writer for one immutable JSON bitmap `.seg` file (`IndexSegmentFamily::JsonBitmap`).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct JsonBitmapSegmentWriter {
     vfs_file: Box<dyn VfsFile>,
     file_id: FileId,
@@ -2253,6 +2257,7 @@ pub fn merge_json_bitmap_segments(
 
 /// Wait-free immutable snapshot of one segmented JSON path bitmap index (`ADR-0083`).
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct JsonBitmapSnapshot {
     /// Index identifier.
     pub index: IndexId,

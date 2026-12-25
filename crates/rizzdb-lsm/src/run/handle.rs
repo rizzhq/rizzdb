@@ -1229,6 +1229,7 @@ impl Drop for RunHandle {
 /// such a cluster's chunks are written column by column. Pinned with the directory: one
 /// offset per chunk index per cluster.
 #[derive(Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct Clusters {
     /// Each cluster's first group, ascending (every cluster of the run, so a group's is found
     /// by a search), and the group after its last.

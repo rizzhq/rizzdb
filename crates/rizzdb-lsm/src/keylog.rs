@@ -110,6 +110,7 @@ fn start_of(entries: &[KeyEntry], from: Bound<&[u8]>) -> usize {
 /// A key-run merge computed outside every lock, to install with
 /// [`KeyLogWriter::install_merged_run`].
 #[derive(Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct MergedKeyRun {
     inputs: Vec<Arc<KeyRun>>,
     run: Arc<KeyRun>,
@@ -598,6 +599,7 @@ impl KeyLogRoot {
 
 /// A cursor over a key log root's entries in entry order (see [`KeyLogRoot::cursor`]),
 /// yielding `(key, ts, owner)` with `owner` `None` for a tombstone.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct KeyLogCursor {
     runs: Arc<[Arc<KeyRun>]>,
     tail: Box<[KeyEntry]>,
@@ -699,6 +701,7 @@ impl Iterator for KeyLogCursor {
 
 /// Reverse cursor over a [`KeyLogRoot`], yielding `(key, ts, owner)` in `(key DESC, ts DESC)`
 /// order.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct KeyLogRevCursor {
     runs: Arc<[Arc<KeyRun>]>,
     tail: Box<[KeyEntry]>,

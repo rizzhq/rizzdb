@@ -31,6 +31,7 @@ enum Node<K, V> {
 }
 
 #[derive(Clone)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Leaf<K, V> {
     keys: Vec<K>,
     vals: Vec<V>,
@@ -39,6 +40,7 @@ struct Leaf<K, V> {
 /// `keys[i]` separates `children[i]` and `children[i + 1]`: every key of `children[i]` is
 /// below it, every key of `children[i + 1]` at or above it.
 #[derive(Clone)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Internal<K, V> {
     keys: Vec<K>,
     children: Vec<Arc<Node<K, V>>>,
@@ -493,6 +495,7 @@ impl<K: Ord + Clone + fmt::Debug, V: Clone + fmt::Debug> fmt::Debug for PMap<K, 
 
 /// In-order iterator over a key range: the ancestors of the current leaf with the next child
 /// to visit, and the position in the leaf.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct Range<'a, K, V> {
     stack: Vec<(&'a Internal<K, V>, usize)>,
     leaf: Option<&'a Leaf<K, V>>,

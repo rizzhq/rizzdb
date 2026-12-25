@@ -25,6 +25,7 @@ use super::{
 /// Durability state, changed only under the manifest mutex (`component`, `uninstalled`) or by
 /// the capture (`capture`, commit section). A rank-7 mutex held O(1) or O(uninstalled).
 #[derive(Debug, Default)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct Durability {
     pub(super) component: Option<LsmEntry>,
     /// Oldest first.
@@ -797,6 +798,7 @@ impl DurableComponent for LsmAuthority {
 }
 
 /// Output of [`LsmAuthority::bulk_load_write`].
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BulkLoadRuns {
     /// Persisted row-tree runs at the deepest level.
     pub rows: Vec<RunRef>,
@@ -1043,6 +1045,7 @@ impl LsmAuthority {
             let mut group_blob_ids: Vec<u64> = Vec::new();
 
             type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
+            // mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
             struct PendingGroup {
                 rx: OneShotReceiver<EncodedGroup>,
                 fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,
@@ -1434,6 +1437,7 @@ const MAX_BULK_KEY_SPILL_FANIN: usize = 16;
 
 /// Heap item for k-way merge over sorted primary-key `Tree::Index(pk_id)` spill runs.
 #[derive(Eq, PartialEq)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SpillMergeItem {
     key: Vec<u8>,
     owner: u64,
@@ -1461,6 +1465,7 @@ impl PartialOrd for SpillMergeItem {
 /// encoded as `enc(pk) || seq_be_8 -> seq_le_8`), compacting older spill runs whenever fan-in
 /// reaches the adaptive memory/FD ceiling so peak RAM and open file descriptors remain strictly
 /// bounded even for multi-gigabyte streams with megabyte-scale keys.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct BulkKeySorter<'a> {
     vfs: &'a dyn rizzdb_log::Vfs,
     table_id: rizzdb_core::TableId,

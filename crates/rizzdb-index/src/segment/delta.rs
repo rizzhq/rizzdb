@@ -16,6 +16,7 @@ use crate::segment::bitmap::value_heap_bytes;
 
 /// One row's old/new codes for a single bitmap index, prepared outside the commit lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct BitmapRowChange {
     /// Row sequence (`RowId::sequence`).
     pub row_seq: u64,
@@ -54,6 +55,7 @@ impl std::fmt::Debug for DeltaPosition {
 
 /// Bounded in-memory signed delta for a multi-position bitmap index (`ADR-0083`).
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct BitmapDelta {
     /// Per-position signed bitmaps and dirty timestamps.
     pub positions: Vec<DeltaPosition>,

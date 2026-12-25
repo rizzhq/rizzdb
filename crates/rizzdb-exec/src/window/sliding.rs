@@ -109,6 +109,7 @@ impl InvertibleAgg {
 }
 
 /// Monotonic deque maintaining sliding-window `MIN` or `MAX` in amortized $O(1)$ per row.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct MonotonicDeque {
     is_max: bool,
     deque: VecDeque<(usize, Value)>,

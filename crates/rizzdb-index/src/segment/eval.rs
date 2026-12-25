@@ -29,6 +29,7 @@ use crate::source::RowSource;
 
 /// Immutable wait-free snapshot of one segmented bitmap index (`ADR-0083`).
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BitmapSnapshot {
     /// Index identifier.
     pub index: IndexId,
@@ -507,6 +508,7 @@ fn and_set(a: Set, b: &Candidates) -> Set {
 }
 
 /// Precomputed filter/selection candidate sets over captured [`BitmapSnapshot`]s.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct SegmentFacetSets<'p> {
     plan: &'p FacetPlan,
     roots: SegmentFacetRoots,

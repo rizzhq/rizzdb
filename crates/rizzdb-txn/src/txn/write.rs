@@ -33,6 +33,7 @@ enum PreparedOwnKeyRemove {
 }
 
 /// Pre-validated schema and ordered-index metadata shared by batch and predicate column updates.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct BatchUpdatePlan<'a> {
     t: TableId,
     def: rizzdb_core::TableDef,

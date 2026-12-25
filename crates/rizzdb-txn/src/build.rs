@@ -90,6 +90,7 @@ impl Drop for BackfillCharge {
 }
 
 /// One index build (behind its mutex).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct BuildJob {
     index: IndexId,
     table: TableId,
@@ -131,6 +132,7 @@ enum BuildStepAction {
 /// Contiguous byte-arena sort buffer for ordered-index backfill (eliminates per-row `Box<[u8]>`
 /// heap allocations and halves per-entry memory overhead).
 #[derive(Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct BackfillArena {
     bytes: Vec<u8>,
     entries: Vec<(u32, u32, u64)>,

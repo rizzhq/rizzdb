@@ -244,6 +244,7 @@ pub(crate) const FIELD_POS_GAP: u32 = 100;
 
 /// Parsed FTS search query with free tokens and exact-phrase clauses (`"term1 term2 ..."`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct ParsedQuery {
     /// Free tokens: `(normalized_term, explicit_prefix_star, exact_only)`.
     /// Single-term quoted strings like `"oled"` become `exact_only = true` (no prefix or typo
@@ -502,6 +503,7 @@ fn within_edit_distance_one_slice<T: Eq>(ab: &[T], bb: &[T]) -> bool {
 /// Reusable tokenization scratch buffers so bulk indexing performs zero heap allocations per
 /// document.
 #[derive(Default)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(crate) struct TokenizeScratch {
     pub(crate) tok_buf: String,
     compound: String,

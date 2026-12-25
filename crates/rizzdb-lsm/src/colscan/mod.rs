@@ -135,6 +135,7 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> rizzdb_core::Error
 /// sources hold an entry of one sequence at one timestamp. A flush removes the frozen memtable
 /// and adds its run in one root swap; a compaction's inputs and outputs never share a version;
 /// replay starts above the installed `freeze_ts`. Debug builds assert it in the merge.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct ColumnScanInput {
     /// Held for the scan's life: the runs are not retired while the scan reads them (README
     /// invariant 6). The first field of the scan too, so it drops before the sources.
@@ -246,6 +247,7 @@ struct MemSource {
 /// The LSM's table-columns scan (`Projection::Columns` over the whole table): the rows of one
 /// root visible at the scan's timestamp, the newest version at or below it deciding (README
 /// invariant 1; the module documentation).
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct LsmColumnScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,
@@ -294,6 +296,7 @@ const _: () = {
 };
 
 /// The output of one `next_chunk`.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct Out {
     row_ids: Vec<RowId>,
     columns: Vec<Column>,

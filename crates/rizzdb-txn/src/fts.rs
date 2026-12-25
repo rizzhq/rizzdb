@@ -55,6 +55,7 @@ pub struct FtsStats {
 
 /// Result of [`Engine::fts_search`]: BM25-ranked visible rows at the read snapshot.
 #[derive(Clone, Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct FtsHits {
     /// Total matching documents at the read snapshot (including uncommitted own writes).
     pub total_hits: u64,
@@ -803,6 +804,7 @@ impl SegmentFamily for FtsFamily {
     }
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct DictTerms64 {
     ranges: Vec<(u32, u32, u32)>,
     pool: Vec<(u32, u32)>,
@@ -942,6 +944,7 @@ impl DecodedFtsCol64 {
 
 /// RAII manager for disjoint temporary FTS base-build `.seg` files (`sync = false` on temporary
 /// spills and tier merges, `sync = true` on final base, `disjoint = true` to skip overwrite masks).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct DisjointFtsSpill<'a> {
     vfs: &'a dyn Vfs,
     manifest: &'a rizzdb_sync::sync::EngineMutex<rizzdb_log::checkpoint::Checkpointer>,

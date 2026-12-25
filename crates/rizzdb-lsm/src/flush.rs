@@ -71,6 +71,7 @@ struct TreeFlush {
 
 /// What a finished flush wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FlushOutput {
     /// One run per tree with entries, in the memtable's tree order (a tree whose memtable was
     /// empty, or held only dropped entries, has none).
@@ -90,6 +91,7 @@ impl FlushOutput {
 /// tree. Every file it creates is listed by [`FlushJob::files`] (retired by the caller
 /// if the flush fails or is abandoned). After a step's error the job is failed: further steps
 /// return an error.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FlushJob {
     table: TableId,
     schema_columns: u32,

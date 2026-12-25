@@ -18,6 +18,7 @@ const SERIES_MAX_ROWS: usize = 1_000_000;
 
 /// One deduplicated set-returning function call extracted from a `SELECT` target list.
 #[derive(Clone, Debug, PartialEq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct SrfCall {
     pub(crate) name: String,
     pub(crate) args: Vec<TypedExpr>,
@@ -27,6 +28,7 @@ pub(crate) struct SrfCall {
 /// Physical `ProjectSet` operator expanding target-list set-returning functions in lockstep
 /// per input row (padding shorter SRFs with `NULL` and emitting zero rows when all SRFs are empty).
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct ProjectSet {
     input: SelectPlan,
     calls: Vec<SrfCall>,
@@ -182,6 +184,7 @@ impl ProjectSet {
     }
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct ProjectSetIter<'a> {
     plan: &'a ProjectSet,
     env: Env<'a>,

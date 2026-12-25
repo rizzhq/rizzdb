@@ -214,6 +214,7 @@ impl WaiterNode {
 /// Acquired strictly under a single shard lock (`single_shard < wait_graph`) only after a
 /// waiter has blocked for `deadlock_timeout`, or when removing an already-registered waiter.
 #[derive(Debug, Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct WaitGraph {
     edges: HashMap<TxnId, Vec<TxnId>>,
 }
@@ -228,6 +229,7 @@ struct Waiter<M> {
 }
 
 #[derive(Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct LockEntry<M> {
     holders: HashMap<TxnId, M>,
     waiters: VecDeque<Waiter<M>>,
@@ -1119,6 +1121,7 @@ fn has_cycle_to(adj: &HashMap<TxnId, Vec<TxnId>>, target: TxnId) -> bool {
 /// Allocated lazily only if the transaction acquires at least one lock, keeping read-only and
 /// pure-insert transactions zero-cost.
 #[derive(Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct TxnLocks {
     txn: TxnId,
     lock_table: std::sync::Arc<RowLockTable>,

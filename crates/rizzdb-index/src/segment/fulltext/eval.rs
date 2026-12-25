@@ -28,6 +28,7 @@ const TYPO_BOOST: f32 = 0.55;
 
 /// Result of [`FtsSnapshot::search`] / [`FtsSnapshot::search_with_overlay`].
 #[derive(Clone, Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct FtsSearchResult64 {
     /// Exact total number of matching documents (after intersecting with `filter`, if any).
     pub total_hits: u64,
@@ -44,6 +45,7 @@ pub type FtsTopKResult64 = (u64, Vec<(u64, f32)>, bool);
 
 /// Wait-free O(1)-cloned snapshot of a segmented full-text index (`ADR-0083`).
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FtsSnapshot {
     /// Index ID.
     pub index: IndexId,
@@ -67,6 +69,7 @@ pub struct FtsSnapshot {
 
 type PostingPair64 = (Arc<PostingList64>, Option<Arc<PostingList64>>);
 
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct ResolvedToken64 {
     bitmap: Arc<Candidates>,
     exact: Option<PostingPair64>,
@@ -86,6 +89,7 @@ enum Layer<'a> {
     Delta(&'a FtsDelta),
 }
 
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct LayerPlan<'a> {
     layers: Vec<Layer<'a>>,
     masks: Vec<Candidates>,
@@ -1351,6 +1355,7 @@ fn weighted_tf(tf_all: u16, tf_title: u16) -> f32 {
     (u32::from(tf_all) + u32::from(tf_title)) as f32
 }
 
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct TokenScorer64<'a> {
     idf: f32,
     exact: Option<(&'a PostingList64, Option<&'a PostingList64>)>,
@@ -1522,6 +1527,7 @@ fn lookup_tf_in_slice64(slice: &[(u64, u16)], doc_id: u64) -> u16 {
     }
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct TopKState {
     heap: BinaryHeap<ScoredDoc64>,
     ties: Vec<ScoredDoc64>,

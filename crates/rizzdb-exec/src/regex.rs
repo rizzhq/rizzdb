@@ -44,6 +44,7 @@ pub(crate) fn pg_regex_match(
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CharClass {
     negated: bool,
     ranges: Vec<(char, char)>,
@@ -97,6 +98,7 @@ enum Inst {
 }
 
 #[derive(Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CompiledRegex {
     insts: Vec<Inst>,
     classes: Vec<CharClass>,
@@ -262,6 +264,7 @@ impl CompiledRegex {
     }
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SimScratch {
     curr: Vec<u32>,
     next: Vec<u32>,
@@ -302,6 +305,7 @@ impl SimScratch {
     }
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct CompileCache {
     entries: VecDeque<((String, bool), Arc<CompiledRegex>)>,
 }
@@ -377,6 +381,7 @@ enum AstNode {
     },
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct GroupFrame {
     branches: Vec<u32>,
     seq: Vec<u32>,
@@ -394,6 +399,7 @@ impl GroupFrame {
     }
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct Parser<'a> {
     pat: &'a [char],
     pos: usize,

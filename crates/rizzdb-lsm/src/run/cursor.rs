@@ -181,6 +181,7 @@ impl<'a> EntryRef<'a> {
 
 /// A cursor over a run's entries in entry order, one block in memory at a time.
 #[derive(Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RunCursor {
     run: Arc<RunHandle>,
     /// Block index hoisted once per cursor lifetime so block transitions avoid repeated cache

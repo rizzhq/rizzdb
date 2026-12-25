@@ -248,7 +248,12 @@ fn verify_row_blobs(
                             table_def.name, rid, bref.offset, bref.len, fref.len
                         ),
                     });
-                } else if let Err(e) = rizzdb_log::blob::read_blob(blob_vfs, kind, bref) {
+                } else if let Err(e) = rizzdb_log::blob::read_blob_metered(
+                    blob_vfs,
+                    kind,
+                    bref,
+                    &rizzdb_core::MemoryManager::new(256 << 20),
+                ) {
                     raw_blob_failed = true;
                     report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::BlobCorrupted,

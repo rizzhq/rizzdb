@@ -22,6 +22,7 @@ pub(super) const FOR_BLOCK: usize = 64;
 /// and maximum from the used entries), PLAIN offsets, and the NULL count. PLAIN Text and Json
 /// are exempt from the fused G13 (their zone is left to the full check).
 #[derive(Clone, Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct FusedCheck {
     /// The next slot the check expects; a slice starting elsewhere abandons it.
     pub(super) next: usize,

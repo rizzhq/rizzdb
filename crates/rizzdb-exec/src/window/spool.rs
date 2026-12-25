@@ -180,6 +180,7 @@ impl PartitionOut<'_> {
 }
 
 /// Streaming operator for one window specification group `(partition_by, order_by)`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct WindowSpecStream<'a> {
     sorted: SortedRowIter<'a>,
     peeked: Option<Vec<Value>>,

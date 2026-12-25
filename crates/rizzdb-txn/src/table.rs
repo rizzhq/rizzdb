@@ -635,6 +635,7 @@ impl LsmHooks<'_> {
 /// The transaction's own write-set overlay holds every staged row; this authority only
 /// allocates monotonic `RowId` sequences and answers empty reads for the table and its
 /// attached ordered indexes until commit installs the real durable authority.
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct EphemeralTable {
     lower: Timestamp,
     next_sequence: std::sync::atomic::AtomicU64,
@@ -661,6 +662,7 @@ impl EphemeralTable {
     }
 }
 
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct EmptyRead {
     columns: Option<Vec<rizzdb_core::DataType>>,
 }

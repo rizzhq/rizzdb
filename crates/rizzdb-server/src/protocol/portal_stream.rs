@@ -163,6 +163,7 @@ impl PortalChannel {
 }
 
 /// Demand-driven streaming state for a suspended `PORTAL_ONE_SELECT` portal (`ADR-0112`).
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct StreamingPortal {
     channel: Arc<PortalChannel>,
     portal_cancel: Arc<AtomicBool>,

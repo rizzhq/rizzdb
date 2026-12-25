@@ -108,6 +108,7 @@ pub(crate) struct SequenceEntry {
 
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`,
     /// `schemas`, `sequences`, and `lifecycle`).
@@ -128,6 +129,7 @@ pub(crate) struct Catalog {
 /// published, replaced as a whole by DDL. Tables are never dropped, so a table's `Arc<Table>`
 /// is the same in every snapshot that has it.
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct CatalogSnapshot {
     pub catalog: Catalog,
     pub tables: BTreeMap<TableId, Arc<Table>>,

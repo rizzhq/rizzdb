@@ -105,6 +105,7 @@ impl AuthConfig {
 
 /// TLS certificate and policy for [`ServerConfig`].
 #[derive(Clone)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct TlsConfig {
     /// PEM-encoded certificate chain.
     pub cert_pem: Vec<u8>,
@@ -340,6 +341,7 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct ServerRuntime {
     pub(crate) engine: Arc<Engine>,
     pub(crate) query_pool: Option<Arc<QueryMemoryPool>>,

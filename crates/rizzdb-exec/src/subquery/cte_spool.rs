@@ -98,6 +98,7 @@ impl Iterator for InMemCteScan {
     }
 }
 
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct SpilledCteScan<'a> {
     _spool: Arc<CteSpool>,
     reader: SpillReader,
@@ -211,6 +212,7 @@ impl Iterator for SpillableBatchIter<'_> {
 
 /// Coalesces small batches into a [`CteSpool`] or [`SpillableBatchIter`], automatically spilling
 /// to a VFS [`SpillFile`] when `Reservation::try_grow` refuses.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct CteSpoolBuilder<'a> {
     state: BuilderState,
     held: Reservation<'a>,

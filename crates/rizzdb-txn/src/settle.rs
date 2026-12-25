@@ -35,6 +35,7 @@ impl Default for SettleState {
 }
 
 #[derive(Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct Steps {
     /// Bumped by every step that did work (`Progress`) and by every wake for new work
     /// ([`EngineInner::note_news`]).

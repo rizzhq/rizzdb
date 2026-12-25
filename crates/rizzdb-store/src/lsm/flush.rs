@@ -17,6 +17,7 @@ use super::{LsmAuthority, LsmRoot, std_lock};
 /// A flush installed in memory only (flush step 0, a replay spill): its runs are in the
 /// `Version` and named by the table's next install.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct Uninstalled {
     pub(super) freeze_ts: Timestamp,
     /// The flush's runs, one per tree that had entries.
@@ -56,6 +57,7 @@ pub(super) struct FlushState {
 
 /// The idle marks of a table's trees (ADR-0037 rule 4; behind `LsmAuthority::flush_marks`).
 #[derive(Debug, Default)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct IdleMarks {
     /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
     flushed: std::collections::HashMap<Tree, u64>,

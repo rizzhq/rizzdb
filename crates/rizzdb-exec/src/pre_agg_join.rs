@@ -64,6 +64,7 @@ const REAGG_GROUP_BYTES: usize = 96;
 
 /// One dimension table in a star-schema [`PreAggJoin`].
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct DimJoin {
     table: TableId,
     def: Arc<TableDef>,
@@ -121,6 +122,7 @@ impl ReaggState {
 
 /// Planned pre-aggregation pushdown with late dimension lookup.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PreAggJoin {
     /// Stage 1: aggregation over `fact` grouped by `[fk_0, ..., fk_{d-1}]`, outputting
     /// `[fk_0, ..., fk_{d-1}, stage1_agg_0, ...]`.
@@ -142,6 +144,7 @@ pub(crate) struct PreAggJoin {
 
 /// Stage-2 Top-N early-stop metadata over Stage-1 `[fk, agg_0, ..., agg_{m-1}]` columns.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct TopNPlan {
     /// `offset + limit` verified `dim` matches needed before stopping.
     keep: usize,
@@ -930,6 +933,7 @@ fn extract_non_null_fk_rows(batch: &ResultBatch, dcount: usize) -> Vec<Vec<Value
 }
 
 /// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct StreamingDimLookup<'a> {
     plan: &'a PreAggJoin,
     prescanned: Vec<Option<DimMap>>,
@@ -963,6 +967,7 @@ impl Iterator for StreamingDimLookup<'_> {
     }
 }
 
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct DimCand<'a> {
     table: TableId,
     def: &'a Arc<TableDef>,

@@ -28,6 +28,7 @@ const GROUP_BYTES: usize = 96;
 /// The input positions of one aggregate's argument, `STRING_AGG` delimiter, `FILTER` predicate,
 /// and intra-aggregate `ORDER BY` expressions.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct AggArgs {
     arg: Option<usize>,
     delim: Option<usize>,
@@ -37,6 +38,7 @@ struct AggArgs {
 
 /// The aggregation a plan's rows come from.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Aggregate {
     /// The input rows: the group keys, then the arguments.
     input: SelectPlan,
@@ -1097,6 +1099,7 @@ impl Iterator for HeldBatches<'_> {
 }
 
 /// Streams finalized `(key, Vec<AggState>)` groups in [`select::OUT_BATCH_ROWS`] batches.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct FinishedGroupsIter<'a> {
     groups: std::vec::IntoIter<(Vec<Value>, Vec<AggState>)>,
     types: &'a [DataType],
@@ -1146,6 +1149,7 @@ enum ActiveAggPart<'a> {
     Sorted(Box<SortedAggIter<'a>>),
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SpilledAggregateIter<'a> {
     agg: &'a Aggregate,
     pending: Vec<(rizzdb_txn::SpillFile, usize)>,
@@ -1308,6 +1312,7 @@ impl Iterator for SpilledAggregateIter<'_> {
 /// Sorts raw rows by `group_key` for non-distinct aggregates, and sorts `(group_key, arg_val)`
 /// separately for each `DISTINCT` aggregate so duplicate values per group are eliminated in
 /// streaming `O(1)` memory without any `HashSet`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SortedAggIter<'a> {
     agg: &'a Aggregate,
     /// Sorted raw rows stream (for group discovery and all non-distinct aggregates).

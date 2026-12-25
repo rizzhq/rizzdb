@@ -416,6 +416,7 @@ impl DeltaRoot {
 /// A cursor over a root's entries in `(row ascending, ts descending)` order (see
 /// [`DeltaRoot::cursor`]), yielding `(row sequence, ts, entry)` with `entry` `None` for a
 /// tombstone. Owns its root (a clone) and a sorted copy of the tail.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct DeltaCursor {
     root: DeltaRoot,
     tail: Box<[RunEntry]>,

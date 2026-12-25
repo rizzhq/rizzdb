@@ -104,6 +104,7 @@ pub enum Revocation {
 /// The pins, behind the registry mutex. Keys are `(ts, id)`; `begin` pins `visible_ts` and
 /// reads the clock under this lock, so `read_write` is also in creation order.
 #[derive(Debug, Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct Pins {
     read_write: BTreeMap<(u64, u64), Entry>,
     /// Read-only and maintenance pins.

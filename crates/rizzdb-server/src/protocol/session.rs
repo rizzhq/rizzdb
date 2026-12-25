@@ -173,6 +173,7 @@ impl BoundStatement {
     }
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct StoredPortal {
     pub(super) bound_stmt: BoundStatement,
     pub(super) params: Vec<Value>,
@@ -187,6 +188,7 @@ pub(super) struct StoredPortal {
     pub(super) _param_mem: Option<MemoryReservation>,
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct SessionState {
     pub(super) session: Session,
     pub(super) engine: Arc<Engine>,

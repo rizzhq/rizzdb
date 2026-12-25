@@ -42,6 +42,7 @@ impl From<IndexId> for IndexColumn {
 /// band number, at a banded position) is any of `values` (OR), or — when `range` is `Some` —
 /// non-NULL codes falling within `(lower, upper)` (`ADR-0083` level-tree range evaluation).
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct FacetSelect {
     /// A bitmap index of the request's table.
     pub index: IndexId,
@@ -107,6 +108,7 @@ impl FacetSelect {
 
 /// A filtered, disjunctive facet request on one table (ADR-0032 decision 1).
 #[derive(Clone, Debug, PartialEq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct FacetRequest {
     /// The table.
     pub table: TableId,
@@ -129,6 +131,7 @@ pub struct FacetRequest {
 
 /// The answer to a [`FacetRequest`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct FacetCounts {
     /// Rows under every filter and selection.
     pub matched: usize,
@@ -149,6 +152,7 @@ pub struct FacetCounts {
 /// A conjunction of bitmap conditions on one table (ADR-0032 decision 4): rows whose value
 /// meets every condition (each an OR of values, or band numbers, at one index position).
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct BitmapScan {
     /// The table.
     pub table: TableId,
@@ -192,6 +196,7 @@ fn invalid(message: String) -> Error {
 
 /// A validated request: per involved index its definition, per involved position its column
 /// and bands (built without the transaction).
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct FacetPlan {
     /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
@@ -375,6 +380,7 @@ pub fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
 }
 
 /// What `Txn::bitmap_scan` returns, before the fetch from the store.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct ScanRows<'a> {
     /// The committed rows that meet every condition at the snapshot, outside the write set,
     /// ascending: the exact candidates and the rechecked dirty ones that passed.

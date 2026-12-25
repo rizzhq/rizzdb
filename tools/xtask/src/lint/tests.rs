@@ -42,6 +42,21 @@ fn every_rule_reports_exactly_its_fixture_lines() {
         ("model", &["model/uses.rs"], &model_uses),
         ("edges", &["deps/edges.txt"], &edge_lines),
         ("hidden", &["deps/hidden_calls.rs"], &hidden_calls),
+        (
+            "memory-methods",
+            &["memory/methods.rs"],
+            &memory_method_bans,
+        ),
+        (
+            "byte-estimator-wildcards",
+            &["memory/wildcards.rs"],
+            &byte_estimator_wildcards,
+        ),
+        (
+            "struct-collections",
+            &["memory/structs.rs"],
+            &untracked_struct_collections,
+        ),
     ];
     for &(name, fixtures, rule) in cases {
         lint.fixture(name, fixtures, rule).unwrap();
@@ -207,5 +222,69 @@ fn bad(sub: &S) {
     assert_eq!(
         lines(&hidden_calls, "crates/rizzdb-query/src/sample.rs", code),
         vec![12, 13, 14]
+    );
+}
+
+#[test]
+fn memory_accounting_rules_handle_multiline_nested_and_marker_cases() {
+    let method_code = r#"
+fn bad(m: &MemoryManager, g: &mut MemoryGuard) {
+    let _ = MemoryManager
+        ::unlimited();
+    let _ = m
+        .reserve_mandatory(MemoryClass::Cache, 8);
+    // mem-mandatory: startup WAL replay
+    let _ = m
+        .reserve_mandatory(MemoryClass::MaintenanceRecovery, 8);
+    g.resize_mandatory(16);
+}
+"#;
+    assert_eq!(
+        lines(
+            &memory_method_bans,
+            "crates/rizzdb-txn/src/sample.rs",
+            method_code
+        ),
+        vec![4, 6, 10]
+    );
+
+    let wild_code = r#"
+fn heap_bytes(x: &E) -> u64 {
+    match x {
+        E::A | _ => 0,
+    }
+}
+fn parse_bytes(b: &[u8]) -> Result<u8, ()> {
+    match b.len() {
+        0 => Err(()),
+        _ => Ok(b[0]),
+    }
+}
+"#;
+    assert_eq!(
+        lines(
+            &byte_estimator_wildcards,
+            "crates/rizzdb-core/src/sample.rs",
+            wild_code
+        ),
+        vec![4]
+    );
+
+    let struct_code = r#"
+struct Nested {
+    a: Vec<u8, AccountingAlloc>,
+    b: Vec<Vec<u8>, AccountingAlloc>,
+    // mem-bounded: O(1)
+    c: Option<HashMap<u64, u64>>,
+    d: (u64, BTreeSet<u64>),
+}
+"#;
+    assert_eq!(
+        lines(
+            &untracked_struct_collections,
+            "crates/rizzdb-exec/src/sample.rs",
+            struct_code
+        ),
+        vec![4, 7]
     );
 }
