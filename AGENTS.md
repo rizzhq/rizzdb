@@ -105,6 +105,10 @@ scripts/check-scripts.py                      # required when scripts/ changes (
 RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized failures
 ```
 
+- **Fresh cloud devbox (empty `target/`):** before the first `cargo` build, run
+  `scripts/setup-devbox.py --with-cache` (or `scripts/devbox-cache.py restore` if PG 19 is
+  already installed or not needed) to hydrate the CI-warmed Cargo cache instead of paying a cold
+  build.
 - When `web/` changes (CI: `frontend`): `(cd web && npm run check)` (builds untracked `web/dist/`),
   plus an interactive Playwright + Chrome walkthrough inspecting screenshots with zero console/page
   errors. Do not commit `web/dist/`.
