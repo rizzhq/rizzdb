@@ -123,19 +123,17 @@ jobs:
       - name: Build pre-push workspace targets
         if: steps.latest.outputs.skip != 'true'
         working-directory: /home/antigravity/rizzhq/rizzdb
-        env:
-          # `Swatinem/rust-cache` exports `CARGO_INCREMENTAL=0`, which changes Cargo's profile hash
-          # for workspace crates relative to a default local devbox (`CARGO_INCREMENTAL=1`).
-          CARGO_INCREMENTAL: "1"
         run: |
+          # `Swatinem/rust-cache` exports `CARGO_INCREMENTAL=0`, which changes Cargo's profile hash
+          # for workspace crates relative to a default devbox (incremental on dev/test, off on release).
+          unset CARGO_INCREMENTAL
           python3 scripts/check-closeout.py --pre-push --build-only
 
       - name: Pack devbox cache bundle
         if: steps.latest.outputs.skip != 'true'
         working-directory: /home/antigravity/rizzhq/rizzdb
-        env:
-          CARGO_INCREMENTAL: "1"
         run: |
+          unset CARGO_INCREMENTAL
           python3 scripts/devbox-cache.py pack --out-dir /tmp/devbox-cache-bundle --zstd-level 9
           ls -lh /tmp/devbox-cache-bundle
 

@@ -240,10 +240,10 @@ def restore_tracked_file_mtimes(
 
 
 def resolve_cargo_incremental(env: Mapping[str, str] | None = None) -> str:
-    """Return effective `CARGO_INCREMENTAL` setting (`"1"` by default for dev/test builds)."""
+    """Return effective `CARGO_INCREMENTAL` setting (`"default"` when unset)."""
     source = os.environ if env is None else env
     raw = source.get("CARGO_INCREMENTAL")
-    return "1" if raw is None or raw == "" else raw
+    return "default" if raw is None or raw == "" else raw
 
 
 def find_large_exe_excludes(
@@ -311,7 +311,7 @@ def check_manifest_compatibility(
     rustc_version: str,
     workspace_path: Path,
     cargo_home: Path,
-    cargo_incremental: str = "1",
+    cargo_incremental: str = "default",
 ) -> list[str]:
     """Return a list of incompatibility reasons (empty list means compatible)."""
     issues: list[str] = []
