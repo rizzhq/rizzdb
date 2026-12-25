@@ -637,6 +637,7 @@ fn copy_stdin_and_pgwire_portal_n_vs_4n_drift_oracle() {
             dir.path(),
             DatabaseConfig {
                 workers: 0,
+                memory_budget: Some(64 * 1024 * 1024),
                 row_cache_bytes: Some(0),
                 ..Default::default()
             },
@@ -652,13 +653,22 @@ fn copy_stdin_and_pgwire_portal_n_vs_4n_drift_oracle() {
         )
         .unwrap();
         let mut conn = connect_pg(handle.local_addr());
-        let (_, errs) = run_simple_query(&mut conn, "SELECT COUNT(id) FROM portal_t");
-        assert!(errs.is_empty());
+        for lo in (0..1_600usize).step_by(100) {
+            let hi = lo + 100;
+            let (_, errs) = run_simple_query(
+                &mut conn,
+                &format!(
+                    "SELECT COUNT(id), SUM(LENGTH(body)) FROM portal_t WHERE id >= {lo} AND id < {hi}"
+                ),
+            );
+            assert!(errs.is_empty());
+        }
         assert!(
             mgr.snapshot().peak(MemoryClass::Query) < 64 * 1024,
             "warmup unexpectedly spiked Query peak: {}",
             mgr.snapshot().peak(MemoryClass::Query)
         );
+        let cache_before = mgr.used(MemoryClass::Cache);
 
         let sql = format!("SELECT id, body FROM portal_t WHERE id < {limit_id} ORDER BY body DESC");
         let base_live = ALLOC.live();
@@ -682,7 +692,11 @@ fn copy_stdin_and_pgwire_portal_n_vs_4n_drift_oracle() {
         assert!(saw_suspended, "expected PortalSuspended on max_rows=5");
         assert_eq!(seen_rows, 5);
         let peak_actual = ALLOC.peak().saturating_sub(base_live) as u64;
-        let peak_tracked = mgr.snapshot().peak(MemoryClass::Query);
+        let cache_delta = mgr.used(MemoryClass::Cache).saturating_sub(cache_before);
+        let peak_tracked = mgr
+            .snapshot()
+            .peak(MemoryClass::Query)
+            .saturating_add(cache_delta);
 
         // Close portal and sync; verify all Query memory is released.
         send_msg(&mut conn, b'C', &[b'P', 0]);

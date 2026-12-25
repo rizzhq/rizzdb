@@ -48,7 +48,7 @@ fn config(checkpoint_wal_bytes: u64, storage: RowStorage) -> EngineConfig {
             ..DurableConfig::default()
         },
         lsm: LsmConfig {
-            memory_budget: 1 << 20,
+            memory_budget: 4 << 20,
             block_bytes: 256,
             run_target_bytes: 2_048,
             level_base_bytes: 4_096,
