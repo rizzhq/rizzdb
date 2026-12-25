@@ -1,0 +1,151 @@
+name: Devbox cache
+run-name: "Devbox cache (${{ github.event.workflow_run.head_sha || github.sha }})"
+
+# Builds a CI-warmed Cargo build cache (`target/` + `/opt/cargo/registry/`) matching the cloud
+# devbox VM (`Ubuntu 24.04`, `glibc 2.39`, `/home/antigravity/rizzhq/rizzdb`, `/opt/cargo`,
+# `/opt/rustup`, `mold`) and uploads it as a short-lived GitHub Actions artifact.
+#
+# Fresh devbox sessions hydrate it with:
+#   scripts/setup-devbox.py --with-cache
+#   # or: scripts/devbox-cache.py restore
+#
+# Runs automatically after a successful push `CI` run on `main`, or manually via:
+#   gh workflow run devbox-cache.yml
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: devbox-cache
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: /opt/cargo
+  RUSTUP_HOME: /opt/rustup
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+  DEVBOX_REPO_PATH: /home/antigravity/rizzhq/rizzdb
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    # Pinned to Ubuntu 24.04 (glibc 2.39) to match the cloud devbox VM 1:1.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
+
+      - name: Skip if superseded by a newer CI push run
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number || 0 }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" != "workflow_run" ]]; then
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20" > ci_runs.json
+          python3 - "$CI_RUN_NUMBER" "$sha" <<'PY'
+          import json
+          import os
+          import sys
+
+          cur_num = int(sys.argv[1])
+          cur_sha = sys.argv[2]
+          with open("ci_runs.json", encoding="utf-8") as f:
+              runs = json.load(f).get("workflow_runs", [])
+          newer = [
+              r
+              for r in runs
+              if r.get("run_number", 0) > cur_num
+              and (r.get("status") != "completed" or r.get("conclusion") == "success")
+          ]
+          if newer:
+              top = max(newer, key=lambda r: r["run_number"])
+              print(
+                  f"::notice::CI run #{cur_num} ({cur_sha[:7]}) is superseded by "
+                  f"CI run #{top['run_number']} ({top['head_sha'][:7]}, "
+                  f"status={top['status']}, conclusion={top.get('conclusion')}); skipping cache build"
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("skip=true\n")
+          PY
+          rm -f ci_runs.json
+
+      - name: Prepare devbox-matching paths and tools
+        if: steps.latest.outputs.skip != 'true'
+        run: |
+          sudo mkdir -p "$DEVBOX_REPO_PATH" "$CARGO_HOME/bin" "$RUSTUP_HOME"
+          sudo chown -R "$(id -u):$(id -g)" /home/antigravity "$CARGO_HOME" "$RUSTUP_HOME"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$DEVBOX_REPO_PATH"
+          test "$(realpath "$DEVBOX_REPO_PATH")" = "$DEVBOX_REPO_PATH"
+          echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends mold zstd >/dev/null
+
+      - name: Install toolchain from rust-toolchain.toml into /opt/rustup
+        if: steps.latest.outputs.skip != 'true'
+        working-directory: /home/antigravity/rizzhq/rizzdb
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc_path="$(rustup which rustc)"
+          echo "rustc_path=$rustc_path"
+          [[ "$rustc_path" == /opt/rustup/toolchains/* ]]
+          rustc -vV
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          shared-key: devbox-cache-ubuntu24
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          tool: cargo-nextest
+
+      - name: Build pre-push workspace and server targets
+        if: steps.latest.outputs.skip != 'true'
+        working-directory: /home/antigravity/rizzhq/rizzdb
+        run: |
+          python3 scripts/check-closeout.py --pre-push --build-only
+          cargo build -p rizzdb-server --bin rizzdb-server
+
+      - name: Pack devbox cache bundle
+        if: steps.latest.outputs.skip != 'true'
+        working-directory: /home/antigravity/rizzhq/rizzdb
+        run: |
+          python3 scripts/devbox-cache.py pack --out-dir /tmp/devbox-cache-bundle --zstd-level 6
+          ls -lh /tmp/devbox-cache-bundle
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          name: devbox-cache-x86_64-linux
+          path: /tmp/devbox-cache-bundle/
+          retention-days: 5
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Unmount devbox bind mount
+        if: always()
+        run: |
+          if mountpoint -q "$DEVBOX_REPO_PATH"; then
+            sudo umount "$DEVBOX_REPO_PATH" || true
+          fi

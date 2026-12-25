@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/devbox-cache.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "devbox-cache.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("devbox_cache", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["devbox_cache"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DevboxCacheTests(unittest.TestCase):
+    def test_parse_git_ls_files_and_status(self) -> None:
+        mod = load_module()
+        raw_ls = (
+            b"100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0\tcrates/a/lib.rs\0"
+            b"100755 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 0\tscripts/tool.py\0"
+            b"120000 cccccccccccccccccccccccccccccccccccccccc 0\tsymlink.rs\0"
+            b"160000 dddddddddddddddddddddddddddddddddddddddd 0\tsubmod\0"
+        )
+        blobs = mod.parse_git_ls_files_s(raw_ls)
+        self.assertEqual(
+            blobs,
+            {
+                "crates/a/lib.rs": "a" * 40,
+                "scripts/tool.py": "b" * 40,
+            },
+        )
+
+        raw_status = b" M crates/a/lib.rs\0?? untracked.txt\0R  new.rs\0old.rs\0"
+        dirty = mod.parse_git_status_porcelain_z(raw_status)
+        self.assertEqual(dirty, {"crates/a/lib.rs", "untracked.txt", "new.rs", "old.rs"})
+
+    def test_restore_tracked_file_mtimes_handles_unchanged_changed_and_dirty(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            same = root / "same.rs"
+            changed = root / "changed.rs"
+            dirty = root / "dirty.rs"
+            added = root / "added.rs"
+            for p in (same, changed, dirty, added):
+                p.write_text("x", encoding="utf-8")
+
+            cached_ns = 1_700_000_123_456_789_123
+            # Force changed.rs to accidentally collide with cached_ns to verify collision guard.
+            os.utime(changed, ns=(cached_ns, cached_ns))
+
+            manifest_tracked = {
+                "same.rs": ["1" * 40, cached_ns],
+                "changed.rs": ["2" * 40, cached_ns],
+                "dirty.rs": ["3" * 40, cached_ns],
+            }
+            local_blobs = {
+                "same.rs": "1" * 40,
+                "changed.rs": "9" * 40,
+                "dirty.rs": "3" * 40,
+                "added.rs": "4" * 40,
+            }
+            calls: list[tuple[Path, tuple[int, int] | None]] = []
+
+            def record_utime(path: Path, ns: tuple[int, int] | None) -> None:
+                calls.append((path, ns))
+                if ns is None:
+                    os.utime(path, None)
+                else:
+                    os.utime(path, ns=ns)
+
+            matched, changed_cnt, skipped_dirty = mod.restore_tracked_file_mtimes(
+                manifest_tracked,
+                root=root,
+                blobs=local_blobs,
+                dirty={"dirty.rs"},
+                utime=record_utime,
+            )
+            self.assertEqual((matched, changed_cnt, skipped_dirty), (1, 2, 1))
+            self.assertEqual(same.stat().st_mtime_ns, cached_ns)
+            self.assertNotEqual(changed.stat().st_mtime_ns, cached_ns)
+            self.assertIn((same, (cached_ns, cached_ns)), calls)
+            self.assertIn((changed, None), calls)
+            self.assertNotIn(dirty, [p for p, _ in calls])
+
+    def test_check_manifest_compatibility(self) -> None:
+        mod = load_module()
+        root = Path("/home/antigravity/rizzhq/rizzdb")
+        cargo_home = Path("/opt/cargo")
+        manifest = {
+            "schema_version": mod.SCHEMA_VERSION,
+            "rustc_version": "rustc 1.100.1",
+            "workspace_path": str(root),
+            "cargo_home": str(cargo_home),
+        }
+        self.assertEqual(
+            mod.check_manifest_compatibility(
+                manifest, rustc_version="rustc 1.100.1", workspace_path=root, cargo_home=cargo_home
+            ),
+            [],
+        )
+        issues = mod.check_manifest_compatibility(
+            manifest,
+            rustc_version="rustc 1.101.0",
+            workspace_path=Path("/other/path"),
+            cargo_home=Path("/other/cargo"),
+        )
+        self.assertEqual(len(issues), 3)
+
+    def test_select_latest_artifact_run_skips_expired_and_failed(self) -> None:
+        mod = load_module()
+        runs = [
+            {"id": 10, "run_number": 10, "status": "completed", "conclusion": "failure"},
+            {"id": 9, "run_number": 9, "status": "completed", "conclusion": "success"},
+            {"id": 8, "run_number": 8, "status": "completed", "conclusion": "success"},
+        ]
+        artifacts_by_run = {
+            9: [{"name": mod.ARTIFACT_NAME, "expired": True}],
+            8: [{"name": mod.ARTIFACT_NAME, "expired": False, "size_in_bytes": 1234}],
+        }
+        selected = mod.select_latest_artifact_run(runs, lambda rid: artifacts_by_run.get(rid, []))
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        run, art = selected
+        self.assertEqual(run["id"], 8)
+        self.assertEqual(art["size_in_bytes"], 1234)
+
+    def test_tar_commands_preserve_pax_and_excludes(self) -> None:
+        mod = load_module()
+        pack = mod.tar_pack_cmd(
+            archive=Path("/tmp/target.tar.zst"),
+            cwd=Path("/repo"),
+            entries=["target"],
+            excludes=mod.TARGET_EXCLUDES,
+            zstd_level=6,
+        )
+        self.assertIn("--format=posix", pack)
+        self.assertIn("zstd -T0 -6", pack)
+        self.assertIn("target/*/incremental", pack)
+
+        unpack = mod.tar_unpack_cmd(archive=Path("/tmp/target.tar.zst"), dest=Path("/repo"))
+        self.assertEqual(
+            unpack,
+            ["tar", "-I", "zstd -d", "-xf", "/tmp/target.tar.zst", "-C", "/repo"],
+        )
+
+    def test_restore_skips_populated_target_unless_forced(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "target" / "debug").mkdir(parents=True)
+            rc = mod.main(["--root", str(root), "restore"])
+            self.assertEqual(rc, 0)
+
+    def test_restore_best_effort_on_incompatible_manifest(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            bundle = Path(tmp) / "bundle"
+            root.mkdir()
+            bundle.mkdir()
+            (bundle / mod.MANIFEST_NAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": mod.SCHEMA_VERSION,
+                        "rustc_version": "rustc 1.999.0",
+                        "workspace_path": "/different/path",
+                        "cargo_home": "/different/cargo",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(mod.shutil, "which", return_value="/usr/bin/zstd"),
+                mock.patch.object(mod, "detect_rustc_version", return_value="rustc 1.100.1"),
+            ):
+                rc_strict = mod.main(["--root", str(root), "restore", "--from-dir", str(bundle)])
+                rc_best_effort = mod.main(
+                    ["--root", str(root), "restore", "--from-dir", str(bundle), "--best-effort"]
+                )
+            self.assertEqual(rc_strict, 1)
+            self.assertEqual(rc_best_effort, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

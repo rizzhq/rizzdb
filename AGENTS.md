@@ -91,6 +91,7 @@ lints: `pip install ruff==0.16.9 shellcheck-py` (if `shellcheck` is absent, use
 `CHECK_SCRIPTS_SKIP_SHELLCHECK=1` and state "shellcheck not run").
 
 ```bash
+scripts/setup-devbox.py --with-cache          # fresh cloud devbox: PG 19 + Python clients + CI-warmed Cargo cache (`scripts/devbox-cache.py restore` for cache only)
 cargo nextest run -p <crate> --profile ci     # fast local iteration on one crate
 scripts/check-closeout.py --pre-push && git push origin HEAD:main   # gate the push; 1:1 with push ci.yml (split cold builds with --build-only / --no-build)
 scripts/check-closeout.py --pre-nightly       # slow tier + column fast + lsm-tiny smoke (`query::fast`, `drift_oracle`, `alloc_telemetry`; split with --build-only / --no-build)
