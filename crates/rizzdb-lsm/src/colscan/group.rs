@@ -274,7 +274,7 @@ impl LsmColumnScan {
             let remaining =
                 RunHandle::CLUSTER_READ_MAX_BYTES.saturating_sub(self.total_prefetch_bytes());
             let budget = remaining.min(RunHandle::CLUSTER_READ_MAX_BYTES / n_group_sources);
-            let mut groups = Vec::with_capacity(cluster.end - gi);
+            let mut groups = Vec::with_capacity((cluster.end - gi).min(64));
             groups.push(gi);
             for next_g in (gi + 1)..cluster.end {
                 let meta = &dir[next_g];

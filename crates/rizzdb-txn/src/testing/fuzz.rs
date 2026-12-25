@@ -2082,3 +2082,239 @@ pub fn fuzz_spill_bytes(data: &[u8]) {
 pub fn seed_corpus_spill() -> Vec<(&'static str, Vec<u8>)> {
     crate::txn::spill::seed_corpus_spill_inner()
 }
+
+/// Fuzzing entrypoint for `rizzdb-core` parsers and wire decoders (`JsonTape`, `Decimal`,
+/// temporal/UUID parsers, `DataType::decode_pg_{binary,text}_oid`, `ArrayVal::parse_pg_text`,
+/// `parse_pg_array`, `int2vector`/`oidvector`, and `decode_pg_binary_array*`).
+pub fn fuzz_core_parsers(data: &[u8]) {
+    use rizzdb_core::{
+        ArrayElemType, ArrayVal, Date, Decimal, JsonTape, MAX_JSON_FLATTEN_DEPTH, MemoryClass,
+        MemoryManager, MemoryShares, TimestampMicros, array, json_extract_raw, json_extract_text,
+        json_flatten_scalars, normalize_json, parse_qualified_ident, types, validate_json,
+    };
+
+    const MAX_CORE_FUZZ_BYTES: usize = 64 * 1024;
+    if data.is_empty() || data.len() > MAX_CORE_FUZZ_BYTES {
+        return;
+    }
+
+    const ELEM_TYPES: [ArrayElemType; 14] = [
+        ArrayElemType::Int16,
+        ArrayElemType::Int32,
+        ArrayElemType::Int64,
+        ArrayElemType::Float32,
+        ArrayElemType::Float64,
+        ArrayElemType::Bool,
+        ArrayElemType::Text,
+        ArrayElemType::Json,
+        ArrayElemType::Decimal {
+            precision: 18,
+            scale: 4,
+        },
+        ArrayElemType::Date,
+        ArrayElemType::Timestamp,
+        ArrayElemType::Bytes,
+        ArrayElemType::Uuid,
+        ArrayElemType::Timestamptz,
+    ];
+
+    const PG_OIDS: [i32; 22] = [
+        16, 17, 20, 21, 22, 23, 25, 26, 30, 114, 700, 701, 1000, 1005, 1007, 1009, 1016, 1043,
+        1082, 1114, 1184, 1700,
+    ];
+
+    let mode = data[0] % 6;
+    let payload = &data[1..];
+    let text_owned;
+    let text: &str = match std::str::from_utf8(payload) {
+        Ok(s) => s,
+        Err(_) => {
+            text_owned = String::from_utf8_lossy(payload);
+            text_owned.as_ref()
+        }
+    };
+
+    match mode {
+        // 0: JsonTape (unbounded + tight-budget metered parse) & JSON helpers.
+        0 => {
+            if let Ok(tape) = JsonTape::parse(text) {
+                let _ = tape.root();
+            }
+            let tight =
+                MemoryManager::with_shares(4096, MemoryShares::from_budget(4096).with_query(512));
+            {
+                let _ = JsonTape::parse_with_manager(text, Arc::clone(&tight), MemoryClass::Query);
+            }
+            debug_assert_eq!(tight.used(MemoryClass::Query), 0);
+
+            if validate_json(text).is_ok() {
+                let _ = normalize_json(text);
+                if let Ok(j) = Json::parse(text) {
+                    let _ = json_flatten_scalars(&j, MAX_JSON_FLATTEN_DEPTH);
+                    let _ = json_extract_text(&j, "a");
+                    let _ = json_extract_raw(&j, "a");
+                }
+            }
+        }
+        // 1: Decimal text and PG binary wire decoding.
+        1 => {
+            let scale = data.get(1).copied().unwrap_or(0) % 20;
+            let prec = (data.get(2).copied().unwrap_or(18) % 38).max(scale.max(1));
+            let _ = Decimal::parse(text, scale);
+            let _ = Decimal::parse_rounded(text, prec, scale);
+            let _ = Decimal::parse_untyped(text);
+            let _ = Decimal::parse_untyped_signed(text, true);
+            let _ = Decimal::decode_pg_binary(payload);
+            if payload.len() > 1 {
+                let _ = Decimal::decode_pg_binary(&payload[1..]);
+            }
+        }
+        // 2: Temporal (Date, Timestamp, Timestamptz) & UUID text/binary parsers.
+        2 => {
+            let _ = Date::parse(text);
+            let _ = TimestampMicros::parse(text);
+            let _ = TimestampMicros::parse_pg(text);
+            let _ = TimestampMicros::parse_pg_tz(text);
+            let _ = types::parse_uuid_bytes(text);
+            let _ = DataType::decode_pg_binary_oid(1082, payload); // date
+            let _ = DataType::decode_pg_binary_oid(1114, payload); // timestamp
+            let _ = DataType::decode_pg_binary_oid(1184, payload); // timestamptz
+            let _ = DataType::decode_pg_binary_oid(2950, payload); // uuid
+        }
+        // 3: PG array text, int2vector/oidvector, ArrayVal::parse_pg_text, and binary arrays.
+        3 => {
+            let _ = array::parse_pg_array(text);
+            let _ = array::parse_pg_int2vector(text);
+            let _ = array::parse_pg_oidvector(text);
+            let idx = payload.first().copied().unwrap_or(0) as usize;
+            let elem = ELEM_TYPES[idx % ELEM_TYPES.len()];
+            let sub_text = if payload.len() > 1 {
+                std::str::from_utf8(&payload[1..]).unwrap_or(text)
+            } else {
+                text
+            };
+            let _ = ArrayVal::parse_pg_text(elem, text);
+            let _ = ArrayVal::parse_pg_text(elem, sub_text);
+            let _ = array::decode_pg_binary_array(payload, None);
+            let _ = array::decode_pg_binary_array_val(payload, None);
+            let _ = array::decode_pg_binary_array_val(payload, Some(elem.to_data_type()));
+        }
+        // 4: PG binary & text OID dispatchers.
+        4 => {
+            if payload.len() >= 4 {
+                let raw_oid = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let body = &payload[4..];
+                let _ = DataType::decode_pg_binary_oid(raw_oid, body);
+                if let Ok(s) = std::str::from_utf8(body) {
+                    let _ = DataType::decode_pg_text_oid(raw_oid, s);
+                }
+            }
+            let sel = payload.first().copied().unwrap_or(0) as usize;
+            let oid = PG_OIDS[sel % PG_OIDS.len()];
+            let rest = payload.get(1..).unwrap_or(&[]);
+            let _ = DataType::decode_pg_binary_oid(oid, rest);
+            if let Ok(s) = std::str::from_utf8(rest) {
+                let _ = DataType::decode_pg_text_oid(oid, s);
+            }
+        }
+        // 5: Scalar PG text parsers and qualified identifier splitting.
+        _ => {
+            let _ = DataType::parse_pg_bool(text);
+            let _ = DataType::parse_pg_bytea(text);
+            let _ = DataType::parse_pg_int(text);
+            let _ = DataType::parse_pg_float32(text);
+            let _ = DataType::parse_pg_float(text);
+            let _ = DataType::Text.parse_value(text);
+            let _ = DataType::Int64.parse_assignment_value(text);
+            let _ = DataType::Float64.parse_assignment_value(text);
+            let _ = parse_qualified_ident(text);
+        }
+    }
+}
+
+/// Builds valid baseline seed corpus for `core_parsers` covering every parser mode.
+pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
+    let mut seeds: Vec<(&'static str, Vec<u8>)> = Vec::new();
+
+    // Mode 0 (tag 0): JSON documents (nested, escaped unicode, arrays, numbers).
+    let mut j1 = vec![0u8];
+    j1.extend_from_slice(br#"{"a":[1,true,null,"hi\u0020there",{"b":-3.14e2}]}"#);
+    seeds.push(("json_nested", j1));
+
+    let mut j2 = vec![0u8];
+    j2.extend_from_slice(br#"{"k":"\"escaped\\slash\n\t\r","n":18446744073709551615}"#);
+    seeds.push(("json_escapes", j2));
+
+    // Mode 1 (tag 1): Decimal text + PG binary numeric (123.45: ndigits=2, weight=0, sign=0, dscale=2, digits=[123,4500]).
+    let mut d1 = vec![1u8];
+    d1.extend_from_slice(b"-1234567890.012345");
+    seeds.push(("decimal_text", d1));
+
+    let mut d2 = vec![1u8];
+    d2.extend_from_slice(&[
+        0x00, 0x02, // ndigits = 2
+        0x00, 0x00, // weight = 0
+        0x00, 0x00, // sign = NUMERIC_POS
+        0x00, 0x02, // dscale = 2
+        0x00, 0x7B, // 123
+        0x11, 0x94, // 4500
+    ]);
+    seeds.push(("decimal_pg_binary", d2));
+
+    // Mode 2 (tag 2): Temporal + UUID.
+    let mut t1 = vec![2u8];
+    t1.extend_from_slice(b"2026-12-25 23:59:59.123456+02:00");
+    seeds.push(("timestamp_tz", t1));
+
+    let mut t2 = vec![2u8];
+    t2.extend_from_slice(b"550e8400-e29b-41d4-a716-446655440000");
+    seeds.push(("uuid_text", t2));
+
+    // Mode 3 (tag 3): PG text array, quoted/NULL elements, int2vector, and PG binary int4[].
+    let mut a1 = vec![3u8];
+    a1.extend_from_slice(br#"{1,2,NULL,-42}"#);
+    seeds.push(("array_text_int", a1));
+
+    let mut a2 = vec![3u8];
+    a2.extend_from_slice(br#"{"hello, \"world\"",NULL,"","a\\b"}"#);
+    seeds.push(("array_text_quoted", a2));
+
+    let mut a3 = vec![3u8];
+    // PG binary int4[] = [10, NULL, 20]: ndim=1, has_null=1, elem_oid=23, dim=3, lb=1
+    a3.extend_from_slice(&1i32.to_be_bytes());
+    a3.extend_from_slice(&1i32.to_be_bytes());
+    a3.extend_from_slice(&23i32.to_be_bytes());
+    a3.extend_from_slice(&3i32.to_be_bytes());
+    a3.extend_from_slice(&1i32.to_be_bytes());
+    a3.extend_from_slice(&4i32.to_be_bytes());
+    a3.extend_from_slice(&10i32.to_be_bytes());
+    a3.extend_from_slice(&(-1i32).to_be_bytes());
+    a3.extend_from_slice(&4i32.to_be_bytes());
+    a3.extend_from_slice(&20i32.to_be_bytes());
+    seeds.push(("array_pg_binary_int4", a3));
+
+    // Mode 4 (tag 4): PG binary OID payloads (int8 OID=20, uuid OID=2950).
+    let mut b1 = vec![4u8];
+    b1.extend_from_slice(&20i32.to_be_bytes());
+    b1.extend_from_slice(&42i64.to_be_bytes());
+    seeds.push(("pg_binary_int8", b1));
+
+    let mut b2 = vec![4u8];
+    b2.extend_from_slice(&2950i32.to_be_bytes());
+    b2.extend_from_slice(&[
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+        0x00,
+    ]);
+    seeds.push(("pg_binary_uuid", b2));
+
+    // Mode 5 (tag 5): Scalar PG text / bytea / qualified identifier.
+    let mut v1 = vec![5u8];
+    v1.extend_from_slice(br"\xdeadbeef00ff");
+    seeds.push(("pg_bytea_hex", v1));
+
+    let mut v2 = vec![5u8];
+    v2.extend_from_slice(br#""my""schema"."my.table""#);
+    seeds.push(("qualified_ident", v2));
+
+    seeds
+}

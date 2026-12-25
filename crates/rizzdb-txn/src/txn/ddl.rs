@@ -505,8 +505,7 @@ impl<'e> Txn<'e> {
                     ),
                 });
             }
-            let mut index_defs: Vec<IndexDef> =
-                Vec::with_capacity(pk_offset + unique_indexes.len());
+            let mut index_defs: Vec<IndexDef> = Vec::with_capacity(1 + unique_indexes.len());
             let mut seen_names = BTreeSet::new();
             let name_taken = |cand: &str| {
                 store.catalog.indexes.iter().any(|e| {

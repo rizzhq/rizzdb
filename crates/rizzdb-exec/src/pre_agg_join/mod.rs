@@ -659,7 +659,7 @@ impl PreAggJoin {
             let mut out_batches: Vec<ResultBatch> = Vec::new();
             let mut emitted = 0usize;
             let mut chunk_size = tn.keep.clamp(16, 256);
-            let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+            let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size.min(256));
             let mut finished = false;
             while !finished && emitted < tn.keep {
                 env.rc.check_cancel()?;
@@ -699,7 +699,7 @@ impl PreAggJoin {
         let mut out_batches: Vec<ResultBatch> = Vec::new();
         let mut emitted = 0usize;
         let mut chunk_size = tn.keep.clamp(16, 256);
-        let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+        let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size.min(256));
         if buffered.len() == 1 {
             let batch = &buffered[0];
             let cols = batch.columns();
@@ -753,7 +753,7 @@ impl PreAggJoin {
             }
         } else if !buffered.is_empty() {
             let total: usize = buffered.iter().map(ResultBatch::len).sum();
-            let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total);
+            let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total.min(1 << 16));
             for (bi, b) in buffered.iter().enumerate() {
                 for (ri, &v) in b.columns()[0].validity().iter().enumerate() {
                     if v {
@@ -864,7 +864,7 @@ impl PreAggJoin {
         }
 
         let total_dim_cols: usize = self.dims.iter().map(|d| d.cols.len()).sum();
-        let mut combined_dim_row: Vec<Value> = Vec::with_capacity(total_dim_cols);
+        let mut combined_dim_row: Vec<Value> = Vec::with_capacity(total_dim_cols.min(4096));
         let mut out = Vec::with_capacity(rows.len());
         'row: for (ri, row) in rows.iter().enumerate() {
             combined_dim_row.clear();

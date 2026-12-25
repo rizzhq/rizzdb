@@ -3,7 +3,7 @@ id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
 status: accepted
 created: 2026-12-24
-issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh]
+issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q]
 ---
 
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
@@ -112,3 +112,23 @@ enabling per-engine, per-class allocator accounting on stable Rust.
   1.100 (`allocator_ext`); they remain covered by exhaustive estimators, flat `TrackedVec`-backed
   tables, and the `N`-vs-`4N` Drift Oracle, and can adopt `Allocator` incrementally as `std`
   expands.
+
+## Amendments
+
+### 2026-12-25, IS-dk7q
+
+Tightened static enforcement across `cargo xtask check-disallowed` and `cargo xtask health` to
+eliminate the lint blind spots that allowed memory-accounting and FD-pooling bypasses to pass CI:
+
+1. **Ban `MemoryManager::new(...)` in production** (matching `QueryMemoryPool::new`, allowlisted
+   only for the standalone offline verifier `crates/rizzdb-txn/src/verify/offline.rs`); production
+   engine/server initialization uses `MemoryManager::with_shares`, preventing throwaway local
+   managers inside live engine subsystems.
+2. **Flag unbounded non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)`** in data-path
+   crates (`rizzdb-{exec,lsm,txn,store,index,server}`) unless bounded by a compile-time constant,
+   an explicit `.min(...)`/`.clamp(...)`, an immutable linear `.len()` expression of an
+   already-resident collection, a `Tracked*`/`Accounting*` container, or an audited
+   `// mem-bounded: <reason>` marker.
+3. **Ratchet `direct_vfs_handles` and `mem_bounded` (`// mem-bounded:` count in production lines)**
+   per subsystem in `docs/project/health-baseline.json` via `cargo xtask health --check` so raw
+   `vfs.open_read()` leaks outside `FilePool` and escape-hatch comment counts cannot grow silently.

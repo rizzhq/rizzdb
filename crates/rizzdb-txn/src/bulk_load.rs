@@ -601,7 +601,11 @@ impl EngineInner {
                 && (!has_live_subs || built.count <= MAX_DIRECT_PUBLISH_ROWS);
 
             let published_record = if direct_ok && has_live_subs {
-                let mut mutations = Vec::with_capacity(usize::try_from(built.count).unwrap_or(0));
+                let mut mutations = Vec::with_capacity(
+                    usize::try_from(built.count)
+                        .unwrap_or(0)
+                        .min(MAX_DIRECT_PUBLISH_ROWS as usize),
+                );
                 let mut seq = 0u64;
                 crate::lsm::LsmAuthority::read_bulk_rows(
                     &version,

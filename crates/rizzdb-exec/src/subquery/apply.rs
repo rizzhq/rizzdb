@@ -671,8 +671,9 @@ impl CorrelatedLeftJoin {
                 .iter()
                 .map(|&dt| Column::with_capacity(dt, n))
                 .collect();
-            let mut combined =
-                Vec::with_capacity(self.left_width + self.right_width + self.subs.len());
+            let mut combined = Vec::with_capacity(
+                (self.left_width + self.right_width + self.subs.len()).min(4096),
+            );
             for i in 0..n {
                 if let Err(e) = env.rc.check_cancel() {
                     done = true;

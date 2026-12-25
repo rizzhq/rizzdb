@@ -1246,7 +1246,7 @@ impl<'e> Txn<'e> {
         let spilled = self.state.overlay.ensure_spilled(vfs, txn_id);
         let orig_w = spilled.write_run_count();
         let orig_k = spilled.key_run_count();
-        let mut new_marks: Vec<(usize, usize)> = Vec::with_capacity(m);
+        let mut new_marks: Vec<(usize, usize)> = Vec::with_capacity(m.min(1024));
 
         for b in 0..=m {
             if let Err(e) = spilled.spill_no_compact(&mut level_writes[b], &mut level_keys[b]) {

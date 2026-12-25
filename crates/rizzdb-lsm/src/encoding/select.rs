@@ -260,7 +260,7 @@ impl ValueChunk {
         let b = self.body();
         let data_bytes = &b[bytes.clone()];
         let total = data_bytes.len() as u64;
-        let mut entry_pass = Vec::with_capacity(*k);
+        let mut entry_pass = Vec::with_capacity((*k).min(1 << 16));
         let mut lo = 0usize;
         if let Some(table) = fsst {
             let mut scratch = Vec::new();

@@ -292,7 +292,7 @@ impl PackedU64 {
             (1u64 << h.width) - 1
         };
         let safe = h.base.checked_add(mask).is_some();
-        let mut out = Vec::with_capacity(h.n);
+        let mut out = Vec::with_capacity(h.n.min(1 << 16));
         if h.width == 0 {
             out.resize(h.n, h.base);
             return Ok(out);

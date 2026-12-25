@@ -49,9 +49,11 @@ pub(crate) fn memory_method_bans(src: &Source) -> BTreeSet<usize> {
         }
         let body = direct(t, item.body.clone());
         for &i in &body {
-            // `MemoryManager::unlimited` or `QueryMemoryPool::new` (associated path).
+            // `MemoryManager::unlimited`, `MemoryManager::new`, or `QueryMemoryPool::new`.
             if i + 3 < t.len() && path_sep(t, i + 1) {
-                if t[i].is_ident("MemoryManager") && t[i + 3].is_ident("unlimited") {
+                if t[i].is_ident("MemoryManager")
+                    && (t[i + 3].is_ident("unlimited") || t[i + 3].is_ident("new"))
+                {
                     unconditional.insert(t[i + 3].line);
                 }
                 if t[i].is_ident("QueryMemoryPool") && t[i + 3].is_ident("new") {
@@ -364,6 +366,210 @@ pub(crate) fn untracked_struct_collections(src: &Source) -> BTreeSet<usize> {
     };
     let mut visitor = StructCollectionVisitor {
         src,
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    visitor.hits
+}
+
+const WITH_CAPACITY_TYPES: [&str; 3] = ["Vec", "VecDeque", "HashMap"];
+
+fn is_upper_const_ident(ident: &syn::Ident) -> bool {
+    let s = ident.to_string();
+    !s.is_empty()
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_const_cap_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => matches!(l.lit, syn::Lit::Int(_)),
+        syn::Expr::Path(p) => p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| is_upper_const_ident(&s.ident)),
+        syn::Expr::Paren(p) => is_const_cap_expr(&p.expr),
+        syn::Expr::Group(g) => is_const_cap_expr(&g.expr),
+        syn::Expr::Unary(u) => is_const_cap_expr(&u.expr),
+        syn::Expr::Cast(c) => is_const_cap_expr(&c.expr),
+        syn::Expr::Binary(b) => is_const_cap_expr(&b.left) && is_const_cap_expr(&b.right),
+        _ => false,
+    }
+}
+
+fn has_min_clamp(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::MethodCall(m) => {
+            m.method == "min"
+                || m.method == "clamp"
+                || has_min_clamp(&m.receiver)
+                || m.args.iter().any(has_min_clamp)
+        }
+        syn::Expr::Paren(p) => has_min_clamp(&p.expr),
+        syn::Expr::Group(g) => has_min_clamp(&g.expr),
+        syn::Expr::Call(c) => {
+            if let syn::Expr::Path(p) = c.func.as_ref()
+                && p.path.segments.last().is_some_and(|s| s.ident == "min")
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn small_int_lit(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i.base10_parse::<usize>().is_ok_and(|v| v <= 16),
+            _ => false,
+        },
+        syn::Expr::Paren(p) => small_int_lit(&p.expr),
+        syn::Expr::Group(g) => small_int_lit(&g.expr),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `expr` is bounded linearly by `.len()` of already-resident in-memory
+/// collections (allowing at most a small constant factor <= 16, or additive/divisive ops).
+fn is_resident_len_expr(expr: &syn::Expr, bounded_vars: &BTreeSet<String>) -> bool {
+    match expr {
+        syn::Expr::MethodCall(m) if m.method == "len" && m.args.is_empty() => true,
+        syn::Expr::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|id| bounded_vars.contains(&id.to_string())),
+        syn::Expr::Paren(p) => is_resident_len_expr(&p.expr, bounded_vars),
+        syn::Expr::Group(g) => is_resident_len_expr(&g.expr, bounded_vars),
+        syn::Expr::Binary(b)
+            if matches!(
+                b.op,
+                syn::BinOp::Add(_) | syn::BinOp::Sub(_) | syn::BinOp::Div(_)
+            ) =>
+        {
+            (is_resident_len_expr(&b.left, bounded_vars) || is_const_cap_expr(&b.left))
+                && (is_resident_len_expr(&b.right, bounded_vars) || is_const_cap_expr(&b.right))
+        }
+        syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::Mul(_)) => {
+            (is_resident_len_expr(&b.left, bounded_vars) && small_int_lit(&b.right))
+                || (small_int_lit(&b.left) && is_resident_len_expr(&b.right, bounded_vars))
+        }
+        syn::Expr::MethodCall(m)
+            if matches!(
+                m.method.to_string().as_str(),
+                "saturating_add" | "saturating_sub" | "div_ceil" | "max"
+            ) =>
+        {
+            (is_resident_len_expr(&m.receiver, bounded_vars) || is_const_cap_expr(&m.receiver))
+                && m.args
+                    .iter()
+                    .all(|a| is_resident_len_expr(a, bounded_vars) || is_const_cap_expr(a))
+        }
+        _ => false,
+    }
+}
+
+fn is_bounded_cap_expr(expr: &syn::Expr, bounded_vars: &BTreeSet<String>) -> bool {
+    is_const_cap_expr(expr) || has_min_clamp(expr) || is_resident_len_expr(expr, bounded_vars)
+}
+
+struct WithCapacityVisitor<'a> {
+    src: &'a Source,
+    bounded_vars: BTreeSet<String>,
+    hits: BTreeSet<usize>,
+}
+
+impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        let saved = std::mem::take(&mut self.bounded_vars);
+        visit::visit_item_fn(self, node);
+        self.bounded_vars = saved;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        let saved = std::mem::take(&mut self.bounded_vars);
+        visit::visit_impl_item_fn(self, node);
+        self.bounded_vars = saved;
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        visit::visit_local(self, node);
+        let ident = match &node.pat {
+            syn::Pat::Ident(pi) if pi.mutability.is_none() => Some(pi.ident.to_string()),
+            syn::Pat::Type(pt) => match pt.pat.as_ref() {
+                syn::Pat::Ident(pi) if pi.mutability.is_none() => Some(pi.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = ident {
+            if let Some(init) = &node.init
+                && is_bounded_cap_expr(&init.expr, &self.bounded_vars)
+            {
+                self.bounded_vars.insert(name);
+            } else {
+                self.bounded_vars.remove(&name);
+            }
+        }
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = node.func.as_ref() {
+            let segs: Vec<&syn::PathSegment> = ep.path.segments.iter().collect();
+            if segs.len() >= 2
+                && segs[segs.len() - 1].ident == "with_capacity"
+                && WITH_CAPACITY_TYPES.contains(&segs[segs.len() - 2].ident.to_string().as_str())
+                && let Some(arg) = node.args.first()
+                && !is_bounded_cap_expr(arg, &self.bounded_vars)
+            {
+                let call_line = segs[segs.len() - 1].ident.span().start().line;
+                let type_line = segs[segs.len() - 2].ident.span().start().line;
+                if !has_header_marker(self.src, call_line, "// mem-bounded:")
+                    && !has_header_marker(self.src, type_line, "// mem-bounded:")
+                {
+                    self.hits.insert(call_line);
+                }
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+/// `ADR-0113`: flags non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)` calls in
+/// data-path crates unless explicitly clamped (`.min(...)`), linearly sized by an already-resident
+/// `.len()`, using `Tracked*`/`Accounting*`, or carrying an explicit `// mem-bounded: <reason>`
+/// marker.
+pub(crate) fn unbounded_with_capacity(src: &Source) -> BTreeSet<usize> {
+    let text = src.lines.join("\n");
+    let Ok(file) = syn::parse_file(&text) else {
+        return BTreeSet::new();
+    };
+    let mut visitor = WithCapacityVisitor {
+        src,
+        bounded_vars: BTreeSet::new(),
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);

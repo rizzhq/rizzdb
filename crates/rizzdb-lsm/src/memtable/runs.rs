@@ -133,7 +133,8 @@ pub(super) fn next_merge(
         .windows(f)
         .position(|w| w.iter().all(|r| r.tier == w[0].tier))?;
     let inputs: Vec<Arc<SortedRun>> = runs[i..i + f].to_vec();
-    let mut entries = Vec::with_capacity(inputs.iter().map(|r| r.len()).sum());
+    let mut entries =
+        Vec::with_capacity(inputs.iter().map(|r| r.len()).sum::<usize>().min(1 << 20));
     let sources: Vec<&[RunEntry]> = inputs.iter().map(|r| r.entries()).collect();
     merge_sorted(&sources, |_| true, |e| entries.push(e));
     let run = Arc::new(SortedRun::new(entries.into(), inputs[0].tier + 1));

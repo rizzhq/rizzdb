@@ -111,7 +111,7 @@ pub(crate) fn create_partition_files(
     count: usize,
 ) -> Option<Vec<SpillFile>> {
     let first = storage.create_spill_file()?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(256));
     out.push(first.with_buffer_limit(PARTITION_WRITE_BUF));
     for _ in 1..count {
         out.push(
@@ -566,7 +566,7 @@ impl<'a> RunSorter<'a> {
         // Multi-pass bounded fan-in merge until at most `fanin` runs remain.
         let mut runs = std::mem::take(&mut self.runs);
         while runs.len() > fanin {
-            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(fanin));
+            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(fanin).min(runs.len()));
             let mut it = runs.into_iter();
             loop {
                 let group: Vec<SpillFile> = it.by_ref().take(fanin).collect();
@@ -881,7 +881,7 @@ impl<'a> SpilledDistinctIter<'a> {
             sort.push((0, Order::Desc));
             let mut sorter = RunSorter::new(sort, self.rc, self.storage);
             for key in seen {
-                let mut rec = Vec::with_capacity(self.visible + 1);
+                let mut rec = Vec::with_capacity((self.visible + 1).min(4096));
                 rec.push(Value::Bool(true));
                 rec.extend(key.into_iter().map(|k| k.0));
                 sorter.push(rec)?;

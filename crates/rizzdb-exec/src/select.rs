@@ -4136,7 +4136,7 @@ impl Iterator for LateMaterializeIter<'_> {
                 let proj = project(&self.compiled, input_rb, &self.env)?;
                 let mut cols = proj.into_columns();
                 cols.truncate(self.plan.visible);
-                let mut out_cols = Vec::with_capacity(self.plan.visible);
+                let mut out_cols = Vec::with_capacity(self.plan.visible.min(cols.len()));
                 for (c, &dt) in cols.into_iter().zip(&self.plan.types[..self.plan.visible]) {
                     out_cols.push(declared(c, dt)?);
                 }

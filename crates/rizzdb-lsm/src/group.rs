@@ -195,7 +195,7 @@ impl GroupMeta {
         if usize::from(slots) > specs.len() {
             return Err(format!("G2: {slots} slots, the run has {}", specs.len()));
         }
-        let mut chunk_lens = Vec::with_capacity(3 + usize::from(slots));
+        let mut chunk_lens = Vec::with_capacity((3 + usize::from(slots)).min(3 + specs.len()));
         for _ in 0..3 + usize::from(slots) {
             chunk_lens.push(u32_of(take(4)?));
         }
@@ -341,7 +341,7 @@ pub fn decode_directory(
         ));
     }
     let mut at = 4;
-    let mut out: Vec<GroupMeta> = Vec::with_capacity(count);
+    let mut out: Vec<GroupMeta> = Vec::with_capacity(count.min(last_seqs.len()));
     for (g, (&last, &len)) in last_seqs.iter().zip(group_lens).enumerate() {
         let mut m =
             GroupMeta::decode(bytes, &mut at, specs).map_err(|e| format!("group {g}: {e}"))?;
@@ -426,7 +426,7 @@ impl PutBits {
         if !n.is_multiple_of(8) && bytes[body - 1] >> (n % 8) != 0 {
             return Err("G5: kinds padding bits".to_owned());
         }
-        let mut rank = Vec::with_capacity(n.div_ceil(RANK_BITS));
+        let mut rank = Vec::with_capacity(n.div_ceil(RANK_BITS).min(1 << 16));
         let mut count = 0u32;
         for (i, b) in bytes[..body].iter().enumerate() {
             if i % (RANK_BITS / 8) == 0 {
@@ -1240,7 +1240,7 @@ impl GroupBuilder {
         let clean = self.distinct == n && puts == n && !continues && !continued;
         let s = self.slot_count();
         let mut out = Vec::new();
-        let mut lens = Vec::with_capacity(3 + s);
+        let mut lens = Vec::with_capacity((3 + s).min(4096));
         let chunk = |out: &mut Vec<u8>, f: &mut dyn FnMut(&mut Vec<u8>)| {
             let from = out.len();
             f(out);
@@ -1427,8 +1427,9 @@ impl RawGroup {
             check(self.chunk(ChunkId::Sequences), n).map_err(|e| format!("sequences: {e}"))?;
         let tss =
             check(self.chunk(ChunkId::Timestamps), n).map_err(|e| format!("timestamps: {e}"))?;
-        let mut sequences = Vec::with_capacity(n);
-        let mut ts = Vec::with_capacity(n);
+        let cap = n.min(1 << 16);
+        let mut sequences = Vec::with_capacity(cap);
+        let mut ts = Vec::with_capacity(cap);
         for i in 0..n {
             sequences.push(seqs.get(i).map_err(|e| format!("sequences: {e}"))?);
             ts.push(tss.get(i).map_err(|e| format!("timestamps: {e}"))?);
@@ -1630,8 +1631,9 @@ impl CheckedGroup {
     pub fn check(bytes: Arc<[u8]>, specs: &[ColumnSpec], meta: &GroupMeta) -> Result<Self, String> {
         let raw = RawGroup::new(bytes, meta.clone())?;
         let keys = raw.decode_keys_full()?;
-        let mut columns = Vec::with_capacity(raw.slots());
-        let mut slot_blobs = Vec::with_capacity(raw.slots());
+        let nslots = raw.slots().min(specs.len());
+        let mut columns = Vec::with_capacity(nslots);
+        let mut slot_blobs = Vec::with_capacity(nslots);
         for (c, spec) in specs.iter().enumerate().take(raw.slots()) {
             let (col, blobs) = raw.decode_column_with_blobs(c, *spec, meta.zone(specs, c))?;
             columns.push(col);

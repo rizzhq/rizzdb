@@ -107,7 +107,7 @@ pub(super) fn encode_delta2(vals: &[i64]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(
-        9 + packed_len(n_blocks + 1, width_of(blocks.len() as u64)) + blocks.len(),
+        (9 + packed_len(n_blocks + 1, width_of(blocks.len() as u64)) + blocks.len()).min(1 << 20),
     );
     put_for_u64(&offsets, &mut out);
     out.extend_from_slice(&blocks);
@@ -437,7 +437,7 @@ pub(super) fn encode_float_xor(vals: &[F64]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(
-        9 + packed_len(n_blocks + 1, width_of(blocks.len() as u64)) + blocks.len(),
+        (9 + packed_len(n_blocks + 1, width_of(blocks.len() as u64)) + blocks.len()).min(1 << 20),
     );
     put_for_u64(&offsets, &mut out);
     out.extend_from_slice(&blocks);

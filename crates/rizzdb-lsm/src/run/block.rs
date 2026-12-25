@@ -200,7 +200,7 @@ impl Block {
             src.len().saturating_add(count * 24),
             "expanded block",
         );
-        let mut offsets = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count.min(src.len() / 2));
         let is_index = matches!(tree, Tree::Index(_));
 
         for idx in 0..count {
@@ -317,9 +317,10 @@ impl Block {
         let mut prev_ts = Timestamp::ZERO;
 
         if tree == Tree::Rows && eager {
-            let mut keys = Vec::with_capacity(count * 8);
-            let mut ts = Vec::with_capacity(count);
-            let mut values = Vec::with_capacity(count);
+            let cap = count.min(src.len() / 2);
+            let mut keys = Vec::with_capacity(cap * 8);
+            let mut ts = Vec::with_capacity(cap);
+            let mut values = Vec::with_capacity(cap);
             let mut value_heap = 0usize;
             for idx in 0..count {
                 read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
@@ -382,7 +383,7 @@ impl Block {
             src.len().saturating_add(count * 16),
             "expanded block",
         );
-        let mut offsets = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count.min(src.len() / 2));
         for idx in 0..count {
             read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
             let t = Timestamp::new(get_varint_u64(src, &mut pos)?);
@@ -495,9 +496,10 @@ impl Block {
             return Self::decode_lazy_rows(bytes, count, payload_len);
         }
         let mut r = Reader::new(&bytes[..payload_len]);
-        let mut keys = Vec::with_capacity(count * 8);
-        let mut ts = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(count);
+        let cap = count.min(payload_len / 2);
+        let mut keys = Vec::with_capacity(cap * 8);
+        let mut ts = Vec::with_capacity(cap);
+        let mut values = Vec::with_capacity(cap);
         let mut prev: Option<(&[u8], Timestamp)> = None;
         let mut value_heap = 0;
         for _ in 0..count {
@@ -550,7 +552,7 @@ impl Block {
         count: usize,
         payload_len: usize,
     ) -> std::result::Result<Self, String> {
-        let mut offsets = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count.min(payload_len / 2));
         let mut prev: Option<(&[u8], Timestamp)> = None;
         {
             let mut r = Reader::new(&bytes[..payload_len]);
@@ -603,7 +605,7 @@ impl Block {
         count: usize,
         payload_len: usize,
     ) -> std::result::Result<Self, String> {
-        let mut offsets = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count.min(payload_len / 2));
         let mut prev: Option<(&[u8], Timestamp)> = None;
         {
             let mut r = Reader::new(&bytes[..payload_len]);

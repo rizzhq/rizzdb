@@ -1067,7 +1067,7 @@ pub(crate) fn decode_posting64_blob(raw: &[u8]) -> Option<PostingList64> {
     if extra_n > bm.len() as usize {
         return None;
     }
-    let mut extra_tf = Vec::with_capacity(extra_n);
+    let mut extra_tf = Vec::with_capacity(extra_n.min(body.len().saturating_sub(pos) / 2));
     let mut prev_doc = 0u64;
     for i in 0..extra_n {
         let delta = decode_uvarint64(body, &mut pos)?;
@@ -1127,9 +1127,10 @@ pub(crate) fn decode_positions64_blob(raw: &[u8]) -> Option<PositionList64> {
     let body = &raw[..body_len];
     let mut pos = 0usize;
     let n_docs = decode_uvarint(body, &mut pos)? as usize;
-    let mut doc_ids = Vec::with_capacity(n_docs);
-    let mut offsets = Vec::with_capacity(n_docs + 1);
-    let mut positions = Vec::with_capacity(n_docs);
+    let cap_docs = n_docs.min(body.len().saturating_sub(pos) / 2);
+    let mut doc_ids = Vec::with_capacity(cap_docs);
+    let mut offsets = Vec::with_capacity(cap_docs + 1);
+    let mut positions = Vec::with_capacity(cap_docs);
     offsets.push(0);
     let mut prev_doc = 0u64;
     for i in 0..n_docs {

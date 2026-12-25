@@ -1399,7 +1399,8 @@ impl<'a> SortedAggIter<'a> {
                         val.clone()
                     };
                     let mut drow = Vec::with_capacity(
-                        agg.groups + 1 + usize::from(ap.delim.is_some()) + ap.order.len(),
+                        (agg.groups + 1 + usize::from(ap.delim.is_some()) + ap.order.len())
+                            .min(4096),
                     );
                     drow.extend_from_slice(&row[..agg.groups]);
                     drow.push(sort_val);

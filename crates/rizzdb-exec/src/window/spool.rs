@@ -228,7 +228,7 @@ impl<'a> WindowSpecStream<'a> {
                 if i.is_multiple_of(256) {
                     env.rc.check_cancel()?;
                 }
-                let mut row = Vec::with_capacity(base_width + p_len + o_len);
+                let mut row = Vec::with_capacity((base_width + p_len + o_len).min(4096));
                 for c in batch.columns() {
                     row.push(c.get(i));
                 }

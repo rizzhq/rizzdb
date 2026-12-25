@@ -1165,8 +1165,9 @@ fn decode_group_dir(
         offset,
         reason,
     };
-    let mut last_seqs = Vec::with_capacity(index.count);
-    let mut lens = Vec::with_capacity(index.count);
+    let cap = index.count.min(1 << 16);
+    let mut last_seqs = Vec::with_capacity(cap);
+    let mut lens = Vec::with_capacity(cap);
     for g in 0..index.count {
         let e = index.entry(g);
         let seq = row_sequence(e.last_key).ok_or_else(|| {

@@ -319,8 +319,8 @@ fn choose_best_encoding(
             // Analyze RLE (rank 1: must be strictly smaller than FOR's rank 0).
             let mut rle_choice: Option<(Vec<u64>, Vec<u64>)> = None;
             if runs < q && 4 + 18 + runs <= best_len {
-                let mut ends = Vec::with_capacity(runs);
-                let mut run_vals = Vec::with_capacity(runs);
+                let mut ends = Vec::with_capacity(runs.min(1 << 16));
+                let mut run_vals = Vec::with_capacity(runs.min(1 << 16));
                 let mut cur = biased[0];
                 for (idx, &x) in biased.iter().enumerate().skip(1) {
                     if x != cur {
@@ -359,7 +359,7 @@ fn choose_best_encoding(
                 let width = width_of((entries.len() - 1) as u64);
                 let dict_len = 4 + for_u64_len(&entries) + 1 + packed_len(q, width);
                 if dict_len < best_len {
-                    let mut data = Vec::with_capacity(dict_len);
+                    let mut data = Vec::with_capacity(dict_len.min(1 << 20));
                     data.extend_from_slice(
                         &u32::try_from(entries.len()).expect("fits").to_le_bytes(),
                     );
@@ -378,14 +378,14 @@ fn choose_best_encoding(
             }
 
             if let Some((ends, run_vals)) = rle_choice {
-                let mut data = Vec::with_capacity(best_len);
+                let mut data = Vec::with_capacity(best_len.min(1 << 20));
                 data.extend_from_slice(&u32::try_from(ends.len()).expect("fits").to_le_bytes());
                 put_for_u64(&ends, &mut data);
                 put_for_u64(&run_vals, &mut data);
                 return (Encoding::Rle, data);
             }
 
-            let mut data = Vec::with_capacity(for_len);
+            let mut data = Vec::with_capacity(for_len.min(1 << 20));
             put_for_u64(&biased, &mut data);
             (Encoding::For, data)
         }
@@ -445,7 +445,7 @@ fn choose_best_encoding(
             }
             let bool_len = q.div_ceil(8);
             if q > 0 && runs < q && 4 + 9 + 1 < bool_len {
-                let mut ends = Vec::with_capacity(runs);
+                let mut ends = Vec::with_capacity(runs.min(1 << 16));
                 let mut idx = 0usize;
                 let mut cur = first;
                 for (&b, &ok) in v.iter().zip(validity.iter()) {
@@ -461,7 +461,7 @@ fn choose_best_encoding(
                 ends.push(q as u64);
                 let rle_len = 4 + for_u64_len(&ends) + 1;
                 if rle_len < bool_len {
-                    let mut data = Vec::with_capacity(rle_len);
+                    let mut data = Vec::with_capacity(rle_len.min(1 << 20));
                     data.extend_from_slice(&u32::try_from(ends.len()).expect("fits").to_le_bytes());
                     put_for_u64(&ends, &mut data);
                     data.push(u8::from(first));
@@ -569,14 +569,14 @@ fn choose_best_encoding(
                 // actually beat the current best (skips all code packing on unique columns like
                 // SKUs or names where `k == q`).
                 if dict_key < best_key || dict_fsst_lb_key < best_key {
-                    let mut packed_codes = Vec::with_capacity(codes_len);
+                    let mut packed_codes = Vec::with_capacity(codes_len.min(1 << 20));
                     let codes = raw
                         .iter()
                         .map(|x| entries.binary_search(x).expect("an entry") as u64);
                     pack(codes, width, &mut packed_codes);
 
                     if dict_key < best_key {
-                        let mut data = Vec::with_capacity(dict_len);
+                        let mut data = Vec::with_capacity(dict_len.min(1 << 20));
                         data.extend_from_slice(&u32::try_from(k).expect("fits").to_le_bytes());
                         data.extend_from_slice(&offsets_and_bytes(&entries));
                         data.push(width);

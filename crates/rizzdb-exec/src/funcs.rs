@@ -1839,7 +1839,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     } else {
                         rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
                     };
-                    let mut vals = Vec::with_capacity(a.cardinality() + 1);
+                    let mut vals = Vec::with_capacity((a.cardinality() + 1).min(1 << 16));
                     vals.push(coerced);
                     vals.extend(a.iter());
                     let res =

@@ -547,7 +547,8 @@ impl RunWriter {
         value: Option<&[u8]>,
     ) -> Result<()> {
         if self.options.compression == BlockCompression::None {
-            let mut entry = Vec::with_capacity(17 + key.len() + value.map_or(0, <[u8]>::len));
+            let mut entry =
+                Vec::with_capacity((17 + key.len() + value.map_or(0, <[u8]>::len)).min(1 << 20));
             entry.extend_from_slice(&key_len.to_le_bytes());
             entry.extend_from_slice(key);
             entry.extend_from_slice(&ts.get().to_le_bytes());

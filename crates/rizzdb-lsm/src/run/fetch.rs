@@ -182,7 +182,7 @@ impl RunHandle {
         } else {
             Some(self.chunk_as_with(g, ChunkId::Kinds, false, index, dir)?)
         };
-        let mut keys = Vec::with_capacity(8 * n);
+        let mut keys = Vec::with_capacity((8 * n).min(1 << 20));
         for s in seqs.keys().to_vec().map_err(corrupt)? {
             keys.extend_from_slice(&row_key(s));
         }
@@ -3021,7 +3021,7 @@ impl<'a> Touched<'a> {
         }
         let (row, decoded) = match slots {
             None => {
-                let mut values = Vec::with_capacity(width);
+                let mut values = Vec::with_capacity(width.min(4096));
                 let mut blobs = Vec::new();
                 for c in 0..width {
                     let (v, b) = get(self, c)?;

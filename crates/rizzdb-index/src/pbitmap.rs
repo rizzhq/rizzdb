@@ -353,7 +353,7 @@ impl PBitmap {
     /// chunk is present.
     pub fn chunk_bytes(&self, hi: u64) -> Option<(u64, Vec<u8>)> {
         let c = self.chunks.get(&hi)?;
-        let mut buf = Vec::with_capacity(c.serialized_size());
+        let mut buf = Vec::with_capacity(c.serialized_size().min(1 << 20));
         c.serialize_into(&mut buf)
             .expect("Vec<u8> write cannot fail");
         Some((c.len(), buf))
@@ -603,7 +603,7 @@ impl Candidates {
 
         // Fast path: serialize `ids` once (bulk memcpy per container on little-endian) and
         // re-wrap each container as a single-container RoaringBitmap with key 0 (`id & 0xFFFF`).
-        let mut buf = Vec::with_capacity(ids.serialized_size());
+        let mut buf = Vec::with_capacity(ids.serialized_size().min(1 << 20));
         if ids.serialize_into(&mut buf).is_ok()
             && buf.len() >= 8
             && let Some(parsed) = (|| -> Option<std::collections::BTreeMap<u64, RoaringBitmap>> {

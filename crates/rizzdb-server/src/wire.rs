@@ -1510,7 +1510,7 @@ pub(crate) fn write_copy_in_response(stream: &mut impl Write, num_cols: usize) -
             format!("COPY column count {num_cols} exceeds wire limit"),
         )
     })?;
-    let mut buf = Vec::with_capacity(3 + 2 * num_cols);
+    let mut buf = Vec::with_capacity((3 + 2 * num_cols).min(4096));
     buf.push(0u8); // overall format: 0 = text
     buf.extend_from_slice(&count.to_be_bytes());
     for _ in 0..num_cols {
@@ -1526,7 +1526,7 @@ pub(crate) fn write_copy_out_response(stream: &mut impl Write, num_cols: usize) 
             format!("COPY column count {num_cols} exceeds wire limit"),
         )
     })?;
-    let mut buf = Vec::with_capacity(3 + 2 * num_cols);
+    let mut buf = Vec::with_capacity((3 + 2 * num_cols).min(4096));
     buf.push(0u8); // overall format: 0 = text
     buf.extend_from_slice(&count.to_be_bytes());
     for _ in 0..num_cols {
@@ -1597,7 +1597,7 @@ pub(crate) fn write_param_description(stream: &mut impl Write, oids: &[i32]) -> 
             format!("parameter count {} exceeds pgwire i16 limit", oids.len()),
         )
     })?;
-    let mut buf = Vec::with_capacity(2 + 4 * usize::from(count as u16));
+    let mut buf = Vec::with_capacity(2 + 4 * oids.len());
     buf.extend_from_slice(&count.to_be_bytes());
     for &oid in oids {
         buf.extend_from_slice(&oid.to_be_bytes());

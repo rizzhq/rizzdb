@@ -467,7 +467,7 @@ pub(super) fn fsst_encode_slice(values: &[&[u8]]) -> Option<Vec<u8>> {
     }
     let encoder = FsstEncoder::train(values)?;
     let mut offsets = Vec::with_capacity(values.len() + 1);
-    let mut payload = Vec::with_capacity(total / 2);
+    let mut payload = Vec::with_capacity((total / 2).min(1 << 20));
     offsets.push(0u64);
     for v in values {
         encoder.compress_one(v, &mut payload);
