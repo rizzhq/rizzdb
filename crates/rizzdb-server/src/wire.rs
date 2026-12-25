@@ -9,7 +9,79 @@ use std::time::{Duration, Instant};
 use crate::poll_io::{PollOutcome, WakeLatch, poll_socket};
 use rizzdb_core::{DataType, Error, Result, Value};
 #[cfg(feature = "tls")]
+use rizzdb_core::{MemoryClass, MemoryGuard, MemoryManager};
+#[cfg(feature = "tls")]
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection};
+
+/// Calibrated steady-state per-connection live heap footprint of a `rustls::ServerConnection`
+/// (`ADR-0113`).
+///
+/// Measured under `CountingAlloc<System>` via `(live(400) - live(100)) / 300` in
+/// `crates/rizzdb-server/tests/tls_calibration.rs` (~7,569 B post-handshake with TLS 1.3 cipher
+/// state and record buffers). Charging 7,680 B up front enforces admission control before handshake
+/// allocation and tracks resident TLS connections at ~1.01x (`[0.80x, 1.35x]`).
+#[cfg(feature = "tls")]
+pub const TLS_CONN_ESTIMATED_BYTES: u64 = 7_680;
+
+/// RAII memory-tracked wrapper around [`rustls::ServerConnection`] (`ADR-0113`).
+///
+/// Reserves [`TLS_CONN_ESTIMATED_BYTES`] against [`MemoryManager`] (`MemoryClass::Query`) before
+/// allocating the `rustls` state machine and releases 100% of the reservation on `Drop`.
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+pub struct TrackedTlsConn {
+    conn: Box<ServerConnection>,
+    guard: MemoryGuard,
+}
+
+#[cfg(feature = "tls")]
+impl TrackedTlsConn {
+    /// Reserves [`TLS_CONN_ESTIMATED_BYTES`] against `memory` (`MemoryClass::Query`) and constructs
+    /// a [`rustls::ServerConnection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemoryBudgetExceeded`] before allocating if the budget is exhausted, or
+    /// [`Error::InvalidValue`] if `rustls::ServerConnection::new` rejects `tls_cfg`.
+    pub fn try_new(tls_cfg: Arc<RustlsServerConfig>, memory: Arc<MemoryManager>) -> Result<Self> {
+        let mut guard = MemoryGuard::empty(memory, MemoryClass::Query);
+        if !guard.try_grow(TLS_CONN_ESTIMATED_BYTES) {
+            return Err(guard.budget_exceeded_error(TLS_CONN_ESTIMATED_BYTES));
+        }
+        let conn = ServerConnection::new(tls_cfg).map_err(|e| Error::InvalidValue {
+            message: format!("rustls ServerConnection init failed: {e}"),
+        })?;
+        Ok(Self {
+            conn: Box::new(conn),
+            guard,
+        })
+    }
+
+    /// Bytes currently charged to [`MemoryManager`] by this TLS connection wrapper.
+    #[inline]
+    #[must_use]
+    pub fn charged_bytes(&self) -> u64 {
+        self.guard.bytes()
+    }
+}
+
+#[cfg(feature = "tls")]
+impl std::ops::Deref for TrackedTlsConn {
+    type Target = ServerConnection;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+#[cfg(feature = "tls")]
+impl std::ops::DerefMut for TrackedTlsConn {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
 
 pub(crate) const PG_PROTOCOL_V3: i32 = 196_608; // 3 << 16
 pub(crate) const PG_SSL_REQUEST: i32 = 80_877_103; // (1234 << 16) | 5679
@@ -28,7 +100,7 @@ enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
     Tls {
-        conn: Box<ServerConnection>,
+        conn: TrackedTlsConn,
         sock: TcpStream,
     },
     Memory {
@@ -251,6 +323,7 @@ impl ClientStream {
     pub(crate) fn upgrade_tls(
         mut self,
         tls_cfg: Arc<RustlsServerConfig>,
+        memory: Arc<MemoryManager>,
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
         write_timeout: Duration,
@@ -258,8 +331,12 @@ impl ClientStream {
         self.flush()?;
         match self.inner {
             Transport::Plain(mut tcp) => {
-                let mut conn = ServerConnection::new(tls_cfg)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let mut conn = TrackedTlsConn::try_new(tls_cfg, memory).map_err(|e| match e {
+                    Error::MemoryBudgetExceeded { .. } => {
+                        io::Error::new(io::ErrorKind::OutOfMemory, e)
+                    }
+                    other => io::Error::new(io::ErrorKind::InvalidData, other),
+                })?;
                 // Single-step TLS handshake: check `shutdown` and `deadline` before every
                 // `read_tls` / `write_tls` syscall so slow-drip ClientHello peers cannot keep
                 // a connection alive past `auth_timeout` or stall `ServerHandle::shutdown()`.
@@ -415,10 +492,7 @@ impl ClientStream {
                 };
                 let _ = tcp.set_write_timeout(Some(post_write_timeout));
                 Ok(Self {
-                    inner: Transport::Tls {
-                        conn: Box::new(conn),
-                        sock: tcp,
-                    },
+                    inner: Transport::Tls { conn, sock: tcp },
                     read_buf: self.read_buf,
                     read_pos: 0,
                     read_end: 0,

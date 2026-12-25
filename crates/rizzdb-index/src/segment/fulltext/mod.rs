@@ -1022,7 +1022,7 @@ pub(crate) fn decode_candidates(buf: &[u8], pos: &mut usize) -> Option<Candidate
         let hi = decode_uvarint64(buf, pos)?;
         let rlen = decode_uvarint(buf, pos)? as usize;
         let end_r = pos.checked_add(rlen).filter(|&e| e <= buf.len())?;
-        let rb = roaring::RoaringBitmap::deserialize_from(&buf[*pos..end_r]).ok()?;
+        let rb = crate::validate_and_deserialize_roaring(&buf[*pos..end_r]).ok()?;
         *pos = end_r;
         if !rb.is_empty() {
             out.push_chunk(hi, rb);

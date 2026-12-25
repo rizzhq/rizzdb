@@ -70,6 +70,7 @@ pub(crate) fn handle_client_handoff(
                     }
                     match stream.upgrade_tls(
                         Arc::clone(tls_cfg),
+                        runtime.engine.memory_manager(),
                         &runtime.shutdown,
                         startup_deadline,
                         auth_timeout,

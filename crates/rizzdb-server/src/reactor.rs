@@ -676,6 +676,7 @@ fn handle_tls_reject_or_cancel(tcp: TcpStream, runtime: &ServerRuntime) {
         }
         match stream.upgrade_tls(
             Arc::clone(tls_cfg),
+            runtime.engine.memory_manager(),
             &runtime.shutdown,
             deadline,
             FAST_LANE_TIMEOUT,
