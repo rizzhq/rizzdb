@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Packages and uploads CI-built benchmark binaries to the bench gateway (docs/project/bench-gcp.md).
+"""Packages and uploads CI-built benchmark binaries directly to GCS (docs/project/bench-gcp.md).
 
 Subcommands:
   plan   SUITE   Print JSON describing which binaries `SUITE` needs (`bins`, `verify`).
   pack   --bin-dir DIR [--verify-bin PATH] --out-dir OUT
                  Gzip present benchmark binaries deterministically (`mtime=0`) into OUT and
                  write `manifest.sha256`.
-  upload --dir OUT --commit SHA
-                 Upload each `*.gz` artifact and then `manifest.sha256` last via
-                 `PUT /bins/<commit>/<name>` on `RIZZDB_BENCH_GW` with `X-Bench-Key`.
+  upload --dir OUT --commit SHA [--bucket BUCKET]
+                 Upload each `*.gz` artifact and then `manifest.sha256` last to
+                 `gs://<bucket>/bins/<commit>/<name>` via `gcloud storage cp`.
 
 Standard library only.
 """
@@ -20,13 +20,13 @@ import gzip
 import hashlib
 import importlib.util
 import json
-import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchgcs
 
 ROOT = Path(__file__).resolve().parents[2]
 GCE_STARTUP = ROOT / "scripts" / "bench" / "gce_startup.py"
@@ -105,41 +105,34 @@ def pack(bin_dir: Path, out_dir: Path, verify_bin: Path | None = None) -> list[s
     return [name for _, name in entries]
 
 
-def _put_one(
-    gw: str, key: str, commit: str, name: str, data: bytes, sleep=time.sleep
-) -> tuple[int, str]:
-    url = f"{gw.rstrip('/')}/bins/{commit}/{name}"
-    ctype = "text/plain" if name.endswith(".sha256") else "application/gzip"
-    last_code, last_body = 0, ""
+def _upload_one(src: Path, dst_uri: str, proj: str | None = None, sleep=time.sleep) -> None:
+    last_err = ""
     for attempt in range(len(RETRY_DELAYS) + 1):
-        req = urllib.request.Request(url, data=data, method="PUT")
-        req.add_header("X-Bench-Key", key)
-        req.add_header("Content-Type", ctype)
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                return resp.status, resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            last_code = exc.code
-            last_body = exc.read().decode("utf-8", errors="replace")
-            if 400 <= exc.code < 500:
-                return last_code, last_body
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_code, last_body = 0, str(exc)
+        proc = benchgcs.run_gcloud(["storage", "cp", str(src), dst_uri], proj=proj, timeout=180)
+        if proc.returncode == 0:
+            return
+        last_err = proc.stderr.strip() or f"exit {proc.returncode}"
         if attempt < len(RETRY_DELAYS):
             sleep(RETRY_DELAYS[attempt])
-    return last_code, last_body
+    raise RuntimeError(f"gcloud storage cp {src.name} -> {dst_uri} failed: {last_err}")
 
 
-def upload(out_dir: Path, commit: str, gw: str, key: str, sleep=time.sleep) -> list[str]:
+def upload(
+    out_dir: Path,
+    commit: str,
+    bkt: str | None = None,
+    proj: str | None = None,
+    sleep=time.sleep,
+) -> list[str]:
     """Upload every artifact listed in `manifest.sha256`, then `manifest.sha256` last."""
     if not COMMIT_RE.match(commit):
         raise ValueError(f"commit must be 40 hex: {commit!r}")
     manifest_path = out_dir / "manifest.sha256"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"missing manifest: {manifest_path}")
-    manifest_bytes = manifest_path.read_bytes()
+    manifest_text = manifest_path.read_text(encoding="utf-8")
     names: list[str] = []
-    for raw in manifest_bytes.decode("utf-8").splitlines():
+    for raw in manifest_text.splitlines():
         line = raw.strip()
         if not line:
             continue
@@ -149,13 +142,13 @@ def upload(out_dir: Path, commit: str, gw: str, key: str, sleep=time.sleep) -> l
         names.append(parts[1])
     if not names:
         raise ValueError("manifest.sha256 is empty")
+    target_bucket = benchgcs.bucket(bkt)
     uploaded: list[str] = []
     for name in [*names, "manifest.sha256"]:
-        data = (out_dir / name).read_bytes()
-        code, body = _put_one(gw, key, commit, name, data, sleep=sleep)
-        if code != 200:
-            raise RuntimeError(f"PUT /bins/{commit}/{name} failed: HTTP {code}: {body}")
-        print(f"uploaded bins/{commit}/{name} ({len(data)} bytes)", flush=True)
+        src = out_dir / name
+        dst_uri = f"gs://{target_bucket}/bins/{commit}/{name}"
+        _upload_one(src, dst_uri, proj=proj, sleep=sleep)
+        print(f"uploaded {dst_uri} ({src.stat().st_size} bytes)", flush=True)
         uploaded.append(name)
     return uploaded
 
@@ -172,9 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--verify-bin", type=Path, default=None)
     p_pack.add_argument("--out-dir", type=Path, required=True)
 
-    p_up = sub.add_parser("upload", help="Upload packed binaries to the bench gateway")
+    p_up = sub.add_parser("upload", help="Upload packed binaries directly to GCS")
     p_up.add_argument("--dir", type=Path, required=True)
     p_up.add_argument("--commit", required=True)
+    p_up.add_argument("--bucket", default=None)
 
     args = p.parse_args(argv)
     if args.cmd == "plan":
@@ -184,9 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         packed = pack(args.bin_dir, args.out_dir, args.verify_bin)
         print(f"packed {len(packed)} binaries into {args.out_dir}: {', '.join(packed)}")
         return 0
-    gw = os.environ["RIZZDB_BENCH_GW"]
-    key = os.environ["RIZZDB_BENCH_KEY"]
-    upload(args.dir, args.commit, gw, key)
+    upload(args.dir, args.commit, bkt=args.bucket)
     return 0
 
 

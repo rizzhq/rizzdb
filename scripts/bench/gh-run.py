@@ -1,53 +1,59 @@
 #!/usr/bin/env python3
-"""Launches one bench run through the gateway and waits for it (the bench workflow,
-.github/workflows/bench.yml; docs/project/bench-gcp.md).
+"""Launches one benchmark Spot VM directly on GCE and waits for it (.github/workflows/bench.yml;
+docs/project/bench-gcp.md).
 
-Environment: RUN, SUITE, COMMIT (40 hex); RIZZDB_BENCH_KEY (the gateway key);
-RIZZDB_BENCH_GW (the gateway URL); optional GITHUB_STEP_SUMMARY (a Markdown summary is
-appended), RIZZDB_POLL_SECONDS (default 60).
+Environment:
+  RUN, SUITE, COMMIT (40 hex); optional RIZZDB_PREBUILT (`1` or `0`),
+  RIZZDB_BENCH_PROJECT (default `rizzdb`), RIZZDB_BENCH_ZONE (default `us-central1-a`),
+  RIZZDB_BENCH_BUCKET (default `rizzdb-bench-results`), RIZZDB_BENCH_MACHINE
+  (default `c3-standard-4-lssd`), RIZZDB_POLL_SECONDS (default `60`),
+  RIZZDB_SERIAL_SECONDS (default `15`), RIZZDB_SERIAL (`all` keeps boot/kernel lines),
+  GITHUB_STEP_SUMMARY (Markdown summary appended).
 
-`POST /runs`, then `GET /runs/<run>` every poll until the run's `status` object is written
-(`ok` or anything else, a failure). The run also fails if its VM is gone (or stopped) with no
-status for three polls in a row: a Spot preemption or a bootstrap that died before writing it.
-Meanwhile the VM's serial console is streamed (class Serial) every RIZZDB_SERIAL_SECONDS
-(default 15). A request that fails is retried at the next poll; five failures in a row end the
-wait. Exit 0 only for `ok`.
+Pass `--cleanup` to delete `rizzdb-run-$RUN` if it still exists (called from `if: always()` in
+`bench.yml` so a cancelled workflow does not wait for GCE's 4 h max-run-duration).
 """
 
-import json
+from __future__ import annotations
+
 import os
 import re
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchgcs
 
 GONE_POLLS = 3
 MAX_ERRORS = 5
+MAX_HOURS = 4
+
+# Clones the public repository at COMMIT and execs that commit's gce_startup.py directly.
+BOOTSTRAP = r"""#!/bin/bash
+set -euo pipefail
+export HOME=/root
+MD=http://metadata.google.internal/computeMetadata/v1
+md() { curl -sf -H 'Metadata-Flavor: Google' "$MD/$1"; }
+PROJECT=$(md project/project-id); ZONE=$(md instance/zone | awk -F/ '{print $NF}')
+NAME=$(md instance/name); COMMIT=$(md instance/attributes/rizzdb-commit)
+RUN=$(md instance/attributes/rizzdb-run); BUCKET=$(md instance/attributes/rizzdb-bucket)
+REPO=$(md instance/attributes/rizzdb-repo)
+fail() {
+  echo "bootstrap failed" | gcloud storage cp - "gs://$BUCKET/runs/$RUN/status" || true
+  gcloud compute instances delete "$NAME" --zone="$ZONE" --project="$PROJECT" --quiet
+}
+trap fail ERR
+apt-get update -qq && apt-get install -y -qq git >/dev/null
+git clone -q "https://github.com/$REPO.git" /opt/rizzdb
+cd /opt/rizzdb && git checkout -q "$COMMIT"
+trap - ERR
+exec python3 scripts/bench/gce_startup.py
+"""
 
 
-def request(method, path, body=None):
-    """(HTTP status, parsed JSON or text) of one gateway request; status 0 on a network error."""
-    url = os.environ["RIZZDB_BENCH_GW"].rstrip("/") + path
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("X-Bench-Key", os.environ["RIZZDB_BENCH_KEY"])
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            code, raw = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        code, raw = e.code, e.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        return 0, str(e)
-    try:
-        return code, json.loads(raw)
-    except ValueError:
-        return code, raw.decode(errors="replace")
-
-
-def summary(lines):
+def summary(lines: list[str]) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a", encoding="utf-8") as f:
@@ -55,23 +61,37 @@ def summary(lines):
 
 
 class Serial:
-    """The VM's serial console, read from `next` on: prints the startup script's new lines
-    (the `google_metadata_script_runner` ones, without their prefix; all lines with
-    RIZZDB_SERIAL=all) and holds back an incomplete last line until the next read."""
+    """Streams the VM's serial console via `gcloud compute instances get-serial-port-output`."""
 
     MARK = "google_metadata_script_runner"
+    NEXT_RE = re.compile(r"--start=(\d+)")
 
-    def __init__(self, run):
-        self.run, self.start, self.partial = run, 0, ""
+    def __init__(self, run: str, proj: str, zn: str):
+        self.instance = f"{benchgcs.VM_PREFIX}{run}"
+        self.proj, self.zn = proj, zn
+        self.start, self.partial = 0, ""
         self.all = os.environ.get("RIZZDB_SERIAL") == "all"
 
-    def read(self, flush=False):
-        code, body = request("GET", f"/runs/{self.run}/serial?start={self.start}")
-        if code != 200 or not isinstance(body, dict):
-            body = {}
-        if body.get("next") is not None:
-            self.start = int(body["next"])
-        lines = (self.partial + (body.get("contents") or "")).split("\n")
+    def read(self, flush: bool = False) -> None:
+        proc = benchgcs.run_gcloud(
+            [
+                "compute",
+                "instances",
+                "get-serial-port-output",
+                self.instance,
+                f"--project={self.proj}",
+                f"--zone={self.zn}",
+                f"--start={self.start}",
+            ],
+            proj=self.proj,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return
+        m = self.NEXT_RE.search(proc.stderr or "")
+        if m:
+            self.start = int(m.group(1))
+        lines = (self.partial + (proc.stdout or "")).split("\n")
         self.partial = "" if flush else lines.pop()
         for line in lines:
             line = line.rstrip("\r")
@@ -84,41 +104,149 @@ class Serial:
         sys.stdout.flush()
 
 
-def main():
+def launch_vm(
+    run: str,
+    suite: str,
+    commit: str,
+    *,
+    prebuilt: bool,
+    proj: str,
+    zn: str,
+    bkt: str,
+    machine: str,
+) -> None:
+    if not (
+        benchgcs.RUN_RE.fullmatch(run)
+        and benchgcs.SUITE_RE.fullmatch(suite)
+        and benchgcs.COMMIT_RE.fullmatch(commit)
+    ):
+        raise RuntimeError("invalid RUN, SUITE, or COMMIT")
+
+    active = [i for i in benchgcs.list_active_vms(proj=proj, zn=zn) if i["status"] != "TERMINATED"]
+    if active:
+        names = ", ".join(i["name"] for i in active)
+        raise RuntimeError(f"bench VM already active: {names}")
+
+    if benchgcs.list_run_files(run, bkt=bkt, proj=proj):
+        raise RuntimeError(f"run id {run!r} already exists in gs://{bkt}/runs/")
+
+    if prebuilt and not benchgcs.object_exists(f"gs://{bkt}/bins/{commit}/manifest.sha256", proj):
+        raise RuntimeError(f"prebuilt binaries not staged at gs://{bkt}/bins/{commit}/")
+
+    name = f"{benchgcs.VM_PREFIX}{run}"
+    metadata = [
+        f"rizzdb-commit={commit}",
+        f"rizzdb-suite={suite}",
+        f"rizzdb-run={run}",
+        f"rizzdb-bucket={bkt}",
+        f"rizzdb-repo={benchgcs.DEFAULT_REPO}",
+    ]
+    if prebuilt:
+        metadata.append("rizzdb-prebuilt=1")
+
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tmp:
+        tmp.write(BOOTSTRAP)
+        bootstrap_path = tmp.name
+    try:
+        proc = benchgcs.run_gcloud(
+            [
+                "compute",
+                "instances",
+                "create",
+                name,
+                f"--project={proj}",
+                f"--zone={zn}",
+                f"--machine-type={machine}",
+                "--provisioning-model=SPOT",
+                "--instance-termination-action=DELETE",
+                f"--max-run-duration={MAX_HOURS}h",
+                "--no-restart-on-failure",
+                "--maintenance-policy=TERMINATE",
+                "--image-family=debian-12",
+                "--image-project=debian-cloud",
+                "--boot-disk-size=50GB",
+                "--boot-disk-type=pd-balanced",
+                f"--create-disk=name={name}-pd,device-name=rizzdb-pd,size=100GB,type=pd-balanced,auto-delete=yes",
+                f"--service-account={benchgcs.vm_service_account(proj)}",
+                "--scopes=cloud-platform",
+                f"--labels=purpose=rizzdb-bench,rizzdb-run={run}",
+                f"--metadata={','.join(metadata)}",
+                f"--metadata-from-file=startup-script={bootstrap_path}",
+                "--async",
+            ],
+            proj=proj,
+            timeout=120,
+        )
+    finally:
+        Path(bootstrap_path).unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"compute instances create failed: {proc.stderr.strip()}")
+    print(f"launched {name} ({machine} Spot, max {MAX_HOURS}h) in {proj}/{zn}", flush=True)
+
+
+def cleanup_main() -> int:
+    run = os.environ.get("RUN", "")
+    if not benchgcs.RUN_RE.fullmatch(run):
+        return 0
+    proj, zn = benchgcs.project(), benchgcs.zone()
+    active = [
+        i
+        for i in benchgcs.list_active_vms(proj=proj, zn=zn)
+        if i.get("run") == run and i.get("status") != "TERMINATED"
+    ]
+    if not active:
+        return 0
+    deleted = benchgcs.delete_vm(run, proj=proj, zn=zn)
+    print(f"cleanup: {benchgcs.VM_PREFIX}{run}: {'deleted' if deleted else 'delete failed'}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--cleanup"]:
+        return cleanup_main()
+
     run, suite, commit = os.environ["RUN"], os.environ["SUITE"], os.environ["COMMIT"]
     prebuilt = os.environ.get("RIZZDB_PREBUILT") == "1"
+    proj, zn, bkt = benchgcs.project(), benchgcs.zone(), benchgcs.bucket()
+    machine = os.environ.get("RIZZDB_BENCH_MACHINE") or benchgcs.DEFAULT_MACHINE
     poll = int(os.environ.get("RIZZDB_POLL_SECONDS", "60"))
     tick = min(poll, int(os.environ.get("RIZZDB_SERIAL_SECONDS", "15")))
-    payload = {"run": run, "suite": suite, "commit": commit}
-    if prebuilt:
-        payload["prebuilt"] = True
-    code, body = request("POST", "/runs", payload)
-    print(f"launch: HTTP {code}: {body}", flush=True)
-    if code != 202:
-        summary([f"### Bench `{run}`: not launched", "", f"HTTP {code}: `{body}`"])
+
+    try:
+        launch_vm(run, suite, commit, prebuilt=prebuilt, proj=proj, zn=zn, bkt=bkt, machine=machine)
+    except (RuntimeError, benchgcs.FetchError) as exc:
+        print(f"launch failed: {exc}", flush=True)
+        summary([f"### Bench `{run}`: not launched", "", f"`{exc}`"])
         return 1
+
     start = last = time.monotonic()
-    serial = Serial(run)
+    serial = Serial(run, proj, zn)
     gone = errors = 0
     seen = None
+    files: list[str] = []
+    status: str | None = None
     while True:
         time.sleep(tick)
         serial.read()
         if time.monotonic() - last < poll:
             continue
         last = time.monotonic()
-        code, body = request("GET", f"/runs/{run}")
         minutes = int((time.monotonic() - start) / 60)
-        if code != 200 or not isinstance(body, dict):
+        try:
+            status = benchgcs.read_status(run, bkt=bkt, proj=proj)
+            files = benchgcs.list_run_files(run, bkt=bkt, proj=proj)
+            vms = [i for i in benchgcs.list_active_vms(proj=proj, zn=zn) if i.get("run") == run]
+            instance = vms[0]["status"] if vms else None
+        except benchgcs.FetchError as exc:
             errors += 1
-            print(f"[{minutes} min: HTTP {code}: {body} ({errors}/{MAX_ERRORS})]", flush=True)
+            print(f"[{minutes} min: {exc} ({errors}/{MAX_ERRORS})]", flush=True)
             if errors >= MAX_ERRORS:
-                summary([f"### Bench `{run}`: lost", "", f"HTTP {code}: `{body}`"])
+                summary([f"### Bench `{run}`: lost", "", f"`{exc}`"])
                 return 1
             continue
         errors = 0
-        status, instance = body.get("status"), body.get("instance")
-        state = (status, instance, len(body.get("files") or []))
+        state = (status, instance, len(files))
         if state != seen:
             print(
                 f"[{minutes} min: status={status} instance={instance} files={state[2]}]",
@@ -131,8 +259,8 @@ def main():
         if gone >= GONE_POLLS:
             status = "VM gone with no status"
             break
+
     serial.read(flush=True)
-    files = body.get("files") or []
     minutes = int((time.monotonic() - start) / 60)
     build_mode = "ci-prebuilt" if prebuilt else "vm-cargo"
     summary(
@@ -140,7 +268,7 @@ def main():
             f"### Bench `{run}`: {status}",
             "",
             f"- suite `{suite}`, commit `{commit}`, `{build_mode}`, {minutes} min",
-            f"- {len(files)} files, artifact `bench-{run}`; bucket path `runs/{run}/`",
+            f"- {len(files)} files, artifact `bench-{run}`; bucket path `gs://{bkt}/runs/{run}/`",
         ]
     )
     print(f"run {run}: {status} after {minutes} min, {len(files)} files")

@@ -34,12 +34,12 @@ permissions:
   id-token: write
 
 env:
-  GCP_PROJECT: jsedlacek-nexdb-bench
+  GCP_PROJECT: rizzdb
   GCP_REGION: us-east1
-  AR_REGION: europe-west1
+  AR_REGION: us-east1
   SERVICE: rizzdb-demo-shop-pgwire
-  IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop-pgwire
-  SERVER_IMAGE: europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-server
+  IMAGE: us-east1-docker.pkg.dev/rizzdb/rizzdb-demo/rizzdb-demo-shop-pgwire
+  SERVER_IMAGE: us-east1-docker.pkg.dev/rizzdb/rizzdb-demo/rizzdb-server
 
 jobs:
   deploy:
@@ -224,8 +224,8 @@ jobs:
         if: steps.latest.outputs.skip != 'true'
         with:
           project_id: ${{ env.GCP_PROJECT }}
-          workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-demo
-          service_account: rizzdb-demo-deploy@jsedlacek-nexdb-bench.iam.gserviceaccount.com
+          workload_identity_provider: projects/835446429693/locations/global/workloadIdentityPools/github/providers/rizzdb-demo
+          service_account: rizzdb-demo-deploy@rizzdb.iam.gserviceaccount.com
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
         if: steps.latest.outputs.skip != 'true'
@@ -235,10 +235,15 @@ jobs:
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
           SERVER_TAG: ${{ env.SERVER_IMAGE }}:${{ steps.latest.outputs.sha }}
+          SERVER_LATEST: ${{ env.SERVER_IMAGE }}:latest
         run: |
           gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
           docker push "$TAG"
           docker push "$SERVER_TAG"
+          if ! gcloud artifacts docker tags list "$SERVER_IMAGE" --project="$GCP_PROJECT" --filter="tag=latest" --limit=1 --format="value(tag)" --quiet | grep -q latest; then
+            echo "Cold Artifact Registry bootstrap: publishing rizzdb-server:latest before health check"
+            docker push "$SERVER_LATEST"
+          fi
 
       - name: Update Cloud Run service
         id: deploy
@@ -261,9 +266,9 @@ jobs:
         env:
           URL: ${{ steps.deploy.outputs.url }}
         run: |
-          for _ in $(seq 1 10); do
+          for _ in $(seq 1 30); do
             curl -fsS "$URL/readyz" && curl -fsS "$URL/api/health" && exit 0
-            sleep 3
+            sleep 5
           done
           echo "::error::$URL/readyz or /api/health did not answer 200"
           exit 1

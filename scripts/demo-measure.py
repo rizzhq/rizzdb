@@ -846,7 +846,7 @@ def parse(argv):
     )
     r.add_argument("--service", default="rizzdb-demo-shop")
     r.add_argument("--region", default="europe-west1")
-    r.add_argument("--project", default="jsedlacek-nexdb-bench")
+    r.add_argument("--project", default="rizzdb")
     r.add_argument("--billing-project")
     rep = sub.add_parser("report", help="print a run's tables again")
     rep.add_argument("file")

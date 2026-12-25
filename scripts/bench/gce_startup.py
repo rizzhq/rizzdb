@@ -4,18 +4,19 @@
 builds, runs one named suite of benchmark commands, uploads the run directory to Cloud Storage
 after every command and deletes the VM.
 
-The deployed gateway's bootstrap runs `scripts/bench/gce-startup.sh`, a shim that only starts
-this file. Standard library only: the VM is a fresh Debian 12 image.
+The VM bootstrap clones the public repository at COMMIT to `/opt/rizzdb` and execs this program
+directly (`python3 scripts/bench/gce_startup.py`). Standard library only: the VM is a fresh
+Debian 12 image.
 
 Dry run (no VM, no setup): `RIZZDB_SUITE_DRY=1 python3 gce_startup.py <suite>` prints the
 suite's commands; `list` prints the suite names. Without it the program refuses to start
 anywhere but a Compute Engine VM: its setup formats disks and its end deletes the instance.
 
-Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query, the
-result export), of `fio`, of the upload or of the result cross-check fails the run at once
-(`die`: failures.txt, status `failed`, uploaded, the VM deleted); a measured command that
-exits non-zero is recorded and the suite goes on (status `partial`). A failing setup step
-(`SetupError`) or an unexpected error also ends in status `failed` and the VM's deletion.
+A failure of the DuckDB side (download, SHA-256 check, load, a query, the result export), of
+`fio`, of the upload or of the result cross-check fails the run at once (`die`: failures.txt,
+status `failed`, uploaded, the VM deleted); a measured command that exits non-zero is recorded
+and the suite goes on (status `partial`). A failing setup step (`SetupError`) or an unexpected
+error also ends in status `failed` and the VM's deletion.
 
 Layout, for the self-test `scripts/tests/gce_startup_test.py`:
 
@@ -23,14 +24,10 @@ Layout, for the self-test `scripts/tests/gce_startup_test.py`:
   run.log (`redirect_output`);
 - every path and the job are fields of `Vm` (no function names /mnt or /usr/bin/time);
 - the suites are data: `SUITES` maps a name to a tuple of steps, executed by `run_suite`.
-
-The cloud resources keep the project's old name (`nexdb-*` metadata keys, /opt/nexdb, the
-secret `github-nexdb-read`, the disk `nexdb-pd`): they are live.
 """
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import glob
 import gzip
@@ -68,11 +65,10 @@ def duckdb_asset_name(version: str) -> str:
 MD = "http://metadata.google.internal/computeMetadata/v1"
 # The machine's product name: "Google Compute Engine" on a Compute Engine VM.
 DMI_PRODUCT = "/sys/class/dmi/id/product_name"
-SECRET = "github-nexdb-read"
 CLONE_URL = "https://github.com/rizzhq/rizzdb.git"
 PACKAGES = ("build-essential", "git", "fio", "jq", "pkg-config", "python3", "time", "unzip")
 NVME_DEVICE = "/dev/disk/by-id/google-local-nvme-ssd-0"
-PD_DEVICE = "/dev/disk/by-id/google-nexdb-pd"
+PD_DEVICE = "/dev/disk/by-id/google-rizzdb-pd"
 PREBUILT_DEST = {
     "rizzdb-experiment.gz": ("bin", "rizzdb-experiment"),
     "rizzdb-memory.gz": ("bin", "rizzdb-memory"),
@@ -89,7 +85,7 @@ class Vm:
     """The paths, the job (from instance metadata) and the state of one run. The defaults are
     the VM's; the self-test points every path into a scratch directory."""
 
-    repo: str = "/opt/nexdb"
+    repo: str = "/opt/rizzdb"
     mnt: str = "/mnt"
     out: str = "/var/rizzdb-run"
     duckdb_dir: str = "/opt"
@@ -1921,49 +1917,8 @@ def md(path):
 
 
 def clone_repo(vm):
-    """The fallback clone of the commit to the repository's path, with a read-only token from
-    Secret Manager (the gateway's bootstrap has normally cloned it already). Phase 30b item 12
-    (as the gateway's bootstrap, item 11): neither token is a command-line argument; curl
-    reads the header from its standard input, git from its environment."""
-    try:
-        p = must(
-            run(
-                [
-                    "curl",
-                    "-sf",
-                    "-H",
-                    "Metadata-Flavor: Google",
-                    f"{MD}/instance/service-accounts/default/token",
-                ],
-                stdout=subprocess.PIPE,
-            ),
-            "clone: the service account's token",
-        )
-        token = json.loads(p.stdout)["access_token"]
-        url = (
-            f"https://secretmanager.googleapis.com/v1/projects/{vm.project}/secrets/"
-            f"{SECRET}/versions/latest:access"
-        )
-        p = must(
-            run(
-                ["curl", "-sf", "-H", "@-", url],
-                input=f"Authorization: Bearer {token}\n".encode(),
-                stdout=subprocess.PIPE,
-            ),
-            "clone: the GitHub token of Secret Manager",
-        )
-        github = base64.b64decode(json.loads(p.stdout)["payload"]["data"]).rstrip(b"\n")
-    except (ValueError, LookupError, TypeError):
-        # No detail: the answer may hold a token.
-        raise SetupError("clone: an unexpected answer to a token request") from None
-    basic = base64.b64encode(b"x-access-token:" + github).decode()
-    env = dict(
-        os.environ,
-        GIT_CONFIG_COUNT="1",
-        GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
-        GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
-    )
-    must(run(["git", "clone", "-q", CLONE_URL, vm.repo], env=env), "git clone")
+    """Clones the public repository to `vm.repo` and checks out `vm.commit`."""
+    must(run(["git", "clone", "-q", CLONE_URL, vm.repo]), "git clone")
     must(run(["git", "-C", vm.repo, "checkout", "-q", vm.commit]), "git checkout")
 
 
@@ -2168,7 +2123,7 @@ def setup(vm):
     mount_disk(NVME_DEVICE, vm.nvme)
     mount_disk(PD_DEVICE, vm.pd)
     host_info(vm)
-    # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM
+    # Source: the VM bootstrap normally clones the commit to /opt/rizzdb; a VM
     # started with this program directly clones it here.
     if not os.path.isdir(f"{vm.repo}/.git"):
         clone_repo(vm)
@@ -2204,15 +2159,15 @@ def redirect_output(log):
 
 def job_from_metadata(vm):
     """The job (a missing value is empty; the suite defaults to smoke)."""
-    vm.commit = md("instance/attributes/nexdb-commit") or ""
-    suite = md("instance/attributes/nexdb-suite")
+    vm.commit = md("instance/attributes/rizzdb-commit") or ""
+    suite = md("instance/attributes/rizzdb-suite")
     vm.suite = "smoke" if suite is None else suite
-    vm.run = md("instance/attributes/nexdb-run") or ""
-    vm.bucket = md("instance/attributes/nexdb-bucket") or ""
+    vm.run = md("instance/attributes/rizzdb-run") or ""
+    vm.bucket = md("instance/attributes/rizzdb-bucket") or ""
     vm.project = md("project/project-id") or ""
     vm.zone = (md("instance/zone") or "").rsplit("/", 1)[-1]
     vm.name = md("instance/name") or ""
-    vm.prebuilt = (md("instance/attributes/nexdb-prebuilt") or "").strip() == "1"
+    vm.prebuilt = (md("instance/attributes/rizzdb-prebuilt") or "").strip() == "1"
 
 
 def vm_main(vm):

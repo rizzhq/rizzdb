@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Unit tests for `scripts/bench/stage-bins.py` (plan, deterministic pack, and gateway upload)."""
+"""Unit tests for `scripts/bench/stage-bins.py` (plan, deterministic pack, and GCS upload)."""
 
 from __future__ import annotations
 
 import gzip
 import hashlib
 import importlib.util
-import io
+import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -64,7 +63,6 @@ class StageBinsTest(unittest.TestCase):
                 ["rizzdb-experiment.gz", "rizzdb-sqlbench.gz", "verify-rizzdb-experiment.gz"],
             )
             self.assertEqual(names1, names2)
-            # Identical bytes and manifest across runs (`mtime=0`).
             self.assertEqual(
                 (out1 / "manifest.sha256").read_text(encoding="utf-8"),
                 (out2 / "manifest.sha256").read_text(encoding="utf-8"),
@@ -81,7 +79,7 @@ class StageBinsTest(unittest.TestCase):
                 b"ELF-verify-data",
             )
 
-    def test_upload_sends_binaries_before_manifest_and_retries_5xx(self):
+    def test_upload_sends_binaries_before_manifest_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             bin_dir = tmp / "release"
@@ -93,40 +91,21 @@ class StageBinsTest(unittest.TestCase):
             calls = []
             sleeps = []
 
-            class _Resp:
-                def __init__(self, status=200, body=b"ok"):
-                    self.status = status
-                    self._body = body
-
-                def read(self):
-                    return self._body
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-            def fake_urlopen(req, timeout=None):
-                calls.append((req.get_method(), req.full_url, req.get_header("X-bench-key")))
+            def fake_run_gcloud(args, *, proj=None, timeout=120, with_billing=True):
+                calls.append(args)
                 if len(calls) == 1:
-                    raise urllib.error.HTTPError(
-                        req.full_url, 503, "unavailable", {}, io.BytesIO(b"busy")
-                    )
-                return _Resp(200, b'{"ok":true}')
+                    return subprocess.CompletedProcess(args, 1, "", "transient 503")
+                return subprocess.CompletedProcess(args, 0, "", "")
 
             commit = "a" * 40
-            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                uploaded = sb.upload(
-                    out, commit, "https://gw.example", "secret-key", sleep=sleeps.append
-                )
+            with mock.patch.object(sb.benchgcs, "run_gcloud", side_effect=fake_run_gcloud):
+                uploaded = sb.upload(out, commit, bkt="my-bucket", sleep=sleeps.append)
             self.assertEqual(uploaded, ["rizzdb-experiment.gz", "manifest.sha256"])
             self.assertEqual(sleeps, [2])
             self.assertEqual(len(calls), 3)
-            self.assertEqual(calls[0][0], "PUT")
-            self.assertTrue(calls[0][1].endswith(f"/bins/{commit}/rizzdb-experiment.gz"))
-            self.assertTrue(calls[2][1].endswith(f"/bins/{commit}/manifest.sha256"))
-            self.assertEqual(calls[0][2], "secret-key")
+            self.assertEqual(calls[0][:2], ["storage", "cp"])
+            self.assertEqual(calls[0][3], f"gs://my-bucket/bins/{commit}/rizzdb-experiment.gz")
+            self.assertEqual(calls[2][3], f"gs://my-bucket/bins/{commit}/manifest.sha256")
 
 
 if __name__ == "__main__":

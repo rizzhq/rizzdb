@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Raw output"): writes docs/records/experiments/runs.tsv, the manifest of the bench
-bucket: one line per file, `run<TAB>file<TAB>bytes<TAB>sha256`, sorted, for every run the
-gateway lists (`GET /runs`). Every file is downloaded (benchgw, as scripts/bench/fetch-run.py:
-sequential requests, one retry) into a temporary directory and hashed there. If any fetch
-fails the script fails and writes nothing. A run that an active bench VM is writing (`GET
-/runs`, before the fetches) is skipped and named; if a VM is writing a fetched run after the
-fetches, or a fetched run is gone, nothing is written. Every line is checked (four non-empty
-fields) before the manifest replaces OUT. Re-run after every launch, in the commit that adds
-the results document (a run still active then gets its lines on a later run).
+"""Writes docs/records/experiments/runs.tsv, the manifest of the bench GCS bucket:
+one line per file, `run<TAB>file<TAB>bytes<TAB>sha256`, sorted, for every finished run under
+`gs://rizzdb-bench-results/runs/`.
+
+Any run being written by an active bench VM (`labels.purpose=rizzdb-bench`) is skipped and named;
+if a VM starts writing a fetched run during the run, or a fetched run disappears, nothing is
+written. Re-run after every measurement in the commit that adds the results document.
 
 Usage: scripts/bench/manifest.py [OUT]   (default docs/records/experiments/runs.tsv)
-  RIZZDB_BENCH_GW overrides the gateway URL (read by benchgw).
+Environment overrides: RIZZDB_BENCH_PROJECT, RIZZDB_BENCH_ZONE, RIZZDB_BENCH_BUCKET.
 """
 
 from __future__ import annotations
@@ -24,9 +22,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import benchgw
+import benchgcs
 
-ROOT = benchgw.ROOT
+ROOT = benchgcs.ROOT
 
 
 class ManifestError(Exception):
@@ -34,12 +32,10 @@ class ManifestError(Exception):
 
 
 def run_list(path: Path) -> tuple[list[str], set[str]]:
-    """The gateway's run list into `path`: its runs, and the runs an active bench VM (any
-    instance not TERMINATED, the gateway's own rule for "active") may still be writing. Raises
-    if the request fails or the JSON is not the gateway's."""
+    """Fetch runs + active bench VMs into `path` and return `(runs, active_run_ids)`."""
     try:
-        benchgw.fetch_runs(path)
-    except benchgw.FetchError as e:
+        benchgcs.fetch_runs(path)
+    except benchgcs.FetchError as e:
         raise ManifestError(str(e)) from None
     try:
         body = json.loads(path.read_text(encoding="utf-8"))
@@ -52,7 +48,7 @@ def run_list(path: Path) -> tuple[list[str], set[str]]:
         runs = [run for run in body["runs"]]
         return runs, {str(a["run"]) for a in active}
     except (ValueError, KeyError, TypeError, OSError):
-        raise ManifestError("manifest: the run list is not the gateway's JSON") from None
+        raise ManifestError("manifest: the run list is not valid bench JSON") from None
 
 
 def hash_tree(root: Path) -> list[str]:
@@ -91,15 +87,15 @@ def bad_lines(lines: list[str]) -> list[str]:
 def build(out: Path, work: Path) -> int:
     listed, active = run_list(work / "runs.json")
     if not listed:
-        raise ManifestError("manifest: the gateway lists no runs")
+        raise ManifestError("manifest: the bucket lists no runs")
     runs = [run for run in listed if run not in active]
     skipped = sorted(set(listed) & active)
     if not runs:
         raise ManifestError("manifest: every listed run is active; nothing written")
     for run in runs:
         try:
-            benchgw.fetch_run(run, work / "runs" / run)
-        except (benchgw.FetchError, OSError) as e:
+            benchgcs.fetch_run(run, work / "runs" / run)
+        except (benchgcs.FetchError, OSError) as e:
             print(e, file=sys.stderr)
             raise ManifestError(f"manifest: fetching run {run} failed; nothing written") from None
     try:
@@ -113,8 +109,6 @@ def build(out: Path, work: Path) -> int:
         raise ManifestError(
             "manifest: malformed manifest lines (or none); nothing written:\n" + "\n".join(bad)
         )
-    # A VM started while the files were fetched may be writing a fetched run: check again, and
-    # that every fetched run is still listed.
     after, active_after = run_list(work / "runs-after.json")
     if active_after & set(runs):
         raise ManifestError(
@@ -123,7 +117,7 @@ def build(out: Path, work: Path) -> int:
         )
     if not set(runs) <= set(after):
         raise ManifestError(
-            "manifest: the gateway's run list changed while fetching; nothing written"
+            "manifest: the bucket's run list changed while fetching; nothing written"
         )
     tmp = work / "runs.tsv"
     tmp.write_text("".join(line + "\n" for line in lines), encoding="utf-8")

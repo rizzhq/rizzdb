@@ -1,7 +1,7 @@
 # AGENTS.md
 
-- **Project:** renamed from **nexdb** to **rizzdb** on 2026-11-30 (older logs and GCP bench
-  resources in [docs/project/bench-gcp.md](docs/project/bench-gcp.md) still use `nexdb`).
+- **Project:** renamed from **nexdb** to **rizzdb** on 2026-11-30 (only older logs in
+  `docs/records/archive/` still use `nexdb`).
   High-level architecture: [docs/internals/architecture.md](docs/internals/architecture.md).
   Overview & status: [README.md](README.md).
 - **Process (single source of truth):** [docs/project/development-process.md](docs/project/development-process.md).

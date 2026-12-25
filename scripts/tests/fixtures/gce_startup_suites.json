@@ -3,7 +3,7 @@
   "The commands of every suite of the bash startup script scripts/bench/gce-startup.sh as of commit 2e3745baa8c2ebe176785d2a1f219154c5fc7d42 (its last version before the port to scripts/bench/gce_startup.py), recorded from that script itself on 2026-11-30. scripts/tests/gce_startup_test.py runs the Python port the same way and compares: the port runs the same commands in the same order. Do not edit by hand; a new or changed suite gets its lines added here in the commit that changes it.",
   "\"suites\": the output of the script's suite_list. One case per suite, with the environment of \"env\" (none, or every RIZZDB_* override the script read).",
   "\"dry\": the lines `RIZZDB_SUITE_DRY=1 bash gce-startup.sh SUITE` printed (the unchanged script).",
-  "\"run\", \"run_failing\", \"run_noprof\", \"run_perffail\": the script sourced with RIZZDB_STARTUP_LIB=1, its path variables pointed into a scratch directory ({root}: OUT={root}/out, MNT={root}/mnt, BIN={root}/bin, VBIN={root}/vbin, REPO={root}/repo, DUCKDB_DIR={root}/opt; job test-bucket, test-run, test-vm, test-zone, test-project), then suite_SUITE run with these shell functions in place of the tools: TIME (event \"cmd NAME ARGV...\": the measured command is not run; it prints \"1234.5 ops/s\", \" caches_dropped: true,\" and \"Q1-Q3 warm median: 1.5 s\" and exits 0), fio (event \"fio ARGV...\", a JSON with an fdatasync p50 of 812999 ns), gcloud (\"upload\" for `storage cp`, else \"gcloud ARGV...\"), apt-get, sysctl, perf and du (an event each, one line of output), duckdb_side (event \"duckdb_side SUFFIX VERSION SHA256 TAG\" with the arguments it got, nothing run). One change to the sourced copy: q3_perf's `local prof=/opt/nexdb/target/prof` became `local prof=$REPO/target/prof`, so the profiling build's path is in the scratch directory too. \"run\": every tool succeeds and the profiling build exists. \"run_failing\": every measured command exits 3 without output, apt-get and perf fail, no profiling build. \"run_noprof\" (q3-profile): as \"run\" without the profiling build. \"run_perffail\" (q3-profile): as \"run\" with apt-get and perf failing.",
+  "\"run\", \"run_failing\", \"run_noprof\", \"run_perffail\": the script sourced with RIZZDB_STARTUP_LIB=1, its path variables pointed into a scratch directory ({root}: OUT={root}/out, MNT={root}/mnt, BIN={root}/bin, VBIN={root}/vbin, REPO={root}/repo, DUCKDB_DIR={root}/opt; job test-bucket, test-run, test-vm, test-zone, test-project), then suite_SUITE run with these shell functions in place of the tools: TIME (event \"cmd NAME ARGV...\": the measured command is not run; it prints \"1234.5 ops/s\", \" caches_dropped: true,\" and \"Q1-Q3 warm median: 1.5 s\" and exits 0), fio (event \"fio ARGV...\", a JSON with an fdatasync p50 of 812999 ns), gcloud (\"upload\" for `storage cp`, else \"gcloud ARGV...\"), apt-get, sysctl, perf and du (an event each, one line of output), duckdb_side (event \"duckdb_side SUFFIX VERSION SHA256 TAG\" with the arguments it got, nothing run). One change to the sourced copy: q3_perf's `local prof=/opt/rizzdb/target/prof` became `local prof=$REPO/target/prof`, so the profiling build's path is in the scratch directory too. \"run\": every tool succeeds and the profiling build exists. \"run_failing\": every measured command exits 3 without output, apt-get and perf fail, no profiling build. \"run_noprof\" (q3-profile): as \"run\" without the profiling build. \"run_perffail\" (q3-profile): as \"run\" with apt-get and perf failing.",
   "In a run: \"exit\" is the exit code (1: the script's die), \"events\" the calls in order (\"returned 0\": the suite function returned), \"files\" the files left in OUT (the text of the small ones the script writes itself, null for the others), \"stdout\" the script's output without the \"== NAME: ...\" and \"finished: ...\" lines (they hold the time)."
  ],
  "suites": [
@@ -40,7 +40,7 @@
    "suite": "analytics",
    "env": {},
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)"
@@ -147,7 +147,7 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
@@ -213,7 +213,7 @@
    "suite": "analytics-50m",
    "env": {},
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)"
@@ -320,7 +320,7 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
@@ -388,18 +388,18 @@
    "dry": [
     "fio-nvme: fio 4 KiB write + fdatasync 30 s on /mnt/nvme ",
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-pd: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/pd/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>",
-    "latency-reference: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "wa-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm",
-    "wa-column: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage column",
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "recovery-column: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-pd: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/pd/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>",
+    "latency-reference: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "wa-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm",
+    "wa-column: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage column",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "recovery-column: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000"
    ],
    "run": {
     "exit": 0,
@@ -841,18 +841,18 @@
    "dry": [
     "fio-nvme: fio 4 KiB write + fdatasync 30 s on /mnt/nvme ",
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-pd: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/pd/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>",
-    "latency-reference: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "wa-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm",
-    "wa-column: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage column",
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "recovery-column: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-pd: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/pd/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>",
+    "latency-reference: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "wa-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm",
+    "wa-column: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage column",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "recovery-column: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000"
    ],
    "run": {
     "exit": 0,
@@ -1078,13 +1078,13 @@
    "suite": "columns",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120 --analytics-rate 5",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120 --analytics-rate 5",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)"
@@ -1383,13 +1383,13 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33 --analytics-rate 5",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33 --analytics-rate 5",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
@@ -1555,12 +1555,12 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>"
    ],
    "run": {
     "exit": 0,
@@ -1916,12 +1916,12 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate <50 % of eshop-nvme ops/s>"
    ],
    "run": {
     "exit": 0,
@@ -2108,11 +2108,11 @@
     "compare-pip: apt-get install -y -qq python3-pip",
     "compare-engines: python3 -m pip install -q --break-system-packages duckdb chdb",
     "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
-    "compare-build-nvme: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db",
-    "compare-run-nvme: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --out /tmp/dry/compare-nvme.jsonl --classes scan,serving,write,mixed",
+    "compare-build-nvme: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db",
+    "compare-run-nvme: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --out /tmp/dry/compare-nvme.jsonl --classes scan,serving,write,mixed",
     "compare-report-nvme: python3 scripts/bench/compare/compare.py report /tmp/dry/compare-nvme.jsonl",
-    "compare-build-pd: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/pd/compare/db",
-    "compare-run-pd: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/pd/compare/db --out /tmp/dry/compare-pd.jsonl --classes write,mixed",
+    "compare-build-pd: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/pd/compare/db",
+    "compare-run-pd: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/pd/compare/db --out /tmp/dry/compare-pd.jsonl --classes write,mixed",
     "compare-report-pd: python3 scripts/bench/compare/compare.py report /tmp/dry/compare-pd.jsonl"
    ],
    "run": {
@@ -2528,11 +2528,11 @@
     "compare-pip: apt-get install -y -qq python3-pip",
     "compare-engines: python3 -m pip install -q --break-system-packages duckdb chdb",
     "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
-    "compare-build-nvme: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db",
-    "compare-run-nvme: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --out /tmp/dry/compare-nvme.jsonl --classes scan,serving,write,mixed",
+    "compare-build-nvme: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db",
+    "compare-run-nvme: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --out /tmp/dry/compare-nvme.jsonl --classes scan,serving,write,mixed",
     "compare-report-nvme: python3 scripts/bench/compare/compare.py report /tmp/dry/compare-nvme.jsonl",
-    "compare-build-pd: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/pd/compare/db",
-    "compare-run-pd: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/pd/compare/db --out /tmp/dry/compare-pd.jsonl --classes write,mixed",
+    "compare-build-pd: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/pd/compare/db",
+    "compare-run-pd: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py run --data /mnt/nvme/compare/data --db /mnt/pd/compare/db --out /tmp/dry/compare-pd.jsonl --classes write,mixed",
     "compare-report-pd: python3 scripts/bench/compare/compare.py report /tmp/dry/compare-pd.jsonl"
    ],
    "run": {
@@ -2740,8 +2740,8 @@
    "dry": [
     "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
     "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json --calibrate-noise",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json --calibrate-noise",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
    ],
    "run": {
     "exit": 0,
@@ -2941,8 +2941,8 @@
    "dry": [
     "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
     "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json --calibrate-noise",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json --calibrate-noise",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
    ],
    "run": {
     "exit": 0,
@@ -3134,11 +3134,11 @@
    "suite": "facets",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5"
    ],
    "run": {
     "exit": 0,
@@ -3326,12 +3326,12 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
-    "facet-sel-multi: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
+    "facet-sel-multi: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
    ],
    "run": {
     "exit": 0,
@@ -3441,12 +3441,12 @@
    "suite": "facets-multi",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
-    "facet-sel-multi: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
+    "facet-sel-multi: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
    ],
    "run": {
     "exit": 0,
@@ -3666,12 +3666,12 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33",
-    "facet-sel: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
-    "facet-sel-multi: /opt/nexdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33",
+    "facet-sel: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5",
+    "facet-sel-multi: /opt/rizzdb/target/release/rizzdb-experiment facet-sel --rows 1000000 --iterations 5 --multi"
    ],
    "run": {
     "exit": 0,
@@ -3781,11 +3781,11 @@
    "suite": "indexes",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120"
    ],
    "run": {
     "exit": 0,
@@ -3977,11 +3977,11 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33"
    ],
    "run": {
     "exit": 0,
@@ -4680,12 +4680,12 @@
     "stdout": []
    },
    "dry": [
-    "fts-write: /opt/nexdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
-    "chunked-dml-10m: /opt/nexdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
+    "fts-write: /opt/rizzdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
+    "chunked-dml-10m: /opt/rizzdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
     "ms39-base-worktree: git worktree add -f --detach /mnt/nvme/ms39-base f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a",
     "ms39-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms39-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json --calibrate-noise",
-    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
+    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json --calibrate-noise",
+    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
    ]
   },
   {
@@ -4951,12 +4951,12 @@
     "stdout": []
    },
    "dry": [
-    "fts-write: /opt/nexdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
-    "chunked-dml-10m: /opt/nexdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
+    "fts-write: /opt/rizzdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
+    "chunked-dml-10m: /opt/rizzdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
     "ms39-base-worktree: git worktree add -f --detach /mnt/nvme/ms39-base f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a",
     "ms39-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms39-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json --calibrate-noise",
-    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
+    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json --calibrate-noise",
+    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
    ]
   },
   {
@@ -5216,12 +5216,12 @@
     "stdout": []
    },
    "dry": [
-    "index-recovery-1m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
-    "index-recovery-10m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
+    "index-recovery-1m: /opt/rizzdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
+    "index-recovery-10m: /opt/rizzdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
     "ms40-base-worktree: git worktree add -f --detach /mnt/nvme/ms40-base 6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3",
     "ms40-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms40-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json --calibrate-noise",
-    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
+    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json --calibrate-noise",
+    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
    ]
   },
   {
@@ -5487,12 +5487,12 @@
     "stdout": []
    },
    "dry": [
-    "index-recovery-1m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
-    "index-recovery-10m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
+    "index-recovery-1m: /opt/rizzdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
+    "index-recovery-10m: /opt/rizzdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
     "ms40-base-worktree: git worktree add -f --detach /mnt/nvme/ms40-base 6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3",
     "ms40-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms40-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json --calibrate-noise",
-    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
+    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json --calibrate-noise",
+    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
    ]
   },
   {
@@ -5750,9 +5750,9 @@
    "dry": [
     "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
     "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
-    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
-    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
-    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/rizzdb/target/release/rizzdb-sqlbench --server-bin /opt/rizzdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/rizzdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/rizzdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
    ]
   },
   {
@@ -6016,9 +6016,9 @@
    "dry": [
     "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
     "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
-    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
-    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
-    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/rizzdb/target/release/rizzdb-sqlbench --server-bin /opt/rizzdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/rizzdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/rizzdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md"
    ]
   },
   {
@@ -6478,14 +6478,14 @@
    "dry": [
     "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
     "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
-    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
-    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
-    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/rizzdb/target/release/rizzdb-sqlbench --server-bin /opt/rizzdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/rizzdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/rizzdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
     "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
     "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
-    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
-    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/nexdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
+    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
+    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/rizzdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
    ]
   },
   {
@@ -6951,14 +6951,14 @@
    "dry": [
     "ms46-build: cargo build --release -q -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop",
     "ms46-setup: python3 scripts/bench/catalog_bench.py setup-vm --out /tmp/dry",
-    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/nexdb/target/release/rizzdb-sqlbench --server-bin /opt/nexdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
-    "ms46-demo-seed-1m: /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
-    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/nexdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
+    "ms46-catalog-1m: python3 scripts/bench/catalog_bench.py run --rows 1000000 --data-dir /mnt/nvme/catalog-1m-data --work-dir /mnt/nvme/catalog-1m-work --engines rizzdb-column,rizzdb-pgwire,postgres,duckdb --sqlbench-bin /opt/rizzdb/target/release/rizzdb-sqlbench --server-bin /opt/rizzdb/target/release/rizzdb-server --duckdb-bin /opt/duckdb-current/duckdb --memory-mb 256 --warmups 3 --repeats 15 --out-json /tmp/dry/ms46-catalog-1m.json --out-md /tmp/dry/ms46-catalog-1m.md",
+    "ms46-demo-seed-1m: /opt/rizzdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo-1m --scale xl --seed-only",
+    "ms46-demo-profile-1m: python3 scripts/bench/catalog_bench.py demo-profile --db-dir /mnt/nvme/demo-1m --server-bin /opt/rizzdb/target/release/rizzdb-server --memory-mb 256 --warmups 2 --repeats 7 --out-json /tmp/dry/ms46-demo-profile-1m.json --out-md /tmp/dry/ms46-demo-profile-1m.md",
     "ms46-base-worktree: git worktree add -f --detach /mnt/nvme/ms46-base 16ccf463350762fe6701dd80cdccec377e516cfd",
     "ms46-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms46-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
-    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
-    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/nexdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
+    "ms46-aa: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /opt/rizzdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms46-aa-deltas.json --calibrate-noise",
+    "ms46-ab: python3 scripts/bench-smoke.py --bin-dir /opt/rizzdb/target/release --baseline-bin-dir /mnt/nvme/ms46-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms46-aa-deltas.json",
+    "ms46-demo-seed-10m: python3 scripts/bench/catalog_bench.py demo-seed --db-dir /mnt/nvme/demo-10m --demo-bin /opt/rizzdb/target/release/rizzdb-demo-shop --scale 10m --cleanup --out-json /tmp/dry/ms46-demo-seed-10m.json"
    ]
   },
   {
@@ -7037,19 +7037,19 @@
    "suite": "ops",
    "env": {},
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "wa-lsm-30: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
-    "lsm-reads-unsettled: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
-    "recovery-lsm-pre: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120 --analytics-rate 5",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "lsm-reads-unsettled-updates: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled-updates 6",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "backup-nvme: /opt/nexdb/target/release/rizzdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "wa-lsm-30: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
+    "lsm-reads-unsettled: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
+    "recovery-lsm-pre: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120 --analytics-rate 5",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "lsm-reads-unsettled-updates: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled-updates 6",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "backup-nvme: /opt/rizzdb/target/release/rizzdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20"
    ],
    "run": {
     "exit": 0,
@@ -7531,19 +7531,19 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "wa-lsm-30: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
-    "lsm-reads-unsettled: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
-    "recovery-lsm-pre: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-paced-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33 --analytics-rate 5",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "lsm-reads-unsettled-updates: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled-updates 6",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "backup-nvme: /opt/nexdb/target/release/rizzdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "wa-lsm-30: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
+    "lsm-reads-unsettled: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
+    "recovery-lsm-pre: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-paced-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 77 --seconds 33 --analytics-rate 5",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "lsm-reads-unsettled-updates: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled-updates 6",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "backup-nvme: /opt/rizzdb/target/release/rizzdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20"
    ],
    "run": {
     "exit": 0,
@@ -7784,12 +7784,12 @@
    "suite": "ops-pre",
    "env": {},
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "wa-lsm-30: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
-    "lsm-reads-unsettled: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
-    "recovery-lsm-pre: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "wa-lsm-30: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
+    "lsm-reads-unsettled: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
+    "recovery-lsm-pre: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000"
    ],
    "run": {
     "exit": 0,
@@ -8037,12 +8037,12 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
-    "wa-lsm-30: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
-    "lsm-reads-unsettled: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
-    "recovery-lsm-pre: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100",
+    "wa-lsm-30: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 30",
+    "lsm-reads-unsettled: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled",
+    "recovery-lsm-pre: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000"
    ],
    "run": {
     "exit": 0,
@@ -8166,7 +8166,7 @@
    "suite": "ops-reads",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000"
    ],
    "run": {
     "exit": 0,
@@ -8234,7 +8234,7 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000"
    ],
    "run": {
     "exit": 0,
@@ -8272,29 +8272,29 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
     "eshop-half-rate: the rate used (<50 % of eshop-nvme ops/s>)",
-    "eshop-half-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-half-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "analytics-50m-cleanup: rm -rf /mnt/nvme/analytics; rm -f /mnt/nvme/duck.db* /mnt/nvme/lines.csv",
-    "eshop-analytics-50m: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results-50m",
+    "eshop-analytics-50m: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results-50m",
     "analytics-du-50m: du -sb /mnt/nvme/analytics",
     "duckdb-50m: v1.1.3 (duckdb-install-50m, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck-50m: compare-results.py --min-rows 1 analytics-results-50m/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "latency-reference: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "recovery-column: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000",
-    "correctness: /opt/nexdb/target/verify/release/rizzdb-experiment correctness --seconds 600",
-    "ltm-lsm: /opt/nexdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered",
-    "ltm-column: /opt/nexdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --storage column --ordered"
+    "latency-reference: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "recovery-column: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000",
+    "correctness: /opt/rizzdb/target/verify/release/rizzdb-experiment correctness --seconds 600",
+    "ltm-lsm: /opt/rizzdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered",
+    "ltm-column: /opt/rizzdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --storage column --ordered"
    ],
    "run": {
     "exit": 0,
@@ -8864,33 +8864,33 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
     "eshop-half-rate: the rate used (<50 % of eshop-nvme ops/s>)",
-    "eshop-half-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-half-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "analytics-50m-cleanup: rm -rf /mnt/nvme/analytics; rm -f /mnt/nvme/duck.db* /mnt/nvme/lines.csv",
-    "eshop-analytics-50m: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results-50m",
+    "eshop-analytics-50m: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results-50m",
     "analytics-du-50m: du -sb /mnt/nvme/analytics",
     "duckdb-50m: v1.1.3 (duckdb-install-50m, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck-50m: compare-results.py --min-rows 1 analytics-results-50m/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "duckdb-50m-current: v2.0.1 (duckdb-install-50m-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-50m-current: compare-results.py --min-rows 1 analytics-results-50m/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
-    "latency-reference: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
-    "recovery-lsm: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
-    "recovery-column: /opt/nexdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000",
-    "correctness: /opt/nexdb/target/verify/release/rizzdb-experiment correctness --seconds 600",
-    "ltm-lsm: /opt/nexdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered",
-    "ltm-column: /opt/nexdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --storage column --ordered"
+    "latency-reference: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
+    "recovery-lsm: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage lsm --rows 1000000",
+    "recovery-column: /opt/rizzdb/target/verify/release/rizzdb-experiment recovery --storage column --rows 1000000",
+    "correctness: /opt/rizzdb/target/verify/release/rizzdb-experiment correctness --seconds 600",
+    "ltm-lsm: /opt/rizzdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered",
+    "ltm-column: /opt/rizzdb/target/release/rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --storage column --ordered"
    ],
    "run": {
     "exit": 0,
@@ -9269,9 +9269,9 @@
    "suite": "p2-wa",
    "env": {},
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100"
    ],
    "run": {
     "exit": 0,
@@ -9423,9 +9423,9 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
-    "wa-eq: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
-    "wa-lsm-100: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100"
+    "wa-eq-100: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100",
+    "wa-eq: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100",
+    "wa-lsm-100: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100"
    ],
    "run": {
     "exit": 0,
@@ -9505,36 +9505,36 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 1 --seconds 240",
+    "commit-disk-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 1 --seconds 240",
     "eshop-half-rate-s1: the rate used (<50 % of eshop-nvme-s1 ops/s>)",
-    "eshop-half-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s1 ops/s> --seed 1 --seconds 240",
-    "wa-lsm-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 1",
-    "commit-disk-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 2 --seconds 240",
+    "eshop-half-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s1 ops/s> --seed 1 --seconds 240",
+    "wa-lsm-100-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 1",
+    "commit-disk-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 2 --seconds 240",
     "eshop-half-rate-s2: the rate used (<50 % of eshop-nvme-s2 ops/s>)",
-    "eshop-half-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s2 ops/s> --seed 2 --seconds 240",
-    "wa-lsm-100-s2: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 2",
-    "commit-disk-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 3 --seconds 240",
+    "eshop-half-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s2 ops/s> --seed 2 --seconds 240",
+    "wa-lsm-100-s2: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 2",
+    "commit-disk-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 3 --seconds 240",
     "eshop-half-rate-s3: the rate used (<50 % of eshop-nvme-s3 ops/s>)",
-    "eshop-half-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s3 ops/s> --seed 3 --seconds 240",
-    "wa-lsm-100-s3: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 3",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-half-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s3 ops/s> --seed 3 --seconds 240",
+    "wa-lsm-100-s3: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 3",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "wa-eq-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1",
-    "wa-eq-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1"
+    "wa-eq-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1",
+    "wa-eq-100-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1"
    ],
    "run": {
     "exit": 0,
@@ -10489,38 +10489,38 @@
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
     "fio-nvme-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/nvme --fallocate=none --overwrite=1",
     "fio-pd-overwrite: fio 4 KiB write + fdatasync 30 s on /mnt/pd --fallocate=none --overwrite=1",
-    "commit-disk-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s1: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 1 --seconds 240",
+    "commit-disk-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s1: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 1 --seconds 240",
     "eshop-half-rate-s1: the rate used (<50 % of eshop-nvme-s1 ops/s>)",
-    "eshop-half-nvme-s1: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s1 ops/s> --seed 1 --seconds 240",
-    "wa-lsm-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 1",
-    "commit-disk-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s2: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 2 --seconds 240",
+    "eshop-half-nvme-s1: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s1 ops/s> --seed 1 --seconds 240",
+    "wa-lsm-100-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 1",
+    "commit-disk-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s2: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 2 --seconds 240",
     "eshop-half-rate-s2: the rate used (<50 % of eshop-nvme-s2 ops/s>)",
-    "eshop-half-nvme-s2: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s2 ops/s> --seed 2 --seconds 240",
-    "wa-lsm-100-s2: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 2",
-    "commit-disk-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
-    "commit-disk-prealloc-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
-    "commit-disk-pd-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
-    "commit-disk-prealloc-pd-s3: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
-    "eshop-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 3 --seconds 240",
+    "eshop-half-nvme-s2: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s2 ops/s> --seed 2 --seconds 240",
+    "wa-lsm-100-s2: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 2",
+    "commit-disk-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us <fio p50 of nvme>",
+    "commit-disk-prealloc-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us <fio p50 of nvme-overwrite>",
+    "commit-disk-pd-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us <fio p50 of pd>",
+    "commit-disk-prealloc-pd-s3: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us <fio p50 of pd-overwrite>",
+    "eshop-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop --seed 3 --seconds 240",
     "eshop-half-rate-s3: the rate used (<50 % of eshop-nvme-s3 ops/s>)",
-    "eshop-half-nvme-s3: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s3 ops/s> --seed 3 --seconds 240",
-    "wa-lsm-100-s3: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 3",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-half-nvme-s3: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme-s3 ops/s> --seed 3 --seconds 240",
+    "wa-lsm-100-s3: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 --seed 3",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
-    "wa-eq-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1",
-    "wa-eq-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1"
+    "wa-eq-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1",
+    "wa-eq-100-s1: /opt/rizzdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1"
    ],
    "run": {
     "exit": 0,
@@ -11052,21 +11052,21 @@
    "suite": "q3-profile",
    "env": {},
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "perf-install: apt-get install -y linux-perf",
     "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
-    "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-perf-1-report: perf report -i /mnt/nvme/perf/q3-1.data --no-children --stdio --percent-limit 0.5",
     "q3-perf-1-report-flat: perf report -i /mnt/nvme/perf/q3-1.data --no-children --stdio -g none --sort dso,symbol",
     "q3-perf-1-annotate: perf annotate -i /mnt/nvme/perf/q3-1.data --stdio --percent-limit 2",
-    "q3-perf-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-2.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-2.data -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-perf-2-report: perf report -i /mnt/nvme/perf/q3-2.data --no-children --stdio --percent-limit 0.5",
     "q3-perf-2-report-flat: perf report -i /mnt/nvme/perf/q3-2.data --no-children --stdio -g none --sort dso,symbol",
     "q3-perf-2-annotate: perf annotate -i /mnt/nvme/perf/q3-2.data --stdio --percent-limit 2",
-    "q3-perf-stat: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-stat: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-profile-summary: Q1-Q3 warm median of eshop-analytics, q3-perf-1, q3-perf-2, q3-perf-stat"
    ],
    "run": {
@@ -11723,7 +11723,7 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results",
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
@@ -11731,15 +11731,15 @@
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "perf-install: apt-get install -y linux-perf",
     "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
-    "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-perf-1-report: perf report -i /mnt/nvme/perf/q3-1.data --no-children --stdio --percent-limit 0.5",
     "q3-perf-1-report-flat: perf report -i /mnt/nvme/perf/q3-1.data --no-children --stdio -g none --sort dso,symbol",
     "q3-perf-1-annotate: perf annotate -i /mnt/nvme/perf/q3-1.data --stdio --percent-limit 2",
-    "q3-perf-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-2.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-2.data -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-perf-2-report: perf report -i /mnt/nvme/perf/q3-2.data --no-children --stdio --percent-limit 0.5",
     "q3-perf-2-report-flat: perf report -i /mnt/nvme/perf/q3-2.data --no-children --stdio -g none --sort dso,symbol",
     "q3-perf-2-annotate: perf annotate -i /mnt/nvme/perf/q3-2.data --stdio --percent-limit 2",
-    "q3-perf-stat: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
+    "q3-perf-stat: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- /opt/rizzdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
     "q3-profile-summary: Q1-Q3 warm median of eshop-analytics, q3-perf-1, q3-perf-2, q3-perf-stat"
    ],
    "run": {
@@ -12009,10 +12009,10 @@
    "suite": "reads",
    "env": {},
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv"
    ],
    "run": {
     "exit": 0,
@@ -12170,10 +12170,10 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "lsm-reads: /opt/nexdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
-    "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
-    "eshop-nvme: /opt/nexdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
-    "eshop-analytics: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv"
+    "lsm-reads: /opt/rizzdb/target/release/rizzdb-experiment lsm-reads --rows 1000000 --ops 20000",
+    "latency-lsm: /opt/rizzdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm",
+    "eshop-nvme: /opt/rizzdb/target/release/rizzdb-experiment eshop --dir /mnt/nvme/eshop",
+    "eshop-analytics: /opt/rizzdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 123456 --csv /mnt/nvme/lines.csv"
    ],
    "run": {
     "exit": 0,
@@ -12254,8 +12254,8 @@
    "dry": [
     "fio-nvme: fio 4 KiB write + fdatasync 30 s on /mnt/nvme ",
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk"
    ],
    "run": {
     "exit": 0,
@@ -12417,8 +12417,8 @@
    "dry": [
     "fio-nvme: fio 4 KiB write + fdatasync 30 s on /mnt/nvme ",
     "fio-pd: fio 4 KiB write + fdatasync 30 s on /mnt/pd ",
-    "commit-disk-nvme: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk",
-    "commit-disk-pd: /opt/nexdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk"
+    "commit-disk-nvme: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/nvme/commit-disk",
+    "commit-disk-pd: /opt/rizzdb/target/release/rizzdb-experiment commit-disk --dir /mnt/pd/commit-disk"
    ],
    "run": {
     "exit": 0,
@@ -13453,7 +13453,7 @@
    "env": {},
    "dry": [
     "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
-    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
+    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
     "pipeline-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-pipeline-proto",
     "pipeline-proto-column: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-column --rounds 15",
     "pipeline-proto-row: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-row --rounds 7"
@@ -13653,7 +13653,7 @@
    },
    "dry": [
     "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
-    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
+    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/rizzdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
     "pipeline-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-pipeline-proto",
     "pipeline-proto-column: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-column --rounds 15",
     "pipeline-proto-row: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-row --rounds 7"

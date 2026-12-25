@@ -43,7 +43,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PROGRAM = ROOT / "scripts" / "bench" / "gce_startup.py"
-SHIM = ROOT / "scripts" / "bench" / "gce-startup.sh"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "gce_startup_suites.json"
 # The oldest Python the program must run on: Debian 12's (the VM's image family).
 VM_PYTHON = (3, 11)
@@ -903,59 +902,19 @@ class Commands(Case):
 
 class Setup(Case):
     def test_clone(self):
-        """Review row 8: the fallback clone: neither token (nor the header made of the GitHub
-        one) is ever a command-line argument; curl got the Bearer header on its standard
-        input (`-H @-`), git the Basic header in its environment; the secret's trailing
-        newline is dropped, as the shell's command substitution did."""
-        gh_basic = base64.b64encode(b"x-access-token:gh-SEKRET-2").decode()
+        """Public repo clone needs no Secret Manager token or curl calls."""
         self.step(gs.clone_repo, self.vm)
         self.assertEqual(self.rc, 0)
         self.assertTrue((self.tmp / "repo/.git").is_dir())
         tools = [os.path.basename(argv[0]) for argv, _ in self.fake.calls]
-        self.assertEqual(tools, ["curl", "curl", "git", "git"])
-        for argv, _ in self.fake.calls:
-            for arg in argv:
-                self.assertNotIn("SEKRET", arg)
-                self.assertNotIn(gh_basic, arg)
-        self.assertNotIn("SEKRET", self.stdout)
-        self.assertEqual(self.fake.headers, ["Authorization: Bearer tok-SEKRET-1\n"])
+        self.assertEqual(tools, ["git", "git"])
         self.assertEqual(
-            self.fake.calls[1][0],
-            [
-                "curl",
-                "-sf",
-                "-H",
-                "@-",
-                (
-                    "https://secretmanager.googleapis.com/v1/projects/test-project/secrets/"
-                    "github-nexdb-read/versions/latest:access"
-                ),
-            ],
-        )
-        self.assertEqual(
-            self.fake.git_env[0],
-            f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}",
-        )
-        self.assertEqual(
-            self.fake.log[2:],
+            self.fake.log,
             [
                 f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
                 f"git -C {self.tmp}/repo checkout -q test-commit",
             ],
         )
-        # The checkout needs no token and gets none.
-        self.assertEqual(self.fake.git_env[1], "||")
-
-    def test_clone_fails_without_a_token_in_the_message(self):
-        self.patch(
-            self.fake,
-            "tool_curl",
-            lambda argv, data, env: (0, b'{"access_token": "tok-SEKRET-1"} trailing', b""),
-        )
-        with self.assertRaises(gs.SetupError) as raised:
-            gs.clone_repo(self.vm)
-        self.assertNotIn("SEKRET", str(raised.exception))
-        self.assertIsNone(raised.exception.__cause__)
 
     def host_tools(self):
         lscpu = (
@@ -1017,10 +976,10 @@ class VmRun(Case):
     suite, and the status and VM delete on every way out."""
 
     METADATA: ClassVar[dict] = {
-        "instance/attributes/nexdb-commit": "c0ffee",
-        "instance/attributes/nexdb-suite": "smoke",
-        "instance/attributes/nexdb-run": "run-7",
-        "instance/attributes/nexdb-bucket": "bkt",
+        "instance/attributes/rizzdb-commit": "c0ffee",
+        "instance/attributes/rizzdb-suite": "smoke",
+        "instance/attributes/rizzdb-run": "run-7",
+        "instance/attributes/rizzdb-bucket": "bkt",
         "project/project-id": "proj",
         "instance/zone": "projects/1/zones/zone-b",
         "instance/name": "vm-7",
@@ -1104,8 +1063,8 @@ class VmRun(Case):
                 "apt-get install -y -qq build-essential git fio jq pkg-config python3 time unzip",
                 "mkfs.ext4 -q -F /dev/disk/by-id/google-local-nvme-ssd-0",
                 f"mount -o noatime /dev/disk/by-id/google-local-nvme-ssd-0 {nvme}",
-                "mkfs.ext4 -q -F /dev/disk/by-id/google-nexdb-pd",
-                f"mount -o noatime /dev/disk/by-id/google-nexdb-pd {pd}",
+                "mkfs.ext4 -q -F /dev/disk/by-id/google-rizzdb-pd",
+                f"mount -o noatime /dev/disk/by-id/google-rizzdb-pd {pd}",
                 "lscpu",
                 "free -g",
                 "lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT",
@@ -1134,7 +1093,7 @@ class VmRun(Case):
                 "-sf",
                 "-H",
                 "Metadata-Flavor: Google",
-                "http://metadata.google.internal/computeMetadata/v1/instance/attributes/nexdb-commit",
+                "http://metadata.google.internal/computeMetadata/v1/instance/attributes/rizzdb-commit",
             ],
         )
         # The installer read rustup's script; cargo ran in the repository with ~/.cargo/bin
@@ -1226,14 +1185,14 @@ class VmRun(Case):
                 p.unlink()
 
     def test_unknown_suite(self):
-        self.flags["md"]["instance/attributes/nexdb-suite"] = "nope"
+        self.flags["md"]["instance/attributes/rizzdb-suite"] = "nope"
         self.main()
         self.expect_failed()
         self.assertIn("setup failed: unknown suite nope", self.stdout)
         self.assertEqual(self.fake.logged("apt-get"), [])
 
     def test_no_suite_is_smoke(self):
-        self.flags["md-missing"] = ("nexdb-suite",)
+        self.flags["md-missing"] = ("rizzdb-suite",)
         self.main()
         self.assertEqual((self.rc, self.vm.suite, self.text("status")), (0, "smoke", "ok\n"))
 
@@ -1309,7 +1268,7 @@ class VmRun(Case):
         return gcs
 
     def test_prebuilt_skips_rustup_and_cargo_and_unpacks_verified_bins(self):
-        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["md"]["instance/attributes/rizzdb-prebuilt"] = "1"
         self.flags["gcs"] = self._stage_prebuilt_gcs()
         self.main()
         self.assertEqual(self.rc, 0, self.stdout)
@@ -1323,7 +1282,7 @@ class VmRun(Case):
         self.assertTrue(os.access(unpacked, os.X_OK))
 
     def test_prebuilt_bad_checksum_fails_setup(self):
-        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["md"]["instance/attributes/rizzdb-prebuilt"] = "1"
         self.flags["gcs"] = self._stage_prebuilt_gcs(corrupt=True)
         self.main()
         self.expect_failed()
@@ -1331,8 +1290,8 @@ class VmRun(Case):
         self.assertEqual(self.fake.logged("fio "), [])
 
     def test_prebuilt_verify_suite_requires_verify_bin(self):
-        self.flags["md"]["instance/attributes/nexdb-suite"] = "baseline"
-        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["md"]["instance/attributes/rizzdb-suite"] = "baseline"
+        self.flags["md"]["instance/attributes/rizzdb-prebuilt"] = "1"
         self.flags["gcs"] = self._stage_prebuilt_gcs(include_verify=False)
         self.main()
         self.expect_failed()

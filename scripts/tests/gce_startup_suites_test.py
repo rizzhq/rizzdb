@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fixture-parity suite replay and bash-shim tests for `scripts/bench/gce_startup.py`
-and `scripts/bench/gce-startup.sh` (split from `gce_startup_test.py` so both test modules
-run in parallel and stay under the 1 s script-test budget).
+"""Fixture-parity suite replay tests for `scripts/bench/gce_startup.py`
+(split from `gce_startup_test.py` so both test modules run in parallel and stay under the 1 s
+script-test budget).
 
 Run by `scripts/check-scripts.py`; alone: `python3 scripts/tests/gce_startup_suites_test.py [-v]`.
 A new or changed suite records its fixture lines with
@@ -254,7 +254,7 @@ class Suites(_base.Case):
 
     def test_the_close_suite(self):
         dry = self.dry("p3-close")
-        exe = "/opt/nexdb/target/release/rizzdb-experiment"
+        exe = "/opt/rizzdb/target/release/rizzdb-experiment"
         for seed in (1, 2, 3):
             for name in ("eshop-nvme", "eshop-half-nvme", "wa-lsm-100"):
                 found = [

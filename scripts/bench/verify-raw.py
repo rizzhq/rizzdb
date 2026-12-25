@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Raw output"): compares every file under docs/records/experiments/raw/<run>/ with
-the bench bucket's copy by SHA-256 (downloaded through the gateway by benchgw, as
-scripts/bench/fetch-run.py, into a temporary directory: sequential requests, one retry, then
-the script stops). Prints the counts `compared`, `equal`, `different`, `absent` and each file
-that is not equal, and exits non-zero unless every file is equal and at least one was compared
-(zero compared fails). The gateway answers 404 for any storage error, so a file is `absent`
-only when its run's listing does not name it (or the gateway lists no such run).
+"""Compares every file under docs/records/experiments/raw/<run>/ with the bench GCS bucket's copy
+by SHA-256 (downloaded directly from GCS via benchgcs.py into a temporary directory).
+
+Prints counts `compared`, `equal`, `different`, `absent` and each non-equal file, exiting non-zero
+unless every file is equal and at least one was compared.
 
 Usage: scripts/bench/verify-raw.py [LIST]
   LIST, if given, receives one line per compared file: `status<TAB>path<TAB>bytes`.
-  RIZZDB_BENCH_GW overrides the gateway URL (read by benchgw).
+Environment overrides: RIZZDB_BENCH_PROJECT, RIZZDB_BENCH_ZONE, RIZZDB_BENCH_BUCKET.
 """
 
 from __future__ import annotations
@@ -21,9 +19,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import benchgw
+import benchgcs
 
-ROOT = benchgw.ROOT
+ROOT = benchgcs.ROOT
 
 
 def sha256(path: Path) -> str:
@@ -45,14 +43,14 @@ def verify(raw: Path, work: Path, list_path: str) -> int:
         print(f"verify-raw: {shown} does not exist", file=sys.stderr)
         return 1
     try:
-        benchgw.fetch_runs(work / "runs.json")
-    except benchgw.FetchError as e:
+        benchgcs.fetch_runs(work / "runs.json")
+    except benchgcs.FetchError as e:
         print(e, file=sys.stderr)
         return 1
     try:
         bucket_runs = set(json.loads((work / "runs.json").read_text(encoding="utf-8"))["runs"])
     except (ValueError, KeyError, TypeError, OSError):
-        print("verify-raw: the run list is not the gateway's JSON", file=sys.stderr)
+        print("verify-raw: the run list is not valid bench JSON", file=sys.stderr)
         return 1
 
     counts = {"equal": 0, "different": 0, "absent": 0}
@@ -72,8 +70,8 @@ def verify(raw: Path, work: Path, list_path: str) -> int:
             run = d.name
             if run in bucket_runs:
                 try:
-                    benchgw.fetch_run(run, work / "runs" / run)
-                except (benchgw.FetchError, OSError) as e:
+                    benchgcs.fetch_run(run, work / "runs" / run)
+                except (benchgcs.FetchError, OSError) as e:
                     print(e, file=sys.stderr)
                     print(f"verify-raw: fetching run {run} failed; stopped", file=sys.stderr)
                     return 1
@@ -87,7 +85,6 @@ def verify(raw: Path, work: Path, list_path: str) -> int:
                     record("equal", rel, size)
                 else:
                     record("different", rel, size)
-        # Files directly under raw/ belong to no run.
         for path in sorted(p for p in raw.iterdir() if p.is_file() and not p.is_symlink()):
             record("absent", path.name, path.stat().st_size, ", outside any run directory")
 

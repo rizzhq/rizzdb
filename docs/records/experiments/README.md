@@ -26,7 +26,7 @@ historical reports live in [`../archive/experiments/`](../archive/experiments/).
 
 ## Raw Benchmark Output & Run Manifest
 
-Raw benchmark outputs are stored outside git in `gs://jsedlacek-nexdb-bench-results/runs/<run>/`
+Raw benchmark outputs are stored outside git in `gs://rizzdb-bench-results/runs/<run>/`
 (see [Measurement Host on Google Cloud](../../project/bench-gcp.md)):
 
 - **Fetch a run:** [`scripts/bench/fetch-run.py`](../../../scripts/bench/fetch-run.py) `<run> [DEST]`

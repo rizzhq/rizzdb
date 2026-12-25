@@ -2,18 +2,17 @@ name: Bench
 
 # A measurement run on the GCP bench host (docs/project/bench-gcp.md), started by hand:
 #   gh workflow run bench.yml -f suite=smoke
-#   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches \
-#     -f ref=main -f 'inputs[suite]=smoke'
+#   gh workflow run bench.yml -f suite=smoke -f prebuilt=false
 #
 # By default (`prebuilt: true`), the `build` job compiles release binaries inside a Debian 12
-# (`bookworm`, glibc 2.36 — matching the GCE bench VM) container with warm Cargo cache, packs
-# them with a SHA-256 manifest, and the `run` job uploads them through the bench gateway before
-# launching the VM so the VM skips cold Rust compilation. Set `prebuilt=false` to build on the VM
-# instead (fallback or historical commits).
+# (`bookworm`, glibc 2.36 — matching the GCE bench VM) container with warm Cargo cache and packs
+# them with a SHA-256 manifest. The `run` job uploads them directly to GCS, launches a one-shot
+# Spot VM (`c3-standard-4-lssd`, max 4 h, auto-delete), streams its serial console, and uploads
+# all results as a workflow artifact.
 #
-# GCP access uses Workload Identity Federation (pool `github`, provider `rizzdb-bench`), whose
-# condition admits only this workflow on `main` of this repository, started by `workflow_dispatch`;
-# that identity can read the secret `bench-gw-key` and nothing else. No key is stored in GitHub.
+# GCP access uses Workload Identity Federation (project `rizzdb`, pool `github`, provider
+# `rizzdb-bench`), admitting only this workflow on `main` via `workflow_dispatch`, impersonating
+# `rizzdb-bench-ci@rizzdb.iam.gserviceaccount.com`.
 on:
   workflow_dispatch:
     inputs:
@@ -35,7 +34,7 @@ on:
         type: boolean
         default: true
 
-# The gateway runs one VM at a time; a second dispatch waits for the first.
+# One bench VM at a time; a second dispatch waits for the first.
 concurrency:
   group: bench
   cancel-in-progress: false
@@ -45,7 +44,9 @@ permissions:
   id-token: write
 
 env:
-  RIZZDB_BENCH_GW: https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
+  RIZZDB_BENCH_PROJECT: rizzdb
+  RIZZDB_BENCH_ZONE: us-central1-a
+  RIZZDB_BENCH_BUCKET: rizzdb-bench-results
 
 jobs:
   build:
@@ -139,7 +140,7 @@ jobs:
     needs: [build]
     if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
-    # The gateway's per-run limit is 4 h; upload and teardown add a small margin.
+    # GCE enforces max-run-duration=4h; upload and teardown add a small margin.
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -168,19 +169,13 @@ jobs:
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          project_id: jsedlacek-nexdb-bench
-          workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-bench
+          project_id: ${{ env.RIZZDB_BENCH_PROJECT }}
+          workload_identity_provider: projects/835446429693/locations/global/workloadIdentityPools/github/providers/rizzdb-bench
+          service_account: rizzdb-bench-ci@rizzdb.iam.gserviceaccount.com
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
 
-      - name: Gateway key
-        run: |
-          key=$(gcloud secrets versions access latest --secret=bench-gw-key \
-            --project=jsedlacek-nexdb-bench)
-          echo "::add-mask::$key"
-          echo "RIZZDB_BENCH_KEY=$key" >>"$GITHUB_ENV"
-
-      - name: Stage prebuilt binaries via gateway
+      - name: Stage prebuilt binaries to GCS
         if: ${{ inputs.prebuilt }}
         env:
           COMMIT: ${{ steps.ids.outputs.commit }}
@@ -193,6 +188,12 @@ jobs:
           COMMIT: ${{ steps.ids.outputs.commit }}
           RIZZDB_PREBUILT: ${{ inputs.prebuilt && '1' || '0' }}
         run: python3 -I scripts/bench/gh-run.py
+
+      - name: Cleanup VM on cancel or failure
+        if: always() && steps.ids.outputs.run != ''
+        env:
+          RUN: ${{ steps.ids.outputs.run }}
+        run: python3 -I scripts/bench/gh-run.py --cleanup
 
       - name: Fetch the raw output
         if: always() && steps.ids.outputs.run != ''
