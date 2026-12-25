@@ -266,6 +266,27 @@ pub(crate) fn const_nonneg_int_offset(e: &TypedExpr, env: &Env<'_>) -> Result<Op
     Ok(Some(off.max(0) as usize))
 }
 
+/// Evaluates a constant signed integer window-argument expression (`LAG`/`LEAD` offset,
+/// `NTH_VALUE` index). Returns `Ok(None)` if the expression depends on input columns or is
+/// volatile, `Ok(Some(None))` if it evaluates to SQL `NULL`, or `Ok(Some(Some(n)))`.
+pub(crate) fn const_signed_int_offset(
+    e: &TypedExpr,
+    env: &Env<'_>,
+    type_err: &str,
+) -> Result<Option<Option<i64>>> {
+    if e.is_volatile() || has_column_ref(e) {
+        return Ok(None);
+    }
+    let v = expr::eval_row(e, &[], &[], env)?;
+    if v == Value::Null {
+        return Ok(Some(None));
+    }
+    let n = v.as_i64().ok_or_else(|| Error::InvalidQuery {
+        message: type_err.to_owned(),
+    })?;
+    Ok(Some(Some(n)))
+}
+
 fn has_column_ref(e: &TypedExpr) -> bool {
     let mut found = false;
     crate::select::walk(e, |n| {

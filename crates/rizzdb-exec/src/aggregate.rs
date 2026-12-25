@@ -397,7 +397,7 @@ impl Aggregate {
             return Ok(());
         }
         if let Some(paj) = &self.pre_agg_join
-            && paj.should_use(storage)
+            && paj.should_use(storage, env)
         {
             return paj.explain(env, storage, out);
         }
@@ -492,9 +492,10 @@ impl Aggregate {
                 return Ok(Box::new(std::iter::once(Ok(row))));
             }
             if let Some(paj) = &self.pre_agg_join
-                && paj.should_use(storage)
+                && paj.should_use(storage, &env)
+                && let Some(iter) = paj.try_run(env, storage)?
             {
-                return paj.run(env, storage);
+                return Ok(iter);
             }
         }
         if let Some(q) = &self.kernel {

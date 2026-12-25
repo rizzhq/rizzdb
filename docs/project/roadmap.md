@@ -12,7 +12,12 @@ scripts/records.py issue next                       # what to work on next
 
 ## Now
 
-No active milestone — pick the next candidate from `## Next` below (`scripts/records.py milestone list --all`).
+**[MS-0049 — Architectural guardrails, single-authority invariants, and readiness recovery](../records/milestones/0049-architectural-guardrails-single-authority.md):**
+Close the systemic gaps surfaced by the independent blind BARS baseline review (`xtask`
+memory/VFS/`mem-bounded` ratchets, exhaustive `WindowFunc` spill oracle + P0 `LAG` fix,
+unified `.seg` framing & metered Roaring decode, end-to-end `MemoryManager`/`FilePool`
+plumbing, single SQL quoting and GUC/control authority, bounded `SqlBinder` view DAGs, and
+`COPY`/DER/`core` fuzzing) and restore every core subsystem to `Readiness >= 7.0`.
 
 ## Next
 
@@ -20,13 +25,7 @@ Upcoming milestones in priority order (high-level scope; finalized at activation
 milestones activate while core subsystems in [readiness-rubric.md](readiness-rubric.md) remain
 below v1 readiness, excluding `experimental/`):
 
-1. **[MS-0049 — Architectural guardrails, single-authority invariants, and readiness recovery](../records/milestones/0049-architectural-guardrails-single-authority.md):**
-   Close the systemic gaps surfaced by the independent blind BARS baseline review (`xtask`
-   memory/VFS/`mem-bounded` ratchets, exhaustive `WindowFunc` spill oracle + P0 `LAG` fix,
-   unified `.seg` framing & metered Roaring decode, end-to-end `MemoryManager`/`FilePool`
-   plumbing, single SQL quoting and GUC/control authority, bounded `SqlBinder` view DAGs, and
-   `COPY`/DER/`core` fuzzing) and restore every core subsystem to `Readiness >= 7.0`.
-2. **[MS-0048 — Standalone static Linux builds and global allocator evaluation](../records/milestones/0048-standalone-static-linux-builds-and-global.md):**
+1. **[MS-0048 — Standalone static Linux builds and global allocator evaluation](../records/milestones/0048-standalone-static-linux-builds-and-global.md):**
    Building on `MS-0047`'s `CountingAlloc<A>` and drift/RSS pressure tests, evaluate static
    `musl` builds paired with a production multithreaded global allocator (`mimalloc` with purge
    tuning, `jemalloc`, or alternatives) against the portable `glibc` baseline (`ADR-0045`), and

@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use rizzdb_core::ast::AggFunc;
+use rizzdb_core::ctx::{Reservation, Resources};
+use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{AvgAcc, DataType, Error, Result, Value};
 
 /// Exact invertible sliding aggregate state supporting $O(1)$ `push`, $O(1)$ `retract`, and
@@ -108,29 +110,38 @@ impl InvertibleAgg {
     }
 }
 
-/// Monotonic deque maintaining sliding-window `MIN` or `MAX` in amortized $O(1)$ per row.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-pub(crate) struct MonotonicDeque {
+/// Monotonic deque maintaining sliding-window `MIN` or `MAX` in amortized $O(1)$ per row,
+/// metering queued values and backing ring capacity against the statement [`Reservation`].
+pub(crate) struct MonotonicDeque<'a> {
     is_max: bool,
+    // mem-bounded: queued values and ring capacity are reserved in `held` before growth
     deque: VecDeque<(usize, Value)>,
+    cap_bytes: usize,
+    held: Reservation<'a>,
 }
 
-impl MonotonicDeque {
-    pub(crate) fn new(is_max: bool) -> Self {
+impl<'a> MonotonicDeque<'a> {
+    pub(crate) fn new(is_max: bool, rc: &'a dyn Resources) -> Self {
         Self {
             is_max,
             deque: VecDeque::new(),
+            cap_bytes: 0,
+            held: Reservation::new(rc),
         }
+    }
+
+    fn slot_bytes() -> usize {
+        std::mem::size_of::<(usize, Value)>()
     }
 
     /// Pushes `(idx, val)` (ignoring `None` / `Value::Null`), popping dominated entries from the
     /// back so the front is always the window extremum.
-    pub(crate) fn push(&mut self, idx: usize, val: Option<&Value>) {
+    pub(crate) fn push(&mut self, idx: usize, val: Option<&Value>) -> Result<()> {
         let Some(v) = val else {
-            return;
+            return Ok(());
         };
         if *v == Value::Null {
-            return;
+            return Ok(());
         }
         while let Some((_, back)) = self.deque.back() {
             let cmp = crate::select::cmp_order(back, v, rizzdb_core::ast::Order::Asc);
@@ -140,18 +151,54 @@ impl MonotonicDeque {
                 cmp != Ordering::Less
             };
             if dominated {
-                self.deque.pop_back();
+                if let Some((_, old)) = self.deque.pop_back() {
+                    self.held.shrink(value_bytes(&old));
+                }
             } else {
                 break;
             }
         }
+        let val_b = value_bytes(v);
+        let next_cap_b = if self.deque.len() >= self.deque.capacity() {
+            self.deque
+                .capacity()
+                .max(4)
+                .saturating_mul(2)
+                .saturating_mul(Self::slot_bytes())
+        } else {
+            self.cap_bytes
+        };
+        let cap_delta = next_cap_b.saturating_sub(self.cap_bytes);
+        self.held.grow(val_b.saturating_add(cap_delta))?;
+        self.cap_bytes = self.cap_bytes.saturating_add(cap_delta);
         self.deque.push_back((idx, v.clone()));
+        let actual_cap_b = self.deque.capacity().saturating_mul(Self::slot_bytes());
+        if actual_cap_b < self.cap_bytes {
+            self.held.shrink(self.cap_bytes - actual_cap_b);
+            self.cap_bytes = actual_cap_b;
+        } else if actual_cap_b > self.cap_bytes {
+            let extra = actual_cap_b - self.cap_bytes;
+            self.held.grow(extra)?;
+            self.cap_bytes = actual_cap_b;
+        }
+        Ok(())
     }
 
     /// Evicts any entries with index `< min_idx`.
     pub(crate) fn evict_before(&mut self, min_idx: usize) {
         while self.deque.front().is_some_and(|(idx, _)| *idx < min_idx) {
-            self.deque.pop_front();
+            if let Some((_, old)) = self.deque.pop_front() {
+                self.held.shrink(value_bytes(&old));
+            }
+        }
+        if self.deque.capacity() > 64 && self.deque.len().saturating_mul(4) <= self.deque.capacity()
+        {
+            self.deque.shrink_to(self.deque.len().max(16));
+            let actual_cap_b = self.deque.capacity().saturating_mul(Self::slot_bytes());
+            if actual_cap_b < self.cap_bytes {
+                self.held.shrink(self.cap_bytes - actual_cap_b);
+                self.cap_bytes = actual_cap_b;
+            }
         }
     }
 
