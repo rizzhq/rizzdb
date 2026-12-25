@@ -59,10 +59,10 @@ fn main() {
     if !seed_only && let Some(url) = database_url {
         let cfg = rizzdb_demo_shop::pg_pool::PgConfig::parse_url(&url)
             .expect("invalid --database-url / DATABASE_URL");
-        let app = Arc::new(
-            rizzdb_demo_shop::pg_shop::PgShopApp::connect(cfg, metrics_url)
-                .expect("connect to rizzdb-server over pgwire"),
-        );
+        let app = Arc::new(rizzdb_demo_shop::pg_shop::PgShopApp::new_lazy(
+            cfg,
+            metrics_url,
+        ));
         let srv = rizzdb_demo_shop::pg_shop::PgDemoHttpServer::bind_with_assets(
             &addr,
             Arc::clone(&app),
@@ -73,6 +73,34 @@ fn main() {
             "rizzdb-demo-shop (pgwire) listening on http://{}",
             srv.local_addr()
         );
+        let warmup_app = Arc::clone(&app);
+        let _ = std::thread::Builder::new()
+            .name("pgwire-warmup".to_owned())
+            .spawn(move || {
+                let mut backoff = std::time::Duration::from_millis(100);
+                let max_backoff = std::time::Duration::from_secs(2);
+                let mut attempt = 0u64;
+                loop {
+                    attempt += 1;
+                    match warmup_app.ensure_ready() {
+                        Ok(()) => {
+                            println!(
+                                "rizzdb-demo-shop (pgwire) ready after {attempt} probe(s)"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            if attempt == 1 || attempt.is_multiple_of(10) {
+                                eprintln!(
+                                    "rizzdb-demo-shop (pgwire) waiting for rizzdb-server (attempt {attempt}): {e}"
+                                );
+                            }
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(max_backoff);
+                        }
+                    }
+                }
+            });
         loop {
             std::thread::park();
         }

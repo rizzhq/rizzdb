@@ -304,3 +304,173 @@ fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire
     drop(web);
     srv.shutdown().unwrap();
 }
+
+fn get_status_and_json(url: &str) -> (u16, serde_json::Value) {
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .get(url)
+        .call()
+        .unwrap_or_else(|e| panic!("GET {url} transport error: {e}"));
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .expect("GET response body should read as UTF-8");
+    let json = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("GET {url} invalid JSON ({e}): {text}"));
+    (status, json)
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // concurrent real-HTTP client threads outside simulation
+fn lazy_demo_shop_starts_before_db_and_recovers_across_server_restart() {
+    // 1. Seed a persistent demo database on disk so data survives a full `rizzdb-server` restart.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (db, events) = rizzdb_demo_shop::seed::open_or_create(dir.path()).unwrap();
+        let _ = seed_database(&db, &events, Scale::Small).unwrap();
+        rizzdb_demo_shop::seed::ensure_extended_seed(&db).unwrap();
+        drop(events);
+        db.close().unwrap();
+    }
+
+    // Reserve a closed localhost port so `demo-shop` boots before `rizzdb-server` exists.
+    let pg_addr = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+    let url = format!(
+        "postgres://shop_user:shop-secret-pw@{}:{}/rizzdb?sslmode=disable",
+        pg_addr.ip(),
+        pg_addr.port()
+    );
+    let cfg = PgConfig::parse_url(&url).unwrap();
+
+    // 2. Bind `demo-shop` immediately via `new_lazy` while `rizzdb-server` is still down.
+    let app = Arc::new(PgShopApp::new_lazy(cfg, None));
+    let web = PgDemoHttpServer::bind_with_assets("127.0.0.1:0", app, default_assets_dir()).unwrap();
+    let base = format!("http://{}", web.local_addr());
+
+    let (healthz_status, healthz) = get_status_and_json(&format!("{base}/healthz"));
+    assert_eq!(healthz_status, 200);
+    assert_eq!(healthz["ok"], true);
+
+    let (readyz_status, readyz) = get_status_and_json(&format!("{base}/readyz"));
+    assert_eq!(
+        readyz_status, 503,
+        "readyz must be 503 while DB is down: {readyz}"
+    );
+    assert_eq!(readyz["ready"], false);
+
+    let (api_health_status, api_health) = get_status_and_json(&format!("{base}/api/health"));
+    assert_eq!(
+        api_health_status, 503,
+        "/api/health must return 503 (never fake ok:true) while DB is down: {api_health}"
+    );
+    assert_eq!(api_health["ok"], false);
+
+    // 3. Start `rizzdb-server` on the configured port; verify lazy readiness & watermark init.
+    let start_server = || {
+        let db = rizzdb::Database::open(dir.path()).unwrap();
+        Server::start(
+            db,
+            ServerConfig {
+                listen_addr: pg_addr.to_string(),
+                auth: Some(AuthConfig::scram_sha256(
+                    Some("shop_user".to_owned()),
+                    "shop-secret-pw",
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let srv1 = start_server();
+
+    let (readyz_status, readyz) = get_status_and_json(&format!("{base}/readyz"));
+    assert_eq!(
+        readyz_status, 200,
+        "readyz should recover once DB starts: {readyz}"
+    );
+    assert_eq!(readyz["ready"], true);
+
+    let (api_health_status, api_health) = get_status_and_json(&format!("{base}/api/health"));
+    assert_eq!(api_health_status, 200);
+    assert_eq!(api_health["ok"], true);
+    let initial_orders = api_health["stats"]["orders"].as_i64().unwrap();
+    assert!(initial_orders > 0, "seeded orders must be visible");
+
+    // Populate multiple pooled connections concurrently so the pool holds >1 idle socket.
+    let b1 = format!("{base}/api/categories");
+    let b2 = format!("{base}/api/products?limit=2");
+    let h1 = std::thread::spawn(move || get_json(&b1));
+    let h2 = std::thread::spawn(move || get_json(&b2));
+    let _ = h1.join().unwrap();
+    let prods = h2.join().unwrap();
+    let first_id = prods["products"][0]["id"].as_i64().unwrap();
+
+    // First write verifies lazy watermarks picked up `MAX(id) + 1` (no PK collision).
+    let order1 = post_json(
+        &format!("{base}/api/checkout"),
+        serde_json::json!({
+            "user_id": 1,
+            "items": [{ "product_id": first_id, "qty": 1 }]
+        }),
+    );
+    assert_eq!(order1["status"], "paid");
+    let order_id_1 = order1["order_id"].as_i64().unwrap();
+    assert!(order_id_1 > initial_orders);
+
+    // 4. Shut down `rizzdb-server` (simulating a DB container rollout) and verify 503 probes.
+    srv1.shutdown().unwrap();
+
+    let (healthz_status, _) = get_status_and_json(&format!("{base}/healthz"));
+    assert_eq!(healthz_status, 200);
+    let (readyz_status, readyz) = get_status_and_json(&format!("{base}/readyz"));
+    assert_eq!(
+        readyz_status, 503,
+        "readyz must report 503 during DB restart: {readyz}"
+    );
+    assert_eq!(readyz["ready"], false);
+    let (api_health_status, api_health) = get_status_and_json(&format!("{base}/api/health"));
+    assert_eq!(
+        api_health_status, 503,
+        "/api/health must report 503 during DB restart: {api_health}"
+    );
+    assert_eq!(api_health["ok"], false);
+
+    // 5. Restart `rizzdb-server` on the same port; stale idle sockets must be discarded and
+    //    subsequent probes + transactional checkout must succeed cleanly.
+    let srv2 = start_server();
+
+    let (readyz_status, readyz) = get_status_and_json(&format!("{base}/readyz"));
+    assert_eq!(
+        readyz_status, 200,
+        "readyz must recover after DB restart: {readyz}"
+    );
+    assert_eq!(readyz["ready"], true);
+
+    let (api_health_status, api_health) = get_status_and_json(&format!("{base}/api/health"));
+    assert_eq!(api_health_status, 200);
+    assert_eq!(
+        api_health["stats"]["orders"].as_i64().unwrap(),
+        initial_orders + 1
+    );
+
+    let order2 = post_json(
+        &format!("{base}/api/checkout"),
+        serde_json::json!({
+            "user_id": 1,
+            "items": [{ "product_id": first_id, "qty": 1 }]
+        }),
+    );
+    assert_eq!(order2["status"], "paid");
+    let order_id_2 = order2["order_id"].as_i64().unwrap();
+    assert!(order_id_2 > order_id_1);
+
+    drop(web);
+    srv2.shutdown().unwrap();
+}
