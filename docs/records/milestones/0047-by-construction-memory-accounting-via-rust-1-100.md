@@ -1,7 +1,7 @@
 ---
 id: MS-0047
 title: "By-construction memory accounting via Rust 1.100 Allocator API, bounded brakes, and drift oracles"
-status: active
+status: in-review
 created: 2026-12-24
 activated: 2026-12-25
 ---
@@ -176,4 +176,108 @@ $O(1)$ / $O(\text{schema})$ allocations ([ADR-0113](../adr/0113-per-collection-r
     (zero-DOM streaming RFC 8259 lexer and path extractor in `O(depth)` scratch memory).
   - `refs/sqlite/src/json.c` (compact flat-tape/binary JSON representation avoiding per-node DOM
     heap amplification).
+
+## Outcome
+
+1. **All 8 issues closed & ADRs finalized — MET:**
+   - All 8 issues closed sequentially on `main`: `IS-eq89` (`d3f2a34`), `IS-xmnm` (`9e9cbe3`),
+     `IS-cprc` (`6b4e8cb`), `IS-s8mr` (`0a6fa1d`), `IS-qzbw` (`1ff2784`), `IS-p090` (`630cbc5`),
+     `IS-dncb` (`f510092`), `IS-knzh` (`64214a8`, nightly closeout fixes `9394ca0`).
+   - Workspace upgraded to Rust `1.100.1` (`rust-version = "1.100"` in `Cargo.toml` and
+     `experimental/Cargo.toml`), `ADR-0113` is `accepted`, `ADR-0028` is amended for
+     `crates/rizzdb-core/src/memory/alloc.rs`, and `serde_json` is removed from `rizzdb-core`
+     production dependencies (0 production deps).
+2. **Exhaustive `N`-vs-`4N` Drift Coverage Oracle passes — MET:**
+   - `crates/rizzdb-bench/tests/drift_oracle.rs` and `crates/rizzdb-server/tests/alloc_telemetry.rs`
+     verify every `DataType` variant (17-entry compile-time exhaustive match) × Row/Column scans
+     (`1.029x` / `1.110x`), isolated `O(1)`-output `ORDER BY` (`1.065x`), `GROUP BY` (`1.927x`),
+     `Hash Join` (`1.027x`), all 17 individual types (`0.994x–2.408x`), `BlockCache` warmup
+     (`0.975x`), `Txn` write-set (`0.826x`), bulk insert `WriteBuffer` (`0.888x`), all 4
+     `BlobKind`s (`1.000x`, with zero-copy `1x` peak on `Bytes`/`Array`), `COPY FROM STDIN`
+     (`6.877x`), and suspended `pgwire` portals (`1.008x`) — all `>= 0.75x` with zero leak on drop
+     under both default and `RIZZDB_LSM_TINY=1`.
+3. **Calibrated third-party wrappers & zero-DOM JSON parity — MET:**
+   - `TrackedRoaring` (`crates/rizzdb-index/tests/roaring_calibration.rs`: `0.831x–1.235x` across
+     16 sparse/run/dense/mixed shapes + header-validated pre-reservation) and `TrackedTlsConn`
+     (`crates/rizzdb-server/tests/tls_calibration.rs`: `7,680 B`, `1.015x`) both track within
+     `[0.80x, 1.35x]`.
+   - Pure-Rust streaming + `TrackedVec` flat-tape JSON (`crates/rizzdb-core/src/json/`) achieves
+     100% RFC 8259 differential parity against `serde_json` (property oracle + fuzz smoke) with
+     `O(depth)` path extraction and delivered a `-57.9%` to `-61.5%` speedup on `sql_json_agg`.
+4. **Bounded concurrent load & server per-query/drift telemetry — MET:**
+   - Extended `ADR-0085` resource oracle (`crates/rizzdb-bench/tests/resource/main.rs`) with
+     `fat_rich` (`BYTEA`/`JSON`/`TEXT[]`) and `array_agg` passes all 400 `release-checked` cases
+     at tightened `CAP_MULTIPLE = 4` (max peak `14,349 KiB < 32 MiB`, down from `6x`), plus
+     `pinned_wide_rows_smoke` passes on every push.
+   - `K = 16` concurrent client/txn suites (`drift_oracle` + `alloc_telemetry`) pass under a tight
+     `1 MiB` shared budget with real `MemoryBudgetExceeded` / SQLSTATE `53200` rejections, zero
+     OOM aborts, and `0 B` drift, backed by 7/7 Loom concurrency models in `rizzdb-core`.
+   - `rizzdb-server` exposes `rizzdb_memory_untracked_bytes`,
+     `rizzdb_memory_process_allocated_bytes`, and `rizzdb_memory_soft_limit_bytes` on `GET /metrics`
+     and `GET /metrics.json`, evicts `BlockCache` and rejects with SQLSTATE `53200` under
+     `--soft-memory-limit-mb` / `--soft-memory-limit-bytes`, and reports real per-query
+     `QueryAllocScope` stats (`alloc_bytes`, `alloc_count`, `peak_live_bytes`, `tracked_peak_bytes`)
+     in `EXPLAIN ANALYZE` verified over real TCP `pgwire`.
+5. **Static enforcement active on every push — MET:**
+   - `cargo xtask check-disallowed` (`tools/xtask/src/lint/memory_rules.rs`) runs on every push and
+     enforces struct collection fields (`Tracked*`/`Accounting*` or `// mem-bounded:` across 196
+     files, 7/7 fixtures), zero `_ =>` in `*_bytes`/`approx_bytes` (49 files, 2/2 fixtures), zero
+     non-test `MemoryManager::unlimited` / `QueryMemoryPool::new` / unaudited `reserve_mandatory`
+     (296 files, 5/5 fixtures), and `unsafe` confined solely to `crates/rizzdb-core/src/memory/alloc.rs`
+     (555 files).
+6. **Zero correctness, performance, or readiness regressions — MET:**
+   - Interleaved release A/B (`scripts/bench-smoke.py --scale full --rounds 3` + `--calibrate-noise`
+     + `--callgrind` on fast SQL queries) against baseline `9caa426`: zero `explain_*` plan
+     changes, 100% row-digest parity, `<= 10%` regression on every standing metric (`callgrind`
+     deterministic instructions: `sql_pk_point` `+3.3%`, `sql_pk_range_100` `+0.4%`,
+     `sql_pk_in_50` `+1.8%`, `sql_fts_bm25_top20` `+0.4%`, `sql_ix_in_rows` `+0.4%`,
+     `sql_json_attr_filter` `+0.2%`, `sql_join_pk_lookup` `-1.0%`; wall-clock `sql_json_agg`
+     `-57.9%` to `-61.5%`, `oltp/4a` `+0.2%`, `fts_*` `-16.5%` to `+5.2%`).
+   - Full `.github/workflows/nightly.yml` green (`16/16` jobs: `sim`, `miri`, `ltm-oracle`,
+     `build-artifacts`, `sanitizers-asan`, `fuzz-smoke`, `sanitizers-tsan`, `differentials`,
+     `pg-compat`, `storage-column`, `real-fs-crash`, `lsm-tiny`, `orm-compat`, `pg-drivers`,
+     `full`, `blackbox`) on closing code commit `9394ca0` (run `51819433095`).
+   - All 13/13 core subsystems remain `Readiness >= 7.5` (`>= 7.0`), structural delta recorded
+     below, and [`docs/project/readiness-rubric.md`](../../project/readiness-rubric.md) updated.
+
+## Retrospective
+
+### Structural Health Delta (`cargo xtask health`: baseline `9caa426` -> `9394ca0`)
+
+| Subsystem | Prod LOC (before -> after) | `Det-Struct` (before -> after) | Delta | Oracle gaps |
+| --- | :---: | :---: | :---: | :---: |
+| `sync` | 868 -> 868 | 8.4 -> 8.4 | 0.0 | 0 |
+| `log` | 15,886 -> 15,887 | 7.3 -> 7.3 | 0.0 | 0 |
+| `storage` | 36,227 -> 36,570 | 6.6 -> 6.6 | 0.0 | 0 |
+| `index-fmt` | 15,688 -> 15,837 | 4.2 -> 4.3 | +0.1 | 0 |
+| `core` | 17,350 -> 20,631 | 5.7 -> 5.9 | +0.2 | 0 |
+| `txn-core` | 30,781 -> 30,989 | 5.0 -> 4.9 | -0.1 | 0 |
+| `seg-orch` | 10,931 -> 10,934 | 6.2 -> 6.2 | 0.0 | 0 |
+| `sql` | 14,547 -> 14,547 | 3.9 -> 3.9 | 0.0 | 0 |
+| `exec-core` | 30,220 -> 30,450 | 3.8 -> 3.9 | +0.1 | 0 |
+| `exec-subq` | 6,517 -> 6,513 | 8.0 -> 8.0 | 0.0 | 0 |
+| `query` | 13,082 -> 13,121 | 6.7 -> 6.7 | 0.0 | 0 |
+| `wire-copy` | 4,264 -> 4,319 | 4.2 -> 4.2 | 0.0 | 0 |
+| `server-ops` | 8,136 -> 8,318 | 7.2 -> 7.2 | 0.0 | 0 |
+
+### What Worked & What the Oracles Caught
+
+- **Runtime Drift Oracle + 4× Resource Oracle paid off immediately:** they exposed four real
+  production blind spots that static checks alone could not see: (1) unmetered `Vec<Vec<Value>>`
+  materialization in `QueryRows` (`0.074x -> 0.994x`), (2) `2x` transient overlap in
+  `read_blob_metered` (fixed with zero-copy `1x` `Arc<[u8]>` reads for `Bytes`/`Array` and
+  explicit overlap reservation for `Text`/`Json`, `0.500x -> 1.000x`), (3) redundant `String`
+  allocation in `Json::parse` on already-canonical inputs (`3N -> 2N`), and (4) an unmetered
+  `parse(sql)` bypass in `execute_sql_with` (`DeepExpressions` case 208 peak `42.55 MiB -> 9.26 MiB`).
+- **Fresh-agent concurrency/safety reviews** on `IS-xmnm`, `IS-cprc`, `IS-s8mr`, and `IS-knzh`
+  caught subtle issues before push (TLS aliasing guard ordering, lock-free `BoundedAlloc::try_claim`
+  with `catch_unwind`, `soft_reclaim_pressure` wiring into `cache_target()`, and `Account::exceeded`
+  budget latching).
+- **Zero-DOM flat-tape JSON (`IS-p090`)** removed `serde_json` from `rizzdb-core` (0 prod deps)
+  while speeding up `sql_json_agg` by ~2.5×.
+- **Process friction logged (`docs/project/suggestions.md`, 4 open entries for triage):**
+  cold `--pre-push` 600s cap (`IS-xmnm`), `deploy-demo.yml` startup connect race (`IS-s8mr`),
+  nightly round-trip for `slow_`/`RIZZDB_LSM_TINY=1` tests (`IS-knzh`), and `verify-pg-compat.py`
+  rotating-seed `AVG(DECIMAL)` scale check (`IS-knzh`, already fixed).
+
 
