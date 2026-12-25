@@ -1301,15 +1301,11 @@ pub fn open_or_create_with_workers(
 ) -> Result<(Database, Arc<EventStore>)> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
     cfg.workers = workers;
-    // Cache caps safe in 512 MiB beside the query memory limit. The budget's half, a 64 MiB
-    // block cache, holds the storefront's, the analytics page's and a playground preset's
-    // chunks together (MS-0006 E3: at 32 or 48 MiB a preset after the other requests re-reads
-    // most of its chunks, ~2x its warm time).
-    cfg.memory_budget = Some(128 * 1024 * 1024);
+    // Unified engine budget safe in Cloud Run's 512 MiB: 128 MiB for the query memory pool plus
+    // 128 MiB for block/row caches, write buffers, and index deltas (~55 MiB block cache holds
+    // the storefront's, analytics page's, and playground presets' chunks together).
+    cfg.memory_budget = Some(256 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
-    // What the running read queries (storefront, analytics, SQL playground) may hold together;
-    // past it a query fails (503 "narrow it or retry") instead of the instance growing past Cloud
-    // Run's 512 MiB.
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
     // The engine's read-ahead hints served by parallel reads on the deployed disk
     // (`readahead`; MS-0006 E2).

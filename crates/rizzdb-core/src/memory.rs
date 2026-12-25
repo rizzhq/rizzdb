@@ -2,19 +2,19 @@
 //!
 //! One [`MemoryManager`] per engine partitions `total_budget` into fixed shares ([`MemoryShares`])
 //! across all memory classes ([`MemoryClass`]) so no component absorbs another's overage:
-//! - [`MemoryClass::Cache`]: evictable read caches (`BlockCache`, `RowCache`) — default 50%.
+//! - [`MemoryClass::Cache`]: evictable read caches (`BlockCache`, `RowCache`) — default 37.5%.
 //! - [`MemoryClass::WriteBuffer`]: LSM active/frozen memtables, `KeyLog`, and backfill sort
-//!   buffers — default 25%.
+//!   buffers — default 18.75%.
 //! - [`MemoryClass::IndexDelta`]: derived index active/frozen deltas (bitmap, JSON bitmap, FTS) —
 //!   default 12.5%.
 //! - [`MemoryClass::Query`]: SQL query operator buffers, `QueryMemoryPool`, portals, and `COPY` —
 //!   default 12.5% (or explicitly overridden via `DatabaseConfig::query_memory_limit`).
 //! - [`MemoryClass::ResidentMeta`]: pinned run metadata (until evicted through `Cache`),
-//!   `ConflictTable`, and segment directory metadata.
+//!   `ConflictTable`, and segment directory metadata — default 6.25%.
 //! - [`MemoryClass::TxnSpill`]: transaction write-set buffers, `IdSpillBuffer`, `RowSpillBuffer`,
-//!   and row-lock entries.
+//!   and row-lock entries — default 6.25%.
 //! - [`MemoryClass::MaintenanceRecovery`]: flush/compaction cluster & merge buffers,
-//!   `BulkKeySorter`, and WAL recovery segment buffers.
+//!   `BulkKeySorter`, and WAL recovery segment buffers — default 6.25%.
 //!
 //! All accounting uses lock-free atomics so any layer (including inside `CommitSection`, `Drop`,
 //! and `loom`/`shuttle` schedules) can update counters in O(1) without introducing lock ranks.
@@ -175,6 +175,85 @@ impl MemoryShares {
     pub const fn with_resident_meta(mut self, bytes: u64) -> Self {
         self.resident_meta = bytes;
         self
+    }
+
+    /// Returns a copy with `txn_spill` overridden.
+    #[must_use]
+    pub const fn with_txn_spill(mut self, bytes: u64) -> Self {
+        self.txn_spill = bytes;
+        self
+    }
+
+    /// Returns a copy with `maintenance_recovery` overridden.
+    #[must_use]
+    pub const fn with_maintenance_recovery(mut self, bytes: u64) -> Self {
+        self.maintenance_recovery = bytes;
+        self
+    }
+
+    /// Sum of all seven fixed shares (saturating).
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.cache
+            .saturating_add(self.write_buffer)
+            .saturating_add(self.index_delta)
+            .saturating_add(self.query)
+            .saturating_add(self.resident_meta)
+            .saturating_add(self.txn_spill)
+            .saturating_add(self.maintenance_recovery)
+    }
+
+    /// Derives shares from `total_budget` while targeting `query_limit` for [`MemoryClass::Query`]
+    /// and guaranteeing `total() <= total_budget` (`ADR-0113`).
+    ///
+    /// When `query_limit` exceeds the default `2/16` query slice, `query` is capped at `3/4` of
+    /// `total_budget` (preserving at least `25%` for caches, write buffers, metadata, and
+    /// maintenance so overriding `query_memory_limit` can never starve the engine to `0 B`), and
+    /// the remaining six shares scale proportionally into `total_budget - query`.
+    #[must_use]
+    pub const fn from_budget_with_query(total_budget: u64, query_limit: u64) -> Self {
+        if total_budget == u64::MAX {
+            return Self::unlimited().with_query(query_limit);
+        }
+        let mut base = Self::from_budget(total_budget);
+        let max_query = (total_budget as u128 * 3 / 4) as u64;
+        let query = if query_limit > max_query {
+            max_query
+        } else {
+            query_limit
+        };
+        if query <= base.query {
+            base.query = query;
+            return base;
+        }
+        let remaining = total_budget - query;
+        let other_sum = base.cache as u128
+            + base.write_buffer as u128
+            + base.index_delta as u128
+            + base.resident_meta as u128
+            + base.txn_spill as u128
+            + base.maintenance_recovery as u128;
+        if other_sum == 0 || remaining == 0 {
+            return Self {
+                cache: 0,
+                write_buffer: 0,
+                index_delta: 0,
+                query,
+                resident_meta: 0,
+                txn_spill: 0,
+                maintenance_recovery: 0,
+            };
+        }
+        let rem = remaining as u128;
+        Self {
+            cache: (base.cache as u128 * rem / other_sum) as u64,
+            write_buffer: (base.write_buffer as u128 * rem / other_sum) as u64,
+            index_delta: (base.index_delta as u128 * rem / other_sum) as u64,
+            query,
+            resident_meta: (base.resident_meta as u128 * rem / other_sum) as u64,
+            txn_spill: (base.txn_spill as u128 * rem / other_sum) as u64,
+            maintenance_recovery: (base.maintenance_recovery as u128 * rem / other_sum) as u64,
+        }
     }
 
     /// Fixed byte cap for `class`.
@@ -1060,6 +1139,41 @@ mod tests {
         assert_eq!(mgr.used(MemoryClass::Cache), 0);
         assert_eq!(mgr.used(MemoryClass::WriteBuffer), 0);
         assert_eq!(mgr.total_used(), 0);
+    }
+
+    #[test]
+    fn from_budget_with_query_keeps_share_sum_within_total_budget() {
+        for &(budget, query) in &[
+            (16 << 20, 1 << 20),
+            (16 << 20, 2 << 20),
+            (16 << 20, 8 << 20),
+            (16 << 20, 16 << 20),
+            (16 << 20, 64 << 20),
+            (256 << 20, 256 << 20),
+            (100, 99),
+            (100, 100),
+            (100, 500),
+            (0, 1024),
+        ] {
+            let shares = MemoryShares::from_budget_with_query(budget, query);
+            assert!(
+                shares.total() <= budget,
+                "shares sum {} exceeded total budget {} for query={}",
+                shares.total(),
+                budget,
+                query
+            );
+            assert_eq!(shares.query, query.min((budget as u128 * 3 / 4) as u64));
+            if budget >= 64 {
+                assert!(
+                    shares.cache > 0,
+                    "cache must not starve to 0 B for budget={budget}"
+                );
+            }
+        }
+        let unl = MemoryShares::from_budget_with_query(u64::MAX, 4 << 20);
+        assert_eq!(unl.query, 4 << 20);
+        assert_eq!(unl.cache, u64::MAX);
     }
 }
 

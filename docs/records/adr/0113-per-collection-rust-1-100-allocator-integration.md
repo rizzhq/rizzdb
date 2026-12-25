@@ -24,9 +24,11 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 
 ## Decision
 
-1. **Isolated `Allocator` in `rizzdb-core` (Rust `1.100.x`):** Upgrade workspace MSRV/toolchain
-   from `1.99.1` to `1.100.x` and add one audited `unsafe impl Allocator` module delegating to
-   `std::alloc::Global` (zero unwind, lock-free `MemoryManager` atomics, `loom`-compatible):
+1. **Isolated `Allocator` in `rizzdb-core` (Rust `1.100.1`):** Upgrade workspace MSRV/toolchain
+   (`rust-toolchain.toml` to `1.100.1`, `rust-version = "1.100"` in `Cargo.toml` and
+   `experimental/Cargo.toml`) and add one audited `unsafe impl Allocator` / `GlobalAlloc` module
+   (`crates/rizzdb-core/src/memory/alloc.rs`) delegating to `std::alloc::Global` / `System` (zero
+   unwind, lock-free `MemoryManager` atomics, `loom`-compatible):
    - `AccountingAlloc`: always delegates and accounts exact `layout.size()` on `allocate`,
      `grow`, `shrink`, and `deallocate` (for eviction/backpressure classes such as `Cache` and
      `WriteBuffer` where infallible `push` must never abort).
@@ -36,44 +38,58 @@ enabling per-engine, per-class allocator accounting on stable Rust.
    - Public safe wrappers `TrackedBuf` and `TrackedVec<T>` over `BoundedAlloc` exposing only
      fallible mutation (`try_reserve`, `try_push`, `try_extend_from_slice` -> `Result`) that
      cleanly trigger spill or `Error::MemoryBudgetExceeded`.
+   - Generic `CountingAlloc<A = std::alloc::System>` + thread-local `QueryAllocScope` (and
+     `PauseScope` for shared cache paths) for abort-free process-wide and per-query allocation
+     observability in binaries (`rizzdb-server`, `rizzdb-bench`).
 2. **Brakes for every class (zero lock ranks):** `MemoryManager` never performs I/O or acquires
    locks inside `reserve` or `Allocator::allocate`; callers brake based on lock-free signals
-   (following `refs/duckdb/src/include/duckdb/storage/buffer/buffer_pool.hpp` and
+   (following `refs/duckdb/src/include/duckdb/storage/buffer/buffer_pool.hpp`,
+   `refs/duckdb/src/storage/temporary_memory_manager.cpp`, and
    `refs/datafusion/datafusion/execution/src/memory_pool/mod.rs`):
    - Add `MemoryGuard::try_grow(&mut self, delta: u64) -> bool` and drive `TxnSpill` from shared
      `TxnSpill` budget pressure rather than a per-transaction constant alone.
    - Add `MemoryManager::register_consumer(class) -> ConsumerGuard` (`AtomicUsize` active count)
      providing `fair_budget() = share(class) / active.max(1)` for concurrent `TxnSpill` and
-     `MaintenanceRecovery` buffer sizing.
+     `MaintenanceRecovery` buffer sizing (always checking both per-consumer and global/share
+     limits, and unregistering quiescent consumers).
    - Bound `read_blob_metered` with `reserve_hard`; rename `reserve_tracked` to
      `reserve_mandatory` and reserve it strictly for audited startup/recovery paths.
 3. **Mandatory wiring & exhaustive estimators:** Default `Database::with_engine` to
    `QueryMemoryPool::from_manager`, keep `MemoryShares` sums `<= total_budget` when overriding
    shares, remove `Option<MemoryManager>` / `Option<MemorySlot>` from production constructors,
-   and make `*_bytes` estimators exhaustive over all variants (fixing `ColumnVec::Array`).
+   and make `*_bytes` estimators exhaustive over all variants (fixing `ColumnVec::Array` and
+   `Int128`, keeping `Value` dispatch inside `value.rs` per `ADR-0026`).
 4. **Third-party allocating crates (wrap by default, replace only for architectural wins):**
    - Never fork third-party crates solely for memory accounting. Keep `roaring` and `rustls` as
-     upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards (`serialized_size()`
-     + pre-reserve on deserialize for `roaring`; per-connection calibrated constant for `rustls`).
-   - Replace `serde_json::Value` DOM parsing in `rizzdb-core` with a pure-Rust zero-copy
-     streaming extractor (`O(depth)` heap) and `TrackedVec`-backed flat tape (`~1.5-2x` input
-     size), eliminating `10-20x` DOM amplification and per-row `BTreeMap` overhead while proving
-     RFC 8259 parity via a differential oracle + fuzzing against `serde_json`.
-5. **Four-layer enforcement (pragmatic >= 85% `O(N)` target, zero blind spots):**
+     upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards: container-aware
+     heap model (`statistics()` + calibrated per-container `Container`/slack overhead, plus
+     header-validated pre-deserialization reservation) for `roaring` (avoiding the 5–10x
+     `serialized_size()` undercount on sparse containers), and per-connection calibrated constant
+     for `rustls`.
+   - Replace `serde_json::Value` DOM parsing in `rizzdb-core` (`json.rs` and `value.rs`) with a
+     pure-Rust zero-copy streaming extractor (`O(depth)` heap) and `TrackedVec`-backed flat tape
+     (`~1.5-2x` input size), eliminating `10-20x` DOM amplification and per-row `BTreeMap`
+     overhead while proving RFC 8259 parity via a differential oracle + fuzzing against
+     `serde_json`.
+5. **Four-layer enforcement (pragmatic >= 75% `N`-vs-`4N` `O(N)` coverage, zero blind spots):**
    - **Types:** `TrackedBuf` / `TrackedVec` and non-optional `MemoryManager` parameters.
-   - **`clippy.toml`:** disallow `MemoryManager::unlimited` and `MemoryManager::reserve_mandatory`
-     outside tests and explicit audited `#[allow]` sites.
-   - **`cargo xtask check-disallowed`:** default-on crate coverage (with small explicit file
-     allowlist) requiring `Tracked*` or `// mem-bounded: <reason>` on data-path struct collection
-     fields, forbidding `_ =>` wildcards in `*_bytes` estimators, forbidding `QueryMemoryPool::new`
-     outside tests, and restricting `unsafe impl Allocator` to the single `rizzdb-core` module.
-   - **Runtime Drift Oracle & server telemetry:** add an exhaustive `DataType` × workload
-     `N`-vs-`4N` coverage test (`CountingAlloc` vs. `MemoryManager`, inspired by
-     `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`) asserting
-     `delta_tracked >= 0.75 * delta_actual` and zero post-drop leak, plus an optional thin
-     `CountingAlloc<A = std::alloc::System>` (generic over `GlobalAlloc` so `MS-0048` can swap
-     the backing allocator without touching telemetry) in `rizzdb-server` exposing
-     `rizzdb_memory_untracked_bytes` and a soft admission-control ceiling before OS OOM.
+   - **`cargo xtask check-disallowed`:** AST-aware production-only bans on
+     `MemoryManager::unlimited`, `QueryMemoryPool::new`, and unaudited `reserve_mandatory` /
+     `grow_mandatory` / `resize_mandatory`; default-on crate coverage (with small explicit file
+     allowlist) requiring `Tracked*` / `Accounting*` or `// mem-bounded: <reason>` on data-path
+     struct collection fields; forbidding `_ =>` wildcards in `*_bytes` / `approx_bytes`
+     estimators; and restricting `unsafe` to the audited allocator module(s).
+   - **Runtime Drift Oracle, server telemetry, & per-query `QueryAllocScope`:** add an exhaustive
+     `DataType` × workload `N`-vs-`4N` coverage test (`CountingAlloc` vs. `MemoryManager`,
+     inspired by `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`) asserting
+     `delta_tracked >= 0.75 * delta_actual` and zero post-drop leak; install abort-free
+     `CountingAlloc<A = std::alloc::System>` in `rizzdb-server` exposing
+     `rizzdb_memory_untracked_bytes` (on `/metrics` and `/metrics.json`) and a soft admission
+     ceiling before OS OOM (comparing against live allocated bytes, never raw OS RSS, per
+     `refs/clickhouse/src/Common/MemoryWorker.cpp`); and wire thread-local `QueryAllocScope`
+     (with `PauseScope` around shared cache paths) to report real per-query allocation stats
+     (`alloc_bytes`, `alloc_count`, `peak_live_bytes`) in `EXPLAIN ANALYZE` and server
+     diagnostics.
 
 ## Alternatives considered
 

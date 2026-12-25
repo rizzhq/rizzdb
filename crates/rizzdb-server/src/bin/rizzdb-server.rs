@@ -243,6 +243,8 @@ fn main() {
     let mut tls_key: Option<String> = None;
     let mut require_tls = false;
     let mut scrub = ScrubConfig::default();
+    let mut memory_budget: Option<u64> = None;
+    let mut explicit_query_limit = false;
     let mut write_set_spill_bytes: Option<usize> = None;
     let mut server_cfg = ServerConfig::default();
 
@@ -327,6 +329,10 @@ fn main() {
                 server_cfg.max_pre_auth_connections =
                     Some(usize::try_from(n).unwrap_or(usize::MAX));
             }
+            "--memory-budget-mb" => {
+                let n = parse_u64_flag("--memory-budget-mb", args.next());
+                memory_budget = Some(n.saturating_mul(1024 * 1024));
+            }
             "--query-memory-limit-mb" => {
                 let n = parse_u64_flag("--query-memory-limit-mb", args.next());
                 let bytes = usize::try_from(n)
@@ -334,6 +340,7 @@ fn main() {
                     .and_then(|mb| mb.checked_mul(1024 * 1024))
                     .unwrap_or(usize::MAX);
                 server_cfg.query_memory_limit = Some(bytes);
+                explicit_query_limit = true;
             }
             "--write-set-spill-bytes" => {
                 let raw = args.next();
@@ -367,8 +374,9 @@ fn main() {
                      [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>] \
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
-                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>] \
-                     [--write-set-spill-bytes <n>] [--shutdown-drain-secs <n>]\n  \
+                     [--max-pre-auth-connections <n>] [--memory-budget-mb <n>] \
+                     [--query-memory-limit-mb <n>] [--write-set-spill-bytes <n>] \
+                     [--shutdown-drain-secs <n>]\n  \
                      rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
@@ -450,8 +458,12 @@ fn main() {
         }
     };
 
+    if memory_budget.is_some() && !explicit_query_limit {
+        server_cfg.query_memory_limit = None;
+    }
     let cfg = DatabaseConfig {
         storage,
+        memory_budget,
         query_memory_limit: server_cfg.query_memory_limit,
         scrub,
         write_set_spill_bytes,

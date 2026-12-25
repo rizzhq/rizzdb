@@ -2295,18 +2295,7 @@ fn check_expr_references_column(
 }
 
 fn evolved_default_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Int16(_) => 2,
-        Value::Int32(_) | Value::Float32(_) => 4,
-        Value::Int64(_) | Value::Float64(_) => 8,
-        Value::Text(s) => s.len(),
-        Value::Json(j) => j.as_str().len(),
-        Value::Bytes(b) => b.len(),
-        Value::Array(a) => a.byte_len(),
-        _ => 16,
-    }
+    value.evolved_default_bytes()
 }
 
 fn total_constraint_expr_bytes(def: &TableDef) -> usize {

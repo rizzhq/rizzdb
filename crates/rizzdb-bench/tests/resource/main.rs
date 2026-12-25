@@ -560,8 +560,10 @@ fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database
         statement_timeout: Some(TIMEOUT),
         ..DatabaseConfig::default()
     };
-    // Loaded without the bounds (a debug build loads slowly), then reopened with them.
+    // Loaded without the tight test bounds (a debug build loads slowly), then reopened with them.
     let setup = DatabaseConfig {
+        memory_budget: None,
+        row_cache_bytes: None,
         query_memory_limit: None,
         statement_timeout: None,
         ..bounded.clone()
