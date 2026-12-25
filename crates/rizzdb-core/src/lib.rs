@@ -51,8 +51,8 @@ pub use key::{IndexColumn, IndexDelta, Key, MAX_ENCODED_KEY_BYTES, check_encoded
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
-    AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, MemoryClass, MemoryGuard,
-    MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, TrackedBuf, TrackedVec,
+    AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, CountingAlloc, MemoryClass,
+    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, TrackedBuf, TrackedVec,
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};

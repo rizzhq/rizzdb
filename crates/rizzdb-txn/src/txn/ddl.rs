@@ -172,16 +172,55 @@ impl<'e> Txn<'e> {
                 size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
             });
         }
-        if let Some(materialized_bytes) = self
+        if self.state.spill_consumer.is_none() {
+            self.state.spill_consumer = Some(
+                self.engine
+                    .lsm_env
+                    .memory
+                    .register_consumer(rizzdb_core::MemoryClass::TxnSpill),
+            );
+        }
+        let prev_guard = self.state.write_mem_guard.bytes();
+        let aux_bytes = (self.state.key_refs.len().saturating_mul(64))
+            .saturating_add(self.state.indexes.approx_bytes()) as u64;
+        let target = prev_guard.max(self.state.total_write_bytes.saturating_add(aux_bytes));
+        if !self.state.write_mem_guard.try_resize(target) {
+            let delta = target.saturating_sub(self.state.write_mem_guard.bytes());
+            return Err(self.state.write_mem_guard.budget_exceeded_error(delta));
+        }
+        match self
             .state
             .overlay
-            .materialize_into_mem(&mut self.state.own_keys, max_bytes)?
+            .materialize_into_mem(&mut self.state.own_keys, max_bytes)
         {
-            self.state.writes_bytes = materialized_bytes;
-            self.state.total_write_bytes = materialized_bytes as u64;
-            self.state
-                .write_mem_guard
-                .resize_tracked(materialized_bytes as u64);
+            Ok(Some(materialized_bytes)) => {
+                self.state.writes_bytes = materialized_bytes;
+                self.state.total_write_bytes = materialized_bytes as u64;
+                let actual = (materialized_bytes as u64).saturating_add(aux_bytes);
+                if !self.state.write_mem_guard.try_resize(actual) {
+                    // Spill files have already been merged and removed; account any small residual
+                    // overhead delta without leaving the transaction half-materialized.
+                    // mem-mandatory: post-materialize staged DDL accounting delta after spill files removed
+                    self.state.write_mem_guard.resize_mandatory(actual);
+                }
+            }
+            Ok(None) => {
+                self.state.write_mem_guard.shrink(
+                    self.state
+                        .write_mem_guard
+                        .bytes()
+                        .saturating_sub(prev_guard),
+                );
+            }
+            Err(e) => {
+                self.state.write_mem_guard.shrink(
+                    self.state
+                        .write_mem_guard
+                        .bytes()
+                        .saturating_sub(prev_guard),
+                );
+                return Err(e);
+            }
         }
         Ok(())
     }

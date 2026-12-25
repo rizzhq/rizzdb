@@ -1663,6 +1663,7 @@ impl<'e> Txn<'e> {
         }
         self.release_row_locks();
         self.state.write_mem_guard.clear();
+        self.state.spill_consumer = None;
         drop(self.pin);
         if visible {
             engine.reconcile_memory_budget();

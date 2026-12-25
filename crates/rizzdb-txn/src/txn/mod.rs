@@ -221,6 +221,9 @@ pub(crate) struct TxnMutableState {
     pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
     /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
     pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
+    /// Active `TxnSpill` consumer registration (`None` while read-only or quiescent; lazily
+    /// acquired on first write and dropped on commit/rollback/drop, `ADR-0113`).
+    pub(crate) spill_consumer: Option<rizzdb_core::ConsumerGuard>,
     /// Transaction-private staging area for out-of-row `.blb` files (`ADR-0089`).
     pub(crate) staged_blobs: Option<crate::blobs::StagedBlobs>,
     /// Whether any prior statement in this transaction has observed or depended on its snapshot
@@ -250,6 +253,7 @@ impl TxnMutableState {
                 memory,
                 rizzdb_core::MemoryClass::TxnSpill,
             ),
+            spill_consumer: None,
             staged_blobs: None,
             snapshot_used: rizzdb_sync::sync::AtomicBool::new(false),
         }
@@ -810,13 +814,20 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Effective write-set / auxiliary spill threshold scaled to `MemoryManager`.
+    /// Effective write-set / auxiliary spill threshold bounded by `MemoryManager::fair_budget`
+    /// across active `TxnSpill` consumers (`ADR-0113`).
     fn effective_spill_bytes(&self) -> usize {
-        self.engine.lsm_env.memory.scaled_buffer_cap(
-            self.engine.config.write_set_spill_bytes,
-            32,
-            64 << 10,
-        )
+        let configured = self.engine.config.write_set_spill_bytes;
+        let fair = self
+            .engine
+            .lsm_env
+            .memory
+            .fair_budget(rizzdb_core::MemoryClass::TxnSpill, 64 << 10);
+        if fair == u64::MAX {
+            configured
+        } else {
+            configured.min(usize::try_from(fair).unwrap_or(usize::MAX))
+        }
     }
 
     /// Creates a bounded-memory [`RowId`] spill buffer backed by this engine's VFS (`ADR-0081`).
@@ -828,7 +839,7 @@ impl<'e> Txn<'e> {
             self.engine.vfs.clone(),
             self.txn_id,
             seq,
-            self.effective_spill_bytes(),
+            self.engine.config.write_set_spill_bytes,
             self.engine.lsm_env.memory.clone(),
         )
     }
@@ -842,7 +853,7 @@ impl<'e> Txn<'e> {
             self.engine.vfs.clone(),
             self.txn_id,
             seq,
-            self.effective_spill_bytes(),
+            self.engine.config.write_set_spill_bytes,
             self.engine.lsm_env.memory.clone(),
         )
     }
@@ -930,8 +941,8 @@ impl<'e> Txn<'e> {
     }
 
     /// Running the spill before mutating `self.state.overlay` / `self.state.own_keys` / `self.state.indexes` ensures
-    /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) leaves the failing DML
-    /// call completely unapplied rather than half-buffered.
+    /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) or `MemoryBudgetExceeded`
+    /// leaves the failing DML call completely unapplied rather than half-buffered.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead, `own_keys` `HashMap`
         // bucket overhead, and auxiliary transaction state (`delete_preimages`, `key_refs`,
@@ -942,6 +953,18 @@ impl<'e> Txn<'e> {
         const DELETE_PREIMAGE_OVERHEAD: usize = 128;
         const KEY_REF_OVERHEAD: usize = 64;
         const CHARGE_QUANTUM: usize = 16 * 1024;
+
+        // Register lazily on first write so read-only and idle transactions never hoard
+        // `TxnSpill` fair_budget (`ADR-0113`).
+        if self.state.spill_consumer.is_none() {
+            self.state.spill_consumer = Some(
+                self.engine
+                    .lsm_env
+                    .memory
+                    .register_consumer(rizzdb_core::MemoryClass::TxnSpill),
+            );
+        }
+
         let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
         let spillable_heap = self
             .state
@@ -966,42 +989,98 @@ impl<'e> Txn<'e> {
             .saturating_mul(KEY_REF_OVERHEAD)
             .saturating_add(self.state.indexes.approx_bytes());
         let approx_heap = spillable_heap.saturating_add(non_spillable_aux);
-        if approx_heap.abs_diff(self.state.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
-            self.state
-                .write_mem_guard
-                .resize_tracked(approx_heap as u64);
-        }
-        if self.state.overlay.mem_is_empty() {
-            return Ok(());
-        }
-        let projected = spillable_heap
+        let projected_total = approx_heap
             .saturating_add(additional_bytes)
             .saturating_add(WRITE_ENTRY_OVERHEAD);
-        if projected < self.effective_spill_bytes() {
+        let projected_spillable = spillable_heap
+            .saturating_add(additional_bytes)
+            .saturating_add(WRITE_ENTRY_OVERHEAD);
+        let spill_threshold = self.effective_spill_bytes();
+
+        // Reserve space for `projected_total` before mutating the write set. Batch small
+        // increments into `CHARGE_QUANTUM` chunks so hot-path row writes avoid per-row CAS loops
+        // while staying strictly bounded within `fair_budget` and `TxnSpill` share (`ADR-0113`).
+        let mut need_spill = projected_spillable >= spill_threshold;
+        if !need_spill {
+            let held = self.state.write_mem_guard.bytes() as usize;
+            if projected_total > held {
+                let quantum = CHARGE_QUANTUM.min(spill_threshold.max(1));
+                let target =
+                    projected_total.saturating_add(quantum.saturating_sub(1)) / quantum * quantum;
+                let desired = target.min(spill_threshold.max(projected_total)) as u64;
+                if !self.state.write_mem_guard.try_resize(desired)
+                    && !self
+                        .state
+                        .write_mem_guard
+                        .try_resize(projected_total as u64)
+                {
+                    need_spill = true;
+                }
+            } else if held.saturating_sub(projected_total) >= CHARGE_QUANTUM {
+                let _ = self
+                    .state
+                    .write_mem_guard
+                    .try_resize(projected_total as u64);
+            }
+        }
+
+        if !need_spill {
             return Ok(());
         }
-        if self.has_staged_ddl() {
-            return Ok(());
+
+        if self.state.overlay.mem_is_empty() || self.has_staged_ddl() {
+            // Nothing in memory to spill (or staged DDL forbids spilling): try exact growth and
+            // fail cleanly with `MemoryBudgetExceeded` if the class or global budget is exhausted.
+            if self
+                .state
+                .write_mem_guard
+                .try_resize(projected_total as u64)
+            {
+                return Ok(());
+            }
+            let delta = (projected_total as u64).saturating_sub(self.state.write_mem_guard.bytes());
+            return Err(self.state.write_mem_guard.budget_exceeded_error(delta));
         }
+
         if !self.state.savepoints.is_empty() {
-            return self.spill_with_savepoints();
+            self.spill_with_savepoints()?;
+        } else {
+            let vfs = self.engine.vfs.clone();
+            let txn_id = self.txn_id;
+            self.state
+                .overlay
+                .spill_mem(vfs, txn_id, &mut self.state.own_keys)?;
+            self.state.delete_preimages.clear();
+            self.state.writes_bytes = 31;
         }
-        let vfs = self.engine.vfs.clone();
-        let txn_id = self.txn_id;
-        self.state
-            .overlay
-            .spill_mem(vfs, txn_id, &mut self.state.own_keys)?;
-        self.state.delete_preimages.clear();
-        self.state.writes_bytes = 31;
+
         let post_spill_aux = self
             .state
             .key_refs
             .len()
             .saturating_mul(KEY_REF_OVERHEAD)
             .saturating_add(self.state.indexes.approx_bytes());
-        self.state
+        let post_spill_projected = post_spill_aux
+            .saturating_add(31)
+            .saturating_add(additional_bytes)
+            .saturating_add(WRITE_ENTRY_OVERHEAD);
+        // Resize directly without prematurely releasing owned headroom (avoids TOCTOU starvation
+        // from concurrent writers and spurious failure under simulated OOM when shrinking).
+        if !self
+            .state
             .write_mem_guard
-            .resize_tracked(post_spill_aux as u64);
+            .try_resize(post_spill_projected as u64)
+        {
+            self.state.write_mem_guard.shrink(
+                self.state
+                    .write_mem_guard
+                    .bytes()
+                    .saturating_sub(post_spill_aux as u64),
+            );
+            let delta =
+                (post_spill_projected as u64).saturating_sub(self.state.write_mem_guard.bytes());
+            return Err(self.state.write_mem_guard.budget_exceeded_error(delta));
+        }
         Ok(())
     }
 
@@ -1031,7 +1110,6 @@ impl<'e> Txn<'e> {
             )?;
             self.state.delete_preimages.clear();
             self.state.writes_bytes = 31;
-            self.state.write_mem_guard.clear();
             // Drop Write/OwnKey undo entries above `top` (now backed by truncated spill runs),
             // keeping KeyRefAdded and Ddl entries intact.
             let tail = self.state.undo.split_off(top.undo_len);
@@ -1190,7 +1268,6 @@ impl<'e> Txn<'e> {
         self.state.own_keys.clear();
         self.state.delete_preimages.clear();
         self.state.writes_bytes = 31;
-        self.state.write_mem_guard.clear();
 
         let strip_from = if first_unpinned > 0 {
             self.state.savepoints[first_unpinned - 1].undo_len
@@ -1513,7 +1590,6 @@ impl<'e> Txn<'e> {
         if mark.pinned_to_spill {
             self.state.overlay.clear_mem();
             self.state.own_keys.clear();
-            self.state.write_mem_guard.clear();
             if let Some(spilled) = self.state.overlay.spilled_mut() {
                 spilled.truncate_to(mark.spilled_write_runs, mark.spilled_key_runs);
             }
@@ -1527,6 +1603,27 @@ impl<'e> Txn<'e> {
         self.state.indexes.rollback_to(mark.index_undo_len);
         if self.state.savepoints.is_empty() {
             self.clear_undo();
+        }
+        if self.state.overlay.is_empty()
+            && self.state.key_refs.is_empty()
+            && self.state.indexes.approx_bytes() == 0
+            && !self.has_staged_ddl()
+        {
+            self.state.write_mem_guard.clear();
+            self.state.spill_consumer = None;
+        } else {
+            let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
+            let post_heap =
+                self.state
+                    .writes_bytes
+                    .saturating_add(self.state.overlay.mem_len().saturating_mul(96))
+                    .saturating_add(own_key_entries.saturating_mul(32))
+                    .saturating_add(self.state.key_refs.len().saturating_mul(64))
+                    .saturating_add(self.state.indexes.approx_bytes()) as u64;
+            let cur = self.state.write_mem_guard.bytes();
+            if post_heap < cur {
+                self.state.write_mem_guard.shrink(cur - post_heap);
+            }
         }
     }
 
@@ -2381,5 +2478,146 @@ mod unit_tests {
         assert!(tx.state.staged_blobs.is_none());
         assert!(tx.state.delete_preimages.is_empty());
         assert_ne!(tx.txn_id(), old_id);
+        assert_eq!(
+            e.memory_manager()
+                .active_consumers(rizzdb_core::MemoryClass::TxnSpill),
+            0,
+            "rollback_to_fresh_snapshot must unregister TxnSpill consumer"
+        );
+    }
+
+    #[test]
+    fn concurrent_txns_share_txn_spill_budget_and_enforce_staged_ddl_brake() {
+        let vfs = Arc::new(SimVfs::new(9202));
+        // 4 MiB total budget -> 256 KiB TxnSpill share (1/16).
+        let mut cfg = EngineConfig::default();
+        cfg.lsm.memory_budget = 4 << 20;
+        cfg.write_set_spill_bytes = 8 << 20; // high local cap so fair_budget + share drive spilling
+        let e = Engine::create(vfs, cfg).unwrap();
+        let mut tables = Vec::new();
+        for idx in 0..4 {
+            let (tid, _) = e
+                .create_table(TableDefInput {
+                    name: format!("t{idx}"),
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".to_owned(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "payload".to_owned(),
+                            data_type: DataType::Text,
+                            nullable: false,
+                        },
+                    ],
+                    primary_key: vec![ColumnId::new(0)],
+                })
+                .unwrap();
+            tables.push(tid);
+        }
+        let tid = tables[0];
+        let mm = e.memory_manager();
+        let share = mm.share(rizzdb_core::MemoryClass::TxnSpill);
+        assert_eq!(share, 256 << 10);
+
+        // Read-only and idle read-write transactions must NOT register TxnSpill consumers.
+        let ro = e.begin_read_only();
+        let idle = e.begin();
+        assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
+        drop(ro);
+        drop(idle);
+
+        // Four concurrent writing transactions dynamically divide the 256 KiB share (64 KiB each),
+        // spill before exceeding the class share, commit cleanly, and release back to 0.
+        let mut txns: Vec<_> = (0..4).map(|_| e.begin()).collect();
+        let payload = "p".repeat(4 * 1024);
+        for round in 0..32i64 {
+            for (idx, tx) in txns.iter_mut().enumerate() {
+                let key = (idx as i64) * 10_000 + round;
+                tx.insert(
+                    tables[idx],
+                    Row::new(vec![Value::Int64(key), Value::text(&payload)]),
+                )
+                .unwrap();
+                assert!(
+                    mm.used(rizzdb_core::MemoryClass::TxnSpill) <= share,
+                    "TxnSpill usage {} exceeded share {share}",
+                    mm.used(rizzdb_core::MemoryClass::TxnSpill)
+                );
+            }
+            if round == 0 {
+                assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 4);
+                assert_eq!(
+                    mm.fair_budget(rizzdb_core::MemoryClass::TxnSpill, 64 << 10),
+                    64 << 10
+                );
+            }
+        }
+        // Each transaction inserted ~128 KiB (> 64 KiB fair_budget), so every one must have spilled.
+        for tx in &txns {
+            assert!(
+                tx.state.overlay.is_spilled(),
+                "concurrent txn must spill under shared fair_budget"
+            );
+        }
+        for tx in txns {
+            tx.commit().unwrap();
+        }
+        assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
+        assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+
+        // Staged DDL forbids spilling: growing past TxnSpill share fails cleanly with
+        // MemoryBudgetExceeded without poisoning the engine.
+        let mut ddl_tx = e.begin();
+        ddl_tx
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "staged_t".to_owned(),
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".to_owned(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "payload".to_owned(),
+                            data_type: DataType::Text,
+                            nullable: false,
+                        },
+                    ],
+                    primary_key: vec![ColumnId::new(0)],
+                },
+                None,
+                rizzdb_core::TableConstraints::default(),
+                Vec::new(),
+                false,
+            )
+            .unwrap();
+        let mut hit_oom = false;
+        // Keep payload below `DEFAULT_INLINE_VALUE_THRESHOLD` (4 KiB) so rows stay inline in the
+        // in-memory write set rather than externalizing to `.blb` files.
+        let big = "d".repeat(3 * 1024);
+        for k in 0..128i64 {
+            match ddl_tx.insert(
+                tid,
+                Row::new(vec![Value::Int64(50_000 + k), Value::text(&big)]),
+            ) {
+                Ok(_) => {}
+                Err(Error::MemoryBudgetExceeded { .. }) => {
+                    hit_oom = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error under staged DDL brake: {other:?}"),
+            }
+        }
+        assert!(
+            hit_oom,
+            "staged DDL writes exceeding TxnSpill share must fail with MemoryBudgetExceeded"
+        );
+        assert!(mm.used(rizzdb_core::MemoryClass::TxnSpill) <= share);
+        drop(ddl_tx);
+        assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
+        assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
     }
 }

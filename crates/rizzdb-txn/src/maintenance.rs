@@ -332,9 +332,19 @@ impl EngineInner {
             self.storage_step_outcome(&lsm)
         })) {
             Ok((step, busy)) => {
-                // A failed flush or compaction retries at its backoff's end.
+                // A failed flush or compaction retries at its backoff's end, and a task that
+                // yielded `Busy` (e.g. for a peer table's `MaintenanceRecovery` job) schedules a
+                // short retry wakeup so it cannot stay parked after the peer finishes.
                 if step == Step::Idle {
-                    self.wake_task_at(StorageTask::Table(table), self.storage_retry_at(&lsm));
+                    let retry = self.storage_retry_at(&lsm).or_else(|| {
+                        busy.then(|| {
+                            self.lsm_env
+                                .clock
+                                .now()
+                                .saturating_add(self.lsm_env.backoff)
+                        })
+                    });
+                    self.wake_task_at(StorageTask::Table(table), retry);
                 }
                 self.note_step(TaskName::Storage(table), step, busy, seen);
                 step

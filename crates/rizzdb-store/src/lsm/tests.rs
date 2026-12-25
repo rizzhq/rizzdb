@@ -1791,6 +1791,38 @@ mod diff {
         assert!(entry.rows.levels.len() > 1);
     }
 
+    #[test]
+    fn maintenance_consumer_guard_scales_cluster_bytes_and_releases() {
+        let mut cfg = tiny();
+        cfg.memory_budget = 16 << 20; // MaintenanceRecovery share = 1 MiB
+        cfg.cluster_bytes = 2 << 20;
+        let f = Fixture::new(cfg);
+        let mm = &f.env.memory;
+        assert_eq!(
+            mm.share(rizzdb_core::MemoryClass::MaintenanceRecovery),
+            1 << 20
+        );
+        assert_eq!(
+            mm.active_consumers(rizzdb_core::MemoryClass::MaintenanceRecovery),
+            0
+        );
+        assert_eq!(f.lsm.effective_cluster_bytes(), 1 << 20);
+
+        let c1 = mm.register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        assert_eq!(f.lsm.effective_cluster_bytes(), 1 << 20);
+        let c2 = mm.register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        assert_eq!(f.lsm.effective_cluster_bytes(), 512 << 10);
+        let c3 = mm.register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        let c4 = mm.register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        assert_eq!(f.lsm.effective_cluster_bytes(), 256 << 10);
+        drop((c1, c2, c3, c4));
+        assert_eq!(
+            mm.active_consumers(rizzdb_core::MemoryClass::MaintenanceRecovery),
+            0
+        );
+        assert_eq!(f.lsm.effective_cluster_bytes(), 1 << 20);
+    }
+
     /// Columnar scan tests over run format 2 (`colscan_tests.rs`).
     #[path = "colscan_tests.rs"]
     mod colscan_tests;

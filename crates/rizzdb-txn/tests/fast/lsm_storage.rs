@@ -73,9 +73,13 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 }
 
 fn insert(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>) {
+    insert_batched(e, t, keys, 100);
+}
+
+fn insert_batched(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, batch: i64) {
     let mut cur = keys.start;
     while cur < keys.end {
-        let end = (cur + 100).min(keys.end);
+        let end = (cur + batch).min(keys.end);
         let mut tx = e.begin();
         for k in cur..end {
             tx.insert(t, row(k)).unwrap();
@@ -550,7 +554,7 @@ fn the_budget_rule_freezes_the_largest_memtable() {
 #[test]
 fn a_corrupt_tree_fails_its_commits_fast() {
     let mut cfg = config(1 << 20);
-    cfg.lsm.memory_budget = 64 << 10; // write buffer 16 KiB
+    cfg.lsm.memory_budget = 128 << 10; // write buffer 24 KiB, TxnSpill 8 KiB
     cfg.lsm.l0_trigger = 100;
     let vfs = SimVfs::new(6);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
@@ -559,7 +563,7 @@ fn a_corrupt_tree_fails_its_commits_fast() {
     e.checkpoint().unwrap();
     // Two overlapping row runs (inserts, then updates of the same rows): a merge, which
     // reads the blocks.
-    insert(&e, t, 0..20);
+    insert_batched(&e, t, 0..20, 20);
     assert!(e.lsm_freeze(t).unwrap());
     assert!(e.lsm_flush(t).unwrap());
     let tx = e.begin_read_only();
@@ -587,10 +591,15 @@ fn a_corrupt_tree_fails_its_commits_fast() {
     vfs.sync_dir().unwrap();
     cfg.lsm.l0_trigger = 2;
     let e = Engine::open(shared(&vfs), cfg).unwrap();
-    // A big active memtable of t (above the whole write buffer), then the compaction meets
-    // the corrupt block.
-    insert(&e, t, 1_000..1_400);
-    assert!(e.lsm_status(t).unwrap().memtable_bytes > 16 << 10);
+    // A big active memtable of t (above the 24 KiB write buffer share), then the compaction meets
+    // the corrupt block. Keep each commit inside the 8 KiB TxnSpill share so rows land in the
+    // active memtable rather than spilling via chunked L0.
+    let mut next_k = 1_000i64;
+    while e.lsm_status(t).unwrap().memtable_bytes <= 24 << 10 {
+        insert_batched(&e, t, next_k..next_k + 30, 30);
+        next_k += 30;
+    }
+    assert!(e.lsm_status(t).unwrap().memtable_bytes > 24 << 10);
     e.maintain_storage();
     assert_eq!(e.lsm_stats().corrupt_trees, 1);
     assert!(e.lsm_status(t).unwrap().corrupt[0]);
@@ -1130,19 +1139,25 @@ fn a_failed_explicit_checkpoint_leaves_the_task_due() {
 #[test]
 fn budget_help_flushes_the_largest_other_table() {
     let mut cfg = config(1 << 20);
-    cfg.lsm.memory_budget = 64 << 10; // write buffer 16 KiB
+    cfg.lsm.memory_budget = 128 << 10; // write buffer 24 KiB, TxnSpill 8 KiB
     let e = Engine::create(Arc::new(SimVfs::new(24)), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     let (u, _) = e.create_table(table("u")).unwrap();
-    insert(&e, u, 0..400);
-    assert!(e.lsm_status(u).unwrap().memtable_bytes > 16 << 10);
+    // Keep each transaction within the 128 KiB engine's 8 KiB TxnSpill share so rows fill u's
+    // active memtable past the 24 KiB WriteBuffer share without exceeding total_budget.
+    let mut count = 0i64;
+    while e.lsm_status(u).unwrap().memtable_bytes <= 24 << 10 {
+        insert_batched(&e, u, count..count + 30, 30);
+        count += 30;
+    }
+    assert!(e.lsm_status(u).unwrap().memtable_bytes > 24 << 10);
     insert(&e, t, 0..1);
     let stats = e.lsm_stats();
     assert!(stats.stalls >= 1 && stats.help_calls >= 1, "{stats:?}");
     assert!(e.lsm_status(u).unwrap().flushes >= 1, "u was flushed");
     assert_eq!(e.lsm_status(t).unwrap().flushes, 0);
     assert_eq!(keys_of(&e, t), vec![0]);
-    assert_eq!(keys_of(&e, u).len(), 400);
+    assert_eq!(keys_of(&e, u).len(), usize::try_from(count).unwrap());
 }
 
 /// A `Vfs` whose run-file creations (or those of another suffix) fail while armed (a flush's

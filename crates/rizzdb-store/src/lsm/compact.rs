@@ -14,11 +14,18 @@ use rizzdb_sync::sync::Ordering;
 
 use super::{LsmAuthority, entry_tree, retry_after, std_lock};
 
+#[derive(Debug)]
+struct ActiveCompaction {
+    job: Compaction,
+    _guard: rizzdb_core::MemoryGuard,
+    _consumer: rizzdb_core::ConsumerGuard,
+}
+
 /// One tree's compaction state (behind its mutex; review 13b-2.5).
 #[derive(Debug)]
 pub(super) struct CompactionState {
     picker: Picker,
-    job: Option<(Compaction, rizzdb_core::MemoryGuard)>,
+    job: Option<ActiveCompaction>,
     /// ADR-0037 rule 4: the WAL append counter at this tree's last idle push-down
     /// from level 0 (0, the open's start, before the first): the cost limit's mark. In memory.
     idle_push_at: u64,
@@ -43,9 +50,11 @@ impl CompactionState {
 
 impl Drop for CompactionState {
     fn drop(&mut self) {
-        if let Some((job, _guard)) = self.job.take() {
+        if let Some(active) = self.job.take() {
             self.retire.retire_all(
-                job.files()
+                active
+                    .job
+                    .files()
                     .iter()
                     .copied()
                     .map(|id| (id, rizzdb_log::files::FileKind::Run)),
@@ -93,16 +102,25 @@ impl LsmAuthority {
     }
 
     /// A compaction of `plan` with this table's settings: row-tree outputs in its block format.
-    fn compaction(
+    ///
+    /// Registers an active `MaintenanceRecovery` consumer so `cluster_bytes` scales dynamically to
+    /// `fair_budget` (`ADR-0113`). Returns `Ok(None)` when a background task yields to peer
+    /// maintenance jobs holding the `MaintenanceRecovery` share.
+    fn try_compaction(
         &self,
         plan: rizzdb_lsm::CompactionPlan,
         config: &CompactionConfig,
-    ) -> (Compaction, rizzdb_core::MemoryGuard) {
+        task: bool,
+    ) -> Result<Option<ActiveCompaction>> {
         // One source of the block settings: the flush's options (code review of item 2a).
         // Use the current schema's format (outputs hold at most their inputs' slots),
         // and the data removal of dropped columns: a slot whose drop is durable and at or
         // below the plan's horizon (no reader's snapshot predates it) is written `Null`.
         let schema = self.schema();
+        let consumer = self
+            .env
+            .memory
+            .register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
         let o = self.tuning_options(Origin::Compaction, &schema.format);
         let durable = self.durable_through.load(Ordering::Acquire);
         let nulled = if plan.tree == Tree::Rows {
@@ -117,29 +135,83 @@ impl LsmAuthority {
         } else {
             Vec::new()
         };
-        let cluster_bytes = self.effective_cluster_bytes();
+        let mut cluster_bytes = self.effective_cluster_bytes();
         let input_runs = plan.inputs.len().saturating_add(plan.overlaps.len());
-        let reserve_bytes = if plan.kind == CompactionKind::TrivialMove {
-            0
+        let cursor_bytes =
+            (input_runs as u64).saturating_mul((self.config.block_bytes as u64).min(64 << 10));
+        let guard = if plan.kind == CompactionKind::TrivialMove {
+            rizzdb_core::MemoryGuard::empty(
+                self.env.memory.clone(),
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            )
         } else {
-            let cursor_bytes = (input_runs as u64).saturating_mul(64 << 10);
             let output_bytes = match o.format {
                 rizzdb_lsm::colblock::BlockFormat::Columns(_) => cluster_bytes as u64,
                 rizzdb_lsm::colblock::BlockFormat::Entries => {
                     (self.config.block_bytes as u64).saturating_mul(4)
                 }
             };
-            cursor_bytes.saturating_add(output_bytes)
+            let reserve_bytes = cursor_bytes.saturating_add(output_bytes);
+            if let Some(g) = self
+                .env
+                .memory
+                .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes)
+            {
+                g
+            } else {
+                let rem = self
+                    .env
+                    .memory
+                    .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                let shrunk_cluster = rem.saturating_sub(cursor_bytes).min(cluster_bytes as u64);
+                if matches!(o.format, rizzdb_lsm::colblock::BlockFormat::Columns(_))
+                    && shrunk_cluster >= (16 << 10)
+                    && let Some(g) = self.env.memory.try_reserve(
+                        rizzdb_core::MemoryClass::MaintenanceRecovery,
+                        cursor_bytes.saturating_add(shrunk_cluster),
+                    )
+                {
+                    cluster_bytes = usize::try_from(shrunk_cluster).unwrap_or(cluster_bytes);
+                    g
+                } else if self.env.memory.fail_allocations() {
+                    return Err(self.env.memory.budget_exceeded_error(
+                        rizzdb_core::MemoryClass::MaintenanceRecovery,
+                        reserve_bytes,
+                    ));
+                } else if task
+                    && consumer.active_consumers() > 1
+                    && self
+                        .env
+                        .memory
+                        .used(rizzdb_core::MemoryClass::MaintenanceRecovery)
+                        > 0
+                {
+                    return Ok(None);
+                } else {
+                    cluster_bytes = cluster_bytes.clamp(1, 16 << 10);
+                    let min_output = match o.format {
+                        rizzdb_lsm::colblock::BlockFormat::Columns(_) => cluster_bytes as u64,
+                        rizzdb_lsm::colblock::BlockFormat::Entries => {
+                            (self.config.block_bytes as u64).saturating_mul(4)
+                        }
+                    };
+                    // mem-mandatory: sole compaction minimum working set when MaintenanceRecovery share is smaller than one merge frame
+                    self.env.memory.reserve_mandatory(
+                        rizzdb_core::MemoryClass::MaintenanceRecovery,
+                        cursor_bytes.saturating_add(min_output),
+                    )
+                }
+            }
         };
-        let guard = self
-            .env
-            .memory
-            .reserve_tracked(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes);
         let job = Compaction::new(plan, config)
             .with_format(o.format, self.group_bounds())
             .with_cluster_bytes(cluster_bytes)
             .with_nulled(nulled);
-        (job, guard)
+        Ok(Some(ActiveCompaction {
+            job,
+            _guard: guard,
+            _consumer: consumer,
+        }))
     }
 
     /// The compaction state of `tree` (added at its first use).
@@ -301,14 +373,14 @@ impl LsmAuthority {
                                     .to_owned(),
                             });
                         }
-                        state.job = Some(self.compaction(plan, &self.config.compaction()));
+                        state.job = self.try_compaction(plan, &self.config.compaction(), false)?;
                     }
                 }
                 self.compact(tree, manifest)?;
                 // A corrupt tree compacts nothing: report it, and drop the planned job.
                 if let Some(e) = self.corruption() {
-                    if let Some((job, _guard)) = std_lock(&self.compaction_state(tree)).job.take() {
-                        self.retire(job.files().iter().copied());
+                    if let Some(active) = std_lock(&self.compaction_state(tree)).job.take() {
+                        self.retire(active.job.files().iter().copied());
                     }
                     return Err(e);
                 }
@@ -365,7 +437,7 @@ impl LsmAuthority {
                                 .to_owned(),
                         });
                     }
-                    state.job = Some(self.compaction(plan, &self.config.compaction()));
+                    state.job = self.try_compaction(plan, &self.config.compaction(), false)?;
                 }
             }
             // The job set above, or one in progress (a storage task's): run it to its install.
@@ -408,8 +480,8 @@ impl LsmAuthority {
             std_lock(&slot)
         };
         if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
-            if let Some((job, _guard)) = state.job.take() {
-                self.retire(job.files().iter().copied());
+            if let Some(active) = state.job.take() {
+                self.retire(active.job.files().iter().copied());
             }
             drop(state);
             std_lock(&self.compaction).remove(&tree);
@@ -450,13 +522,25 @@ impl LsmAuthority {
             else {
                 return Ok(CompactStep::Nothing);
             };
-            state.job = Some(self.compaction(plan, &config));
+            match self.try_compaction(plan, &config, task) {
+                Ok(Some(active)) => state.job = Some(active),
+                Ok(None) => return Ok(CompactStep::Busy),
+                Err(e) => {
+                    state.failures = state.failures.saturating_add(1);
+                    state.retry_at =
+                        retry_after(self.env.clock.now(), self.env.backoff, state.failures);
+                    return Err(e);
+                }
+            }
         }
-        let (job, _) = state.job.as_mut().expect("set above");
-        if !job.is_done() {
-            if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
-                let (job, _guard) = state.job.take().expect("in progress");
-                self.retire(job.files().iter().copied());
+        let active = state.job.as_mut().expect("set above");
+        if !active.job.is_done() {
+            if let Err(e) = active
+                .job
+                .step(&*self.env.vfs, &mut || Self::allocate(manifest))
+            {
+                let active = state.job.take().expect("in progress");
+                self.retire(active.job.files().iter().copied());
                 if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
                     drop(state);
                     std_lock(&self.compaction).remove(&tree);
@@ -478,11 +562,12 @@ impl LsmAuthority {
                 }
                 return Err(e);
             }
-            if !job.is_done() {
+            if !active.job.is_done() {
                 return Ok(CompactStep::Stepped);
             }
         }
-        let (job, _guard) = state.job.take().expect("done");
+        let active = state.job.take().expect("done");
+        let job = active.job;
         // ADR-0037 rule 4: a push-down from level 0 that rewrites is an idle one (the picker
         // allows no other); its install moves the cost limit's mark.
         let idle_push = job.plan().level == 0 && job.plan().kind == CompactionKind::PushDown;

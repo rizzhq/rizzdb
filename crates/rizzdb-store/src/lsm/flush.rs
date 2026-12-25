@@ -33,11 +33,19 @@ impl Uninstalled {
     }
 }
 
+#[derive(Debug)]
+struct ActiveFlush {
+    token: u64,
+    job: FlushJob,
+    _guard: rizzdb_core::MemoryGuard,
+    _consumer: rizzdb_core::ConsumerGuard,
+}
+
 /// The in-progress flush (behind the `flush` mutex; review 13b-10): whoever holds the mutex
 /// continues it.
 #[derive(Debug, Default)]
 pub(super) struct FlushState {
-    job: Option<(u64, FlushJob, rizzdb_core::MemoryGuard)>,
+    job: Option<ActiveFlush>,
     /// Consecutive failed attempts: the storage task and helpers back off
     /// (`backoff × 2^(k−1)`).
     failures: u32,
@@ -80,11 +88,19 @@ pub enum FlushStep {
 }
 
 impl LsmAuthority {
-    /// Effective cluster buffer size scaled to the engine's unified `MemoryManager` budget.
+    /// Effective cluster buffer size scaled dynamically across active `MaintenanceRecovery`
+    /// consumers (`ADR-0113`).
     pub(super) fn effective_cluster_bytes(&self) -> usize {
-        self.env
+        let fair = self
+            .env
             .memory
-            .scaled_buffer_cap(self.config.cluster_bytes, 16, 16 << 10)
+            .fair_budget(rizzdb_core::MemoryClass::MaintenanceRecovery, 16 << 10);
+        if fair == u64::MAX {
+            self.config.cluster_bytes
+        } else {
+            let cap = usize::try_from(fair).unwrap_or(usize::MAX);
+            self.config.cluster_bytes.min(cap).max(1)
+        }
     }
 
     /// After recovery's re-persist (or at creation): flush installs of a table with an entry
@@ -181,7 +197,7 @@ impl LsmAuthority {
         if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
             return Ok(FlushStep::Nothing);
         }
-        self.flush_step_locked(&mut state, manifest)
+        self.flush_step_locked(&mut state, manifest, task, false)
     }
 
     /// When the failed flush may be retried (clock seam), or `None` after a success.
@@ -229,8 +245,28 @@ impl LsmAuthority {
         state: &mut FlushState,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
+        self.flush_locked_with(state, manifest, false)
+    }
+
+    /// Drives the oldest frozen memtable's flush to its install without failing on simulated
+    /// bounded-path allocation failure (`fail_allocations`), used by post-WAL-sequence chunked L0
+    /// publish where aborting the pre-commit drain would poison the engine.
+    pub(super) fn flush_locked_mandatory(
+        &self,
+        state: &mut FlushState,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
+        self.flush_locked_with(state, manifest, true)
+    }
+
+    fn flush_locked_with(
+        &self,
+        state: &mut FlushState,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        mandatory_progress: bool,
+    ) -> Result<bool> {
         loop {
-            match self.flush_step_locked(state, manifest)? {
+            match self.flush_step_locked(state, manifest, false, mandatory_progress)? {
                 FlushStep::Nothing | FlushStep::Busy => return Ok(false),
                 FlushStep::Stepped => {}
                 FlushStep::Installed => return Ok(true),
@@ -254,6 +290,8 @@ impl LsmAuthority {
         &self,
         state: &mut FlushState,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        task: bool,
+        mandatory_progress: bool,
     ) -> Result<FlushStep> {
         rizzdb_sync::locks::assert_held(rank::STORAGE_MAINT, "flush_step_locked");
         let root = self.load();
@@ -261,11 +299,11 @@ impl LsmAuthority {
             return Ok(FlushStep::Nothing);
         };
         drop(root);
-        if state.job.as_ref().is_some_and(|(t, _, _)| *t != f.token) {
+        if state.job.as_ref().is_some_and(|j| j.token != f.token) {
             // Engine bug: the in-progress flush is not of the oldest frozen memtable.
             debug_assert!(false, "engine bug: a flush of a memtable no longer frozen");
-            if let Some((_, job, _guard)) = state.job.take() {
-                self.retire(job.files().iter().copied());
+            if let Some(active) = state.job.take() {
+                self.retire(active.job.files().iter().copied());
             }
         }
         if state.job.is_none() {
@@ -291,15 +329,70 @@ impl LsmAuthority {
                 .filter(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t))
                 .map(|(t, l)| (*t, l))
                 .collect();
-            let opts = self.tuning_options(origin, &f.schema.format);
+            let consumer = self
+                .env
+                .memory
+                .register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+            let mut opts = self.tuning_options(origin, &f.schema.format);
             let reserve_bytes = match opts.format {
                 BlockFormat::Columns(_) => opts.cluster_bytes as u64,
                 BlockFormat::Entries => (opts.block_bytes as u64).saturating_mul(4),
             };
-            let guard = self
+            let guard = if origin == Origin::Spill {
+                // mem-mandatory: startup WAL replay spill runs while replay_guard holds MaintenanceRecovery
+                self.env
+                    .memory
+                    .reserve_mandatory(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes)
+            } else if let Some(g) = self
                 .env
                 .memory
-                .reserve_tracked(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes);
+                .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes)
+            {
+                g
+            } else {
+                let rem = self
+                    .env
+                    .memory
+                    .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                let min_cluster = (self.config.block_bytes as u64).max(16 << 10);
+                if matches!(opts.format, BlockFormat::Columns(_))
+                    && rem >= min_cluster
+                    && rem < reserve_bytes
+                    && let Some(g) = self
+                        .env
+                        .memory
+                        .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, rem)
+                {
+                    opts.cluster_bytes = usize::try_from(rem).unwrap_or(opts.cluster_bytes);
+                    g
+                } else if !mandatory_progress && self.env.memory.fail_allocations() {
+                    self.flush_failed(state);
+                    return Err(self.env.memory.budget_exceeded_error(
+                        rizzdb_core::MemoryClass::MaintenanceRecovery,
+                        reserve_bytes,
+                    ));
+                } else if task
+                    && consumer.active_consumers() > 1
+                    && self
+                        .env
+                        .memory
+                        .used(rizzdb_core::MemoryClass::MaintenanceRecovery)
+                        > 0
+                {
+                    return Ok(FlushStep::Busy);
+                } else {
+                    opts.cluster_bytes = opts.cluster_bytes.clamp(1, 16 << 10);
+                    let min_reserve = match opts.format {
+                        BlockFormat::Columns(_) => opts.cluster_bytes as u64,
+                        BlockFormat::Entries => (opts.block_bytes as u64).saturating_mul(4),
+                    };
+                    // mem-mandatory: sole or post-WAL-sequence flush must make progress to free WriteBuffer
+                    self.env.memory.reserve_mandatory(
+                        rizzdb_core::MemoryClass::MaintenanceRecovery,
+                        min_reserve,
+                    )
+                }
+            };
             let job = FlushJob::of_trees(
                 self.def.id,
                 f.schema.slot_count(),
@@ -309,24 +402,32 @@ impl LsmAuthority {
                 h,
                 opts,
             );
-            state.job = Some((f.token, job, guard));
+            state.job = Some(ActiveFlush {
+                token: f.token,
+                job,
+                _guard: guard,
+                _consumer: consumer,
+            });
         }
-        let (_, job, _) = state.job.as_mut().expect("set above");
-        if !job.is_done() {
-            if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
-                let (_, job, _guard) = state.job.take().expect("in progress");
-                self.retire(job.files().iter().copied());
+        let active = state.job.as_mut().expect("set above");
+        if !active.job.is_done() {
+            if let Err(e) = active
+                .job
+                .step(&*self.env.vfs, &mut || Self::allocate(manifest))
+            {
+                let active = state.job.take().expect("in progress");
+                self.retire(active.job.files().iter().copied());
                 crate::authority::lock_manifest(manifest).0.cleanup();
                 self.flush_failed(state);
                 return Err(e);
             }
-            if !job.is_done() {
+            if !active.job.is_done() {
                 return Ok(FlushStep::Stepped);
             }
         }
-        let (_, job, _guard) = state.job.take().expect("done");
-        let files = job.files().to_vec();
-        let out = job.finish();
+        let active = state.job.take().expect("done");
+        let files = active.job.files().to_vec();
+        let out = active.job.finish();
         #[cfg(feature = "testing")]
         {
             let hook = std_lock(&self.flush_hook).clone();
