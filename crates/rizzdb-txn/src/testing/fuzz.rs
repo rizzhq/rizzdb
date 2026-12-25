@@ -896,6 +896,13 @@ fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool 
                 }
                 let _ = snap.effective_bitmap_at_upper(0, &Value::text("books"));
                 let _ = snap.effective_bitmap_at_upper(0, &Value::Int64(0));
+                let _ = snap.range_candidates(
+                    0,
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Unbounded,
+                    meta.max_ts,
+                );
+                let _ = reader.verify_all_blocks();
                 return true;
             }
         }

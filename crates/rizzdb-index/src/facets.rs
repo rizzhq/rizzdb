@@ -5,6 +5,7 @@
 //! capture, the write-set walk, the fetch from the store and the merge.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use rizzdb_core::{
     Bands, BitmapColumn, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, TableDef, TableId,
@@ -37,17 +38,19 @@ impl From<IndexId> for IndexColumn {
     }
 }
 
-/// One position's condition: rows whose value at the position (its band, a `Value::Int64`
-/// band number, at a banded position) is any of `values` (OR). An empty `values` selects
-/// nothing.
+/// One position's condition: either rows whose value at the position (its band, a `Value::Int64`
+/// band number, at a banded position) is any of `values` (OR), or — when `range` is `Some` —
+/// non-NULL codes falling within `(lower, upper)` (`ADR-0083` level-tree range evaluation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FacetSelect {
     /// A bitmap index of the request's table.
     pub index: IndexId,
     /// The index's position.
     pub position: u8,
-    /// The values or band numbers (OR).
+    /// The values or band numbers (OR) when `range` is `None`.
     pub values: Vec<Value>,
+    /// Optional value/band range predicate `(lower, upper)` excluding `Value::Null`.
+    pub range: Option<(Bound<Value>, Bound<Value>)>,
 }
 
 impl FacetSelect {
@@ -57,12 +60,48 @@ impl FacetSelect {
             index,
             position,
             values,
+            range: None,
+        }
+    }
+
+    /// The range condition `(lower, upper)` (excluding `NULL`) on position `position` of `index`.
+    pub fn range(index: IndexId, position: u8, lower: Bound<Value>, upper: Bound<Value>) -> Self {
+        Self {
+            index,
+            position,
+            values: Vec::new(),
+            range: Some((lower, upper)),
         }
     }
 
     /// The addressed position.
     pub fn at(&self) -> IndexColumn {
         IndexColumn::new(self.index, self.position)
+    }
+
+    /// Whether encoded position value `code` satisfies this condition.
+    pub fn matches(&self, code: &Value) -> bool {
+        match &self.range {
+            None => self.values.contains(code),
+            Some((lower, upper)) => {
+                if *code == Value::Null {
+                    return false;
+                }
+                let lo_ok = match lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(v) => code >= v,
+                    Bound::Excluded(v) => code > v,
+                };
+                if !lo_ok {
+                    return false;
+                }
+                match upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(v) => code <= v,
+                    Bound::Excluded(v) => code < v,
+                }
+            }
+        }
     }
 }
 
@@ -186,9 +225,9 @@ impl FacetPlan {
             .filters
             .iter()
             .chain(&r.selections)
-            .map(|s| (s.at(), Some(&s.values)))
+            .map(|s| (s.at(), Some(s)))
             .chain(r.counts.iter().map(|c| (*c, None)));
-        for (at, values) in all {
+        for (at, select) in all {
             let i = at.index;
             let def = index_def(i)?;
             if def.is_ordered() {
@@ -216,15 +255,26 @@ impl FacetPlan {
                 )));
             };
             let column = position.column;
-            if let Some(values) = values {
+            if let Some(sel) = select {
                 let data_type = table.columns[column.index()].data_type;
-                let bad = match &position.bands {
-                    // A band number of `0..=len`.
-                    Some(b) => values.iter().find(|v| {
-                        !matches!(v, Value::Int64(n)
-                            if usize::try_from(*n).is_ok_and(|n| n <= b.len()))
+                let check_val = |v: &Value| -> bool {
+                    match &position.bands {
+                        // A band number of `0..=len`.
+                        Some(b) => matches!(
+                            v,
+                            Value::Int64(n) if usize::try_from(*n).is_ok_and(|n| n <= b.len())
+                        ),
+                        None => data_type.admits(v),
+                    }
+                };
+                let bad: Option<&Value> = match &sel.range {
+                    Some((lo, hi)) => [lo, hi].into_iter().find_map(|b| match b {
+                        Bound::Included(v) | Bound::Excluded(v) => {
+                            (*v == Value::Null || !check_val(v)).then_some(v)
+                        }
+                        Bound::Unbounded => None,
                     }),
-                    None => values.iter().find(|v| !data_type.admits(v)),
+                    None => sel.values.iter().find(|v| !check_val(v)),
                 };
                 if let Some(v) = bad {
                     return Err(invalid(match &position.bands {

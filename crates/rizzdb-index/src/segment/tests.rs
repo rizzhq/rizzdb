@@ -602,8 +602,332 @@ proptest! {
                             prop_assert!(cands.contains(row));
                         }
                     }
+                    if pos == 0 {
+                        let lo = Value::Int64(1);
+                        let hi = Value::Int64(3);
+                        let range_cands = snap
+                            .range_candidates(
+                                0,
+                                std::ops::Bound::Included(&lo),
+                                std::ops::Bound::Included(&hi),
+                                read_ts,
+                            )
+                            .unwrap();
+                        for (&row, vals) in past_truth {
+                            if matches!(vals[0], Value::Int64(x) if (1..=3).contains(&x)) {
+                                prop_assert!(range_cands.contains(row));
+                            }
+                        }
+                    }
                 }
             }
+            // Exact range parity at `upper`.
+            let lo = Value::Int64(1);
+            let hi = Value::Int64(3);
+            let got_range: Vec<u64> = snap
+                .range_candidates(
+                    0,
+                    std::ops::Bound::Included(&lo),
+                    std::ops::Bound::Included(&hi),
+                    snap.upper,
+                )
+                .unwrap()
+                .iter()
+                .collect();
+            let exp_range: Vec<u64> = truth
+                .iter()
+                .filter(|(_, v)| matches!(v[0], Value::Int64(x) if (1..=3).contains(&x)))
+                .map(|(&r, _)| r)
+                .collect();
+            prop_assert_eq!(got_range, exp_range);
         }
     }
+}
+
+#[test]
+fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
+    use std::ops::Bound;
+
+    use crate::segment::bitmap::{BitmapSegmentWriter, LEVEL_FANOUT};
+
+    let vfs = SimVfs::new(0x56_78_20);
+    let cache = Arc::new(CountingCache::default());
+    let def = IndexDef {
+        id: IndexId::new(77),
+        table: TableId::new(9),
+        name: "idx_price_bands".to_owned(),
+        kind: IndexKind::Bitmap {
+            columns: vec![BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        },
+    };
+    let positions = vec![PositionHeader {
+        column: ColumnId::new(1),
+        data_type: DataType::Int64,
+        bands: None,
+    }];
+    let expect = BitmapSegmentExpect {
+        def: def.clone(),
+        positions: positions.clone(),
+    };
+
+    // Build a 64-key base segment where each key spans ~36 KiB (> TARGET_BLOCK_BYTES = 32 KiB)
+    // so every key occupies its own leaf block, plus a leading `Value::Null` key.
+    let fid = FileId(100);
+    let mut writer = BitmapSegmentWriter::create(&vfs, fid, positions.clone())
+        .unwrap()
+        .with_level_trees(true);
+    writer.begin_stream(0, Polarity::Add).unwrap();
+
+    let mut truth: BTreeMap<Value, Candidates> = BTreeMap::new();
+    let mut live = Candidates::new();
+
+    // NULL rows (must NEVER be matched by any range query, even Bound::Unbounded lower).
+    let mut null_bm = Candidates::new();
+    for i in 0..20u64 {
+        let seq = 1 + i;
+        null_bm.insert(seq);
+        live.insert(seq);
+    }
+    writer.push_entry(Value::Null, null_bm.clone()).unwrap();
+    truth.insert(Value::Null, null_bm);
+
+    // 64 Int64 keys (0..64), each with 5 bitmap-container chunks (~40 KiB serialized, > 32 KiB
+    // TARGET_BLOCK_BYTES) so each key forces its own leaf block -> 64 leaf blocks -> 3 tree levels.
+    // Using 5 dense-ish chunks (4,097 alternating values per chunk -> 8 KiB roaring bitmap container)
+    // runs ~50x faster than 2,100 singleton chunks while keeping > 32 KiB per key.
+    const NUM_KEYS: i64 = 64;
+    for k in 0..NUM_KEYS {
+        let mut seqs = Vec::with_capacity(5 * 4_097);
+        for chunk in 0..5u64 {
+            let base = ((chunk * 64 + k as u64 + 1) << 16) + 1;
+            for i in 0..4_097u64 {
+                seqs.push(base + i * 2);
+            }
+        }
+        let bm = Candidates::from_sorted(seqs);
+        live.or_assign(&bm);
+        writer.push_entry(Value::Int64(k), bm.clone()).unwrap();
+        truth.insert(Value::Int64(k), bm);
+    }
+
+    let seg_ref = writer
+        .finish(
+            def.id,
+            def.table,
+            true,
+            Timestamp::ZERO,
+            Timestamp::new(10),
+            Timestamp::ZERO,
+            live.len(),
+            live.clone(),
+            Candidates::new(),
+        )
+        .unwrap();
+
+    let reader =
+        Arc::new(BitmapSegmentReader::open(&vfs, &seg_ref, &expect, cache.clone()).unwrap());
+    assert!(
+        reader.blocks(0, Polarity::Add).len() >= 64,
+        "expected >= 64 leaf blocks, got {}",
+        reader.blocks(0, Polarity::Add).len()
+    );
+    let levels = reader.level_trees(0);
+    assert!(
+        levels.len() >= 2,
+        "expected >= 2 level-tree levels for 64 blocks (fanout={LEVEL_FANOUT}), got {}",
+        levels.len()
+    );
+    assert_eq!(reader.verify_all_blocks().unwrap(), seg_ref.file.len);
+
+    // Sublinear read check on wide 50-key interior range [10..=59]: O(log N) nodes, far below 50!
+    let mut got_wide = Candidates::new();
+    let stats = reader
+        .range_union_with_stats(
+            0,
+            Polarity::Add,
+            Bound::Included(&Value::Int64(10)),
+            Bound::Included(&Value::Int64(59)),
+            &mut got_wide,
+        )
+        .unwrap();
+    let total_reads = stats.level_nodes_read + stats.leaf_blocks_read;
+    assert!(
+        stats.level_nodes_read > 0 && total_reads <= 12,
+        "expected sublinear level-tree reads (<= 12) for 50-block range, got {stats:?}"
+    );
+
+    // Exhaustive bound-combination exactness vs ground truth (including NULL exclusion & empty).
+    let test_ranges: Vec<(Bound<Value>, Bound<Value>)> = vec![
+        (
+            Bound::Included(Value::Int64(10)),
+            Bound::Included(Value::Int64(59)),
+        ),
+        (
+            Bound::Excluded(Value::Int64(10)),
+            Bound::Excluded(Value::Int64(59)),
+        ),
+        (Bound::Unbounded, Bound::Included(Value::Int64(5))),
+        (Bound::Unbounded, Bound::Excluded(Value::Int64(0))),
+        (Bound::Included(Value::Int64(60)), Bound::Unbounded),
+        (Bound::Unbounded, Bound::Unbounded),
+        (
+            Bound::Included(Value::Int64(31)),
+            Bound::Included(Value::Int64(31)),
+        ),
+        (
+            Bound::Included(Value::Int64(40)),
+            Bound::Included(Value::Int64(20)),
+        ),
+        (
+            Bound::Excluded(Value::Int64(20)),
+            Bound::Included(Value::Int64(20)),
+        ),
+        (
+            Bound::Included(Value::Int64(100)),
+            Bound::Included(Value::Int64(200)),
+        ),
+    ];
+    for (lo, hi) in &test_ranges {
+        let mut actual = Candidates::new();
+        reader
+            .range_union(0, Polarity::Add, lo.as_ref(), hi.as_ref(), &mut actual)
+            .unwrap();
+        let mut expected = Candidates::new();
+        for (v, bm) in &truth {
+            if *v == Value::Null {
+                continue;
+            }
+            let lo_ok = match lo {
+                Bound::Unbounded => true,
+                Bound::Included(x) => v >= x,
+                Bound::Excluded(x) => v > x,
+            };
+            let hi_ok = match hi {
+                Bound::Unbounded => true,
+                Bound::Included(x) => v <= x,
+                Bound::Excluded(x) => v < x,
+            };
+            if lo_ok && hi_ok {
+                expected.or_assign(bm);
+            }
+        }
+        assert_eq!(
+            actual, expected,
+            "range_union mismatch for ({lo:?}, {hi:?})"
+        );
+        let card_ub =
+            reader.range_cardinality_upper_bound(0, Polarity::Add, lo.as_ref(), hi.as_ref());
+        assert!(
+            card_ub >= expected.len(),
+            "range_cardinality_upper_bound {card_ub} < exact {} for ({lo:?}, {hi:?})",
+            expected.len()
+        );
+        if expected.is_empty() && matches!(lo, Bound::Included(Value::Int64(100))) {
+            assert_eq!(card_ub, 0);
+        }
+    }
+
+    // Signed delta + active overlay moving rows into, out of, and within [10..=59].
+    let mut delta = BitmapDelta::empty(1);
+    let r_out = ((15u64 + 1) << 16) + 1; // currently in key 15 (inside range) -> move to 2 (outside)
+    let r_in = ((3u64 + 1) << 16) + 1; // currently in key 3 (outside) -> move to 25 (inside)
+    let r_stay = ((20u64 + 1) << 16) + 1; // currently in key 20 (inside) -> move to 45 (still inside)
+    delta.apply_batch(
+        Timestamp::new(11),
+        &[
+            BitmapRowChange {
+                row_seq: r_out,
+                old_codes: Some(vec![Value::Int64(15)]),
+                new_codes: Some(vec![Value::Int64(2)]),
+            },
+            BitmapRowChange {
+                row_seq: r_in,
+                old_codes: Some(vec![Value::Int64(3)]),
+                new_codes: Some(vec![Value::Int64(25)]),
+            },
+            BitmapRowChange {
+                row_seq: r_stay,
+                old_codes: Some(vec![Value::Int64(20)]),
+                new_codes: Some(vec![Value::Int64(45)]),
+            },
+        ],
+    );
+    let snap = BitmapSnapshot {
+        index: def.id,
+        table: def.table,
+        positions: positions.clone(),
+        base: Some(Arc::clone(&reader)),
+        deltas: Vec::new(),
+        frozen: Vec::new(),
+        active: delta,
+        lower: Timestamp::ZERO,
+        upper: Timestamp::new(11),
+    };
+    let at_upper = snap
+        .range_candidates(
+            0,
+            Bound::Included(&Value::Int64(10)),
+            Bound::Included(&Value::Int64(59)),
+            Timestamp::new(11),
+        )
+        .unwrap();
+    assert!(
+        !at_upper.contains(r_out),
+        "row moved out of range must be excluded"
+    );
+    assert!(
+        at_upper.contains(r_in),
+        "row moved into range must be included"
+    );
+    assert!(
+        at_upper.contains(r_stay),
+        "row moved within range must remain included"
+    );
+    assert!(!at_upper.contains(1), "NULL row must remain excluded");
+    // Historical snapshot before ts=11 must still conservatively contain r_out (via dirty_after).
+    let at_old = snap
+        .range_candidates(
+            0,
+            Bound::Included(&Value::Int64(10)),
+            Bound::Included(&Value::Int64(59)),
+            Timestamp::new(10),
+        )
+        .unwrap();
+    assert!(
+        at_old.contains(r_out),
+        "historical snapshot must conservatively retain dirty r_out"
+    );
+
+    // Cache eviction & CRC-32C corruption detection on a level-tree node block.
+    let first_node = levels[0][0].clone();
+    reader.evict_from_cache();
+    let name = file_name(fid, FileKind::IndexSegment);
+    let mut raw = vfs
+        .open_read(&name)
+        .unwrap()
+        .read_at(0, seg_ref.file.len as usize)
+        .unwrap();
+    raw[first_node.offset as usize] ^= 0xFF;
+    let bad_fid = FileId(101);
+    let bad_name = file_name(bad_fid, FileKind::IndexSegment);
+    let mut bad_f = vfs.create(&bad_name).unwrap();
+    bad_f.append(&raw).unwrap();
+    bad_f.sync().unwrap();
+    let mut bad_ref = seg_ref;
+    bad_ref.file.id = bad_fid;
+    let bad_reader =
+        BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::new(NoopSegmentCache)).unwrap();
+    let err = bad_reader.read_level_node(&first_node).unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted { .. }),
+        "expected CheckpointCorrupted on flipped level-node byte, got {err:?}"
+    );
+    let err_verify = bad_reader.verify_all_blocks().unwrap_err();
+    assert!(matches!(
+        err_verify,
+        rizzdb_core::Error::CheckpointCorrupted { .. }
+    ));
 }

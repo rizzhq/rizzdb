@@ -1528,11 +1528,7 @@ pub(crate) fn choose_with_base(
     Ok((best.1, best.2))
 }
 
-/// Maximum distinct values in an unbanded bitmap position to expand a range predicate into a
-/// `FacetSelect` value list.
-const DISCRETE_BITMAP_RANGE_MAX_VALUES: usize = 256;
-
-/// The bitmap scan of every equality, `IN` set, and discrete range on a column a bitmap index
+/// The bitmap scan of every equality, `IN` set, and range on a column a bitmap index
 /// holds unbanded (their intersection) and its cost on the full scan's scale; `Err(Nothing)` when
 /// one of them matches nothing, `None` when there is none or no index of them covers the snapshot.
 fn bitmap_conds(
@@ -1608,8 +1604,8 @@ fn bitmap_conds(
         }
     }
 
-    // Coalesce range predicates (`>`, `>=`, `<`, `<=`) per unbanded bitmap slot and expand
-    // low-cardinality domains (<= 256 distinct values) into exact `FacetSelect` value lists.
+    // Coalesce range predicates (`>`, `>=`, `<`, `<=`) per unbanded bitmap slot into a
+    // `FacetSelect::range` answered in O(log N) via hierarchical level-trees (`ADR-0083`).
     let mut range_slots: Vec<usize> = Vec::new();
     for (slot, op, _) in &facts.cmps {
         if matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
@@ -1625,6 +1621,9 @@ fn bitmap_conds(
         };
         let col = t.slots[slot];
         let dt = def.columns[col.index()].data_type;
+        if !dt.is_orderable() {
+            continue;
+        }
         let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
         let mut range_conjuncts = 0usize;
         for (s, op, e) in &facts.cmps {
@@ -1658,51 +1657,33 @@ fn bitmap_conds(
         if range_conjuncts == 0 {
             continue;
         }
-        let req = FacetRequest {
-            table: def.id,
-            rows: None,
-            rows_not: None,
-            filters: Vec::new(),
-            selections: Vec::new(),
-            counts: vec![FacetIndexColumn {
-                index,
-                position: pos,
-            }],
+        let empty = match (&lower, &upper) {
+            (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
+            (Bound::Included(lo) | Bound::Excluded(lo), Bound::Excluded(hi))
+            | (Bound::Excluded(lo), Bound::Included(hi)) => lo >= hi,
+            _ => false,
         };
-        let Some(fc) = storage.facet_counts(&req)? else {
-            continue;
-        };
-        let Some(col_counts) = fc.columns.into_iter().next() else {
-            continue;
-        };
-        if col_counts.len() > DISCRETE_BITMAP_RANGE_MAX_VALUES {
-            continue;
-        }
-        let range = ValueRange {
-            column: col,
-            lower,
-            upper,
-        };
-        let mut values = Vec::new();
-        let mut matched = 0u64;
-        for (v, n) in col_counts {
-            if n > 0 && v != Value::Null && range.matches(&v) {
-                values.push(v);
-                matched = matched.saturating_add(n as u64);
-            }
-        }
-        if values.is_empty() {
+        if empty {
             return Ok(Some(Err(Read::Nothing)));
         }
-        let total_rows = fc.matched as u64;
+        let cond = FacetSelect::range(index, pos, lower, upper);
+        let Some(e) = storage.bitmap_estimate(&BitmapScan {
+            table: def.id,
+            conds: vec![cond.clone()],
+        }) else {
+            continue;
+        };
+        if e.candidates == 0 {
+            return Ok(Some(Err(Read::Nothing)));
+        }
         estimate = Some(match estimate {
-            None => (matched, total_rows),
-            Some((c, r)) => (c.min(matched), r.min(total_rows)),
+            None => (e.candidates, e.rows),
+            Some((c, r)) => (c.min(e.candidates), r.min(e.rows)),
         });
-        conds.push(FacetSelect::new(index, pos, values));
+        conds.push(cond);
         slots.push(slot);
         cond_answered.push(range_conjuncts);
-        cond_candidates.push(matched);
+        cond_candidates.push(e.candidates);
     }
 
     let Some((candidates, rows)) = estimate else {
@@ -3180,13 +3161,21 @@ pub(crate) fn banded_bitmap_rows(
 
     let mut out: Option<Candidates> = None;
     if !plan.interior_bands.is_empty() {
-        let scan = BitmapScan {
-            table: t.def.id,
-            conds: vec![FacetSelect::new(
+        let cond = if plan.interior_bands.len() >= 2 {
+            let first = plan.interior_bands.first().expect("non-empty").clone();
+            let last = plan.interior_bands.last().expect("non-empty").clone();
+            FacetSelect::range(
                 plan.index_id,
                 plan.pos,
-                plan.interior_bands,
-            )],
+                Bound::Included(first),
+                Bound::Included(last),
+            )
+        } else {
+            FacetSelect::new(plan.index_id, plan.pos, plan.interior_bands)
+        };
+        let scan = BitmapScan {
+            table: t.def.id,
+            conds: vec![cond],
         };
         let Some(mut rows) = storage.bitmap_rows(&scan)? else {
             return Ok(None);

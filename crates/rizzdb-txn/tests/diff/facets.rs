@@ -146,10 +146,12 @@ struct Req {
 
 impl Req {
     fn to_request(&self, t: TableId, indexes: &[IndexId; 4]) -> FacetRequest {
-        let select = |(c, vs): &(usize, Vec<i64>)| FacetSelect {
-            index: indexes[c - 1],
-            position: 0,
-            values: vs.iter().map(|v| value(*c, *v)).collect(),
+        let select = |(c, vs): &(usize, Vec<i64>)| {
+            FacetSelect::new(
+                indexes[c - 1],
+                0,
+                vs.iter().map(|v| value(*c, *v)).collect(),
+            )
         };
         FacetRequest {
             rows: None,
@@ -656,10 +658,12 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                     table: t,
                     conds: conds
                         .iter()
-                        .map(|(c, vs)| FacetSelect {
-                            index: indexes[c - 1],
-                            position: 0,
-                            values: vs.iter().map(|v| value(*c, *v)).collect(),
+                        .map(|(c, vs)| {
+                            FacetSelect::new(
+                                indexes[c - 1],
+                                0,
+                                vs.iter().map(|v| value(*c, *v)).collect(),
+                            )
                         })
                         .collect(),
                 };
@@ -812,11 +816,7 @@ fn estimates_are_none_for_an_uncovered_index() {
     }
     let scan = rizzdb_txn::BitmapScan {
         table: t,
-        conds: vec![FacetSelect {
-            index: indexes[0],
-            position: 0,
-            values: vec![Value::Int64(1)],
-        }],
+        conds: vec![FacetSelect::new(indexes[0], 0, vec![Value::Int64(1)])],
     };
     let request = FacetRequest {
         rows: None,
@@ -1121,19 +1121,11 @@ fn an_index_on_a_column_added_later_reads_the_default() {
             table: t,
             filters: filters
                 .iter()
-                .map(|(c, vs)| FacetSelect {
-                    index: index_of(*c),
-                    position: 0,
-                    values: vs.clone(),
-                })
+                .map(|(c, vs)| FacetSelect::new(index_of(*c), 0, vs.clone()))
                 .collect(),
             selections: selections
                 .iter()
-                .map(|(c, vs)| FacetSelect {
-                    index: index_of(*c),
-                    position: 0,
-                    values: vs.clone(),
-                })
+                .map(|(c, vs)| FacetSelect::new(index_of(*c), 0, vs.clone()))
                 .collect(),
             counts: counts.iter().map(|c| index_of(*c).into()).collect(),
         };
@@ -1252,11 +1244,7 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
     };
     let scan = rizzdb_txn::BitmapScan {
         table: t,
-        conds: vec![FacetSelect {
-            index: indexes[0],
-            position: 0,
-            values: vec![value(1, 0)],
-        }],
+        conds: vec![FacetSelect::new(indexes[0], 0, vec![value(1, 0)])],
     };
     let counts = FacetRequest {
         rows: None,
@@ -1334,11 +1322,7 @@ fn candidates_without_a_condition_column_panic_in_debug_builds() {
         rows: None,
         rows_not: None,
         table: t,
-        filters: vec![FacetSelect {
-            index: indexes[0],
-            position: 0,
-            values: vec![value(1, 0)],
-        }],
+        filters: vec![FacetSelect::new(indexes[0], 0, vec![value(1, 0)])],
         selections: vec![],
         counts: vec![indexes[1].into()],
     };
