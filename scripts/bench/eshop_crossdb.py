@@ -213,9 +213,7 @@ class EngineClient:
 
 def create_schema(db: EngineClient) -> None:
     col_suffix = " WITH (storage = 'column')" if db.dialect == "rizzdb" else ""
-    int_t = (
-        "INT" if db.dialect == "rizzdb" else ("BIGINT" if db.dialect == "postgres" else "INTEGER")
-    )
+    int_t = "BIGINT" if db.dialect in ("rizzdb", "postgres") else "INTEGER"
     bool_t = "BOOL" if db.dialect in ("rizzdb", "postgres") else "INTEGER"
     ddls = [
         f"CREATE TABLE categories (id {int_t} PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL)",
