@@ -23,19 +23,17 @@ Usage:
       Set an active or in-review milestone `done` with `closed: YYYY-MM-DD` (requires 0 open issues
       and `## Outcome`).
   scripts/records.py issue start IS-XXXX
-  scripts/records.py issue close IS-XXXX [--no-adr REASON] [--no-refs REASON]
+  scripts/records.py issue close IS-XXXX [--no-adr REASON]
       Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`); refuses to close
       when changes touch structural/architectural paths with no linked `ADR-NNNN` unless
-      `--no-adr REASON` is supplied, refuses to close engine `src/` changes without a verified
-      `refs/<repo>/<path>` citation (or `--no-refs REASON`), and prints closeout reminders.
+      `--no-adr REASON` is supplied, and prints closeout reminders.
   scripts/records.py suggest CONTEXT TEXT
   scripts/records.py review list [--status open|triaged] [--reviewer NAME]
       List independent reviews in docs/records/reviews/ with optional status/reviewer filters.
   scripts/records.py check
       Validate every record, cross-reference, template placeholder (open issues and ADRs),
-      unpushed commit status, local `refs/` citations on in-progress issues, suggestion-box entry,
-      and review front-matter consistency; print open suggestion count and any non-blocking
-      milestone-drift or open-review notes.
+      unpushed commit status, suggestion-box entry, and review front-matter consistency; print
+      open suggestion count and any non-blocking milestone-drift or open-review notes.
 """
 
 from __future__ import annotations
@@ -223,7 +221,7 @@ def check(records: list[Record]) -> list[str]:
         if k is ISSUE and r.status != "done" and r.priority not in PRIORITIES:
             errs.append(f"priority {r.priority!r} is not one of {', '.join(PRIORITIES)}")
         if k is MILESTONE and r.status in ("active", "in-review"):
-            for section in ("## Exit criteria", "## Protocol"):
+            for section in ("## Exit criteria", "## Protocol", "## References"):
                 if f"\n{section}\n" not in r.body:
                     errs.append(f"an {r.status} milestone has no '{section}' section")
         if k is ADR:
@@ -432,13 +430,9 @@ def close(
     *,
     paths: list[str] | None = None,
     no_adr: str | None = None,
-    no_refs: str | None = None,
-    refs_root: Path | None = None,
 ) -> Path:
-    """Sets an open issue `done` with `closed: YYYY-MM-DD`; requires an `## Outcome` section,
-    an explicit `no_adr` reason when `paths` touch structural files without a linked `ADR-NNNN`,
-    and a verified `refs/<repo>/<path>` citation (or explicit `no_refs` reason) when `paths`
-    touch engine `src/` code."""
+    """Sets an open issue `done` with `closed: YYYY-MM-DD`; requires an `## Outcome` section and
+    an explicit `no_adr` reason when `paths` touch structural files without a linked `ADR-NNNN`."""
     r = next((x for x in records if x.kind is ISSUE and x.id == rid), None)
     if r is None:
         raise ValueError(f"{rid} does not exist")
@@ -448,8 +442,6 @@ def close(
         raise ValueError(f"{rid} has no '## Outcome' section")
     if no_adr is not None and not no_adr.strip():
         raise ValueError("--no-adr requires a non-empty reason")
-    if no_refs is not None and not no_refs.strip():
-        raise ValueError("--no-refs requires a non-empty reason")
     if not r.refs("adrs"):
         touched = [p for p in (paths or []) if _is_structural_path(p)]
         if touched and no_adr is None:
@@ -459,24 +451,6 @@ def close(
                 f"link an ADR (`scripts/records.py adr new TITLE --issue {rid}` or "
                 f'`adr amend ADR-NNNN --issue {rid}`) or pass `--no-adr "reason"`'
             )
-    citations = _record_ref_citations(r, records)
-    effective_refs_root = refs_root if refs_root is not None else ROOT / "refs"
-    missing_refs = _missing_local_refs(citations, effective_refs_root)
-    if missing_refs:
-        sample = ", ".join(missing_refs[:4]) + ("…" if len(missing_refs) > 4 else "")
-        raise ValueError(
-            f"{rid} cites missing local reference path(s) ({sample}): "
-            "verify every `refs/<repo>/<path>` citation against `refs/`"
-        )
-    engine_touched = [p for p in (paths or []) if _is_engine_src_path(p)]
-    if engine_touched and not citations and no_refs is None:
-        sample = ", ".join(engine_touched[:4]) + ("…" if len(engine_touched) > 4 else "")
-        raise ValueError(
-            f"{rid} changes engine code ({sample}) with no `refs/<repo>/<path>` citation in "
-            "the issue or linked ADRs: study 2-3 engines in `refs/` "
-            "(see `docs/project/references.md`) and cite verified paths under `## References`, "
-            'or pass `--no-refs "reason"` for trivial/mechanical fixes'
-        )
     date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
     text = r.path.read_text(encoding="utf-8")
     text = text.replace(f"\nstatus: {r.status}\n", "\nstatus: done\n", 1)
@@ -561,93 +535,6 @@ def _is_structural_path(path: str) -> bool:
         elif path == hint or path.endswith(hint):
             return True
     return False
-
-
-ENGINE_SRC_PREFIXES = (
-    "crates/rizzdb-core/src/",
-    "crates/rizzdb-log/src/",
-    "crates/rizzdb-lsm/src/",
-    "crates/rizzdb-store/src/",
-    "crates/rizzdb-index/src/",
-    "crates/rizzdb-txn/src/",
-    "crates/rizzdb-sql/src/",
-    "crates/rizzdb-exec/src/",
-    "crates/rizzdb-query/src/",
-    "crates/rizzdb-server/src/",
-)
-REF_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])refs/([a-z0-9][a-z0-9_-]*)/([A-Za-z0-9_./-]+)")
-
-
-def _is_engine_src_path(path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in ENGINE_SRC_PREFIXES)
-
-
-def extract_ref_citations(text: str) -> list[tuple[str, str]]:
-    """Return unique `(repo, subpath)` pairs cited as `refs/<repo>/<subpath>` outside code fences."""
-    seen: set[tuple[str, str]] = set()
-    out: list[tuple[str, str]] = []
-    in_fence = False
-    for line in text.splitlines():
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        for m in REF_PATH_RE.finditer(line):
-            repo = m.group(1)
-            sub = m.group(2).rstrip(".")
-            if not sub or sub == "/":
-                continue
-            pair = (repo, sub)
-            if pair not in seen:
-                seen.add(pair)
-                out.append(pair)
-    return out
-
-
-def _record_ref_citations(issue_rec: Record, records: list[Record]) -> list[tuple[str, str]]:
-    """Return `refs/<repo>/<subpath>` citations from `issue_rec` and any linked ADRs."""
-    by_id = {r.id: r for r in records if r.kind is ADR}
-    seen: set[tuple[str, str]] = set()
-    out: list[tuple[str, str]] = []
-    sources = [issue_rec.body] + [by_id[aid].body for aid in issue_rec.refs("adrs") if aid in by_id]
-    for body in sources:
-        for pair in extract_ref_citations(body):
-            if pair not in seen:
-                seen.add(pair)
-                out.append(pair)
-    return out
-
-
-def _missing_local_refs(citations: list[tuple[str, str]], refs_root: Path) -> list[str]:
-    """Verify cited paths for any repo currently cloned under `refs_root`. Repos not cloned
-    locally (for example, in CI checkouts without `refs/`) are skipped."""
-    missing: list[str] = []
-    for repo, sub in citations:
-        repo_dir = refs_root / repo
-        if not repo_dir.is_dir():
-            continue
-        if not (repo_dir / sub).exists():
-            missing.append(f"refs/{repo}/{sub}")
-    return missing
-
-
-def check_ref_citations(records: list[Record], refs_root: Path | None = None) -> list[str]:
-    """Validate `refs/<repo>/<path>` citations in `in-progress` issues and their linked ADRs
-    against locally cloned repositories under `refs/`."""
-    effective_refs_root = refs_root if refs_root is not None else ROOT / "refs"
-    if not effective_refs_root.is_dir():
-        return []
-    errors: list[str] = []
-    for r in records:
-        if r.kind is not ISSUE or r.status != "in-progress":
-            continue
-        citations = _record_ref_citations(r, records)
-        for missing in _missing_local_refs(citations, effective_refs_root):
-            errors.append(
-                f"issues/{r.path.name}: cited reference path {missing} does not exist locally"
-            )
-    return errors
 
 
 def _open_suggestion_lines(text: str) -> tuple[bool, list[str]]:
@@ -967,9 +854,8 @@ def close_reminders(
     records: list[Record] | None = None,
     *,
     no_adr: str | None = None,
-    no_refs: str | None = None,
 ) -> list[str]:
-    """Closeout reminders for ADR coverage, reference check, suggestion box, and milestone hygiene."""
+    """Closeout reminders for ADR coverage, suggestion box, and milestone hygiene."""
     notes: list[str] = []
     if not record.refs("adrs"):
         if no_adr is not None:
@@ -988,8 +874,6 @@ def close_reminders(
                     f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
                     f"contract, or stack decision, add or amend an ADR"
                 )
-    if no_refs is not None:
-        notes.append(f"Reference check acknowledged (--no-refs): {' '.join(no_refs.split())}")
     compat = sorted(COMPAT_ADRS & set(record.refs("adrs")))
     if compat:
         notes.append(
@@ -1192,6 +1076,10 @@ def new(
             "What is wrong or missing now, with the figure or case that shows it, and what",
             "will be true when the issue closes.",
             "",
+            "## References",
+            "",
+            "- Relevant `refs/<repo>/<path>` pointers studied (or `n/a`).",
+            "",
         ]
     elif kind is MILESTONE:
         lines += [
@@ -1203,8 +1091,15 @@ def new(
             "",
             "## Goal",
             "",
-            "Why this milestone, and what will be true at its end. Exit criteria",
-            "and a protocol are set with the user before it becomes active.",
+            "Why this milestone, and what will be true at its end. Exit criteria,",
+            "protocol, and reference-engine study (`## References`) are completed",
+            "with the user before activation.",
+            "",
+            "## References",
+            "",
+            "- At activation, study 2–3 engines in `refs/` (`docs/project/references.md`)",
+            "  and note the algorithms, invariants, and trade-offs shaping this milestone's",
+            "  design (or `n/a` for purely process/ops milestones).",
             "",
         ]
     else:
@@ -1274,7 +1169,6 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ["check"]:
             records = load_all()
             errors = check(records) + check_open_goals(records) + check_adr_placeholders(records)
-            errors += check_ref_citations(records)
             errors += check_commits(records, unpushed_commits())
             errors += check_reviews()
             suggestions = ROOT / "docs/project/suggestions.md"
@@ -1357,25 +1251,12 @@ def main(argv: list[str]) -> int:
                 print(
                     f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr
                 )
-            if (ROOT / "refs").is_dir():
-                print(
-                    "reference-first: before designing engine changes, study 2-3 engines in refs/ "
-                    "(see docs/project/references.md) and cite verified paths under ## References",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    "reference-first: refs/ is not populated; run `./scripts/fetch-refs.py` and "
-                    "study 2-3 engines (docs/project/references.md) before designing engine changes",
-                    file=sys.stderr,
-                )
         elif cmd == "close" and kind is ISSUE:
             no_adr = option(args, "--no-adr")
-            no_refs = option(args, "--no-refs")
             if len(args) != 1:
-                raise ValueError("close takes one IS-XXXX [--no-adr REASON] [--no-refs REASON]")
+                raise ValueError("close takes one IS-XXXX [--no-adr REASON]")
             paths = working_paths()
-            path = close(records + load(ADR), args[0], paths=paths, no_adr=no_adr, no_refs=no_refs)
+            path = close(records, args[0], paths=paths, no_adr=no_adr)
             print(path.relative_to(ROOT))
             closed_rec = parse(ISSUE, path)
             suggestions = ROOT / "docs/project/suggestions.md"
@@ -1391,7 +1272,6 @@ def main(argv: list[str]) -> int:
                 paths,
                 records=all_records,
                 no_adr=no_adr,
-                no_refs=no_refs,
             ):
                 print(f"closeout: {note}", file=sys.stderr)
         elif cmd == "review" and kind is MILESTONE:
