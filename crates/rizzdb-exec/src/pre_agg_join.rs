@@ -1,21 +1,28 @@
-//! Functional-dependency pre-aggregation pushdown and late primary-key lookup (`ADR-0079`).
+//! Functional-dependency and star-schema pre-aggregation pushdown with late dimension lookup
+//! (`ADR-0079`).
 //!
-//! For an `INNER JOIN` between a `fact` input and a single-column primary-key `dim` table on
-//! `dim.pk = fact.fk`, where `GROUP BY` contains `dim.pk` (or `fact.fk`), every other `GROUP BY`
-//! expression depends only on `dim` (hence is functionally determined by `dim.pk`), and every
-//! aggregate depends only on `fact`:
+//! For an `INNER JOIN` star centered on a `fact` input joined to one or more single-column
+//! primary-key dimension tables `dim_0, ..., dim_{d-1}` on `dim_j.pk = fact.fk_j`, where every
+//! `GROUP BY` expression depends only on dimension columns (or `fact.fk_j`) and every aggregate
+//! depends only on `fact`:
 //!
-//! 1. **Stage 1 (compact pre-aggregation):** aggregate `fact` by the single key `fact.fk`,
+//! 1. **Stage 1 (compact pre-aggregation):** aggregate `fact` by `[fact.fk_0, ..., fact.fk_{d-1}]`,
 //!    preserving full aggregate semantics (including `FILTER`, `DISTINCT`, `ORDER BY`, and
-//!    spilling via `Aggregate`).
-//! 2. **Stage 2 (late PK lookup):**
-//!    - When `LIMIT` is present and both `HAVING` and `ORDER BY` depend only on `dim.pk` /
-//!      `fact.fk` and aggregate outputs, filter by `HAVING`, order the compact `(fk, aggs...)`
-//!      rows via `RunSorter` (spilling cleanly under tight memory budgets; `ADR-0080`), probe
-//!      `dim` in small batches via `Storage::pk_points`, and stop as soon as `offset + limit`
-//!      matching `dim` rows are found.
-//!    - Otherwise, stream Stage-1 batches and look up `dim` rows via `Storage::pk_points` when
-//!      cost-effective (`fact` no larger than `dim`).
+//!    spilling via `Aggregate`). When `GROUP BY` omits any dimension PK, algebraic aggregates
+//!    (`COUNT`, `SUM`, `AVG` via `(SUM, COUNT)`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`) are
+//!    partially aggregated in Stage 1 and combined in Stage 2.
+//! 2. **Small/filtered dimension pre-scan & semi-join pushdown:** when a small dimension carries a
+//!    `WHERE` filter (or fits within the small-dimension pre-scan cap), scan it once into an
+//!    in-memory PK map; short-circuit immediately if empty, and push selective surviving PK sets
+//!    (`<= 1,024`) into Stage 1 via `Aggregate::fold_keyed`.
+//! 3. **Stage 2 (dimension lookup / Top-N / algebraic re-aggregation):**
+//!    - Single-dimension PK-preserving Top-N (`LIMIT` with `HAVING`/`ORDER BY` over Stage-1
+//!      columns): select/sort compact `(fk, aggs...)` rows (spilling via `RunSorter` under tight
+//!      memory budgets; `ADR-0080`), probe `dim` via `Storage::pk_points` in small batches, and
+//!      stop as soon as `offset + limit` matches are found.
+//!    - Non-PK `GROUP BY`: probe all dimensions (in-memory pre-scan map or batched `pk_points`)
+//!      and re-aggregate colliding groups via `Stage2Agg` (`AggState` / `AvgAcc::push_partial`).
+//!    - PK-preserving streaming: probe dimensions per Stage-1 batch and stream results.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,7 +32,8 @@ use rizzdb_core::ctx::Reservation;
 use rizzdb_core::profile::{self, Phase};
 use rizzdb_core::query_memory::{columns_bytes, value_bytes};
 use rizzdb_core::{
-    Column, ColumnId, DataType, Error, Result, ResultBatch, SqlSetKey, TableDef, TableId, Value,
+    AvgAcc, Column, ColumnId, DataType, Error, Result, ResultBatch, SqlSetKey, TableDef, TableId,
+    Value,
 };
 use rizzdb_sql::{
     AggregatePlan, BindScope, BoundFrom, BoundOrderTarget, BoundSelect, ColumnBinding, JoinKind,
@@ -37,43 +45,99 @@ use crate::aggregate::{self, Aggregate};
 use crate::expr::{Env, eval_row};
 use crate::select::{OUT_BATCH_ROWS, walk};
 use crate::spill::RunSorter;
-use crate::storage::Storage;
+use crate::storage::{ScanFilters, Storage};
 
 /// Maximum `offset + limit` for unconditional Top-N late PK lookup.
 const TOPN_LATE_LOOKUP_MAX_KEEP: usize = 4_096;
-/// Maximum dimension table size for star-schema pre-aggregation pushdown (aggregating a much
-/// larger fact table by `fact.fk` before probing `dim` by PK).
+/// Maximum dimension-product cardinality for star-schema pre-aggregation pushdown.
 const STAR_SCHEMA_MAX_DIM_ROWS: u64 = 65_536;
-/// Minimum `fact_rows / dim_rows` fan-in ratio to prefer star-schema pre-aggregation when
-/// `fact` is larger than `dim`.
+/// Minimum `fact_rows / dim_product` fan-in ratio to prefer star-schema pre-aggregation when
+/// `fact` is larger than the dimension space.
 const STAR_SCHEMA_MIN_FANIN: u64 = 4;
-/// Fixed per-group overhead charged in Stage-2 re-aggregation.
+/// Dimension tables at or below this row estimate are pre-scanned once into an in-memory PK map
+/// (even without a `dim_filter`) instead of issuing `pk_points` calls per Stage-1 batch.
+const SMALL_DIM_PRESCAN_ROWS: u64 = 4_096;
+/// Maximum surviving filtered-dimension PKs pushed into Stage 1 via `Aggregate::fold_keyed`.
+const SEMI_JOIN_MAX_KEYS: usize = 1_024;
+/// Fixed per-group overhead charged in Stage-2 re-aggregation / dimension pre-scan maps.
 const REAGG_GROUP_BYTES: usize = 96;
 
-/// Planned pre-aggregation pushdown with late dimension primary-key lookup.
+/// One dimension table in a star-schema [`PreAggJoin`].
+#[derive(Clone, Debug)]
+struct DimJoin {
+    table: TableId,
+    def: Arc<TableDef>,
+    pk_col: ColumnId,
+    /// Slot index of `fact`'s foreign key column (in `fact`'s local live-column space).
+    fact_fk_local: usize,
+    /// Columns fetched from `dim`; `cols[0]` is always `pk_col`.
+    cols: Vec<ColumnId>,
+    /// Residual `WHERE` predicate over this dimension alone (slots remapped to `0..cols.len()`).
+    filter: Option<TypedExpr>,
+}
+
+/// Stage-2 algebraic re-aggregation specification for one output aggregate column.
+#[derive(Clone, Debug)]
+enum Stage2Agg {
+    /// Standard algebraic combiner reading Stage-1 aggregate offset `stage1_col` (after the `d`
+    /// foreign-key columns).
+    Combine { func: AggFunc, stage1_col: usize },
+    /// `AVG(expr)` decomposed into Stage-1 `SUM` (`sum_col`) and `COUNT` (`count_col`), combined
+    /// via [`AvgAcc::push_partial`] and finalized with `input_type`.
+    Avg {
+        sum_col: usize,
+        count_col: usize,
+        input_type: Option<DataType>,
+    },
+}
+
+/// Runtime Stage-2 accumulator state for [`Stage2Agg`].
+enum ReaggState {
+    Std(AggState),
+    Avg {
+        acc: AvgAcc,
+        input: Option<DataType>,
+    },
+}
+
+impl ReaggState {
+    fn new(spec: &Stage2Agg) -> Self {
+        match spec {
+            Stage2Agg::Combine { func, .. } => Self::Std(AggState::new(*func)),
+            Stage2Agg::Avg { input_type, .. } => Self::Avg {
+                acc: AvgAcc::default(),
+                input: *input_type,
+            },
+        }
+    }
+
+    fn finish(self) -> Result<Value> {
+        match self {
+            Self::Std(s) => s.finish(),
+            Self::Avg { acc, input } => acc.finish(input),
+        }
+    }
+}
+
+/// Planned pre-aggregation pushdown with late dimension lookup.
 #[derive(Clone, Debug)]
 pub(crate) struct PreAggJoin {
-    /// Stage 1: single-key aggregation over `fact` outputting `[fk, agg_0, ..., agg_{m-1}]`.
+    /// Stage 1: aggregation over `fact` grouped by `[fk_0, ..., fk_{d-1}]`, outputting
+    /// `[fk_0, ..., fk_{d-1}, stage1_agg_0, ...]`.
     pub(crate) fact_agg: Aggregate,
-    /// Optional base table ID of `fact`, for runtime row-estimate cost check in non-Top-N mode.
+    /// Optional base table ID of `fact`, for runtime row-estimate cost check and semi-join pushdown.
     fact_table: Option<TableId>,
-    /// Dimension base table resolved via `Storage::pk_points`.
-    dim_table: TableId,
-    dim_def: Arc<TableDef>,
-    dim_pk_col: ColumnId,
-    /// Columns fetched from `dim` via `pk_points`; `dim_cols[0]` is always `dim_pk_col`.
-    dim_cols: Vec<ColumnId>,
-    /// Residual `WHERE` predicate over `dim` alone (slots remapped to `0..dim_cols.len()`).
-    dim_filter: Option<TypedExpr>,
-    /// Group output expressions evaluated over `dim_cols` (slots remapped to `0..dim_cols.len()`).
+    /// One or more dimension tables joined to `fact` via `dim_j.pk = fact.fk_j`.
+    dims: Vec<DimJoin>,
+    /// Group output expressions evaluated over the concatenated dimension tuple
+    /// `[dim_0.cols..., dim_1.cols..., ...]`.
     dim_groups: Vec<TypedExpr>,
     /// Output column types `[groups..., aggs...]`, matching the enclosing [`Aggregate`].
     out_types: Vec<DataType>,
-    /// Optional Top-N early-stop plan when `ORDER BY` + `HAVING` depend only on Stage-1 columns.
+    /// Optional Top-N early-stop plan (single-dim, PK-preserving, constant `LIMIT`).
     top_n: Option<TopNPlan>,
-    /// Stage-2 algebraic combiners when `GROUP BY` omits `dim.pk` / `fact.fk`, so distinct
-    /// dimension PKs that map to the same `dim_groups` key are merged after probing `dim`.
-    reagg_ops: Option<Vec<AggFunc>>,
+    /// Stage-2 algebraic combiners when `GROUP BY` omits at least one `dim_j.pk` / `fact.fk_j`.
+    reagg: Option<Vec<Stage2Agg>>,
 }
 
 /// Stage-2 Top-N early-stop metadata over Stage-1 `[fk, agg_0, ..., agg_{m-1}]` columns.
@@ -87,9 +151,11 @@ struct TopNPlan {
     order_exprs: Vec<(TypedExpr, Order)>,
 }
 
+type DimMap = HashMap<SqlSetKey, Vec<Value>>;
+
 impl PreAggJoin {
-    /// Attempts to plan functional-dependency or two-stage star-schema pre-aggregation pushdown
-    /// for `s` and `ap`.
+    /// Attempts to plan functional-dependency or star-schema pre-aggregation pushdown for `s` and
+    /// `ap` (single-join or multi-dimension star joins).
     pub(crate) fn plan(
         s: &BoundSelect,
         ap: &AggregatePlan,
@@ -98,85 +164,79 @@ impl PreAggJoin {
         if !s.ctes.is_empty()
             || !s.unions.is_empty()
             || !s.outer_refs.is_empty()
-            || s.joins.len() != 1
+            || s.joins.is_empty()
             || ap.groups.is_empty()
         {
             return None;
         }
-        let join = &s.joins[0];
-        if join.kind != JoinKind::Inner {
+        if !s.joins.iter().all(|j| j.kind == JoinKind::Inner) {
             return None;
         }
-        let left_from = s.from.as_ref()?;
-        let right_from = &join.right;
-        let left_w = from_width(left_from)?;
-        let right_w = from_width(right_from)?;
-        if left_w + right_w != s.input_scope.entries.len() {
+
+        // Collect all FROM / JOIN inputs and their global slot spans.
+        let mut inputs: Vec<(&BoundFrom, usize, usize)> = Vec::with_capacity(1 + s.joins.len());
+        let first_from = s.from.as_ref()?;
+        let mut base = 0usize;
+        let first_w = from_width(first_from)?;
+        inputs.push((first_from, base, first_w));
+        base += first_w;
+        for join in &s.joins {
+            let w = from_width(&join.right)?;
+            inputs.push((&join.right, base, w));
+            base += w;
+        }
+        if base != s.input_scope.entries.len() {
             return None;
         }
 
         // Collect all ON and WHERE conjuncts (equivalent for INNER JOIN).
         let mut all_conjuncts = Vec::new();
-        if let Some(on) = &join.on {
-            split_and(on, &mut all_conjuncts);
+        for join in &s.joins {
+            if let Some(on) = &join.on {
+                split_and(on, &mut all_conjuncts);
+            }
         }
         if let Some(flt) = &s.filter {
             split_and(flt, &mut all_conjuncts);
         }
 
-        // Try `dim = right, fact = left` first (standard `fact JOIN dim`), then `dim = left, fact = right`.
-        try_plan_oriented(
-            s,
-            ap,
-            out_types,
-            left_from,
-            0,
-            left_w,
-            right_from,
-            left_w,
-            right_w,
-            &all_conjuncts,
-        )
-        .or_else(|| {
-            try_plan_oriented(
-                s,
-                ap,
-                out_types,
-                right_from,
-                left_w,
-                right_w,
-                left_from,
-                0,
-                left_w,
-                &all_conjuncts,
-            )
-        })
+        // Try each input as the star center (`fact`), preferring slot 0 (`FROM fact JOIN ...`).
+        for fact_idx in 0..inputs.len() {
+            if let Some(plan) = try_plan_star(s, ap, out_types, &inputs, fact_idx, &all_conjuncts) {
+                return Some(plan);
+            }
+        }
+        None
     }
 
     /// Whether runtime row estimates justify executing via `PreAggJoin` rather than standard
     /// hash join + hash aggregate.
     pub(crate) fn should_use(&self, storage: &dyn Storage) -> bool {
-        if let Some(tn) = &self.top_n
+        if self.dims.len() == 1
+            && let Some(tn) = &self.top_n
             && tn.keep <= TOPN_LATE_LOOKUP_MAX_KEEP
         {
             return true;
         }
-        let Some(dim_rows) = storage.table_rows_estimate(self.dim_table) else {
-            return false;
-        };
+        let mut dim_product: u64 = 1;
+        for d in &self.dims {
+            let Some(rows) = storage.table_rows_estimate(d.table) else {
+                return false;
+            };
+            if rows == 0 {
+                return false;
+            }
+            dim_product = dim_product.saturating_mul(rows);
+        }
         let fact_rows = self
             .fact_table
             .and_then(|t| storage.table_rows_estimate(t))
-            .unwrap_or(dim_rows);
-        if dim_rows == 0 {
-            return false;
-        }
-        if fact_rows <= dim_rows {
+            .unwrap_or(dim_product);
+        if self.dims.len() == 1 && fact_rows <= dim_product {
             return true;
         }
-        self.dim_filter.is_none()
-            && dim_rows <= STAR_SCHEMA_MAX_DIM_ROWS
-            && fact_rows >= dim_rows.saturating_mul(STAR_SCHEMA_MIN_FANIN)
+        dim_product <= STAR_SCHEMA_MAX_DIM_ROWS
+            && fact_rows >= dim_product.saturating_mul(STAR_SCHEMA_MIN_FANIN)
     }
 
     /// Pushes `EXPLAIN` lines for this pre-aggregation join (`ADR-0086`).
@@ -186,19 +246,21 @@ impl PreAggJoin {
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        let pk_name = &self.dim_def.columns[self.dim_pk_col.index()].name;
+        let dim_names: Vec<&str> = self.dims.iter().map(|d| d.def.name.as_str()).collect();
+        let pk_names: Vec<&str> = self
+            .dims
+            .iter()
+            .map(|d| d.def.columns[d.pk_col.index()].name.as_str())
+            .collect();
         let top = match &self.top_n {
             Some(tn) => format!(" top_n={}", tn.keep),
             None => String::new(),
         };
-        let reagg = if self.reagg_ops.is_some() {
-            " reagg"
-        } else {
-            ""
-        };
+        let reagg = if self.reagg.is_some() { " reagg" } else { "" };
         out.push(format!(
-            "PreAggJoin {} on=({pk_name}){top}{reagg}",
-            self.dim_def.name
+            "PreAggJoin {} on=({}){top}{reagg}",
+            dim_names.join(","),
+            pk_names.join(",")
         ));
         out.nest(|out| self.fact_agg.explain(env, storage, out))
     }
@@ -208,79 +270,150 @@ impl PreAggJoin {
         self.fact_agg.number_scans(next);
     }
 
-    /// Executes Stage 1 pre-aggregation and Stage 2 late PK lookup (with optional algebraic
-    /// re-aggregation when `GROUP BY` omits `dim.pk`).
+    /// Executes Stage 1 pre-aggregation and Stage 2 dimension lookup (with optional small/filtered
+    /// dimension pre-scan, semi-join PK pushdown, Top-N early stop, or algebraic re-aggregation).
     pub(crate) fn run<'a>(
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         if let Some(tn) = &self.top_n {
+            debug_assert_eq!(self.dims.len(), 1);
             return self.run_top_n(tn, env, storage);
         }
-        if let Some(combiners) = &self.reagg_ops {
-            return self.run_reagg(combiners, env, storage);
+
+        // Pre-scan filtered or small dimensions up front into in-memory PK maps. If any filtered
+        // dimension produces zero surviving rows, short-circuit without touching `fact`.
+        let mut prescan_held = Reservation::new(env.rc);
+        let mut prescanned: Vec<Option<DimMap>> = Vec::with_capacity(self.dims.len());
+        let mut best_push: Option<(usize, usize)> = None; // (dim_idx, surviving_count)
+        for (idx, dim) in self.dims.iter().enumerate() {
+            let est = storage.table_rows_estimate(dim.table);
+            let should_prescan = if dim.filter.is_some() {
+                est.is_some_and(|n| n <= STAR_SCHEMA_MAX_DIM_ROWS)
+            } else {
+                self.dims.len() > 1 || est.is_some_and(|n| n <= SMALL_DIM_PRESCAN_ROWS)
+            };
+            if should_prescan {
+                let map = prescan_dim(dim, &env, storage, &mut prescan_held)?;
+                if map.is_empty() {
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                if dim.filter.is_some()
+                    && self.fact_table.is_some()
+                    && map.len() <= SEMI_JOIN_MAX_KEYS
+                    && best_push.is_none_or(|(_, best_n)| map.len() < best_n)
+                {
+                    best_push = Some((idx, map.len()));
+                }
+                prescanned.push(Some(map));
+            } else {
+                prescanned.push(None);
+            }
         }
-        let iter = self.fact_agg.fold(env, storage)?;
+
+        // Push the most selective filtered dimension's surviving PKs into Stage 1 via `fold_keyed`
+        // so `fact` can exploit indexes on `fact.fk`.
+        let push_keys: Option<(usize, Vec<Value>)> = best_push.map(|(dim_idx, _)| {
+            let map = prescanned[dim_idx]
+                .as_ref()
+                .expect("best_push refers to a prescanned dimension");
+            let vals: Vec<Value> = map.values().map(|row| row[0].clone()).collect();
+            (self.dims[dim_idx].fact_fk_local, vals)
+        });
+
+        if let Some(specs) = &self.reagg {
+            return self.run_reagg(specs, &prescanned, prescan_held, push_keys, env, storage);
+        }
+        let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
         Ok(Box::new(StreamingDimLookup {
             plan: self,
+            prescanned,
+            _prescan_held: prescan_held,
             env,
             storage,
             inner: iter,
         }))
     }
 
-    /// Stage-2 dimension PK lookup followed by algebraic re-aggregation for queries whose
-    /// `GROUP BY` depends on non-PK `dim` columns (e.g. `GROUP BY c.name`).
+    /// Stage-2 dimension lookup followed by algebraic re-aggregation (including `AVG` from
+    /// Stage-1 `(SUM, COUNT)`) when `GROUP BY` omits at least one dimension PK.
     fn run_reagg<'a>(
         &'a self,
-        combiners: &[AggFunc],
+        specs: &[Stage2Agg],
+        prescanned: &[Option<DimMap>],
+        prescan_held: Reservation<'a>,
+        push_keys: Option<(usize, Vec<Value>)>,
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
+        let dcount = self.dims.len();
         let gcount = self.dim_groups.len();
         let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
-        let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+        let mut groups: Vec<(Vec<Value>, Vec<ReaggState>)> = Vec::new();
 
-        for batch in self.fact_agg.fold(env, storage)? {
+        for batch in self.fact_agg.fold_keyed(env, storage, push_keys)? {
             env.rc.check_cancel()?;
             let batch = batch?;
-            let Some(probed) = self.probe_dim_batch(&batch, &env, storage)? else {
+            let rows = extract_non_null_fk_rows(&batch, dcount);
+            if rows.is_empty() {
                 continue;
-            };
+            }
+            let stage1_cols = batch.columns().len();
+            let matched = self.match_dim_rows(&rows, prescanned, &env, storage)?;
+            if matched.is_empty() {
+                continue;
+            }
             let _t = profile::timer(Phase::Aggregate);
-            let cols = probed.columns();
-            for r in 0..probed.len() {
-                let key: Vec<Value> = cols[..gcount].iter().map(|c| c.get(r)).collect();
-                if key.iter().any(|v| matches!(v, Value::Json(_))) {
+            for (gvals, row_idx) in matched {
+                if gvals.iter().any(|v| matches!(v, Value::Json(_))) {
                     return Err(Error::InvalidQuery {
                         message: "GROUP BY on Json".into(),
                     });
                 }
-                let set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
+                let set: Vec<SqlSetKey> = gvals.iter().cloned().map(SqlSetKey).collect();
                 let gid = match index.get(&set) {
                     Some(&g) => g,
                     None => {
                         if metered {
-                            let kb: usize = key.iter().map(value_bytes).sum();
-                            let bytes = REAGG_GROUP_BYTES + kb * 2 + combiners.len() * 64;
+                            let kb: usize = gvals.iter().map(value_bytes).sum();
+                            let bytes = REAGG_GROUP_BYTES + kb * 2 + specs.len() * 64;
                             held.grow(bytes)?;
                         }
-                        let states: Vec<AggState> =
-                            combiners.iter().copied().map(AggState::new).collect();
+                        let states: Vec<ReaggState> = specs.iter().map(ReaggState::new).collect();
                         let g = groups.len();
                         index.insert(set, g);
-                        groups.push((key, states));
+                        groups.push((gvals, states));
                         g
                     }
                 };
-                for (state, col) in groups[gid].1.iter_mut().zip(&cols[gcount..]) {
-                    state.push(col.get(r), &mut held)?;
+                let row = &rows[row_idx];
+                debug_assert_eq!(row.len(), stage1_cols);
+                for (state, spec) in groups[gid].1.iter_mut().zip(specs) {
+                    match (state, spec) {
+                        (ReaggState::Std(st), Stage2Agg::Combine { stage1_col, .. }) => {
+                            st.push(row[dcount + *stage1_col].clone(), &mut held)?;
+                        }
+                        (
+                            ReaggState::Avg { acc, input },
+                            Stage2Agg::Avg {
+                                sum_col, count_col, ..
+                            },
+                        ) => {
+                            let cnt = match row[dcount + *count_col] {
+                                Value::Int64(n) if n > 0 => n.cast_unsigned(),
+                                _ => 0,
+                            };
+                            acc.push_partial(&row[dcount + *sum_col], cnt, *input)?;
+                        }
+                        _ => unreachable!("ReaggState matches Stage2Agg variant"),
+                    }
                 }
             }
         }
+        drop(prescan_held);
 
         if groups.is_empty() {
             return Ok(Box::new(std::iter::empty()));
@@ -317,12 +450,9 @@ impl PreAggJoin {
         Ok(Box::new(out_batches.into_iter().map(Ok)))
     }
 
-    /// Stage 2 with Top-N early stop: order compact Stage-1 rows by `ORDER BY`, probe `dim` via
-    /// `pk_points` in small batches, and stop once `tn.keep` matching `dim` rows are collected.
-    ///
-    /// When Stage-1 batches fit in memory without exhausting the statement memory budget, uses
-    /// columnar partial selection (`select_nth_unstable_by` + `cmp_slots_order`) so only the
-    /// probed Top-N chunk is materialized; under tight memory budgets, spills via `RunSorter`.
+    /// Stage 2 with Top-N early stop (single-dimension, PK-preserving): order compact Stage-1 rows
+    /// by `ORDER BY`, probe `dim` via `pk_points` in small batches, and stop once `tn.keep`
+    /// matching `dim` rows are collected.
     fn run_top_n<'a>(
         &'a self,
         tn: &TopNPlan,
@@ -445,6 +575,7 @@ impl PreAggJoin {
             }
         }
 
+        let no_prescan: [Option<DimMap>; 1] = [None];
         if let Some(s) = sorter {
             let mut sorted = s.finish()?;
             let mut out_batches: Vec<ResultBatch> = Vec::new();
@@ -469,9 +600,14 @@ impl PreAggJoin {
                     break;
                 }
                 let need = tn.keep - emitted;
-                if let Some(rb) =
-                    self.probe_dim_rows(&chunk, stage1_cols, Some(need), &env, storage)?
-                {
+                if let Some(rb) = self.probe_dim_rows(
+                    &chunk,
+                    stage1_cols,
+                    &no_prescan,
+                    Some(need),
+                    &env,
+                    storage,
+                )? {
                     emitted += rb.len();
                     out_batches.push(rb);
                 }
@@ -523,9 +659,14 @@ impl PreAggJoin {
                     chunk.push(cols[..stage1_cols].iter().map(|c| c.get(r)).collect());
                 }
                 let need = tn.keep - emitted;
-                if let Some(rb) =
-                    self.probe_dim_rows(&chunk, stage1_cols, Some(need), &env, storage)?
-                {
+                if let Some(rb) = self.probe_dim_rows(
+                    &chunk,
+                    stage1_cols,
+                    &no_prescan,
+                    Some(need),
+                    &env,
+                    storage,
+                )? {
                     emitted += rb.len();
                     out_batches.push(rb);
                 }
@@ -582,9 +723,14 @@ impl PreAggJoin {
                     );
                 }
                 let need = tn.keep - emitted;
-                if let Some(rb) =
-                    self.probe_dim_rows(&chunk, stage1_cols, Some(need), &env, storage)?
-                {
+                if let Some(rb) = self.probe_dim_rows(
+                    &chunk,
+                    stage1_cols,
+                    &no_prescan,
+                    Some(need),
+                    &env,
+                    storage,
+                )? {
                     emitted += rb.len();
                     out_batches.push(rb);
                 }
@@ -596,113 +742,198 @@ impl PreAggJoin {
         Ok(Box::new(out_batches.into_iter().map(Ok)))
     }
 
-    /// Probes `dim_table` for the primary keys in `rows` (where `row[0]` is `fk` and
-    /// `row[1..stage1_cols]` are the aggregates), evaluates `dim_filter` and `dim_groups`, and
-    /// builds a `ResultBatch` of `[groups..., aggs...]`, stopping after `max_emit` rows if set.
+    /// Probes every dimension for `rows` (using pre-scanned in-memory maps when present, or
+    /// batched `Storage::pk_points` otherwise) and returns `(evaluated_group_values, row_index)`
+    /// for every row matching all dimensions.
+    fn match_dim_rows(
+        &self,
+        rows: &[Vec<Value>],
+        prescanned: &[Option<DimMap>],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Vec<(Vec<Value>, usize)>> {
+        let dcount = self.dims.len();
+        let mut local_maps: Vec<Option<DimMap>> = Vec::with_capacity(dcount);
+        for (j, dim) in self.dims.iter().enumerate() {
+            if prescanned[j].is_some() {
+                local_maps.push(None);
+                continue;
+            }
+            let fks: Vec<Value> = rows.iter().map(|r| r[j].clone()).collect();
+            let dim_batch = storage.pk_points(dim.table, &fks, &dim.cols)?;
+            if dim_batch.row_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let dim_len = dim_batch.row_ids.len();
+            let mut map: DimMap = HashMap::with_capacity(dim_len);
+            for r in 0..dim_len {
+                let mut dim_row = Vec::with_capacity(dim.cols.len());
+                for c in &dim_batch.columns {
+                    dim_row.push(c.get(r));
+                }
+                if let Some(flt) = &dim.filter {
+                    let v = eval_row(flt, &dim_row, &[], env)?;
+                    if !matches!(v, Value::Bool(true)) {
+                        continue;
+                    }
+                }
+                map.insert(SqlSetKey(dim_row[0].clone()), dim_row);
+            }
+            if map.is_empty() {
+                return Ok(Vec::new());
+            }
+            local_maps.push(Some(map));
+        }
+
+        let total_dim_cols: usize = self.dims.iter().map(|d| d.cols.len()).sum();
+        let mut combined_dim_row: Vec<Value> = Vec::with_capacity(total_dim_cols);
+        let mut out = Vec::with_capacity(rows.len());
+        'row: for (ri, row) in rows.iter().enumerate() {
+            combined_dim_row.clear();
+            for j in 0..dcount {
+                let map = prescanned[j]
+                    .as_ref()
+                    .or(local_maps[j].as_ref())
+                    .expect("dimension map populated");
+                let Some(drow) = map.get(&SqlSetKey(row[j].clone())) else {
+                    continue 'row;
+                };
+                combined_dim_row.extend_from_slice(drow);
+            }
+            let mut gvals = Vec::with_capacity(self.dim_groups.len());
+            for g in &self.dim_groups {
+                gvals.push(eval_row(g, &combined_dim_row, &[], env)?);
+            }
+            out.push((gvals, ri));
+        }
+        Ok(out)
+    }
+
+    /// Probes dimensions for `rows` (where `row[0..dcount]` are the FKs and
+    /// `row[dcount..stage1_cols]` are the aggregates) and builds a `ResultBatch` of
+    /// `[groups..., aggs...]`, stopping after `max_emit` rows if set.
     fn probe_dim_rows(
         &self,
         rows: &[Vec<Value>],
         stage1_cols: usize,
+        prescanned: &[Option<DimMap>],
         max_emit: Option<usize>,
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Option<ResultBatch>> {
-        let fks: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
-        let dim_batch = storage.pk_points(self.dim_table, &fks, &self.dim_cols)?;
-        if dim_batch.row_ids.is_empty() {
+        let matched = self.match_dim_rows(rows, prescanned, env, storage)?;
+        if matched.is_empty() {
             return Ok(None);
         }
-        let dim_len = dim_batch.row_ids.len();
-        let mut dim_map: HashMap<SqlSetKey, Vec<Value>> = HashMap::with_capacity(dim_len);
-        let mut dim_row: Vec<Value> = vec![Value::Null; self.dim_cols.len()];
-        for r in 0..dim_len {
-            for (c, slot) in dim_batch.columns.iter().zip(&mut dim_row) {
-                *slot = c.get(r);
-            }
-            if let Some(flt) = &self.dim_filter {
-                let v = eval_row(flt, &dim_row, &[], env)?;
-                if !matches!(v, Value::Bool(true)) {
-                    continue;
-                }
-            }
-            let mut gvals = Vec::with_capacity(self.dim_groups.len());
-            for g in &self.dim_groups {
-                gvals.push(eval_row(g, &dim_row, &[], env)?);
-            }
-            dim_map.insert(SqlSetKey(dim_row[0].clone()), gvals);
-        }
-        if dim_map.is_empty() {
-            return Ok(None);
-        }
-        let cap = max_emit.map_or(rows.len(), |m| m.min(rows.len()));
+        let dcount = self.dims.len();
+        let gcount = self.dim_groups.len();
+        let take = max_emit.map_or(matched.len(), |m| m.min(matched.len()));
         let mut out_cols: Vec<Column> = self
             .out_types
             .iter()
-            .map(|t| Column::with_capacity(*t, cap))
+            .map(|t| Column::with_capacity(*t, take))
             .collect();
-        let gcount = self.dim_groups.len();
-        let mut count = 0usize;
-        for row in rows {
-            if max_emit.is_some_and(|m| count >= m) {
-                break;
-            }
-            let Some(gvals) = dim_map.get(&SqlSetKey(row[0].clone())) else {
-                continue;
-            };
+        for (gvals, ri) in matched.into_iter().take(take) {
+            let row = &rows[ri];
             for (i, gv) in gvals.iter().enumerate() {
                 out_cols[i]
                     .try_push(gv)
                     .map_err(|message| Error::InvalidQuery { message })?;
             }
-            for (j, av) in row[1..stage1_cols].iter().enumerate() {
+            for (j, av) in row[dcount..stage1_cols].iter().enumerate() {
                 out_cols[gcount + j]
                     .try_push(av)
                     .map_err(|message| Error::InvalidQuery { message })?;
             }
-            count += 1;
         }
-        if count == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(ResultBatch::new(out_cols)))
-        }
+        Ok(Some(ResultBatch::new(out_cols)))
     }
 
-    /// Streaming Stage-2 lookup for one Stage-1 `ResultBatch` (non-Top-N path).
+    /// Streaming Stage-2 lookup for one Stage-1 `ResultBatch` (non-Top-N, PK-preserving path).
     fn probe_dim_batch(
         &self,
         batch: &ResultBatch,
+        prescanned: &[Option<DimMap>],
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Option<ResultBatch>> {
-        let len = batch.len();
-        if len == 0 {
-            return Ok(None);
-        }
-        let stage1_cols = batch.columns().len();
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(len);
-        for r in 0..len {
-            let fk = batch.columns()[0].get(r);
-            if fk == Value::Null {
-                continue;
-            }
-            let mut row = Vec::with_capacity(stage1_cols);
-            row.push(fk);
-            for c in &batch.columns()[1..] {
-                row.push(c.get(r));
-            }
-            rows.push(row);
-        }
+        let rows = extract_non_null_fk_rows(batch, self.dims.len());
         if rows.is_empty() {
             return Ok(None);
         }
-        self.probe_dim_rows(&rows, stage1_cols, None, env, storage)
+        let stage1_cols = batch.columns().len();
+        self.probe_dim_rows(&rows, stage1_cols, prescanned, None, env, storage)
     }
 }
 
-/// Streaming iterator joining Stage-1 pre-aggregated batches with `dim` via `Storage::pk_points`.
+/// Scans a small/filtered dimension table once into an in-memory `HashMap<pk, dim_row>`.
+fn prescan_dim(
+    dim: &DimJoin,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+    held: &mut Reservation<'_>,
+) -> Result<DimMap> {
+    let empty_filters = ScanFilters::default();
+    let mut map: DimMap = HashMap::new();
+    let metered = env.rc.metered();
+    for batch in storage.scan(dim.table, &dim.cols, &empty_filters)? {
+        env.rc.check_cancel()?;
+        let batch = batch?;
+        let n = batch.row_ids.len();
+        for r in 0..n {
+            let mut row = Vec::with_capacity(dim.cols.len());
+            for c in &batch.columns {
+                row.push(c.get(r));
+            }
+            if row[0] == Value::Null {
+                continue;
+            }
+            if let Some(flt) = &dim.filter {
+                let v = eval_row(flt, &row, &[], env)?;
+                if !matches!(v, Value::Bool(true)) {
+                    continue;
+                }
+            }
+            if metered {
+                let rb: usize = row.iter().map(value_bytes).sum();
+                held.grow(REAGG_GROUP_BYTES + rb + value_bytes(&row[0]))?;
+            }
+            map.insert(SqlSetKey(row[0].clone()), row);
+        }
+    }
+    Ok(map)
+}
+
+/// Extracts Stage-1 rows whose `0..dcount` foreign-key columns are all non-NULL.
+fn extract_non_null_fk_rows(batch: &ResultBatch, dcount: usize) -> Vec<Vec<Value>> {
+    let len = batch.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let stage1_cols = batch.columns().len();
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(len);
+    'row: for r in 0..len {
+        let mut row = Vec::with_capacity(stage1_cols);
+        for c in &batch.columns()[..dcount] {
+            let fk = c.get(r);
+            if fk == Value::Null {
+                continue 'row;
+            }
+            row.push(fk);
+        }
+        for c in &batch.columns()[dcount..] {
+            row.push(c.get(r));
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions.
 struct StreamingDimLookup<'a> {
     plan: &'a PreAggJoin,
+    prescanned: Vec<Option<DimMap>>,
+    _prescan_held: Reservation<'a>,
     env: Env<'a>,
     storage: &'a dyn Storage,
     inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
@@ -720,7 +951,10 @@ impl Iterator for StreamingDimLookup<'_> {
                 Ok(b) => b,
                 Err(e) => return Some(Err(e)),
             };
-            match self.plan.probe_dim_batch(&batch, &self.env, self.storage) {
+            match self
+                .plan
+                .probe_dim_batch(&batch, &self.prescanned, &self.env, self.storage)
+            {
                 Ok(Some(out)) => return Some(Ok(out)),
                 Ok(None) => {}
                 Err(e) => return Some(Err(e)),
@@ -729,46 +963,70 @@ impl Iterator for StreamingDimLookup<'_> {
     }
 }
 
+struct DimCand<'a> {
+    table: TableId,
+    def: &'a Arc<TableDef>,
+    base: usize,
+    width: usize,
+    pk_col: ColumnId,
+    pk_global: usize,
+    pk_dt: DataType,
+    live: Vec<ColumnId>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn try_plan_oriented(
+fn try_plan_star(
     s: &BoundSelect,
     ap: &AggregatePlan,
     out_types: &[DataType],
-    fact_from: &BoundFrom,
-    fact_base: usize,
-    fact_w: usize,
-    dim_from: &BoundFrom,
-    dim_base: usize,
-    dim_w: usize,
+    inputs: &[(&BoundFrom, usize, usize)],
+    fact_idx: usize,
     all_conjuncts: &[&TypedExpr],
 ) -> Option<PreAggJoin> {
-    let BoundFrom::Table {
-        table_id: dim_table,
-        def: dim_def,
-        ..
-    } = dim_from
-    else {
-        return None;
-    };
-    if dim_def.primary_key.len() != 1 {
-        return None;
-    }
-    let dim_pk_col = dim_def.primary_key[0];
-    let dim_live: Vec<ColumnId> = dim_def.live_columns().map(|(id, _)| id).collect();
-    let dim_pk_local = dim_live.iter().position(|c| *c == dim_pk_col)?;
-    let dim_pk_global = dim_base + dim_pk_local;
-    let dim_pk_dt = dim_def.columns[dim_pk_col.index()].data_type;
-    if !dim_pk_dt.is_key_type() || matches!(dim_pk_dt, DataType::Float32 | DataType::Float64) {
-        return None;
-    }
-
+    let (fact_from, fact_base, fact_w) = inputs[fact_idx];
     let in_fact = |slot: usize| slot >= fact_base && slot < fact_base + fact_w;
-    let in_dim = |slot: usize| slot >= dim_base && slot < dim_base + dim_w;
 
-    // Partition conjuncts into equi-join on `dim.pk = fact.fk`, fact-only, and dim-only.
-    let mut fact_fk_global: Option<usize> = None;
+    // Every non-fact input must be a base table with a single-column non-float key PK.
+    let mut dim_cands: Vec<DimCand<'_>> = Vec::with_capacity(inputs.len() - 1);
+    for (idx, &(from, base, width)) in inputs.iter().enumerate() {
+        if idx == fact_idx {
+            continue;
+        }
+        let BoundFrom::Table { table_id, def, .. } = from else {
+            return None;
+        };
+        if def.primary_key.len() != 1 {
+            return None;
+        }
+        let pk_col = def.primary_key[0];
+        let live: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        let pk_local = live.iter().position(|c| *c == pk_col)?;
+        let pk_dt = def.columns[pk_col.index()].data_type;
+        if !pk_dt.is_key_type() || matches!(pk_dt, DataType::Float32 | DataType::Float64) {
+            return None;
+        }
+        dim_cands.push(DimCand {
+            table: *table_id,
+            def,
+            base,
+            width,
+            pk_col,
+            pk_global: base + pk_local,
+            pk_dt,
+            live,
+        });
+    }
+    let dcount = dim_cands.len();
+    let dim_of_slot = |slot: usize| -> Option<usize> {
+        dim_cands
+            .iter()
+            .position(|d| slot >= d.base && slot < d.base + d.width)
+    };
+
+    // Partition conjuncts into star equi-joins (`dim_j.pk = fact.fk_j`), fact-only, and dim_j-only.
+    let mut dim_fk_globals: Vec<Option<usize>> = vec![None; dcount];
     let mut fact_preds: Vec<TypedExpr> = Vec::new();
-    let mut dim_preds: Vec<TypedExpr> = Vec::new();
+    let mut dim_preds: Vec<Vec<TypedExpr>> = vec![Vec::new(); dcount];
     for &c in all_conjuncts {
         if has_subquery_or_volatile_or_fts(c) {
             return None;
@@ -776,145 +1034,261 @@ fn try_plan_oriented(
         let mut refs = Vec::new();
         collect_depth0_slots(c, &mut refs);
         let touches_fact = refs.iter().any(|&x| in_fact(x));
-        let touches_dim = refs.iter().any(|&x| in_dim(x));
-        if touches_fact && touches_dim {
-            let (lhs_s, rhs_s) = match c {
-                TypedExpr::Cmp {
-                    op: CmpOp::Eq,
-                    lhs,
-                    rhs,
-                } => match (lhs.as_ref(), rhs.as_ref()) {
-                    (TypedExpr::Column(a), TypedExpr::Column(b))
-                        if a.depth == 0 && b.depth == 0 && a.data_type == b.data_type =>
-                    {
-                        (a.slot.0, b.slot.0)
-                    }
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let fk = if lhs_s == dim_pk_global && in_fact(rhs_s) {
-                rhs_s
-            } else if rhs_s == dim_pk_global && in_fact(lhs_s) {
-                lhs_s
-            } else {
-                return None;
-            };
-            match fact_fk_global {
-                None => fact_fk_global = Some(fk),
-                Some(prev) if prev == fk => {}
-                Some(_) => return None,
+        let mut touched_dim: Option<usize> = None;
+        for &r in &refs {
+            if let Some(di) = dim_of_slot(r) {
+                match touched_dim {
+                    None => touched_dim = Some(di),
+                    Some(prev) if prev == di => {}
+                    Some(_) => return None, // dim-to-dim predicate
+                }
             }
-        } else if touches_dim {
-            dim_preds.push(c.clone());
-        } else {
-            fact_preds.push(c.clone());
+        }
+        match (touches_fact, touched_dim) {
+            (true, Some(di)) => {
+                let (lhs_s, rhs_s) = match c {
+                    TypedExpr::Cmp {
+                        op: CmpOp::Eq,
+                        lhs,
+                        rhs,
+                    } => match (lhs.as_ref(), rhs.as_ref()) {
+                        (TypedExpr::Column(a), TypedExpr::Column(b))
+                            if a.depth == 0 && b.depth == 0 && a.data_type == b.data_type =>
+                        {
+                            (a.slot.0, b.slot.0)
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let fk = if lhs_s == dim_cands[di].pk_global && in_fact(rhs_s) {
+                    rhs_s
+                } else if rhs_s == dim_cands[di].pk_global && in_fact(lhs_s) {
+                    lhs_s
+                } else {
+                    return None;
+                };
+                match dim_fk_globals[di] {
+                    None => dim_fk_globals[di] = Some(fk),
+                    Some(prev) if prev == fk => {}
+                    Some(_) => return None,
+                }
+            }
+            (false, Some(di)) => dim_preds[di].push(c.clone()),
+            (_, None) => fact_preds.push(c.clone()),
         }
     }
-    let fact_fk_global = fact_fk_global?;
-    let fact_fk_local = fact_fk_global - fact_base;
-    let fact_fk_dt = s.input_scope.entries.get(fact_fk_global)?.binding.data_type;
-    if fact_fk_dt != dim_pk_dt {
-        return None;
+
+    let mut fact_fk_globals: Vec<usize> = Vec::with_capacity(dcount);
+    let mut fact_fk_locals: Vec<usize> = Vec::with_capacity(dcount);
+    for (di, fk_opt) in dim_fk_globals.into_iter().enumerate() {
+        let fk_global = fk_opt?;
+        let fk_dt = s.input_scope.entries.get(fk_global)?.binding.data_type;
+        if fk_dt != dim_cands[di].pk_dt {
+            return None;
+        }
+        fact_fk_globals.push(fk_global);
+        fact_fk_locals.push(fk_global - fact_base);
     }
 
-    // Check GROUP BY: every group expr must depend only on `dim` slots (or `fact.fk`, which equals
-    // `dim.pk`). When `dim.pk` / `fact.fk` is absent from `GROUP BY`, Stage 2 re-aggregates
-    // matching `dim_groups` rows using algebraic combiners.
-    let mut pk_group_positions: Vec<usize> = Vec::new();
+    // Check GROUP BY: every group expr must depend only on dim slots (or `fact.fk_j`).
+    let mut pk_group_positions: Vec<Vec<usize>> = vec![Vec::new(); dcount];
     for (gi, g) in ap.groups.iter().enumerate() {
         if has_subquery_or_volatile_or_fts(g) {
             return None;
         }
         if let TypedExpr::Column(b) = g
             && b.depth == 0
-            && (b.slot.0 == dim_pk_global || b.slot.0 == fact_fk_global)
         {
-            pk_group_positions.push(gi);
+            for di in 0..dcount {
+                if b.slot.0 == dim_cands[di].pk_global || b.slot.0 == fact_fk_globals[di] {
+                    pk_group_positions[di].push(gi);
+                }
+            }
         }
         let mut refs = Vec::new();
         collect_depth0_slots(g, &mut refs);
-        if !refs.iter().all(|&x| in_dim(x) || x == fact_fk_global) {
+        if !refs
+            .iter()
+            .all(|&x| dim_of_slot(x).is_some() || fact_fk_globals.contains(&x))
+        {
             return None;
         }
     }
-    let reagg_ops = if pk_group_positions.is_empty() {
-        Some(
-            ap.aggs
-                .iter()
-                .map(stage2_combiner)
-                .collect::<Option<Vec<_>>>()?,
-        )
-    } else {
-        None
-    };
+    let all_pks_covered = pk_group_positions.iter().all(|v| !v.is_empty());
 
     // Check aggregates: every expression in every aggregate must reference only `fact` slots.
-    let mut remapped_aggs: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
     for agg in &ap.aggs {
         if !agg_refs_only_fact(agg, &in_fact) {
             return None;
         }
-        remapped_aggs.push(remap_agg(agg, fact_base));
     }
 
-    // Collect needed `dim` columns (always putting `dim_pk_col` at slot 0).
-    let mut dim_cols: Vec<ColumnId> = vec![dim_pk_col];
-    let mut dim_col_pos = |col: ColumnId| -> usize {
-        dim_cols.iter().position(|c| *c == col).unwrap_or_else(|| {
-            dim_cols.push(col);
-            dim_cols.len() - 1
+    // Build Stage-1 aggregates and optional Stage-2 algebraic combiners (including AVG -> (SUM, COUNT)).
+    let (stage1_aggs, reagg) = if all_pks_covered {
+        let remapped: Vec<PlanAgg> = ap.aggs.iter().map(|a| remap_agg(a, fact_base)).collect();
+        (remapped, None)
+    } else {
+        let mut s1: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
+        let mut s2: Vec<Stage2Agg> = Vec::with_capacity(ap.aggs.len());
+        for agg in &ap.aggs {
+            match agg {
+                PlanAgg::Std(AggFunc::Avg, Some(arg), flt, obs) if obs.is_empty() => {
+                    let input_type = arg.data_type();
+                    let shifted_arg = shift_slots(arg.clone(), fact_base);
+                    let shifted_flt = flt.clone().map(|e| shift_slots(e, fact_base));
+                    // Widen integer `AVG` Stage-1 `SUM` to `Decimal(38, 0)` so intermediate sums
+                    // never overflow `i64` prematurely (`AvgAcc` uses `i128`).
+                    let sum_arg = if input_type.is_some_and(DataType::is_integer) {
+                        TypedExpr::Cast {
+                            expr: Box::new(shifted_arg.clone()),
+                            target: rizzdb_core::CastTarget::Scalar {
+                                data_type: DataType::decimal(38, 0).expect("valid decimal"),
+                                bound: None,
+                            },
+                        }
+                    } else {
+                        shifted_arg.clone()
+                    };
+                    let sum_col = s1.len();
+                    s1.push(PlanAgg::Std(
+                        AggFunc::Sum,
+                        Some(sum_arg),
+                        shifted_flt.clone(),
+                        Vec::new(),
+                    ));
+                    let count_col = s1.len();
+                    s1.push(PlanAgg::Std(
+                        AggFunc::Count,
+                        Some(shifted_arg),
+                        shifted_flt,
+                        Vec::new(),
+                    ));
+                    s2.push(Stage2Agg::Avg {
+                        sum_col,
+                        count_col,
+                        input_type,
+                    });
+                }
+                other => {
+                    let combiner = stage2_combiner(other)?;
+                    let stage1_col = s1.len();
+                    s1.push(remap_agg(other, fact_base));
+                    s2.push(Stage2Agg::Combine {
+                        func: combiner,
+                        stage1_col,
+                    });
+                }
+            }
+        }
+        (s1, Some(s2))
+    };
+
+    // Collect needed columns per dimension (always placing `pk_col` at local slot 0).
+    let mut dim_cols: Vec<Vec<ColumnId>> = dim_cands.iter().map(|d| vec![d.pk_col]).collect();
+    let register_dim_col = |cols: &mut Vec<ColumnId>, col: ColumnId| -> usize {
+        cols.iter().position(|c| *c == col).unwrap_or_else(|| {
+            cols.push(col);
+            cols.len() - 1
         })
     };
-    let mut map_dim_expr = |e: &TypedExpr| -> Option<TypedExpr> {
-        let mut out = e.clone();
+
+    // Pass 1: register columns referenced by each dimension's filter and by `ap.groups`.
+    let mut dim_filters: Vec<Option<TypedExpr>> = Vec::with_capacity(dcount);
+    for (di, preds) in dim_preds.into_iter().enumerate() {
+        if preds.is_empty() {
+            dim_filters.push(None);
+            continue;
+        }
+        let mut mapped = Vec::with_capacity(preds.len());
+        for mut p in preds {
+            let mut ok = true;
+            remap_single_dim_in_place(
+                &mut p,
+                dim_cands[di].base,
+                fact_fk_globals[di],
+                &dim_cands[di].live,
+                &mut |col| register_dim_col(&mut dim_cols[di], col),
+                &mut ok,
+            );
+            if !ok {
+                return None;
+            }
+            mapped.push(p);
+        }
+        dim_filters.push(combine_and(mapped));
+    }
+
+    // Register any additional dimension columns referenced in `ap.groups`.
+    for g in &ap.groups {
+        let mut refs = Vec::new();
+        collect_depth0_slots(g, &mut refs);
+        for slot in refs {
+            if let Some(di) = dim_of_slot(slot) {
+                let local = slot - dim_cands[di].base;
+                let col = *dim_cands[di].live.get(local)?;
+                register_dim_col(&mut dim_cols[di], col);
+            }
+        }
+    }
+
+    // Compute per-dimension offsets in the concatenated `[dim_0.cols..., dim_1.cols..., ...]` tuple.
+    let mut dim_offsets: Vec<usize> = Vec::with_capacity(dcount);
+    let mut off = 0usize;
+    for cols in &dim_cols {
+        dim_offsets.push(off);
+        off += cols.len();
+    }
+
+    // Pass 2: remap `ap.groups` into the concatenated dimension tuple.
+    let mut dim_groups: Vec<TypedExpr> = Vec::with_capacity(ap.groups.len());
+    for g in &ap.groups {
+        let mut out = g.clone();
         let mut ok = true;
-        remap_dim_in_place(
+        remap_star_group_in_place(
             &mut out,
-            dim_base,
-            fact_fk_global,
-            &dim_live,
-            &mut dim_col_pos,
+            &dim_cands,
+            &fact_fk_globals,
+            &dim_cols,
+            &dim_offsets,
             &mut ok,
         );
-        ok.then_some(out)
-    };
-    let mut dim_groups = Vec::with_capacity(ap.groups.len());
-    for g in &ap.groups {
-        dim_groups.push(map_dim_expr(g)?);
-    }
-    let dim_filter = if dim_preds.is_empty() {
-        None
-    } else {
-        let mut mapped = Vec::with_capacity(dim_preds.len());
-        for p in &dim_preds {
-            mapped.push(map_dim_expr(p)?);
+        if !ok {
+            return None;
         }
-        combine_and(mapped)
-    };
+        dim_groups.push(out);
+    }
 
     // Build Stage-1 `BoundSelect` over `fact` alone.
     let mut fact_filter_preds: Vec<TypedExpr> = fact_preds
         .into_iter()
         .map(|p| shift_slots(p, fact_base))
         .collect();
-    let fact_fk_expr = TypedExpr::Column(ColumnBinding {
-        scope: ScopeId(0),
-        slot: SlotId(fact_fk_local),
-        depth: 0,
-        data_type: fact_fk_dt,
-    });
-    let fk_nullable = match fact_from {
-        BoundFrom::Table { def, .. } => def
-            .live_columns()
-            .nth(fact_fk_local)
-            .is_none_or(|(_, c)| c.nullable),
-        _ => true,
-    };
-    if fk_nullable {
-        fact_filter_preds.push(TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(
-            fact_fk_expr.clone(),
-        )))));
+    let mut fact_fk_exprs: Vec<TypedExpr> = Vec::with_capacity(dcount);
+    let mut non_null_added: Vec<usize> = Vec::new();
+    for di in 0..dcount {
+        let fk_local = fact_fk_locals[di];
+        let fk_dt = dim_cands[di].pk_dt;
+        let fk_expr = TypedExpr::Column(ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(fk_local),
+            depth: 0,
+            data_type: fk_dt,
+        });
+        let fk_nullable = match fact_from {
+            BoundFrom::Table { def, .. } => def
+                .live_columns()
+                .nth(fk_local)
+                .is_none_or(|(_, c)| c.nullable),
+            _ => true,
+        };
+        if fk_nullable && !non_null_added.contains(&fk_local) {
+            non_null_added.push(fk_local);
+            fact_filter_preds.push(TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(
+                fk_expr.clone(),
+            )))));
+        }
+        fact_fk_exprs.push(fk_expr);
     }
     let mut fact_scope = BindScope::new(ScopeId(0));
     fact_scope.entries = s.input_scope.entries[fact_base..fact_base + fact_w].to_vec();
@@ -939,16 +1313,30 @@ fn try_plan_oriented(
         outer_refs: Vec::new(),
         locking: Vec::new(),
     };
-    let fact_agg = aggregate::plan_from_parts(&fact_select, vec![fact_fk_expr], remapped_aggs)?;
+    let fact_agg = aggregate::plan_from_parts(&fact_select, fact_fk_exprs, stage1_aggs)?;
     let fact_table = match fact_from {
         BoundFrom::Table { table_id, .. } => Some(*table_id),
         _ => None,
     };
 
-    // Check optional Top-N early stop when `dim.pk` is in `GROUP BY` (no Stage-2 re-aggregation),
-    // LIMIT is constant, and HAVING + ORDER BY depend only on `pk_group_positions` and aggregates.
-    let top_n = if reagg_ops.is_none() {
-        plan_top_n(s, ap, &pk_group_positions)
+    let dims: Vec<DimJoin> = dim_cands
+        .into_iter()
+        .zip(fact_fk_locals)
+        .zip(dim_cols)
+        .zip(dim_filters)
+        .map(|(((cand, fact_fk_local), cols), filter)| DimJoin {
+            table: cand.table,
+            def: Arc::clone(cand.def),
+            pk_col: cand.pk_col,
+            fact_fk_local,
+            cols,
+            filter,
+        })
+        .collect();
+
+    // Check optional Top-N early stop (single-dimension, PK-preserving, constant LIMIT).
+    let top_n = if dims.len() == 1 && reagg.is_none() {
+        plan_top_n(s, ap, &pk_group_positions[0])
     } else {
         None
     };
@@ -956,15 +1344,11 @@ fn try_plan_oriented(
     Some(PreAggJoin {
         fact_agg,
         fact_table,
-        dim_table: *dim_table,
-        dim_def: Arc::clone(dim_def),
-        dim_pk_col,
-        dim_cols,
-        dim_filter,
+        dims,
         dim_groups,
         out_types: out_types.to_vec(),
         top_n,
-        reagg_ops,
+        reagg,
     })
 }
 
@@ -1171,7 +1555,7 @@ fn remap_agg(agg: &PlanAgg, fact_base: usize) -> PlanAgg {
     }
 }
 
-fn remap_dim_in_place(
+fn remap_single_dim_in_place(
     e: &mut TypedExpr,
     dim_base: usize,
     fact_fk_global: usize,
@@ -1193,7 +1577,37 @@ fn remap_dim_in_place(
         }
     }
     e.for_each_child_mut(|c| {
-        remap_dim_in_place(c, dim_base, fact_fk_global, dim_live, dim_col_pos, ok);
+        remap_single_dim_in_place(c, dim_base, fact_fk_global, dim_live, dim_col_pos, ok);
+    });
+}
+
+fn remap_star_group_in_place(
+    e: &mut TypedExpr,
+    dim_cands: &[DimCand<'_>],
+    fact_fk_globals: &[usize],
+    dim_cols: &[Vec<ColumnId>],
+    dim_offsets: &[usize],
+    ok: &mut bool,
+) {
+    if let TypedExpr::Column(b) = e
+        && b.depth == 0
+    {
+        let s = b.slot.0;
+        if let Some(di) = fact_fk_globals.iter().position(|&fk| fk == s) {
+            b.slot = SlotId(dim_offsets[di]);
+        } else if let Some(di) = dim_cands
+            .iter()
+            .position(|d| s >= d.base && s < d.base + d.width)
+            && let Some(&col) = dim_cands[di].live.get(s - dim_cands[di].base)
+            && let Some(pos) = dim_cols[di].iter().position(|&c| c == col)
+        {
+            b.slot = SlotId(dim_offsets[di] + pos);
+        } else {
+            *ok = false;
+        }
+    }
+    e.for_each_child_mut(|c| {
+        remap_star_group_in_place(c, dim_cands, fact_fk_globals, dim_cols, dim_offsets, ok);
     });
 }
 

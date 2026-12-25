@@ -6346,6 +6346,64 @@ impl AvgAcc {
         }
     }
 
+    /// Combines a Stage-1 partial `(partial_sum, partial_count)` into this `AVG` accumulator,
+    /// preserving exact integer (`i128`), `Decimal` (192-bit with scale alignment), and `Float64`
+    /// semantics. When `input` is an integer type and `partial_sum` was widened to `Decimal(38, 0)`
+    /// to avoid intermediate `i64` overflow, accumulates directly into [`AvgAcc::Int`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] for non-numeric sums or [`Error::NumericOverflow`] on
+    /// accumulator overflow.
+    pub fn push_partial(
+        &mut self,
+        partial_sum: &Value,
+        partial_count: u64,
+        input: Option<DataType>,
+    ) -> Result<()> {
+        if partial_count == 0 || matches!(partial_sum, Value::Null) {
+            return Ok(());
+        }
+        if matches!(
+            input,
+            Some(DataType::Int16 | DataType::Int32 | DataType::Int64)
+        ) && let Value::Decimal(d) = partial_sum
+            && d.scale() == 0
+        {
+            let s = d.units();
+            match self {
+                Self::Empty => {
+                    *self = Self::Int {
+                        sum: s,
+                        count: partial_count,
+                    };
+                    return Ok(());
+                }
+                Self::Int { sum, count } => {
+                    *sum = sum.checked_add(s).ok_or(Error::NumericOverflow)?;
+                    *count = count
+                        .checked_add(partial_count)
+                        .ok_or(Error::NumericOverflow)?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.push(partial_sum)?;
+        let extra = partial_count - 1;
+        if extra > 0 {
+            match self {
+                Self::Empty => unreachable!("push transitioned Empty"),
+                Self::Int { count, .. }
+                | Self::Decimal { count, .. }
+                | Self::Float { count, .. } => {
+                    *count = count.checked_add(extra).ok_or(Error::NumericOverflow)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Finalizes the accumulated `AVG` into a [`Value`] (`Value::Null` if empty), a decimal
     /// average at the scale `AVG` of `input` states ([`DataType::avg_type`]); without the input
     /// type, as for a `Decimal(38, s)` input.
