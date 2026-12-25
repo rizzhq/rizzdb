@@ -676,7 +676,7 @@ impl Facts {
 }
 
 /// The read a path resolved to.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Read {
     Full,
     Nothing,
@@ -699,6 +699,9 @@ pub(crate) struct Stop {
     pub n: usize,
     pub tie: Range<usize>,
     pub prefilter: Option<Prefilter>,
+    /// Best non-stop access path to execute if the ordered walk hits `max_walk` (e.g., an empty
+    /// or sparse range on another index).
+    pub fallback: Option<Box<Read>>,
 }
 
 /// The rows an ordered read that runs the filter reads.
@@ -1167,6 +1170,7 @@ pub(crate) fn choose_with_base(
     };
     let (_, full) = price(0, 0);
     let mut best = (full, Read::Full, false);
+    let mut best_non_stop: (f64, Read) = (full, Read::Full);
 
     let indexes = storage.indexes_of(def.id);
     let bitmap = match bitmap_conds(facts, t, &indexes, env, storage)? {
@@ -1179,10 +1183,17 @@ pub(crate) fn choose_with_base(
     {
         let bitmap_exact = b.answered() == facts.conjuncts;
         if t.read_cols == 0 && bitmap_exact {
-            best = (walk(1), Read::Bitmap(b.scan.clone()), true);
+            let cost = walk(1);
+            best = (cost, Read::Bitmap(b.scan.clone()), true);
+            if cost < best_non_stop.0 {
+                best_non_stop = (cost, Read::Bitmap(b.scan.clone()));
+            }
         } else if let Some((scan, cost)) = bitmap_price(facts, t, b)
             && cost < best.0
         {
+            if cost < best_non_stop.0 {
+                best_non_stop = (cost, Read::Bitmap(scan.clone()));
+            }
             best = (cost, Read::Bitmap(scan), false);
         }
     }
@@ -1442,6 +1453,7 @@ pub(crate) fn choose_with_base(
                         n,
                         tie,
                         prefilter: pre.map(|p| p.0),
+                        fallback: None,
                     };
                     best = (cost, Read::Stop(idx.id, ranges, stop), false);
                 }
@@ -1483,6 +1495,9 @@ pub(crate) fn choose_with_base(
         };
         let (cost, _) = price(entries, u.answered);
         let unestimated = unknown && matches!(keep_rule, IndexKeep::All);
+        if cost < best_non_stop.0 {
+            best_non_stop = (cost, Read::Index(idx.id, ranges.clone(), keep_rule.clone()));
+        }
         if cost < best.0 && !(unestimated && bounded_stop_best) {
             unestimated_best = unestimated;
             bounded_stop_best = false;
@@ -1503,6 +1518,12 @@ pub(crate) fn choose_with_base(
                 });
             best = (cost, Read::Index(idx.id, ranges, keep_rule), exact);
         }
+    }
+    if let Read::Stop(_, _, ref mut stop) = best.1
+        && !matches!(stop.prefilter, Some(Prefilter::Rows(..)))
+        && !matches!(best_non_stop.1, Read::Full)
+    {
+        stop.fallback = Some(Box::new(best_non_stop.1));
     }
     Ok((best.1, best.2))
 }

@@ -1777,3 +1777,275 @@ fn planner_stop_prefilter_walk_cap_json_cost_and_patch_derived_skip() {
         vec![vec![Value::Int64(3)]]
     );
 }
+
+#[test]
+fn top_n_late_materialization_and_fts_bm25_decoration_parity() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(8820 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE items (
+                    id BIGINT PRIMARY KEY,
+                    grp BIGINT NOT NULL,
+                    price BIGINT,
+                    score BIGINT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    specs JSON NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_price ON items USING ORDERED (price, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_fts ON items USING FULLTEXT (title, body)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "items");
+
+        let mut rows = Vec::new();
+        for id in 1..=1_200_i64 {
+            let grp = id % 4;
+            let price = if id % 25 == 0 {
+                "NULL".to_owned()
+            } else {
+                (id * 17 % 5_000 + 100).to_string()
+            };
+            let score = (id * 13) % 80; // intentional ties
+            let title = if id % 3 == 0 {
+                format!("wireless audio hub {id}")
+            } else {
+                format!("wired studio monitor {id}")
+            };
+            let body = if id % 6 == 0 {
+                format!(
+                    "wireless wireless noise cancelling flagship edition item {id} with long description payload"
+                )
+            } else {
+                format!(
+                    "standard precision acoustic monitor unit {id} with extended description payload"
+                )
+            };
+            let brand = if id % 2 == 0 { "Acme" } else { "Nova" };
+            rows.push(format!(
+                "({id}, {grp}, {price}, {score}, '{title}', '{body}', JSON '{{\"brand\":\"{brand}\",\"tier\":{grp}}}')"
+            ));
+        }
+        for chunk in rows.chunks(300) {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO items VALUES {}", chunk.join(",")),
+            )
+            .unwrap();
+        }
+        engine.checkpoint_flushing().unwrap();
+
+        // 1. Wide-row Top-N late materialization: ties, NULLS FIRST/LAST, OFFSET, residual filter,
+        //    JSON payload columns, and uncommitted own writes (INSERT + UPDATE + DELETE).
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO items VALUES (2001, 1, NULL, 99, 'wireless beta', 'wireless body', JSON '{\"brand\":\"Own\",\"tier\":9}')",
+        )
+        .unwrap();
+        execute_sql_in_txn(
+            &mut tx,
+            "UPDATE items SET score = 95, title = 'updated title' WHERE id = 5",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut tx, "DELETE FROM items WHERE id = 9").unwrap();
+
+        let query_tx = |tx: &mut rizzdb_txn::Txn, sql: &str| -> Vec<Vec<Value>> {
+            let SqlResult::Query(rs) = execute_sql_in_txn(tx, sql).unwrap() else {
+                panic!("expected query for {sql}");
+            };
+            rs.to_rows()
+        };
+
+        // Compare late-materialized Top-N against full-sort (LIMIT > 4096 disables late Top-N).
+        for (tag, limit_clause, order_clause, where_clause) in [
+            (
+                "ties_offset_filter",
+                "LIMIT 7 OFFSET 3",
+                "ORDER BY score DESC, id ASC",
+                "WHERE grp = 1 AND score >= 40",
+            ),
+            (
+                "nullable_nulls_first",
+                "LIMIT 6 OFFSET 1",
+                "ORDER BY price ASC NULLS FIRST, score DESC, id ASC",
+                "WHERE grp = 1",
+            ),
+            (
+                "nullable_nulls_last",
+                "LIMIT 6 OFFSET 2",
+                "ORDER BY price DESC NULLS LAST, id DESC",
+                "WHERE grp = 1",
+            ),
+        ] {
+            let top_sql = format!(
+                "SELECT id, price, score, title, body, specs->>'brand' \
+                 FROM items {where_clause} {order_clause} {limit_clause}"
+            );
+            let full_sql = format!(
+                "SELECT id, price, score, title, body, specs->>'brand' \
+                 FROM items {where_clause} {order_clause}"
+            );
+            let got = query_tx(&mut tx, &top_sql);
+            let all = query_tx(&mut tx, &full_sql);
+            let (lim, off) = match limit_clause {
+                "LIMIT 7 OFFSET 3" => (7usize, 3usize),
+                "LIMIT 6 OFFSET 1" => (6usize, 1usize),
+                "LIMIT 6 OFFSET 2" => (6usize, 2usize),
+                _ => unreachable!(),
+            };
+            let expected: Vec<_> = all.into_iter().skip(off).take(lim).collect();
+            assert_eq!(got, expected, "[{storage}] late Top-N mismatch for {tag}");
+        }
+        drop(tx);
+
+        // 2. FTS + bm25() in SELECT with non-BM25 ORDER BY:
+        //    (a) ORDER BY price DESC NULLS LAST, id DESC -> Read::Stop + late fts::decorate_batch.
+        //    (b) ORDER BY score DESC, id ASC -> Late Top-N Stage 1 on (score, id) + Stage 2 FTS decoration.
+        for (tag, order_clause) in [
+            (
+                "fts_stop_price_desc",
+                "ORDER BY price DESC NULLS LAST, id DESC",
+            ),
+            ("fts_late_score_desc", "ORDER BY score DESC, id ASC"),
+        ] {
+            let top_sql = format!(
+                "SELECT id, price, score, title, specs->>'brand', bm25() AS rel \
+                 FROM items \
+                 WHERE MATCH (title, body) AGAINST ('wireless') \
+                 {order_clause} LIMIT 8 OFFSET 2"
+            );
+            let full_sql = format!(
+                "SELECT id, price, score, title, specs->>'brand', bm25() AS rel \
+                 FROM items \
+                 WHERE MATCH (title, body) AGAINST ('wireless') \
+                 {order_clause}"
+            );
+            let got = query_rows(&engine, &top_sql);
+            let expected: Vec<_> = query_rows(&engine, &full_sql)
+                .into_iter()
+                .skip(2)
+                .take(8)
+                .collect();
+            assert_eq!(got.len(), 8, "[{storage}] {tag}: expected 8 rows");
+            assert_eq!(
+                got, expected,
+                "[{storage}] {tag}: FTS late-decorated Top-N must match full-sort rows and BM25 scores exactly"
+            );
+        }
+    }
+}
+
+#[test]
+fn read_stop_adaptive_max_walk_fallback_on_empty_and_sparse_ranges() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(8840 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE products (
+                    id BIGINT PRIMARY KEY,
+                    rating BIGINT NOT NULL,
+                    price BIGINT NOT NULL,
+                    name TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_prod_rating ON products USING ORDERED (rating, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_prod_price ON products USING ORDERED (price, id)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "products");
+
+        let mut rows = Vec::new();
+        for id in 1..=10_000_i64 {
+            // Put high ratings strictly on high prices so reverse rating walk sees thousands of
+            // misses before hitting low-price rows.
+            let rating = id / 100;
+            let price = id * 10;
+            rows.push(format!("({id}, {rating}, {price}, 'product-{id}')"));
+        }
+        for chunk in rows.chunks(500) {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO products VALUES {}", chunk.join(",")),
+            )
+            .unwrap();
+        }
+        engine.checkpoint_flushing().unwrap();
+
+        let rtx = engine.begin();
+
+        // 1. Empty price range: Read::Stop on idx_prod_rating hits max_walk and falls back to
+        //    idx_prod_price instead of scanning all 10,000 rows.
+        let empty_sql = "SELECT id, rating, price, name FROM products \
+                         WHERE price BETWEEN 1 AND 5 \
+                         ORDER BY rating DESC, id DESC LIMIT 10";
+        let (empty_rs, empty_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, empty_sql).unwrap();
+        assert_eq!(empty_rs.row_count(), 0);
+        assert!(
+            empty_stats.rows_fetched <= 5_000,
+            "[{storage}] expected max_walk fallback to cap rows_fetched below full 10k scan, got {}",
+            empty_stats.rows_fetched
+        );
+
+        // 2. Sparse low-price range (11 rows at bottom of rating order): exact Top-5 parity
+        //    after max_walk fallback to idx_prod_price.
+        let sparse_sql = "SELECT id, rating, price, name FROM products \
+                          WHERE price BETWEEN 50 AND 150 \
+                          ORDER BY rating DESC, id DESC LIMIT 5";
+        let (sparse_rs, sparse_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, sparse_sql).unwrap();
+        let mut expected: Vec<(i64, i64, i64)> = (1..=10_000_i64)
+            .filter(|&id| (50..=150).contains(&(id * 10)))
+            .map(|id| (id, id / 100, id * 10))
+            .collect();
+        expected.sort_by_key(|&(id, r, _)| (std::cmp::Reverse(r), std::cmp::Reverse(id)));
+        expected.truncate(5);
+        assert_eq!(
+            sparse_rs.to_rows(),
+            expected
+                .into_iter()
+                .map(|(id, r, p)| vec![
+                    Value::Int64(id),
+                    Value::Int64(r),
+                    Value::Int64(p),
+                    Value::text(&format!("product-{id}")),
+                ])
+                .collect::<Vec<_>>(),
+            "[{storage}] sparse range fallback results mismatch"
+        );
+        assert!(
+            sparse_stats.rows_fetched <= 5_000,
+            "[{storage}] expected max_walk fallback to cap rows_fetched below full 10k scan, got {}",
+            sparse_stats.rows_fetched
+        );
+    }
+}
