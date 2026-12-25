@@ -113,25 +113,30 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.latest.outputs.skip != 'true'
         with:
-          shared-key: devbox-cache-ubuntu24
+          shared-key: devbox-cache-ubuntu24-inc1
 
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         if: steps.latest.outputs.skip != 'true'
         with:
           tool: cargo-nextest
 
-      - name: Build pre-push workspace and server targets
+      - name: Build pre-push workspace targets
         if: steps.latest.outputs.skip != 'true'
         working-directory: /home/antigravity/rizzhq/rizzdb
+        env:
+          # `Swatinem/rust-cache` exports `CARGO_INCREMENTAL=0`, which changes Cargo's profile hash
+          # for workspace crates relative to a default local devbox (`CARGO_INCREMENTAL=1`).
+          CARGO_INCREMENTAL: "1"
         run: |
           python3 scripts/check-closeout.py --pre-push --build-only
-          cargo build -p rizzdb-server --bin rizzdb-server
 
       - name: Pack devbox cache bundle
         if: steps.latest.outputs.skip != 'true'
         working-directory: /home/antigravity/rizzhq/rizzdb
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
-          python3 scripts/devbox-cache.py pack --out-dir /tmp/devbox-cache-bundle --zstd-level 6
+          python3 scripts/devbox-cache.py pack --out-dir /tmp/devbox-cache-bundle --zstd-level 9
           ls -lh /tmp/devbox-cache-bundle
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
