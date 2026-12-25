@@ -1159,10 +1159,10 @@ impl LsmColumnScan {
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
                 // Reserve the row: constants now, chunk slots at the flush.
-                for k in 0..self.columns {
+                for (k, out_col) in out.columns.iter_mut().enumerate().take(self.columns) {
                     match self.slot(src, k)? {
-                        SlotRead::Constant(v) => out.columns[k].push(&v),
-                        SlotRead::Chunk(_) => out.columns[k].push(&Value::Null),
+                        SlotRead::Constant(v) => out_col.push(&v),
+                        SlotRead::Chunk(_) => out_col.push(&Value::Null),
                     }
                 }
                 let json_projs = self.json_projs.clone();

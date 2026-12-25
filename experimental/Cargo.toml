@@ -5,7 +5,7 @@ members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel", "rizzdb-pipeline-proto
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rizzhq/rizzdb"
@@ -17,9 +17,7 @@ rizzdb-core = { path = "../crates/rizzdb-core" }
 rizzdb-log = { path = "../crates/rizzdb-log" }
 rizzdb-query = { path = "../crates/rizzdb-query" }
 rizzdb-txn = { path = "../crates/rizzdb-txn" }
-rizzdb-events = { path = "rizzdb-events" }
 rizzdb-http = { path = "rizzdb-http" }
-rizzdb-otel = { path = "rizzdb-otel" }
 rand = "0.10"
 rand_chacha = "0.10"
 roaring = "0.10"

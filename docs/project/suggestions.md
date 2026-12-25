@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](../record
 
 ## Open
 
+- 2026-12-25 (IS-xmnm): Cold toolchain-bump --pre-push exceeded the 600s hosted command cap at step 20/21 because rustdoc/experimental/loom/shuttle/rizzdb-bench all rebuilt fresh under 1.100.1; supporting --build-only/--no-build on --pre-push (like --pre-nightly) would prevent 600s caps on cold builds.

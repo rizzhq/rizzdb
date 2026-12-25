@@ -25,6 +25,11 @@ use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+pub mod alloc;
+pub use alloc::{
+    AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, TrackedBuf, TrackedVec,
+};
+
 use crate::{Error, Result};
 
 /// Categorized memory consumer classes tracked by [`MemoryManager`].

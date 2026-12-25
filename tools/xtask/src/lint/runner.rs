@@ -255,17 +255,18 @@ impl<'a> Lint<'a> {
         Ok(())
     }
 
-    /// ADR-0028: the only `unsafe` code is the counting allocator of `rizzdb-memory`
-    /// (`peak.rs`); the workspace lint is `deny`, so this keeps any other file from allowing it.
+    /// ADR-0028 / ADR-0113: the only `unsafe` code is the audited allocator module
+    /// (`crates/rizzdb-core/src/memory/alloc.rs`); the workspace lint is `deny`, so this keeps
+    /// any other file from allowing it.
     pub(super) fn unsafe_code(&self) -> Res<()> {
-        let peak = self.root.join("crates/rizzdb-bench/src/peak.rs");
-        let text =
-            std::fs::read_to_string(&peak).map_err(|e| format!("cannot read peak.rs: {e}"))?;
+        let alloc_mod = self.root.join("crates/rizzdb-core/src/memory/alloc.rs");
+        let text = std::fs::read_to_string(&alloc_mod)
+            .map_err(|e| format!("cannot read crates/rizzdb-core/src/memory/alloc.rs: {e}"))?;
         if !text.contains("allow(unsafe_code)") {
-            return Err("crates/rizzdb-bench/src/peak.rs no longer allows unsafe code; update this check and ADR-0028".into());
+            return Err("crates/rizzdb-core/src/memory/alloc.rs no longer allows unsafe code; update this check and ADR-0028".into());
         }
         let paths = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
-            is_rust(p) && p != peak
+            is_rust(p) && p != alloc_mod
         })?;
         let mut report = Vec::new();
         for path in &paths {
@@ -274,12 +275,12 @@ impl<'a> Lint<'a> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "unsafe code outside crates/rizzdb-bench/src/peak.rs (ADR-0028):\n{}",
+                "unsafe code outside crates/rizzdb-core/src/memory/alloc.rs (ADR-0028):\n{}",
                 report.join("\n")
             ));
         }
         println!(
-            "check-disallowed: unsafe confined to peak.rs ok ({} files)",
+            "check-disallowed: unsafe confined to memory/alloc.rs ok ({} files)",
             paths.len()
         );
         Ok(())
