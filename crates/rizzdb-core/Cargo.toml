@@ -14,7 +14,6 @@ repository.workspace = true
 type-oracle = []
 
 [dependencies]
-serde_json.workspace = true
 
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
@@ -25,6 +24,7 @@ rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

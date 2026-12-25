@@ -541,7 +541,7 @@ impl ShopApp {
             None => serde_json::from_str(&cur_specs_raw)
                 .unwrap_or_else(|_| serde_json::Value::Object(Default::default())),
         };
-        let next_specs_json = rizzdb::Json::from_value(&next_specs_val);
+        let next_specs_json = rizzdb::Json::parse(&next_specs_val.to_string())?;
 
         let delta = patch.stock_delta.unwrap_or(0);
         let next_stock = cur_stock + delta;

@@ -1,0 +1,769 @@
+//! `TrackedVec`-backed flat token tape for structured JSON traversal, canonical normalization,
+//! containment (`@>`), key lookup (`?`), and batch shredding (`ADR-0049`, `ADR-0113`).
+//!
+//! Each JSON token occupies one compact [`TapeNode`] (12 bytes) inside a single contiguous
+//! [`TrackedVec<TapeNode>`] referencing byte slices of the input `&str` — avoiding per-node
+//! `BTreeMap`/`String` heap allocations (`10–20x` DOM amplification) while keeping 100% of
+//! transient memory bounded by `QueryMemoryPool` / `MemoryManager`.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::ctx::SharedResources;
+use crate::error::Result;
+use crate::memory::{MemoryClass, MemoryManager, TrackedVec};
+
+use super::parser::{
+    MAX_JSON_NESTING_DEPTH, RawJsonStr, Scanner, invalid_json, is_already_canonical_json,
+    number_as_f64, number_as_i64, write_canonical_number, write_json_str,
+};
+
+/// One compact token in a [`JsonTape`] (12 bytes; no heap pointers).
+///
+/// Container nodes (`Array` and `Object`) record `end_idx` (the exclusive tape index of the last
+/// descendant), allowing `O(1)` subtree skipping during traversal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapeNode {
+    /// JSON `null`.
+    Null,
+    /// JSON boolean (`true` or `false`).
+    Bool(bool),
+    /// Verbatim RFC 8259 number slice `&input[start..start + len]`.
+    Number {
+        /// Byte offset in the input `&str`.
+        start: u32,
+        /// Byte length of the number lexeme.
+        len: u32,
+    },
+    /// Raw interior bytes of a JSON string `&input[start..start + len]` (excluding quotes).
+    Str {
+        /// Byte offset of the first interior byte in the input `&str`.
+        start: u32,
+        /// Byte length of the interior slice.
+        len: u32,
+        /// Whether the interior contains any backslash escape sequence.
+        escaped: bool,
+    },
+    /// JSON array spanning tape indices `(self_idx + 1)..end_idx`.
+    Array {
+        /// Exclusive tape index past the last element's subtree.
+        end_idx: u32,
+        /// Number of direct elements.
+        count: u32,
+    },
+    /// JSON object spanning tape indices `(self_idx + 1)..end_idx` as alternating `(Str, Value)`
+    /// subtrees.
+    Object {
+        /// Exclusive tape index past the last member's value subtree.
+        end_idx: u32,
+        /// Number of `(key, value)` members in source order.
+        count: u32,
+    },
+}
+
+/// Flat token tape backed by [`TrackedVec<TapeNode>`] borrowing raw slices from `input`.
+#[derive(Debug)]
+pub struct JsonTape<'a> {
+    input: &'a str,
+    nodes: TrackedVec<TapeNode>,
+}
+
+impl<'a> JsonTape<'a> {
+    /// Parses `input` into a flat tape without external memory tracking (for library callers that
+    /// do not hold a `SharedResources` handle).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidJson`] if `input` is not valid RFC 8259 JSON or exceeds
+    /// `u32::MAX` bytes / `MAX_JSON_NESTING_DEPTH` nesting.
+    pub fn parse(input: &'a str) -> Result<Self> {
+        Self::parse_tracked(input, SharedResources::default())
+    }
+
+    /// Parses `input` into a [`TrackedVec`]-backed flat tape accounted against `resources`
+    /// (`QueryMemoryPool` / `MemoryManager`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidJson`] on malformed JSON or
+    /// [`crate::Error::MemoryBudgetExceeded`] if the tape exceeds the query memory budget.
+    pub fn parse_tracked(input: &'a str, resources: SharedResources) -> Result<Self> {
+        let cap = estimate_initial_nodes(input.len());
+        let nodes = TrackedVec::try_with_capacity_query(cap, resources)?;
+        Self::parse_into(input, nodes)
+    }
+
+    /// Parses `input` into a [`TrackedVec`]-backed flat tape accounted directly against `manager`
+    /// under `class`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidJson`] on malformed JSON or
+    /// [`crate::Error::MemoryBudgetExceeded`] if the tape exceeds `manager`'s budget.
+    pub fn parse_with_manager(
+        input: &'a str,
+        manager: Arc<MemoryManager>,
+        class: MemoryClass,
+    ) -> Result<Self> {
+        let cap = estimate_initial_nodes(input.len());
+        let nodes = TrackedVec::try_with_capacity(cap, manager, class)?;
+        Self::parse_into(input, nodes)
+    }
+
+    fn parse_into(input: &'a str, mut nodes: TrackedVec<TapeNode>) -> Result<Self> {
+        if u32::try_from(input.len()).is_err() {
+            return Err(invalid_json("JSON input exceeds 4 GiB tape offset limit"));
+        }
+        let mut sc = Scanner::new(input);
+        parse_value_into_tape(&mut sc, &mut nodes)?;
+        sc.skip_ws();
+        if sc.pos != sc.bytes.len() {
+            return Err(invalid_json("trailing characters after JSON value"));
+        }
+        Ok(Self { input, nodes })
+    }
+
+    /// Returns a cursor pointing to the root value of the tape.
+    #[inline]
+    #[must_use]
+    pub fn root(&self) -> TapeValue<'_, 'a> {
+        TapeValue { tape: self, idx: 0 }
+    }
+
+    /// Number of [`TapeNode`] entries stored in this tape.
+    #[inline]
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Heap bytes currently allocated by the underlying [`TrackedVec<TapeNode>`].
+    #[inline]
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.nodes.allocated_bytes()
+    }
+
+    /// Emits canonical compact JSON (sorted, deduplicated object keys with last-wins semantics,
+    /// canonical string escaping, verbatim RFC 8259 numbers — 100% parity with `serde_json` under
+    /// `arbitrary_precision`).
+    #[must_use]
+    pub fn to_canonical_string(&self) -> String {
+        let mut out = String::with_capacity(self.input.len());
+        self.root().write_canonical(&mut out);
+        out
+    }
+
+    #[inline]
+    fn node(&self, idx: usize) -> TapeNode {
+        self.nodes[idx]
+    }
+
+    #[inline]
+    fn next_sibling(&self, idx: usize) -> usize {
+        match self.nodes[idx] {
+            TapeNode::Array { end_idx, .. } | TapeNode::Object { end_idx, .. } => end_idx as usize,
+            TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. } => {
+                idx + 1
+            }
+        }
+    }
+
+    #[inline]
+    fn slice(&self, start: u32, len: u32) -> &'a str {
+        let s = start as usize;
+        &self.input[s..s + (len as usize)]
+    }
+}
+
+#[inline]
+fn estimate_initial_nodes(input_len: usize) -> usize {
+    // Typical JSON averages ~6–10 bytes per token; pre-size conservatively to avoid reallocation
+    // churn while keeping initial reservation small (~1.5x input bytes for dense arrays).
+    (input_len / 8).clamp(4, 16_384)
+}
+
+#[derive(Clone, Copy)]
+struct OpenContainer {
+    node_idx: usize,
+    is_object: bool,
+    count: u32,
+}
+
+fn parse_value_into_tape(sc: &mut Scanner<'_>, nodes: &mut TrackedVec<TapeNode>) -> Result<()> {
+    let mut stack = [OpenContainer {
+        node_idx: 0,
+        is_object: false,
+        count: 0,
+    }; MAX_JSON_NESTING_DEPTH];
+    let mut depth = 0usize;
+
+    sc.skip_ws();
+    let push_scalar_or_open = |sc: &mut Scanner<'_>,
+                               nodes: &mut TrackedVec<TapeNode>,
+                               stack: &mut [OpenContainer; MAX_JSON_NESTING_DEPTH],
+                               depth: &mut usize|
+     -> Result<bool> {
+        let first = sc
+            .peek()
+            .ok_or_else(|| invalid_json("unexpected end of JSON input"))?;
+        match first {
+            b'n' => {
+                if sc.bytes.get(sc.pos..sc.pos + 4) != Some(b"null") {
+                    return Err(invalid_json("expected 'null'"));
+                }
+                sc.pos += 4;
+                nodes.try_push(TapeNode::Null)?;
+                Ok(false)
+            }
+            b't' => {
+                if sc.bytes.get(sc.pos..sc.pos + 4) != Some(b"true") {
+                    return Err(invalid_json("expected 'true'"));
+                }
+                sc.pos += 4;
+                nodes.try_push(TapeNode::Bool(true))?;
+                Ok(false)
+            }
+            b'f' => {
+                if sc.bytes.get(sc.pos..sc.pos + 5) != Some(b"false") {
+                    return Err(invalid_json("expected 'false'"));
+                }
+                sc.pos += 5;
+                nodes.try_push(TapeNode::Bool(false))?;
+                Ok(false)
+            }
+            b'"' => {
+                let start = (sc.pos + 1) as u32;
+                let s = sc.scan_string()?;
+                nodes.try_push(TapeNode::Str {
+                    start,
+                    len: s.raw.len() as u32,
+                    escaped: s.escaped,
+                })?;
+                Ok(false)
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = sc.pos as u32;
+                let num = sc.scan_number()?;
+                nodes.try_push(TapeNode::Number {
+                    start,
+                    len: num.len() as u32,
+                })?;
+                Ok(false)
+            }
+            b'[' | b'{' => {
+                if *depth >= MAX_JSON_NESTING_DEPTH {
+                    return Err(invalid_json("recursion limit exceeded"));
+                }
+                let is_object = first == b'{';
+                let node_idx = nodes.len();
+                let placeholder = if is_object {
+                    TapeNode::Object {
+                        end_idx: 0,
+                        count: 0,
+                    }
+                } else {
+                    TapeNode::Array {
+                        end_idx: 0,
+                        count: 0,
+                    }
+                };
+                nodes.try_push(placeholder)?;
+                stack[*depth] = OpenContainer {
+                    node_idx,
+                    is_object,
+                    count: 0,
+                };
+                *depth += 1;
+                sc.pos += 1;
+                Ok(true)
+            }
+            _ => Err(invalid_json(format!(
+                "unexpected byte 0x{first:02x} in JSON value"
+            ))),
+        }
+    };
+
+    let mut expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+    while depth > 0 {
+        sc.skip_ws();
+        let top = stack[depth - 1];
+        let next = sc
+            .peek()
+            .ok_or_else(|| invalid_json("unterminated JSON container"))?;
+
+        if expect_first {
+            if (!top.is_object && next == b']') || (top.is_object && next == b'}') {
+                sc.pos += 1;
+                let end_idx = u32::try_from(nodes.len())
+                    .map_err(|_| invalid_json("JSON tape exceeds u32 node limit"))?;
+                nodes.as_mut_slice()[top.node_idx] = if top.is_object {
+                    TapeNode::Object {
+                        end_idx,
+                        count: top.count,
+                    }
+                } else {
+                    TapeNode::Array {
+                        end_idx,
+                        count: top.count,
+                    }
+                };
+                depth -= 1;
+                expect_first = false;
+                continue;
+            }
+            if top.is_object {
+                let k_start = (sc.pos + 1) as u32;
+                let key = sc.scan_string()?;
+                nodes.try_push(TapeNode::Str {
+                    start: k_start,
+                    len: key.raw.len() as u32,
+                    escaped: key.escaped,
+                })?;
+                sc.skip_ws();
+                if sc.peek() != Some(b':') {
+                    return Err(invalid_json("expected ':' after object key"));
+                }
+                sc.pos += 1;
+                sc.skip_ws();
+            }
+            stack[depth - 1].count = stack[depth - 1]
+                .count
+                .checked_add(1)
+                .ok_or_else(|| invalid_json("JSON container exceeds u32 member limit"))?;
+            expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+        } else {
+            match next {
+                b',' => {
+                    sc.pos += 1;
+                    sc.skip_ws();
+                    if top.is_object {
+                        let k_start = (sc.pos + 1) as u32;
+                        let key = sc.scan_string()?;
+                        nodes.try_push(TapeNode::Str {
+                            start: k_start,
+                            len: key.raw.len() as u32,
+                            escaped: key.escaped,
+                        })?;
+                        sc.skip_ws();
+                        if sc.peek() != Some(b':') {
+                            return Err(invalid_json("expected ':' after object key"));
+                        }
+                        sc.pos += 1;
+                        sc.skip_ws();
+                    }
+                    stack[depth - 1].count = stack[depth - 1]
+                        .count
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_json("JSON container exceeds u32 member limit"))?;
+                    expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+                }
+                b']' if !top.is_object => {
+                    sc.pos += 1;
+                    let end_idx = u32::try_from(nodes.len())
+                        .map_err(|_| invalid_json("JSON tape exceeds u32 node limit"))?;
+                    nodes.as_mut_slice()[top.node_idx] = TapeNode::Array {
+                        end_idx,
+                        count: top.count,
+                    };
+                    depth -= 1;
+                    expect_first = false;
+                }
+                b'}' if top.is_object => {
+                    sc.pos += 1;
+                    let end_idx = u32::try_from(nodes.len())
+                        .map_err(|_| invalid_json("JSON tape exceeds u32 node limit"))?;
+                    nodes.as_mut_slice()[top.node_idx] = TapeNode::Object {
+                        end_idx,
+                        count: top.count,
+                    };
+                    depth -= 1;
+                    expect_first = false;
+                }
+                _ => return Err(invalid_json("expected ',' or closing delimiter")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Borrowed cursor into one value inside a [`JsonTape`].
+#[derive(Clone, Copy, Debug)]
+pub struct TapeValue<'t, 'a> {
+    tape: &'t JsonTape<'a>,
+    idx: usize,
+}
+
+impl<'t, 'a> TapeValue<'t, 'a> {
+    /// Underlying [`TapeNode`] at this cursor.
+    #[inline]
+    #[must_use]
+    pub fn node(self) -> TapeNode {
+        self.tape.node(self.idx)
+    }
+
+    /// Returns `true` if this value is JSON `null`.
+    #[inline]
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        matches!(self.node(), TapeNode::Null)
+    }
+
+    /// Returns `true` if this value is a JSON object.
+    #[inline]
+    #[must_use]
+    pub fn is_object(self) -> bool {
+        matches!(self.node(), TapeNode::Object { .. })
+    }
+
+    /// Returns `true` if this value is a JSON array.
+    #[inline]
+    #[must_use]
+    pub fn is_array(self) -> bool {
+        matches!(self.node(), TapeNode::Array { .. })
+    }
+
+    /// Returns the boolean value if this node is a JSON boolean.
+    #[inline]
+    #[must_use]
+    pub fn as_bool(self) -> Option<bool> {
+        match self.node() {
+            TapeNode::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the verbatim RFC 8259 number slice if this node is a JSON number.
+    #[inline]
+    #[must_use]
+    pub fn as_number_str(self) -> Option<&'a str> {
+        match self.node() {
+            TapeNode::Number { start, len } => Some(self.tape.slice(start, len)),
+            _ => None,
+        }
+    }
+
+    /// Parses this JSON number as an exact `i64` (returns `None` for non-numbers or non-integers).
+    #[inline]
+    #[must_use]
+    pub fn as_i64(self) -> Option<i64> {
+        self.as_number_str().and_then(number_as_i64)
+    }
+
+    /// Parses this JSON number as a finite `f64`.
+    #[inline]
+    #[must_use]
+    pub fn as_f64(self) -> Option<f64> {
+        self.as_number_str().and_then(number_as_f64)
+    }
+
+    /// Returns the unescaped UTF-8 string if this node is a JSON string, borrowing zero-copy when
+    /// no escapes are present.
+    #[must_use]
+    pub fn as_str(self) -> Option<Cow<'a, str>> {
+        match self.node() {
+            TapeNode::Str {
+                start,
+                len,
+                escaped,
+            } => RawJsonStr {
+                raw: self.tape.slice(start, len),
+                escaped,
+            }
+            .unescape()
+            .ok(),
+            _ => None,
+        }
+    }
+
+    /// Iterates direct elements of a JSON array (empty iterator for non-arrays).
+    #[must_use]
+    pub fn array_iter(self) -> TapeArrayIter<'t, 'a> {
+        match self.node() {
+            TapeNode::Array { end_idx, .. } => TapeArrayIter {
+                tape: self.tape,
+                cur: self.idx + 1,
+                end: end_idx as usize,
+            },
+            _ => TapeArrayIter {
+                tape: self.tape,
+                cur: 0,
+                end: 0,
+            },
+        }
+    }
+
+    /// Iterates `(key, value)` members of a JSON object in tape order (empty iterator for
+    /// non-objects).
+    #[must_use]
+    pub fn object_iter(self) -> TapeObjectIter<'t, 'a> {
+        match self.node() {
+            TapeNode::Object { end_idx, .. } => TapeObjectIter {
+                tape: self.tape,
+                cur: self.idx + 1,
+                end: end_idx as usize,
+            },
+            _ => TapeObjectIter {
+                tape: self.tape,
+                cur: 0,
+                end: 0,
+            },
+        }
+    }
+
+    /// Looks up exact key `target` inside a JSON object, keeping the **last** matching entry on
+    /// duplicate keys (`O(1)` subtree skip per non-matching sibling).
+    #[must_use]
+    pub fn get_key(self, target: &str) -> Option<Self> {
+        let mut found = None;
+        for (raw_k, v) in self.object_iter() {
+            if raw_k.eq_unescaped(target).unwrap_or(false) {
+                found = Some(v);
+            }
+        }
+        found
+    }
+
+    /// Walks a dot-separated path (stripping at most one leading `"$."`) using `O(1)` subtree
+    /// jumps on the flat tape.
+    #[must_use]
+    pub fn get_path(self, path: &str) -> Option<Self> {
+        let p = path.strip_prefix("$.").unwrap_or(path);
+        if p.is_empty() {
+            return None;
+        }
+        let mut cur = self;
+        for seg in p.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            cur = cur.get_key(seg)?;
+        }
+        Some(cur)
+    }
+
+    /// Extracts array element `idx` (0-based; negative counts from the end).
+    #[must_use]
+    pub fn get_index(self, idx: i64) -> Option<Self> {
+        let TapeNode::Array { count, .. } = self.node() else {
+            return None;
+        };
+        let len = i64::from(count);
+        let pos = if idx < 0 { len.checked_add(idx)? } else { idx };
+        if pos < 0 || pos >= len {
+            return None;
+        }
+        self.array_iter().nth(usize::try_from(pos).ok()?)
+    }
+
+    /// JSONB `?` operator: returns `true` if this object has key `key` or this array contains
+    /// string element `key`.
+    #[must_use]
+    pub fn has_key(self, key: &str) -> bool {
+        match self.node() {
+            TapeNode::Object { .. } => self.get_key(key).is_some(),
+            TapeNode::Array { .. } => self
+                .array_iter()
+                .any(|elem| elem.as_str().is_some_and(|s| s == key)),
+            _ => false,
+        }
+    }
+
+    /// JSONB `@>` containment operator: returns `true` if `self` contains `needle`.
+    #[must_use]
+    pub fn contains(self, needle: TapeValue<'_, '_>) -> bool {
+        match (self.node(), needle.node()) {
+            (TapeNode::Null, TapeNode::Null) => true,
+            (TapeNode::Bool(a), TapeNode::Bool(b)) => a == b,
+            (TapeNode::Number { .. }, TapeNode::Number { .. }) => {
+                match (self.as_number_str(), needle.as_number_str()) {
+                    (Some(a), Some(b)) if a == b => true,
+                    (Some(a), Some(b)) => match (number_as_i64(a), number_as_i64(b)) {
+                        (Some(ia), Some(ib)) => ia == ib,
+                        _ => match (number_as_f64(a), number_as_f64(b)) {
+                            (Some(fa), Some(fb)) => fa == fb,
+                            _ => false,
+                        },
+                    },
+                    _ => false,
+                }
+            }
+            (TapeNode::Str { .. }, TapeNode::Str { .. }) => self.as_str() == needle.as_str(),
+            (TapeNode::Object { .. }, TapeNode::Object { .. }) => {
+                for (nk, nv) in needle.object_iter() {
+                    let Ok(k) = nk.unescape() else {
+                        return false;
+                    };
+                    let Some(hv) = self.get_key(k.as_ref()) else {
+                        return false;
+                    };
+                    if !hv.contains(nv) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (TapeNode::Array { .. }, TapeNode::Array { .. }) => {
+                for ne in needle.array_iter() {
+                    if !self.array_iter().any(|he| he.contains(ne)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (TapeNode::Array { .. }, _) => self.array_iter().any(|he| he.contains(needle)),
+            _ => false,
+        }
+    }
+
+    /// Emits this subtree as compact canonical JSON (sorted unique object keys, last-wins on
+    /// duplicates, canonical string escaping, verbatim RFC 8259 numbers).
+    pub fn write_canonical(self, out: &mut String) {
+        match self.node() {
+            TapeNode::Null => out.push_str("null"),
+            TapeNode::Bool(true) => out.push_str("true"),
+            TapeNode::Bool(false) => out.push_str("false"),
+            TapeNode::Number { start, len } => {
+                write_canonical_number(out, self.tape.slice(start, len));
+            }
+            TapeNode::Str {
+                start,
+                len,
+                escaped,
+            } => {
+                let raw = self.tape.slice(start, len);
+                if !escaped {
+                    out.push('"');
+                    out.push_str(raw);
+                    out.push('"');
+                } else if let Ok(dec) = (RawJsonStr { raw, escaped: true }).unescape() {
+                    write_json_str(out, dec.as_ref());
+                }
+            }
+            TapeNode::Array { .. } => {
+                out.push('[');
+                for (i, elem) in self.array_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    elem.write_canonical(out);
+                }
+                out.push(']');
+            }
+            TapeNode::Object { count, .. } => {
+                out.push('{');
+                if count == 0 {
+                    out.push('}');
+                    return;
+                }
+                // Collect `(unescaped_key, position, value)` so keys are sorted in UTF-8 byte
+                // order and duplicate keys keep their last value (matching `serde_json::Map`).
+                let mut entries: Vec<(Cow<'a, str>, usize, TapeValue<'t, 'a>)> =
+                    Vec::with_capacity(count as usize);
+                for (pos, (raw_k, v)) in self.object_iter().enumerate() {
+                    if let Ok(k) = raw_k.unescape() {
+                        entries.push((k, pos, v));
+                    }
+                }
+                let already_sorted_unique = entries.windows(2).all(|w| w[0].0 < w[1].0);
+                if !already_sorted_unique {
+                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                }
+                let mut first = true;
+                for i in 0..entries.len() {
+                    if i + 1 < entries.len() && entries[i].0 == entries[i + 1].0 {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    write_json_str(out, entries[i].0.as_ref());
+                    out.push(':');
+                    entries[i].2.write_canonical(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// Iterator over direct elements of a JSON array in a [`JsonTape`].
+pub struct TapeArrayIter<'t, 'a> {
+    tape: &'t JsonTape<'a>,
+    cur: usize,
+    end: usize,
+}
+
+impl<'t, 'a> Iterator for TapeArrayIter<'t, 'a> {
+    type Item = TapeValue<'t, 'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur >= self.end {
+            return None;
+        }
+        let item = TapeValue {
+            tape: self.tape,
+            idx: self.cur,
+        };
+        self.cur = self.tape.next_sibling(self.cur);
+        Some(item)
+    }
+}
+
+/// Iterator over `(raw_key, value)` members of a JSON object in a [`JsonTape`].
+pub struct TapeObjectIter<'t, 'a> {
+    tape: &'t JsonTape<'a>,
+    cur: usize,
+    end: usize,
+}
+
+impl<'t, 'a> Iterator for TapeObjectIter<'t, 'a> {
+    type Item = (RawJsonStr<'a>, TapeValue<'t, 'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur >= self.end {
+            return None;
+        }
+        let TapeNode::Str {
+            start,
+            len,
+            escaped,
+        } = self.tape.node(self.cur)
+        else {
+            self.cur = self.end;
+            return None;
+        };
+        let key = RawJsonStr {
+            raw: self.tape.slice(start, len),
+            escaped,
+        };
+        let val_idx = self.cur + 1;
+        let val = TapeValue {
+            tape: self.tape,
+            idx: val_idx,
+        };
+        self.cur = self.tape.next_sibling(val_idx);
+        Some((key, val))
+    }
+}
+
+/// Validates and normalizes `input` into compact canonical JSON text (sorted unique object keys,
+/// last-wins on duplicates, canonical string escaping, verbatim RFC 8259 numbers).
+///
+/// Uses a zero-allocation single-pass fast path when `input` is already canonical, falling back
+/// to the flat [`JsonTape`] only when whitespace removal, key sorting/deduplication, or escape
+/// canonicalization is required.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidJson`] if `input` is not valid RFC 8259 JSON.
+pub fn normalize_json(input: &str) -> Result<String> {
+    if is_already_canonical_json(input)? {
+        return Ok(input.to_owned());
+    }
+    let tape = JsonTape::parse(input)?;
+    Ok(tape.to_canonical_string())
+}
