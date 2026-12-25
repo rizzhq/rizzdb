@@ -113,6 +113,17 @@ impl AggState {
         Self(self.0.with_input(ty))
     }
 
+    /// Configures an integer `SUM` state to finalize as `Decimal(38, 0)` instead of narrowing
+    /// back to `Int64` (used by partial `AVG` pre-aggregation to preserve exact `i128` sums
+    /// without per-row casting).
+    #[must_use]
+    pub(crate) fn with_widened_int_sum(mut self, widen: bool) -> Self {
+        if let Kind::Sum { widen_int, .. } = &mut self.0 {
+            *widen_int = widen;
+        }
+        self
+    }
+
     /// One row of `COUNT(*)`.
     pub fn push_star(&mut self) {
         self.0.push_star();
@@ -182,6 +193,8 @@ enum Kind {
         /// Every input so far was `Int64`: the sum is `int8` and may pass `i64` only on the way
         /// (ADR-0058, amended).
         ints: bool,
+        /// When `true`, an integer sum finalizes as `Decimal(38, 0)` instead of checking `i64`.
+        widen_int: bool,
     },
     Avg {
         distinct: Option<HashSet<SqlSetKey>>,
@@ -227,11 +240,13 @@ impl Kind {
                 distinct: None,
                 acc: None,
                 ints: true,
+                widen_int: false,
             },
             AggFunc::SumDistinct => Self::Sum {
                 distinct: Some(HashSet::new()),
                 acc: None,
                 ints: true,
+                widen_int: false,
             },
             AggFunc::Avg => Self::Avg {
                 distinct: None,
@@ -372,6 +387,7 @@ impl Kind {
                 distinct,
                 acc,
                 ints,
+                ..
             } => {
                 if let Some(set) = distinct {
                     let bytes = if mem.metered() {
@@ -545,10 +561,23 @@ impl Kind {
             Self::CountDistinct(set) => {
                 Ok(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
             }
-            // An integer sum widens only on the way; its result is `int8` or an overflow.
+            // An integer sum widens only on the way; its result is `int8` or an overflow,
+            // except when widened to `Decimal(38, 0)` for partial `AVG` pre-aggregation.
             Self::Sum {
                 acc: Some(acc),
                 ints: true,
+                widen_int: true,
+                ..
+            } => match acc.as_i64() {
+                Some(x) => DataType::decimal(38, 0)
+                    .expect("valid decimal")
+                    .sum_finish(i128::from(x)),
+                None => Ok(acc),
+            },
+            Self::Sum {
+                acc: Some(acc),
+                ints: true,
+                widen_int: false,
                 ..
             } => acc.finish_int_sum(),
             Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),

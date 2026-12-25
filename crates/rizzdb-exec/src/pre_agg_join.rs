@@ -1125,11 +1125,12 @@ fn try_plan_star(
     }
 
     // Build Stage-1 aggregates and optional Stage-2 algebraic combiners (including AVG -> (SUM, COUNT)).
-    let (stage1_aggs, reagg) = if all_pks_covered {
+    let (stage1_aggs, stage1_widen, reagg) = if all_pks_covered {
         let remapped: Vec<PlanAgg> = ap.aggs.iter().map(|a| remap_agg(a, fact_base)).collect();
-        (remapped, None)
+        (remapped, Vec::new(), None)
     } else {
         let mut s1: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
+        let mut s1_widen: Vec<bool> = Vec::with_capacity(ap.aggs.len());
         let mut s2: Vec<Stage2Agg> = Vec::with_capacity(ap.aggs.len());
         for agg in &ap.aggs {
             match agg {
@@ -1137,26 +1138,18 @@ fn try_plan_star(
                     let input_type = arg.data_type();
                     let shifted_arg = shift_slots(arg.clone(), fact_base);
                     let shifted_flt = flt.clone().map(|e| shift_slots(e, fact_base));
-                    // Widen integer `AVG` Stage-1 `SUM` to `Decimal(38, 0)` so intermediate sums
-                    // never overflow `i64` prematurely (`AvgAcc` uses `i128`).
-                    let sum_arg = if input_type.is_some_and(DataType::is_integer) {
-                        TypedExpr::Cast {
-                            expr: Box::new(shifted_arg.clone()),
-                            target: rizzdb_core::CastTarget::Scalar {
-                                data_type: DataType::decimal(38, 0).expect("valid decimal"),
-                                bound: None,
-                            },
-                        }
-                    } else {
-                        shifted_arg.clone()
-                    };
+                    // Accumulate integer inputs natively in `i128` (`Aggregator` / `AggState`)
+                    // and widen only at per-group finalization to `Decimal(38, 0)`, avoiding
+                    // per-row casting while preventing premature `i64` overflow.
+                    let widen_sum = input_type.is_some_and(DataType::is_integer);
                     let sum_col = s1.len();
                     s1.push(PlanAgg::Std(
                         AggFunc::Sum,
-                        Some(sum_arg),
+                        Some(shifted_arg.clone()),
                         shifted_flt.clone(),
                         Vec::new(),
                     ));
+                    s1_widen.push(widen_sum);
                     let count_col = s1.len();
                     s1.push(PlanAgg::Std(
                         AggFunc::Count,
@@ -1164,6 +1157,7 @@ fn try_plan_star(
                         shifted_flt,
                         Vec::new(),
                     ));
+                    s1_widen.push(false);
                     s2.push(Stage2Agg::Avg {
                         sum_col,
                         count_col,
@@ -1174,6 +1168,7 @@ fn try_plan_star(
                     let combiner = stage2_combiner(other)?;
                     let stage1_col = s1.len();
                     s1.push(remap_agg(other, fact_base));
+                    s1_widen.push(false);
                     s2.push(Stage2Agg::Combine {
                         func: combiner,
                         stage1_col,
@@ -1181,7 +1176,7 @@ fn try_plan_star(
                 }
             }
         }
-        (s1, Some(s2))
+        (s1, s1_widen, Some(s2))
     };
 
     // Collect needed columns per dimension (always placing `pk_col` at local slot 0).
@@ -1313,7 +1308,12 @@ fn try_plan_star(
         outer_refs: Vec::new(),
         locking: Vec::new(),
     };
-    let fact_agg = aggregate::plan_from_parts(&fact_select, fact_fk_exprs, stage1_aggs)?;
+    let fact_agg = aggregate::plan_from_parts_with_widened(
+        &fact_select,
+        fact_fk_exprs,
+        stage1_aggs,
+        &stage1_widen,
+    )?;
     let fact_table = match fact_from {
         BoundFrom::Table { table_id, .. } => Some(*table_id),
         _ => None,

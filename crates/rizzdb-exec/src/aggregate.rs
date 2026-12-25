@@ -80,6 +80,18 @@ pub(crate) fn plan_from_parts(
     groups: Vec<TypedExpr>,
     aggs: Vec<PlanAgg>,
 ) -> Option<Aggregate> {
+    plan_from_parts_with_widened(s, groups, aggs, &[])
+}
+
+/// Like [`plan_from_parts`], with per-aggregate `widen_int_sums` flags requesting that an
+/// integer `SUM` finalize directly to `Decimal(38, 0)` without per-row casting or premature
+/// `i64` overflow checks (used by `PreAggJoin` Stage-1 `AVG` decomposition).
+pub(crate) fn plan_from_parts_with_widened(
+    s: &BoundSelect,
+    groups: Vec<TypedExpr>,
+    aggs: Vec<PlanAgg>,
+    widen_int_sums: &[bool],
+) -> Option<Aggregate> {
     let mut inputs = groups.clone();
     let mut args = Vec::with_capacity(aggs.len());
     let push = |e: &TypedExpr, inputs: &mut Vec<TypedExpr>| {
@@ -160,10 +172,17 @@ pub(crate) fn plan_from_parts(
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let input = select::plan_rows(&inner, &columns)?;
+    let wide_dec = DataType::decimal(38, 0).expect("valid decimal");
     let types: Vec<DataType> = groups
         .iter()
         .map(|g| g.describe_data_type().unwrap_or(DataType::Int64))
-        .chain(aggs.iter().map(PlanAgg::data_type))
+        .chain(aggs.iter().enumerate().map(|(i, a)| {
+            if widen_int_sums.get(i).copied().unwrap_or(false) {
+                wide_dec
+            } else {
+                a.data_type()
+            }
+        }))
         .collect();
     let kernel = kernel_query(&columns, groups.len(), &aggs, &args, &types);
     Some(Aggregate {
@@ -212,6 +231,7 @@ fn kernel_query(
     if inputs[..groups].iter().any(|(_, t)| *t == DataType::Json) {
         return None;
     }
+    let wide_dec = DataType::decimal(38, 0).expect("valid decimal");
     let mut bound = Vec::with_capacity(aggs.len());
     for ((a, arg_pos), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
         if arg_pos.filter.is_some() || !arg_pos.order.is_empty() {
@@ -243,7 +263,9 @@ fn kernel_query(
             },
             Some(i) => {
                 let input = inputs[i].1;
-                if func.output_type(input) != Some(*ty) {
+                let widened_int_sum =
+                    *func == AggFunc::Sum && input.is_integer() && *ty == wide_dec;
+                if !widened_int_sum && func.output_type(input) != Some(*ty) {
                     return None;
                 }
                 BoundAgg {
@@ -765,6 +787,51 @@ impl Aggregate {
         Ok(KernelOutcome::Done(out.into_iter().collect(), held))
     }
 
+    /// Creates fresh [`AggState`]s for one group, widening integer `SUM` outputs when `self.types`
+    /// requests `Decimal(38, 0)` (partial `AVG` pre-aggregation).
+    fn make_agg_states(&self) -> Vec<AggState> {
+        self.aggs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let st = AggState::for_plan(a);
+                if self.types[self.groups + i].is_decimal()
+                    && matches!(
+                        a,
+                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Sum, Some(arg), _, _)
+                            if arg.data_type().is_some_and(DataType::is_integer)
+                    )
+                {
+                    st.with_widened_int_sum(true)
+                } else {
+                    st
+                }
+            })
+            .collect()
+    }
+
+    /// Non-distinct equivalent of [`Self::make_agg_states`] for external sort-aggregation.
+    fn make_agg_states_non_distinct(&self) -> Vec<AggState> {
+        self.aggs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let st = AggState::for_plan_non_distinct(a);
+                if self.types[self.groups + i].is_decimal()
+                    && matches!(
+                        a,
+                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Sum, Some(arg), _, _)
+                            if arg.data_type().is_some_and(DataType::is_integer)
+                    )
+                {
+                    st.with_widened_int_sum(true)
+                } else {
+                    st
+                }
+            })
+            .collect()
+    }
+
     fn fold_rows<'a>(
         &'a self,
         env: Env<'a>,
@@ -809,7 +876,7 @@ impl Aggregate {
                             }
                         }
                         index.insert(set, groups.len());
-                        groups.push((key, self.aggs.iter().map(AggState::for_plan).collect()));
+                        groups.push((key, self.make_agg_states()));
                         groups.len() - 1
                     }
                 };
@@ -883,10 +950,7 @@ impl Aggregate {
             }
         }
         if groups.is_empty() && self.groups == 0 {
-            groups.push((
-                Vec::new(),
-                self.aggs.iter().map(AggState::for_plan).collect(),
-            ));
+            groups.push((Vec::new(), self.make_agg_states()));
         }
         Ok(RowsOutcome::Done(Box::new(FinishedGroupsIter {
             groups: groups.into_iter(),
@@ -925,8 +989,7 @@ impl Aggregate {
             }
             sf.finish_write()?;
             if !saw_any {
-                let empty_states: Vec<AggState> =
-                    self.aggs.iter().map(AggState::for_plan).collect();
+                let empty_states: Vec<AggState> = self.make_agg_states();
                 return Ok(Box::new(FinishedGroupsIter {
                     groups: vec![(Vec::new(), empty_states)].into_iter(),
                     types: &self.types,
@@ -1172,7 +1235,7 @@ impl<'a> SpilledAggregateIter<'a> {
                         }
                     }
                     index.insert(set, groups.len());
-                    groups.push((key, self.agg.aggs.iter().map(AggState::for_plan).collect()));
+                    groups.push((key, self.agg.make_agg_states()));
                     groups.len() - 1
                 }
             };
@@ -1362,12 +1425,7 @@ impl<'a> SortedAggIter<'a> {
         let g = self.agg.groups;
         let key: Vec<Value> = first[..g].to_vec();
         let key_set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
-        let mut states: Vec<AggState> = self
-            .agg
-            .aggs
-            .iter()
-            .map(AggState::for_plan_non_distinct)
-            .collect();
+        let mut states: Vec<AggState> = self.agg.make_agg_states_non_distinct();
         let mut held = Reservation::new(self.rc);
 
         // Helper closure to fold non-distinct aggregates from one raw row.
