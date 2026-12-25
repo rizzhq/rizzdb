@@ -1991,10 +1991,10 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("VALUES") {
             let mut rows = Vec::new();
             loop {
-                self.bump_nodes(1)?;
                 self.expect(&Token::LParen)?;
                 let mut vals = Vec::new();
                 loop {
+                    Limit::Columns.check(vals.len() + 1, || "VALUES row".into())?;
                     vals.push(self.parse_insert_value()?);
                     if !self.consume_if(&Token::Comma) {
                         break;
@@ -2103,10 +2103,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_insert_value(&mut self) -> Result<InsertValue> {
-        self.bump_nodes(1)?;
         if self.eat_kw("DEFAULT") {
             return Ok(InsertValue::Default);
         }
+        // Flat scalar literals and parameters in `INSERT ... VALUES` carry no expression tree and
+        // are already bounded by `Limit::Tokens`, `Limit::Columns`, and `QueryMemoryPool`
+        // (ADR-0066), so parse them directly without charging `Limit::AstNodes`. Compound
+        // expressions fall through to `parse_expr()` and remain fully bounded by `Limit::AstNodes`
+        // and `Limit::ExprDepth`.
         let save = self.pos;
         if let Some(dec) = self.try_take_decimal_text()
             && matches!(self.peek(), Some(Token::Comma | Token::RParen))
@@ -2114,6 +2118,36 @@ impl<'a> Parser<'a> {
             return Ok(InsertValue::DecimalText(dec));
         }
         self.pos = save;
+        if let Some(&Token::Param(idx)) = self.peek()
+            && matches!(self.peek_next(), Some(Token::Comma | Token::RParen))
+        {
+            self.pos += 1;
+            return Ok(InsertValue::Expr(SqlExpr::Param(idx)));
+        }
+        let flat_scalar = match self.peek() {
+            Some(Token::Int(_) | Token::Float(_) | Token::Str(_)) => {
+                matches!(self.peek_next(), Some(Token::Comma | Token::RParen))
+            }
+            Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("NULL")
+                    || s.eq_ignore_ascii_case("TRUE")
+                    || s.eq_ignore_ascii_case("FALSE") =>
+            {
+                matches!(self.peek_next(), Some(Token::Comma | Token::RParen))
+            }
+            Some(Token::Minus)
+                if matches!(self.peek_next(), Some(Token::Int(_) | Token::Float(_))) =>
+            {
+                matches!(
+                    self.tokens.get(self.pos + 2),
+                    Some(Token::Comma | Token::RParen)
+                )
+            }
+            _ => false,
+        };
+        if flat_scalar {
+            return Ok(InsertValue::Expr(SqlExpr::Literal(self.parse_literal()?)));
+        }
         Ok(InsertValue::Expr(self.parse_expr()?))
     }
 
@@ -5669,6 +5703,71 @@ mod tests {
         let err = parse_sql(&too_many_tokens).unwrap_err();
         assert!(
             err.to_string().contains("maximum token limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn bulk_insert_values_flat_literals_and_limits() {
+        // 1. 5,000 rows x 16 flat scalar columns (80,000 cells, ~175k tokens) parses cleanly
+        // without exhausting Limit::AstNodes, preserving exact literal/decimal/default ASTs.
+        let mut bulk = String::from("INSERT INTO facts VALUES ");
+        for i in 0..5_000 {
+            if i > 0 {
+                bulk.push_str(", ");
+            }
+            bulk.push_str(&format!(
+                "({i}, -1, 100, 3, 1700000000, 42000, 5, 0.25, true, 'paid', 'tag-1', 'lbl', NULL, -9.5, DEFAULT, $1)"
+            ));
+        }
+        let Statement::Insert {
+            source: super::InsertSource::Values(rows),
+            ..
+        } = parse_sql(&bulk).expect("5000x16 flat INSERT VALUES must parse")
+        else {
+            panic!("expected INSERT VALUES");
+        };
+        assert_eq!(rows.len(), 5_000);
+        assert_eq!(rows[0].len(), 16);
+        assert!(matches!(
+            rows[0][0],
+            super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Int32(0)))
+        ));
+        assert!(matches!(
+            rows[0][1],
+            super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Int32(-1)))
+        ));
+        assert!(matches!(rows[0][7], super::InsertValue::DecimalText(_)));
+        assert!(matches!(
+            rows[0][12],
+            super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Null))
+        ));
+        assert!(matches!(rows[0][13], super::InsertValue::DecimalText(ref s) if s == "-9.5"));
+        assert!(matches!(rows[0][14], super::InsertValue::Default));
+        assert!(matches!(
+            rows[0][15],
+            super::InsertValue::Expr(super::SqlExpr::Param(1))
+        ));
+
+        // 2. Compound expressions inside VALUES still count toward Limit::AstNodes.
+        let mut complex = String::from("INSERT INTO t VALUES ");
+        for i in 0..(crate::limits::MAX_AST_NODES / 4 + 100) {
+            if i > 0 {
+                complex.push_str(", ");
+            }
+            complex.push_str("(1 + 2)");
+        }
+        let err = parse_sql(&complex).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum complexity"),
+            "unexpected error: {err}"
+        );
+
+        // 3. VALUES rows exceeding Limit::Columns fail cleanly.
+        let wide_row = vec!["1"; crate::limits::MAX_COLUMNS + 1].join(", ");
+        let err = parse_sql(&format!("INSERT INTO t VALUES ({wide_row})")).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum column limit"),
             "unexpected error: {err}"
         );
     }
