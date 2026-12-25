@@ -81,7 +81,7 @@ jobs:
         env:
           XTASK_NO_CACHE: "1"
       - run: cargo xtask count-lines
-      - run: cargo xtask health --check-coverage
+      - run: cargo xtask health --check
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
       - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
       # Release type-check catches `#[cfg(debug_assertions)]` drift before downstream `Deploy demo`.

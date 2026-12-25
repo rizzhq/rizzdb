@@ -415,7 +415,7 @@ def pre_push_steps(
         ("check-closeout tests", [sys.executable, "scripts/tests/check_closeout_test.py"], {}),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], xtask_env),
         ("xtask count-lines", ["cargo", "xtask", "count-lines"], {}),
-        ("xtask health --check-coverage", ["cargo", "xtask", "health", "--check-coverage"], {}),
+        ("xtask health --check", ["cargo", "xtask", "health", "--check"], {}),
         (
             "clippy (all targets)",
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
