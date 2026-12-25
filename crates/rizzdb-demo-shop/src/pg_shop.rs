@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +91,8 @@ pub struct PgShopApp {
     metrics_url: Option<String>,
     telemetry: Mutex<TelemetryState>,
     id_seq: AtomicU64,
+    watermarks_ready: AtomicBool,
+    watermarks_lock: Mutex<()>,
     next_order_id: AtomicI64,
     next_item_id: AtomicI64,
     next_cart_id: AtomicI64,
@@ -98,25 +100,72 @@ pub struct PgShopApp {
 }
 
 impl PgShopApp {
-    /// Connects to `rizzdb-server` via `cfg` and initializes sequence watermarks over `pgwire`.
-    pub fn connect(cfg: PgConfig, metrics_url: Option<String>) -> Result<Self, String> {
-        let pool = Arc::new(PgPool::connect(cfg)?);
-        let max_id = |tbl: &str| -> i64 {
-            pool.query(&format!("SELECT MAX(id) AS m FROM {tbl}"))
-                .ok()
-                .and_then(|r| r.rows.first().and_then(|row| row.get_i64("m")))
-                .unwrap_or(0)
-        };
-        Ok(Self {
-            next_order_id: AtomicI64::new(max_id("orders") + 1),
-            next_item_id: AtomicI64::new(max_id("order_items") + 1),
-            next_cart_id: AtomicI64::new(max_id("cart_items") + 1),
-            next_review_id: AtomicI64::new(max_id("reviews") + 1),
-            pool,
+    /// Constructs a stateless app without opening a TCP connection or querying watermarks yet.
+    ///
+    /// Call [`Self::ensure_ready`] (or let `/readyz` and write handlers call it lazily) once
+    /// `rizzdb-server` is accepting connections.
+    pub fn new_lazy(cfg: PgConfig, metrics_url: Option<String>) -> Self {
+        Self {
+            pool: Arc::new(PgPool::new_lazy(cfg)),
             metrics_url,
             telemetry: Mutex::new(TelemetryState::default()),
             id_seq: AtomicU64::new(1),
-        })
+            watermarks_ready: AtomicBool::new(false),
+            watermarks_lock: Mutex::new(()),
+            next_order_id: AtomicI64::new(1),
+            next_item_id: AtomicI64::new(1),
+            next_cart_id: AtomicI64::new(1),
+            next_review_id: AtomicI64::new(1),
+        }
+    }
+
+    /// Connects to `rizzdb-server` via `cfg` and initializes sequence watermarks over `pgwire`.
+    pub fn connect(cfg: PgConfig, metrics_url: Option<String>) -> Result<Self, String> {
+        let app = Self::new_lazy(cfg, metrics_url);
+        app.ensure_ready()?;
+        Ok(app)
+    }
+
+    /// Loads `MAX(id) + 1` sequence watermarks from `rizzdb-server` once, propagating any DB
+    /// error so a transient outage never caches `0` as a watermark.
+    pub fn ensure_watermarks(&self) -> Result<(), String> {
+        if self.watermarks_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self
+            .watermarks_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.watermarks_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let max_id = |tbl: &str| -> Result<i64, String> {
+            let res = self
+                .pool
+                .query(&format!("SELECT MAX(id) AS m FROM {tbl}"))?;
+            Ok(res
+                .rows
+                .first()
+                .and_then(|row| row.get_i64("m"))
+                .unwrap_or(0))
+        };
+        let orders = max_id("orders")?;
+        let items = max_id("order_items")?;
+        let cart = max_id("cart_items")?;
+        let reviews = max_id("reviews")?;
+        self.next_order_id.store(orders + 1, Ordering::Relaxed);
+        self.next_item_id.store(items + 1, Ordering::Relaxed);
+        self.next_cart_id.store(cart + 1, Ordering::Relaxed);
+        self.next_review_id.store(reviews + 1, Ordering::Relaxed);
+        self.watermarks_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Verifies live `rizzdb-server` reachability (`SELECT 1`) and ensures watermarks are loaded.
+    pub fn ensure_ready(&self) -> Result<(), String> {
+        let _ = self.pool.query("SELECT 1")?;
+        self.ensure_watermarks()?;
+        Ok(())
     }
 
     fn next_hex_id(&self, width: usize) -> String {
@@ -232,15 +281,17 @@ impl PgShopApp {
     }
 
     fn health(&self, ctx: &mut RequestTraceCtx) -> Result<serde_json::Value, String> {
-        let count = |sql: &str, ctx: &mut RequestTraceCtx| -> i64 {
-            self.timed_query("/api/health", sql, ctx)
-                .ok()
-                .and_then(|r| r.rows.first().and_then(|row| row.get_i64("c")))
-                .unwrap_or(0)
+        let count = |sql: &str, ctx: &mut RequestTraceCtx| -> Result<i64, String> {
+            let res = self.timed_query("/api/health", sql, ctx)?;
+            Ok(res
+                .rows
+                .first()
+                .and_then(|row| row.get_i64("c"))
+                .unwrap_or(0))
         };
-        let products = count("SELECT COUNT(*) AS c FROM products", ctx);
-        let orders = count("SELECT COUNT(*) AS c FROM orders", ctx);
-        let users = count("SELECT COUNT(*) AS c FROM users", ctx);
+        let products = count("SELECT COUNT(*) AS c FROM products", ctx)?;
+        let orders = count("SELECT COUNT(*) AS c FROM orders", ctx)?;
+        let users = count("SELECT COUNT(*) AS c FROM users", ctx)?;
         Ok(json!({
             "ok": true,
             "mode": "pgwire",
@@ -1276,6 +1327,7 @@ impl PgShopApp {
         if title.is_empty() || review_body.is_empty() {
             return Err("title and body are required".to_owned());
         }
+        self.ensure_watermarks()?;
         let rid = self.next_review_id.fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms() as i64;
         self.timed_query(
@@ -1349,11 +1401,11 @@ impl PgShopApp {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let mut conn = self.pool.get()?;
+        self.ensure_watermarks()?;
+        let mut conn = self.pool.begin()?;
         let t0 = Instant::now();
         let start_ms = now_unix_ms();
         let start_ns = now_unix_ns();
-        conn.query("BEGIN")?;
 
         let sel = conn.query(&format!(
             "SELECT id, stock, price_cents, category_id FROM products WHERE id IN ({id_list}) ORDER BY id FOR UPDATE"
@@ -2236,6 +2288,7 @@ impl PgShopApp {
             ctx,
         )?;
         if qty > 0 {
+            self.ensure_watermarks()?;
             let cid = self.next_cart_id.fetch_add(1, Ordering::Relaxed);
             let now_ms = now_unix_ms() as i64;
             let _ = self.timed_query(
@@ -2483,8 +2536,8 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
         ),
         ("GET", "/readyz") => (
             "/readyz",
-            match app.pool.query("SELECT 1") {
-                Ok(_) => HttpResponse::json(200, "OK", json!({ "ready": true }).to_string()),
+            match app.ensure_ready() {
+                Ok(()) => HttpResponse::json(200, "OK", json!({ "ready": true }).to_string()),
                 Err(e) => HttpResponse::json(
                     503,
                     "Service Unavailable",
@@ -2552,7 +2605,17 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             "/styles.css",
             serve_asset(assets_dir, "styles.css", "text/css; charset=utf-8"),
         ),
-        ("GET", "/api/health") => ("/api/health", json_res(app.health(&mut ctx))),
+        ("GET", "/api/health") => (
+            "/api/health",
+            match app.health(&mut ctx) {
+                Ok(v) => HttpResponse::json(200, "OK", v.to_string()),
+                Err(e) => HttpResponse::json(
+                    503,
+                    "Service Unavailable",
+                    json!({ "ok": false, "mode": "pgwire", "error": e }).to_string(),
+                ),
+            },
+        ),
         ("GET", "/api/memory") => (
             "/api/memory",
             HttpResponse::json(200, "OK", json!({ "mode": "pgwire" }).to_string()),

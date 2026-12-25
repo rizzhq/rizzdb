@@ -230,17 +230,15 @@ jobs:
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
         if: steps.latest.outputs.skip != 'true'
 
-      - name: Push the images
+      - name: Push immutable images
         if: steps.latest.outputs.skip != 'true'
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
           SERVER_TAG: ${{ env.SERVER_IMAGE }}:${{ steps.latest.outputs.sha }}
-          SERVER_LATEST: ${{ env.SERVER_IMAGE }}:latest
         run: |
           gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
           docker push "$TAG"
           docker push "$SERVER_TAG"
-          docker push "$SERVER_LATEST"
 
       - name: Update Cloud Run service
         id: deploy
@@ -269,3 +267,10 @@ jobs:
           done
           echo "::error::$URL/readyz or /api/health did not answer 200"
           exit 1
+
+      - name: Publish rizzdb-server:latest
+        if: steps.latest.outputs.skip != 'true'
+        env:
+          SERVER_LATEST: ${{ env.SERVER_IMAGE }}:latest
+        run: |
+          docker push "$SERVER_LATEST"

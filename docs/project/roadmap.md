@@ -12,16 +12,7 @@ scripts/records.py issue next                       # what to work on next
 
 ## Now
 
-**[MS-0047 — By-construction memory accounting via Rust 1.100 Allocator API, bounded brakes, and drift oracles](../records/milestones/0047-by-construction-memory-accounting-via-rust-1-100.md)** (`active`):
-Close unmetered `Array` / default `QueryMemoryPool` / `read_blob` gaps (`IS-eq89`), upgrade to Rust
-`1.100.1` and wrap `std::alloc::Allocator` in safe fallible `TrackedBuf` / `TrackedVec` primitives
-(`IS-xmnm`, `IS-s8mr`), add lock-free `try_grow` / `fair_budget` brakes across `TxnSpill` and
-`MaintenanceRecovery` (`IS-cprc`), account third-party crates via container-aware `roaring` and
-calibrated `rustls` wrappers (`IS-qzbw`) plus a zero-DOM streaming / `TrackedVec` flat-tape JSON
-parser in `rizzdb-core` (`IS-p090`), enforce rules via `cargo xtask check-disallowed` (`IS-dncb`),
-and verify `>= 75%` `O(N)` coverage with an exhaustive `N`-vs-`4N` Drift Coverage Oracle,
-`K = 16` concurrency pressure tests, server untracked-memory telemetry, and `QueryAllocScope`
-per-query real allocation stats in `EXPLAIN ANALYZE` (`IS-knzh`, `ADR-0113`).
+No active milestone — pick the next candidate from `## Next` below (`scripts/records.py milestone list --all`).
 
 ## Next
 

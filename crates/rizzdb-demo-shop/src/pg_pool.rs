@@ -3,10 +3,12 @@
 #![allow(clippy::disallowed_methods)] // network client at application boundary
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -245,8 +247,33 @@ pub struct PgConn {
 
 impl PgConn {
     fn connect(cfg: &PgConfig) -> Result<Self, String> {
-        let mut tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
-            .map_err(|e| format!("connect {}:{}: {e}", cfg.host, cfg.port))?;
+        let addrs: Vec<_> = (cfg.host.as_str(), cfg.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve {}:{}: {e}", cfg.host, cfg.port))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!(
+                "resolve {}:{}: no addresses returned",
+                cfg.host, cfg.port
+            ));
+        }
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut tcp = connected.ok_or_else(|| {
+            let err = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unreachable".to_owned());
+            format!("connect {}:{}: {err}", cfg.host, cfg.port)
+        })?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
@@ -535,16 +562,30 @@ pub struct PgPool {
 }
 
 impl PgPool {
-    /// Creates a new pool and verifies connectivity with an initial `SELECT 1` probe.
-    pub fn connect(cfg: PgConfig) -> Result<Self, String> {
-        let mut conn = PgConn::connect(&cfg)?;
-        let _ = conn.query("SELECT 1")?;
-        Ok(Self {
+    /// Creates a pool without opening any TCP connection up front.
+    ///
+    /// Connections are established lazily on first [`Self::get`] / [`Self::query`], allowing an
+    /// HTTP server to bind its port immediately even if `rizzdb-server` is still starting up.
+    pub fn new_lazy(cfg: PgConfig) -> Self {
+        Self {
             cfg,
-            idle: Mutex::new(vec![conn]),
+            idle: Mutex::new(Vec::new()),
             in_use: Mutex::new(0),
             cvar: Condvar::new(),
-        })
+        }
+    }
+
+    /// Creates a new pool and verifies connectivity with an initial `SELECT 1` probe.
+    pub fn connect(cfg: PgConfig) -> Result<Self, String> {
+        let pool = Self::new_lazy(cfg);
+        let _ = pool.query("SELECT 1")?;
+        Ok(pool)
+    }
+
+    /// Drops all idle sockets from the pool (e.g. after detecting a server restart).
+    pub fn discard_idle(&self) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.clear();
     }
 
     /// Borrows a pooled connection, creating one up to `pool_size` or waiting until one returns.
@@ -578,13 +619,31 @@ impl PgPool {
         })
     }
 
-    /// Runs a single SQL query on a pooled connection (retrying once on a stale pooled socket).
+    /// Borrows a pooled connection and starts a transaction (`BEGIN`), discarding stale idle
+    /// sockets and retrying once on a fresh connection if the pooled socket was broken.
+    pub fn begin(&self) -> Result<PooledConn<'_>, String> {
+        let mut conn = self.get()?;
+        match conn.query("BEGIN") {
+            Ok(_) => Ok(conn),
+            Err(_) if conn.is_broken() => {
+                drop(conn);
+                self.discard_idle();
+                let mut fresh = self.get()?;
+                fresh.query("BEGIN")?;
+                Ok(fresh)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs a single SQL query on a pooled connection (retrying once on a fresh socket if broken).
     pub fn query(&self, sql: &str) -> Result<PgResult, String> {
         let mut conn = self.get()?;
         match conn.query(sql) {
             Ok(res) => Ok(res),
             Err(_) if conn.is_broken() => {
                 drop(conn);
+                self.discard_idle();
                 let mut fresh = self.get()?;
                 fresh.query(sql)
             }
@@ -599,6 +658,7 @@ impl PgPool {
             Ok(res) => Ok(res),
             Err(_) if conn.is_broken() => {
                 drop(conn);
+                self.discard_idle();
                 let mut fresh = self.get()?;
                 fresh.query_params(sql, params)
             }

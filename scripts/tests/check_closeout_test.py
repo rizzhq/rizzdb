@@ -113,7 +113,7 @@ class CheckCloseoutTests(unittest.TestCase):
             [
                 "nextest (slow tier)",
                 "nextest (rizzdb-query::fast column)",
-                "nextest (rizzdb-query::fast lsm-tiny)",
+                "nextest (lsm-tiny smoke)",
             ],
         )
         slow_cmd = plan[0][1]
@@ -121,11 +121,70 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(slow_cmd[slow_cmd.index("--cargo-profile") + 1], "release-checked")
         self.assertEqual(slow_cmd[slow_cmd.index("-E") + 1], mod.PRE_NIGHTLY_SLOW_FILTER)
         self.assertEqual(plan[1][2], {"RIZZDB_STORAGE": "column"})
-        self.assertEqual(plan[2][2], {"RIZZDB_LSM_TINY": "1"})
+        tiny_cmd, tiny_env = plan[2][1], plan[2][2]
+        self.assertEqual(tiny_env, {"RIZZDB_LSM_TINY": "1"})
+        self.assertEqual(tiny_cmd[tiny_cmd.index("-E") + 1], mod.PRE_NIGHTLY_LSM_TINY_FILTER)
+        for target in (
+            "rizzdb-query::fast",
+            "rizzdb-bench::drift_oracle",
+            "rizzdb-server::alloc_telemetry",
+        ):
+            self.assertIn(target, mod.PRE_NIGHTLY_LSM_TINY_FILTER)
 
         dev_plan = mod.steps(pre_nightly=True, cargo_profile="dev")
         for _, cmd, _ in dev_plan:
             self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
+
+    def test_pre_push_build_split(self) -> None:
+        build_plan = mod.steps(pre_push=True, build_only=True, base_env={})
+        build_labels = [label for label, _, _ in build_plan]
+        self.assertEqual(
+            build_labels,
+            [
+                "fmt",
+                "records check",
+                "check-closeout tests",
+                "xtask check-disallowed",
+                "xtask count-lines",
+                "xtask health --check-coverage",
+                "clippy (all targets)",
+                "clippy (lib/bins)",
+                "rustdoc (all features)",
+                "cargo check (experimental)",
+                "cargo check (release demo-shop)",
+                "cargo check (loom)",
+                "cargo test (shuttle --no-run)",
+                "nextest (ci --no-run)",
+                "cargo test (rizzdb-bench --no-run)",
+                "build bench-smoke bins",
+            ],
+        )
+        by_build = {label: cmd for label, cmd, _ in build_plan}
+        self.assertIn("--no-run", by_build["cargo test (shuttle --no-run)"])
+        self.assertIn("--no-run", by_build["nextest (ci --no-run)"])
+
+        run_plan = mod.steps(pre_push=True, no_build=True, base_env={})
+        run_labels = [label for label, _, _ in run_plan]
+        self.assertEqual(
+            run_labels,
+            [
+                "cargo test (shuttle)",
+                "nextest (ci)",
+                "nextest (rizzdb-bench fast)",
+                "nextest (rizzdb-bench sim column smoke)",
+                "nextest (rizzdb-bench WideRows smoke)",
+                "bench-smoke (quick)",
+                "compat smoke",
+            ],
+        )
+        by_run = {label: env for label, _, env in run_plan}
+        self.assertEqual(by_run["nextest (ci)"], {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
+
+        for flag in ("--build-only", "--no-build"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--pre-push", flag, "--dry-run"])
+            self.assertEqual(rc, 0)
 
     def test_differentials_build_split(self) -> None:
         build_plan = mod.steps(differentials_only=True, build_only=True)
@@ -186,12 +245,15 @@ class CheckCloseoutTests(unittest.TestCase):
             self.assertIn("--workspace-remap", cmd)
         self.assertEqual(pn_run[1][2], {"RIZZDB_STORAGE": "column"})
         self.assertEqual(pn_run[2][2], {"RIZZDB_LSM_TINY": "1"})
+        self.assertEqual(
+            pn_run[2][1][pn_run[2][1].index("-E") + 1], mod.PRE_NIGHTLY_LSM_TINY_FILTER
+        )
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
             mod.main(["--build-only", "--dry-run"])
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn("require --differentials or --pre-nightly", err.getvalue())
+        self.assertIn("require --pre-push, --differentials, or --pre-nightly", err.getvalue())
 
     def test_scoped_modes_and_full_closeout(self) -> None:
         diff_plan = mod.steps(differentials_only=True)

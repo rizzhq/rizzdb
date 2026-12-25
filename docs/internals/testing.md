@@ -41,10 +41,10 @@ cargo xtask health                                   # structural subsystem tele
 
 # Local pre-push gate (1:1 parity with push ci.yml)
 scripts/setup-devbox.py --check || scripts/setup-devbox.py   # one-time PG 19 + Python clients
-scripts/check-closeout.py --pre-push && git push origin HEAD:main
+scripts/check-closeout.py --pre-push && git push origin HEAD:main  # split cold builds with --build-only / --no-build
 
 # Deeper local verification
-scripts/check-closeout.py --pre-nightly              # slow tier + column & lsm-tiny (release-checked)
+scripts/check-closeout.py --pre-nightly              # slow tier + column fast + lsm-tiny smoke (release-checked)
 scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
 scripts/check-closeout.py                            # full local matrix (loom, shuttle, doctests)
 scripts/check-scripts.py                             # required when scripts/ changes

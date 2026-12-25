@@ -1,9 +1,10 @@
 ---
 id: MS-0047
 title: "By-construction memory accounting via Rust 1.100 Allocator API, bounded brakes, and drift oracles"
-status: in-review
+status: done
 created: 2026-12-24
 activated: 2026-12-25
+closed: 2026-12-25
 ---
 
 # MS-0047 — By-construction memory accounting via Rust 1.100 Allocator API, bounded brakes, and drift oracles
