@@ -12,7 +12,6 @@ they are imported only by the engine that uses them.
     compare.py run --data DATA --db DB --out results.jsonl [--engines a,b]
                    [--classes scan,serving,cold,write,mixed]
     compare.py report results.jsonl
-    compare.py task          # a Cloud Run job task: the mode of CLOUD_RUN_TASK_INDEX
 
 Classes: `scan` (aggregates, filters, GROUP BY, joins over the whole table), `serving` (point
 and indexed reads; each repeat another key), `cold` (a fresh process per query: open, then

@@ -71,8 +71,9 @@ enabling per-engine, per-class allocator accounting on stable Rust.
      `N`-vs-`4N` coverage test (`CountingAlloc` vs. `MemoryManager`, inspired by
      `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`) asserting
      `delta_tracked >= 0.75 * delta_actual` and zero post-drop leak, plus an optional thin
-     `CountingAlloc` in `rizzdb-server` exposing `rizzdb_memory_untracked_bytes` and a soft
-     admission-control ceiling before OS OOM.
+     `CountingAlloc<A = std::alloc::System>` (generic over `GlobalAlloc` so `MS-0048` can swap
+     the backing allocator without touching telemetry) in `rizzdb-server` exposing
+     `rizzdb_memory_untracked_bytes` and a soft admission-control ceiling before OS OOM.
 
 ## Alternatives considered
 
