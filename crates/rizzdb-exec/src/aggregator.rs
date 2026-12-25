@@ -22,6 +22,72 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
     Column::new(ColumnVec::Float64(values.map(F64::new).collect()), validity)
 }
 
+/// Whether `p` is one of the 64-bit-widening signed integer physical types (`I16`, `I32`, `I64`).
+#[inline]
+fn is_int_physical(p: PhysicalType) -> bool {
+    matches!(p, PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64)
+}
+
+/// Whether `col` stores an `Int16`, `Int32`, or `Int64` vector.
+#[inline]
+fn is_int_col(col: &Column) -> bool {
+    matches!(
+        col.data(),
+        ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_)
+    )
+}
+
+/// Whether slot `g` of an integer column `col` equals `x`.
+#[inline]
+fn int_slot_eq(col: &Column, g: usize, x: i64) -> bool {
+    match col.data() {
+        ColumnVec::Int16(v) => i64::from(v[g]) == x,
+        ColumnVec::Int32(v) => i64::from(v[g]) == x,
+        ColumnVec::Int64(v) => v[g] == x,
+        _ => false,
+    }
+}
+
+/// Constructs a typed [`Value`] for an `I16`, `I32`, or `I64` column key from widened `i64`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn int_key_value(dt: DataType, x: i64) -> Value {
+    match dt.physical() {
+        PhysicalType::I16 => Value::from_physical(dt, rizzdb_core::Physical::I16(x as i16)),
+        PhysicalType::I32 => Value::from_physical(dt, rizzdb_core::Physical::I32(x as i32)),
+        _ => Value::from_physical(dt, rizzdb_core::Physical::I64(x)),
+    }
+}
+
+/// Appends a non-NULL integer key `x` to an `Int16`, `Int32`, or `Int64` key column.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_int_key(col: &mut Column, x: i64) {
+    match col.data_type().physical() {
+        PhysicalType::I16 | PhysicalType::I32 => col.push(&int_key_value(col.data_type(), x)),
+        _ => col.push_i64(x),
+    }
+}
+
+/// Borrows `&[i64]` directly for `Int64` or widens `Int16`/`Int32` into reusable L1-hot `scratch`.
+#[inline]
+fn borrow_or_widen_int<'a>(col: &'a Column, scratch: &'a mut Vec<i64>) -> Option<&'a [i64]> {
+    match col.data() {
+        ColumnVec::Int64(v) => Some(v.as_slice()),
+        ColumnVec::Int32(v) => {
+            scratch.clear();
+            scratch.extend(v.iter().map(|&x| i64::from(x)));
+            Some(scratch.as_slice())
+        }
+        ColumnVec::Int16(v) => {
+            scratch.clear();
+            scratch.extend(v.iter().map(|&x| i64::from(x)));
+            Some(scratch.as_slice())
+        }
+        _ => None,
+    }
+}
+
 /// A dictionary column's entries (`Dict::dict`).
 pub type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 
@@ -38,7 +104,7 @@ struct CodeTexts {
 /// Maximum flat table size for dense group-ID lookup caches (`<= 256 KiB` of `u32`s).
 const DENSE_GROUP_MAX: usize = 65_536;
 
-/// Dense direct-indexed group cache for one `I64` key column (when `Kernel` does not apply,
+/// Dense direct-indexed group cache for one integer key column (when `Kernel` does not apply,
 /// such as grouped `MIN`/`MAX` or `Float64` `SUM`/`AVG`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DenseIntGroups {
@@ -46,7 +112,7 @@ struct DenseIntGroups {
     groups: Vec<u32>,
 }
 
-/// Dense 2D direct-indexed group cache for a `(I64, Dict)` or `(Dict, I64)` key pair.
+/// Dense 2D direct-indexed group cache for a `(Int, Dict)` or `(Dict, Int)` key pair.
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DensePairGroups {
     base: i64,
@@ -55,7 +121,7 @@ struct DensePairGroups {
     groups: Vec<u32>,
 }
 
-/// Dense 2D direct-indexed group cache for an `(I64, I64)` key pair.
+/// Dense 2D direct-indexed group cache for an `(Int, Int)` key pair.
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DenseIntPairGroups {
     base0: i64,
@@ -72,11 +138,11 @@ enum DenseGroups {
     None,
     /// One dictionary key column: last batch's dictionary (sorted and distinct) and per-code group.
     Dict(DictEntries, Vec<u32>),
-    /// One `I64` key column.
+    /// One integer key column (`Int16`, `Int32`, or `Int64`).
     Int(DenseIntGroups),
-    /// Two-key `(I64, Dict)` or `(Dict, I64)`.
+    /// Two-key `(Int, Dict)` or `(Dict, Int)`.
     IntDict(DensePairGroups),
-    /// Two-key `(I64, I64)`.
+    /// Two-key `(Int, Int)`.
     IntInt(DenseIntPairGroups),
 }
 
@@ -109,6 +175,10 @@ pub struct Aggregator<'q> {
     dense: DenseGroups,
     /// Reusable per-batch group-index scratch buffer to avoid per-batch allocation.
     group_buf: Vec<u32>,
+    /// Reusable per-batch `i64` widening buffers for `Int16`/`Int32` key columns.
+    key_i64_buf: [Vec<i64>; 2],
+    /// Reusable per-batch `i64` widening buffers for `Int16`/`Int32` summed kernel inputs.
+    sum_i64_bufs: Vec<Vec<i64>>,
     /// Per `GROUP BY` column, the groups' keys (a slot per group, the output's type).
     keys: Vec<Column>,
     counts: Vec<usize>,
@@ -118,8 +188,8 @@ pub struct Aggregator<'q> {
     extremes: Vec<Extremes>,
     /// Per aggregate: the values a `DISTINCT` one has seen (empty for another).
     distinct: Vec<Distinct>,
-    /// The typed kernel, when the query's shape allows it (no key or one
-    /// `I64` key; only `COUNT`, and `SUM`/`AVG` of `I64` inputs), merged at `finish`.
+    /// The typed kernel, when the query's shape allows it (no key or one integer key;
+    /// only `COUNT`, and `SUM`/`AVG` of integer inputs), merged at `finish`.
     kernel: Option<Kernel>,
     /// The aggregates the kernel sums (`SUM`, `AVG`), in kernel order.
     summed: Vec<usize>,
@@ -782,6 +852,8 @@ impl<'q> Aggregator<'q> {
             code_texts: vec![None; q.group_by.len()],
             dense: DenseGroups::None,
             group_buf: Vec::new(),
+            key_i64_buf: [Vec::new(), Vec::new()],
+            sum_i64_bufs: Vec::new(),
             keys: (0..q.group_by.len())
                 .map(|k| Column::empty(q.output[k].1))
                 .collect(),
@@ -802,16 +874,16 @@ impl<'q> Aggregator<'q> {
         if q.group_by.is_empty() {
             a.group_index(Vec::new());
         }
-        // The kernel's shape: no key or one `I64` key; `COUNT` of anything, `SUM` and `AVG`
-        // of `I64` inputs (`F64` sums keep today's row order; MIN/MAX use typed `Extremes`).
+        // The kernel's shape: no key or one integer key (`I16`/`I32`/`I64`); `COUNT` of anything,
+        // `SUM` and `AVG` of integer inputs (`F64` sums keep today's row order; MIN/MAX use typed `Extremes`).
         let key_ok = match q.group_by.as_slice() {
             [] => true,
-            [_] => q.output[0].1.physical() == PhysicalType::I64,
+            [_] => is_int_physical(q.output[0].1.physical()),
             _ => false,
         };
         let aggs_ok = q.aggs.iter().all(|agg| match (agg.func, agg.column) {
             (AggFunc::Count, _) => true,
-            (AggFunc::Sum | AggFunc::Avg, Some(_)) => agg.input.physical() == PhysicalType::I64,
+            (AggFunc::Sum | AggFunc::Avg, Some(_)) => is_int_physical(agg.input.physical()),
             _ => false,
         });
         if key_ok && aggs_ok {
@@ -823,6 +895,7 @@ impl<'q> Aggregator<'q> {
                 .iter()
                 .map(|i| q.aggs[*i].column.expect("a summed column"))
                 .collect();
+            a.sum_i64_bufs = vec![Vec::new(); a.summed_columns.len()];
             a.counted_columns = q.aggs.iter().filter_map(|agg| agg.column).collect();
             a.counted_columns.sort_unstable();
             a.counted_columns.dedup();
@@ -1058,45 +1131,49 @@ impl<'q> Aggregator<'q> {
             && n > 0
         {
             let q = self.q;
-            let int = |c| match layout.column(batch, c).data() {
-                ColumnVec::Int64(v) => Some(v.as_slice()),
-                _ => None,
-            };
             let no_nulls = |c| crate::kernels::all_valid(layout.column(batch, c).validity());
             let key = q.group_by.first().copied();
             // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
             let counted_ok = self.counted_columns.iter().copied().all(no_nulls);
-            let keys = key.map(int);
-            let inputs: Option<Vec<&[i64]>> = self.summed_columns.iter().map(|c| int(*c)).collect();
-            match (keys, inputs) {
-                (Some(None), _) | (_, None) => {}
-                (keys, Some(inputs)) if counted_ok && key.is_none_or(no_nulls) => {
-                    let keys = keys.flatten();
-                    let mut from = 0;
-                    done = loop {
-                        match kernel.fold(keys, &inputs, n, from) {
-                            Step::Done => break n,
-                            Step::Rest { from } => break from,
-                            Step::Rebase { from: at, lo, hi } => {
-                                // The window's integer totals go to the groups (as at
-                                // `finish`), and new slots cover the rest of the batch.
-                                let totals = kernel.take_totals();
-                                kernel.rebase(lo, hi);
-                                flushed.push(totals);
-                                from = at;
+            if counted_ok && key.is_none_or(no_nulls) {
+                let keys = key.map(|c| {
+                    borrow_or_widen_int(layout.column(batch, c), &mut self.key_i64_buf[0])
+                });
+                let inputs: Option<Vec<&[i64]>> = self
+                    .summed_columns
+                    .iter()
+                    .zip(&mut self.sum_i64_bufs)
+                    .map(|(c, buf)| borrow_or_widen_int(layout.column(batch, *c), buf))
+                    .collect();
+                match (keys, inputs) {
+                    (Some(None), _) | (_, None) => {}
+                    (keys, Some(inputs)) => {
+                        let keys = keys.flatten();
+                        let mut from = 0;
+                        done = loop {
+                            match kernel.fold(keys, &inputs, n, from) {
+                                Step::Done => break n,
+                                Step::Rest { from } => break from,
+                                Step::Rebase { from: at, lo, hi } => {
+                                    // The window's integer totals go to the groups (as at
+                                    // `finish`), and new slots cover the rest of the batch.
+                                    let totals = kernel.take_totals();
+                                    kernel.rebase(lo, hi);
+                                    flushed.push(totals);
+                                    from = at;
+                                }
                             }
+                        };
+                        crate::kernels::count_kernel_rows(done);
+                        // Fold the rows beyond the kernel's span, still typed.
+                        if let Some(keys) = keys
+                            && done < n
+                        {
+                            self.sparse.fold(self.mem, keys, &inputs, done);
+                            done = n;
                         }
-                    };
-                    crate::kernels::count_kernel_rows(done);
-                    // Fold the rows beyond the kernel's span, still typed.
-                    if let Some(keys) = keys
-                        && done < n
-                    {
-                        self.sparse.fold(self.mem, keys, &inputs, done);
-                        done = n;
                     }
                 }
-                _ => {}
             }
         }
         for totals in flushed {
@@ -1233,6 +1310,17 @@ impl<'q> Aggregator<'q> {
                     self.int_group_of_whole(col, xs, out)
                         || self.int_hash_group_of_whole(col, xs, out)
                 }
+                ColumnVec::Int16(_) | ColumnVec::Int32(_) => {
+                    let mut buf = std::mem::take(&mut self.key_i64_buf[0]);
+                    let ok = if let Some(xs) = borrow_or_widen_int(col, &mut buf) {
+                        self.int_group_of_whole(col, xs, out)
+                            || self.int_hash_group_of_whole(col, xs, out)
+                    } else {
+                        false
+                    };
+                    self.key_i64_buf[0] = buf;
+                    ok
+                }
                 ColumnVec::Text(xs) => self.text_group_of_whole(col, xs, out),
                 _ => false,
             },
@@ -1241,12 +1329,52 @@ impl<'q> Aggregator<'q> {
                     self.int_dict_pair_group_of_whole(c0, xs, c1, d, false, out)
                         || self.int_dict_hash_pair_group_of_whole(c0, xs, c1, d, false, out)
                 }
+                (ColumnVec::Int16(_) | ColumnVec::Int32(_), ColumnVec::Dict(d)) => {
+                    let mut buf = std::mem::take(&mut self.key_i64_buf[0]);
+                    let ok = if let Some(xs) = borrow_or_widen_int(c0, &mut buf) {
+                        self.int_dict_pair_group_of_whole(c0, xs, c1, d, false, out)
+                            || self.int_dict_hash_pair_group_of_whole(c0, xs, c1, d, false, out)
+                    } else {
+                        false
+                    };
+                    self.key_i64_buf[0] = buf;
+                    ok
+                }
                 (ColumnVec::Dict(d), ColumnVec::Int64(xs)) => {
                     self.int_dict_pair_group_of_whole(c1, xs, c0, d, true, out)
                         || self.int_dict_hash_pair_group_of_whole(c1, xs, c0, d, true, out)
                 }
+                (ColumnVec::Dict(d), ColumnVec::Int16(_) | ColumnVec::Int32(_)) => {
+                    let mut buf = std::mem::take(&mut self.key_i64_buf[0]);
+                    let ok = if let Some(xs) = borrow_or_widen_int(c1, &mut buf) {
+                        self.int_dict_pair_group_of_whole(c1, xs, c0, d, true, out)
+                            || self.int_dict_hash_pair_group_of_whole(c1, xs, c0, d, true, out)
+                    } else {
+                        false
+                    };
+                    self.key_i64_buf[0] = buf;
+                    ok
+                }
                 (ColumnVec::Int64(x0), ColumnVec::Int64(x1)) => {
                     self.int_int_pair_group_of_whole(c0, x0, c1, x1, out)
+                }
+                (
+                    ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_),
+                    ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_),
+                ) => {
+                    let mut b0 = std::mem::take(&mut self.key_i64_buf[0]);
+                    let mut b1 = std::mem::take(&mut self.key_i64_buf[1]);
+                    let ok = if let (Some(x0), Some(x1)) = (
+                        borrow_or_widen_int(c0, &mut b0),
+                        borrow_or_widen_int(c1, &mut b1),
+                    ) {
+                        self.int_int_pair_group_of_whole(c0, x0, c1, x1, out)
+                    } else {
+                        false
+                    };
+                    self.key_i64_buf[0] = b0;
+                    self.key_i64_buf[1] = b1;
+                    ok
                 }
                 _ => false,
             },
@@ -1273,17 +1401,17 @@ impl<'q> Aggregator<'q> {
         }
     }
 
-    /// Finds or inserts a single non-NULL `I64` key directly without allocating a `Vec<Value>`.
+    /// Finds or inserts a single non-NULL integer key (`Int16`, `Int32`, or `Int64`) directly
+    /// without allocating a `Vec<Value>`.
     #[inline]
     fn find_or_insert_i64(&mut self, x: i64, hash: u64) -> u32 {
         let found = self.table.find(hash, |g| {
-            self.keys[0].validity()[g]
-                && matches!(self.keys[0].data(), ColumnVec::Int64(v) if v[g] == x)
+            self.keys[0].validity()[g] && int_slot_eq(&self.keys[0], g, x)
         });
         match found {
             Some(g) => g,
             None => {
-                self.keys[0].push_i64(x);
+                push_int_key(&mut self.keys[0], x);
                 self.new_group(hash)
             }
         }
@@ -1374,7 +1502,7 @@ impl<'q> Aggregator<'q> {
     /// Whole-batch 1-key `I64` typed hash lookup into `out` when the span exceeds
     /// `DENSE_GROUP_MAX` or contains NULLs.
     fn int_hash_group_of_whole(&mut self, col: &Column, xs: &[i64], out: &mut Vec<u32>) -> bool {
-        if !matches!(self.keys[0].data(), ColumnVec::Int64(_)) {
+        if !is_int_col(&self.keys[0]) {
             return false;
         }
         out.clear();
@@ -1502,9 +1630,7 @@ impl<'q> Aggregator<'q> {
 
     /// Whole-batch 1-key `I64` direct group lookup into `out` (all non-NULL, span <= `DENSE_GROUP_MAX`).
     fn int_group_of_whole(&mut self, col: &Column, xs: &[i64], out: &mut Vec<u32>) -> bool {
-        if !crate::kernels::all_valid(col.validity())
-            || !matches!(self.keys[0].data(), ColumnVec::Int64(_))
-        {
+        if !crate::kernels::all_valid(col.validity()) || !is_int_col(&self.keys[0]) {
             return false;
         }
         let mut cache = match std::mem::take(&mut self.dense) {
@@ -1660,7 +1786,7 @@ impl<'q> Aggregator<'q> {
             let slot = off as usize * dict_len + code;
             let mut g = cache.groups[slot];
             if g == u32::MAX {
-                let iv = Value::from_physical(int_type, rizzdb_core::Physical::I64(x));
+                let iv = int_key_value(int_type, x);
                 let tv = Value::Text(d.dict[code].clone());
                 let key = if dict_first {
                     vec![tv, iv]
@@ -1696,7 +1822,7 @@ impl<'q> Aggregator<'q> {
             || !crate::kernels::all_valid(int_col.validity())
             || !crate::kernels::all_valid(dict_col.validity())
             || !matches!(self.keys[dict_idx].data(), ColumnVec::Text(_))
-            || !matches!(self.keys[int_idx].data(), ColumnVec::Int64(_))
+            || !is_int_col(&self.keys[int_idx])
         {
             return false;
         }
@@ -1748,7 +1874,7 @@ impl<'q> Aggregator<'q> {
                     let found = self.table.find(h, |g| {
                         self.keys[int_idx].validity()[g]
                             && self.keys[dict_idx].validity()[g]
-                            && matches!(self.keys[int_idx].data(), ColumnVec::Int64(v) if v[g] == x)
+                            && int_slot_eq(&self.keys[int_idx], g, x)
                             && matches!(
                                 self.keys[dict_idx].data(),
                                 ColumnVec::Text(v) if std::sync::Arc::ptr_eq(s, &v[g]) || **s == *v[g]
@@ -1758,7 +1884,7 @@ impl<'q> Aggregator<'q> {
                         Some(g) => g,
                         None => {
                             self.keys[dict_idx].push_arc_str(std::sync::Arc::clone(s));
-                            self.keys[int_idx].push_i64(x);
+                            push_int_key(&mut self.keys[int_idx], x);
                             self.new_group(h)
                         }
                     };
@@ -1861,10 +1987,7 @@ impl<'q> Aggregator<'q> {
             let slot = off0 as usize * cache.span1 + off1 as usize;
             let mut g = cache.groups[slot];
             if g == u32::MAX {
-                g = self.group_index(vec![
-                    Value::from_physical(t0, rizzdb_core::Physical::I64(v0)),
-                    Value::from_physical(t1, rizzdb_core::Physical::I64(v1)),
-                ]);
+                g = self.group_index(vec![int_key_value(t0, v0), int_key_value(t1, v1)]);
                 cache.groups[slot] = g;
             }
             out.push(g);
@@ -2120,7 +2243,7 @@ impl<'q> Aggregator<'q> {
     fn push_group(&mut self, key: i64, rows: u64, sum_at: impl Fn(usize) -> i128) {
         let q = self.q;
         crate::kernels::count_group_keys(1);
-        self.keys[0].push_i64(key);
+        push_int_key(&mut self.keys[0], key);
         self.counts
             .push(usize::try_from(rows).expect("rows fit usize"));
         let rows = i64::try_from(rows).expect("rows fit i64");
@@ -2147,7 +2270,7 @@ impl<'q> Aggregator<'q> {
             let g = if q.group_by.is_empty() {
                 0
             } else {
-                let key = Value::from_physical(q.output[0].1, rizzdb_core::Physical::I64(t.key));
+                let key = int_key_value(q.output[0].1, t.key);
                 self.group_index(vec![key])
             } as usize;
             let rows = i64::try_from(t.rows).expect("rows fit i64");
@@ -2207,7 +2330,7 @@ impl<'q> Aggregator<'q> {
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
-                    key_col.push_i64(s.key);
+                    push_int_key(&mut key_col, s.key);
                 }
                 columns.push(key_col);
                 for (a, agg) in q.aggs.iter().enumerate() {
@@ -2255,7 +2378,7 @@ impl<'q> Aggregator<'q> {
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
-                    key_col.push_i64(s.key);
+                    push_int_key(&mut key_col, s.key);
                 }
                 columns.push(key_col);
                 for (a, agg) in q.aggs.iter().enumerate() {
@@ -2268,14 +2391,14 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
                             let mut col = Column::with_capacity(out_type, n);
                             for s in &slots {
                                 col.push(&out_type.sum_finish(s.sum)?);
                             }
                             col
                         }
-                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                        AggFunc::Sum if agg.input.is_integer() => {
                             let mut vals = Vec::with_capacity(n);
                             for s in &slots {
                                 vals.push(
@@ -2334,7 +2457,7 @@ impl<'q> Aggregator<'q> {
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
-                    key_col.push_i64(s.key);
+                    push_int_key(&mut key_col, s.key);
                 }
                 columns.push(key_col);
                 let mut summed = 0usize;
@@ -2348,7 +2471,7 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
                             let si = summed;
                             summed += 1;
                             let mut col = Column::with_capacity(out_type, n);
@@ -2357,7 +2480,7 @@ impl<'q> Aggregator<'q> {
                             }
                             col
                         }
-                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                        AggFunc::Sum if agg.input.is_integer() => {
                             let si = summed;
                             summed += 1;
                             let mut vals = Vec::with_capacity(n);
@@ -2439,7 +2562,7 @@ impl<'q> Aggregator<'q> {
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for &k in &keys {
-                    key_col.push_i64(k);
+                    push_int_key(&mut key_col, k);
                 }
                 columns.push(key_col);
                 let mut summed = 0usize;
@@ -2452,7 +2575,7 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
                             let si = summed;
                             summed += 1;
                             let mut col = Column::with_capacity(out_type, n);
@@ -2461,7 +2584,7 @@ impl<'q> Aggregator<'q> {
                             }
                             col
                         }
-                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                        AggFunc::Sum if agg.input.is_integer() => {
                             let si = summed;
                             summed += 1;
                             let mut vals = Vec::with_capacity(n);

@@ -306,6 +306,246 @@ impl Distinct {
         &mut last_dict.as_mut().expect("cached").by_code
     }
 
+    fn first_rows_whole_int<T: Copy + Into<i64>>(
+        &mut self,
+        v: &[T],
+        valid: &[bool],
+        all_valid: bool,
+        mem: &crate::meter::Meter<'_>,
+    ) -> (Vec<usize>, Vec<u32>) {
+        let mut out = (Vec::new(), Vec::new());
+        if matches!(self.seen, Seen::Empty) {
+            let (mut bmin, mut bmax) = (u64::MAX, 0u64);
+            let mut any = false;
+            if all_valid {
+                for &x in v {
+                    let b = bias_i64(x.into());
+                    bmin = bmin.min(b);
+                    bmax = bmax.max(b);
+                }
+                any = true;
+            } else {
+                for (r, &x) in v.iter().enumerate() {
+                    if valid[r] {
+                        let b = bias_i64(x.into());
+                        bmin = bmin.min(b);
+                        bmax = bmax.max(b);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                return out;
+            }
+            let span = bmax - bmin;
+            if span < DENSE_MAX_SPAN as u64 {
+                self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
+            } else {
+                self.seen = Seen::Hashed(FxMap::default());
+            }
+        }
+        if let Seen::Dense(d) = &mut self.seen
+            && d.ensure_group(0, mem)
+        {
+            let bbase = d.bbase;
+            let span_u64 = d.span as u64;
+            let bits = &mut d.groups[0];
+            let mut new_pairs = 0usize;
+            let mut fell_out_at: Option<usize> = None;
+            if all_valid {
+                for (r, &x) in v.iter().enumerate() {
+                    let bkey = bias_i64(x.into());
+                    if let Some(off) = bkey.checked_sub(bbase)
+                        && off < span_u64
+                    {
+                        let idx = off as usize;
+                        let w = &mut bits[idx >> 6];
+                        let mask = 1u64 << (idx & 63);
+                        if (*w & mask) == 0 {
+                            *w |= mask;
+                            new_pairs += 1;
+                            out.0.push(r);
+                            out.1.push(0);
+                        }
+                    } else {
+                        fell_out_at = Some(r);
+                        break;
+                    }
+                }
+            } else {
+                for (r, &x) in v.iter().enumerate() {
+                    if !valid[r] {
+                        continue;
+                    }
+                    let bkey = bias_i64(x.into());
+                    if let Some(off) = bkey.checked_sub(bbase)
+                        && off < span_u64
+                    {
+                        let idx = off as usize;
+                        let w = &mut bits[idx >> 6];
+                        let mask = 1u64 << (idx & 63);
+                        if (*w & mask) == 0 {
+                            *w |= mask;
+                            new_pairs += 1;
+                            out.0.push(r);
+                            out.1.push(0);
+                        }
+                    } else {
+                        fell_out_at = Some(r);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..new_pairs {
+                d.charge_pair(mem);
+            }
+            if let Some(start) = fell_out_at {
+                for (r, &x) in v.iter().enumerate().skip(start) {
+                    if valid[r] && self.seen.insert_biased(0, bias_i64(x.into()), mem) {
+                        out.0.push(r);
+                        out.1.push(0);
+                    }
+                }
+            }
+            return out;
+        }
+        for (r, &x) in v.iter().enumerate() {
+            if valid[r] && self.seen.insert_biased(0, bias_i64(x.into()), mem) {
+                out.0.push(r);
+                out.1.push(0);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn first_rows_int<T: Copy + Into<i64>>(
+        &mut self,
+        v: &[T],
+        valid: &[bool],
+        rows: &[usize],
+        group: &[u32],
+        max_g: u32,
+        single_g: Option<u32>,
+        mem: &crate::meter::Meter<'_>,
+    ) -> (Vec<usize>, Vec<u32>) {
+        let mut out = (Vec::new(), Vec::new());
+        if matches!(self.seen, Seen::Empty) {
+            let (mut bmin, mut bmax) = (u64::MAX, 0u64);
+            let mut any = false;
+            for &r in rows {
+                if valid[r] {
+                    let b = bias_i64(v[r].into());
+                    bmin = bmin.min(b);
+                    bmax = bmax.max(b);
+                    any = true;
+                }
+            }
+            if !any {
+                return out;
+            }
+            let span = bmax - bmin;
+            if span < DENSE_MAX_SPAN as u64 {
+                self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
+            } else {
+                self.seen = Seen::Hashed(FxMap::default());
+            }
+        }
+        if let Some(g0) = single_g
+            && let Seen::Dense(d) = &mut self.seen
+            && d.ensure_group(g0 as usize, mem)
+        {
+            let bbase = d.bbase;
+            let span_u64 = d.span as u64;
+            let bits = &mut d.groups[g0 as usize];
+            let mut new_pairs = 0usize;
+            let mut fell_out_at: Option<usize> = None;
+            for (pos, &r) in rows.iter().enumerate() {
+                if !valid[r] {
+                    continue;
+                }
+                let bkey = bias_i64(v[r].into());
+                if let Some(off) = bkey.checked_sub(bbase)
+                    && off < span_u64
+                {
+                    let idx = off as usize;
+                    let w = &mut bits[idx >> 6];
+                    let mask = 1u64 << (idx & 63);
+                    if (*w & mask) == 0 {
+                        *w |= mask;
+                        new_pairs += 1;
+                        out.0.push(r);
+                        out.1.push(g0);
+                    }
+                } else {
+                    fell_out_at = Some(pos);
+                    break;
+                }
+            }
+            for _ in 0..new_pairs {
+                d.charge_pair(mem);
+            }
+            if let Some(pos) = fell_out_at {
+                for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
+                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+                        out.0.push(r);
+                        out.1.push(g);
+                    }
+                }
+            }
+            return out;
+        }
+        if let Seen::Dense(d) = &mut self.seen
+            && (0..=max_g as usize).all(|g| d.ensure_group(g, mem))
+        {
+            let bbase = d.bbase;
+            let span_u64 = d.span as u64;
+            let mut new_pairs = 0usize;
+            let mut fell_out_at: Option<usize> = None;
+            for (pos, (&r, &g)) in rows.iter().zip(group).enumerate() {
+                if !valid[r] {
+                    continue;
+                }
+                let bkey = bias_i64(v[r].into());
+                if let Some(off) = bkey.checked_sub(bbase)
+                    && off < span_u64
+                {
+                    let idx = off as usize;
+                    let w = &mut d.groups[g as usize][idx >> 6];
+                    let mask = 1u64 << (idx & 63);
+                    if (*w & mask) == 0 {
+                        *w |= mask;
+                        new_pairs += 1;
+                        out.0.push(r);
+                        out.1.push(g);
+                    }
+                } else {
+                    fell_out_at = Some(pos);
+                    break;
+                }
+            }
+            for _ in 0..new_pairs {
+                d.charge_pair(mem);
+            }
+            if let Some(pos) = fell_out_at {
+                for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
+                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+                        out.0.push(r);
+                        out.1.push(g);
+                    }
+                }
+            }
+            return out;
+        }
+        for (&r, &g) in rows.iter().zip(group) {
+            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+                out.0.push(r);
+                out.1.push(g);
+            }
+        }
+        out
+    }
+
     /// Fast path for ungrouped whole-batch `DISTINCT` (`0..col.len()`, all in group `0`),
     /// avoiding `rows` and `group_of` allocations.
     #[allow(clippy::too_many_lines)]
@@ -322,110 +562,9 @@ impl Distinct {
         let all_valid = valid.iter().all(|&b| b);
         let mut out = (Vec::new(), Vec::new());
         match col.data() {
-            ColumnVec::Int64(v) => {
-                if matches!(self.seen, Seen::Empty) {
-                    let (mut bmin, mut bmax) = (u64::MAX, 0u64);
-                    let mut any = false;
-                    if all_valid {
-                        for &x in v {
-                            let b = bias_i64(x);
-                            bmin = bmin.min(b);
-                            bmax = bmax.max(b);
-                        }
-                        any = true;
-                    } else {
-                        for (r, &x) in v.iter().enumerate() {
-                            if valid[r] {
-                                let b = bias_i64(x);
-                                bmin = bmin.min(b);
-                                bmax = bmax.max(b);
-                                any = true;
-                            }
-                        }
-                    }
-                    if !any {
-                        return out;
-                    }
-                    let span = bmax - bmin;
-                    if span < DENSE_MAX_SPAN as u64 {
-                        self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
-                    } else {
-                        self.seen = Seen::Hashed(FxMap::default());
-                    }
-                }
-                if let Seen::Dense(d) = &mut self.seen
-                    && d.ensure_group(0, mem)
-                {
-                    let bbase = d.bbase;
-                    let span_u64 = d.span as u64;
-                    let bits = &mut d.groups[0];
-                    let mut new_pairs = 0usize;
-                    let mut fell_out_at: Option<usize> = None;
-                    if all_valid {
-                        for (r, &x) in v.iter().enumerate() {
-                            let bkey = bias_i64(x);
-                            if let Some(off) = bkey.checked_sub(bbase)
-                                && off < span_u64
-                            {
-                                let idx = off as usize;
-                                let w = &mut bits[idx >> 6];
-                                let mask = 1u64 << (idx & 63);
-                                if (*w & mask) == 0 {
-                                    *w |= mask;
-                                    new_pairs += 1;
-                                    out.0.push(r);
-                                    out.1.push(0);
-                                }
-                            } else {
-                                fell_out_at = Some(r);
-                                break;
-                            }
-                        }
-                    } else {
-                        for (r, &x) in v.iter().enumerate() {
-                            if !valid[r] {
-                                continue;
-                            }
-                            let bkey = bias_i64(x);
-                            if let Some(off) = bkey.checked_sub(bbase)
-                                && off < span_u64
-                            {
-                                let idx = off as usize;
-                                let w = &mut bits[idx >> 6];
-                                let mask = 1u64 << (idx & 63);
-                                if (*w & mask) == 0 {
-                                    *w |= mask;
-                                    new_pairs += 1;
-                                    out.0.push(r);
-                                    out.1.push(0);
-                                }
-                            } else {
-                                fell_out_at = Some(r);
-                                break;
-                            }
-                        }
-                    }
-                    for _ in 0..new_pairs {
-                        d.charge_pair(mem);
-                    }
-                    if let Some(start) = fell_out_at {
-                        for (r, &x) in v.iter().enumerate().skip(start) {
-                            if valid[r] && self.seen.insert_biased(0, bias_i64(x), mem) {
-                                out.0.push(r);
-                                out.1.push(0);
-                            }
-                        }
-                    }
-                    return out;
-                }
-                for (r, &x) in v.iter().enumerate() {
-                    if valid[r] && self.seen.insert_biased(0, bias_i64(x), mem) {
-                        out.0.push(r);
-                        out.1.push(0);
-                    }
-                }
-                out
-            }
+            ColumnVec::Int16(v) => self.first_rows_whole_int(v, valid, all_valid, mem),
+            ColumnVec::Int32(v) => self.first_rows_whole_int(v, valid, all_valid, mem),
+            ColumnVec::Int64(v) => self.first_rows_whole_int(v, valid, all_valid, mem),
             ColumnVec::Dict(d) => {
                 if matches!(self.seen, Seen::Empty) {
                     let hint = d.dict.len().clamp(64, DENSE_MAX_SPAN);
@@ -538,123 +677,14 @@ impl Distinct {
             .filter(|&g0| max_g == g0 && group.iter().all(|&g| g == g0));
 
         match col.data() {
+            ColumnVec::Int16(v) => {
+                return self.first_rows_int(v, valid, rows, group, max_g, single_g, mem);
+            }
+            ColumnVec::Int32(v) => {
+                return self.first_rows_int(v, valid, rows, group, max_g, single_g, mem);
+            }
             ColumnVec::Int64(v) => {
-                // On the first batch, inspect min/max to size the dense bitset once (or go
-                // straight to `Hashed` if the span already exceeds `DENSE_MAX_SPAN`).
-                if matches!(self.seen, Seen::Empty) {
-                    let (mut bmin, mut bmax) = (u64::MAX, 0u64);
-                    let mut any = false;
-                    for &r in rows {
-                        if valid[r] {
-                            let b = bias_i64(v[r]);
-                            bmin = bmin.min(b);
-                            bmax = bmax.max(b);
-                            any = true;
-                        }
-                    }
-                    if !any {
-                        return out;
-                    }
-                    let span = bmax - bmin;
-                    if span < DENSE_MAX_SPAN as u64 {
-                        self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
-                    } else {
-                        self.seen = Seen::Hashed(FxMap::default());
-                    }
-                }
-                if let Some(g0) = single_g
-                    && let Seen::Dense(d) = &mut self.seen
-                    && d.ensure_group(g0 as usize, mem)
-                {
-                    let bbase = d.bbase;
-                    let span_u64 = d.span as u64;
-                    let bits = &mut d.groups[g0 as usize];
-                    let mut new_pairs = 0usize;
-                    let mut fell_out_at: Option<usize> = None;
-                    for (pos, &r) in rows.iter().enumerate() {
-                        if !valid[r] {
-                            continue;
-                        }
-                        let bkey = bias_i64(v[r]);
-                        if let Some(off) = bkey.checked_sub(bbase)
-                            && off < span_u64
-                        {
-                            let idx = off as usize;
-                            let w = &mut bits[idx >> 6];
-                            let mask = 1u64 << (idx & 63);
-                            if (*w & mask) == 0 {
-                                *w |= mask;
-                                new_pairs += 1;
-                                out.0.push(r);
-                                out.1.push(g0);
-                            }
-                        } else {
-                            fell_out_at = Some(pos);
-                            break;
-                        }
-                    }
-                    for _ in 0..new_pairs {
-                        d.charge_pair(mem);
-                    }
-                    if let Some(pos) = fell_out_at {
-                        for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
-                                out.0.push(r);
-                                out.1.push(g);
-                            }
-                        }
-                    }
-                    return out;
-                }
-                // Hoisted multi-group dense loop when all groups fit under DENSE_MAX_BYTES.
-                if let Seen::Dense(d) = &mut self.seen
-                    && (0..=max_g as usize).all(|g| d.ensure_group(g, mem))
-                {
-                    let bbase = d.bbase;
-                    let span_u64 = d.span as u64;
-                    let mut new_pairs = 0usize;
-                    let mut fell_out_at: Option<usize> = None;
-                    for (pos, (&r, &g)) in rows.iter().zip(group).enumerate() {
-                        if !valid[r] {
-                            continue;
-                        }
-                        let bkey = bias_i64(v[r]);
-                        if let Some(off) = bkey.checked_sub(bbase)
-                            && off < span_u64
-                        {
-                            let idx = off as usize;
-                            let w = &mut d.groups[g as usize][idx >> 6];
-                            let mask = 1u64 << (idx & 63);
-                            if (*w & mask) == 0 {
-                                *w |= mask;
-                                new_pairs += 1;
-                                out.0.push(r);
-                                out.1.push(g);
-                            }
-                        } else {
-                            fell_out_at = Some(pos);
-                            break;
-                        }
-                    }
-                    for _ in 0..new_pairs {
-                        d.charge_pair(mem);
-                    }
-                    if let Some(pos) = fell_out_at {
-                        for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
-                                out.0.push(r);
-                                out.1.push(g);
-                            }
-                        }
-                    }
-                    return out;
-                }
-                for (&r, &g) in rows.iter().zip(group) {
-                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
-                        out.0.push(r);
-                        out.1.push(g);
-                    }
-                }
+                return self.first_rows_int(v, valid, rows, group, max_g, single_g, mem);
             }
             ColumnVec::Text(v) => {
                 if matches!(self.seen, Seen::Empty) {

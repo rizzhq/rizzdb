@@ -53,10 +53,15 @@ impl<'a> TextPred<'a> {
 }
 
 impl ValueChunk {
-    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR or Delta2 `I64` slot without NULLs.
+    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR or Delta2 integer slot
+    /// (`I16`, `I32`, or `I64`) without NULLs.
     pub fn selects_i64(&self) -> bool {
-        self.spec.data_type.physical() == rizzdb_core::PhysicalType::I64
-            && self.validity.is_none()
+        matches!(
+            self.spec.data_type.physical(),
+            rizzdb_core::PhysicalType::I16
+                | rizzdb_core::PhysicalType::I32
+                | rizzdb_core::PhysicalType::I64
+        ) && self.validity.is_none()
             && matches!(self.data, Data::For(_) | Data::Delta2 { .. })
     }
 
@@ -67,40 +72,17 @@ impl ValueChunk {
             && matches!(self.data, Data::Plain { .. } | Data::Fsst { .. })
     }
 
-    /// Code-domain / block-wise filter: over slots `r` of a FOR or Delta2 slot without NULLs
-    /// ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start` of every slot
-    /// whose value lies in `lo..=hi`, and the value to `out`, in one pass with no intermediate
-    /// decoded column. Every value is checked and folded into `fused`
-    /// exactly as by [`ValueChunk::decode_range`].
-    ///
-    /// # Errors
-    ///
-    /// A V rule; a fold's F violation is reported by [`FusedCheck::finish`].
-    ///
-    /// # Panics
-    ///
-    /// If the chunk is not a FOR or Delta2 slot without NULLs, `out` is not an `Int64` column, or
-    /// `r` is not within `0..len()`.
-    pub fn select_i64(
+    #[allow(clippy::too_many_arguments)]
+    fn select_int<T: super::decode_int::IntOut>(
         &self,
+        chunk_data: &Data,
         r: Range<usize>,
         (lo, hi): (i64, i64),
         mut fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
-        out: &mut Column,
+        v: &mut Vec<T>,
+        validity: &mut Vec<bool>,
     ) -> Result<(), String> {
-        assert!(
-            r.start <= r.end && r.end <= self.puts,
-            "slots {r:?} of {}",
-            self.puts
-        );
-        // Mutate the column parts in place; debug builds verify the column before the return.
-        let (data, validity) = out.raw_parts_mut();
-        let (Some(chunk_data), ColumnVec::Int64(v)) =
-            (self.selects_i64().then_some(&self.data), data)
-        else {
-            panic!("select_i64 of a FOR/Delta2 slot without NULLs into an Int64 column")
-        };
         let folding = match fused.as_deref_mut() {
             Some(f) => f.begin(&r),
             None => false,
@@ -122,12 +104,12 @@ impl ValueChunk {
                         let (base, len) = (h.base, r.len());
                         let (k0, v0) = (kept.len(), v.len());
                         kept.resize(k0 + len, 0);
-                        v.resize(v0 + len, 0);
+                        v.resize(v0 + len, T::default());
                         let mut m = 0;
                         let result = self.unpack_for(h, r, f, |i, deltas| {
                             for (k, d) in deltas.iter().enumerate() {
                                 kept[k0 + m] = i + k - start;
-                                v[v0 + m] = unbias(base.wrapping_add(*d));
+                                v[v0 + m] = T::from_checked_i64(unbias(base.wrapping_add(*d)));
                                 m += usize::from(d.wrapping_sub(dlo) <= span);
                             }
                         });
@@ -142,11 +124,11 @@ impl ValueChunk {
             Data::Delta2 { offsets, bytes } => {
                 let b = self.body();
                 let t = self.spec.data_type;
-                let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is I64");
+                let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is integer");
                 let (k0, v0) = (kept.len(), v.len());
                 let len = r.len();
                 kept.resize(k0 + len, 0);
-                v.resize(v0 + len, 0);
+                v.resize(v0 + len, T::default());
                 let mut m = 0usize;
                 let mut f = f;
                 let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
@@ -183,7 +165,7 @@ impl ValueChunk {
                             bmin = bmin.min(bx);
                             bmax = bmax.max(bx);
                             kept[k0 + m] = (blk_start + sub_lo + idx) - start;
-                            v[v0 + m] = x;
+                            v[v0 + m] = T::from_checked_i64(x);
                             m += usize::from(x >= lo && x <= hi);
                         }
                         if let Some(fc) = f.as_deref_mut() {
@@ -202,6 +184,53 @@ impl ValueChunk {
         if folding && let Some(f) = fused {
             f.folded(end, result.is_ok());
         }
+        result
+    }
+
+    /// Code-domain / block-wise filter: over slots `r` of a FOR or Delta2 integer slot without
+    /// NULLs ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start` of every
+    /// slot whose value lies in `lo..=hi`, and the value to `out`, in one pass with no
+    /// intermediate decoded column. Every value is checked and folded into `fused`
+    /// exactly as by [`ValueChunk::decode_range`].
+    ///
+    /// # Errors
+    ///
+    /// A V rule; a fold's F violation is reported by [`FusedCheck::finish`].
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not a FOR or Delta2 integer slot without NULLs, `out` is not an integer
+    /// column, or `r` is not within `0..len()`.
+    pub fn select_i64(
+        &self,
+        r: Range<usize>,
+        (lo, hi): (i64, i64),
+        fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<(), String> {
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        // Mutate the column parts in place; debug builds verify the column before the return.
+        let (data, validity) = out.raw_parts_mut();
+        let Some(chunk_data) = self.selects_i64().then_some(&self.data) else {
+            panic!("select_i64 of a FOR/Delta2 integer slot without NULLs")
+        };
+        let result = match data {
+            ColumnVec::Int16(v) => {
+                self.select_int(chunk_data, r, (lo, hi), fused, kept, v, validity)
+            }
+            ColumnVec::Int32(v) => {
+                self.select_int(chunk_data, r, (lo, hi), fused, kept, v, validity)
+            }
+            ColumnVec::Int64(v) => {
+                self.select_int(chunk_data, r, (lo, hi), fused, kept, v, validity)
+            }
+            _ => panic!("select_i64 of a FOR/Delta2 slot without NULLs into an integer column"),
+        };
         out.debug_assert_parts();
         result
     }
