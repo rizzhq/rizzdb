@@ -2537,3 +2537,216 @@ fn unified_bitmap_and_json_bitmap_aggregate_and_count_parity() {
         }
     }
 }
+
+#[test]
+fn hierarchical_bitmap_level_tree_high_card_and_banded_range_facets_parity() {
+    use rizzdb_query::{SqlResult, execute_sql_in_txn};
+
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(7780 + u64::from(storage == "row")));
+        let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        let band_bounds: String = (1..=32)
+            .map(|b| (b * 100).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        for tbl in ["cat_idx", "cat_plain"] {
+            execute_sql(
+                &e,
+                &format!(
+                    "CREATE TABLE {tbl} (
+                        id BIGINT PRIMARY KEY,
+                        price_exact BIGINT NOT NULL,
+                        price_banded BIGINT NOT NULL,
+                        brand TEXT NOT NULL,
+                        in_stock BOOL NOT NULL
+                    ) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+        }
+        // High-cardinality unbanded bitmap index (> 256 distinct values!) + 32-band banded index
+        // + facet columns.
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_cat_exact ON cat_idx USING BITMAP (price_exact)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE INDEX idx_cat_banded ON cat_idx USING BITMAP (price_banded BANDS ({band_bounds}))"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_cat_facets ON cat_idx USING BITMAP (brand, in_stock)",
+        )
+        .unwrap();
+
+        // 800 rows with 450 distinct price_exact values (well past old 256 cap).
+        let mut vals = Vec::with_capacity(800);
+        for id in 1..=800_i64 {
+            let exact = (id * 7) % 450;
+            let banded = (id * 53) % 3400;
+            let brand = match id % 5 {
+                0 => "'Alpha'",
+                1 => "'Beta'",
+                2 => "'Gamma'",
+                3 => "'Delta'",
+                _ => "'Epsilon'",
+            };
+            let stock = id % 3 != 0;
+            vals.push(format!("({id}, {exact}, {banded}, {brand}, {stock})"));
+        }
+        for tbl in ["cat_idx", "cat_plain"] {
+            execute_sql(&e, &format!("INSERT INTO {tbl} VALUES {}", vals.join(","))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        drop(e);
+
+        // Reopen from v2 segments on disk and verify queries + plans.
+        let e = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+
+        let queries: &[(&str, Option<&str>)] = &[
+            // High-cardinality unbanded bitmap ranges (> 256 distinct values in domain!)
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_exact >= 50 AND price_exact <= 350",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT brand, COUNT(*) FROM {t} WHERE price_exact > 100 AND price_exact < 300 GROUP BY brand ORDER BY brand ASC",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_exact <= 20",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_exact >= 400 AND in_stock = true",
+                Some("BitmapScan"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_exact > 300 AND price_exact < 100",
+                Some("Empty"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_exact >= 9000",
+                Some("Empty"),
+            ),
+            // Wide banded bitmap ranges spanning ~24 interior bands + edge bands.
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_banded >= 350 AND price_banded <= 2850",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT brand, COUNT(*) FROM {t} WHERE price_banded >= 350 AND price_banded <= 2850 GROUP BY brand ORDER BY brand ASC",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT in_stock, COUNT(*) FROM {t} WHERE price_banded >= 350 AND price_banded <= 2850 AND brand = 'Alpha' GROUP BY in_stock ORDER BY in_stock ASC",
+                Some("BitmapFacetAggregate"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_banded <= 50",
+                Some("BandedBitmapCount"),
+            ),
+            (
+                "SELECT COUNT(*) FROM {t} WHERE price_banded >= 3100",
+                Some("BandedBitmapCount"),
+            ),
+        ];
+
+        for (tpl, expected_plan) in queries {
+            let q_idx = tpl.replace("{t}", "cat_idx");
+            let q_plain = tpl.replace("{t}", "cat_plain");
+            if let Some(want) = expected_plan {
+                let plan = match execute_sql(&e, &format!("EXPLAIN {q_idx}")).unwrap() {
+                    SqlResult::Explain(p) => p,
+                    other => panic!("expected Explain, got {other:?}"),
+                };
+                assert!(
+                    plan.contains(want),
+                    "[{storage}] expected `{want}` in EXPLAIN for `{q_idx}`, got:\n{plan}"
+                );
+            }
+            assert_eq!(
+                query_rows(&e, &q_idx),
+                query_rows(&e, &q_plain),
+                "[{storage}] post-reopen mismatch on: {q_idx}"
+            );
+        }
+
+        // Capture older read-only snapshot, then mutate across range boundaries (uncommitted & committed).
+        let ro = e.begin_read_only();
+        let mut rw = e.begin();
+        for tbl in ["cat_idx", "cat_plain"] {
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("UPDATE {tbl} SET price_exact = 250, price_banded = 1500 WHERE id IN (1, 2, 29, 31)"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!(
+                    "UPDATE {tbl} SET price_exact = 10, price_banded = 10 WHERE id IN (10, 20)"
+                ),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("DELETE FROM {tbl} WHERE id IN (50, 100, 150)"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut rw,
+                &format!("INSERT INTO {tbl} VALUES (901, 222, 1750, 'Alpha', true), (902, 5, 3300, 'Beta', false)"),
+            )
+            .unwrap();
+        }
+        // Check uncommitted own writes.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "cat_idx");
+            let q_plain = tpl.replace("{t}", "cat_plain");
+            let a = match execute_sql_in_txn(&mut rw, &q_idx).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected Query, got {other:?}"),
+            };
+            let b = match execute_sql_in_txn(&mut rw, &q_plain).unwrap() {
+                SqlResult::Query(rs) => rs.to_rows(),
+                other => panic!("expected Query, got {other:?}"),
+            };
+            assert_eq!(a, b, "[{storage}] uncommitted mismatch on: {q_idx}");
+        }
+        rw.commit().unwrap();
+
+        // Older snapshot stays isolated.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "cat_idx");
+            let q_plain = tpl.replace("{t}", "cat_plain");
+            let a = rizzdb_query::execute_sql_query_with_stats(&ro, &q_idx)
+                .unwrap()
+                .0
+                .to_rows();
+            let b = rizzdb_query::execute_sql_query_with_stats(&ro, &q_plain)
+                .unwrap()
+                .0
+                .to_rows();
+            assert_eq!(a, b, "[{storage}] historical snapshot mismatch on: {q_idx}");
+        }
+        drop(ro);
+
+        // Fresh snapshot sees post-commit state.
+        for (tpl, _) in queries {
+            let q_idx = tpl.replace("{t}", "cat_idx");
+            let q_plain = tpl.replace("{t}", "cat_plain");
+            assert_eq!(
+                query_rows(&e, &q_idx),
+                query_rows(&e, &q_plain),
+                "[{storage}] post-commit mismatch on: {q_idx}"
+            );
+        }
+    }
+}

@@ -88,7 +88,8 @@ pub fn flush_delta_to_segment(
     prev_lower_ts: Timestamp,
     version_horizon: Timestamp,
 ) -> Result<IndexSegmentRef> {
-    let mut writer = BitmapSegmentWriter::create(vfs, file_id, positions)?;
+    let mut writer =
+        BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
     let lower_ts = prev_lower_ts.max(version_horizon);
 
     for (p, pos) in delta.positions.iter().enumerate() {
@@ -171,7 +172,8 @@ pub fn merge_bitmap_segments(
     );
 
     let num_pos = positions.len();
-    let mut writer = BitmapSegmentWriter::create(vfs, file_id, positions)?;
+    let mut writer =
+        BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
 
     // Compute output timestamps, lower bound, and live_ins / live_del.
     let mut lower_ts = version_horizon;

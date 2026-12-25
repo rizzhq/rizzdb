@@ -778,7 +778,9 @@ impl BitmapBulkBuilder {
         at_ts: Timestamp,
         sync: bool,
     ) -> Result<IndexSegmentRef> {
-        let mut writer = BitmapSegmentWriter::create(vfs, file_id, spec.to_vec())?.with_sync(sync);
+        let mut writer = BitmapSegmentWriter::create(vfs, file_id, spec.to_vec())?
+            .with_sync(sync)
+            .with_level_trees(is_base && sync);
         for (p_idx, map) in self.positions.into_iter().enumerate() {
             writer.begin_stream(p_idx, Polarity::Add)?;
             for (val, bm) in map {

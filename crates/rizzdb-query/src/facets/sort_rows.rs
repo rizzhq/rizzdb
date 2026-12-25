@@ -1006,7 +1006,7 @@ fn walk_sorted(
     let indexes = reader.indexes_of(plan.table);
     let mut pinned_eq: BTreeMap<ColumnId, Value> = BTreeMap::new();
     for sel in whole.filters.iter().chain(&whole.selections) {
-        if sel.values.len() != 1 || sel.values[0] == Value::Null {
+        if sel.range.is_some() || sel.values.len() != 1 || sel.values[0] == Value::Null {
             continue;
         }
         let Some(idx) = indexes.iter().find(|i| i.id == sel.index) else {

@@ -71,8 +71,13 @@ fn io_err(file: &str, message: impl Into<String>) -> Error {
     }
 }
 
-/// Format version stored in the metadata section.
-const FORMAT_VERSION: u8 = 1;
+/// Legacy format version 1 (no level-tree summary blocks; still readable).
+const FORMAT_VERSION_V1: u8 = 1;
+/// Current format version stored in the metadata section (adds optional level-tree summary blocks).
+const FORMAT_VERSION: u8 = 2;
+/// Branching factor for hierarchical roaring-bitmap level-trees (`ADR-0083`, Meilisearch
+/// `FACET_GROUP_SIZE = 4`).
+pub const LEVEL_FANOUT: usize = 4;
 /// Footer size in bytes.
 pub const FOOTER_LEN: usize = 48;
 /// Footer magic at bytes `[40..44]` of the footer.
@@ -120,6 +125,31 @@ impl BitmapBlock {
     }
 }
 
+/// One cached decoded level-tree summary bitmap covering a contiguous leaf-block range.
+#[derive(Clone, Debug)]
+pub struct LevelNodeBitmap {
+    /// Exact union of every leaf bitmap in `add_blocks[block_start..block_end]`.
+    pub bitmap: Candidates,
+    /// Fixed decoded heap charge in bytes for `BlockCache` accounting.
+    pub charge: u64,
+}
+
+impl LevelNodeBitmap {
+    fn new(bitmap: Candidates) -> Self {
+        let charge = (std::mem::size_of::<Self>() as u64 + bitmap.heap_bytes()).max(64);
+        Self { bitmap, charge }
+    }
+}
+
+/// Read statistics returned by [`BitmapSegmentReader::range_union_with_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RangeUnionStats {
+    /// Number of internal level-tree summary blocks read.
+    pub level_nodes_read: usize,
+    /// Number of Level-0 leaf data blocks read.
+    pub leaf_blocks_read: usize,
+}
+
 /// Approximate heap bytes of a [`Value`] (for cache charge and active-delta byte accounting).
 pub(crate) fn value_heap_bytes(v: &Value) -> u64 {
     let extra = match v {
@@ -148,6 +178,25 @@ pub struct BlockIndexEntry {
     pub row_sum: u64,
 }
 
+/// Directory entry for one internal level-tree summary bitmap in a base segment (`ADR-0083`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LevelNodeEntry {
+    /// Byte offset of the CRC-32C-framed roaring bitmap payload in the `.seg` file.
+    pub offset: u64,
+    /// Byte length of the payload (excluding trailing 4-byte CRC-32C).
+    pub len: u32,
+    /// First Level-0 `add_blocks` index covered (inclusive).
+    pub block_start: u32,
+    /// End Level-0 `add_blocks` index covered (exclusive, `block_start < block_end`).
+    pub block_end: u32,
+    /// Smallest value in `add_blocks[block_start..block_end]`.
+    pub first_value: Value,
+    /// Largest value in `add_blocks[block_start..block_end]`.
+    pub last_value: Value,
+    /// Exact cardinality of the summary bitmap (`bm.len()`).
+    pub row_count: u64,
+}
+
 /// In-memory metadata for one indexed position of a bitmap segment.
 #[derive(Clone, Debug)]
 pub struct PositionMeta {
@@ -161,6 +210,9 @@ pub struct PositionMeta {
     pub add_blocks: Vec<BlockIndexEntry>,
     /// Sorted, non-overlapping block directory for `Polarity::Del` (empty for base).
     pub del_blocks: Vec<BlockIndexEntry>,
+    /// Optional hierarchical summary levels (`level_trees[0]` = Level 1, `level_trees[1]` = Level 2,
+    /// ...) over `add_blocks` in base segments (`ADR-0083`). Empty for deltas and v1 segments.
+    pub level_trees: Vec<Vec<LevelNodeEntry>>,
     /// Rows modified at each commit timestamp covered by this segment, ascending by `Timestamp`.
     pub dirty_by_ts: BTreeMap<Timestamp, Candidates>,
 }
@@ -199,6 +251,17 @@ pub struct BitmapSegmentExpect {
     pub positions: Vec<PositionHeader>,
 }
 
+/// One in-progress level-tree node held in O(log N) streaming RAM during segment writes.
+struct PendingLevelNode {
+    block_start: u32,
+    block_end: u32,
+    first_value: Value,
+    last_value: Value,
+    children: u32,
+    leaf_entries: u32,
+    bitmap: Candidates,
+}
+
 /// Writer for one immutable bitmap `.seg` file.
 pub struct BitmapSegmentWriter {
     file: Box<dyn VfsFile>,
@@ -213,6 +276,8 @@ pub struct BitmapSegmentWriter {
     pending_payload_est: usize,
     last_value_in_stream: Option<Value>,
     sync_on_finish: bool,
+    build_level_trees: bool,
+    pending_levels: Vec<Option<PendingLevelNode>>,
 }
 
 impl BitmapSegmentWriter {
@@ -230,6 +295,7 @@ impl BitmapSegmentWriter {
                 add_total_rows: 0,
                 add_blocks: Vec::new(),
                 del_blocks: Vec::new(),
+                level_trees: Vec::new(),
                 dirty_by_ts: BTreeMap::new(),
             })
             .collect();
@@ -246,6 +312,8 @@ impl BitmapSegmentWriter {
             pending_payload_est: 0,
             last_value_in_stream: None,
             sync_on_finish: true,
+            build_level_trees: false,
+            pending_levels: Vec::new(),
         })
     }
 
@@ -256,9 +324,19 @@ impl BitmapSegmentWriter {
         self
     }
 
+    /// Configures whether `Polarity::Add` streams build hierarchical roaring-bitmap level-trees
+    /// (`true` for durable base segments; `false` for delta segments and temporary spills).
+    pub fn with_level_trees(mut self, build: bool) -> Self {
+        self.build_level_trees = build;
+        self
+    }
+
     /// Starts streaming sorted `(Value, Candidates)` entries for `(pos, polarity)`.
     pub fn begin_stream(&mut self, pos: usize, polarity: Polarity) -> Result<()> {
         self.flush_pending_block()?;
+        if let Some((prev_pos, Polarity::Add)) = self.current_pos {
+            self.finish_level_stream(prev_pos)?;
+        }
         assert!(pos < self.positions.len(), "position {pos} out of bounds");
         self.current_pos = Some((pos, polarity));
         self.last_value_in_stream = None;
@@ -341,14 +419,291 @@ impl BitmapSegmentWriter {
         let dir_entry = BlockIndexEntry {
             offset,
             len: payload_len,
-            first_value,
-            last_value,
+            first_value: first_value.clone(),
+            last_value: last_value.clone(),
             entry_count,
             row_sum,
         };
         match polarity {
-            Polarity::Add => self.positions[pos].add_blocks.push(dir_entry),
+            Polarity::Add => {
+                let block_idx = u32::try_from(self.positions[pos].add_blocks.len())
+                    .map_err(|_| io_err(&self.name, "bitmap block index exceeds u32"))?;
+                self.positions[pos].add_blocks.push(dir_entry);
+                if self.build_level_trees {
+                    let mut block_union = Candidates::new();
+                    for (_, bm) in entries {
+                        block_union.or_assign(&bm);
+                    }
+                    self.push_level_leaf(
+                        pos,
+                        block_idx,
+                        first_value,
+                        last_value,
+                        entry_count,
+                        block_union,
+                    )?;
+                }
+            }
             Polarity::Del => self.positions[pos].del_blocks.push(dir_entry),
+        }
+        Ok(())
+    }
+
+    fn push_level_leaf(
+        &mut self,
+        pos: usize,
+        block_idx: u32,
+        first_value: Value,
+        last_value: Value,
+        leaf_entries: u32,
+        bitmap: Candidates,
+    ) -> Result<()> {
+        let fanout = u32::try_from(LEVEL_FANOUT).expect("LEVEL_FANOUT fits u32");
+        if self.pending_levels.is_empty() {
+            self.pending_levels.push(None);
+        }
+        if leaf_entries >= fanout {
+            if let Some(prev) = self.pending_levels[0].take() {
+                if prev.leaf_entries >= 2 {
+                    self.write_level_node(
+                        pos,
+                        0,
+                        prev.block_start,
+                        prev.block_end,
+                        prev.first_value.clone(),
+                        prev.last_value.clone(),
+                        &prev.bitmap,
+                    )?;
+                }
+                self.push_level_up(
+                    pos,
+                    1,
+                    prev.block_start,
+                    prev.block_end,
+                    prev.first_value,
+                    prev.last_value,
+                    prev.leaf_entries,
+                    prev.bitmap,
+                )?;
+            }
+            self.write_level_node(
+                pos,
+                0,
+                block_idx,
+                block_idx + 1,
+                first_value.clone(),
+                last_value.clone(),
+                &bitmap,
+            )?;
+            self.push_level_up(
+                pos,
+                1,
+                block_idx,
+                block_idx + 1,
+                first_value,
+                last_value,
+                leaf_entries,
+                bitmap,
+            )?;
+            return Ok(());
+        }
+
+        let merged = match self.pending_levels[0].take() {
+            None => PendingLevelNode {
+                block_start: block_idx,
+                block_end: block_idx + 1,
+                first_value,
+                last_value,
+                children: 1,
+                leaf_entries,
+                bitmap,
+            },
+            Some(mut p) => {
+                p.block_end = block_idx + 1;
+                p.last_value = last_value;
+                p.children += 1;
+                p.leaf_entries = p.leaf_entries.saturating_add(leaf_entries);
+                p.bitmap.or_assign(&bitmap);
+                p
+            }
+        };
+        if merged.children >= fanout || merged.leaf_entries >= fanout {
+            self.write_level_node(
+                pos,
+                0,
+                merged.block_start,
+                merged.block_end,
+                merged.first_value.clone(),
+                merged.last_value.clone(),
+                &merged.bitmap,
+            )?;
+            self.push_level_up(
+                pos,
+                1,
+                merged.block_start,
+                merged.block_end,
+                merged.first_value,
+                merged.last_value,
+                merged.leaf_entries,
+                merged.bitmap,
+            )?;
+        } else {
+            self.pending_levels[0] = Some(merged);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_level_up(
+        &mut self,
+        pos: usize,
+        level_idx: usize,
+        block_start: u32,
+        block_end: u32,
+        first_value: Value,
+        last_value: Value,
+        leaf_entries: u32,
+        bitmap: Candidates,
+    ) -> Result<()> {
+        let fanout = u32::try_from(LEVEL_FANOUT).expect("LEVEL_FANOUT fits u32");
+        if self.pending_levels.len() <= level_idx {
+            self.pending_levels.resize_with(level_idx + 1, || None);
+        }
+        let merged = match self.pending_levels[level_idx].take() {
+            None => PendingLevelNode {
+                block_start,
+                block_end,
+                first_value,
+                last_value,
+                children: 1,
+                leaf_entries,
+                bitmap,
+            },
+            Some(mut p) => {
+                p.block_end = block_end;
+                p.last_value = last_value;
+                p.children += 1;
+                p.leaf_entries = p.leaf_entries.saturating_add(leaf_entries);
+                p.bitmap.or_assign(&bitmap);
+                p
+            }
+        };
+        if merged.children >= fanout {
+            self.write_level_node(
+                pos,
+                level_idx,
+                merged.block_start,
+                merged.block_end,
+                merged.first_value.clone(),
+                merged.last_value.clone(),
+                &merged.bitmap,
+            )?;
+            self.push_level_up(
+                pos,
+                level_idx + 1,
+                merged.block_start,
+                merged.block_end,
+                merged.first_value,
+                merged.last_value,
+                merged.leaf_entries,
+                merged.bitmap,
+            )?;
+        } else {
+            self.pending_levels[level_idx] = Some(merged);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_level_node(
+        &mut self,
+        pos: usize,
+        level_idx: usize,
+        block_start: u32,
+        block_end: u32,
+        first_value: Value,
+        last_value: Value,
+        bitmap: &Candidates,
+    ) -> Result<()> {
+        debug_assert!(!bitmap.is_empty(), "level node bitmap must be non-empty");
+        let mut w = Writer::new();
+        put_candidates(&mut w, bitmap);
+        let payload = w.into_bytes();
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| io_err(&self.name, "level node payload exceeds u32"))?;
+        let crc = crc32c(&payload);
+        let offset = self.written;
+        self.write_bytes(&payload)?;
+        self.write_bytes(&crc.to_le_bytes())?;
+        self.total_blocks = self
+            .total_blocks
+            .checked_add(1)
+            .ok_or_else(|| io_err(&self.name, "bitmap segment block count overflow"))?;
+
+        let levels = &mut self.positions[pos].level_trees;
+        if levels.len() <= level_idx {
+            levels.resize_with(level_idx + 1, Vec::new);
+        }
+        levels[level_idx].push(LevelNodeEntry {
+            offset,
+            len: payload_len,
+            block_start,
+            block_end,
+            first_value,
+            last_value,
+            row_count: bitmap.len(),
+        });
+        Ok(())
+    }
+
+    fn finish_level_stream(&mut self, pos: usize) -> Result<()> {
+        if !self.build_level_trees || self.pending_levels.is_empty() {
+            self.pending_levels.clear();
+            return Ok(());
+        }
+        let fanout = u32::try_from(LEVEL_FANOUT).expect("LEVEL_FANOUT fits u32");
+        let mut level_idx = 0usize;
+        while level_idx < self.pending_levels.len() {
+            if let Some(p) = self.pending_levels[level_idx].take() {
+                let emit_here = if level_idx == 0 {
+                    let has_l1 = self.positions[pos]
+                        .level_trees
+                        .first()
+                        .is_some_and(|l| !l.is_empty());
+                    (has_l1 && p.leaf_entries >= 2) || p.leaf_entries >= fanout
+                } else {
+                    p.children >= 2
+                };
+                if emit_here {
+                    self.write_level_node(
+                        pos,
+                        level_idx,
+                        p.block_start,
+                        p.block_end,
+                        p.first_value.clone(),
+                        p.last_value.clone(),
+                        &p.bitmap,
+                    )?;
+                }
+                if level_idx + 1 < self.pending_levels.len() {
+                    self.push_level_up(
+                        pos,
+                        level_idx + 1,
+                        p.block_start,
+                        p.block_end,
+                        p.first_value,
+                        p.last_value,
+                        p.leaf_entries,
+                        p.bitmap,
+                    )?;
+                }
+            }
+            level_idx += 1;
+        }
+        self.pending_levels.clear();
+        let levels = &mut self.positions[pos].level_trees;
+        while levels.last().is_some_and(Vec::is_empty) {
+            levels.pop();
         }
         Ok(())
     }
@@ -392,12 +747,22 @@ impl BitmapSegmentWriter {
         live_del: Candidates,
     ) -> Result<IndexSegmentRef> {
         self.flush_pending_block()?;
+        if let Some((prev_pos, Polarity::Add)) = self.current_pos {
+            self.finish_level_stream(prev_pos)?;
+        }
         if is_base {
             debug_assert!(live_del.is_empty(), "base segment must have empty live_del");
             for p in &self.positions {
                 debug_assert!(
                     p.del_blocks.is_empty(),
                     "base segment must have no del blocks"
+                );
+            }
+        } else {
+            for p in &self.positions {
+                debug_assert!(
+                    p.level_trees.is_empty(),
+                    "delta segment must not carry level trees"
                 );
             }
         }
@@ -612,7 +977,11 @@ impl BitmapSegmentReader {
         let counted_blocks: usize = meta
             .positions
             .iter()
-            .map(|p| p.add_blocks.len() + p.del_blocks.len())
+            .map(|p| {
+                p.add_blocks.len()
+                    + p.del_blocks.len()
+                    + p.level_trees.iter().map(Vec::len).sum::<usize>()
+            })
             .sum();
         if counted_blocks != footer_blocks as usize {
             return Err(corrupted(
@@ -670,12 +1039,17 @@ impl BitmapSegmentReader {
         }
     }
 
-    /// Evicts every data block of this segment from the shared cache.
+    /// Evicts every data and level-tree block of this segment from the shared cache.
     pub fn evict_from_cache(&self) {
         let mut keys = Vec::new();
         for p in &self.meta.positions {
             for b in p.add_blocks.iter().chain(&p.del_blocks) {
                 keys.push((b.offset, 0));
+            }
+            for level in &p.level_trees {
+                for n in level {
+                    keys.push((n.offset, 0));
+                }
             }
         }
         if !keys.is_empty() {
@@ -692,8 +1066,14 @@ impl BitmapSegmentReader {
         }
     }
 
-    /// Streams and CRC-verifies every data block in this segment without populating `BlockCache`,
-    /// returning the verified segment byte length.
+    /// Hierarchical level-tree directories for position `pos` (empty for deltas and v1 segments).
+    #[inline]
+    pub fn level_trees(&self, pos: usize) -> &[Vec<LevelNodeEntry>] {
+        &self.meta.positions[pos].level_trees
+    }
+
+    /// Streams and CRC-verifies every data and level-tree block in this segment without
+    /// populating `BlockCache`, returning the verified segment byte length.
     ///
     /// # Errors
     ///
@@ -702,6 +1082,11 @@ impl BitmapSegmentReader {
         for p in &self.meta.positions {
             for entry in p.add_blocks.iter().chain(&p.del_blocks) {
                 let _ = self.read_block_uncached(entry)?;
+            }
+            for level in &p.level_trees {
+                for node in level {
+                    let _ = self.read_level_node_uncached(node)?;
+                }
             }
         }
         Ok(self.file_ref.len)
@@ -751,6 +1136,50 @@ impl BitmapSegmentReader {
         decode_bitmap_block(payload, entry).map_err(|reason| corrupted(&self.name, reason))
     }
 
+    /// Reads and decodes a level-tree summary bitmap through the shared `BlockCache`.
+    pub fn read_level_node(&self, entry: &LevelNodeEntry) -> Result<Arc<LevelNodeBitmap>> {
+        if let Some(cached) =
+            get_cached::<LevelNodeBitmap>(self.cache.as_ref(), self.file_ref.id, entry.offset, 0)
+        {
+            return Ok(cached);
+        }
+        let node = Arc::new(self.read_level_node_uncached(entry)?);
+        insert_cached(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            entry.offset,
+            0,
+            Arc::clone(&node),
+            node.charge,
+        );
+        Ok(node)
+    }
+
+    /// Reads and CRC-verifies a level-tree summary bitmap directly from VFS without caching.
+    pub fn read_level_node_uncached(&self, entry: &LevelNodeEntry) -> Result<LevelNodeBitmap> {
+        let raw_len = entry.len as usize + 4;
+        let file = self
+            .file
+            .as_ref()
+            .expect("segment reader file is live until Drop");
+        let raw = file.read_at(entry.offset, raw_len)?;
+        if raw.len() != raw_len {
+            return Err(corrupted(
+                &self.name,
+                format!("short level node read at offset {}", entry.offset),
+            ));
+        }
+        let payload = &raw[..entry.len as usize];
+        let stored_crc = u32::from_le_bytes(raw[entry.len as usize..].try_into().expect("4 bytes"));
+        if crc32c(payload) != stored_crc {
+            return Err(corrupted(
+                &self.name,
+                format!("level node CRC mismatch at offset {}", entry.offset),
+            ));
+        }
+        decode_level_node(payload, entry).map_err(|reason| corrupted(&self.name, reason))
+    }
+
     /// Point lookup for a single `value` at `(pos, polarity)`. Returns `Ok(None)` if absent.
     pub fn get_value(
         &self,
@@ -771,6 +1200,155 @@ impl BitmapSegmentReader {
         Ok(block.get(value).cloned())
     }
 
+    /// Unions all non-NULL entry bitmaps at `(pos, polarity)` whose value falls in `(lower, upper)`
+    /// into `out`, exploiting the hierarchical level-tree when available (`O(log N)` block unions).
+    pub fn range_union(
+        &self,
+        pos: usize,
+        polarity: Polarity,
+        lower: std::ops::Bound<&Value>,
+        upper: std::ops::Bound<&Value>,
+        out: &mut Candidates,
+    ) -> Result<()> {
+        let _ = self.range_union_with_stats(pos, polarity, lower, upper, out)?;
+        Ok(())
+    }
+
+    /// Like [`Self::range_union`], also returning internal vs leaf block read counts.
+    pub fn range_union_with_stats(
+        &self,
+        pos: usize,
+        polarity: Polarity,
+        lower: std::ops::Bound<&Value>,
+        upper: std::ops::Bound<&Value>,
+        out: &mut Candidates,
+    ) -> Result<RangeUnionStats> {
+        let mut stats = RangeUnionStats::default();
+        // Exclude `Value::Null` (which sorts first in `Value::Ord`) when lower is unbounded.
+        let eff_lo = match lower {
+            std::ops::Bound::Unbounded => std::ops::Bound::Excluded(&Value::Null),
+            other => other,
+        };
+        if is_empty_value_range(eff_lo, upper) {
+            return Ok(stats);
+        }
+        let dir = self.blocks(pos, polarity);
+        let mut blk_lo = dir.partition_point(|b| is_below_lower(&b.last_value, eff_lo));
+        let mut blk_hi = dir.partition_point(|b| !is_above_upper(&b.first_value, upper));
+        if blk_lo >= blk_hi {
+            return Ok(stats);
+        }
+
+        // Handle partially overlapping left edge block at Level 0.
+        if is_below_lower(&dir[blk_lo].first_value, eff_lo)
+            || is_above_upper(&dir[blk_lo].last_value, upper)
+        {
+            let block = self.read_block(&dir[blk_lo])?;
+            stats.leaf_blocks_read += 1;
+            union_block_range(&block, eff_lo, upper, out);
+            blk_lo += 1;
+        }
+        // Handle partially overlapping right edge block at Level 0.
+        if blk_lo < blk_hi
+            && (is_below_lower(&dir[blk_hi - 1].first_value, eff_lo)
+                || is_above_upper(&dir[blk_hi - 1].last_value, upper))
+        {
+            let block = self.read_block(&dir[blk_hi - 1])?;
+            stats.leaf_blocks_read += 1;
+            union_block_range(&block, eff_lo, upper, out);
+            blk_hi -= 1;
+        }
+        if blk_lo >= blk_hi {
+            return Ok(stats);
+        }
+
+        let levels = if polarity == Polarity::Add {
+            self.level_trees(pos)
+        } else {
+            &[]
+        };
+        let top_level = levels.len().checked_sub(1);
+        self.cover_blocks(dir, levels, top_level, blk_lo, blk_hi, out, &mut stats)?;
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cover_blocks(
+        &self,
+        dir: &[BlockIndexEntry],
+        levels: &[Vec<LevelNodeEntry>],
+        level_idx: Option<usize>,
+        lo: usize,
+        hi: usize,
+        out: &mut Candidates,
+        stats: &mut RangeUnionStats,
+    ) -> Result<()> {
+        if lo >= hi {
+            return Ok(());
+        }
+        let Some(li) = level_idx else {
+            for b in &dir[lo..hi] {
+                let block = self.read_block(b)?;
+                stats.leaf_blocks_read += 1;
+                for (_, bm) in &block.entries {
+                    out.or_assign(bm);
+                }
+            }
+            return Ok(());
+        };
+        let nodes = &levels[li];
+        let next_level = li.checked_sub(1);
+        let first = nodes.partition_point(|n| (n.block_start as usize) < lo);
+        let mut cur = lo;
+        for node in &nodes[first..] {
+            let n_start = node.block_start as usize;
+            let n_end = node.block_end as usize;
+            if n_start >= hi || n_end > hi {
+                break;
+            }
+            if n_start > cur {
+                self.cover_blocks(dir, levels, next_level, cur, n_start, out, stats)?;
+            }
+            let nb = self.read_level_node(node)?;
+            stats.level_nodes_read += 1;
+            out.or_assign(&nb.bitmap);
+            cur = n_end;
+        }
+        if cur < hi {
+            self.cover_blocks(dir, levels, next_level, cur, hi, out, stats)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-I/O metadata upper bound on the number of rows matching non-NULL values in
+    /// `(lower, upper)` at `(pos, polarity)`.
+    pub fn range_cardinality_upper_bound(
+        &self,
+        pos: usize,
+        polarity: Polarity,
+        lower: std::ops::Bound<&Value>,
+        upper: std::ops::Bound<&Value>,
+    ) -> u64 {
+        let eff_lo = match lower {
+            std::ops::Bound::Unbounded => std::ops::Bound::Excluded(&Value::Null),
+            other => other,
+        };
+        if is_empty_value_range(eff_lo, upper) {
+            return 0;
+        }
+        let dir = self.blocks(pos, polarity);
+        let blk_lo = dir.partition_point(|b| is_below_lower(&b.last_value, eff_lo));
+        let blk_hi = dir.partition_point(|b| !is_above_upper(&b.first_value, upper));
+        if blk_lo >= blk_hi {
+            return 0;
+        }
+        let mut sum = 0u64;
+        for b in &dir[blk_lo..blk_hi] {
+            sum = sum.saturating_add(b.row_sum);
+        }
+        sum
+    }
+
     /// Unions every dirty bitmap of position `pos` with `touch_ts > read_ts` into `out`.
     pub fn accumulate_dirty_after(&self, pos: usize, read_ts: Timestamp, out: &mut Candidates) {
         if read_ts >= self.meta.max_ts {
@@ -784,6 +1362,57 @@ impl BitmapSegmentReader {
             debug_assert!(ts > read_ts);
             out.or_assign(bm);
         }
+    }
+}
+
+#[inline]
+pub(crate) fn is_below_lower(v: &Value, lower: std::ops::Bound<&Value>) -> bool {
+    match lower {
+        std::ops::Bound::Unbounded => false,
+        std::ops::Bound::Included(lo) => v < lo,
+        std::ops::Bound::Excluded(lo) => v <= lo,
+    }
+}
+
+#[inline]
+pub(crate) fn is_above_upper(v: &Value, upper: std::ops::Bound<&Value>) -> bool {
+    match upper {
+        std::ops::Bound::Unbounded => false,
+        std::ops::Bound::Included(hi) => v > hi,
+        std::ops::Bound::Excluded(hi) => v >= hi,
+    }
+}
+
+#[inline]
+pub(crate) fn is_empty_value_range(
+    lower: std::ops::Bound<&Value>,
+    upper: std::ops::Bound<&Value>,
+) -> bool {
+    match (lower, upper) {
+        (std::ops::Bound::Included(lo), std::ops::Bound::Included(hi)) => lo > hi,
+        (
+            std::ops::Bound::Included(lo) | std::ops::Bound::Excluded(lo),
+            std::ops::Bound::Excluded(hi),
+        )
+        | (std::ops::Bound::Excluded(lo), std::ops::Bound::Included(hi)) => lo >= hi,
+        _ => false,
+    }
+}
+
+fn union_block_range(
+    block: &BitmapBlock,
+    lower: std::ops::Bound<&Value>,
+    upper: std::ops::Bound<&Value>,
+    out: &mut Candidates,
+) {
+    let start = block
+        .entries
+        .partition_point(|(v, _)| is_below_lower(v, lower));
+    for (v, bm) in &block.entries[start..] {
+        if is_above_upper(v, upper) {
+            break;
+        }
+        out.or_assign(bm);
     }
 }
 
@@ -893,6 +1522,28 @@ fn decode_bitmap_block(
     Ok(BitmapBlock { entries, charge })
 }
 
+fn decode_level_node(
+    payload: &[u8],
+    entry: &LevelNodeEntry,
+) -> std::result::Result<LevelNodeBitmap, String> {
+    let mut r = Reader::new(payload);
+    let bm = get_candidates(&mut r)?;
+    if r.remaining() != 0 {
+        return Err("trailing bytes in level node block".to_owned());
+    }
+    if bm.is_empty() {
+        return Err("empty bitmap in level node block".to_owned());
+    }
+    if bm.len() != entry.row_count {
+        return Err(format!(
+            "level node row_count {} differs from directory {}",
+            bm.len(),
+            entry.row_count
+        ));
+    }
+    Ok(LevelNodeBitmap::new(bm))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_meta(
     file: &str,
@@ -950,8 +1601,87 @@ fn encode_meta(
             w.u64(ts.get());
             put_candidates(&mut w, bm);
         }
+        put_level_trees(file, &mut w, &p.level_trees)?;
     }
     Ok(w.into_bytes())
+}
+
+fn put_level_trees(file: &str, w: &mut Writer, levels: &[Vec<LevelNodeEntry>]) -> Result<()> {
+    let lc = u8::try_from(levels.len()).map_err(|_| io_err(file, "level tree depth exceeds u8"))?;
+    w.u8(lc);
+    for nodes in levels {
+        let nc = u32::try_from(nodes.len())
+            .map_err(|_| io_err(file, "level tree node count exceeds u32"))?;
+        w.u32(nc);
+        for n in nodes {
+            w.u64(n.offset);
+            w.u32(n.len);
+            w.u32(n.block_start);
+            w.u32(n.block_end);
+            put_value(w, &n.first_value);
+            put_value(w, &n.last_value);
+            w.u64(n.row_count);
+        }
+    }
+    Ok(())
+}
+
+fn get_level_trees(
+    r: &mut Reader<'_>,
+    add_blocks: &[BlockIndexEntry],
+    data_start: u64,
+    data_end: u64,
+) -> std::result::Result<Vec<Vec<LevelNodeEntry>>, String> {
+    let level_count = r.u8().map_err(decode_err)? as usize;
+    let mut levels = Vec::with_capacity(level_count);
+    for _ in 0..level_count {
+        let node_count = r.u32().map_err(decode_err)? as usize;
+        let mut nodes = Vec::with_capacity(node_count.min(1024));
+        let mut prev_end: u32 = 0;
+        for _ in 0..node_count {
+            let offset = r.u64().map_err(decode_err)?;
+            let len = r.u32().map_err(decode_err)?;
+            let block_start = r.u32().map_err(decode_err)?;
+            let block_end = r.u32().map_err(decode_err)?;
+            let first_value = get_value(r).map_err(decode_err)?;
+            let last_value = get_value(r).map_err(decode_err)?;
+            let row_count = r.u64().map_err(decode_err)?;
+            if block_start >= block_end
+                || (block_end as usize) > add_blocks.len()
+                || row_count == 0
+                || first_value > last_value
+            {
+                return Err("invalid level node directory entry".to_owned());
+            }
+            if !nodes.is_empty() && block_start < prev_end {
+                return Err("level node directory blocks overlap or unsorted".to_owned());
+            }
+            if first_value != add_blocks[block_start as usize].first_value
+                || last_value != add_blocks[block_end as usize - 1].last_value
+            {
+                return Err("level node bounds disagree with leaf block directory".to_owned());
+            }
+            let block_end_off = offset
+                .checked_add(u64::from(len))
+                .and_then(|e| e.checked_add(4))
+                .ok_or_else(|| "level node offset overflow".to_owned())?;
+            if offset < data_start || block_end_off > data_end {
+                return Err("level node out of data section bounds".to_owned());
+            }
+            prev_end = block_end;
+            nodes.push(LevelNodeEntry {
+                offset,
+                len,
+                block_start,
+                block_end,
+                first_value,
+                last_value,
+                row_count,
+            });
+        }
+        levels.push(nodes);
+    }
+    Ok(levels)
 }
 
 fn put_block_dir(file: &str, w: &mut Writer, dir: &[BlockIndexEntry]) -> Result<()> {
@@ -1019,7 +1749,7 @@ fn decode_meta(
 ) -> std::result::Result<BitmapSegmentMeta, String> {
     let mut r = Reader::new(bytes);
     let version = r.u8().map_err(decode_err)?;
-    if version != FORMAT_VERSION {
+    if version != FORMAT_VERSION_V1 && version != FORMAT_VERSION {
         return Err(format!(
             "unsupported bitmap segment format version {version}"
         ));
@@ -1094,6 +1824,15 @@ fn decode_meta(
             }
             dirty_by_ts.insert(ts, bm);
         }
+        let level_trees = if version >= FORMAT_VERSION {
+            let lt = get_level_trees(&mut r, &add_blocks, data_start, data_end)?;
+            if !is_base && !lt.is_empty() {
+                return Err("delta segment has non-empty level_trees".to_owned());
+            }
+            lt
+        } else {
+            Vec::new()
+        };
         positions.push(PositionMeta {
             header: PositionHeader {
                 column,
@@ -1104,6 +1843,7 @@ fn decode_meta(
             add_total_rows,
             add_blocks,
             del_blocks,
+            level_trees,
             dirty_by_ts,
         });
     }

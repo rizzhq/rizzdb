@@ -3,7 +3,7 @@ id: ADR-0083
 title: "Derived indexes are manifest-registered segments with signed deltas"
 status: accepted
 created: 2026-12-15
-issues: [IS-jcnp, IS-kjhz, IS-wwe3, IS-hxy9]
+issues: [IS-jcnp, IS-kjhz, IS-wwe3, IS-hxy9, IS-vx20]
 ---
 
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
@@ -148,3 +148,26 @@ handover (`SyncReps`), and `.fts`/`.jbm` sidecar lifecycle across `rizzdb-index`
   Checkpoints always drain `RetireQueue` via `manifest.cleanup()` even on the no-op fast path so
   files retired after a concurrent drop + reader release are reclaimed promptly.
 
+### 2026-12-25, IS-vx20
+
+Bitmap segment metadata advances to `FORMAT_VERSION = 2` (backwards-compatible: readers still open
+v1 segments with empty `level_trees`), adding optional hierarchical roaring-bitmap level-trees
+(`LEVEL_FANOUT = 4`, inspired by Meilisearch's `FacetGroupKey` tree) over `add_blocks` of durable
+base segments:
+
+- **Streaming bottom-up build (`O(log N)` RAM):** While writing a durable base segment's sorted
+  `Polarity::Add` stream, `BitmapSegmentWriter` aggregates leaf-block unions bottom-up (`fanout = 4`)
+  into CRC-32C-checked summary blocks written inline in the `.seg` data section and indexed by
+  per-level `LevelNodeEntry` directories in segment metadata. Delta segments and temporary bulk
+  spill runs omit level trees (`level_trees` empty), keeping write amplification bounded to
+  compaction/base builds.
+- **Lazy cached `O(log N)` range unions:** `BitmapSegmentReader::range_union` handles at most 2
+  partial edge leaf blocks at Level 0 and covers all interior blocks top-down via `level_trees`
+  through the shared `BlockCache`, always excluding `Value::Null` (which sorts first in
+  `Value::Ord`). `range_cardinality_upper_bound` answers planner estimates in `O(log K)` from
+  metadata with zero block I/O.
+- **First-class range conditions (`FacetSelect::range`):** `FacetSelect` carries an optional
+  `(Bound<Value>, Bound<Value>)` range evaluated via `BitmapSnapshot::range_candidates` (exact
+  chronological signed-delta composition across `base + deltas + frozen + active` plus
+  `dirty_after`), removing the legacy 256-value discrete range cap in `bitmap_conds` and routing
+  contiguous `BANDS(...)` interior spans through the level tree.

@@ -12,6 +12,7 @@
 //!   against the row store at `read_ts`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use rizzdb_core::ctx::Resources;
@@ -22,7 +23,7 @@ use crate::facets::{
     ScanRows,
 };
 use crate::pbitmap::{Candidates, DenseCandidates};
-use crate::segment::bitmap::{BitmapSegmentReader, Polarity, PositionHeader};
+use crate::segment::bitmap::{BitmapSegmentReader, Polarity, PositionHeader, is_empty_value_range};
 use crate::segment::delta::BitmapDelta;
 use crate::source::RowSource;
 
@@ -177,6 +178,97 @@ impl BitmapSnapshot {
         Ok(bm)
     }
 
+    /// ADR-0008 conservative candidate superset for non-NULL codes at `pos` falling in
+    /// `(lower, upper)` at `read_ts`, using hierarchical level-trees on the base segment and
+    /// exact chronological signed-delta application across deltas, frozen, and active layers.
+    pub fn range_candidates(
+        &self,
+        pos: usize,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        read_ts: Timestamp,
+    ) -> Result<Candidates> {
+        let eff_lo = match lower {
+            Bound::Unbounded => Bound::Excluded(&Value::Null),
+            other => other,
+        };
+        let mut bm = Candidates::new();
+        if is_empty_value_range(eff_lo, upper) {
+            return Ok(bm);
+        }
+        if let Some(b) = &self.base {
+            b.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm)?;
+        }
+        for d in &self.deltas {
+            let mut del = Candidates::new();
+            d.range_union(pos, Polarity::Del, eff_lo, upper, &mut del)?;
+            if !del.is_empty() {
+                bm.and_not_assign(&del);
+            }
+            d.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm)?;
+        }
+        for f in &self.frozen {
+            for (_, del) in f.positions[pos].del.range((eff_lo, upper)) {
+                bm.and_not_assign_pbitmap(del);
+            }
+            for (_, add) in f.positions[pos].add.range((eff_lo, upper)) {
+                bm.or_assign_pbitmap(add);
+            }
+        }
+        for (_, del) in self.active.positions[pos].del.range((eff_lo, upper)) {
+            bm.and_not_assign_pbitmap(del);
+        }
+        for (_, add) in self.active.positions[pos].add.range((eff_lo, upper)) {
+            bm.or_assign_pbitmap(add);
+        }
+        if read_ts < self.upper {
+            let dirty = self.dirty_after(pos, read_ts);
+            bm.or_assign(&dirty);
+        }
+        Ok(bm)
+    }
+
+    /// Fast cardinality upper bound for non-NULL codes at `pos` falling in `(lower, upper)` at
+    /// `read_ts` (zero data-block I/O on base and delta segments).
+    pub fn range_cardinality(
+        &self,
+        pos: usize,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        read_ts: Timestamp,
+    ) -> u64 {
+        let eff_lo = match lower {
+            Bound::Unbounded => Bound::Excluded(&Value::Null),
+            other => other,
+        };
+        if is_empty_value_range(eff_lo, upper) {
+            return 0;
+        }
+        let mut sum = self.base.as_ref().map_or(0u64, |b| {
+            b.range_cardinality_upper_bound(pos, Polarity::Add, eff_lo, upper)
+        });
+        for d in &self.deltas {
+            sum = sum.saturating_add(d.range_cardinality_upper_bound(
+                pos,
+                Polarity::Add,
+                eff_lo,
+                upper,
+            ));
+        }
+        for f in &self.frozen {
+            for (_, add) in f.positions[pos].add.range((eff_lo, upper)) {
+                sum = sum.saturating_add(add.len());
+            }
+        }
+        for (_, add) in self.active.positions[pos].add.range((eff_lo, upper)) {
+            sum = sum.saturating_add(add.len());
+        }
+        if read_ts < self.upper {
+            sum = sum.saturating_add(self.dirty_after(pos, read_ts).len());
+        }
+        sum
+    }
+
     /// ADR-0008 conservative candidate superset for `pos ∈ values` at `read_ts`:
     /// `(⋃_{v ∈ values} effective_bitmap_at_upper(pos, v)) ∪ dirty_after(pos, read_ts)`.
     pub fn condition_candidates(
@@ -185,6 +277,11 @@ impl BitmapSnapshot {
         values: &[Value],
         read_ts: Timestamp,
     ) -> Result<Candidates> {
+        if self.positions[pos].bands.is_some()
+            && let Some((lo, hi)) = contiguous_band_run(values)
+        {
+            return self.range_candidates(pos, Bound::Included(&lo), Bound::Included(&hi), read_ts);
+        }
         let mut out = Candidates::new();
         for v in values {
             let bm = self.effective_bitmap_at_upper(pos, v)?;
@@ -204,6 +301,16 @@ impl BitmapSnapshot {
         values: &[Value],
         read_ts: Timestamp,
     ) -> Result<u64> {
+        if self.positions[pos].bands.is_some()
+            && let Some((lo, hi)) = contiguous_band_run(values)
+        {
+            return Ok(self.range_cardinality(
+                pos,
+                Bound::Included(&lo),
+                Bound::Included(&hi),
+                read_ts,
+            ));
+        }
         let mut sum = 0u64;
         for v in values {
             sum = sum.saturating_add(self.effective_bitmap_at_upper(pos, v)?.len());
@@ -212,6 +319,24 @@ impl BitmapSnapshot {
             sum = sum.saturating_add(self.dirty_after(pos, read_ts).len());
         }
         Ok(sum)
+    }
+
+    /// Candidate superset for a [`FacetSelect`] (discrete values or range).
+    pub fn select_candidates(&self, sel: &FacetSelect, read_ts: Timestamp) -> Result<Candidates> {
+        let pos = usize::from(sel.position);
+        match &sel.range {
+            Some((lo, hi)) => self.range_candidates(pos, lo.as_ref(), hi.as_ref(), read_ts),
+            None => self.condition_candidates(pos, &sel.values, read_ts),
+        }
+    }
+
+    /// Cardinality upper bound for a [`FacetSelect`] (discrete values or range).
+    pub fn select_cardinality(&self, sel: &FacetSelect, read_ts: Timestamp) -> Result<u64> {
+        let pos = usize::from(sel.position);
+        match &sel.range {
+            Some((lo, hi)) => Ok(self.range_cardinality(pos, lo.as_ref(), hi.as_ref(), read_ts)),
+            None => self.condition_cardinality(pos, &sel.values, read_ts),
+        }
     }
 
     /// Computes exact clean counts per value at `pos` over clean row set `clean` (or all rows
@@ -346,6 +471,29 @@ impl BitmapSnapshot {
     }
 }
 
+/// Detects a contiguous ascending run of >= 4 integer band codes (`[k, k+1, ..., k+m]`) so
+/// banded value lists automatically use the hierarchical level-tree range path.
+fn contiguous_band_run(values: &[Value]) -> Option<(Value, Value)> {
+    if values.len() < 4 {
+        return None;
+    }
+    let first = match values[0] {
+        Value::Int64(x) => x,
+        _ => return None,
+    };
+    let mut prev = first;
+    for v in &values[1..] {
+        let Value::Int64(x) = *v else {
+            return None;
+        };
+        if x != prev.checked_add(1)? {
+            return None;
+        }
+        prev = x;
+    }
+    Some((Value::Int64(first), Value::Int64(prev)))
+}
+
 /// Captured snapshots of all bitmap indexes involved in a facet or bitmap-scan request.
 pub type SegmentFacetRoots = BTreeMap<IndexId, Arc<BitmapSnapshot>>;
 
@@ -379,7 +527,7 @@ impl<'p> SegmentFacetSets<'p> {
     ) -> Result<Self> {
         let cond = |s: &FacetSelect| -> Result<Candidates> {
             let snap = &roots[&s.index];
-            snap.condition_candidates(usize::from(s.position), &s.values, read_ts)
+            snap.select_candidates(s, read_ts)
         };
 
         let mut f: Set = if r.rows.is_some() || r.rows_not.is_some() {
@@ -533,27 +681,18 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     };
 
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
-    let filters: Vec<(IndexColumn, &[Value])> = r
-        .filters
-        .iter()
-        .map(|s| (s.at(), s.values.as_slice()))
-        .collect();
-    let selected: Vec<(IndexColumn, &[Value])> = r
-        .selections
-        .iter()
-        .map(|s| (s.at(), s.values.as_slice()))
-        .collect();
     let mut matched_extra = 0_u64;
     let mut evaluate = |get: &dyn Fn(ColumnId) -> Value| {
         let code = |c: IndexColumn| plan.code(c, &get(plan.column(c)));
-        let meets = |(c, values): &(IndexColumn, &[Value])| values.contains(&code(*c));
-        if !filters.iter().all(meets) {
+        let meets = |s: &FacetSelect| s.matches(&code(s.at()));
+        if !r.filters.iter().all(meets) {
             return;
         }
-        let failed: Vec<IndexColumn> = selected
+        let failed: Vec<IndexColumn> = r
+            .selections
             .iter()
             .filter(|s| !meets(s))
-            .map(|(c, _)| *c)
+            .map(FacetSelect::at)
             .collect();
         if failed.is_empty() {
             matched_extra += 1;
@@ -653,8 +792,7 @@ pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
         for j in 0..batch.row_ids.len() {
             let meets = |s: &FacetSelect| {
                 let c = s.at();
-                s.values
-                    .contains(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
+                s.matches(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
             };
             if r.filters.iter().chain(&r.selections).all(meets) {
                 matched.insert(batch.row_ids[j].sequence);
@@ -682,10 +820,9 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
     let committed = c.and_not(&w);
     let dirty = committed.and(&d);
     let meets = |get: &dyn Fn(ColumnId) -> Value| {
-        s.conds.iter().all(|c| {
-            c.values
-                .contains(&plan.code(c.at(), &get(plan.column(c.at()))))
-        })
+        s.conds
+            .iter()
+            .all(|c| c.matches(&plan.code(c.at(), &get(plan.column(c.at())))))
     };
     let mut exact = committed.and_not(&d);
     let (rechecked, mut passed) = (dirty.len(), 0_u64);
@@ -761,8 +898,7 @@ pub fn bitmap_estimate_segmented(
 ) -> Result<Option<Estimate>> {
     let mut smallest: Option<u64> = None;
     for c in &s.conds {
-        let card =
-            roots[&c.index].condition_cardinality(usize::from(c.position), &c.values, read_ts)?;
+        let card = roots[&c.index].select_cardinality(c, read_ts)?;
         smallest = Some(match smallest {
             Some(prev) => prev.min(card),
             None => card,
@@ -789,8 +925,7 @@ pub fn facet_candidates_estimate_segmented(
     let rows = rows_bound_segmented(roots, read_ts);
     let mut cards: BTreeMap<(IndexColumn, usize), u64> = BTreeMap::new();
     for (idx, c) in r.filters.iter().chain(&r.selections).enumerate() {
-        let card =
-            roots[&c.index].condition_cardinality(usize::from(c.position), &c.values, read_ts)?;
+        let card = roots[&c.index].select_cardinality(c, read_ts)?;
         cards.insert((c.at(), idx), card);
     }
     let bound = |skip: Option<ColumnId>| -> u64 {
