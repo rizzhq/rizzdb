@@ -1468,7 +1468,7 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
             f"expected next_state='25P02' and rows=[], got state={next_state!r}, rows={rows}",
         )
 
-    # 2. Exact SQLSTATE parity vs PostgreSQL 16
+    # 2. Exact SQLSTATE parity vs PostgreSQL 19
     for dsn in (pg_dsn, rizz_dsn):
         exec_one(psycopg_mod, tuple_row, dsn, "DROP TABLE IF EXISTS st_child")
         exec_one(psycopg_mod, tuple_row, dsn, "DROP TABLE IF EXISTS st_parent")

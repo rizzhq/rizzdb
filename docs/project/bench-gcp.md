@@ -253,8 +253,8 @@ error line, or unless its output holds exactly one `Run Time` line per timed que
   rows. The script's docstring has the details.
 - **Two DuckDB versions:** an `Analytics` step runs pinned v1.1.3 (`DUCKDB_VERSION`, files
   without a tag). With `RIZZDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
-  runs the current release (`DUCKDB_CURRENT_VERSION`, v1.5.6, pinned by SHA-256). The current
-  release has its own zip and directory (`/opt/duckdb-current.zip`, `/opt/duckdb-current.d/`),
+  runs the current release (`DUCKDB_CURRENT_VERSION`, v2.0.1, pinned by SHA-256). The current
+  release has its own archive and directory (`/opt/duckdb-current.tar.gz`, `/opt/duckdb-current.d/`),
   its own database (`duck-current.db`), its own result files (`qN.duckdb-current.csv`) and its
   own `-current` logs. Both cross-checks must pass.
 

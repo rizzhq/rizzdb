@@ -1,6 +1,6 @@
 name: E-Shop Cross-DB Benchmark
 
-# Reproducible 3-way e-shop domain benchmark (RizzDB pgwire vs PostgreSQL 16 vs SQLite WAL)
+# Reproducible 3-way e-shop domain benchmark (RizzDB pgwire vs PostgreSQL 19 vs SQLite WAL)
 # exercising identical storefront + administration OLTP and live HTAP queries, checking exact
 # result agreement (`results_agree == true`), and validating OTLP export into `rizzdb-otel`.
 on:
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:19
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: bench_password

@@ -2,12 +2,12 @@
 """Standing comparison table runner for GCE (docs/records/experiments/comparison-table.md).
 
 Standard library only (runs on a fresh Debian 12 GCE VM). Orchestrates:
-  - `setup`: installs Debian 12 PostgreSQL, builds `tools/standing-driver` in release mode
-    (without `testing`/`verify`), and downloads + SHA-256 checks DuckDB v1.5.6 and v1.1.3.
+  - `setup`: installs PostgreSQL 19 (via PGDG), builds `tools/standing-driver` in release mode
+    (without `testing`/`verify`), and downloads + SHA-256 checks DuckDB v2.0.1 and v1.1.3.
   - `oltp-pg`: Section 1 (4-thread OLTP, RizzDB then PostgreSQL using RizzDB's window length).
   - `oltp-sqlite`: Section 2 (1-thread embedded OLTP, RizzDB then bundled SQLite).
   - `analytics`: Section 3 (10M order_lines, RizzDB settled without full compaction, then
-    DuckDB v1.5.6 default/1-thread and v1.1.3 1-thread, with `compare-results.py` cross-check).
+    DuckDB v2.0.1 default/1-thread and v1.1.3 1-thread, with `compare-results.py` cross-check).
   - `summarize`: aggregates seeds 1..3 (median + min..max + RizzDB/competitor ratio) and
     emits a per-command wall-time table from `*.time`.
 """
@@ -28,16 +28,24 @@ import sys
 import time
 from pathlib import Path
 
-# Pinned DuckDB CLI archives (duckdb_cli-linux-amd64.zip), resolved without the GitHub API:
-# v1.5.6 is the newest release publishing duckdb_cli-linux-amd64.zip (v2.0.x tags answer 404).
-DUCKDB_CURRENT_VERSION = "v1.5.6"
-DUCKDB_CURRENT_SHA256 = "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f"
+# Pinned DuckDB CLI archives, resolved without the GitHub API:
+# v2.0.x publishes `duckdb-cli-linux-amd64.tar.gz`; v1.x publishes `duckdb_cli-linux-amd64.zip`.
+DUCKDB_CURRENT_VERSION = "v2.0.1"
+DUCKDB_CURRENT_SHA256 = "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
 DUCKDB_PINNED_VERSION = "v1.1.3"
 DUCKDB_PINNED_SHA256 = "efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43"
 
+PG_MAJOR = 19
 PG_SOCKET_DIR = "/var/run/postgresql"
 # Matches eshop::analytics_from_day(): BASE_MS = 1_700_000_000_000, DAY_MS = 86_400_000 -> 19669.
 ANALYTICS_FROM_DAY = 1_700_000_000_000 // 86_400_000 - 6
+
+
+def duckdb_asset_name(version: str) -> str:
+    m = re.match(r"^v(\d+)\.", version)
+    if m and int(m.group(1)) >= 2:
+        return "duckdb-cli-linux-amd64.tar.gz"
+    return "duckdb_cli-linux-amd64.zip"
 
 
 def run(argv: list[str], *, check: bool = True, **kwargs) -> subprocess.CompletedProcess:
@@ -87,7 +95,10 @@ def du_sqlite(sqdir: Path) -> tuple[int, int]:
 
 
 def find_pg_bin() -> Path:
-    candidates = sorted(Path("/usr/lib/postgresql").glob("*/bin"))
+    candidates = sorted(
+        Path("/usr/lib/postgresql").glob("*/bin"),
+        key=lambda p: (int(p.parent.name) if p.parent.name.isdigit() else -1, p.parent.name),
+    )
     if not candidates:
         raise RuntimeError("PostgreSQL binaries not found under /usr/lib/postgresql/*/bin")
     return candidates[-1]
@@ -95,16 +106,22 @@ def find_pg_bin() -> Path:
 
 def install_duckdb(version: str, expected_sha: str, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    archive = dest_dir / f"duckdb-{version}.zip"
+    asset = duckdb_asset_name(version)
+    is_targz = asset.endswith(".tar.gz")
+    ext = "tar.gz" if is_targz else "zip"
+    archive = dest_dir / f"duckdb-{version}.{ext}"
     cli = dest_dir / "duckdb"
     if cli.is_file() and archive.is_file() and sha256_file(archive) == expected_sha:
         return cli
-    url = f"https://github.com/duckdb/duckdb/releases/download/{version}/duckdb_cli-linux-amd64.zip"
+    url = f"https://github.com/duckdb/duckdb/releases/download/{version}/{asset}"
     run(["curl", "-sSfL", "-o", str(archive), url])
     got = sha256_file(archive)
     if got != expected_sha:
         raise RuntimeError(f"DuckDB {version} SHA-256 mismatch: expected {expected_sha}, got {got}")
-    run(["unzip", "-o", "-q", str(archive), "-d", str(dest_dir)])
+    if is_targz:
+        run(["tar", "-xzf", str(archive), "-C", str(dest_dir)])
+    else:
+        run(["unzip", "-o", "-q", str(archive), "-d", str(dest_dir)])
     cli.chmod(0o755)
     return cli
 
@@ -115,9 +132,17 @@ def cmd_setup(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     opt = Path(args.duckdb_dir)
 
-    # 1. Install Debian 12 PostgreSQL package and stop the default cluster.
-    run(["apt-get", "update", "-qq"])
-    run(["apt-get", "install", "-y", "-qq", "postgresql"])
+    # 1. Install PostgreSQL 19 (via PGDG) and stop the default cluster.
+    pg_target = Path(f"/usr/lib/postgresql/{PG_MAJOR}/bin/postgres")
+    if not pg_target.is_file():
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        run(["apt-get", "update", "-qq"], env=env)
+        run(
+            ["apt-get", "install", "-y", "-qq", "postgresql-common", "ca-certificates", "curl"],
+            env=env,
+        )
+        run(["/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh", "-y"], env=env)
+        run(["apt-get", "install", "-y", "-qq", f"postgresql-{PG_MAJOR}"], env=env)
     subprocess.run(["systemctl", "stop", "postgresql"], check=False)
     pg_bin = find_pg_bin()
     dpkg = subprocess.run(
@@ -165,13 +190,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
         "postgres_packages": dpkg.splitlines(),
         "duckdb_current": {
             "version": DUCKDB_CURRENT_VERSION,
-            "zip_sha256": DUCKDB_CURRENT_SHA256,
+            "archive_sha256": DUCKDB_CURRENT_SHA256,
             "cli": str(duck_cur),
             "cli_sha256": sha256_file(duck_cur),
         },
         "duckdb_pinned": {
             "version": DUCKDB_PINNED_VERSION,
-            "zip_sha256": DUCKDB_PINNED_SHA256,
+            "archive_sha256": DUCKDB_PINNED_SHA256,
             "cli": str(duck_113),
             "cli_sha256": sha256_file(duck_113),
         },

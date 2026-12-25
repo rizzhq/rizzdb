@@ -47,6 +47,12 @@ REPOS = [
     ("foundationdb", "https://github.com/apple/foundationdb.git"),
     ("pgbouncer", "https://github.com/pgbouncer/pgbouncer.git"),
     ("cloudnative-pg", "https://github.com/cloudnative-pg/cloudnative-pg.git"),
+    ("pgvector", "https://github.com/pgvector/pgvector.git"),
+    ("qdrant", "https://github.com/qdrant/qdrant.git"),
+    ("lance", "https://github.com/lance-format/lance.git"),
+    ("turso", "https://github.com/tursodatabase/turso.git"),
+    ("paradedb", "https://github.com/paradedb/paradedb.git"),
+    ("pg_duckdb", "https://github.com/duckdb/pg_duckdb.git"),
 ]
 
 # Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
@@ -69,6 +75,20 @@ SPARSE_PATHS: dict[str, tuple[str, ...]] = {
     ),
     "foundationdb": ("fdbclient", "flow", "design"),
     "cloudnative-pg": ("pkg/specs", "pkg/management/postgres/webserver", "docs/src/samples"),
+    "qdrant": ("lib", "src"),
+    "lance": ("rust", "protos"),
+    "turso": ("core", "cli", "docs"),
+    "paradedb": (
+        "pg_search",
+        "storage",
+        "planner",
+        "scan",
+        "index_read",
+        "index_write",
+        "tokenizers",
+        "common",
+    ),
+    "pg_duckdb": ("src", "include", "sql"),
 }
 
 

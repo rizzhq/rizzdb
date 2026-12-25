@@ -20,7 +20,7 @@ rizzdb-txn = { path = "../crates/rizzdb-txn" }
 rizzdb-http = { path = "rizzdb-http" }
 rand = "0.10"
 rand_chacha = "0.10"
-roaring = "0.10"
+roaring = "0.12"
 serde_json = "1"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"

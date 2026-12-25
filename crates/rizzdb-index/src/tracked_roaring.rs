@@ -15,11 +15,11 @@ use std::sync::Arc;
 use rizzdb_core::{Error, MemoryClass, MemoryGuard, MemoryManager, Result};
 use roaring::RoaringBitmap;
 
-/// Per-container slot size in `roaring::RoaringBitmap`'s `Vec<Container>` (`u16` key + enum
-/// `Store` payload + alignment padding = 32 bytes on 64-bit targets).
-const CONTAINER_SLOT_BYTES: u64 = 32;
+/// Per-container slot size in `roaring 0.12`'s `Vec<Container>` (`u16` key + enum `Store`
+/// including `Store::Run(IntervalStore)` + alignment padding = 40 bytes on 64-bit targets).
+const CONTAINER_SLOT_BYTES: u64 = 40;
 
-/// Minimum `Vec<Container>` allocation size in `roaring` (`4` slots × 32 B = 128 B when non-empty,
+/// Minimum `Vec<Container>` allocation size in `roaring` (`4` slots × 40 B = 160 B when non-empty,
 /// growing by powers of 2 via standard `Vec` amortized doubling).
 const MIN_CONTAINER_SLOTS: u64 = 4;
 
@@ -28,12 +28,12 @@ const BITSET_STORE_BYTES: u64 = 8_192;
 
 /// Estimates live heap bytes owned by `bm` (excluding the stack `size_of::<RoaringBitmap>()`),
 /// accounting for:
-/// - `Vec<Container>` backing array (32 B per slot, with a 1.15x midpoint factor between exact
+/// - `Vec<Container>` backing array (40 B per slot, with a 1.25x midpoint factor between exact
 ///   deserialized capacity and incrementally doubled capacity),
-/// - array container backing `Vec<u16>` stores (note: `roaring 0.10.12`'s `statistics()` computes
+/// - array container backing `Vec<u16>` stores (note: `roaring 0.12.0`'s `statistics()` computes
 ///   `array.capacity() * size_of::<u32>()` instead of `size_of::<u16>()`, i.e. 2x the actual
 ///   `Vec<u16>` capacity bytes; dividing by 2 yields the exact live `Vec<u16>` backing bytes),
-/// - run container backing stores (0 in `roaring 0.10`, included for forward compatibility),
+/// - run container backing stores (`s.n_bytes_run_containers`),
 /// - bitset container backing `Box<[u64; 1024]>` stores (`n_bitset_containers * 8192`).
 ///
 /// Calibrated under [`rizzdb_core::CountingAlloc`] to stay within `[0.80x, 1.35x]` of actual live
@@ -45,7 +45,7 @@ pub fn roaring_heap_bytes(bm: &RoaringBitmap) -> u64 {
         return 0;
     }
     let containers = u64::from(s.n_containers);
-    // `roaring` stores containers in a `Vec<Container>` (32 B/slot). `deserialize_from` allocates
+    // `roaring` stores containers in a `Vec<Container>` (40 B/slot). `deserialize_from` allocates
     // exact capacity (`containers`), whereas incremental insertion doubles capacity (`next_pow2`).
     // Using a 1.25x midpoint factor stays inside `[0.80x, 1.35x]` for both deserialized and
     // incrementally grown bitmaps, including non-power-of-two container counts.
@@ -55,7 +55,7 @@ pub fn roaring_heap_bytes(bm: &RoaringBitmap) -> u64 {
         (containers * CONTAINER_SLOT_BYTES).saturating_mul(125) / 100
     };
 
-    // `roaring 0.10.12` computes `n_bytes_array_containers` as `array.capacity() * size_of::<u32>()`
+    // `roaring 0.12.0` still computes `n_bytes_array_containers` as `array.capacity() * size_of::<u32>()`
     // on a `Vec<u16>` store (2x the real allocation); halving recovers the exact `Vec<u16>`
     // capacity in bytes. Guarded by the `CountingAlloc` calibration test so any upstream fix in a
     // future `roaring` upgrade is caught immediately.

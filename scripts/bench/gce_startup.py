@@ -51,12 +51,19 @@ from datetime import datetime
 # P2's runs recorded in duckdb-install.txt). A new version needs its zip's hash here.
 DUCKDB_VERSION = "v1.1.3"
 DUCKDB_SHA256 = "efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43"
-# Phase 30b close protocol step 3 (amendment row 114): the current DuckDB release beside P2's,
-# pinned the same way. v1.5.6 is the newest release whose duckdb_cli-linux-amd64.zip the
-# GitHub release URL served on 2026-11-28 (the zip downloaded twice, both hashing to this);
-# the tags v2.0.0 and v2.0.1 exist, but that URL answers 404 for them.
-DUCKDB_CURRENT_VERSION = "v1.5.6"
-DUCKDB_CURRENT_SHA256 = "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f"
+# Current DuckDB release beside P2's pinned v1.1.3, verified by SHA-256. From v2.0.0 onward,
+# DuckDB publishes Linux CLI archives as `duckdb-cli-linux-amd64.tar.gz` instead of `.zip`.
+DUCKDB_CURRENT_VERSION = "v2.0.1"
+DUCKDB_CURRENT_SHA256 = "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+
+
+def duckdb_asset_name(version: str) -> str:
+    """Return the GitHub release Linux amd64 CLI archive name for `version`."""
+    m = re.match(r"^v(\d+)\.", version)
+    if m and int(m.group(1)) >= 2:
+        return "duckdb-cli-linux-amd64.tar.gz"
+    return "duckdb_cli-linux-amd64.zip"
+
 
 MD = "http://metadata.google.internal/computeMetadata/v1"
 # The machine's product name: "Google Compute Engine" on a Compute Engine VM.
@@ -1707,14 +1714,21 @@ def run_suite(vm, name):
 
 
 def duckdb_install(vm, version, sha, sfx="", tag=""):
-    """Downloads DuckDB `version`'s CLI and checks the zip's SHA-256 before unpacking it
+    """Downloads DuckDB `version`'s CLI and checks the archive's SHA-256 before unpacking it
     (Phase 30b item 12); any failure fails the run. Without `tag` (P2's pinned version) to
-    DUCKDB_DIR/duckdb.zip and DUCKDB_DIR/duckdb, as P2's runs; with it to
-    DUCKDB_DIR/duckdb$tag.zip and DUCKDB_DIR/duckdb$tag.d/duckdb. The log is
-    duckdb-install$sfx$tag.txt. Returns the CLI's path."""
-    archive = f"{vm.duckdb_dir}/duckdb{tag}.zip"
+    DUCKDB_DIR/duckdb.<ext> and DUCKDB_DIR/duckdb; with it to DUCKDB_DIR/duckdb$tag.<ext> and
+    DUCKDB_DIR/duckdb$tag.d/duckdb. The log is duckdb-install$sfx$tag.txt. Returns the CLI's path."""
+    asset = duckdb_asset_name(version)
+    is_targz = asset.endswith(".tar.gz")
+    ext = "tar.gz" if is_targz else "zip"
+    archive = f"{vm.duckdb_dir}/duckdb{tag}.{ext}"
     directory = f"{vm.duckdb_dir}/duckdb{tag}.d" if tag else vm.duckdb_dir
-    url = f"https://github.com/duckdb/duckdb/releases/download/{version}/duckdb_cli-linux-amd64.zip"
+    url = f"https://github.com/duckdb/duckdb/releases/download/{version}/{asset}"
+    unpack_argv = (
+        ["tar", "-xzf", archive, "-C", directory]
+        if is_targz
+        else ["unzip", "-o", "-q", archive, "-d", directory]
+    )
     name = f"duckdb-install{sfx}{tag}"
     with open(f"{vm.out}/{name}.txt", "wb", buffering=0) as f:
         to_file = {"stdout": f, "stderr": subprocess.STDOUT}
@@ -1734,13 +1748,13 @@ def duckdb_install(vm, version, sha, sfx="", tag=""):
                 ["sha256sum", "-c", "-"], input=f"{sha}  {archive}\n".encode(), **to_file
             ).returncode
             == 0
-            and run(["unzip", "-o", "-q", archive, "-d", directory], **to_file).returncode == 0
+            and run(unpack_argv, **to_file).returncode == 0
             and run(["sha256sum", archive, f"{directory}/duckdb"], **to_file).returncode == 0
         )
     if not ok:
         die(
             vm,
-            f"{name}: download, SHA-256 check (expected {sha}) or unzip of {version} "
+            f"{name}: download, SHA-256 check (expected {sha}) or unpack of {version} "
             f"failed ({name}.txt)",
         )
     return f"{directory}/duckdb"

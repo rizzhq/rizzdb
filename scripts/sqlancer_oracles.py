@@ -1,7 +1,7 @@
 """SQLancer-style generative oracles (NoREC, DQE, JOIN/HAVING/DISTINCT TLP) and SQLsmith AST fuzzer.
 
 All generators are strictly `--seed`-reproducible and execute differentially against a live
-PostgreSQL 16 instance and `rizzdb-server` across `row` (plain and indexed) and `column` (indexed)
+PostgreSQL 19 instance and `rizzdb-server` across `row` (plain and indexed) and `column` (indexed)
 storage layouts.
 """
 
@@ -197,7 +197,7 @@ def run_norec_oracle(
     seed: int,
     num_queries: int = 40,
 ) -> None:
-    """NoREC oracle across PG 16, RizzDB row plain, row indexed (ORDERED/BITMAP/JSON), column indexed."""
+    """NoREC oracle across PG 19, RizzDB row plain, row indexed (ORDERED/BITMAP/JSON), column indexed."""
     rng = random.Random(seed + 17)
     cols_ddl = (
         "id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c NUMERIC(10,2), "
@@ -319,7 +319,7 @@ def run_dqe_oracle(
     seed: int,
     num_cases: int = 20,
 ) -> None:
-    """DQE oracle: verify UPDATE and DELETE match SELECT row-sets and PG 16 state on row & column."""
+    """DQE oracle: verify UPDATE and DELETE match SELECT row-sets and PG 19 state on row & column."""
     rng = random.Random(seed + 313)
     cols_ddl = (
         "id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c NUMERIC(10,2), "
@@ -968,7 +968,7 @@ def run_sqlsmith_fuzzer(
     num_queries: int = 60,
     max_seconds: float = 30.0,
 ) -> tuple[int, int, list[str], float]:
-    """Schema-aware SQLsmith-style AST fuzzer over pgwire against PG 16 and RizzDB (row & column)."""
+    """Schema-aware SQLsmith-style AST fuzzer over pgwire against PG 19 and RizzDB (row & column)."""
     t0 = time.monotonic()
     rng = random.Random(seed + 909)
     passed = 0

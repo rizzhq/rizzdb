@@ -9,5 +9,5 @@ description = "Single multi-engine standing comparison driver for RizzDB, Postgr
 rizzdb-bench = { path = "../../crates/rizzdb-bench" }
 rizzdb-txn = { path = "../../crates/rizzdb-txn" }
 postgres = "0.19"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"

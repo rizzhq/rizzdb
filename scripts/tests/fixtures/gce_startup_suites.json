@@ -151,7 +151,7 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)"
    ],
    "run": {
@@ -192,8 +192,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -324,7 +324,7 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)"
    ],
    "run": {
@@ -365,8 +365,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -1393,7 +1393,7 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)"
    ],
    "run": {
@@ -1518,8 +1518,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -8875,14 +8875,14 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "analytics-50m-cleanup: rm -rf /mnt/nvme/analytics; rm -f /mnt/nvme/duck.db* /mnt/nvme/lines.csv",
     "eshop-analytics-50m: /opt/nexdb/target/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv --results /tmp/dry/analytics-results-50m",
     "analytics-du-50m: du -sb /mnt/nvme/analytics",
     "duckdb-50m: v1.1.3 (duckdb-install-50m, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck-50m: compare-results.py --min-rows 1 analytics-results-50m/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-50m-current: v1.5.6 (duckdb-install-50m-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-50m-current: v2.0.1 (duckdb-install-50m-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results-50m/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-50m-current: compare-results.py --min-rows 1 analytics-results-50m/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "latency-reference: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60",
     "latency-lsm: /opt/nexdb/target/release/rizzdb-experiment latency --seconds 60 --storage lsm --representations index",
@@ -9076,8 +9076,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -9115,8 +9115,8 @@
      [
       "duckdb_side",
       "-50m",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -10517,7 +10517,7 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "wa-eq-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1",
     "wa-eq-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1"
@@ -10937,8 +10937,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [
@@ -11727,7 +11727,7 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
+    "duckdb-current: v2.0.1 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
     "perf-install: apt-get install -y linux-perf",
     "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
@@ -11780,8 +11780,8 @@
      [
       "duckdb_side",
       "",
-      "v1.5.6",
-      "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+      "v2.0.1",
+      "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
       "-current"
      ],
      [

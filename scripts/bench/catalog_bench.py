@@ -1194,12 +1194,12 @@ def format_demo_profile_md(prof: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-DUCKDB_VERSION = "v1.5.6"
-DUCKDB_SHA256 = "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f"
+DUCKDB_VERSION = "v2.0.1"
+DUCKDB_SHA256 = "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
 
 
 def setup_vm(out_dir: Path | None) -> dict[str, str]:
-    """Install PostgreSQL 19 (via PGDG) and pinned DuckDB v1.5.6 on a GCE Debian 12 VM."""
+    """Install PostgreSQL 19 (via PGDG) and pinned DuckDB v2.0.1 on a GCE Debian 12 VM."""
     info: dict[str, str] = {}
     if not Path("/usr/lib/postgresql/19/bin/postgres").exists():
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
@@ -1227,21 +1227,21 @@ def setup_vm(out_dir: Path | None) -> dict[str, str]:
     duck_bin = duck_dir / "duckdb"
     if not duck_bin.exists():
         duck_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = duck_dir / "duckdb.zip"
+        archive_path = duck_dir / "duckdb.tar.gz"
         url = (
             f"https://github.com/duckdb/duckdb/releases/download/"
-            f"{DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip"
+            f"{DUCKDB_VERSION}/duckdb-cli-linux-amd64.tar.gz"
         )
-        subprocess.run(["curl", "-fsSL", "-o", str(zip_path), url], check=True)
-        got = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        subprocess.run(["curl", "-fsSL", "-o", str(archive_path), url], check=True)
+        got = hashlib.sha256(archive_path.read_bytes()).hexdigest()
         if got != DUCKDB_SHA256:
-            zip_path.unlink(missing_ok=True)
+            archive_path.unlink(missing_ok=True)
             raise RuntimeError(
                 f"DuckDB {DUCKDB_VERSION} SHA-256 mismatch: got {got}, expected {DUCKDB_SHA256}"
             )
-        subprocess.run(["unzip", "-oq", str(zip_path), "-d", str(duck_dir)], check=True)
+        subprocess.run(["tar", "-xzf", str(archive_path), "-C", str(duck_dir)], check=True)
         os.chmod(duck_bin, 0o755)
-        zip_path.unlink(missing_ok=True)
+        archive_path.unlink(missing_ok=True)
     duck_ver = subprocess.run(
         [str(duck_bin), "--version"], check=True, capture_output=True, text=True
     ).stdout.strip()

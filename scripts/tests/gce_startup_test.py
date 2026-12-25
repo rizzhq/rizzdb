@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -70,8 +71,22 @@ def duckdb_zip():
     return data.getvalue()
 
 
+def duckdb_targz():
+    """A tar.gz holding a file named duckdb, mode 0755 (DuckDB v2+ CLI archive layout)."""
+    payload = b"#!/bin/sh\nexit 99\n"
+    info = tarfile.TarInfo("duckdb")
+    info.size = len(payload)
+    info.mode = 0o755
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as tf:
+        tf.addfile(info, io.BytesIO(payload))
+    return data.getvalue()
+
+
 ZIP = duckdb_zip()
 ZIP_SHA = hashlib.sha256(ZIP).hexdigest()
+TARGZ = duckdb_targz()
+TARGZ_SHA = hashlib.sha256(TARGZ).hexdigest()
 TIMER_LINE = b"Run Time (s): real 0.010 user 0.010 sys 0.000\n"
 
 
@@ -174,6 +189,22 @@ class Fake:
             return 9, b"", f"unzip: {exc}\n".encode()
         return 0, b"", b""
 
+    def tool_tar(self, argv, data, env):
+        args = argv[1:]
+        archive = args[args.index("-xzf") + 1]
+        dest = Path(args[args.index("-C") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf.getmembers():
+                    tf.extract(member, dest, filter="data")
+                    out_path = dest / member.name
+                    if member.mode:
+                        os.chmod(out_path, member.mode)
+        except (OSError, tarfile.TarError) as exc:
+            return 2, b"", f"tar: {exc}\n".encode()
+        return 0, b"", b""
+
     def tool_python3(self, argv, data, env):
         if len(argv) >= 2 and Path(argv[1]).resolve() == COMPARE_RESULTS.resolve():
             out, err = io.StringIO(), io.StringIO()
@@ -204,7 +235,7 @@ class Fake:
 
     # curl: the metadata server's answers (a token, the boot image, a name for anything
     # else), Secret Manager's (the GitHub token, only for a Bearer header read from standard
-    # input, `-H @-`), else it "downloads" the zip to the -o file. Fails with curl-fails.
+    # input, `-H @-`), else it "downloads" the archive to the -o file. Fails with curl-fails.
     def tool_curl(self, argv, data, env):
         if self.flags.get("curl-fails"):
             return 22, b"", b"curl: (22) stubbed 404\n"
@@ -245,7 +276,7 @@ class Fake:
         if url == "https://sh.rustup.rs":
             return 0, b"# rustup's installer\n", b""
         self.urls.append(url)
-        Path(out).write_bytes(ZIP)
+        Path(out).write_bytes(TARGZ if url.endswith(".tar.gz") else ZIP)
         return 0, b"", b""
 
     # fio: a JSON with a p50, or exit 1 (fio-fails), or no p50 (fio-no-p50).
@@ -407,7 +438,7 @@ class Case(unittest.TestCase):
         )
         self.patch(gs, "run", self.fake)
         self.patch(gs, "DUCKDB_SHA256", ZIP_SHA)
-        self.patch(gs, "DUCKDB_CURRENT_SHA256", ZIP_SHA)
+        self.patch(gs, "DUCKDB_CURRENT_SHA256", TARGZ_SHA)
         self.stdout = ""
         self.rc = None
 
@@ -702,16 +733,16 @@ class DuckDb(Case):
     def test_current_ok(self):
         """Review row 2: the current DuckDB release beside the pinned one, with its own
         files, its own install directory and database, and its own cross-check."""
-        self.side("", "v9.9.9", ZIP_SHA, "-current")
+        self.side("", "v9.9.9", TARGZ_SHA, "-current")
         self.expect_ok()
         self.assertEqual(
             self.fake.urls,
             [
-                "https://github.com/duckdb/duckdb/releases/download/v9.9.9/duckdb_cli-linux-amd64.zip"
+                "https://github.com/duckdb/duckdb/releases/download/v9.9.9/duckdb-cli-linux-amd64.tar.gz"
             ],
         )
         self.assertIn(
-            f"{self.tmp}/opt/duckdb-current.zip: OK", self.lines("duckdb-install-current.txt")
+            f"{self.tmp}/opt/duckdb-current.tar.gz: OK", self.lines("duckdb-install-current.txt")
         )
         self.assertTrue(os.access(self.tmp / "opt/duckdb-current.d/duckdb", os.X_OK))
         self.assertFalse((self.tmp / "opt/duckdb").exists())
@@ -732,7 +763,7 @@ class DuckDb(Case):
         (self.tmp / "duckdb-results/q2.duckdb-current.csv").write_text(
             "category,sum\n1,10\n2,21\n", encoding="utf-8"
         )
-        self.side("", "v9.9.9", ZIP_SHA, "-current")
+        self.side("", "v9.9.9", TARGZ_SHA, "-current")
         self.expect_fatal("crosscheck-current: q2 differs")
 
     def test_current_sha(self):
@@ -741,12 +772,12 @@ class DuckDb(Case):
         self.expect_fatal("duckdb-install-current: download, SHA-256 check (expected 1111")
 
     def test_the_pinned_versions(self):
-        self.assertEqual((gs.DUCKDB_VERSION, gs.DUCKDB_CURRENT_VERSION), ("v1.1.3", "v1.5.6"))
+        self.assertEqual((gs.DUCKDB_VERSION, gs.DUCKDB_CURRENT_VERSION), ("v1.1.3", "v2.0.1"))
         self.assertEqual(
             PINNED,
             (
                 "efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43",
-                "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+                "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
             ),
         )
 
@@ -854,7 +885,7 @@ class Commands(Case):
         for name in ("crosscheck.txt", "crosscheck-current.txt"):
             equal = [line for line in self.lines(name) if re.match(r"q[123]: equal: ", line)]
             self.assertEqual(len(equal), 3, name)
-        self.assertEqual([url.split("/")[-2] for url in self.fake.urls], ["v1.1.3", "v1.5.6"])
+        self.assertEqual([url.split("/")[-2] for url in self.fake.urls], ["v1.1.3", "v2.0.1"])
 
     def test_half_rate(self):
         for text, rate in (
