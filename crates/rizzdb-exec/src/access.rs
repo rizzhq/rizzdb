@@ -3258,10 +3258,10 @@ pub(crate) fn banded_bitmap_rows(
                     }
                     (rizzdb_core::ColumnVec::Int64(_), Some(None)) => {}
                     _ => {
-                        for i in 0..batch.row_ids.len() {
+                        for (i, row_id) in batch.row_ids.iter().enumerate() {
                             let v = c.get(i);
                             if v != Value::Null && range.matches(&v) {
-                                matched_seqs.push(batch.row_ids[i].sequence);
+                                matched_seqs.push(row_id.sequence);
                             }
                         }
                     }

@@ -181,7 +181,10 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
         oracles: [
             OracleSpec::Na,
             OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-core/src/memory.rs"]),
+            OracleSpec::Evidence(&[
+                "crates/rizzdb-core/src/memory/mod.rs",
+                "crates/rizzdb-core/src/memory/alloc.rs",
+            ]),
             OracleSpec::Evidence(&["crates/rizzdb-core/src/types.rs"]),
             OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
             OracleSpec::Evidence(&["fuzz/fuzz_targets/pgwire_protocol.rs"]),

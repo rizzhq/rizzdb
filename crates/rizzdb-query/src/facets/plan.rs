@@ -664,9 +664,9 @@ pub(super) fn banded_ranges(
                         }
                         let column = &batch.columns[0];
                         let before = seqs.len();
-                        for r in 0..batch.row_ids.len() {
+                        for (r, row_id) in batch.row_ids.iter().enumerate() {
                             if !range.matches(&column.get(r)) {
-                                seqs.push(batch.row_ids[r].sequence);
+                                seqs.push(row_id.sequence);
                             }
                         }
                         if metered {

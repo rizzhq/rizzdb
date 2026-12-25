@@ -4,7 +4,7 @@ title: "A counting allocator for `rizzdb-memory`"
 status: accepted
 created: 2026-11-16
 note: "(Phase 22)"
-issues: [IS-vtqh]
+issues: [IS-vtqh, IS-xmnm]
 ---
 
 # ADR-0028 — A counting allocator for `rizzdb-memory`
@@ -103,3 +103,15 @@ backtrace can still allocate. A failed `realloc` leaves its block allocated, as 
 requires. The resource oracle (ADR-0085) is its second user, as its test binary's global
 allocator; `rizzdb-memory` never sets a cap, so its figures are unchanged. Still the only
 `unsafe` code of the repository.
+
+### 2026-12-25, IS-xmnm
+
+Moved `CountingAlloc` (now generic `CountingAlloc<A = std::alloc::System>`) into
+`crates/rizzdb-core/src/memory/alloc.rs` alongside the Rust `1.100.1` `std::alloc::Allocator`
+implementations (`AccountingAlloc` and private `BoundedAlloc`, wrapped safely by `TrackedVec`,
+`TrackedBuf`, `AccountingVec`, and `AccountingBuf`; `ADR-0113`). `crates/rizzdb-bench/src/peak.rs`
+is now a safe re-export with zero `unsafe` code, so `crates/rizzdb-core/src/memory/alloc.rs` is the
+**sole** `#![allow(unsafe_code)]` file in the repository (enforced by
+`cargo xtask check-disallowed`). Every `unsafe` block and `unsafe impl` delegates unchanged to
+`std::alloc::Global` or the wrapped `GlobalAlloc`, carries a `SAFETY:` comment, never unwinds, and
+accounts exact `Layout::size()` deltas.

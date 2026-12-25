@@ -1284,13 +1284,13 @@ impl LsmColumnScan {
         // Every put kept without a filter: no column below reads the list.
         let kept: Vec<usize> =
             kept.unwrap_or_else(|| if whole { Vec::new() } else { (0..n).collect() });
-        for c in 0..self.columns {
+        for (c, out_col) in out.columns.iter_mut().enumerate().take(self.columns) {
             // Step 3: the filter slot's kept values from step 1.
             if let Some((_, decoded)) = filtered.iter().find(|(fk, _)| *fk == c) {
                 let picked = match decoded {
                     Decoded::Rows(col, None) => {
-                        adopt_dict(&mut out.columns[c], col);
-                        out.columns[c].append(col, 0..col.len());
+                        adopt_dict(out_col, col);
+                        out_col.append(col, 0..col.len());
                         continue;
                     }
                     Decoded::Range(col) if whole => col.clone(),
@@ -1300,14 +1300,14 @@ impl LsmColumnScan {
                         col.gather(&places(rows, &kept))
                     }
                 };
-                adopt_dict(&mut out.columns[c], &picked);
-                out.columns[c].append(&picked, 0..picked.len());
+                adopt_dict(out_col, &picked);
+                out_col.append(&picked, 0..picked.len());
                 continue;
             }
             match self.slot(i, c)? {
                 SlotRead::Constant(v) => {
                     for _ in 0..k {
-                        out.columns[c].push(&v);
+                        out_col.push(&v);
                     }
                 }
                 SlotRead::Chunk(chunk) => {
@@ -1319,7 +1319,7 @@ impl LsmColumnScan {
                         // dictionary and the output is empty or already holds it.
                         let dt = vc.spec().data_type;
                         let dict = self.dict(i, c, vc, r.len())?;
-                        let mut col = std::mem::replace(&mut out.columns[c], Column::empty(dt));
+                        let mut col = std::mem::replace(out_col, Column::empty(dt));
                         if col.is_empty()
                             && let Some(d) = &dict
                         {
@@ -1331,7 +1331,7 @@ impl LsmColumnScan {
                                 .map_err(rizzdb_core::DecodeError::from),
                             None => vc.decode_range(r.clone(), &mut col, fused),
                         });
-                        out.columns[c] = col;
+                        *out_col = col;
                         res?;
                         self.stats.values_decoded += r.len() as u64;
                     } else if 8 * k >= r.len()
@@ -1341,22 +1341,22 @@ impl LsmColumnScan {
                         // over it, the kept rows taken.
                         let col = self.decode_over(i, c, vc, &r)?;
                         let picked = col.gather(&at_range);
-                        adopt_dict(&mut out.columns[c], &picked);
-                        out.columns[c].append(&picked, 0..picked.len());
+                        adopt_dict(out_col, &picked);
+                        out_col.append(&picked, 0..picked.len());
                     } else {
                         // Step 2, sparse: gathered at the kept rows.
                         let kept_puts: Vec<u32> = kept.iter().map(|x| cands.put(*x)).collect();
                         let dict = self.dict(i, c, vc, kept_puts.len())?;
-                        if out.columns[c].is_empty()
+                        if out_col.is_empty()
                             && let Some(d) = &dict
                         {
-                            out.columns[c] = d.column(k);
+                            *out_col = d.column(k);
                         }
                         match &dict {
                             Some(d) => vc
-                                .gather_codes(&kept_puts, d, &mut out.columns[c])
+                                .gather_codes(&kept_puts, d, out_col)
                                 .map_err(rizzdb_core::DecodeError::from),
-                            None => vc.gather(&kept_puts, &mut out.columns[c]),
+                            None => vc.gather(&kept_puts, out_col),
                         }
                         .map_err(|err| self.decode_err_in(i, err))?;
                         self.stats.values_decoded += k as u64;
@@ -1510,7 +1510,7 @@ impl LsmColumnScan {
             }
         };
         let puts: Vec<u32> = pending.iter().map(|(_, j)| *j).collect();
-        for k in 0..self.columns {
+        for (k, out_col) in out.columns.iter_mut().enumerate().take(self.columns) {
             if let SlotRead::Chunk(chunk) = self.slot(i, k)? {
                 let vc = chunk.slot();
                 let mut col = Column::with_capacity(vc.spec().data_type, puts.len());
@@ -1518,7 +1518,7 @@ impl LsmColumnScan {
                     .map_err(|err| self.decode_err_in(i, err))?;
                 self.stats.values_decoded += puts.len() as u64;
                 for (x, (row, _)) in pending.iter().enumerate() {
-                    out.columns[k].set_from(*row as usize, &col, x);
+                    out_col.set_from(*row as usize, &col, x);
                 }
             }
         }

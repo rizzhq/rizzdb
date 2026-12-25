@@ -445,8 +445,7 @@ impl Levels {
                 return Ok(Some(owner));
             }
         }
-        for l in 1..LEVELS {
-            let level = &self.levels[l];
+        for level in &self.levels[1..] {
             if level.is_empty() {
                 continue;
             }
@@ -488,8 +487,7 @@ impl Levels {
             }
             run.probe_prefixes_sorted(prefixes, hashes, &p, at, dead_seqs, out)?;
         }
-        for l in 1..LEVELS {
-            let runs = &self.levels[l];
+        for runs in &self.levels[1..] {
             if runs.is_empty() {
                 continue;
             }
@@ -612,8 +610,7 @@ impl Levels {
             }
             run.get_sorted_with_cache(keys, hashes, &p, at, slots, fill_cache, out)?;
         }
-        for l in 1..LEVELS {
-            let runs = &self.levels[l];
+        for runs in &self.levels[1..] {
             if runs.is_empty() {
                 continue;
             }
@@ -710,8 +707,7 @@ impl Levels {
                 read,
             )?;
         }
-        for l in 1..LEVELS {
-            let runs = &self.levels[l];
+        for runs in &self.levels[1..] {
             if runs.is_empty() {
                 continue;
             }

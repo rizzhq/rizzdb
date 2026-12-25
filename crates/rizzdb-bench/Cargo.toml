@@ -17,7 +17,6 @@ rizzdb-lsm.workspace = true
 rizzdb-events.workspace = true
 rizzdb-otel.workspace = true
 rizzdb = { workspace = true, default-features = false }
-stats_alloc.workspace = true
 
 rand.workspace = true
 rand_chacha.workspace = true
@@ -33,6 +32,7 @@ verify = ["rizzdb/testing", "rizzdb-txn/testing", "dep:rizzdb-model"]
 [dev-dependencies]
 rizzdb-bench = { path = ".", features = ["verify"] }
 rizzdb-seed.workspace = true
+stats_alloc.workspace = true
 tempfile.workspace = true
 
 [[bin]]

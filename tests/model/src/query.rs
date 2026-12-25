@@ -373,9 +373,8 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
                 ));
             }
         };
-        for c in 0..width {
+        for (c, &tol) in expected.tolerance[r].iter().enumerate().take(width) {
             let (ev, av) = (er.get(c), ar.get(c));
-            let tol = expected.tolerance[r][c];
             let ok = match (&ev, &av) {
                 _ if tol == 0.0 => ev == av,
                 (Value::Float64(_), Value::Float64(_)) if tol.is_infinite() => true,

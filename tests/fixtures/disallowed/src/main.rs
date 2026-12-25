@@ -30,7 +30,7 @@ fn main() {
     #[allow(deprecated)]
     let _ = rand::thread_rng();
     let _ = StdRng::from_os_rng();
-    let _ = OsRng;
+    let _: OsRng = OsRng;
     let _ = thread::spawn(|| ()).join();
     let _ = thread::Builder::new().spawn(|| ());
     thread::scope(|_| ());
