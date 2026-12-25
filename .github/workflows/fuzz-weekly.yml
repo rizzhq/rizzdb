@@ -1,6 +1,6 @@
 name: Coverage-guided fuzzing (weekly)
 
-# Scheduled weekly sharded coverage-guided fuzzing across all 12 `cargo-fuzz` targets using
+# Scheduled weekly sharded coverage-guided fuzzing across every `cargo-fuzz` target using
 # nightly `libFuzzer` + ASan, with corpus minimization (`cargo fuzz cmin`), coverage summary
 # (`cargo fuzz coverage` + `llvm-cov`), and artifact upload for minimized corpora, coverage
 # reports, and any discovered crash reproducers.
@@ -46,6 +46,7 @@ jobs:
           - manifest_decoder
           - blob_decoder
           - spill_decoder
+          - core_parsers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install nightly toolchain with llvm-tools

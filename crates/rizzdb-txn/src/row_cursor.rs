@@ -222,7 +222,7 @@ pub(crate) fn split_entries<K>(
     entries: impl IntoIterator<Item = (K, RowId, Option<Row>)>,
 ) -> (Vec<RowId>, Vec<(RowId, Row)>) {
     let entries = entries.into_iter();
-    let mut ids = Vec::with_capacity(entries.size_hint().0);
+    let mut ids = Vec::with_capacity(entries.size_hint().0.min(4096));
     let mut own = Vec::new();
     for (_, id, row) in entries {
         ids.push(id);

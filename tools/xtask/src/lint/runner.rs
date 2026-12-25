@@ -13,8 +13,8 @@ use super::{
     canonical_semantics, crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word,
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, scope_rules, slot_reads, std_locks,
-    test_feature_cfgs, testing_gates, thread_locals, tree_features, unsafe_words,
-    untracked_struct_collections, user_doc_leaks, whole_reads,
+    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_with_capacity,
+    unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1030,6 +1030,8 @@ impl Lint<'_> {
         let defining = [
             self.root.join("crates/rizzdb-core/src/memory/mod.rs"),
             self.root.join("crates/rizzdb-query/src/budget.rs"),
+            // Standalone offline verifier has no live Engine/MemoryManager instance.
+            self.root.join("crates/rizzdb-txn/src/verify/offline.rs"),
         ];
         let method_paths = self.non_empty(
             "memory-methods",
@@ -1044,7 +1046,7 @@ impl Lint<'_> {
         )?;
         self.scan(
             &method_paths,
-            "MemoryManager::unlimited, QueryMemoryPool::new, or unmarked *_mandatory call in production code (ADR-0113)",
+            "MemoryManager::unlimited, MemoryManager::new, QueryMemoryPool::new, or unmarked *_mandatory call in production code (ADR-0113)",
             &memory_method_bans,
         )?;
 
@@ -1124,10 +1126,23 @@ impl Lint<'_> {
             &untracked_struct_collections,
         )?;
 
+        // 4. Non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)` in data-path crates.
+        let with_cap_fixture = self.fixture(
+            "with-capacity",
+            &["memory/with_capacity.rs"],
+            &unbounded_with_capacity,
+        )?;
+        self.scan(
+            &struct_paths,
+            "unbounded non-constant Vec/VecDeque/HashMap::with_capacity(...) in data-path crate (clamp with `.min(...)`, use Tracked*/Accounting*, or add `// mem-bounded: <reason>`; ADR-0113)",
+            &unbounded_with_capacity,
+        )?;
+
         println!(
-            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs: {} files [fixture: {struct_fixture}])",
+            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs: {} files [fixture: {struct_fixture}]; with_capacity: {} files [fixture: {with_cap_fixture}])",
             method_paths.len(),
             estimator_paths.len(),
+            struct_paths.len(),
             struct_paths.len(),
         );
         Ok(())

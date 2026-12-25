@@ -21,7 +21,8 @@ mod tests;
 pub(crate) use deps_rules::{edge_lines, edge_violates, hidden_calls, lock_reexports};
 pub(crate) use doc_rules::{broken_links, user_doc_leaks};
 pub(crate) use memory_rules::{
-    byte_estimator_wildcards, memory_method_bans, untracked_struct_collections,
+    byte_estimator_wildcards, memory_method_bans, unbounded_with_capacity,
+    untracked_struct_collections,
 };
 pub(crate) use query_rules::{
     CODEC_FNS, canonical_semantics, dispatch_uses, limit_uses, scope_rules, slot_reads,

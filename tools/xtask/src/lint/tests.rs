@@ -57,6 +57,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["memory/structs.rs"],
             &untracked_struct_collections,
         ),
+        (
+            "with-capacity",
+            &["memory/with_capacity.rs"],
+            &unbounded_with_capacity,
+        ),
     ];
     for &(name, fixtures, rule) in cases {
         lint.fixture(name, fixtures, rule).unwrap();

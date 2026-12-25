@@ -1481,7 +1481,7 @@ fn decode_bitmap_block(
             entry.entry_count
         ));
     }
-    let mut entries = Vec::with_capacity(count as usize);
+    let mut entries = Vec::with_capacity((count as usize).min(r.remaining() / 2));
     let mut row_sum = 0u64;
     for i in 0..count {
         let val = get_value(&mut r).map_err(decode_err)?;
@@ -1627,7 +1627,7 @@ fn get_level_trees(
     data_end: u64,
 ) -> std::result::Result<Vec<Vec<LevelNodeEntry>>, String> {
     let level_count = r.u8().map_err(decode_err)? as usize;
-    let mut levels = Vec::with_capacity(level_count);
+    let mut levels = Vec::with_capacity(level_count.min(r.remaining() / 4));
     for _ in 0..level_count {
         let node_count = r.u32().map_err(decode_err)? as usize;
         let mut nodes = Vec::with_capacity(node_count.min(1024));
@@ -1780,7 +1780,7 @@ fn decode_meta(
     if pos_count == 0 {
         return Err("bitmap segment has zero positions".to_owned());
     }
-    let mut positions = Vec::with_capacity(pos_count);
+    let mut positions = Vec::with_capacity(pos_count.min(r.remaining() / 8));
     for _ in 0..pos_count {
         let column = ColumnId::new(r.u16().map_err(decode_err)?);
         let data_type = get_data_type(&mut r).map_err(decode_err)?;
@@ -1788,7 +1788,7 @@ fn decode_meta(
         let bands = if band_count == 0 {
             None
         } else {
-            let mut bounds = Vec::with_capacity(band_count);
+            let mut bounds = Vec::with_capacity(band_count.min(r.remaining()));
             for _ in 0..band_count {
                 bounds.push(get_value(&mut r).map_err(decode_err)?);
             }

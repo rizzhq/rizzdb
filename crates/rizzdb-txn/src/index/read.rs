@@ -238,7 +238,7 @@ impl Txn<'_> {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
         }
-        let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
+        let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0).min(4096));
         let mut dirty = Vec::new();
         for seq in bits.iter() {
             let id = RowId::new(seq);

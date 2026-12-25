@@ -37,7 +37,8 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
     let num_oids = usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
         message: "negative parameter OID count in Parse".to_owned(),
     })?;
-    let mut declared_param_oids = Vec::with_capacity(num_oids);
+    let mut declared_param_oids =
+        Vec::with_capacity(num_oids.min(body.len().saturating_sub(off) / 4));
     for _ in 0..num_oids {
         declared_param_oids.push(read_i32(body, &mut off)?);
     }
@@ -442,7 +443,7 @@ pub(super) fn handle_bind(
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
             message: "negative param format count in Bind".to_owned(),
         })?;
-    let mut param_fmts = Vec::with_capacity(num_param_fmts);
+    let mut param_fmts = Vec::with_capacity(num_param_fmts.min(body.len().saturating_sub(off) / 2));
     for _ in 0..num_param_fmts {
         param_fmts.push(read_i16(body, &mut off)?);
     }
@@ -451,7 +452,8 @@ pub(super) fn handle_bind(
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
             message: "negative param count in Bind".to_owned(),
         })?;
-    let mut raw_params: Vec<Option<&[u8]>> = Vec::with_capacity(num_params);
+    let mut raw_params: Vec<Option<&[u8]>> =
+        Vec::with_capacity(num_params.min(body.len().saturating_sub(off) / 4));
     for _ in 0..num_params {
         let len = read_i32(body, &mut off)?;
         if len < 0 {
@@ -486,7 +488,8 @@ pub(super) fn handle_bind(
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
             message: "negative result format count in Bind".to_owned(),
         })?;
-    let mut result_formats = Vec::with_capacity(num_result_fmts);
+    let mut result_formats =
+        Vec::with_capacity(num_result_fmts.min(body.len().saturating_sub(off) / 2));
     for _ in 0..num_result_fmts {
         let fmt = read_i16(body, &mut off)?;
         if fmt != 0 && fmt != 1 {

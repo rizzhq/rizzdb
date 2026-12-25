@@ -3119,7 +3119,7 @@ fn decode_json_block(
             entry.entry_count
         ));
     }
-    let mut entries = Vec::with_capacity(count as usize);
+    let mut entries = Vec::with_capacity((count as usize).min(r.remaining() / 2));
     let mut row_sum = 0u64;
     for i in 0..count {
         let key = get_json_key(&mut r)?;

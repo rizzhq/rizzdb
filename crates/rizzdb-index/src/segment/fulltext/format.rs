@@ -1233,7 +1233,7 @@ fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<F
     if entry_count == 0 || entry_count > DICT_BLOCK_TERMS {
         return Err(corrupted(file_name, "fts dict block entry_count invalid"));
     }
-    let mut entries = Vec::with_capacity(entry_count);
+    let mut entries = Vec::with_capacity(entry_count.min(DICT_BLOCK_TERMS));
     let mut prev_bytes: Vec<u8> = Vec::new();
     let check_range = |off: u64, len: u32| -> Result<()> {
         if len < 5 || off.checked_add(u64::from(len)).is_none_or(|e| e > file_len) {
@@ -1354,7 +1354,7 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
                 .filter(|&e| e <= body_len)
                 .ok_or_else(|| corrupted(file_name, "dense doc_len count out of bounds"))?;
             let _ = need;
-            let mut lengths = Vec::with_capacity(count);
+            let mut lengths = Vec::with_capacity(count.min(body_len.saturating_sub(pos) / 2));
             for _ in 0..count {
                 lengths.push(u16::from_le_bytes(
                     body[pos..pos + 2].try_into().expect("2"),
@@ -1367,7 +1367,7 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
             if n_sub != expected_sub || pos + n_sub * 2 != body_len {
                 return Err(corrupted(file_name, "dense doc_len sub_min_dl mismatch"));
             }
-            let mut sub_min_dl = Vec::with_capacity(n_sub);
+            let mut sub_min_dl = Vec::with_capacity(n_sub.min(body_len.saturating_sub(pos) / 2));
             for _ in 0..n_sub {
                 sub_min_dl.push(u16::from_le_bytes(
                     body[pos..pos + 2].try_into().expect("2"),
@@ -1386,8 +1386,9 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
             }
             let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
             pos += 4;
-            let mut doc_ids = Vec::with_capacity(count);
-            let mut lengths = Vec::with_capacity(count);
+            let cap = count.min(body_len.saturating_sub(pos) / 3);
+            let mut doc_ids = Vec::with_capacity(cap);
+            let mut lengths = Vec::with_capacity(cap);
             let mut prev = 0u64;
             for i in 0..count {
                 let delta = decode_uvarint64(body, &mut pos)
@@ -1469,7 +1470,7 @@ fn decode_meta(
     let index = IndexId::new(read_u32(&mut pos)?);
     let table = TableId::new(read_u32(&mut pos)?);
     let col_count = read_u32(&mut pos)? as usize;
-    let mut columns = Vec::with_capacity(col_count);
+    let mut columns = Vec::with_capacity(col_count.min(buf.len().saturating_sub(pos) / 4));
     for _ in 0..col_count {
         let raw_c = read_u32(&mut pos)?;
         let c_u16 = u16::try_from(raw_c)
@@ -1505,7 +1506,7 @@ fn decode_meta(
     let dl_n = decode_uvarint(buf, &mut pos)
         .ok_or_else(|| corrupted(file_name, "truncated doc_len_dir count"))?
         as usize;
-    let mut doc_len_dir = Vec::with_capacity(dl_n);
+    let mut doc_len_dir = Vec::with_capacity(dl_n.min(buf.len().saturating_sub(pos) / 32));
     for _ in 0..dl_n {
         let first_doc_id = read_u64(&mut pos)?;
         let last_doc_id = read_u64(&mut pos)?;
@@ -1536,7 +1537,7 @@ fn decode_meta(
     if dict_n != footer_blocks as usize {
         return Err(corrupted(file_name, "dict_dir count differs from footer"));
     }
-    let mut dict_dir = Vec::with_capacity(dict_n);
+    let mut dict_dir = Vec::with_capacity(dict_n.min(buf.len().saturating_sub(pos) / 14));
     for _ in 0..dict_n {
         let tlen = read_u16(&mut pos)? as usize;
         let tend = pos
@@ -2142,8 +2143,7 @@ pub fn merge_fts_segments_with_sync(
                 .to_owned(),
         });
     }
-    let mut inputs: Vec<&FtsSegmentReader> =
-        Vec::with_capacity(deltas.len() + usize::from(base.is_some()));
+    let mut inputs: Vec<&FtsSegmentReader> = Vec::with_capacity(deltas.len() + 1);
     if let Some(b) = base {
         inputs.push(b);
     }

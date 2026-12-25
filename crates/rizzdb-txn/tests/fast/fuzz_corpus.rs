@@ -13,10 +13,11 @@ use rizzdb_log::manifest::{ManifestDecode, ManifestEdit, ManifestV2};
 use rizzdb_log::wal::SegmentHeader;
 use rizzdb_lsm::encoding::Encoding;
 use rizzdb_txn::testing::{
-    VALUE_CHUNK_SEED_MAGIC, decode_tagged_value_chunk_seed, fuzz_blob_bytes, fuzz_fts_bytes,
-    fuzz_idx_bytes, fuzz_jbm_bytes, fuzz_lsm_run_bytes, fuzz_manifest_bytes, fuzz_spill_bytes,
-    fuzz_wal_bytes, seed_corpus_blob, seed_corpus_fts, seed_corpus_idx, seed_corpus_jbm,
-    seed_corpus_lsm_run, seed_corpus_manifest, seed_corpus_spill, seed_corpus_wal,
+    VALUE_CHUNK_SEED_MAGIC, decode_tagged_value_chunk_seed, fuzz_blob_bytes, fuzz_core_parsers,
+    fuzz_fts_bytes, fuzz_idx_bytes, fuzz_jbm_bytes, fuzz_lsm_run_bytes, fuzz_manifest_bytes,
+    fuzz_spill_bytes, fuzz_wal_bytes, seed_corpus_blob, seed_corpus_core_parsers, seed_corpus_fts,
+    seed_corpus_idx, seed_corpus_jbm, seed_corpus_lsm_run, seed_corpus_manifest, seed_corpus_spill,
+    seed_corpus_wal,
 };
 
 struct SplitMix64(u64);
@@ -363,5 +364,50 @@ fn fuzz_corpus_spill_decoder_replay_and_mutations() {
         160,
         files,
         fuzz_spill_bytes,
+    );
+}
+
+#[test]
+fn fuzz_corpus_core_parsers_replay_and_mutations() {
+    let expected = seed_corpus_core_parsers();
+    let files = load_or_sync_corpus("core_parsers", &expected);
+
+    // Baseline liveness assertions verifying each parser family decodes its seed cleanly.
+    assert!(
+        rizzdb_core::JsonTape::parse(std::str::from_utf8(&files["json_nested"][1..]).unwrap())
+            .is_ok()
+    );
+    assert!(rizzdb_core::Decimal::decode_pg_binary(&files["decimal_pg_binary"][1..]).is_ok());
+    assert!(
+        rizzdb_core::TimestampMicros::parse_pg_tz(
+            std::str::from_utf8(&files["timestamp_tz"][1..]).unwrap()
+        )
+        .is_ok()
+    );
+    assert!(
+        rizzdb_core::ArrayVal::parse_pg_text(
+            rizzdb_core::ArrayElemType::Int64,
+            std::str::from_utf8(&files["array_text_int"][1..]).unwrap(),
+        )
+        .is_ok()
+    );
+    assert!(
+        rizzdb_core::array::decode_pg_binary_array_val(&files["array_pg_binary_int4"][1..], None)
+            .is_ok()
+    );
+    let oid_bytes = &files["pg_binary_int8"][1..];
+    let oid = i32::from_be_bytes(oid_bytes[..4].try_into().unwrap());
+    assert!(
+        rizzdb_core::DataType::decode_pg_binary_oid(oid, &oid_bytes[4..])
+            .unwrap()
+            .is_ok()
+    );
+
+    run_decoder_fuzz_suite(
+        "core_parsers",
+        0x5249_5A5A_434F_5201,
+        240,
+        files,
+        fuzz_core_parsers,
     );
 }

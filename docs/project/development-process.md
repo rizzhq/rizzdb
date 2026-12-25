@@ -277,8 +277,8 @@ RizzDB tracks core code quality across disjoint core subsystems (the core produc
   surface (static file-existence `oracle_gaps == 0` alone is not sufficient).
 - **CI ratchet (on every push):** `cargo xtask health --check` runs in `--pre-push` and `ci.yml`
   to enforce 100% core file assignment, valid oracle paths, zero unapproved new `> 1,500`-LOC
-  files, and no `Det-Struct` regression `> 0.2` against
-  [`docs/project/health-baseline.json`](health-baseline.json).
+  files, zero growth in `direct_vfs_handles` or `// mem-bounded:` markers, and no `Det-Struct`
+  regression `> 0.2` against [`docs/project/health-baseline.json`](health-baseline.json).
 - **No self-graded BARS inflation (at milestone review / close):** run
   `cargo xtask health --update-baseline`, record the `before → after` structural delta in
   `## Retrospective`, and update telemetry and `Action` in

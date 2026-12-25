@@ -783,7 +783,7 @@ impl SparseGroups {
         match self {
             Self::Empty => Vec::new(),
             Self::Zero { slots, len, .. } => {
-                let mut out = Vec::with_capacity(len);
+                let mut out = Vec::with_capacity(len.min(slots.len()));
                 for s in slots {
                     if s.rows > 0 {
                         out.push(SlotTotals {
@@ -796,7 +796,7 @@ impl SparseGroups {
                 out
             }
             Self::One { slots, len, .. } => {
-                let mut out = Vec::with_capacity(len);
+                let mut out = Vec::with_capacity(len.min(slots.len()));
                 for s in slots {
                     if s.rows > 0 {
                         out.push(SlotTotals {
@@ -809,7 +809,7 @@ impl SparseGroups {
                 out
             }
             Self::Two { slots, len, .. } => {
-                let mut out = Vec::with_capacity(len);
+                let mut out = Vec::with_capacity(len.min(slots.len()));
                 for s in slots {
                     if s.rows > 0 {
                         out.push(SlotTotals {

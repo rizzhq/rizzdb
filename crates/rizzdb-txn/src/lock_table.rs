@@ -488,11 +488,11 @@ impl RowLockTable {
         deadlock_timeout: Duration,
     ) -> Self {
         debug_assert!(table_shard_count > 0 && row_shard_count > 0);
-        let mut table_shards = Vec::with_capacity(table_shard_count);
+        let mut table_shards = Vec::with_capacity(table_shard_count.min(1024));
         for _ in 0..table_shard_count {
             table_shards.push(Mutex::new(HashMap::new()));
         }
-        let mut row_shards = Vec::with_capacity(row_shard_count);
+        let mut row_shards = Vec::with_capacity(row_shard_count.min(1024));
         for _ in 0..row_shard_count {
             row_shards.push(Mutex::new(HashMap::new()));
         }

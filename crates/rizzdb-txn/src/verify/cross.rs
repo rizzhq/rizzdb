@@ -114,6 +114,7 @@ impl EngineInner {
                         &raw_row,
                         blob_vfs,
                         verified_blobs,
+                        &self.lsm_env.memory,
                         report,
                     );
                     let row = match ro.resolve_row(raw_row) {
@@ -213,12 +214,14 @@ fn collect_ordered_indexes<'a>(
 }
 
 /// Checks out-of-row `.blb` references BEFORE resolving the row (`ADR-0101`).
+#[allow(clippy::too_many_arguments)]
 fn verify_row_blobs(
     table_def: &TableDef,
     rid: RowId,
     raw_row: &Row,
     blob_vfs: &dyn Vfs,
     verified_blobs: &HashMap<FileId, FileRef>,
+    memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
     report: &mut VerifyReport,
 ) -> bool {
     let mut raw_blob_failed = false;
@@ -248,12 +251,9 @@ fn verify_row_blobs(
                             table_def.name, rid, bref.offset, bref.len, fref.len
                         ),
                     });
-                } else if let Err(e) = rizzdb_log::blob::read_blob_metered(
-                    blob_vfs,
-                    kind,
-                    bref,
-                    &rizzdb_core::MemoryManager::new(256 << 20),
-                ) {
+                } else if let Err(e) =
+                    rizzdb_log::blob::read_blob_metered(blob_vfs, kind, bref, memory)
+                {
                     raw_blob_failed = true;
                     report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::BlobCorrupted,

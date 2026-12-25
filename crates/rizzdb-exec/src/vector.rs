@@ -1444,7 +1444,7 @@ fn eval_cmp_col_lit(col: &Column, op: CmpOp, lit: &Value) -> Column {
 }
 
 fn dict_match_lut(d: &Dict, pred: impl Fn(&str) -> bool) -> Vec<bool> {
-    let mut lut = Vec::with_capacity(d.code_count());
+    let mut lut = Vec::with_capacity(d.code_count().min(1 << 16));
     for s in d.dict.iter() {
         lut.push(pred(s.as_ref()));
     }
@@ -1834,7 +1834,7 @@ fn eval_case_text_to_int_lut(
 
     match col.data() {
         ColumnVec::Dict(d) => {
-            let code_cnt = d.code_count();
+            let code_cnt = d.code_count().min(1 << 16);
             let mut lut_v = Vec::with_capacity(code_cnt);
             let mut lut_ok = Vec::with_capacity(code_cnt);
             for s in d.dict.iter().chain(d.extra().iter()) {

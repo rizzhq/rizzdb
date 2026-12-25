@@ -715,7 +715,7 @@ impl<'e> Txn<'e> {
                 self.snapshot.read_ts,
                 crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
             )?;
-            let mut out = Vec::with_capacity(ask);
+            let mut out = Vec::with_capacity(ask.min(4096));
             loop {
                 self.check_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;

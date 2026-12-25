@@ -1084,7 +1084,7 @@ impl ValueChunk {
                 region: last.region.clone(),
             }));
         }
-        let mut entries: Vec<Arc<str>> = Vec::with_capacity(*k);
+        let mut entries: Vec<Arc<str>> = Vec::with_capacity((*k).min(1 << 16));
         let mut scratch = Vec::new();
         let mut sink = crate::decode_sink::BoundedDecodeSink::new("G9: DICT decompressed bytes");
         for c in 0..*k {

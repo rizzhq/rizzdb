@@ -103,7 +103,7 @@ fn decode_write_entry(
             let prev_len = r.u32()?;
             let base_ts = Timestamp::new(r.u64()?);
             let n = r.count(2)?;
-            let mut changed = Vec::with_capacity(n);
+            let mut changed = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 changed.push(ColumnId::new(r.u16()?));
             }
@@ -1309,7 +1309,7 @@ impl IdSpillBuffer {
         let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;
         let mut offset = 0u64;
-        let mut buf = Vec::with_capacity(chunk_size);
+        let mut buf = Vec::with_capacity(chunk_size.min(65_536));
         while offset < total {
             let (frame, next) = read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
             if !frame.len().is_multiple_of(8) {
@@ -1817,7 +1817,7 @@ impl SpillReader {
             let ncols = r
                 .count(1)
                 .map_err(|reason| spill_corrupt(&self.file_name, payload_off, reason))?;
-            let mut row = Vec::with_capacity(ncols);
+            let mut row = Vec::with_capacity(ncols.min(4096));
             for _ in 0..ncols {
                 row.push(
                     rizzdb_log::codec::get_value(&mut r)

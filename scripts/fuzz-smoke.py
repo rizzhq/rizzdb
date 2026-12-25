@@ -4,9 +4,8 @@
 Verifies that:
 1. Every declared `cargo-fuzz` target in `fuzz/Cargo.toml` has a non-empty committed seed corpus
    under `fuzz/corpus/<target>/` and type-checks cleanly (`cargo check --manifest-path fuzz/Cargo.toml --bins`).
-2. All 9 fuzz targets (`sql_frontend`, `pgwire_protocol`, `http_request`, `lsm_run`, `fts_decoder`,
-   `jbm_decoder`, `idx_decoder`, `wal_decoder`, `manifest_decoder`) execute a time-bounded
-   `--profile release-checked` mutation campaign with zero panics, assertion failures, or OOMs.
+2. Every fuzz target in `EXPECTED_TARGETS` executes a time-bounded `--profile release-checked`
+   mutation campaign with zero panics, assertion failures, or OOMs.
 """
 
 from __future__ import annotations
@@ -33,9 +32,10 @@ EXPECTED_TARGETS: tuple[str, ...] = (
     "manifest_decoder",
     "blob_decoder",
     "spill_decoder",
+    "core_parsers",
 )
 
-# `(package, test_binary, test_filter)` driving all 12 targets under `--profile release-checked`.
+# `(package, test_binary, test_filter)` driving all targets under `--profile release-checked`.
 TARGET_SUITES: tuple[tuple[str, str, str], ...] = (
     ("rizzdb-query", "fast", "sql_frontend_fuzz_corpus_replay_and_mutations"),
     ("rizzdb", "suite", "fuzz_corpus_sql_structured_replay_and_mutations"),

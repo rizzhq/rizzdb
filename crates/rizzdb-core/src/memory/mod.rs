@@ -1812,4 +1812,100 @@ mod loom_tests {
             assert_eq!(mgr.total_used(), 0);
         });
     }
+
+    #[test]
+    fn loom_reclaim_soft_limit_mutual_exclusion_and_admission() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(256)
+                .with_cache(128)
+                .with_query(128);
+            let mgr = MemoryManager::with_shares(256, shares);
+            let live_proc = Arc::new(AtomicU64::new(96));
+            let in_hook = Arc::new(AtomicBool::new(false));
+
+            mgr.add_bytes(MemoryClass::Cache, 64);
+            mgr.set_soft_process_limit(100);
+            {
+                let p = Arc::clone(&live_proc);
+                mgr.set_process_allocated_hook(Arc::new(move || p.load(Ordering::Acquire)));
+            }
+            {
+                let m = Arc::clone(&mgr);
+                let p = Arc::clone(&live_proc);
+                let h = Arc::clone(&in_hook);
+                mgr.set_reclaim_hook(Arc::new(move || {
+                    assert!(
+                        !h.swap(true, Ordering::AcqRel),
+                        "reclaim hook entered concurrently"
+                    );
+                    let target = m.cache_target(128, 0);
+                    let cur = m.used(MemoryClass::Cache);
+                    if cur > target {
+                        let evict = cur - target;
+                        p.fetch_sub(evict, Ordering::AcqRel);
+                        m.sub_bytes(MemoryClass::Cache, evict);
+                    }
+                    h.store(false, Ordering::Release);
+                }));
+            }
+
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || {
+                let g = m1.try_reserve(MemoryClass::Query, 40);
+                drop(g);
+            });
+            let t2 = loom::thread::spawn(move || {
+                m2.reclaim_for_soft_limit(40);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(!in_hook.load(Ordering::Acquire));
+            assert!(!mgr.reclaiming.load(Ordering::Acquire));
+            assert_eq!(mgr.soft_reclaim_pressure.load(Ordering::Acquire), 0);
+            assert_eq!(mgr.used(MemoryClass::Query), 0);
+            assert_eq!(mgr.total_used(), mgr.used(MemoryClass::Cache));
+        });
+    }
+
+    #[test]
+    fn loom_try_claim_total_budget_rollback_and_consumer_fair_budget() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(100)
+                .with_query(100)
+                .with_maintenance_recovery(100);
+            let mgr = MemoryManager::with_shares(100, shares);
+
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || {
+                let c = m1.register_consumer(MemoryClass::MaintenanceRecovery);
+                let fair = c.fair_budget(16);
+                assert!(fair <= 100);
+                let g = m1.try_reserve(MemoryClass::MaintenanceRecovery, 80);
+                let ok = g.is_some();
+                drop(g);
+                drop(c);
+                ok
+            });
+            let t2 = loom::thread::spawn(move || {
+                let c = m2.register_consumer(MemoryClass::MaintenanceRecovery);
+                let fair = c.fair_budget(16);
+                assert!(fair <= 100);
+                let g = m2.try_reserve(MemoryClass::Query, 80);
+                let ok = g.is_some();
+                drop(g);
+                drop(c);
+                ok
+            });
+            let _ = t1.join().unwrap();
+            let _ = t2.join().unwrap();
+
+            assert_eq!(mgr.active_consumers(MemoryClass::MaintenanceRecovery), 0);
+            assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+            assert_eq!(mgr.used(MemoryClass::Query), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
+    }
 }

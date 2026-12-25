@@ -187,7 +187,7 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
             ]),
             OracleSpec::Evidence(&["crates/rizzdb-core/src/types.rs"]),
             OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/pgwire_protocol.rs"]),
+            OracleSpec::Evidence(&["fuzz/fuzz_targets/core_parsers.rs"]),
             OracleSpec::Evidence(&["crates/rizzdb-txn/tests/chunked_memory_bound.rs"]),
         ],
     },
@@ -461,6 +461,7 @@ struct FileMetrics {
     unsafe_cnt: usize,
     disallowed_allows: usize,
     direct_vfs_handles: usize,
+    mem_bounded: usize,
     norm_tokens: Vec<String>,
 }
 
@@ -1119,6 +1120,12 @@ fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<File
         .filter(|&(line_no, &is_code)| is_code && !in_excluded(line_no))
         .count();
 
+    let mem_bounded = text
+        .lines()
+        .enumerate()
+        .filter(|&(idx, line)| !in_excluded(idx + 1) && line.contains("// mem-bounded:"))
+        .count();
+
     let norm_tokens = extract_norm_tokens(text, &visitor.excluded_line_ranges)?;
     let max_ctrl_depth = visitor
         .fns
@@ -1137,6 +1144,7 @@ fn analyze_source(rel: &str, subsystem: &'static str, text: &str) -> Result<File
         unsafe_cnt: visitor.unsafe_cnt,
         disallowed_allows: visitor.disallowed_allows,
         direct_vfs_handles: visitor.direct_vfs_handles,
+        mem_bounded,
         norm_tokens,
     })
 }
@@ -1381,6 +1389,7 @@ struct SubsystemReport {
     unsafe_cnt: usize,
     disallowed_allows: usize,
     direct_vfs_handles: usize,
+    mem_bounded: usize,
     oracles: [&'static str; 7],
     oracle_gaps: usize,
     det_struct: f64,
@@ -1454,6 +1463,7 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
         let unsafe_cnt: usize = fms.iter().map(|f| f.unsafe_cnt).sum();
         let disallowed_allows: usize = fms.iter().map(|f| f.disallowed_allows).sum();
         let direct_vfs_handles: usize = fms.iter().map(|f| f.direct_vfs_handles).sum();
+        let mem_bounded: usize = fms.iter().map(|f| f.mem_bounded).sum();
         let (dup_intra, dup_cross) = dup_pcts.get(sub.slug).copied().unwrap_or((0.0, 0.0));
         let oracles = evaluate_oracles(root, sub)?;
         let oracle_gaps = oracles.iter().filter(|&&v| v == ".").count();
@@ -1510,6 +1520,7 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             unsafe_cnt,
             disallowed_allows,
             direct_vfs_handles,
+            mem_bounded,
             oracles,
             oracle_gaps,
             det_struct,
@@ -1552,11 +1563,11 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
     );
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | Panics | VFS Hdl | Oracle gaps | Det-Struct |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | Panics | VFS Hdl | MemBnd | Oracle gaps | Det-Struct |"
     );
     let _ = writeln!(
         out,
-        "| --- | ---: | :---: | --- | :---: | :---: | :---: | ---: | ---: | :---: | :---: |"
+        "| --- | ---: | :---: | --- | :---: | :---: | :---: | ---: | ---: | ---: | :---: | :---: |"
     );
     for r in &rows {
         let max_name = Path::new(&r.max_file_rel)
@@ -1565,7 +1576,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             .unwrap_or("-");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | {} | **{:.1}** |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | {} | {} | **{:.1}** |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -1581,6 +1592,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             r.dup_cross_pct,
             r.panics,
             r.direct_vfs_handles,
+            r.mem_bounded,
             r.oracle_gaps,
             r.det_struct,
         );
@@ -1594,10 +1606,11 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         let tot_high_cog: usize = rows.iter().map(|r| r.fns_high_cog).sum();
         let tot_panics: usize = rows.iter().map(|r| r.panics).sum();
         let tot_vfs: usize = rows.iter().map(|r| r.direct_vfs_handles).sum();
+        let tot_mem_bnd: usize = rows.iter().map(|r| r.mem_bounded).sum();
         let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | **{}** | — |",
             CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
@@ -1606,6 +1619,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             tot_high_cog,
             tot_panics,
             tot_vfs,
+            tot_mem_bnd,
             tot_gaps,
         );
         let _ = writeln!(
@@ -1685,6 +1699,7 @@ fn format_json(report: &FullReport) -> Result<String, String> {
                 "unsafe": r.unsafe_cnt,
                 "disallowed_allows": r.disallowed_allows,
                 "direct_vfs_handles": r.direct_vfs_handles,
+                "mem_bounded": r.mem_bounded,
                 "oracles": oracles,
                 "oracle_gaps": r.oracle_gaps,
                 "det_struct": r.det_struct,
@@ -1710,6 +1725,7 @@ fn format_json(report: &FullReport) -> Result<String, String> {
             "unsafe": report.subsystems.iter().map(|r| r.unsafe_cnt).sum::<usize>(),
             "disallowed_allows": report.subsystems.iter().map(|r| r.disallowed_allows).sum::<usize>(),
             "direct_vfs_handles": report.subsystems.iter().map(|r| r.direct_vfs_handles).sum::<usize>(),
+            "mem_bounded": report.subsystems.iter().map(|r| r.mem_bounded).sum::<usize>(),
             "oracle_gaps": report.subsystems.iter().map(|r| r.oracle_gaps).sum::<usize>(),
         },
     });
@@ -1723,6 +1739,20 @@ const DET_STRUCT_TOLERANCE: f64 = 0.2;
 struct BaselineEntry {
     det_struct: f64,
     big_files: usize,
+    direct_vfs_handles: usize,
+    mem_bounded: usize,
+}
+
+fn parse_baseline_usize(
+    obj: &serde_json::Map<String, JsonValue>,
+    slug: &str,
+    field: &str,
+) -> Result<usize, String> {
+    let raw = obj
+        .get(field)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing integer `{field}`"))?;
+    usize::try_from(raw).map_err(|_| format!("{BASELINE_REL_PATH}: `{slug}` `{field}` overflow"))
 }
 
 fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> {
@@ -1741,17 +1771,16 @@ fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> 
             .get("det_struct")
             .and_then(JsonValue::as_f64)
             .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing numeric `det_struct`"))?;
-        let big_files_u64 = obj
-            .get("big_files")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing integer `big_files`"))?;
-        let big_files = usize::try_from(big_files_u64)
-            .map_err(|_| format!("{BASELINE_REL_PATH}: `{slug}` `big_files` overflow"))?;
+        let big_files = parse_baseline_usize(obj, slug, "big_files")?;
+        let direct_vfs_handles = parse_baseline_usize(obj, slug, "direct_vfs_handles")?;
+        let mem_bounded = parse_baseline_usize(obj, slug, "mem_bounded")?;
         out.insert(
             slug.clone(),
             BaselineEntry {
                 det_struct,
                 big_files,
+                direct_vfs_handles,
+                mem_bounded,
             },
         );
     }
@@ -1766,6 +1795,8 @@ fn format_baseline(report: &FullReport) -> Result<String, String> {
             json!({
                 "big_files": r.big_files,
                 "det_struct": r.det_struct,
+                "direct_vfs_handles": r.direct_vfs_handles,
+                "mem_bounded": r.mem_bounded,
             }),
         );
     }
@@ -1810,6 +1841,18 @@ fn evaluate_ratchet(
                 r.big_files,
                 r.max_file_rel,
                 r.max_file_loc,
+            ));
+        }
+        if r.direct_vfs_handles > base.direct_vfs_handles {
+            violations.push(format!(
+                "- `{}` direct VFS handles grew: {} -> {} (route reads through FilePool instead of vfs.open_read())",
+                r.slug, base.direct_vfs_handles, r.direct_vfs_handles,
+            ));
+        }
+        if r.mem_bounded > base.mem_bounded {
+            violations.push(format!(
+                "- `{}` `// mem-bounded:` markers grew: {} -> {} (use Tracked*/Accounting* or explicit clamps instead of escape-hatch comments)",
+                r.slug, base.mem_bounded, r.mem_bounded,
             ));
         }
     }
@@ -2089,7 +2132,13 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
         assert!(messy >= 0.0);
     }
 
-    fn sample_report(slug: &'static str, det_struct: f64, big_files: usize) -> FullReport {
+    fn sample_report(
+        slug: &'static str,
+        det_struct: f64,
+        big_files: usize,
+        direct_vfs_handles: usize,
+        mem_bounded: usize,
+    ) -> FullReport {
         FullReport {
             subsystems: vec![SubsystemReport {
                 slug,
@@ -2110,7 +2159,8 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
                 panics: 0,
                 unsafe_cnt: 0,
                 disallowed_allows: 0,
-                direct_vfs_handles: 0,
+                direct_vfs_handles,
+                mem_bounded,
                 oracles: ["-"; 7],
                 oracle_gaps: 0,
                 det_struct,
@@ -2124,7 +2174,7 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
 
     #[test]
     fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
-        let base_report = sample_report("seg-orch", 6.2, 1);
+        let base_report = sample_report("seg-orch", 6.2, 1, 3, 5);
         let raw = format_baseline(&base_report).unwrap();
         let baseline = parse_baseline(&raw).unwrap();
         assert_eq!(
@@ -2132,25 +2182,62 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
             BaselineEntry {
                 det_struct: 6.2,
                 big_files: 1,
+                direct_vfs_handles: 3,
+                mem_bounded: 5,
             }
         );
 
         // Improvement and exact -0.2 tolerance boundary pass.
-        evaluate_ratchet(&sample_report("seg-orch", 6.8, 0), &baseline).unwrap();
-        evaluate_ratchet(&sample_report("seg-orch", 6.0, 1), &baseline).unwrap();
+        evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2, 4), &baseline).unwrap();
+        evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3, 5), &baseline).unwrap();
 
         // Drop beyond tolerance (>0.2) fails.
-        let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1), &baseline).unwrap_err();
+        let err =
+            evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3, 5), &baseline).unwrap_err();
         assert!(err.contains("Det-Struct regressed"), "err={err}");
 
         // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
-        let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2), &baseline).unwrap_err();
+        let err =
+            evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3, 5), &baseline).unwrap_err();
         assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
 
+        // Any growth in direct VFS handles fails.
+        let err =
+            evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4, 5), &baseline).unwrap_err();
+        assert!(err.contains("direct VFS handles grew: 3 -> 4"), "err={err}");
+
+        // Any growth in `// mem-bounded:` markers fails.
+        let err =
+            evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 3, 6), &baseline).unwrap_err();
+        assert!(
+            err.contains("`// mem-bounded:` markers grew: 5 -> 6"),
+            "err={err}"
+        );
+
         // Missing or stale subsystem slug fails.
-        let err = evaluate_ratchet(&sample_report("sql", 6.2, 1), &baseline).unwrap_err();
+        let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0, 0), &baseline).unwrap_err();
         assert!(err.contains("missing from"), "err={err}");
         assert!(err.contains("does not match any subsystem"), "err={err}");
+    }
+
+    #[test]
+    fn mem_bounded_count_ignores_test_cfg_sections() {
+        let src = r#"
+struct Prod {
+    // mem-bounded: fixed schema width
+    cols: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    struct TestOnly {
+        // mem-bounded: ignored inside cfg(test)
+        items: Vec<u8>,
+    }
+}
+"#;
+        let fm = analyze_source("crates/rizzdb-core/src/sample.rs", "core", src).unwrap();
+        assert_eq!(fm.mem_bounded, 1);
     }
 
     #[test]

@@ -362,7 +362,7 @@ impl ChunkDict {
         Column::typed(
             DataType::Text,
             ColumnVec::Dict(dict),
-            Vec::with_capacity(capacity),
+            Vec::with_capacity(capacity.min(1 << 16)),
         )
     }
 }
@@ -582,7 +582,7 @@ impl ValueChunk {
                     return Err(format!("G6: JsonShredded subcol_count {subcol_count}"));
                 }
                 let q_u32 = u32::try_from(q).map_err(|_| "G14: q exceeds u32".to_owned())?;
-                let mut subcols: Vec<ShreddedSubcol> = Vec::with_capacity(subcol_count);
+                let mut subcols: Vec<ShreddedSubcol> = Vec::with_capacity(subcol_count.min(4096));
                 for _ in 0..subcol_count {
                     let path_len = body
                         .get(at..at + 2)
@@ -724,7 +724,7 @@ impl ValueChunk {
                 let blob_bitmap = at;
                 at += bm_len;
                 let blocks = q.div_ceil(RANK_SLOTS);
-                let mut blob_rank = Vec::with_capacity(blocks);
+                let mut blob_rank = Vec::with_capacity(blocks.min(1 << 16));
                 let mut blob_count = 0usize;
                 for blk in 0..blocks {
                     blob_rank.push(u32::try_from(blob_count).expect("fits"));
@@ -775,7 +775,7 @@ impl ValueChunk {
             return Err("G14: trailing bytes in a value chunk".to_owned());
         }
         let blocks = puts.div_ceil(RANK_SLOTS);
-        let mut rank = Vec::with_capacity(blocks);
+        let mut rank = Vec::with_capacity(blocks.min(1 << 16));
         let mut seen = 0u32;
         for blk in 0..blocks {
             rank.push(seen);
