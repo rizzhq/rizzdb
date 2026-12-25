@@ -1,8 +1,9 @@
 # RizzDB Architecture
 
 RizzDB is a single-node transactional database written in safe Rust (`#![deny(unsafe_code)]`, with
-the sole exception of the benchmark peak-memory counter in `rizzdb-bench`). It unifies OLTP,
-columnar analytics, faceted bitmaps, and BM25 full-text search over one MVCC engine.
+the sole audited exception of the custom `Allocator` / `CountingAlloc` module in
+`crates/rizzdb-core/src/memory/alloc.rs`). It unifies OLTP, columnar analytics, faceted bitmaps,
+and BM25 full-text search over one MVCC engine.
 
 ## 1. Core Invariants
 
@@ -12,9 +13,13 @@ columnar analytics, faceted bitmaps, and BM25 full-text search over one MVCC eng
 2. **Strict snapshot equivalence:** Primary-key lookups, row/column scans, ordered/bitmap/JSON/FTS
    indexes, and virtual `pg_catalog` views all read the same MVCC snapshot, including uncommitted
    read-your-writes.
-3. **Bounded memory & evictable state:** Resident memory is tracked by one signed `MemoryManager`;
-   metadata caches evict under pressure, and blocking query operators (sort, aggregate, distinct,
-   hash join) and large transaction write sets spill to disk.
+3. **By-construction bounded memory & evictable state:** Resident memory is enforced by one signed
+   `MemoryManager` via per-collection Rust 1.100 `Allocator` wrappers (`TrackedVec`, `TrackedBuf`,
+   `AccountingVec`/`AccountingBuf`), `ConsumerGuard` fair budgeting across concurrent spillers, and
+   `CountingAlloc`-calibrated guards for third-party crates (`TrackedRoaring`, `TrackedTlsConn`);
+   caches evict under pressure, blocking query operators and large transaction write sets spill to
+   disk, and `rizzdb-server` exposes live drift (`rizzdb_memory_untracked_bytes`) plus per-query
+   `QueryAllocScope` stats in `EXPLAIN ANALYZE`.
 4. **Deterministic seams:** Storage I/O (`Vfs`), time (`Clock`), and background scheduling
    (`Executor`) are injectable traits, so crash simulation, fault injection, and deterministic
    concurrency schedules run directly over production engine code.
@@ -22,7 +27,8 @@ columnar analytics, faceted bitmaps, and BM25 full-text search over one MVCC eng
 *Design rationale:* [ADR-0011](../records/adr/0011-deterministic-io-and-simulation.md),
 [ADR-0028](../records/adr/0028-counting-allocator-for-rizzdb-memory.md),
 [ADR-0035](../records/adr/0035-resident-projections-retired.md),
-[ADR-0088](../records/adr/0088-unified-memorymanager-for-engine-query-txn-spill.md).
+[ADR-0088](../records/adr/0088-unified-memorymanager-for-engine-query-txn-spill.md),
+[ADR-0113](../records/adr/0113-per-collection-rust-1-100-allocator-integration.md).
 
 ## 2. Crate Layering
 
@@ -52,7 +58,7 @@ flowchart TB
 
 | Crate | Responsibility |
 | --- | --- |
-| `rizzdb-core` | IDs (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), logical/physical types, schemas, key encoding, columnar `Batch`, JSON helpers, `Resources`, `MemoryManager`. Zero internal deps. |
+| `rizzdb-core` | IDs (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), logical/physical types, schemas, key encoding, columnar `Batch`, pure-Rust streaming + flat-tape JSON, `Resources`, `MemoryManager`, and custom `Allocator` wrappers (`TrackedVec`/`TrackedBuf`/`CountingAlloc`/`QueryAllocScope`). Zero production dependencies. |
 | `rizzdb-log` | `Vfs`/`StdVfs`/`SimVfs`, CRC-32C framing, logical WAL, versioned manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. |
 | `rizzdb-sync` | `loom`/`shuttle` sync switch, lock ranks, `Clock` seam, published-root cell, commit stream. |
 | `rizzdb-lsm` | Immutable row/key/ordered-index/columnar `.run` formats, typed encodings (RLE, LZ4, FSST, delta), Bloom filters, `BlockCache`, bounded `FilePool`, flush & leveled compaction. |

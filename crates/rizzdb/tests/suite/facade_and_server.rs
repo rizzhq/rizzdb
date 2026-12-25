@@ -827,7 +827,7 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
     .unwrap();
     db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, s TEXT NOT NULL)")
         .unwrap();
-    for chunk in (0..60_000).collect::<Vec<i64>>().chunks(10_000) {
+    for chunk in (0..60_000).collect::<Vec<i64>>().chunks(2_000) {
         let rows: Vec<String> = chunk
             .iter()
             .map(|i| format!("({i}, {}, 'row number {i} with some text')", i % 10))
@@ -845,9 +845,23 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
     assert!(over(
         db.query("SELECT id, s, COUNT(*) FROM t GROUP BY id, s")
     ));
-    assert_eq!(pool.used(), 0, "a failed query frees its share");
-    let spilled_groups = db.query("SELECT id, COUNT(*) FROM t GROUP BY id").unwrap();
-    assert_eq!(spilled_groups.len(), 60_000);
+    // Columnar `ResultSet` for 60,000 `(BIGINT, BIGINT)` groups fits within 2 MiB (~1.08 MiB)
+    // once `GROUP BY` spills, whereas materializing 60,000 `Vec<Value>` rows (~5.4 MiB peak) is
+    // honestly bounded by `QueryRows` metering (`ADR-0113`).
+    assert!(over(db.query("SELECT id, COUNT(*) FROM t GROUP BY id")));
+    assert_eq!(
+        pool.used(),
+        0,
+        "a failed materialized query frees its share"
+    );
+    let rizzdb::SqlResult::Query(spilled_groups) = db
+        .execute("SELECT id, COUNT(*) FROM t GROUP BY id")
+        .unwrap()
+    else {
+        panic!("expected SqlResult::Query");
+    };
+    assert_eq!(spilled_groups.row_count(), 60_000);
+    drop(spilled_groups);
     assert_eq!(pool.used(), 0, "a spilled aggregate frees its share");
     // Streamed aggregates and small results stay within it.
     let rows = db.query("SELECT g, COUNT(*) FROM t GROUP BY g").unwrap();

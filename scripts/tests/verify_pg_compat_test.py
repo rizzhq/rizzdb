@@ -179,6 +179,21 @@ class VerifyPgCompatTest(unittest.TestCase):
                 check_sqlstate=True,
             )
         )
+        # PG variable-scale AVG(DECIMAL) (20 digits for |x| < 1) vs RizzDB fixed 16-digit scale.
+        self.assertIsNone(
+            mod.compare_query_outcome(
+                ("OK", [(decimal.Decimal("0.83333333333333333333"),)]),
+                ("OK", [(decimal.Decimal("0.8333333333333333"),)]),
+                sql="SELECT AVG(amt) FROM t",
+            )
+        )
+        self.assertIsNotNone(
+            mod.compare_query_outcome(
+                ("OK", [(decimal.Decimal("0.83333333333333333333"),)]),
+                ("OK", [(decimal.Decimal("0.8333333333333334"),)]),
+                sql="SELECT AVG(amt) FROM t",
+            )
+        )
 
     def test_find_pg_bin_explicit_validation(self) -> None:
         mod = _MOD

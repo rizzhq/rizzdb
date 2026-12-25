@@ -29,9 +29,11 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `--idle-in-txn-timeout-secs <n>` | `300` | Abort idle open transactions so MVCC snapshots are released. |
 | `--statement-timeout-secs <n>` | `30` | Per-statement execution deadline (`57014` on timeout). |
 | `--shutdown-drain-secs <n>` | `30` | Maximum grace period to drain active transactions on `SIGTERM`/`SIGINT`. |
-| `--query-memory-limit-mb <n>` | `256` | Shared memory cap across active query operators. |
+| `--query-memory-limit-mb <n>` | `32` | Shared memory cap across active query operators (defaults to the engine query memory share). |
+| `--soft-memory-limit-mb <n>` | *(disabled)* | Soft process heap ceiling in MiB that triggers cache eviction and rejects new allocations before OS OOM. |
+| `--soft-memory-limit-bytes <n>` | *(disabled)* | Soft process heap ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
 | `--write-set-spill-bytes <n>` | *(default)* | Per-transaction write-buffer spill threshold in bytes. |
-| `--metrics-listen <addr>` | *(disabled)* | HTTP bind address for `/healthz`, `/readyz`, and `/metrics`. |
+| `--metrics-listen <addr>` | *(disabled)* | HTTP bind address for `/healthz`, `/readyz`, `/metrics`, and `/metrics.json`. |
 | `--allow-maintenance` | `false` | Permit SQL `CHECKPOINT`, `COMPACT`, and `VERIFY DATABASE` over the wire. |
 | `--backup-root <dir>` | *(disabled)* | Root directory confining SQL `BACKUP TO '<name>'` targets. |
 | `--scrub-interval-secs <n>` | *(disabled)* | Enable periodic background checksum scrubbing. |
@@ -50,6 +52,7 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `GET /healthz` | Process liveness probe | `200 OK` |
 | `GET /readyz` | Traffic readiness probe | `200 OK` when ready; `503 Service Unavailable` during startup or drain |
 | `GET /metrics` | Prometheus text exposition | `200 OK` |
+| `GET /metrics.json` | JSON metrics snapshot | `200 OK` |
 
 ## Prometheus Metric Families
 
@@ -58,6 +61,7 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 - **Connections & sessions:** active/total connections, auth failures, statement/idle timeouts.
 - **Transactions & MVCC:** commits, rollbacks, conflicts, active snapshots, GC horizon lag.
 - **Storage & durability:** WAL bytes/syncs, memtable flushes, LSM compactions, cache hit/miss,
-  memory pool utilization.
+  memory pool utilization, and live heap drift (`rizzdb_memory_process_allocated_bytes`,
+  `rizzdb_memory_untracked_bytes`, `rizzdb_memory_soft_limit_bytes`).
 - **Integrity scrubbing:** `rizzdb_scrub_*` counters for bytes checked, runs completed, and detected
   corruption errors.

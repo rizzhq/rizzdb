@@ -239,6 +239,10 @@ fn measure_query_peak_isolated(
     let cfg = DatabaseConfig {
         storage,
         workers: 0,
+        // Pin standard 256 MiB engine budget (leaving `query_memory_limit: None` so default
+        // `QueryMemoryPool::from_manager` wiring is exercised) so `RIZZDB_LSM_TINY=1` cannot
+        // shrink `BlockCache` below the warmed table and inject cache-churn noise into `CountingAlloc`.
+        memory_budget: Some(256 * 1024 * 1024),
         row_cache_bytes: Some(0),
         ..Default::default()
     };
@@ -252,11 +256,16 @@ fn measure_query_peak_isolated(
         "warmup polluted MemoryClass::Query peak ({} B) before measuring {sql}",
         mgr.snapshot().peak(MemoryClass::Query)
     );
+    let cache_before = mgr.used(MemoryClass::Cache);
     let base_live = ALLOC.live();
     ALLOC.reset_peak();
     let rs = db.query(sql).unwrap();
     let peak_actual = ALLOC.peak().saturating_sub(base_live) as u64;
-    let peak_tracked = mgr.snapshot().peak(MemoryClass::Query);
+    let cache_delta = mgr.used(MemoryClass::Cache).saturating_sub(cache_before);
+    let peak_tracked = mgr
+        .snapshot()
+        .peak(MemoryClass::Query)
+        .saturating_add(cache_delta);
     assert!(!rs.is_empty(), "expected rows for {sql}");
     drop(rs);
     assert_eq!(
@@ -312,21 +321,23 @@ fn exhaustive_datatype_and_query_operators_n_vs_4n_drift_oracle() {
         db.close().unwrap();
     }
 
-    // Row storage caches full-row data blocks on any table scan, so projecting only SMALLINT c0
-    // warms every block into BlockCache while staying well under Statement::FREE_BYTES (0 Query peak).
-    let warm_row: &[&str] = &["SELECT COUNT(c0) FROM all_types"];
-    // Column storage stores each column in its own blocks; warm all columns in small 100-row windows
-    // so every column block enters BlockCache without crossing Statement::FREE_BYTES (256 KiB).
-    let warm_col_owned: Vec<String> = (0..n_large)
-        .step_by(100)
+    // Warm every block and every column's lazy decode into BlockCache in small 50-row COUNT
+    // windows (1-row output, staying well below Statement::FREE_BYTES) so neither Row nor Column
+    // storage (even under RIZZDB_LSM_TINY=1 with 1 KiB blocks) incurs lazy BlockCache growth during
+    // the measured query.
+    let all_col_counts = (0..ALL_DATA_TYPES.len())
+        .map(|i| format!("COUNT(c{i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let warm_all_owned: Vec<String> = (0..n_large)
+        .step_by(50)
         .map(|lo| {
-            let hi = lo + 100;
-            format!(
-                "SELECT COUNT(*), SUM(LENGTH(c6)), SUM(OCTET_LENGTH(c12)) FROM all_types WHERE id >= {lo} AND id < {hi}"
-            )
+            let hi = lo + 50;
+            format!("SELECT {all_col_counts} FROM all_types WHERE id >= {lo} AND id < {hi}")
         })
         .collect();
-    let warm_col_refs: Vec<&str> = warm_col_owned.iter().map(String::as_str).collect();
+    let warm_row_vec: Vec<&str> = warm_all_owned.iter().map(String::as_str).collect();
+    let warm_row = warm_row_vec.as_slice();
 
     // 1. Default Database::open / DatabaseConfig::default() (NO manual query_memory_limit!) on
     //    both Row and Column storage.
@@ -342,7 +353,7 @@ fn exhaustive_datatype_and_query_operators_n_vs_4n_drift_oracle() {
             "default_config_column_all_types_scan",
             col_dir.path(),
             StorageKind::Column,
-            warm_col_refs.as_slice(),
+            warm_row,
         ),
     ] {
         let sql_n = format!("SELECT * FROM all_types WHERE id < {n_small}");

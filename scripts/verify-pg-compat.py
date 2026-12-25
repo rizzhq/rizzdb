@@ -378,6 +378,24 @@ def _rows_equivalent(
                 and _DEC_CTX.normalize(decimal.Decimal(f"{float(pc[1]):.9f}")) == rc[1]
             ):
                 continue
+            # AVG(DECIMAL): PG variable-scale `select_div_scale()` adds 4 fractional digits when
+            # `0 < |x| < 1` (e.g. 20 digits) whereas RizzDB uses fixed column scale (16 digits).
+            if pc[0] == "DEC" and rc[0] == "DEC":
+                p_exp = pc[1].as_tuple().exponent
+                r_exp = rc[1].as_tuple().exponent
+                if (
+                    isinstance(p_exp, int)
+                    and isinstance(r_exp, int)
+                    and p_exp < r_exp <= -16
+                    and _DEC_CTX.normalize(
+                        pc[1].quantize(
+                            decimal.Decimal(1).scaleb(r_exp),
+                            rounding=decimal.ROUND_HALF_UP,
+                        )
+                    )
+                    == rc[1]
+                ):
+                    continue
             return False
     return True
 
