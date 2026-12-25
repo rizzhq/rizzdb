@@ -113,12 +113,49 @@ class DevboxCacheTests(unittest.TestCase):
             [],
         )
         issues = mod.check_manifest_compatibility(
-            manifest,
+            {**manifest, "cargo_incremental": "0"},
             rustc_version="rustc 1.101.0",
             workspace_path=Path("/other/path"),
             cargo_home=Path("/other/cargo"),
+            cargo_incremental="1",
         )
-        self.assertEqual(len(issues), 3)
+        self.assertEqual(len(issues), 4)
+
+    def test_find_large_exe_excludes_prunes_big_exes_and_keeps_libs_and_xtask(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Large test exe unit (pruned)
+            big_unit = root / "target" / "debug" / "build" / "rizzdb-bench" / "aaaa" / "out"
+            big_unit.mkdir(parents=True)
+            (big_unit / "fast-aaaa").write_bytes(b"0" * 2048)
+            # Large rlib unit (kept because suffix is .rlib)
+            rlib_unit = root / "target" / "debug" / "build" / "rizzdb-core" / "bbbb" / "out"
+            rlib_unit.mkdir(parents=True)
+            (rlib_unit / "librizzdb_core-bbbb.rlib").write_bytes(b"0" * 4096)
+            # Small xtask exe (kept because <= max_exe_bytes)
+            (root / "target" / "debug" / "xtask").write_bytes(b"0" * 512)
+            # Large top-level bin + .d (pruned)
+            (root / "target" / "debug" / "rizzdb-server").write_bytes(b"0" * 2048)
+            (root / "target" / "debug" / "rizzdb-server.d").write_text("deps", encoding="utf-8")
+            # Shuttle nested target dir large exe unit (pruned)
+            shuttle_unit = (
+                root / "target" / "shuttle" / "debug" / "build" / "rizzdb-txn" / "cccc" / "out"
+            )
+            shuttle_unit.mkdir(parents=True)
+            (shuttle_unit / "rizzdb_txn-cccc").write_bytes(b"0" * 2048)
+
+            excludes = mod.find_large_exe_excludes(root, ["target"], max_exe_bytes=1024)
+            self.assertEqual(
+                excludes,
+                [
+                    "target/debug/build/rizzdb-bench/aaaa",
+                    "target/debug/rizzdb-server",
+                    "target/debug/rizzdb-server.d",
+                    "target/shuttle/debug/build/rizzdb-txn/cccc",
+                ],
+            )
+            self.assertEqual(mod.find_large_exe_excludes(root, ["target"], max_exe_bytes=0), [])
 
     def test_select_latest_artifact_run_skips_expired_and_failed(self) -> None:
         mod = load_module()

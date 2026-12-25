@@ -239,12 +239,79 @@ def restore_tracked_file_mtimes(
     return matched, changed, skipped_dirty
 
 
+def resolve_cargo_incremental(env: Mapping[str, str] | None = None) -> str:
+    """Return effective `CARGO_INCREMENTAL` setting (`"1"` by default for dev/test builds)."""
+    source = os.environ if env is None else env
+    raw = source.get("CARGO_INCREMENTAL")
+    return "1" if raw is None or raw == "" else raw
+
+
+def find_large_exe_excludes(
+    root: Path,
+    target_entries: Sequence[str],
+    *,
+    max_exe_bytes: int,
+) -> list[str]:
+    """Return relative paths of large linked executable units/binaries to omit from `target.tar.zst`.
+
+    Cargo 1.100 stores each compiled unit under `<target>/<profile>/build/<pkg>/<hash>/out/`.
+    Omitting unit directories whose `out/` contains a large standalone executable (no extension,
+    size > `max_exe_bytes`) plus matching top-level linked binaries keeps all `.rlib`, `.rmeta`,
+    proc-macro `.so`, build-script, and small tool (`xtask`) artifacts intact while cutting the
+    compressed archive by ~3x (fast re-link via `mold`).
+    """
+    if max_exe_bytes <= 0:
+        return []
+    excludes: set[str] = set()
+    for entry in target_entries:
+        base = root / entry
+        if not base.is_dir():
+            continue
+        profile_dirs: list[Path] = []
+        for child in base.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if (child / "build").is_dir():
+                profile_dirs.append(child)
+            for grand in child.iterdir():
+                if grand.is_dir() and not grand.is_symlink() and (grand / "build").is_dir():
+                    profile_dirs.append(grand)
+        for prof in profile_dirs:
+            for item in prof.iterdir():
+                if item.is_symlink() or not item.is_file() or item.suffix != "":
+                    continue
+                if item.stat().st_size > max_exe_bytes:
+                    excludes.add(item.relative_to(root).as_posix())
+                    dep = item.with_name(item.name + ".d")
+                    if dep.is_file():
+                        excludes.add(dep.relative_to(root).as_posix())
+            build_dir = prof / "build"
+            for pkg_dir in build_dir.iterdir():
+                if not pkg_dir.is_dir() or pkg_dir.is_symlink():
+                    continue
+                for unit_dir in pkg_dir.iterdir():
+                    out_dir = unit_dir / "out"
+                    if not out_dir.is_dir() or out_dir.is_symlink():
+                        continue
+                    for out_file in out_dir.iterdir():
+                        if (
+                            not out_file.is_symlink()
+                            and out_file.is_file()
+                            and out_file.suffix == ""
+                            and out_file.stat().st_size > max_exe_bytes
+                        ):
+                            excludes.add(unit_dir.relative_to(root).as_posix())
+                            break
+    return sorted(excludes)
+
+
 def check_manifest_compatibility(
     manifest: Mapping[str, Any],
     *,
     rustc_version: str,
     workspace_path: Path,
     cargo_home: Path,
+    cargo_incremental: str = "1",
 ) -> list[str]:
     """Return a list of incompatibility reasons (empty list means compatible)."""
     issues: list[str] = []
@@ -268,6 +335,11 @@ def check_manifest_compatibility(
             f"cargo_home mismatch: cache={manifest.get('cargo_home')!r}, "
             f"local={str(cargo_home.resolve())!r}"
         )
+    cached_inc = manifest.get("cargo_incremental")
+    if cached_inc is not None and str(cached_inc) != cargo_incremental:
+        issues.append(
+            f"CARGO_INCREMENTAL mismatch: cache={cached_inc!r}, local={cargo_incremental!r}"
+        )
     return issues
 
 
@@ -289,6 +361,7 @@ def tar_pack_cmd(
     entries: Sequence[str],
     excludes: Sequence[str],
     zstd_level: int,
+    exclude_from: Path | None = None,
 ) -> list[str]:
     """Build a GNU tar command preserving PAX nanosecond mtimes with zstd compression."""
     cmd = [
@@ -303,6 +376,8 @@ def tar_pack_cmd(
     ]
     for pat in excludes:
         cmd.extend(["--exclude", pat])
+    if exclude_from is not None:
+        cmd.extend(["--exclude-from", str(exclude_from)])
     cmd.extend(entries)
     return cmd
 
@@ -387,6 +462,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     cargo_home = resolve_cargo_home()
     rustup_home = resolve_rustup_home()
+    cargo_incremental = resolve_cargo_incremental()
     out_dir = Path(args.out_dir).resolve()
 
     target_entries: list[str] = []
@@ -394,6 +470,8 @@ def cmd_pack(args: argparse.Namespace) -> int:
         target_entries.append("target")
     if (root / "experimental" / "target").is_dir():
         target_entries.append("experimental/target")
+        if (root / "experimental" / "Cargo.lock").is_file():
+            target_entries.append("experimental/Cargo.lock")
     if not target_entries:
         print(f"devbox-cache: no target/ directory under {root}", file=sys.stderr)
         return 1
@@ -406,17 +484,13 @@ def cmd_pack(args: argparse.Namespace) -> int:
         print(f"devbox-cache: no registry/{{index,cache,src}} under {cargo_home}", file=sys.stderr)
         return 1
 
+    max_exe_bytes = max(0, int(args.max_exe_mb)) * 1024 * 1024
+    large_exe_excludes = find_large_exe_excludes(root, target_entries, max_exe_bytes=max_exe_bytes)
+
     target_archive = out_dir / TARGET_ARCHIVE_NAME
     registry_archive = out_dir / REGISTRY_ARCHIVE_NAME
     manifest_path = out_dir / MANIFEST_NAME
 
-    target_cmd = tar_pack_cmd(
-        archive=target_archive,
-        cwd=root,
-        entries=target_entries,
-        excludes=TARGET_EXCLUDES,
-        zstd_level=args.zstd_level,
-    )
     registry_cmd = tar_pack_cmd(
         archive=registry_archive,
         cwd=cargo_home,
@@ -426,18 +500,44 @@ def cmd_pack(args: argparse.Namespace) -> int:
     )
 
     if args.dry_run:
+        target_cmd = tar_pack_cmd(
+            archive=target_archive,
+            cwd=root,
+            entries=target_entries,
+            excludes=TARGET_EXCLUDES,
+            zstd_level=args.zstd_level,
+        )
         print("dry-run pack:")
         print("  target:", " ".join(target_cmd))
+        print(f"  pruned_large_exe_paths: {len(large_exe_excludes)}")
         print("  registry:", " ".join(registry_cmd))
         print("  manifest:", manifest_path)
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.monotonic()
-    print(f"devbox-cache: packing {target_entries} -> {target_archive}", flush=True)
-    res = subprocess.run(target_cmd, check=False)
-    if res.returncode != 0:
-        return res.returncode
+    with tempfile.TemporaryDirectory(prefix="rizzdb-devbox-pack-") as tmp:
+        exclude_file: Path | None = None
+        if large_exe_excludes:
+            exclude_file = Path(tmp) / "excludes.txt"
+            exclude_file.write_text("\n".join(large_exe_excludes) + "\n", encoding="utf-8")
+        target_cmd = tar_pack_cmd(
+            archive=target_archive,
+            cwd=root,
+            entries=target_entries,
+            excludes=TARGET_EXCLUDES,
+            zstd_level=args.zstd_level,
+            exclude_from=exclude_file,
+        )
+
+        t0 = time.monotonic()
+        print(
+            f"devbox-cache: packing {target_entries} (pruning {len(large_exe_excludes)} "
+            f"large exe path(s) > {args.max_exe_mb} MiB) -> {target_archive}",
+            flush=True,
+        )
+        res = subprocess.run(target_cmd, check=False)
+        if res.returncode != 0:
+            return res.returncode
 
     t1 = time.monotonic()
     print(f"devbox-cache: packing {registry_entries} -> {registry_archive}", flush=True)
@@ -457,8 +557,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
         "workspace_path": str(root),
         "cargo_home": str(cargo_home),
         "rustup_home": str(rustup_home),
+        "cargo_incremental": cargo_incremental,
         "rustflags": os.environ.get(LINUX_X86_RUSTFLAGS_VAR, ""),
         "target_entries": target_entries,
+        "pruned_large_exe_count": len(large_exe_excludes),
         "archives": {
             TARGET_ARCHIVE_NAME: {
                 "sha256": sha256_file(target_archive),
@@ -505,6 +607,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     """Download and restore the latest compatible CI devbox cache."""
     root = Path(args.root).resolve()
     cargo_home = resolve_cargo_home()
+    cargo_incremental = resolve_cargo_incremental()
     best_effort = bool(args.best_effort)
 
     if is_target_populated(root) and not args.force:
@@ -593,6 +696,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
             rustc_version=local_rustc,
             workspace_path=root,
             cargo_home=cargo_home,
+            cargo_incremental=cargo_incremental,
         )
         if issues and not args.allow_mismatch:
             return _fail_or_skip(
@@ -612,10 +716,12 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
         t_extract = time.monotonic()
         if args.force:
-            for rel_dir in manifest.get("target_entries", ["target"]):
-                dst = root / rel_dir
+            for rel_entry in manifest.get("target_entries", ["target"]):
+                dst = root / rel_entry
                 if dst.is_dir():
                     shutil.rmtree(dst)
+                elif dst.is_file() or dst.is_symlink():
+                    dst.unlink()
 
         cargo_home.mkdir(parents=True, exist_ok=True)
         for label, cmd in (
@@ -712,6 +818,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     pack_p.add_argument(
         "--zstd-level", type=int, default=6, help="zstd compression level (default: 6)."
+    )
+    pack_p.add_argument(
+        "--max-exe-mb",
+        type=int,
+        default=10,
+        help="Prune linked executable units/bins larger than N MiB (0 keeps all; default: 10).",
     )
     pack_p.add_argument(
         "--dry-run", action="store_true", help="Print tar commands without running."
