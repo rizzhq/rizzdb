@@ -5,7 +5,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::types::{Date, Decimal, TimestampMicros, TypeKind};
 
 /// The canonical NaN produced by [`F64::new`].
@@ -130,32 +130,23 @@ impl fmt::Debug for F64 {
     }
 }
 
-/// Validated JSON, stored as normalized text.
+/// Validated JSON, stored as compact canonical text.
 ///
-/// Normalization is `serde_json` parse then compact serialization, with object keys sorted
-/// (`serde_json` default features; `preserve_order` must stay off). Equality is equality of the
-/// normalized text. Numbers are not normalized further (`1` and `1.0` differ), duplicate keys
-/// keep the last value, and integers outside the `i64`/`u64` range become `f64`.
+/// Normalization validates RFC 8259 syntax, sorts object keys by UTF-8 byte order, keeps the last
+/// value on duplicate keys, canonicalizes string escapes, and preserves number lexemes verbatim.
+/// Equality is equality of the normalized text (`1` and `1.0` differ).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Json(Arc<str>);
 
 impl Json {
-    /// Parses and normalizes JSON text.
+    /// Parses and normalizes JSON text using the pure-Rust RFC 8259 validator and tape normalizer.
     pub fn parse(text: &str) -> Result<Self> {
-        let value: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| Error::InvalidJson {
-                message: e.to_string(),
-            })?;
-        Ok(Self(Arc::from(value.to_string())))
-    }
-
-    /// Wraps an already-parsed `serde_json::Value` as canonical normalized JSON text.
-    pub fn from_value(value: &serde_json::Value) -> Self {
-        Self(Arc::from(value.to_string()))
+        let canonical = crate::json::normalize_json(text)?;
+        Ok(Self(Arc::from(canonical)))
     }
 
     /// Builds a canonical flat JSON object directly from `(key, scalar)` pairs without allocating
-    /// a `serde_json::Map` or owned `String` keys/values.
+    /// any intermediate map or owned `String` keys/values.
     ///
     /// # Errors
     ///
@@ -448,6 +439,7 @@ impl From<&str> for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Error;
     use proptest::prelude::*;
     use std::collections::hash_map::DefaultHasher;
 

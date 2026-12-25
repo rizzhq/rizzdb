@@ -37,15 +37,16 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use json::{
-    JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH,
-    MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, ShreddedJson, ShreddedSubcolumn,
-    coerce_shredded_scalar, json_extract_bool, json_extract_f64, json_extract_i64,
-    json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
-    json_extract_index_raw, json_extract_index_text, json_extract_normalized_path,
-    json_extract_normalized_scalar, json_extract_normalized_typed, json_extract_path,
+    JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, JsonTape, MAX_JSON_FLATTEN_DEPTH,
+    MAX_JSON_NESTING_DEPTH, MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, RawJsonStr, ShreddedJson,
+    ShreddedSubcolumn, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, coerce_shredded_scalar,
+    json_extract_bool, json_extract_f64, json_extract_i64, json_extract_index_bool,
+    json_extract_index_f64, json_extract_index_i64, json_extract_index_raw,
+    json_extract_index_text, json_extract_normalized_scalar, json_extract_normalized_typed,
     json_extract_raw, json_extract_scalar, json_extract_text, json_extract_typed, json_field_raw,
     json_field_text, json_flatten_scalars, json_for_each_indexable, json_for_each_scalar,
-    json_from_flat_object, json_scalar_value, reconstruct_json_row, shred_json_batch,
+    json_from_flat_object, json_to_scalar, normalize_json, reconstruct_json_row, shred_json_batch,
+    validate_json,
 };
 pub use key::{IndexColumn, IndexDelta, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};
 pub use like::{LikePattern, LikeToken, TextFilter};
