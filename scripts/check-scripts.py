@@ -30,7 +30,6 @@ INSTALL = "pip install ruff shellcheck-py"
 # The only shell files the repository may track: entry points something outside the repository
 # executes by path. Each only starts a program and stays short.
 SHELL_SHIMS = {
-    "scripts/bench/gce-startup.sh",  # the deployed bench gateway runs this path
     # A Claude Code permission hook (.claude/settings.json). Not a shim: it is left as written
     # because an agent does not rewrite its own permission checks; porting it is the user's call.
     ".claude/hooks/gcp-bench-allow.sh",
@@ -215,22 +214,14 @@ def main() -> int:
     else:
         print("check-scripts: no shell scripts under scripts/; bash -n and shellcheck skipped")
 
-    gateway = ROOT / "scripts" / "bench" / "gateway"
-    python_files = sorted(p for p in gateway.rglob("*.py") if p.is_file())
-    if not python_files:
-        print(f"check-scripts: no Python files found under {rel(gateway)}", file=sys.stderr)
-        return 1
     # Every Python file under scripts/, at any depth, so a new directory is linted too.
-    own_python = sorted(
-        p for p in (ROOT / "scripts").rglob("*.py") if p.is_file() and gateway not in p.parents
-    )
-    if not own_python:
+    python_files = sorted(p for p in (ROOT / "scripts").rglob("*.py") if p.is_file())
+    if not python_files:
         print("check-scripts: no Python files found under scripts/", file=sys.stderr)
         return 1
-    python_files += own_python
     if (
         subprocess.run(
-            ["ruff", "check", "--no-cache", str(gateway), *map(str, own_python)], check=False
+            ["ruff", "check", "--no-cache", *map(str, python_files)], check=False
         ).returncode
         != 0
     ):
@@ -238,7 +229,7 @@ def main() -> int:
         failed = True
     if (
         subprocess.run(
-            ["ruff", "format", "--check", "--no-cache", str(gateway), *map(str, own_python)],
+            ["ruff", "format", "--check", "--no-cache", *map(str, python_files)],
             check=False,
         ).returncode
         != 0
