@@ -91,6 +91,8 @@ CI_NEXTEST_TARGETS = (
     "block_charge",
     "chunked_memory_bound",
     "pgwire_decoupled",
+    "roaring_calibration",
+    "tls_calibration",
 )
 
 CI_NEXTEST_DEFAULTS: dict[str, str] = {

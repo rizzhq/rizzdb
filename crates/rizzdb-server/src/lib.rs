@@ -31,6 +31,8 @@ use rizzdb_txn::Engine;
 use rustls::ServerConfig as RustlsServerConfig;
 #[cfg(feature = "tls")]
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+#[cfg(feature = "tls")]
+pub use wire::{TLS_CONN_ESTIMATED_BYTES, TrackedTlsConn};
 
 /// Default cap on concurrent authenticated client connections for [`ServerConfig::default`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;

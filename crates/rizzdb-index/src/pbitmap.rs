@@ -423,17 +423,11 @@ impl PBitmap {
     }
 
     /// Heap bytes (estimate, for `representation_bytes`): the chunk map's nodes, and per
-    /// chunk its `Arc<RoaringBitmap>` allocation, its container vector (about 32 bytes per
-    /// container slot, at least four slots as a vector grows) and its containers' stores
-    /// (array stores by capacity, 2 bytes per slot; bitmap stores 8 KiB). O(chunks).
+    /// chunk its `Arc<RoaringBitmap>` allocation plus calibrated [`crate::roaring_heap_bytes`].
     pub fn heap_bytes(&self) -> usize {
         let chunk = |c: &RoaringBitmap| {
-            let s = c.statistics();
-            // roaring 0.10 reports array-store capacity × 4 bytes and bitmap stores in bits.
-            let stores = s.n_bytes_array_containers / 2 + s.n_bytes_bitset_containers / 8;
             16 + std::mem::size_of::<RoaringBitmap>()
-                + 32 * (s.n_containers as usize).max(4)
-                + usize::try_from(stores).unwrap_or(usize::MAX)
+                + usize::try_from(crate::roaring_heap_bytes(c)).unwrap_or(usize::MAX)
         };
         self.chunks.node_bytes() + self.chunks.iter().map(|(_, c)| chunk(c)).sum::<usize>()
     }
@@ -907,13 +901,7 @@ impl Candidates {
     pub fn heap_bytes(&self) -> u64 {
         let mut total = (self.chunks.len() as u64) * 64;
         for c in self.chunks.values() {
-            let s = c.statistics();
-            let stores = s.n_bytes_array_containers / 2
-                + s.n_bytes_bitset_containers / 8
-                + s.n_bytes_run_containers;
-            total += std::mem::size_of::<RoaringBitmap>() as u64
-                + 32 * u64::from(s.n_containers).max(4)
-                + stores;
+            total += std::mem::size_of::<RoaringBitmap>() as u64 + crate::roaring_heap_bytes(c);
         }
         total
     }
