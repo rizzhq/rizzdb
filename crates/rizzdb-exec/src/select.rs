@@ -808,6 +808,11 @@ impl SelectPlan {
             None => None,
         };
         let keep = limit.map(|n| n.saturating_add(offset));
+        if let Some(k) = keep
+            && let Some(rows) = self.try_run_late_top_n(env, storage, offset, k, limit)?
+        {
+            return Ok(rows);
+        }
         let rows = self.filtered(env, storage, keep, None)?;
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
@@ -2174,6 +2179,8 @@ impl SelectPlan {
                     stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?
                 {
                     Box::new(batches.into_iter().map(Ok))
+                } else if let Some(fallback) = stop.fallback {
+                    return Self::read_rows(t, *fallback, columns, filter, env, storage);
                 } else if let Some(crate::access::Prefilter::Rows(set, _, _)) = &stop.prefilter {
                     let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
                     let mut held = Reservation::new(env.rc);
@@ -2203,6 +2210,525 @@ impl SelectPlan {
                 crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))
             }
         })
+    }
+
+    /// Two-phase late materialization for bounded single-table Top-N (`ORDER BY ... LIMIT k`).
+    ///
+    /// Stage 1 reads only the columns required for filtering and sorting into a bounded Top-N
+    /// max-heap of `(sort_keys, seq, RowId)`. Stage 2 fetches full payload columns, JSON
+    /// projections, and FTS BM25 scores strictly for the `<= limit` winning `RowId`s.
+    ///
+    /// Also avoids scoring all FTS matches when `choose_with_base` selects `Read::Stop` over an
+    /// ordered index: runs `stop_read` first and decorates only the `<= k` returned rows with
+    /// `fts::decorate_batch`.
+    ///
+    /// Once `choose` / `choose_with_base` has been invoked, any fallback reuses the already-chosen
+    /// `Read` directly rather than re-running index/JSON candidate resolution.
+    fn try_run_late_top_n<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        offset: usize,
+        k: usize,
+        limit: Option<usize>,
+    ) -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
+        const LATE_TOP_N_MAX_KEEP: usize = 4_096;
+        const LATE_MIN_ROWS: usize = 256;
+        const VOLATILE: &[&str] = &[
+            "NEXTVAL",
+            "SETVAL",
+            "CURRVAL",
+            "LASTVAL",
+            "RANDOM",
+            "GEN_RANDOM_UUID",
+        ];
+        let Source::Table(t) = &self.source else {
+            return Ok(None);
+        };
+        if self.distinct || self.sort.is_empty() || k == 0 || k > LATE_TOP_N_MAX_KEEP {
+            return Ok(None);
+        }
+        let has_unsafe = |e: &TypedExpr| -> bool {
+            let mut bad = false;
+            walk(e, |n| match n {
+                TypedExpr::ScalarSubquery { .. }
+                | TypedExpr::ArraySubquery { .. }
+                | TypedExpr::Exists { .. }
+                | TypedExpr::InSubquery { .. }
+                | TypedExpr::Window { .. } => bad = true,
+                TypedExpr::Func { name, .. }
+                    if VOLATILE.iter().any(|v| name.eq_ignore_ascii_case(v)) =>
+                {
+                    bad = true;
+                }
+                _ => {}
+            });
+            bad
+        };
+        if self.outputs.iter().any(has_unsafe) || self.filter.iter().any(has_unsafe) {
+            return Ok(None);
+        }
+
+        let base_cols = t.columns.len();
+        let proj_end = base_cols + t.scan.projs.len();
+        let skips_fts_bm25 = t.fts.as_ref().is_some_and(Fts::has_bm25);
+
+        // Quick static check BEFORE calling `choose`: even in the best case (`exact == true`,
+        // where only `ORDER BY` slots are needed in Stage 1), verify late materialization would
+        // skip meaningful payload work (or FTS BM25 scoring).
+        let mut sort_only_slots: Vec<usize> = Vec::new();
+        for &(out_pos, _) in &self.sort {
+            collect_slots(&self.outputs[out_pos], &mut sort_only_slots);
+        }
+        sort_only_slots.sort_unstable();
+        sort_only_slots.dedup();
+        if sort_only_slots.iter().any(|&s| s >= proj_end) {
+            return Ok(None);
+        }
+        let payload_worth_skipping = |col_slots: &[usize], proj_slots: &[usize]| -> bool {
+            let skipped_cols = base_cols.saturating_sub(col_slots.len());
+            let skips_var_col = (0..base_cols).filter(|i| !col_slots.contains(i)).any(|i| {
+                matches!(
+                    t.def.columns[t.columns[i].index()].data_type,
+                    DataType::Text | DataType::Json | DataType::Bytes | DataType::Array(_)
+                )
+            });
+            let skips_projs = proj_slots.len() < t.scan.projs.len();
+            skips_projs || skips_fts_bm25 || skipped_cols >= 2 || skips_var_col
+        };
+        {
+            let best_cols: Vec<usize> = sort_only_slots
+                .iter()
+                .copied()
+                .filter(|&s| s < base_cols)
+                .collect();
+            let best_projs: Vec<usize> = sort_only_slots
+                .iter()
+                .copied()
+                .filter(|&s| s >= base_cols)
+                .map(|s| s - base_cols)
+                .collect();
+            if !payload_worth_skipping(&best_cols, &best_projs) {
+                return Ok(None);
+            }
+        }
+        if let Some(f) = &t.fts
+            && (f.top_k.is_some() || f.wheres.is_empty() || f.non_fts_filter_has_fts)
+        {
+            return Ok(None);
+        }
+
+        let (read, exact, active_filter) = if let Some(f) = &t.fts {
+            let Some(matched) = fts::resolve_where_candidates(f, t.table, &t.def, &env, storage)?
+            else {
+                return Ok(None);
+            };
+            if matched.is_empty() {
+                return Ok(Some(Box::new(std::iter::empty())));
+            }
+            let matched_target = t.target(t.fetch.len(), true);
+            let (read, exact) = choose_with_base(
+                &f.non_fts_facts,
+                &matched_target,
+                Some(k),
+                Some(&matched),
+                &env,
+                storage,
+            )?;
+            if let Read::Stop(index, ranges, stop) = read {
+                let stop_cols: &[ColumnId] = if t.scan.projs.is_empty() {
+                    &t.columns
+                } else {
+                    &t.fetch
+                };
+                if let Some(batches) = stop_read(
+                    t,
+                    index,
+                    &ranges,
+                    &stop,
+                    stop_cols,
+                    f.non_fts_filter.as_ref(),
+                    &env,
+                    storage,
+                )? {
+                    return self
+                        .finish_fts_stop_batches(t, f, batches, offset, k, env, storage)
+                        .map(Some);
+                }
+                let ids: Vec<RowId> = matched.iter().map(RowId::new).collect();
+                (
+                    Read::Rows(ids, Vec::new()),
+                    false,
+                    f.non_fts_filter.as_ref(),
+                )
+            } else {
+                (read, exact, f.non_fts_filter.as_ref())
+            }
+        } else {
+            let target = t.target(t.columns.len(), self.filter.is_some());
+            let (read, exact) = choose(&t.facts, &target, Some(k), &env, storage)?;
+            let exact = exact || (matches!(read, Read::Full) && t.scan_answers(&env, storage));
+            (read, exact, self.filter.as_ref())
+        };
+
+        if matches!(read, Read::Nothing) {
+            return Ok(Some(Box::new(std::iter::empty())));
+        }
+
+        // Helper to execute the already-chosen `Read` via the standard `Sorted` + `Emit` pipeline
+        // without re-running `choose` / `json_read` / `fts_matched`.
+        let fallback_with_read =
+            |chosen: Read,
+             chosen_exact: bool|
+             -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
+                if let Some(f) = &t.fts {
+                    let batches = Self::read(
+                        t,
+                        chosen,
+                        &t.columns,
+                        f.non_fts_filter.as_ref(),
+                        &env,
+                        storage,
+                    )?;
+                    let mut decorated = Vec::new();
+                    for b in charged(batches, env.rc) {
+                        let b = b?;
+                        if b.row_ids.is_empty() {
+                            continue;
+                        }
+                        decorated.push(Ok(fts::decorate_batch(
+                            f, t.table, &t.def, b, &env, storage,
+                        )?));
+                    }
+                    let input = Input::Table(Box::new(decorated.into_iter()));
+                    let compiled = self.compiled_for(&env, false)?;
+                    let rows = Rows {
+                        visible: self.visible,
+                        distinct: self.distinct,
+                        compiled,
+                        env,
+                        storage,
+                        input,
+                        seen: HashSet::new(),
+                        held: Reservation::new(env.rc),
+                        max_batch_bytes: 0,
+                        spilled: None,
+                    };
+                    let sorted = Sorted::new(rows, self, Some(k), storage)?;
+                    return Ok(Some(Box::new(Emit {
+                        rows: Box::new(sorted),
+                        skip: offset,
+                        left: limit,
+                        types: &self.types[..self.visible],
+                    })));
+                }
+                let cols: &'a [ColumnId] =
+                    if chosen_exact && !t.outputs_read && !matches!(chosen, Read::Full) {
+                        &[]
+                    } else {
+                        &t.columns
+                    };
+                let batches = Self::read(t, chosen, cols, self.filter.as_ref(), &env, storage)?;
+                let compiled = self.compiled_for(&env, chosen_exact)?;
+                let rows = Rows {
+                    visible: self.visible,
+                    distinct: self.distinct,
+                    compiled,
+                    env,
+                    storage,
+                    input: Input::Table(charged(batches, env.rc)),
+                    seen: HashSet::new(),
+                    held: Reservation::new(env.rc),
+                    max_batch_bytes: 0,
+                    spilled: None,
+                };
+                let sorted = Sorted::new(rows, self, Some(k), storage)?;
+                Ok(Some(Box::new(Emit {
+                    rows: Box::new(sorted),
+                    skip: offset,
+                    left: limit,
+                    types: &self.types[..self.visible],
+                })))
+            };
+
+        if !matches!(
+            read,
+            Read::Full
+                | Read::Bitmap(..)
+                | Read::Rows(..)
+                | Read::Index(_, _, rizzdb_txn::IndexKeep::All)
+        ) {
+            return fallback_with_read(read, exact);
+        }
+
+        // Collect all input slots referenced by the active residual filter and ORDER BY expressions.
+        let mut needed_slots = sort_only_slots;
+        if !exact && let Some(flt) = active_filter {
+            collect_slots(flt, &mut needed_slots);
+            needed_slots.sort_unstable();
+            needed_slots.dedup();
+        }
+        if needed_slots.iter().any(|&s| s >= proj_end) {
+            return fallback_with_read(read, exact);
+        }
+
+        let mut p1_col_slots: Vec<usize> = Vec::new();
+        let mut p1_proj_slots: Vec<usize> = Vec::new();
+        for &s in &needed_slots {
+            if s < base_cols {
+                p1_col_slots.push(s);
+            } else {
+                p1_proj_slots.push(s - base_cols);
+            }
+        }
+        if !payload_worth_skipping(&p1_col_slots, &p1_proj_slots) {
+            return fallback_with_read(read, exact);
+        }
+        let min_cands = k.saturating_mul(4).max(LATE_MIN_ROWS);
+        let enough_rows = match &read {
+            Read::Rows(ids, _) => {
+                if skips_fts_bm25 {
+                    ids.len() > k
+                } else {
+                    ids.len() >= min_cands
+                }
+            }
+            _ if !skips_fts_bm25 => storage
+                .table_rows_estimate(t.table)
+                .is_none_or(|n| n >= min_cands as u64),
+            _ => true,
+        };
+        if !enough_rows
+            || (matches!(&read, Read::Full) && p1_col_slots.is_empty() && p1_proj_slots.is_empty())
+        {
+            return fallback_with_read(read, exact);
+        }
+
+        let p1_cols: Vec<ColumnId> = p1_col_slots.iter().map(|&i| t.columns[i]).collect();
+        let p1_projs: Vec<rizzdb_core::JsonPathProj> = p1_proj_slots
+            .iter()
+            .map(|&i| t.scan.projs[i].clone())
+            .collect();
+        let mut slot_map: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(needed_slots.len());
+        for (compact, &orig) in p1_col_slots.iter().enumerate() {
+            slot_map.insert(orig, compact);
+        }
+        for (j, &proj_i) in p1_proj_slots.iter().enumerate() {
+            slot_map.insert(base_cols + proj_i, p1_cols.len() + j);
+        }
+
+        let compile_p1 = |expr: &TypedExpr| -> Result<Arc<CompiledExpr>> {
+            let mut e = expr.clone();
+            remap_slot_map(&mut e, &slot_map);
+            bind_params(&mut e, Some(env.params))?;
+            compile_typed_expr(&e)
+                .map(Arc::new)
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: "expression outside the evaluator".into(),
+                })
+        };
+        let p1_filter = if !exact {
+            active_filter.map(compile_p1).transpose()?
+        } else {
+            None
+        };
+        let mut p1_sort_exprs: Vec<Arc<CompiledExpr>> = Vec::with_capacity(self.sort.len());
+        for &(out_pos, _) in &self.sort {
+            p1_sort_exprs.push(compile_p1(&self.outputs[out_pos])?);
+        }
+
+        // Open Phase-1 batches over minimal columns (+ minimal JSON projections if needed).
+        let mut p1_scan = t.scan_filters(&env).clone();
+        let mut p1_fetch = p1_cols.clone();
+        let mut p1_sources = Vec::with_capacity(p1_projs.len());
+        for p in &p1_projs {
+            let pos = p1_fetch
+                .iter()
+                .position(|c| *c == p.column)
+                .unwrap_or_else(|| {
+                    p1_fetch.push(p.column);
+                    p1_fetch.len() - 1
+                });
+            p1_sources.push(pos);
+        }
+        let p1_batches: Batches<'_> = match read {
+            Read::Full => {
+                p1_scan.projs = p1_projs;
+                storage.scan(t.table, &p1_cols, &p1_scan)?
+            }
+            other => {
+                if p1_projs.is_empty() {
+                    Self::read_rows(t, other, &p1_cols, None, &env, storage)?
+                } else {
+                    let keep_n = p1_cols.len();
+                    let raw = Self::read_rows(t, other, &p1_fetch, None, &env, storage)?;
+                    Box::new(raw.map(move |b| {
+                        b.map(|b| crate::storage::project_json(b, keep_n, &p1_projs, &p1_sources))
+                    }))
+                }
+            }
+        };
+
+        let orders: Arc<[Order]> = self.sort.iter().map(|&(_, o)| o).collect();
+        let mut heap: std::collections::BinaryHeap<LateTopEntry> =
+            std::collections::BinaryHeap::with_capacity(k.min(256));
+        let mut held = Reservation::new(env.rc);
+        let mut next_seq = 0u64;
+
+        for batch in charged(p1_batches, env.rc) {
+            env.rc.check_cancel()?;
+            let Batch { row_ids, columns } = batch?;
+            if row_ids.is_empty() {
+                continue;
+            }
+            let input_rb = if columns.is_empty() {
+                nulls(row_ids.len())
+            } else {
+                ResultBatch::new(columns)
+            };
+            let (filtered_rb, filtered_ids) = match p1_filter.as_deref() {
+                Some(f) => match crate::vector::filter_selection(&input_rb, f, &env)? {
+                    None => (input_rb, row_ids),
+                    Some(sel) if sel.is_empty() => continue,
+                    Some(sel) => (
+                        ResultBatch::new(
+                            input_rb.columns().iter().map(|c| c.gather(&sel)).collect(),
+                        ),
+                        sel.iter().map(|&i| row_ids[i]).collect(),
+                    ),
+                },
+                None => (input_rb, row_ids),
+            };
+            let mut sort_cols: Vec<Column> = Vec::with_capacity(p1_sort_exprs.len());
+            for expr in &p1_sort_exprs {
+                sort_cols.push(eval_column(expr, &filtered_rb, &env)?);
+            }
+            for (i, &row_id) in filtered_ids.iter().enumerate() {
+                let seq = next_seq;
+                next_seq += 1;
+                if heap.len() == k {
+                    let worst = heap.peek().expect("heap non-empty");
+                    let mut better = false;
+                    for (col, (w_val, &ord)) in
+                        sort_cols.iter().zip(worst.keys.iter().zip(orders.iter()))
+                    {
+                        match cmp_order(&col.get(i), w_val, ord) {
+                            Ordering::Less => {
+                                better = true;
+                                break;
+                            }
+                            Ordering::Greater => break,
+                            Ordering::Equal => {}
+                        }
+                    }
+                    if !better {
+                        continue;
+                    }
+                }
+                let keys: Vec<Value> = sort_cols.iter().map(|c| c.get(i)).collect();
+                let entry_bytes =
+                    64usize.saturating_add(keys.iter().map(value_bytes).sum::<usize>());
+                if heap.len() < k {
+                    if !held.try_grow(entry_bytes)? {
+                        return Ok(None);
+                    }
+                    heap.push(LateTopEntry {
+                        keys,
+                        seq,
+                        row_id,
+                        orders: Arc::clone(&orders),
+                        bytes: entry_bytes,
+                    });
+                } else {
+                    let popped = heap.pop().expect("heap non-empty");
+                    if entry_bytes > popped.bytes {
+                        if !held.try_grow(entry_bytes - popped.bytes)? {
+                            return Ok(None);
+                        }
+                    } else if popped.bytes > entry_bytes {
+                        held.shrink(popped.bytes - entry_bytes);
+                    }
+                    heap.push(LateTopEntry {
+                        keys,
+                        seq,
+                        row_id,
+                        orders: Arc::clone(&orders),
+                        bytes: entry_bytes,
+                    });
+                }
+            }
+        }
+
+        let mut winners = heap.into_vec();
+        winners.sort();
+        drop(held);
+        if winners.len() <= offset {
+            return Ok(Some(Box::new(std::iter::empty())));
+        }
+        let order: Vec<RowId> = winners.into_iter().skip(offset).map(|e| e.row_id).collect();
+        let compiled = self.compiled_for(&env, true)?;
+        let mut order_held = Reservation::new(env.rc);
+        order_held.grow(order.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+        Ok(Some(Box::new(LateMaterializeIter {
+            plan: self,
+            table: t,
+            compiled,
+            env,
+            storage,
+            order,
+            pos: 0,
+            _order_held: order_held,
+        })))
+    }
+
+    /// Finishes an FTS `Read::Stop` fast path by decorating only the `<= k` returned rows with
+    /// `fts::decorate_batch` (avoiding BM25 scoring of all FTS matches), sorting for ties /
+    /// multi-range inputs, and applying `offset` + `limit`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_fts_stop_batches<'a>(
+        &'a self,
+        t: &'a TableSource,
+        f: &'a Fts,
+        batches: Vec<Batch>,
+        offset: usize,
+        k: usize,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let mut decorated = Vec::with_capacity(batches.len());
+        for mut b in batches {
+            if b.row_ids.is_empty() {
+                continue;
+            }
+            if !t.scan.projs.is_empty() {
+                b = crate::storage::project_json(b, t.columns.len(), &t.scan.projs, &t.sources);
+            }
+            let b = fts::decorate_batch(f, t.table, &t.def, b, &env, storage)?;
+            decorated.push(Ok(b));
+        }
+        let input = Input::Table(charged(Box::new(decorated.into_iter()), env.rc));
+        let compiled = self.compiled_for(&env, true)?;
+        let rows = Rows {
+            visible: self.visible,
+            distinct: self.distinct,
+            compiled,
+            env,
+            storage,
+            input,
+            seen: HashSet::new(),
+            held: Reservation::new(env.rc),
+            max_batch_bytes: 0,
+            spilled: None,
+        };
+        let sorted = Sorted::new(rows, self, Some(k), storage)?;
+        let limit = k.saturating_sub(offset);
+        Ok(Box::new(Emit {
+            rows: Box::new(sorted),
+            skip: offset,
+            left: Some(limit),
+            types: &self.types[..self.visible],
+        }))
     }
 }
 
@@ -3007,14 +3533,21 @@ fn stop_read(
             matches!(r.lower, std::ops::Bound::Unbounded)
                 && matches!(r.upper, std::ops::Bound::Unbounded)
         });
-    let max_walk = match &stop.prefilter {
-        Some(crate::access::Prefilter::Rows(set, _, _)) if fallback_safe => Some(
-            usize::try_from(set.len())
-                .unwrap_or(usize::MAX)
-                .saturating_mul(2)
-                .max(65_536),
-        ),
-        _ => None,
+    let max_walk = if !fallback_safe {
+        None
+    } else {
+        match &stop.prefilter {
+            Some(crate::access::Prefilter::Rows(set, _, _)) => Some(
+                usize::try_from(set.len())
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(2)
+                    .max(65_536),
+            ),
+            Some(crate::access::Prefilter::Bitmap(..)) => {
+                Some(stop.n.saturating_mul(64).max(65_536))
+            }
+            None => Some(stop.n.saturating_mul(32).max(4_096)),
+        }
     };
     let cut = crate::storage::Cut {
         reverse: stop.reverse,
@@ -3120,8 +3653,8 @@ fn charged<'a>(batches: Batches<'a>, rc: &'a dyn rizzdb_core::ctx::Resources) ->
     }))
 }
 
-/// Iterator over materialized `SELECT ... FOR UPDATE/SHARE` batches that keeps its
-/// `QueryMemoryPool` reservation alive until the batches are consumed.
+/// Iterator over materialized `SELECT ... FOR UPDATE/SHARE` or late-materialized Top-N batches
+/// that keeps its `QueryMemoryPool` reservation alive until the batches are consumed.
 struct HeldLockingBatches<'a> {
     rows: std::vec::IntoIter<ResultBatch>,
     _held: Reservation<'a>,
@@ -3132,5 +3665,136 @@ impl Iterator for HeldLockingBatches<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.rows.next().map(Ok)
+    }
+}
+
+/// Bounded max-heap entry for two-phase Top-N late materialization: compares by `(keys, seq)`
+/// using [`cmp_order`], so `BinaryHeap::peek` holds the worst row currently in the top `k`.
+struct LateTopEntry {
+    keys: Vec<Value>,
+    seq: u64,
+    row_id: RowId,
+    orders: Arc<[Order]>,
+    bytes: usize,
+}
+
+impl PartialEq for LateTopEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for LateTopEntry {}
+
+impl PartialOrd for LateTopEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LateTopEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for ((a, b), &ord) in self.keys.iter().zip(&other.keys).zip(self.orders.iter()) {
+            let c = cmp_order(a, b, ord);
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        self.seq.cmp(&other.seq)
+    }
+}
+
+/// Reorders a `RowId`-sorted `Batch` into the exact sequence of `order`.
+fn in_order_batch(batch: Batch, order: &[RowId]) -> Batch {
+    let at: std::collections::HashMap<RowId, usize> = batch
+        .row_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    let rows: Vec<usize> = order.iter().filter_map(|id| at.get(id).copied()).collect();
+    Batch {
+        row_ids: rows.iter().map(|&r| batch.row_ids[r]).collect(),
+        columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
+    }
+}
+
+/// Remaps depth-0 input column slots in `e` according to `slot_map` (for Phase-1 projection).
+fn remap_slot_map(e: &mut TypedExpr, slot_map: &std::collections::HashMap<usize, usize>) {
+    if let TypedExpr::Column(b) = e
+        && b.depth == 0
+        && let Some(&mapped) = slot_map.get(&b.slot.0)
+    {
+        b.slot = SlotId(mapped);
+    }
+    e.for_each_child_mut(|c| remap_slot_map(c, slot_map));
+}
+
+/// Phase-2 streaming iterator for two-phase Top-N late materialization: fetches full columns,
+/// JSON projections, and FTS columns in bounded `RowId` chunks (`LATE_FETCH_CHUNK`) so wide-row
+/// high-`LIMIT` queries stay within tight query memory budgets.
+struct LateMaterializeIter<'a> {
+    plan: &'a SelectPlan,
+    table: &'a TableSource,
+    compiled: Arc<Compiled>,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    order: Vec<RowId>,
+    pos: usize,
+    _order_held: Reservation<'a>,
+}
+
+impl Iterator for LateMaterializeIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        const LATE_FETCH_CHUNK: usize = 256;
+        while self.pos < self.order.len() {
+            let end = (self.pos + LATE_FETCH_CHUNK).min(self.order.len());
+            let chunk_order = &self.order[self.pos..end];
+            self.pos = end;
+            let res: Result<Option<ResultBatch>> = (|| {
+                self.env.rc.check_cancel()?;
+                let mut sorted_ids = chunk_order.to_vec();
+                sorted_ids.sort_unstable();
+                let t = self.table;
+                let fetched = if t.scan.projs.is_empty() {
+                    self.storage.rows_by_id(t.table, &sorted_ids, &t.columns)?
+                } else {
+                    let batch = self.storage.rows_by_id(t.table, &sorted_ids, &t.fetch)?;
+                    crate::storage::project_json(batch, t.columns.len(), &t.scan.projs, &t.sources)
+                };
+                let mut batch = in_order_batch(fetched, chunk_order);
+                if let Some(f) = &t.fts {
+                    batch =
+                        fts::decorate_batch(f, t.table, &t.def, batch, &self.env, self.storage)?;
+                }
+                if batch.row_ids.is_empty() {
+                    return Ok(None);
+                }
+                let input_rb = if batch.columns.is_empty() {
+                    nulls(batch.row_ids.len())
+                } else {
+                    ResultBatch::new(batch.columns)
+                };
+                let proj = project(&self.compiled, input_rb, &self.env)?;
+                let mut cols = proj.into_columns();
+                cols.truncate(self.plan.visible);
+                let mut out_cols = Vec::with_capacity(self.plan.visible);
+                for (c, &dt) in cols.into_iter().zip(&self.plan.types[..self.plan.visible]) {
+                    out_cols.push(declared(c, dt)?);
+                }
+                let out_rb = ResultBatch::new(out_cols);
+                Reservation::new(self.env.rc)
+                    .grow(columns_bytes(out_rb.columns(), out_rb.len()))?;
+                Ok(Some(out_rb))
+            })();
+            match res {
+                Ok(Some(rb)) => return Some(Ok(rb)),
+                Ok(None) => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        None
     }
 }

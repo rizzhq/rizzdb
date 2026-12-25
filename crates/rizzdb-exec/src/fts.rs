@@ -267,6 +267,88 @@ pub(crate) fn resolve_where_candidates(
     Ok(matched)
 }
 
+impl Fts {
+    /// Whether this plan computes any BM25 rank call.
+    pub(crate) fn has_bm25(&self) -> bool {
+        self.calls.iter().any(|c| matches!(c.kind, Kind::Bm25))
+    }
+}
+
+/// Decorates a materialized batch (e.g. the `<= limit` winning rows of late-materialized Top-N)
+/// with the computed FTS columns (`fts_match`, `bm25`), restricting BM25 scoring strictly to
+/// `batch.row_ids` rather than scoring all matching rows of the table.
+pub(crate) fn decorate_batch(
+    fts: &Fts,
+    t: TableId,
+    def: &TableDef,
+    mut batch: Batch,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Batch> {
+    let indexes = storage.indexes_of(t);
+    let mut wheres: Vec<Spec> = Vec::new();
+    let mut null_where = false;
+    for k in &fts.wheres {
+        match resolve(&fts.calls[*k], def, &indexes, Default::None, env)? {
+            Some(s) if !wheres.contains(&s) => wheres.push(s),
+            Some(_) => {}
+            None => null_where = true,
+        }
+    }
+    let default = match wheres.as_slice() {
+        [one] if !null_where => Default::Spec(one),
+        [] if null_where => Default::Null,
+        _ => Default::None,
+    };
+    let specs = fts
+        .calls
+        .iter()
+        .map(|c| resolve(c, def, &indexes, default, env))
+        .collect::<Result<Vec<_>>>()?;
+    let mut win_set = Candidates::new();
+    for id in &batch.row_ids {
+        win_set.insert(id.sequence);
+    }
+    let mut sets: HashMap<&Spec, Candidates> = HashMap::new();
+    let mut scores: HashMap<&Spec, HashMap<RowId, f32>> = HashMap::new();
+    for (call, s) in fts.calls.iter().zip(&specs) {
+        match (call.kind, s) {
+            (Kind::Match, Some(s)) if !sets.contains_key(s) => {
+                let m = if batch.row_ids.is_empty() {
+                    Candidates::new()
+                } else {
+                    storage.fts_matched(&s.index, &s.query, Some(&win_set))?
+                };
+                sets.insert(s, m);
+            }
+            (Kind::Bm25, Some(s)) if !scores.contains_key(s) => {
+                let ranked = if batch.row_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    storage.fts_ranked(
+                        &s.index,
+                        &s.query,
+                        Some(&win_set),
+                        batch.row_ids.len(),
+                        false,
+                    )?
+                };
+                scores.insert(s, ranked.into_iter().collect());
+            }
+            _ => {}
+        }
+    }
+    for (call, s) in fts.calls.iter().zip(&specs) {
+        let computed = match (call.kind, s) {
+            (kind, None) => empty(kind),
+            (Kind::Match, Some(s)) => Computed::Match(sets.get(s).cloned()),
+            (Kind::Bm25, Some(s)) => Computed::Score(scores.get(s).cloned()),
+        };
+        batch.columns.push(computed.to_column(&batch.row_ids));
+    }
+    Ok(batch)
+}
+
 /// The table read by the full-text path: uses `fts_ranked` with optional `within_top_k` when
 /// `top_k` applies, else delegates matched candidates to `read_matched` (which runs unified
 /// `choose_with_base` for bitmap/JSON-bitmap intersection and ordered-stop prefiltering) or
@@ -556,6 +638,30 @@ fn in_order(batch: Batch, order: &[RowId]) -> Batch {
     }
 }
 
+impl Computed {
+    fn to_column(&self, row_ids: &[RowId]) -> Column {
+        let n = row_ids.len();
+        match self {
+            Computed::Match(set) => {
+                let mut col = Column::with_capacity(DataType::Bool, n);
+                for id in row_ids {
+                    let hit = set.as_ref().is_some_and(|s| s.contains(id.sequence));
+                    col.push(&Value::Bool(hit));
+                }
+                col
+            }
+            Computed::Score(scores) => {
+                let mut col = Column::with_capacity(DataType::Float64, n);
+                for id in row_ids {
+                    let s = scores.as_ref().and_then(|m| m.get(id)).copied();
+                    col.push(&Value::float(f64::from(s.unwrap_or(0.0))));
+                }
+                col
+            }
+        }
+    }
+}
+
 /// `batches` with the computed columns appended to each.
 fn decorated<'a>(
     batches: Batches<'a>,
@@ -565,27 +671,8 @@ fn decorated<'a>(
     Box::new(batches.map(move |b| {
         let _held = &held;
         let mut b = b?;
-        let n = b.row_ids.len();
         for c in &computed {
-            let col = match c {
-                Computed::Match(set) => {
-                    let mut col = Column::with_capacity(DataType::Bool, n);
-                    for id in &b.row_ids {
-                        let hit = set.as_ref().is_some_and(|s| s.contains(id.sequence));
-                        col.push(&Value::Bool(hit));
-                    }
-                    col
-                }
-                Computed::Score(scores) => {
-                    let mut col = Column::with_capacity(DataType::Float64, n);
-                    for id in &b.row_ids {
-                        let s = scores.as_ref().and_then(|m| m.get(id)).copied();
-                        col.push(&Value::float(f64::from(s.unwrap_or(0.0))));
-                    }
-                    col
-                }
-            };
-            b.columns.push(col);
+            b.columns.push(c.to_column(&b.row_ids));
         }
         Ok(b)
     }))
