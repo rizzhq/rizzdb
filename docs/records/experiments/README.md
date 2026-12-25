@@ -16,6 +16,7 @@ historical reports live in [`../archive/experiments/`](../archive/experiments/).
 
 ## Point-in-Time Issue Audits
 
+- [GCE 5-engine `compare-write` post-`IS-rnb6`/`IS-8b42` vs DuckDB 2.0.1 / chDB 4.6.0 (`IS-45ke`)](is-45ke-compare-results.md)
 - [GCE standing comparison run vs PG 19 / SQLite 3.55 / DuckDB v2.0.1 (`IS-nw6x`)](is-nw6x-standing-results.md)
 - [GCE 1M-row catalog comparison vs PG 19 / DuckDB v2.0.1 (`IS-nw6x`)](is-nw6x-catalog-results.md)
 - [GCE 5-engine `compare-write` vs DuckDB 2.0.1 / chDB 4.6.0 (`IS-nw6x`)](is-nw6x-compare-results.md)

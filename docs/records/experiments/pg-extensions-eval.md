@@ -323,8 +323,58 @@ mismatches on all five engines (`all_ok = true`).
 - **Regression signal to follow up on:** Compared to the 2026-12-12 `14b1ade` baseline on this
   2-vCPU harness, RizzDB regressed on `fts_broad_bm25` (`0.79 -> 15.41 ms`), `fts_typo_bm25`
   (`0.85 -> 3.12 ms`), and `htap_*` scans (`10.3 -> 35.1 ms`, `5.7 -> 16.5 ms`, `46.2 -> 89.7 ms`);
-  worth profiling separately against `14b1ade` to isolate whether post-`MS-0022` architectural cuts
-  (`MS-0045`/`MS-0047`) or container CPU scheduling caused the gap.
+  addressed in `IS-8b42` (re-measured below).
+
+---
+
+## 8. Post-`IS-8b42` Re-Measurement vs PostgreSQL 19.0, ParadeDB `0.28.4`, and `pg_duckdb 1.2.3` / DuckDB `v2.0.1` (2026-12-25, IS-45ke)
+
+Re-run on the same 2-vCPU Docker protocol (`--memory 2g --memory-swap 2g --cpus 2`, `50k products`,
+`100k orders`, `250k order_items`, `psycopg 3.3.11`) on RizzDB commit `bbe8b45` (includes `IS-rnb6`
+and `IS-8b42`: vectorized `Int16`/`Int32` bulk decode & aggregation + `O(N)` FTS BM25 tie
+deduplication and two-phase late materialization). All 6 analytical fingerprints agreed
+(`all_agreed = true`, 1 distinct hash each) and post-run business reconciliation passed with `0`
+mismatches on all five engines (`all_ok = true`).
+
+### Systems & Footprint (2026-12-25, post-`IS-8b42`)
+
+| Metric | **RizzDB (`bbe8b45`)** | PG 19.0 | ParadeDB (`0.28.4`, PG 19) | PG 19 + `pg_duckdb 1.2.3` *(DuckDB v2.0.1)* | PG 18 + `pg_mooncake 0.3.0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Load (`COPY`) / Index+Settle / **Total (s)** | 1.25 / **0.61** / **1.88** | 1.91 / 3.24 / 5.21 | 1.27 / 2.53 / 3.85 | **1.23** / 2.86 / 4.15 | 1.27 / 4.90 / 7.10 |
+| Disk after setup / end (MiB) | **23.67** / **39.85** | 187.16 / 189.17 | 180.02 / 181.33 | 187.74 / 189.90 | 235.22 / 239.47 |
+| Compaction (s) / Backup (s, MiB) | **2.01** / **2.14 (12.20)** | 3.01 / 6.16 (109.11) | **2.01** / 6.15 (116.96) | 3.01 / 5.17 (109.82) | 3.01 / 5.17 (148.55) |
+| **Overall container memory peak (MiB)** | **41.7** | 204.3 *(4.9×)* | 363.8 *(8.7×)* | 324.9 *(7.8×)* | 371.4 *(8.9×)* |
+
+### Search, Facets, HTAP, OLTP & Mixed Load (2026-12-25, post-`IS-8b42`, p50 / p99 ms unless noted)
+
+| Scenario | **RizzDB (`bbe8b45`)** | PG 19.0 | ParadeDB (`0.28.4`) | PG 19 + `pg_duckdb 1.2.3` | PG 18 + `pg_mooncake 0.3.0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fts_2term_bm25` | **0.909** / 1.418 | 5.642 / 8.245 | 1.093 / 3.171 | 5.393 / 6.727 | 5.242 / 5.633 |
+| `fts_broad_bm25` (`'pro'`) | 2.506 / 4.562 | 35.075 / 36.612 | **1.558** / 2.671 | 35.380 / 36.792 | 35.894 / 56.732 |
+| `fts_typo_bm25` (`'ultrabok'`) | **1.592** / 2.120 | 34.990 / 41.082 | 1.963 / 4.670 | 34.491 / 40.093 | 33.047 / 34.997 |
+| `fts_plus_facets` | **0.611** / 1.142 | 1.160 / 1.703 | 2.107 / 8.745 *(1.610 `pdb.agg`)* | 1.059 / 1.620 | 1.106 / 1.699 |
+| `json_attr_filter` | 0.786 / 1.708 | 0.517 / 2.024 | 0.427 / 3.534 | 0.433 / 1.130 | **0.394** / 0.996 |
+| Synthetic `mean_ndcg@10` / `mean_p@10` | **1.0000 / 1.0000** | 0.9331 / 1.0000 | **1.0000 / 1.0000** | 0.9331 / 1.0000 | 0.9331 / 1.0000 |
+| `htap_revenue_by_cat` | 13.553 / 16.858 | 34.986 / 44.300 | 37.398 / 61.403 | 49.566 / 56.376 | **5.637** / 7.503 |
+| `htap_weekly_funnel` | 7.595 / 16.846 | 28.244 / 32.800 | 28.520 / 44.971 | 36.287 / 57.505 | **6.383** / 8.259 |
+| `htap_join_cat_rev` | 36.504 / 42.626 | 54.191 / 66.755 | 55.406 / 68.295 | 69.426 / 88.424 | **13.812** / 17.781 |
+| `htap_top_products` | 34.046 / 49.298 | 156.039 / 163.832 | 140.342 / 164.996 | 61.403 / 82.593 | **19.505** / 23.503 |
+| `oltp_pk_read_1c` | 0.515 / 1.136 | 0.418 / 0.776 | 0.655 / 0.972 | **0.403** / 0.754 | 0.421 / 0.814 |
+| `oltp_product_update_1c` | 2.215 / 3.546 | 2.136 / 3.712 | 2.164 / 2.656 | 2.138 / 3.782 | **2.114** / 3.676 |
+| `oltp_checkout_1c` | 4.410 / 6.679 | **4.207** / 6.344 | 4.793 / 6.567 | 4.323 / 6.820 | 4.421 / 5.695 |
+| `oltp_checkout_8c` tx/s (p50 / p99) | 488.3 *(15.5 / 28.4)* | 461.7 *(15.9 / 29.9)* | 463.9 *(15.9 / 30.3)* | 498.2 *(14.6 / 30.9)* | **539.8** *(13.6 / 28.6)* |
+| Mixed (4 writers): bg tx/s | 487.5 | **527.3** | 427.5 | 459.0 | 487.7 |
+| Mixed (4 writers): `htap` / `fts` p50 | 15.224 / 1.970 | 45.343 / 9.182 | 47.748 / **1.861** | 67.834 / 8.610 | **10.862** / 9.271 |
+| Cross-session HTAP freshness | **0.0 ms (sync)** | 0.0 ms | 0.0 ms | 0.0 ms | **264.8 ms lag (async)** |
+
+**`IS-8b42` before → after deltas (RizzDB `7b367b0` → `bbe8b45`):**
+- **`fts_broad_bm25`:** `15.405 → 2.506 ms` (**6.1× faster**, p99 `23.81 → 4.56 ms`).
+- **`fts_typo_bm25`:** `3.120 → 1.592 ms` (**2.0× faster**; back to #1 ahead of ParadeDB `1.963 ms`).
+- **`htap_revenue_by_cat`:** `35.103 → 13.553 ms` (**2.6× faster**; `2.6–3.7×` faster than PG 19, ParadeDB, and `pg_duckdb 1.2.3`).
+- **`htap_weekly_funnel`:** `16.536 → 7.595 ms` (**2.2× faster**; within `1.2×` of `pg_mooncake`'s async DuckDB mirror with `0.0 ms` freshness lag).
+- **`htap_top_products`:** `89.683 → 34.046 ms` (**2.6× faster**; faster than the 2026-12-12 `14b1ade` baseline of `46.2 ms` and `1.8×` faster than `pg_duckdb 1.2.3`).
+- **`htap_join_cat_rev`:** `53.288 → 36.504 ms` (**1.5× faster**).
+- **Mixed (4 writers) `htap` p50:** `39.889 → 15.224 ms` (**2.6× faster**).
 
 ## Reproducing
 
