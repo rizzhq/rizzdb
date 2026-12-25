@@ -266,12 +266,72 @@ JSON-filtered Top-N speed, or concurrent write throughput to get unified HTAP:
      and high availability so RizzDB can serve as a drop-in production primary alongside its
      PostgreSQL wire compatibility (`MS-0020`).
 
+---
+
+## 7. Updated Re-Measurement vs PostgreSQL 19.0, ParadeDB `0.28.4`, and `pg_duckdb 1.2.3` / DuckDB `v2.0.1` (2026-12-25, IS-nw6x)
+
+Re-run on the same 2-vCPU Docker protocol (`--memory 2g --memory-swap 2g --cpus 2`, `50k products`,
+`100k orders`, `250k order_items`, `psycopg 3.3.11`) after upgrading vanilla PostgreSQL to `19.0`,
+ParadeDB to `pg_search 0.28.4` (`PG 19.0`), `pg_duckdb` to `1.2.3` (`PG 19.0`, bundling **DuckDB
+`v2.0.1`**), and RizzDB (`7b367b0`, `roaring 0.12.0`). All 6 analytical fingerprints agreed
+(`all_agreed = true`, 1 distinct hash each) and post-run business reconciliation passed with `0`
+mismatches on all five engines (`all_ok = true`).
+
+### Systems & Footprint (2026-12-25)
+
+| Metric | **RizzDB (`7b367b0`)** | PG 19.0 | ParadeDB (`0.28.4`, PG 19) | PG 19 + `pg_duckdb 1.2.3` *(DuckDB v2.0.1)* | PG 18 + `pg_mooncake 0.3.0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Load (`COPY`) / Index+Settle / **Total (s)** | 1.34 / **0.77** / **2.13** | 1.86 / 3.37 / 5.29 | **1.29** / 2.97 / 4.31 | 1.63 / 3.13 / 4.82 | 1.62 / 5.30 / 8.04 |
+| Disk after setup / end (MiB) | **23.67** / **39.87** | 187.16 / 189.21 | 180.02 / 181.31 | 187.74 / 189.90 | 235.22 / 239.40 |
+| Compaction (s) / Backup (s, MiB) | **2.01** / **2.13 (12.27)** | 3.01 / 6.14 (109.14) | 3.01 / 8.19 (116.94) | 3.01 / 6.17 (109.82) | 3.01 / 7.16 (148.48) |
+| **Overall container memory peak (MiB)** | **41.9** | 202.3 *(4.8×)* | 363.2 *(8.7×)* | 175.0 *(4.2×)* | 182.0 *(4.3×)* |
+
+### Search, Facets, HTAP, OLTP & Mixed Load (2026-12-25, p50 / p99 ms unless noted)
+
+| Scenario | **RizzDB (`7b367b0`)** | PG 19.0 | ParadeDB (`0.28.4`) | PG 19 + `pg_duckdb 1.2.3` | PG 18 + `pg_mooncake 0.3.0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fts_2term_bm25` | **1.080** / 1.660 | 5.401 / 7.528 | 1.125 / 2.641 | 5.679 / 6.291 | 5.329 / 7.524 |
+| `fts_broad_bm25` (`'pro'`) | 15.405 / 23.808 | 35.681 / 39.743 | **1.345** / 2.879 | 38.433 / 60.753 | 36.744 / 58.480 |
+| `fts_typo_bm25` (`'ultrabok'`) | 3.120 / 3.483 | 36.449 / 50.307 | **1.884** / 3.250 | 35.014 / 36.476 | 33.691 / 35.413 |
+| `fts_plus_facets` | **0.483** / 0.807 | 1.223 / 1.735 | 1.251 / 2.697 *(1.488 `pdb.agg`)* | 1.021 / 1.442 | 1.075 / 1.697 |
+| `json_attr_filter` | 1.019 / 2.949 | 0.398 / 1.705 | 0.413 / 1.304 | 0.393 / 0.864 | **0.384** / 0.852 |
+| Synthetic `mean_ndcg@10` / `mean_p@10` | **1.0000 / 1.0000** | 0.9331 / 1.0000 | **1.0000 / 1.0000** | 0.9331 / 1.0000 | 0.9331 / 1.0000 |
+| `htap_revenue_by_cat` | 35.103 / 39.414 | 36.951 / 61.643 | 37.063 / 60.130 | 50.637 / 66.531 | **6.013** / 14.025 |
+| `htap_weekly_funnel` | 16.536 / 21.080 | 28.457 / 30.278 | 28.712 / 31.069 | 35.885 / 54.375 | **7.532** / 14.076 |
+| `htap_join_cat_rev` | 53.288 / 57.141 | 53.956 / 62.586 | 59.721 / 71.772 | 76.343 / 86.224 | **17.937** / 24.691 |
+| `htap_top_products` | 89.683 / 101.781 | 176.291 / 192.391 | 170.774 / 263.441 | 61.822 / 81.985 | **21.356** / 29.637 |
+| `oltp_pk_read_1c` | 0.543 / 2.632 | **0.356** / 0.681 | 0.659 / 2.134 | 0.640 / 2.505 | 0.501 / 1.062 |
+| `oltp_product_update_1c` | 2.743 / 12.694 | **2.465** / 4.829 | 3.999 / 25.176 | 2.682 / 4.954 | 2.820 / 5.372 |
+| `oltp_checkout_1c` | **5.052** / 7.417 | 5.078 / 7.597 | 6.570 / 24.096 | 5.348 / 8.673 | 5.804 / 10.368 |
+| `oltp_checkout_8c` tx/s (p50 / p99) | 449.5 *(16.6 / 35.5)* | **491.0** *(14.8 / 28.7)* | 406.1 *(17.2 / 46.7)* | 452.4 *(16.3 / 34.2)* | 470.2 *(15.1 / 39.9)* |
+| Mixed (4 writers): bg tx/s | 458.4 | **484.4** | 299.9 | 448.7 | 446.6 |
+| Mixed (4 writers): `htap` / `fts` p50 | 39.889 / **1.959** | 46.621 / 9.252 | 56.270 / 2.638 | 66.557 / 8.682 | **12.173** / 9.681 |
+| Cross-session HTAP freshness | **0.0 ms (sync)** | 0.0 ms | 0.0 ms | 0.0 ms | **270.7 ms lag (async)** |
+
+**Key deltas vs 2026-12-12:**
+- **`pg_duckdb 1.2.3` (PG 19 + DuckDB `v2.0.1`) improved markedly over `1.2.2` (PG 16):** HTAP
+  queries accelerated `1.6–1.8×` (`htap_top_products` `110.8 -> 61.8 ms`, `htap_revenue_by_cat`
+  `89.6 -> 50.6 ms`) and mixed-load HTAP improved `3.6×` (`240.3 -> 66.6 ms`), though PG-heap scans
+  still trail plain PG 19 on 3 of 4 HTAP queries.
+- **Ecosystem alignment improved:** PG 19 now runs vanilla PG, ParadeDB `0.28.4`, and `pg_duckdb
+  1.2.3` on the same major version (`PG 19.0`), while `pg_mooncake 0.3.0` remains on `PG 18.7` and
+  exhibited `270.7 ms` cross-session HTAP mirror lag on this run.
+- **RizzDB footprint dropped further** (`2.13 s` total setup, `23.67 MiB` disk, **`41.9 MiB`** peak
+  container RAM — `4.2–8.7×` below the PostgreSQL containers), and RizzDB remains #1 on
+  `fts_2term_bm25`, `fts_plus_facets`, mixed-load `fts_2term_bm25`, setup speed, disk, backup, and
+  RAM.
+- **Regression signal to follow up on:** Compared to the 2026-12-12 `14b1ade` baseline on this
+  2-vCPU harness, RizzDB regressed on `fts_broad_bm25` (`0.79 -> 15.41 ms`), `fts_typo_bm25`
+  (`0.85 -> 3.12 ms`), and `htap_*` scans (`10.3 -> 35.1 ms`, `5.7 -> 16.5 ms`, `46.2 -> 89.7 ms`);
+  worth profiling separately against `14b1ade` to isolate whether post-`MS-0022` architectural cuts
+  (`MS-0045`/`MS-0047`) or container CPU scheduling caused the gap.
+
 ## Reproducing
 
 ```bash
 cargo build --release -p rizzdb-server --bin rizzdb-server
 python3 -m pip install "psycopg[binary]>=3.2"
 python3 scripts/bench/pg_extensions_bench.py \
-  --engines rizzdb,pg16,paradedb,pg_duckdb,pg_mooncake \
+  --engines rizzdb,pg19,paradedb,pg_duckdb,pg_mooncake \
   --products 50000 --orders 100000 --items 250000
 ```

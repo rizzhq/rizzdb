@@ -148,7 +148,27 @@ WAL segments, PostgreSQL's `pg_wal`, SQLite's `-wal` and `-shm` files).
   query-crate plan API (part 3), rather than SQL/pgwire (added in later milestones and benchmarked
   separately).
 
-## Table
+## Table (Protocol v2 — PostgreSQL 19 via PGDG, SQLite `3.55.0` via `rusqlite 0.44`, DuckDB `v2.0.1`)
+
+Started 2026-12-25 with explicit user sign-off (`IS-nw6x`) to compare against current upstream
+PostgreSQL 19 instead of Debian 12's stock PostgreSQL 15; all other rules (host, seeds, load,
+statements, 120 s window + flush rule, 10M `order_lines` analytics) are unchanged. The Protocol v1
+table stays preserved below.
+
+| Comparison | Metric | 2026-12-25 (`7b367b0`, [results](is-nw6x-standing-results.md)) |
+| --- | --- | --- |
+| OLTP, 4 threads | tx/s: RizzDB; PostgreSQL 19.0; ratio | 34,299.4 (33,520.2–36,342.3); 27,067.0 (26,764.3–27,152.1); **1.27x** |
+| OLTP, 4 threads | p50 / p99 / p99.9: RizzDB; PostgreSQL 19.0 | 110.6 (108.9–125.5) / 273.0 (257.6–276.1) / 1,933.4 (1,919.9–1,937.5) µs; 142.6 (136.6–147.0) / 334.4 (332.1–337.3) / 1,956.3 (1,943.3–1,970.4) µs |
+| OLTP, 4 threads | size, total and without WAL: RizzDB; PostgreSQL 19.0 | 172.0 (170.7–201.1) / 108.0 MiB (64.0 MiB WAL retained); 1,046.7 (1,029.5–1,046.9) / 278.7 (277.5–278.9) MiB |
+| Embedded, 1 thread | tx/s: RizzDB; SQLite 3.55.0; ratio | 16,502.5 (16,493.2–17,304.6); 10,871.6 (10,842.3–11,017.4); **1.52x** |
+| Embedded, 1 thread | p50 / p99 / p99.9: RizzDB; SQLite 3.55.0 | 82.9 (81.0–83.0) / 147.9 (141.3–165.6) / 394.6 (326.2–398.2) µs; 76.4 (17.8–78.8) / 1,785.6 (1,783.4–1,787.2) / 1,985.1 (1,981.7–1,988.3) µs |
+| Embedded, 1 thread | size, total and without WAL: RizzDB; SQLite 3.55.0 | 248.4 (248.4–249.6) / 120.4 MiB (128.0 MiB WAL retained); 126.6 (126.4–126.6) / 126.6 (126.4–126.6) MiB |
+| Analytics Q1 | RizzDB ms; ratio to DuckDB `v2.0.1` def (4t); 1t; to `v1.1.3` 1t | 31.98 (31.47–32.12) ms; **7.99x** (4.00 ms); **3.55x** (9.00 ms); **3.20x** (10.00 ms) |
+| Analytics Q2 | as Q1 | 54.50 (54.44–55.05) ms; **2.37x** (23.00 ms); **1.05x** (52.00 ms); **1.51x** (36.00 ms) |
+| Analytics Q3 | as Q1 | 42.86 (42.26–43.27) ms; **3.06x** (14.00 ms); **1.34x** (32.00 ms); **1.34x** (32.00 ms) |
+| Analytics | size: RizzDB; DuckDB `v2.0.1` | 280.1 (280.1–280.1) MiB; 185.3 (185.3–185.3) MiB |
+
+## Table (Protocol v1 — historical, Debian 12 PostgreSQL 15.20, SQLite 3.46.0, DuckDB v1.5.6)
 
 | Comparison | Metric | P3 close | 2026-12-06 (`1059575`, [results](issue-13-results.md)) |
 | --- | --- | --- | --- |

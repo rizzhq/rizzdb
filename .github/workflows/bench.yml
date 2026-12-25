@@ -55,6 +55,9 @@ jobs:
     # staying portable to Debian 12+, Debian 13, and Ubuntu 24.04+.
     container:
       image: mirror.gcr.io/library/rust:slim-bookworm
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     outputs:
       commit: ${{ steps.ids.outputs.commit }}
