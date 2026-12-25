@@ -29,3 +29,6 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](../record
 
 ## Open
 
+- 2026-12-25 (IS-nw6x): Cold scripts/check-closeout.py --pre-push --build-only hit the 600 s hosted command cap at step [16/16] after bumping a workspace crate (roaring) across four Cargo profiles, forcing a warm resume; splitting --build-only or warning on 2-vCPU cloud devboxes would avoid mid-build timeouts.
+- 2026-12-25 (IS-nw6x): Live benchmark dispatches hit three avoidable round-trips: bench.yml build job defaulted to dash in rust:slim-bookworm (fixed with defaults.run.shell: bash), eshop_crossdb.py still emitted INT4 for millisecond timestamps, and gce_startup.py suite_needs_cargo missed standing_table.py setup; linting container jobs for shell: bash and testing suite_needs_cargo against every suite fixture would catch these locally.
+- 2026-12-25 (IS-nw6x): scripts/bench/manifest.py failed with HTTP 401 in the cloud devbox because benchgw.py sends X-Bench-Key while the saved network secret proxy swaps Authorization: Bearer, leaving docs/records/experiments/runs.tsv unrefreshed after GCE runs; supporting Authorization: Bearer on the bench gateway (or running manifest.py in bench.yml) would keep runs.tsv in sync.

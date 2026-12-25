@@ -8,7 +8,7 @@ historical reports live in [`../archive/experiments/`](../archive/experiments/).
 - **[Standing comparison table](comparison-table.md)** — head-to-head scans, OLTP, group commit,
   and mixed workloads against PostgreSQL, SQLite, DuckDB, and ClickHouse.
 - **[RizzDB vs. PostgreSQL + extensions](pg-extensions-eval.md)** — containerized HTAP + Search +
-  JSON comparison against PostgreSQL 16, ParadeDB (`pg_search`), `pg_duckdb`, and `pg_mooncake`.
+  JSON comparison against PostgreSQL 19, ParadeDB (`pg_search`), `pg_duckdb`, and `pg_mooncake`.
 - **[Cross-DB e-shop benchmark](eshop-crossdb-results.md)** — live e-shop OLTP + HTAP scenarios
   over TCP `pgwire` vs. PostgreSQL and SQLite WAL.
 - **[Engine read comparison](engine-comparison.md)** — single-vCPU read breakdown across RizzDB,
@@ -16,8 +16,11 @@ historical reports live in [`../archive/experiments/`](../archive/experiments/).
 
 ## Point-in-Time Issue Audits
 
+- [GCE standing comparison run vs PG 19 / SQLite 3.55 / DuckDB v2.0.1 (`IS-nw6x`)](is-nw6x-standing-results.md)
+- [GCE 1M-row catalog comparison vs PG 19 / DuckDB v2.0.1 (`IS-nw6x`)](is-nw6x-catalog-results.md)
+- [GCE 5-engine `compare-write` vs DuckDB 2.0.1 / chDB 4.6.0 (`IS-nw6x`)](is-nw6x-compare-results.md)
 - [Multi-domain performance audit](perf-audit-2026-12.md)
-- [GCE standing comparison run](issue-13-results.md)
+- [GCE standing comparison run (Protocol v1)](issue-13-results.md)
 - [Point-in-time measurement (`IS-jcnp`)](is-jcnp-results.md)
 - [Point-in-time measurement (`IS-pygb`)](is-pygb-results.md)
 
