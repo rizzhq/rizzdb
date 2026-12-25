@@ -643,19 +643,18 @@ fn dispatch_message(
         state.cancel_flag.store(false, Ordering::Release);
     }
 
-    let body = &frame.body;
     match tag {
-        b'Q' => dispatch_simple_query(stream, state, runtime, body)?,
-        b'P' => match handle_parse(state, body) {
+        b'Q' => dispatch_simple_query(stream, state, runtime, &frame.body)?,
+        b'P' => match handle_parse(state, &frame.body) {
             Ok(()) => write_parse_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
-        b'B' => match handle_bind(state, body, frame.mem.take()) {
+        b'B' => match handle_bind(state, frame.body) {
             Ok(()) => write_bind_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
         b'D' => {
-            if let Err(err) = handle_describe(stream, state, body) {
+            if let Err(err) = handle_describe(stream, state, &frame.body) {
                 if is_fatal_write_err(&err) || stream.is_broken() {
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                 }
@@ -663,7 +662,7 @@ fn dispatch_message(
             }
         }
         b'E' => {
-            if let Err(err) = handle_execute(stream, state, runtime, body) {
+            if let Err(err) = handle_execute(stream, state, runtime, &frame.body) {
                 if is_fatal_write_err(&err) || stream.is_broken() {
                     if let Error::Io { message, .. } = &err
                         && message.contains("statement timeout")
@@ -690,7 +689,7 @@ fn dispatch_message(
                 send_extended_error(stream, state, &err)?;
             }
         }
-        b'C' => match handle_close(state, body) {
+        b'C' => match handle_close(state, &frame.body) {
             Ok(()) => write_close_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },

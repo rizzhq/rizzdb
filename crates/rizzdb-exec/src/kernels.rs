@@ -1631,15 +1631,29 @@ pub fn rows_hash(columns: &[&Column], rows: &[usize], of_code: &[Option<&[u64]>]
 /// The groups of an aggregation by their keys' hashes: open addressing over slots of a
 /// hash's upper half and a group, so a probe reads one slot before it reads a key, and the
 /// table grows from the groups' stored hashes without reading a key.
-#[derive(Default)]
 pub struct GroupTable {
     /// `0`: empty; else the hash's upper 32 bits above the group's number plus one.
-    slots: Vec<u64>,
+    slots: rizzdb_core::TrackedVec<u64>,
     /// Each group's hash, in group order.
-    hashes: Vec<u64>,
+    hashes: rizzdb_core::TrackedVec<u64>,
+}
+
+impl Default for GroupTable {
+    fn default() -> Self {
+        Self::new(rizzdb_core::ctx::SharedResources::default())
+    }
 }
 
 impl GroupTable {
+    /// Creates an empty group hash table charging its `slots` and `hashes` buffers against `res`.
+    #[must_use]
+    pub fn new(res: rizzdb_core::ctx::SharedResources) -> Self {
+        Self {
+            slots: rizzdb_core::TrackedVec::new_query(res.clone()),
+            hashes: rizzdb_core::TrackedVec::new_query(res),
+        }
+    }
+
     /// The group with `hash` that `is_key` accepts.
     #[inline]
     pub fn find(&self, hash: u64, mut is_key: impl FnMut(usize) -> bool) -> Option<u32> {
@@ -1687,25 +1701,36 @@ impl GroupTable {
     }
 
     /// A new group with `hash`: its number, the count of groups before it.
-    pub fn insert(&mut self, hash: u64) -> u32 {
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryBudgetExceeded` or `QueryCancelled` if growing `hashes` or rehashing `slots`
+    /// exceeds the statement budget (leaving `self` unchanged).
+    pub fn try_insert(&mut self, hash: u64) -> rizzdb_core::Result<u32> {
         let g = u32::try_from(self.hashes.len())
             .ok()
             .filter(|g| *g < u32::MAX)
             .expect("groups fit in u32");
-        self.hashes.push(hash);
+        self.hashes.try_reserve(1)?;
+        let next_len = self.hashes.len() + 1;
         // At most half full.
-        if self.hashes.len() * 2 > self.slots.len() {
+        if next_len * 2 > self.slots.len() {
             let len = (self.slots.len() * 2).max(16);
-            self.slots = vec![0; len];
-            for (g, hash) in self.hashes.iter().enumerate() {
+            let mut next_slots = self.slots.new_empty_like();
+            next_slots.try_resize(len, 0)?;
+            for (existing_g, existing_hash) in self.hashes.iter().enumerate() {
                 // Checked above for the last group.
                 #[allow(clippy::cast_possible_truncation)]
-                Self::place(&mut self.slots, *hash, g as u32);
+                Self::place(&mut next_slots, *existing_hash, existing_g as u32);
             }
+            Self::place(&mut next_slots, hash, g);
+            self.slots = next_slots;
+            self.hashes.try_push(hash)?;
         } else {
+            self.hashes.try_push(hash)?;
             Self::place(&mut self.slots, hash, g);
         }
-        g
+        Ok(g)
     }
 
     fn place(slots: &mut [u64], hash: u64, g: u32) {
@@ -2224,7 +2249,7 @@ mod tests {
                 let found = table.find(hash, |g| keys[g] == (hash, key));
                 assert_eq!(found, map.get(&(hash, key)).copied());
                 if found.is_none() {
-                    let g = table.insert(hash);
+                    let g = table.try_insert(hash).unwrap();
                     assert_eq!(g as usize, keys.len());
                     keys.push((hash, key));
                     map.insert((hash, key), g);
@@ -2240,6 +2265,39 @@ mod tests {
                 assert_eq!(table.find(*hash, |_| false), None);
             }
         }
+    }
+
+    #[test]
+    fn group_table_enforces_query_budget_and_releases_on_drop() {
+        use rizzdb_core::ctx::Resources;
+        let ctx = crate::ctx::QueryCtx::new(2048, 0);
+        {
+            let mut table = GroupTable::new(ctx.tracked_resources());
+            let mut inserted = 0u64;
+            let mut saw_oom = false;
+            for i in 0u64..1000 {
+                let h = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                match table.try_insert(h) {
+                    Ok(g) => {
+                        assert_eq!(u64::from(g), inserted);
+                        inserted += 1;
+                    }
+                    Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {
+                        saw_oom = true;
+                        break;
+                    }
+                    Err(e) => panic!("unexpected error: {e:?}"),
+                }
+            }
+            assert!(saw_oom, "tight 2 KiB budget must stop GroupTable growth");
+            assert!(inserted > 0 && ctx.used() > 0 && ctx.used() <= 2048);
+            // Existing entries remain intact after a refused growth/rehash.
+            for i in 0..inserted {
+                let h = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                assert_eq!(table.find(h, |g| g as u64 == i), Some(i as u32));
+            }
+        }
+        assert_eq!(ctx.used(), 0, "dropping GroupTable must release all bytes");
     }
 
     #[test]

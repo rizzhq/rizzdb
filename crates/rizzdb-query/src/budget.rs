@@ -25,7 +25,8 @@ use rizzdb_core::{Batch, Column, Error, Result};
 pub struct QueryMemoryPool {
     limit: usize,
     used: AtomicUsize,
-    manager: Option<Arc<rizzdb_core::MemoryManager>>,
+    manager: Arc<rizzdb_core::MemoryManager>,
+    weak: std::sync::Weak<Self>,
 }
 
 /// The first bytes of every statement are not charged to the pool: a point read, a checkout's
@@ -725,23 +726,63 @@ impl Drop for MemoryReservation {
     }
 }
 
+impl Resources for QueryMemoryPool {
+    fn check_cancel(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.try_add_used(bytes)
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        match self.try_add_used(bytes) {
+            Ok(()) => Ok(true),
+            Err(Error::MemoryBudgetExceeded { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.sub_used(bytes);
+    }
+
+    fn metered(&self) -> bool {
+        true
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        Some(self.remaining_bytes())
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        match self.weak.upgrade() {
+            Some(this) => SharedResources::new(this as Arc<dyn Resources + Send + Sync>),
+            None => SharedResources::default(),
+        }
+    }
+
+    fn statement_micros(&self) -> i64 {
+        0
+    }
+}
+
 impl QueryMemoryPool {
-    /// A pool of `limit` bytes.
+    /// A pool of `limit` bytes backed by an uncoordinated unlimited [`rizzdb_core::MemoryManager`].
+    /// Intended for unit tests; production engines must construct pools via
+    /// [`Self::with_manager`] or [`Self::from_manager`].
     pub fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit,
-            used: AtomicUsize::new(0),
-            manager: None,
-        })
+        Self::with_manager(limit, rizzdb_core::MemoryManager::unlimited())
     }
 
     /// A pool of `limit` bytes coordinated under the engine's unified
     /// [`rizzdb_core::MemoryManager`] (`MemoryClass::Query`).
     pub fn with_manager(limit: usize, manager: Arc<rizzdb_core::MemoryManager>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             limit,
             used: AtomicUsize::new(0),
-            manager: Some(manager),
+            manager,
+            weak: weak.clone(),
         })
     }
 
@@ -750,6 +791,14 @@ impl QueryMemoryPool {
         let limit =
             usize::try_from(manager.share(rizzdb_core::MemoryClass::Query)).unwrap_or(usize::MAX);
         Self::with_manager(limit, manager)
+    }
+
+    /// Returns a [`SharedResources`] view charging this pool and its backing
+    /// [`rizzdb_core::MemoryManager`] (`MemoryClass::Query`) directly (for wire/COPY
+    /// [`rizzdb_core::TrackedBuf`] buffers outside a SQL [`Statement`]).
+    #[must_use]
+    pub fn shared_resources(self: &Arc<Self>) -> SharedResources {
+        SharedResources::new(Arc::clone(self) as Arc<dyn Resources + Send + Sync>)
     }
 
     /// A new statement charging this pool.
@@ -766,33 +815,26 @@ impl QueryMemoryPool {
     /// Effective ceiling considering both `self.limit` and the attached `MemoryManager`'s fixed
     /// `MemoryClass::Query` share.
     fn effective_limit(&self) -> usize {
-        match &self.manager {
-            Some(mgr) => {
-                let share = mgr.share(rizzdb_core::MemoryClass::Query);
-                if share != u64::MAX {
-                    let b = usize::try_from(share).unwrap_or(usize::MAX);
-                    return self.limit.min(b);
-                }
-                self.limit
-            }
-            None => self.limit,
+        let share = self.manager.share(rizzdb_core::MemoryClass::Query);
+        if share != u64::MAX {
+            let b = usize::try_from(share).unwrap_or(usize::MAX);
+            return self.limit.min(b);
         }
+        self.limit
     }
 
     /// Remaining bytes available before hitting either `self.limit` or the attached
     /// `MemoryManager`'s `MemoryClass::Query` share / global `total_budget`.
     fn remaining_bytes(&self) -> usize {
         let pool_rem = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
-        match &self.manager {
-            Some(mgr)
-                if mgr.share(rizzdb_core::MemoryClass::Query) != u64::MAX
-                    || mgr.total_budget() != u64::MAX =>
-            {
-                let mgr_rem = usize::try_from(mgr.remaining(rizzdb_core::MemoryClass::Query))
-                    .unwrap_or(usize::MAX);
-                pool_rem.min(mgr_rem)
-            }
-            _ => pool_rem,
+        if self.manager.share(rizzdb_core::MemoryClass::Query) != u64::MAX
+            || self.manager.total_budget() != u64::MAX
+        {
+            let mgr_rem = usize::try_from(self.manager.remaining(rizzdb_core::MemoryClass::Query))
+                .unwrap_or(usize::MAX);
+            pool_rem.min(mgr_rem)
+        } else {
+            pool_rem
         }
     }
 
@@ -817,17 +859,21 @@ impl QueryMemoryPool {
                 Err(actual) => cur = actual,
             }
         }
-        if let Some(mgr) = &self.manager {
-            let b = bytes as u64;
-            if !mgr.try_claim_bounded(rizzdb_core::MemoryClass::Query, b) {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
-                let used =
-                    usize::try_from(mgr.used(rizzdb_core::MemoryClass::Query).saturating_add(b))
-                        .unwrap_or(usize::MAX);
-                let budget = usize::try_from(mgr.share(rizzdb_core::MemoryClass::Query))
-                    .unwrap_or(usize::MAX);
-                return Err(Error::MemoryBudgetExceeded { used, budget });
-            }
+        let b = bytes as u64;
+        if !self
+            .manager
+            .try_claim_bounded(rizzdb_core::MemoryClass::Query, b)
+        {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            let used = usize::try_from(
+                self.manager
+                    .used(rizzdb_core::MemoryClass::Query)
+                    .saturating_add(b),
+            )
+            .unwrap_or(usize::MAX);
+            let budget = usize::try_from(self.manager.share(rizzdb_core::MemoryClass::Query))
+                .unwrap_or(usize::MAX);
+            return Err(Error::MemoryBudgetExceeded { used, budget });
         }
         Ok(())
     }
@@ -837,9 +883,8 @@ impl QueryMemoryPool {
             return;
         }
         self.used.fetch_sub(bytes, Ordering::Relaxed);
-        if let Some(mgr) = &self.manager {
-            mgr.sub_bytes(rizzdb_core::MemoryClass::Query, bytes as u64);
-        }
+        self.manager
+            .sub_bytes(rizzdb_core::MemoryClass::Query, bytes as u64);
     }
 
     /// The bytes the running queries hold.

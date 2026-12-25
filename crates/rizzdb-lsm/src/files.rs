@@ -59,20 +59,15 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
-    /// A cache over `vfs` keeping at most `capacity` (at least 1) files open.
-    pub fn new(vfs: Arc<dyn Vfs>, capacity: usize) -> Self {
-        let blob_reader: Arc<dyn BlobReader> = Arc::new(VfsBlobReader::new(Arc::clone(&vfs)));
-        Self::with_pool(Arc::new(FilePool::new(vfs, capacity)), blob_reader)
-    }
-
-    /// A cache over `vfs` whose out-of-row [`BlobReader`] meters decode buffers through `memory`.
-    pub fn with_memory(
+    /// A cache over `vfs` keeping at most `capacity` (at least 1) files open, whose out-of-row
+    /// [`BlobReader`] meters decode buffers through `memory`.
+    pub fn new(
         vfs: Arc<dyn Vfs>,
         capacity: usize,
         memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
         let blob_reader: Arc<dyn BlobReader> =
-            Arc::new(VfsBlobReader::with_memory(Arc::clone(&vfs), memory));
+            Arc::new(VfsBlobReader::new(Arc::clone(&vfs), memory));
         Self::with_pool(Arc::new(FilePool::new(vfs, capacity)), blob_reader)
     }
 
@@ -141,7 +136,7 @@ mod tests {
     #[test]
     fn keeps_at_most_capacity_open_and_reopens_the_least_recently_used() {
         let (vfs, ids) = files(5);
-        let cache = RunFiles::new(vfs, 2);
+        let cache = RunFiles::new(vfs, 2, rizzdb_core::MemoryManager::unlimited());
         for &id in &ids {
             let f = cache.get(id, 100).unwrap();
             assert_eq!(f.read_at(0, 1).unwrap(), [u8::try_from(id.0).unwrap()]);
@@ -165,7 +160,7 @@ mod tests {
     #[test]
     fn a_reopened_file_of_another_length_is_corrupt_and_forget_closes() {
         let (vfs, ids) = files(2);
-        let cache = RunFiles::new(vfs, 1);
+        let cache = RunFiles::new(vfs, 1, rizzdb_core::MemoryManager::unlimited());
         let e = cache.get(ids[0], 99).err().unwrap();
         assert!(matches!(e, Error::StorageCorrupted { .. }), "{e:?}");
         assert_eq!(cache.stats().open, 0);

@@ -531,7 +531,7 @@ pub(crate) struct SegmentedIndexStore<F: SegmentFamily> {
     total_delta_bytes: AtomicU64,
     /// Leaf mutex synchronizing `total_delta_bytes` updates to `memory_slot`.
     bytes_mu: EngineMutex<u64>,
-    memory_slot: Option<rizzdb_core::MemorySlot>,
+    memory_slot: rizzdb_core::MemorySlot,
     /// Weak handles to live segment readers for deferred retirement (`ADR-0036`).
     open_readers: EngineMutex<BTreeMap<FileId, Weak<F::Reader>>>,
 }
@@ -540,7 +540,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     pub(crate) fn new(
         cache: Arc<dyn SegmentCache>,
         max_delta_bytes: u64,
-        memory_slot: Option<rizzdb_core::MemorySlot>,
+        memory_slot: rizzdb_core::MemorySlot,
     ) -> Self {
         let max_delta_bytes = max_delta_bytes.max(F::min_delta_bytes());
         Self {
@@ -629,9 +629,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         };
         let now = *total;
         self.total_delta_bytes.store(now, Ordering::Relaxed);
-        if let Some(slot) = &self.memory_slot {
-            slot.set(now);
-        }
+        self.memory_slot.set(now);
     }
 
     pub(crate) fn largest_delta_index(

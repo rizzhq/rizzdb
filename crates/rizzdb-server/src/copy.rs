@@ -1359,7 +1359,7 @@ impl<'a> CopyWireIter<'a> {
             stream,
             shutdown,
             frame_timeout,
-            parser: CopyRecordParser::new(spec),
+            parser: CopyRecordParser::new(spec, query_pool),
             target,
             query_pool,
             deadline,
@@ -1455,10 +1455,7 @@ impl Iterator for CopyWireIter<'_> {
             return Some(Err(e));
         }
         loop {
-            match self
-                .parser
-                .next_row(self.target, self.done_on_wire, self.query_pool)
-            {
+            match self.parser.next_row(self.target, self.done_on_wire) {
                 Ok(Some(row)) => {
                     self.parser.reconcile_memory();
                     return Some(Ok(row));
@@ -1507,7 +1504,7 @@ impl Iterator for CopyWireIter<'_> {
                         }
                         match frame.tag {
                             b'd' => {
-                                let res = self.parser.push_chunk(&frame.body, self.query_pool);
+                                let res = self.parser.push_chunk(&frame.body);
                                 drop(frame);
                                 if let Err(e) = res {
                                     self.emitted_error = true;
@@ -1598,7 +1595,7 @@ struct CopyRecordParser {
     header_pending: bool,
     quote: u8,
     escape: u8,
-    buf: Vec<u8>,
+    buf: rizzdb_core::TrackedBuf,
     pos: usize,
     /// Bytes past `pos` already scanned without finding a complete record terminator.
     scan_offset: usize,
@@ -1608,14 +1605,15 @@ struct CopyRecordParser {
     /// a quoted field; embedded unquoted quotes are rejected).
     csv_at_field_start: bool,
     saw_eof_marker: bool,
-    scratch: Vec<u8>,
+    scratch: rizzdb_core::TrackedBuf,
     line_num: usize,
-    buf_reservation: Option<MemoryReservation>,
-    scratch_reservation: Option<MemoryReservation>,
 }
 
 impl CopyRecordParser {
-    fn new(spec: &CopySpec) -> Self {
+    fn new(spec: &CopySpec, pool: Option<&Arc<QueryMemoryPool>>) -> Self {
+        let res = pool
+            .map(QueryMemoryPool::shared_resources)
+            .unwrap_or_default();
         Self {
             format: spec.format,
             delimiter: spec.delimiter,
@@ -1623,27 +1621,32 @@ impl CopyRecordParser {
             header_pending: spec.header,
             quote: spec.quote,
             escape: spec.escape,
-            buf: Vec::with_capacity(64 * 1024),
+            buf: rizzdb_core::TrackedBuf::new_query(res.clone()),
             pos: 0,
             scan_offset: 0,
             csv_in_quotes: false,
             csv_at_field_start: true,
             saw_eof_marker: false,
-            scratch: Vec::with_capacity(256),
+            scratch: rizzdb_core::TrackedBuf::new_query(res),
             line_num: 0,
-            buf_reservation: None,
-            scratch_reservation: None,
         }
     }
 
-    fn reserve_scratch(&mut self, bytes: usize, pool: Option<&Arc<QueryMemoryPool>>) -> Result<()> {
-        if let Some(pool) = pool {
-            match self.scratch_reservation.as_mut() {
-                Some(res) => res.resize(bytes)?,
-                None => self.scratch_reservation = Some(pool.reserve(bytes)?),
-            }
+    fn compact_buf(&mut self) {
+        if self.pos == 0 {
+            return;
         }
-        Ok(())
+        let unread = self.buf.len().saturating_sub(self.pos);
+        if unread == 0 {
+            self.buf.clear();
+            self.scan_offset = 0;
+            self.csv_in_quotes = false;
+            self.csv_at_field_start = true;
+        } else {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(unread);
+        }
+        self.pos = 0;
     }
 
     fn clear(&mut self) {
@@ -1655,8 +1658,6 @@ impl CopyRecordParser {
         self.scan_offset = 0;
         self.csv_in_quotes = false;
         self.csv_at_field_start = true;
-        self.buf_reservation = None;
-        self.scratch_reservation = None;
     }
 
     fn reconcile_memory(&mut self) {
@@ -1664,7 +1665,6 @@ impl CopyRecordParser {
             self.scratch.clear();
             self.scratch.shrink_to(256);
         }
-        self.scratch_reservation = None;
         let unread = self.buf.len().saturating_sub(self.pos);
         if unread == 0 {
             self.buf.clear();
@@ -1675,22 +1675,17 @@ impl CopyRecordParser {
             if self.buf.capacity() > 1024 * 1024 {
                 self.buf.shrink_to(64 * 1024);
             }
-            self.buf_reservation = None;
         } else {
             if self.pos >= 64 * 1024 {
-                self.buf.drain(..self.pos);
-                self.pos = 0;
+                self.compact_buf();
             }
             if self.buf.capacity() > 1024 * 1024 && self.buf.len() <= 64 * 1024 {
                 self.buf.shrink_to(64 * 1024);
             }
-            if let Some(res) = self.buf_reservation.as_mut() {
-                res.shrink_to(self.buf.len());
-            }
         }
     }
 
-    fn push_chunk(&mut self, chunk: &[u8], pool: Option<&Arc<QueryMemoryPool>>) -> Result<()> {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         if self.saw_eof_marker || chunk.is_empty() {
             return Ok(());
         }
@@ -1699,8 +1694,7 @@ impl CopyRecordParser {
                 || self.pos >= 64 * 1024
                 || self.buf.len().saturating_add(chunk.len()) > 64 * 1024)
         {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
+            self.compact_buf();
         }
         let new_len = self.buf.len().saturating_add(chunk.len());
         if new_len > MAX_COPY_ROW_BYTES {
@@ -1709,37 +1703,21 @@ impl CopyRecordParser {
                 budget: MAX_COPY_ROW_BYTES,
             });
         }
-        if let Some(pool) = pool {
-            match self.buf_reservation.as_mut() {
-                Some(res) => res.resize(new_len)?,
-                None => self.buf_reservation = Some(pool.reserve(new_len)?),
-            }
-        }
-        self.buf.extend_from_slice(chunk);
+        self.buf.try_extend_from_slice(chunk)?;
         Ok(())
     }
 
-    fn next_row(
-        &mut self,
-        target: &ResolvedCopyTarget,
-        eof: bool,
-        pool: Option<&Arc<QueryMemoryPool>>,
-    ) -> Result<Option<Row>> {
+    fn next_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
         if self.saw_eof_marker {
             return Ok(None);
         }
         match self.format {
-            CopyFormat::Text => self.next_text_row(target, eof, pool),
-            CopyFormat::Csv => self.next_csv_row(target, eof, pool),
+            CopyFormat::Text => self.next_text_row(target, eof),
+            CopyFormat::Csv => self.next_csv_row(target, eof),
         }
     }
 
-    fn next_text_row(
-        &mut self,
-        target: &ResolvedCopyTarget,
-        eof: bool,
-        pool: Option<&Arc<QueryMemoryPool>>,
-    ) -> Result<Option<Row>> {
+    fn next_text_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
         loop {
             let rem = &self.buf[self.pos..];
             let scan_start = self.scan_offset.min(rem.len());
@@ -1753,8 +1731,7 @@ impl CopyRecordParser {
                     if !eof || rem.is_empty() {
                         self.scan_offset = rem.len();
                         if self.pos > 0 {
-                            self.buf.drain(..self.pos);
-                            self.pos = 0;
+                            self.compact_buf();
                         }
                         return Ok(None);
                     }
@@ -1817,8 +1794,6 @@ impl CopyRecordParser {
                 let val = if raw_field == self.null_bytes.as_slice() {
                     Value::Null
                 } else if raw_field.contains(&b'\\') {
-                    let field_len = end - start;
-                    self.reserve_scratch(field_len, pool)?;
                     let raw_field = &self.buf[start..end];
                     unescape_pg_text(raw_field, &mut self.scratch)?;
                     let s = decode_copy_utf8(&self.scratch, self.line_num, "COPY")?;
@@ -1859,12 +1834,7 @@ impl CopyRecordParser {
         }
     }
 
-    fn next_csv_row(
-        &mut self,
-        target: &ResolvedCopyTarget,
-        eof: bool,
-        pool: Option<&Arc<QueryMemoryPool>>,
-    ) -> Result<Option<Row>> {
+    fn next_csv_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
         loop {
             if self.pos >= self.buf.len() {
                 if self.pos > 0 {
@@ -1967,8 +1937,7 @@ impl CopyRecordParser {
                         self.csv_in_quotes = in_quotes;
                         self.csv_at_field_start = at_field_start;
                         if self.pos > 0 {
-                            self.buf.drain(..self.pos);
-                            self.pos = 0;
+                            self.compact_buf();
                         }
                         return Ok(None);
                     }
@@ -1990,8 +1959,8 @@ impl CopyRecordParser {
                     (end, self.buf.len())
                 }
             };
-
             self.pos = next_pos;
+
             // Ignore PostgreSQL legacy `\.` sentinel line in CSV if unquoted.
             if &self.buf[rec_start..end] == b"\\." {
                 self.saw_eof_marker = true;
@@ -2020,15 +1989,15 @@ impl CopyRecordParser {
                 let dt = target.def.columns[slot.index()].data_type;
                 let (was_quoted, field_slice_opt) = if cur < end && self.buf[cur] == self.quote {
                     cur += 1;
-                    self.reserve_scratch(end - cur, pool)?;
                     self.scratch.clear();
+                    self.scratch.try_reserve_exact(end - cur)?;
                     let mut closed = false;
                     while cur < end {
                         let b = self.buf[cur];
                         if b == self.escape {
                             if self.escape == self.quote {
                                 if cur + 1 < end && self.buf[cur + 1] == self.quote {
-                                    self.scratch.push(self.quote);
+                                    self.scratch.try_push(self.quote)?;
                                     cur += 2;
                                 } else {
                                     cur += 1;
@@ -2036,7 +2005,7 @@ impl CopyRecordParser {
                                     break;
                                 }
                             } else if cur + 1 < end {
-                                self.scratch.push(self.buf[cur + 1]);
+                                self.scratch.try_push(self.buf[cur + 1])?;
                                 cur += 2;
                             } else {
                                 return Err(Error::InvalidValue {
@@ -2051,7 +2020,7 @@ impl CopyRecordParser {
                             closed = true;
                             break;
                         } else {
-                            self.scratch.push(b);
+                            self.scratch.try_push(b)?;
                             cur += 1;
                         }
                     }
@@ -2147,14 +2116,14 @@ fn decode_copy_utf8<'a>(bytes: &'a [u8], line_num: usize, label: &str) -> Result
     })
 }
 
-fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+fn unescape_pg_text(raw: &[u8], out: &mut rizzdb_core::TrackedBuf) -> Result<()> {
     out.clear();
-    out.reserve(raw.len());
+    out.try_reserve_exact(raw.len())?;
     let mut i = 0;
     while i < raw.len() {
         let b = raw[i];
         if b != b'\\' {
-            out.push(b);
+            out.try_push(b)?;
             i += 1;
             continue;
         }
@@ -2166,31 +2135,31 @@ fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         }
         match raw[i] {
             b'b' => {
-                out.push(0x08);
+                out.try_push(0x08)?;
                 i += 1;
             }
             b'f' => {
-                out.push(0x0C);
+                out.try_push(0x0C)?;
                 i += 1;
             }
             b'n' => {
-                out.push(b'\n');
+                out.try_push(b'\n')?;
                 i += 1;
             }
             b'r' => {
-                out.push(b'\r');
+                out.try_push(b'\r')?;
                 i += 1;
             }
             b't' => {
-                out.push(b'\t');
+                out.try_push(b'\t')?;
                 i += 1;
             }
             b'v' => {
-                out.push(0x0B);
+                out.try_push(0x0B)?;
                 i += 1;
             }
             b'\\' => {
-                out.push(b'\\');
+                out.try_push(b'\\')?;
                 i += 1;
             }
             b'x' => {
@@ -2207,9 +2176,9 @@ fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
                     }
                 }
                 if digits == 0 {
-                    out.push(b'x');
+                    out.try_push(b'x')?;
                 } else {
-                    out.push(val);
+                    out.try_push(val)?;
                 }
             }
             c @ b'0'..=b'7' => {
@@ -2226,10 +2195,10 @@ fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
                         message: format!("invalid octal escape \\{val:o} in COPY text"),
                     });
                 }
-                out.push(val as u8);
+                out.try_push(val as u8)?;
             }
             other => {
-                out.push(other);
+                out.try_push(other)?;
                 i += 1;
             }
         }
@@ -2264,5 +2233,60 @@ fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> 
             },
             other_err => other_err,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_copy_spec() -> CopySpec {
+        parse_copy_command("COPY t FROM STDIN").unwrap()
+    }
+
+    #[test]
+    fn copy_record_parser_tracks_live_capacity_and_releases_on_shrink_and_drop() {
+        let mgr = rizzdb_core::MemoryManager::new(16 << 20);
+        let pool = QueryMemoryPool::with_manager(2 << 20, Arc::clone(&mgr));
+        {
+            let mut parser = CopyRecordParser::new(&test_copy_spec(), Some(&pool));
+            assert_eq!(pool.used(), 0);
+            assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
+
+            // Push a >1 MiB chunk so `buf` exceeds the 1 MiB shrink threshold.
+            let big = vec![b'a'; 1_200_000];
+            parser.push_chunk(&big).unwrap();
+            let cap = parser.buf.capacity();
+            assert!(cap >= 1_200_000);
+            assert_eq!(pool.used(), cap);
+            assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), cap as u64);
+
+            // Reject a chunk that exceeds the remaining 2 MiB query pool cleanly without aborting.
+            let huge = vec![b'b'; 1_500_000];
+            let err = parser.push_chunk(&huge).unwrap_err();
+            assert!(matches!(err, Error::MemoryBudgetExceeded { .. }), "{err:?}");
+
+            // Simulate consuming all bytes and reconciling: capacity shrinks to <= 64 KiB and
+            // pool/manager usage tracks exact retained capacity (no untracked slack).
+            parser.pos = parser.buf.len();
+            parser.reconcile_memory();
+            assert!(parser.buf.capacity() <= 64 * 1024);
+            assert_eq!(
+                pool.used(),
+                parser.buf.capacity() + parser.scratch.capacity()
+            );
+
+            // Explicit `clear()` shrinks both `buf` and `scratch` to 0 bytes.
+            parser.clear();
+            assert_eq!(pool.used(), 0);
+            assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
+
+            // Also verify `unescape_pg_text` charges `scratch` against the pool and rejects OOM.
+            let escaped = vec![b'x'; 2_200_000];
+            let err = unescape_pg_text(&escaped, &mut parser.scratch).unwrap_err();
+            assert!(matches!(err, Error::MemoryBudgetExceeded { .. }), "{err:?}");
+        }
+        assert_eq!(pool.used(), 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
     }
 }

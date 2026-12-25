@@ -219,6 +219,116 @@ impl BoundedByteSink {
     }
 }
 
+/// Byte buffer backed by [`rizzdb_core::AccountingBuf`] so every allocation, growth, and drop is
+/// automatically accounted to a [`rizzdb_core::MemoryManager`] class while enforcing a hard upper
+/// bound (`MAX_DECOMPRESSED_BYTES` by default) before growing (`ADR-0113`).
+#[derive(Debug)]
+pub struct BoundedAccountingByteSink {
+    buf: rizzdb_core::AccountingBuf,
+    limit: usize,
+    context: &'static str,
+}
+
+impl BoundedAccountingByteSink {
+    /// Creates an accounting byte sink bounded by `MAX_DECOMPRESSED_BYTES`.
+    #[must_use]
+    pub fn with_capacity_hint(
+        memory: std::sync::Arc<rizzdb_core::MemoryManager>,
+        class: rizzdb_core::MemoryClass,
+        capacity_hint: usize,
+        context: &'static str,
+    ) -> Self {
+        Self::with_capacity_and_limit(
+            memory,
+            class,
+            capacity_hint,
+            MAX_DECOMPRESSED_BYTES,
+            context,
+        )
+    }
+
+    /// Creates an accounting byte sink with an explicit `limit` and clamped `capacity_hint`.
+    #[must_use]
+    pub fn with_capacity_and_limit(
+        memory: std::sync::Arc<rizzdb_core::MemoryManager>,
+        class: rizzdb_core::MemoryClass,
+        capacity_hint: usize,
+        limit: usize,
+        context: &'static str,
+    ) -> Self {
+        Self {
+            buf: rizzdb_core::AccountingBuf::with_capacity(capacity_hint.min(limit), memory, class),
+            limit,
+            context,
+        }
+    }
+
+    /// Bytes currently written.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Whether no bytes have been written.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Current live heap capacity accounted to the backing `MemoryManager`.
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exceeded_err(&self) -> String {
+        format!("{} exceeds {} bytes", self.context, self.limit)
+    }
+
+    /// Checks whether `additional` more bytes fit within the limit without mutating the buffer.
+    #[inline]
+    pub fn check_add(&self, additional: usize) -> Result<(), String> {
+        if self.buf.len().saturating_add(additional) > self.limit {
+            return Err(self.exceeded_err());
+        }
+        Ok(())
+    }
+
+    /// Appends one byte after checking the limit.
+    #[inline]
+    pub fn push(&mut self, byte: u8) -> Result<(), String> {
+        self.check_add(1)?;
+        self.buf.push(byte);
+        Ok(())
+    }
+
+    /// Appends `slice` after checking the limit.
+    #[inline]
+    pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), String> {
+        self.check_add(slice.len())?;
+        self.buf.extend_from_slice(slice);
+        Ok(())
+    }
+
+    /// Borrows the written bytes.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    /// Consumes the sink and returns the underlying [`rizzdb_core::AccountingBuf`].
+    #[must_use]
+    pub fn into_accounting_buf(self) -> rizzdb_core::AccountingBuf {
+        self.buf
+    }
+}
+
 /// Typed [`Column`] writer paired with a [`BoundedDecodeSink`] so every decoded value pushed into
 /// the output column is checked against the byte ceiling before emission.
 pub struct BoundedColumnSink<'a> {
@@ -355,5 +465,38 @@ mod tests {
         sink.push_shared_value(&shared);
         sink.finish();
         assert_eq!(col.len(), 3);
+    }
+
+    #[test]
+    fn accounting_byte_sink_tracks_capacity_and_releases_on_drop() {
+        let mem = rizzdb_core::MemoryManager::new(1 << 20);
+        assert_eq!(mem.used(rizzdb_core::MemoryClass::Query), 0);
+        {
+            let mut sink = BoundedAccountingByteSink::with_capacity_and_limit(
+                std::sync::Arc::clone(&mem),
+                rizzdb_core::MemoryClass::Query,
+                10_000_000,
+                64,
+                "expanded block",
+            );
+            assert!(sink.capacity() <= 64);
+            assert_eq!(
+                mem.used(rizzdb_core::MemoryClass::Query),
+                sink.capacity() as u64
+            );
+            sink.extend_from_slice(&[7u8; 40]).unwrap();
+            assert!(sink.extend_from_slice(&[8u8; 25]).is_err());
+            assert_eq!(sink.len(), 40);
+            let buf = sink.into_accounting_buf();
+            assert_eq!(
+                mem.used(rizzdb_core::MemoryClass::Query),
+                buf.capacity() as u64
+            );
+        }
+        assert_eq!(
+            mem.used(rizzdb_core::MemoryClass::Query),
+            0,
+            "dropping AccountingBuf must release all tracked bytes"
+        );
     }
 }

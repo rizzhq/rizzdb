@@ -931,7 +931,10 @@ fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
     let entries: Vec<Entry> = (0..n).map(|i| (i, 5, Some(sel_row(i)))).collect();
     let run = write_with(&vfs, sel.clone(), &entries, o);
     drop(entries);
-    let cache = Arc::new(rizzdb_lsm::BlockCache::new(128 << 20));
+    let cache = Arc::new(rizzdb_lsm::BlockCache::new(
+        128 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = open_with(&vfs, &run, sel.clone())
         .unwrap()
         .with_cache(cache.clone());
@@ -986,7 +989,10 @@ fn chunk_and_fetch_errors(
         Arc::new(
             open_with(vfs, &run, s.clone())
                 .unwrap()
-                .with_cache(Arc::new(rizzdb_lsm::BlockCache::new(1 << 20))),
+                .with_cache(Arc::new(rizzdb_lsm::BlockCache::new(
+                    1 << 20,
+                    rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+                ))),
         )
     };
     let h = open();
@@ -1461,7 +1467,10 @@ fn chunks_counts_each_miss_once_and_coalesces_adjacent_subsets() {
         ..RunOptions::default()
     };
     let run = write_with(&vfs, specs.clone(), &entries, o);
-    let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
+    let cache = Arc::new(rizzdb_lsm::BlockCache::new(
+        4 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
     assert_eq!(h.groups().unwrap().len(), 1);
     assert!(
@@ -1543,7 +1552,10 @@ fn chunks_coalesces_adjacent_large_chunks_past_gap_limit() {
         ..RunOptions::default()
     };
     let run = write_with(&vfs, specs.clone(), &entries, o);
-    let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
+    let cache = Arc::new(rizzdb_lsm::BlockCache::new(
+        4 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
     assert_eq!(h.groups().unwrap().len(), 1);
     let len0 = h.groups().unwrap()[0].chunk_range(ChunkId::Slot(0)).len();
@@ -1816,7 +1828,11 @@ fn group_directory_is_evictable_and_checks_crc_on_reload() {
         "expected multi-group run, got {expected_groups}"
     );
 
-    let cache = Arc::new(rizzdb_lsm::BlockCache::with_shards(1 << 20, 1));
+    let cache = Arc::new(rizzdb_lsm::BlockCache::with_shards(
+        1 << 20,
+        1,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = pinned.with_cache(cache.clone());
     assert!(
         h.metadata_bytes() < pinned_bytes / 2,

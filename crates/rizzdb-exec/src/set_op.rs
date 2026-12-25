@@ -178,10 +178,6 @@ impl Iterator for UnionDistinctIter<'_> {
                         let types: Vec<DataType> =
                             batch.columns().iter().map(Column::data_type).collect();
                         let width = types.len();
-                        let mut buffered = Vec::with_capacity(batch.len() - start_r);
-                        for r in start_r..batch.len() {
-                            buffered.push(batch.columns().iter().map(|c| c.get(r)).collect());
-                        }
                         let emitted_batch = if keep.is_empty() {
                             None
                         } else {
@@ -202,7 +198,7 @@ impl Iterator for UnionDistinctIter<'_> {
                             width,
                             types,
                             seen,
-                            buffered,
+                            Some((&batch, start_r)),
                             &mut *input,
                             self.rc,
                             self.storage,

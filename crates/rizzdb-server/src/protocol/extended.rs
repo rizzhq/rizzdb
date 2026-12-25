@@ -422,9 +422,9 @@ fn describe_statement_with_params(
 
 pub(super) fn handle_bind(
     state: &mut SessionState,
-    body: &[u8],
-    frame_mem: Option<rizzdb_query::MemoryReservation>,
+    body_buf: rizzdb_core::TrackedBuf,
 ) -> Result<()> {
+    let body = body_buf.as_slice();
     let mut off = 0;
     let portal_name = read_cstr(body, &mut off)?;
     let stmt_name = read_cstr(body, &mut off)?;
@@ -652,10 +652,10 @@ pub(super) fn handle_bind(
             budget: MAX_PORTAL_PARAMS_BYTES_PER_CONN,
         });
     }
-    // Drop any previous portal with the same name and release the incoming wire-frame reservation
+    // Drop any previous portal with the same name and free the incoming wire-frame `TrackedBuf`
     // before reserving for the replacement so Bind never double-charges the pool (`ADR-0111`).
     state.portals.remove(&portal_name);
-    drop(frame_mem);
+    drop(body_buf);
     let param_mem = match &state.query_pool {
         Some(pool) if params_bytes > 0 => Some(pool.reserve(params_bytes)?),
         _ => None,

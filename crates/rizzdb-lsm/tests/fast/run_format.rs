@@ -728,7 +728,10 @@ fn out_of_order_push_panics() {
 #[test]
 fn reads_use_the_block_cache_and_drops_evict() {
     let (entries, data, run) = fixture();
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let vfs = with_content(&data);
     let h = Arc::new(
         RunHandle::open(&vfs, &run, IDX, TABLE)
@@ -762,7 +765,10 @@ fn reads_use_the_block_cache_and_drops_evict() {
 #[test]
 fn isolated_cursor_and_uncached_get_sorted_bypass_block_cache_insert() {
     let (entries, data, run) = fixture();
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let vfs = with_content(&data);
     let h = Arc::new(
         RunHandle::open(&vfs, &run, IDX, TABLE)
@@ -884,7 +890,11 @@ fn a_scan_fills_the_cache_only_with_runs_small_against_it() {
     let vfs = with_content(&data);
     // A scan of this run and of `others` more bytes of the same table.
     let scan = |capacity: u64, others: u64| {
-        let cache = Arc::new(BlockCache::with_shards(capacity, 1));
+        let cache = Arc::new(BlockCache::with_shards(
+            capacity,
+            1,
+            rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+        ));
         let h = RunHandle::open(&vfs, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache.clone());
@@ -1231,7 +1241,11 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
     // 1. Attaching a BlockCache drops pinned index & filter so `metadata_bytes()` stays O(1).
     let pinned_h = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap();
     let pinned_bytes = pinned_h.metadata_bytes();
-    let cache = Arc::new(BlockCache::with_shards(1 << 20, 1));
+    let cache = Arc::new(BlockCache::with_shards(
+        1 << 20,
+        1,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let cached_h = pinned_h.with_cache(cache.clone());
     let cached_bytes = cached_h.metadata_bytes();
     assert!(
@@ -1267,7 +1281,11 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
     // 3. Tight cache evicts metadata across many open runs while keeping memory bounded and
     //    reloading evicted metadata cleanly on demand.
     let tight_vfs = SimVfs::new(42);
-    let tight_cache = Arc::new(BlockCache::with_shards(4 * 1024, 1));
+    let tight_cache = Arc::new(BlockCache::with_shards(
+        4 * 1024,
+        1,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let mut handles = Vec::new();
     for r_idx in 0..8u64 {
         let r_entries: Vec<_> = (0..250u64)
@@ -1342,7 +1360,11 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
         let mut init_f = vfs_c.create(&name).unwrap();
         init_f.append(&raw).unwrap();
         init_f.sync().unwrap();
-        let cache_c = Arc::new(BlockCache::with_shards(1 << 20, 1));
+        let cache_c = Arc::new(BlockCache::with_shards(
+            1 << 20,
+            1,
+            rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+        ));
         let h_c = RunHandle::open(&vfs_c, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache_c.clone());

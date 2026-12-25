@@ -392,8 +392,8 @@ pub struct BlockCache {
     scan_chunks: bool,
     /// O(1) live charged bytes across all shards.
     used_bytes: AtomicU64,
-    /// Optional unified memory manager slot (`MemoryClass::Cache`).
-    memory_slot: Option<rizzdb_core::MemorySlot>,
+    /// Unified memory manager slot (`MemoryClass::Cache`).
+    memory_slot: rizzdb_core::MemorySlot,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -407,10 +407,11 @@ impl std::fmt::Debug for BlockCache {
 }
 
 impl BlockCache {
-    /// A cache of `capacity` charged bytes, split evenly across [`SHARDS`] shards. A block whose
-    /// charge exceeds a shard's capacity is not cached (the reader keeps its own copy).
-    pub fn new(capacity: u64) -> Self {
-        Self::with_shards(capacity, SHARDS)
+    /// A cache of `capacity` charged bytes, split evenly across [`SHARDS`] shards, reporting live
+    /// charged bytes to `memory_slot` (`MemoryClass::Cache`). A block whose charge exceeds a
+    /// shard's capacity is not cached (the reader keeps its own copy).
+    pub fn new(capacity: u64, memory_slot: rizzdb_core::MemorySlot) -> Self {
+        Self::with_shards(capacity, SHARDS, memory_slot)
     }
 
     /// A cache with `shards` shards (tests use one, for a deterministic LRU order).
@@ -418,7 +419,7 @@ impl BlockCache {
     /// # Panics
     ///
     /// Panics if `shards` is 0.
-    pub fn with_shards(capacity: u64, shards: usize) -> Self {
+    pub fn with_shards(capacity: u64, shards: usize, memory_slot: rizzdb_core::MemorySlot) -> Self {
         assert!(shards > 0, "a cache has a shard");
         let shard_capacity = capacity / shards as u64;
         Self {
@@ -442,16 +443,8 @@ impl BlockCache {
             forbidden: None,
             scan_chunks: true,
             used_bytes: AtomicU64::new(0),
-            memory_slot: None,
+            memory_slot,
         }
-    }
-
-    /// Attaches a unified [`rizzdb_core::MemorySlot`] (`MemoryClass::Cache`) updated in O(1) as
-    /// blocks are inserted, reconciled, or evicted.
-    #[must_use]
-    pub fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
-        self.memory_slot = Some(slot);
-        self
     }
 
     /// O(1) live charged bytes currently held across all shards.
@@ -470,9 +463,8 @@ impl BlockCache {
         } else {
             self.used_bytes.fetch_sub(before - after, Ordering::Relaxed);
         }
-        if let Some(slot) = &self.memory_slot {
-            slot.set(self.used_bytes.load(Ordering::Relaxed));
-        }
+        self.memory_slot
+            .set(self.used_bytes.load(Ordering::Relaxed));
     }
 
     /// Sets the check run (debug builds) at every lookup and insert: `forbidden()` must be
@@ -955,13 +947,17 @@ mod tests {
         Arc::new(Block::decode(&b, Tree::Rows).unwrap())
     }
 
+    fn test_slot() -> rizzdb_core::MemorySlot {
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache)
+    }
+
     /// A lazy block's charge grows with each first decode (not with a repeated or a projected
     /// one), and the cache charges the growth at the next `get`.
     #[test]
     fn growth_is_charged_at_the_next_get() {
         let b = row_block(8);
         let base = charge(&b);
-        let cache = BlockCache::with_shards(1 << 20, 1);
+        let cache = BlockCache::with_shards(1 << 20, 1, test_slot());
         cache.insert(FileId(1), 0, b.clone());
         assert_eq!(cache.stats().bytes, base);
         b.value_columns(3, &[0]).unwrap();
@@ -985,7 +981,7 @@ mod tests {
     /// shard's bytes stay the sum of its blocks' recorded charges.
     #[test]
     fn eviction_accounts_for_grown_blocks() {
-        let cache = BlockCache::with_shards(1 << 20, 1);
+        let cache = BlockCache::with_shards(1 << 20, 1, test_slot());
         let (a, b) = (row_block(8), row_block(8));
         cache.insert(FileId(1), 0, a.clone());
         cache.insert(FileId(1), 1, b.clone());
@@ -1009,7 +1005,7 @@ mod tests {
     #[test]
     fn a_block_grown_over_capacity_evicts_others() {
         let base = charge(&row_block(8));
-        let cache = BlockCache::with_shards(3 * base + base / 2, 1);
+        let cache = BlockCache::with_shards(3 * base + base / 2, 1, test_slot());
         let blocks: Vec<_> = (0..3).map(|_| row_block(8)).collect();
         for (off, b) in blocks.iter().enumerate() {
             cache.insert(FileId(1), off as u64, b.clone());
@@ -1032,7 +1028,7 @@ mod tests {
         assert!(cache.get(FileId(1), 2).is_some());
         assert!(s.evictions >= 1);
         // Grown past the whole capacity: a get returns it and evicts it.
-        let small = BlockCache::with_shards(base + base / 4, 1);
+        let small = BlockCache::with_shards(base + base / 4, 1, test_slot());
         let big = row_block(8);
         small.insert(FileId(2), 0, big.clone());
         for i in 0..8 {
@@ -1053,7 +1049,7 @@ mod tests {
         // zero-copy in `raw`, their `u32` offsets, and the `Arc<Block>`.
         let slots = 4 * ((4 + 13 + 8 + 1) + std::mem::size_of::<u32>()) + 8;
         assert_eq!(c, (16 + std::mem::size_of::<Block>() + slots) as u64);
-        let cache = BlockCache::with_shards(3 * c, 1);
+        let cache = BlockCache::with_shards(3 * c, 1, test_slot());
         let f = FileId(1);
         for off in [10, 20, 30] {
             cache.insert(f, off, block(4));
@@ -1084,7 +1080,7 @@ mod tests {
     /// removes exactly that file's blocks.
     #[test]
     fn readers_keep_evicted_blocks_and_files_evict_alone() {
-        let cache = BlockCache::new(1 << 20);
+        let cache = BlockCache::new(1 << 20, test_slot());
         for off in 0..50 {
             cache.insert(FileId(1), off, block(3));
             cache.insert(FileId(2), off, block(3));
@@ -1098,7 +1094,7 @@ mod tests {
         assert!(cache.get(FileId(2), 7).is_some());
         assert_eq!((held.len(), &held.key(2)[..5]), (3, &b"k0002"[..]));
         // Capacity: 16 shards of 1 KiB; every shard stays within its share.
-        let small = BlockCache::new(16 * 1024);
+        let small = BlockCache::new(16 * 1024, test_slot());
         for off in 0..1_000 {
             small.insert(FileId(3), off, block(3));
         }
@@ -1111,7 +1107,7 @@ mod tests {
     fn set_effective_capacity_evicts_immediately_and_clamps_to_configured() {
         let b = block(4);
         let c = charge(&b);
-        let cache = BlockCache::with_shards(4 * c, 1);
+        let cache = BlockCache::with_shards(4 * c, 1, test_slot());
         let f = FileId(7);
         for off in [1, 2, 3, 4] {
             cache.insert(f, off, block(4));
@@ -1143,7 +1139,7 @@ mod tests {
 
     #[test]
     fn custom_entries_lru_charge_and_eviction() {
-        let cache = BlockCache::with_shards(256, 1);
+        let cache = BlockCache::with_shards(256, 1, test_slot());
         let f = FileId(77);
         assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
 
@@ -1171,7 +1167,7 @@ mod tests {
         let slot = mgr.slot(rizzdb_core::MemoryClass::Cache);
         let b = block(4);
         let b_charge = charge(&b);
-        let cache = BlockCache::with_shards(2 * b_charge, 1).with_memory_slot(slot);
+        let cache = BlockCache::with_shards(2 * b_charge, 1, slot);
         let f1 = FileId(10);
         let f2 = FileId(11);
 
@@ -1241,7 +1237,9 @@ mod loom_tests {
                 let b0 = super::tests::block(4);
                 let b1 = super::tests::block(4);
                 let c = charge(&b0);
-                let cache = loom::sync::Arc::new(BlockCache::with_shards(2 * c, 1));
+                let slot =
+                    rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache);
+                let cache = loom::sync::Arc::new(BlockCache::with_shards(2 * c, 1, slot));
 
                 let c1 = loom::sync::Arc::clone(&cache);
                 let reader_inserter = loom::thread::spawn(move || {

@@ -1,23 +1,145 @@
 //! The query context (ADR-0080): one per statement execution, passed to every stage,
 //! operator and storage call.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use rizzdb_core::ctx::{Resources, SharedResources};
 use rizzdb_core::{Error, Result};
 
-/// A statement's memory account, cancel state and statement time.
-pub struct QueryCtx {
+/// Shared query-execution budget backing [`QueryCtx`] and every [`rizzdb_core::TrackedVec`]
+/// created from [`Resources::tracked_resources`].
+struct QueryCtxBudget {
     limit: usize,
     used: AtomicUsize,
-    max_scan_batch: AtomicUsize,
     cancelled: AtomicBool,
+    statement: SharedResources,
+    weak: Weak<Self>,
+}
+
+impl QueryCtxBudget {
+    fn new(limit: usize, statement: SharedResources) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
+            limit,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+            statement,
+            weak: weak.clone(),
+        })
+    }
+
+    fn try_add_local(&self, bytes: usize) -> std::result::Result<(), usize> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(usize::MAX)?;
+            if next > self.limit {
+                return Err(next);
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Resources for QueryCtxBudget {
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(Error::QueryCancelled {
+                reason: "canceling statement due to user request".into(),
+            });
+        }
+        self.statement.check_cancel()
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return self.check_cancel();
+        }
+        if let Err(used) = self.try_add_local(bytes) {
+            return Err(Error::MemoryBudgetExceeded {
+                used,
+                budget: self.limit,
+            });
+        }
+        if let Err(e) = self.statement.get().reserve(bytes) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            self.check_cancel()?;
+        }
+        if self.try_add_local(bytes).is_err() {
+            return Ok(false);
+        }
+        match self.statement.get().try_reserve(bytes) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(e) => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.statement.get().release(bytes);
+    }
+
+    fn metered(&self) -> bool {
+        self.limit != usize::MAX || self.statement.get().metered()
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        let own = (self.limit != usize::MAX)
+            .then(|| self.limit.saturating_sub(self.used.load(Ordering::Relaxed)));
+        match (own, self.statement.get().remaining_bytes()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.statement.clone()
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        match self.weak.upgrade() {
+            Some(this) => SharedResources::new(this as Arc<dyn Resources + Send + Sync>),
+            None => self.statement.clone(),
+        }
+    }
+
+    fn statement_micros(&self) -> i64 {
+        self.statement.get().statement_micros()
+    }
+}
+
+/// A statement's memory account, cancel state and statement time.
+pub struct QueryCtx {
+    budget: Arc<QueryCtxBudget>,
+    max_scan_batch: AtomicUsize,
     micros: OnceLock<i64>,
     /// Reads the statement time when there is no statement to ask.
     clock: Option<fn() -> i64>,
-    /// The statement this execution belongs to: its cancellation, memory account and time.
-    statement: SharedResources,
     /// The values of the functions that read the system catalog, as the snapshot sees it.
     catalog_funcs: Option<std::sync::Arc<CatalogFuncs>>,
 }
@@ -32,13 +154,10 @@ impl QueryCtx {
     #[must_use]
     pub fn new(limit: usize, micros: i64) -> Self {
         Self {
-            limit,
-            used: AtomicUsize::new(0),
+            budget: QueryCtxBudget::new(limit, SharedResources::default()),
             max_scan_batch: AtomicUsize::new(0),
-            cancelled: AtomicBool::new(false),
             micros: OnceLock::from(micros),
             clock: None,
-            statement: SharedResources::default(),
             catalog_funcs: None,
         }
     }
@@ -47,9 +166,11 @@ impl QueryCtx {
     #[must_use]
     pub fn over(statement: SharedResources) -> Self {
         Self {
+            budget: QueryCtxBudget::new(usize::MAX, statement),
+            max_scan_batch: AtomicUsize::new(0),
             micros: OnceLock::new(),
-            statement,
-            ..Self::new(usize::MAX, 0)
+            clock: None,
+            catalog_funcs: None,
         }
     }
 
@@ -76,82 +197,39 @@ impl QueryCtx {
 
     /// Cancels the statement: the next check fails.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.budget.cancelled.store(true, Ordering::Relaxed);
     }
 
     /// Bytes currently reserved.
     #[must_use]
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.budget.used.load(Ordering::Relaxed)
     }
 }
 
 impl Resources for QueryCtx {
     fn check_cancel(&self) -> Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Error::QueryCancelled {
-                reason: "canceling statement due to user request".into(),
-            });
-        }
-        self.statement.check_cancel()
+        self.budget.check_cancel()
     }
 
     fn reserve(&self, bytes: usize) -> Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return self.check_cancel();
-        }
-        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if used > self.limit {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(Error::MemoryBudgetExceeded {
-                used,
-                budget: self.limit,
-            });
-        }
-        if let Err(e) = self.statement.get().reserve(bytes) {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(e);
-        }
-        Ok(())
+        self.budget.reserve(bytes)
     }
 
     fn try_reserve(&self, bytes: usize) -> Result<bool> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            self.check_cancel()?;
-        }
-        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if used > self.limit {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
-            return Ok(false);
-        }
-        match self.statement.get().try_reserve(bytes) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
-                Ok(false)
-            }
-            Err(e) => {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
-                Err(e)
-            }
-        }
+        self.budget.try_reserve(bytes)
     }
 
     fn release(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
-        self.statement.get().release(bytes);
+        self.budget.release(bytes);
     }
 
     fn metered(&self) -> bool {
-        self.limit != usize::MAX || self.statement.get().metered()
+        self.budget.metered()
     }
 
     fn remaining_bytes(&self) -> Option<usize> {
-        let own = (self.limit != usize::MAX).then(|| self.limit.saturating_sub(self.used()));
-        match (own, self.statement.get().remaining_bytes()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.budget.remaining_bytes()
     }
 
     fn observe_scan_batch(&self, bytes: usize) {
@@ -163,13 +241,17 @@ impl Resources for QueryCtx {
     }
 
     fn statement(&self) -> SharedResources {
-        self.statement.clone()
+        self.budget.statement()
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        SharedResources::new(Arc::clone(&self.budget) as Arc<dyn Resources + Send + Sync>)
     }
 
     fn statement_micros(&self) -> i64 {
         *self.micros.get_or_init(|| match self.clock {
-            Some(clock) if !self.statement.is_some() => clock(),
-            _ => self.statement.get().statement_micros(),
+            Some(clock) if !self.budget.statement.is_some() => clock(),
+            _ => self.budget.statement.get().statement_micros(),
         })
     }
 }
