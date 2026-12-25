@@ -7,7 +7,7 @@
     },
     "exec-core": {
       "big_files": 7,
-      "det_struct": 3.9
+      "det_struct": 3.8
     },
     "exec-subq": {
       "big_files": 0,

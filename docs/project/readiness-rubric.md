@@ -149,23 +149,24 @@ Starting from `10.0`, subtract bounded penalties:
 ## 5. Current Subsystem Scorecard (Measured Baseline)
 
 Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all core production files
-(`208,984` prod LOC; **0 oracle gaps** workspace-wide; all core subsystems at `Readiness >= 7.5`):
+(`209,823` prod LOC; **0 oracle gaps** in file-path checks), with BARS scores calibrated by
+independent blind review ([`docs/records/reviews/`](../records/reviews/README.md)):
 
 | Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` | Action |
 | --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `sync` Sync & Concurrency | 868 | 6 (0) | 19 (0) | 2 (0) | 8.0% / 6.6% | 0 | **8.4** | **9.0** | **9.0** | **Steady** |
-| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **7.5** | **7.8** | **Steady** |
-| `log` Log, WAL, Manifest & VFS | 15,887 | 22 (2) | 63 (18) | 19 (27) | 13.3% / 2.0% | 0 | **7.3** | **8.5** | **8.2** | **Steady** |
-| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **8.0** | **7.8** | **Steady** |
-| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **7.5** | **7.3** | **Steady** |
-| `storage` LSM & Columnar Storage | 36,570 | 65 (5) | 76 (43) | 24 (69) | 19.1% / 1.8% | 0 | **6.6** | **8.0** | **7.8** | **Steady** |
-| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **7.5** | **7.2** | **Steady** |
-| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **8.0** | **7.6** | **Steady** |
-| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **7.5** | **7.1** | **Prep on touch** — split `ddl.rs` (4.0k LOC); dedup `commit.rs`↔`ddl.rs` |
-| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **7.5** | **6.6** | **Prep on touch** — unify `.seg` reader/footer/delta framing (1,900 shingles) |
-| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **7.5** | **7.3** | **Prep on touch** — split `copy.rs` (2.1k LOC); trim cog p95 (49) |
-| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 30,450 | 28 (7) | 120 (57) | 52 (96) | 19.9% / 1.7% | 0 | **3.9** | **7.5** | **7.2** | **Prep on touch** — split `join.rs` / `funcs.rs` (`eval_scalar`); trim cog p95 (52) |
-| `sql` SQL Frontend, Parser & Binder | 14,547 | 13 (2) | 113 (29) | 38 (42) | 19.1% / 3.0% | 0 | **3.9** | **7.5** | **6.8** | **Prep on touch** — split `parser.rs` (5.1k LOC) & `ir.rs` |
+| `sync` Sync & Concurrency | 868 | 6 (0) | 19 (0) | 2 (0) | 8.0% / 6.6% | 0 | **8.4** | **7.5** | **7.9** | **Steady** |
+| `log` Log, WAL, Manifest & VFS | 15,887 | 22 (2) | 63 (18) | 19 (27) | 13.3% / 2.0% | 0 | **7.3** | **7.0** | **7.1** | **Steady** |
+| `storage` LSM & Columnar Storage | 36,798 | 66 (5) | 76 (43) | 24 (70) | 19.0% / 1.8% | 0 | **6.6** | **7.0** | **6.8** | **Prep on touch** — split `fetch.rs`; dedup slab LRU & `MaintenanceRecovery`; type `colscan/group.rs` |
+| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **6.5** | **7.3** | **Harden** — chunk `insert_rows_with_durability`; fix `SET LOCAL statement_timeout` & `VERIFY` `42501` |
+| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **6.5** | **6.8** | **Harden** — quote `pg_catalog.rs` deparsers, fix `public.` / `* 1000` OID stride, add cancel checks |
+| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **6.5** | **6.6** | **Harden** — add dedicated `core` parser fuzz target & `MemoryManager` Loom model |
+| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **6.5** | **6.4** | **Harden** — meter/cancel staged `CREATE UNIQUE INDEX` (`ddl.rs`); bound concurrent `txn/spill.rs` FDs |
+| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **6.0** | **7.4** | **Harden** — meter parallel FTS build (`fts.rs`) & `verify/cross.rs` blob reads via `MemoryManager` |
+| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **4.0** | **7.4** | **Harden** — fix P0 `LAG` `VecDeque::with_capacity(off+1)` ([IS-eeb7](../records/issues/eeb7-fix-unbounded-vecdeque-with-capacity-off-1-oom.md)), meter `MonotonicDeque`, widen spill oracle |
+| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **6.5** | **5.9** | **Rewrite** — split `copy.rs`, meter `COPY TO STDOUT` + `write_msg`, fuzz `COPY` & X.509 DER |
+| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 31,032 | 28 (7) | 120 (60) | 54 (101) | 20.4% / 1.7% | 0 | **3.8** | **6.5** | **5.9** | **Rewrite** — gate unspillable `PreAggJoin` on soft reserve/fallback; split `select.rs`/`access.rs`/`join.rs` |
+| `sql` SQL Frontend, Parser & Binder | 14,576 | 13 (2) | 113 (29) | 38 (42) | 19.0% / 3.0% | 0 | **3.9** | **5.5** | **5.9** | **Rewrite** — cap view-DAG expansions & add binder cancel (`ir.rs`); split `parser.rs` & `ir.rs` |
+| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **5.5** | **5.6** | **Rewrite** — unify `.seg` framing & `Candidates` codec (fix FTS `rb.max()` bug); wire `TrackedRoaring` + `Resources` |
 
 ### Top Measured DRY & Cognitive-Complexity Hotspots
 
@@ -179,8 +180,8 @@ shingles) and deeply nested control-flow hotspots (SonarSource Cognitive Complex
    - `crates/rizzdb-txn/src/bitmap_segments.rs` ↔ `crates/rizzdb-txn/src/fts.rs` — **353 shared shingles** in segment registration/cleanup wiring.
    - `crates/rizzdb-txn/src/ordered.rs` ↔ `crates/rizzdb-txn/src/txn/read.rs` — **346 shared shingles** in ordered-index probing & snapshot checks.
    - `crates/rizzdb-lsm/src/cache.rs` ↔ `crates/rizzdb-store/src/lsm/row_cache.rs` — **270 shared shingles** in sharded cache eviction & `MemorySlot` bookkeeping.
-2. **Cognitive complexity & monoliths (`Prep on touch` targets):**
-   - `crates/rizzdb-exec/src/funcs.rs` (`eval_scalar`), `crates/rizzdb-exec/src/join.rs`, `crates/rizzdb-exec/src/select.rs` (`exec-core`).
-   - `crates/rizzdb-sql/src/parser.rs` (5,074 LOC) and `crates/rizzdb-sql/src/ir.rs` (`sql`).
+2. **Cognitive complexity & monoliths:**
+   - `crates/rizzdb-exec/src/funcs.rs` (`eval_scalar`), `crates/rizzdb-exec/src/join.rs`, `crates/rizzdb-exec/src/select.rs` (3,773 LOC, `exec-core`).
+   - `crates/rizzdb-sql/src/parser.rs` (5,103 LOC) and `crates/rizzdb-sql/src/ir.rs` (`sql`).
    - `crates/rizzdb-txn/src/txn/ddl.rs` (4,017 LOC) and `crates/rizzdb-txn/src/recovery.rs` (`txn-core`).
    - `crates/rizzdb-server/src/copy.rs` (2,111 LOC, `wire-copy`), `crates/rizzdb-txn/src/fts.rs` (1,509 LOC, `seg-orch`).
