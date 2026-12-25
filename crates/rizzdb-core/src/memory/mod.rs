@@ -27,7 +27,8 @@ use std::sync::{Arc, OnceLock};
 
 pub mod alloc;
 pub use alloc::{
-    AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, TrackedBuf, TrackedVec,
+    AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, QueryAllocPauseGuard,
+    QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedBuf, TrackedVec,
 };
 
 use crate::{Error, Result};
@@ -292,7 +293,8 @@ impl MemoryShares {
     }
 }
 
-/// Point-in-time snapshot of [`MemoryManager`] shares, usage, and peaks across all classes.
+/// Point-in-time snapshot of [`MemoryManager`] shares, usage, peaks, and optional allocator drift
+/// across all classes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
     /// Configured total memory budget in bytes (`u64::MAX` when unlimited).
@@ -307,6 +309,15 @@ pub struct MemorySnapshot {
     pub peak_total: u64,
     /// Number of cache-reclaim passes triggered.
     pub reclaims: u64,
+    /// Live process-wide allocated bytes reported by the installed [`ProcessAllocatedHook`]
+    /// (e.g., `rizzdb-server`'s `CountingAlloc<System>`), or `None` when no hook is installed.
+    pub process_allocated_bytes: Option<u64>,
+    /// Live untracked bytes (`process_allocated_bytes.saturating_sub(total_used)`), or `0` when
+    /// no [`ProcessAllocatedHook`] is installed.
+    pub untracked_bytes: u64,
+    /// Configured soft admission-control ceiling on live process-wide allocated bytes (`0` when
+    /// disabled).
+    pub soft_process_limit_bytes: u64,
 }
 
 impl MemorySnapshot {
@@ -355,6 +366,11 @@ impl MemorySnapshot {
 /// Callback invoked outside `CommitSection` to reconcile evictable caches against their share.
 pub type ReclaimHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback returning live process-wide allocated bytes (for example `CountingAlloc::live()` in
+/// `rizzdb-server`), used for drift telemetry (`rizzdb_memory_untracked_bytes`) and optional soft
+/// admission control (`ADR-0113`).
+pub type ProcessAllocatedHook = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Engine-wide lock-free memory manager enforcing fixed shares across caches, write buffers,
 /// index deltas, query pools, resident metadata, transaction spill buffers, and
 /// maintenance/recovery buffers (`ADR-0088`).
@@ -368,6 +384,11 @@ pub struct MemoryManager {
     active_consumers: [AtomicUsize; MemoryClass::COUNT],
     reclaims: AtomicU64,
     reclaim_hook: OnceLock<ReclaimHook>,
+    process_allocated_hook: OnceLock<ProcessAllocatedHook>,
+    soft_process_limit: AtomicU64,
+    /// Transient extra headroom requested during a soft-limit reclaim pass so
+    /// [`Self::cache_target`] shrinks evictable caches enough to admit the pending reservation.
+    soft_reclaim_pressure: AtomicU64,
     reclaiming: AtomicBool,
     fail_allocations: AtomicBool,
 }
@@ -380,11 +401,15 @@ impl std::fmt::Debug for MemoryManager {
     }
 }
 
-struct ReclaimReset<'a>(&'a AtomicBool);
+struct ReclaimReset<'a> {
+    reclaiming: &'a AtomicBool,
+    pressure: &'a AtomicU64,
+}
 
 impl Drop for ReclaimReset<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.pressure.store(0, Ordering::Release);
+        self.reclaiming.store(false, Ordering::Release);
     }
 }
 
@@ -413,6 +438,9 @@ impl MemoryManager {
             active_consumers: std::array::from_fn(|_| AtomicUsize::new(0)),
             reclaims: AtomicU64::new(0),
             reclaim_hook: OnceLock::new(),
+            process_allocated_hook: OnceLock::new(),
+            soft_process_limit: AtomicU64::new(0),
+            soft_reclaim_pressure: AtomicU64::new(0),
             reclaiming: AtomicBool::new(false),
             fail_allocations: AtomicBool::new(false),
         })
@@ -446,16 +474,22 @@ impl MemoryManager {
         self.shares.for_class(class)
     }
 
-    /// Remaining headroom in `class`'s fixed share (`0` if at or above cap).
+    /// Remaining headroom in `class`'s fixed share (`0` if at or above cap, or capped by the
+    /// global `total_budget` and optional [`Self::soft_process_limit`]).
     #[inline]
     #[must_use]
     pub fn remaining(&self, class: MemoryClass) -> u64 {
-        let class_rem = self.share(class).saturating_sub(self.used(class));
-        if self.total_budget == u64::MAX {
-            class_rem
-        } else {
-            class_rem.min(self.total_budget.saturating_sub(self.total_used()))
+        let mut rem = self.share(class).saturating_sub(self.used(class));
+        if self.total_budget != u64::MAX {
+            rem = rem.min(self.total_budget.saturating_sub(self.total_used()));
         }
+        let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
+        if soft_limit > 0
+            && let Some(actual) = self.process_allocated_bytes()
+        {
+            rem = rem.min(soft_limit.saturating_sub(actual));
+        }
+        rem
     }
 
     /// Whether `class` currently exceeds its fixed share cap.
@@ -465,10 +499,62 @@ impl MemoryManager {
         self.used(class) > self.share(class)
     }
 
-    /// Registers the cache-reclamation hook invoked when the cache exceeds its own fixed share.
-    /// Subsequent calls are ignored.
+    /// Registers the cache-reclamation hook invoked when the cache exceeds its own fixed share
+    /// or when the optional soft process limit is reached. Subsequent calls are ignored.
     pub fn set_reclaim_hook(&self, hook: ReclaimHook) {
         let _ = self.reclaim_hook.set(hook);
+    }
+
+    /// Registers an optional callback reporting live process-wide allocated bytes (for example
+    /// `CountingAlloc::live()` in `rizzdb-server`, `ADR-0113`). Subsequent calls are ignored.
+    pub fn set_process_allocated_hook(&self, hook: ProcessAllocatedHook) {
+        let _ = self.process_allocated_hook.set(hook);
+    }
+
+    /// Sets the optional soft admission-control ceiling on live process-wide allocated bytes
+    /// (`0` disables the ceiling). When enabled alongside a [`ProcessAllocatedHook`], bounded
+    /// reservations trigger cache reclaim and then reject cleanly with
+    /// [`Error::MemoryBudgetExceeded`] before live allocated memory crosses `limit_bytes`
+    /// (`ADR-0113`).
+    pub fn set_soft_process_limit(&self, limit_bytes: u64) {
+        self.soft_process_limit
+            .store(limit_bytes, Ordering::Release);
+    }
+
+    /// Configured soft admission-control ceiling in bytes (`0` when disabled).
+    #[inline]
+    #[must_use]
+    pub fn soft_process_limit(&self) -> u64 {
+        self.soft_process_limit.load(Ordering::Acquire)
+    }
+
+    /// Current live process-wide allocated bytes from the installed [`ProcessAllocatedHook`],
+    /// or `None` when no hook is installed.
+    #[inline]
+    #[must_use]
+    pub fn process_allocated_bytes(&self) -> Option<u64> {
+        self.process_allocated_hook.get().map(|hook| hook())
+    }
+
+    /// Live untracked bytes (`process_allocated_bytes - total_used`, saturating at `0`), or `0`
+    /// when no [`ProcessAllocatedHook`] is installed.
+    #[inline]
+    #[must_use]
+    pub fn untracked_bytes(&self) -> u64 {
+        self.process_allocated_bytes()
+            .map_or(0, |actual| actual.saturating_sub(self.total_used()))
+    }
+
+    #[inline]
+    fn soft_limit_exceeded(&self, delta: u64) -> bool {
+        let limit = self.soft_process_limit.load(Ordering::Acquire);
+        if limit == 0 || delta == 0 {
+            return false;
+        }
+        let Some(actual) = self.process_allocated_bytes() else {
+            return false;
+        };
+        actual.saturating_add(delta) > limit
     }
 
     /// Live accounted bytes in `class` (clamped to `>= 0` on read).
@@ -506,16 +592,24 @@ impl MemoryManager {
             .saturating_add(self.used(MemoryClass::MaintenanceRecovery))
     }
 
-    /// Point-in-time snapshot of all class shares, live usage, and peaks.
+    /// Point-in-time snapshot of all class shares, live usage, peaks, and optional allocator drift.
     #[must_use]
     pub fn snapshot(&self) -> MemorySnapshot {
+        let used = std::array::from_fn(|i| clamp_non_neg(self.used[i].load(Ordering::Relaxed)));
+        let total_used = used.iter().copied().fold(0u64, u64::saturating_add);
+        let process_allocated_bytes = self.process_allocated_bytes();
+        let untracked_bytes =
+            process_allocated_bytes.map_or(0, |actual| actual.saturating_sub(total_used));
         MemorySnapshot {
             total_budget: self.total_budget,
             shares: self.shares.as_array(),
-            used: std::array::from_fn(|i| clamp_non_neg(self.used[i].load(Ordering::Relaxed))),
+            used,
             peak: std::array::from_fn(|i| self.peak[i].load(Ordering::Relaxed)),
             peak_total: self.peak_total.load(Ordering::Relaxed),
             reclaims: self.reclaims.load(Ordering::Relaxed),
+            process_allocated_bytes,
+            untracked_bytes,
+            soft_process_limit_bytes: self.soft_process_limit(),
         }
     }
 
@@ -523,12 +617,28 @@ impl MemoryManager {
     ///
     /// Under fixed shares (`ADR-0088`), evictable caches keep their fixed share
     /// (`max_cache_cap.min(self.shares.cache)`) and are never shrunk by other components' usage.
+    /// When an optional [`Self::soft_process_limit`] is active and live process-wide allocated
+    /// bytes (plus any pending soft-limit reclaim pressure) exceed it, the cache target shrinks by
+    /// the excess so `reclaim()` genuinely evicts cached blocks/rows (`ADR-0113`).
     #[must_use]
     pub fn cache_target(&self, max_cache_cap: u64, _write_buffer_share: u64) -> u64 {
         if max_cache_cap == 0 {
             return 0;
         }
-        max_cache_cap.min(self.shares.cache)
+        let mut target = max_cache_cap.min(self.shares.cache);
+        let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
+        if soft_limit > 0
+            && let Some(actual) = self.process_allocated_bytes()
+        {
+            let pressure = self.soft_reclaim_pressure.load(Ordering::Acquire);
+            let projected = actual.saturating_add(pressure);
+            if projected > soft_limit {
+                let excess = projected - soft_limit;
+                let cur_cache = self.used(MemoryClass::Cache);
+                target = target.min(cur_cache.saturating_sub(excess));
+            }
+        }
+        target
     }
 
     /// Effective LSM write-buffer threshold.
@@ -568,6 +678,17 @@ impl MemoryManager {
     /// Invokes the registered cache-reclaim hook if present and not already running on another
     /// frame or thread. Safe to call from any thread; re-entrant calls are no-ops.
     pub fn reclaim(&self) {
+        self.reclaim_with_pressure(0);
+    }
+
+    /// Invokes the registered cache-reclaim hook while advertising `needed_bytes` of soft-limit
+    /// headroom pressure so [`Self::cache_target`] shrinks evictable caches enough to admit the
+    /// pending allocation (`ADR-0113`).
+    pub fn reclaim_for_soft_limit(&self, needed_bytes: u64) {
+        self.reclaim_with_pressure(needed_bytes);
+    }
+
+    fn reclaim_with_pressure(&self, needed_bytes: u64) {
         let Some(hook) = self.reclaim_hook.get() else {
             return;
         };
@@ -578,7 +699,12 @@ impl MemoryManager {
         {
             return;
         }
-        let _reset = ReclaimReset(&self.reclaiming);
+        self.soft_reclaim_pressure
+            .store(needed_bytes, Ordering::Release);
+        let _reset = ReclaimReset {
+            reclaiming: &self.reclaiming,
+            pressure: &self.soft_reclaim_pressure,
+        };
         self.reclaims.fetch_add(1, Ordering::Relaxed);
         hook();
     }
@@ -672,10 +798,22 @@ impl MemoryManager {
     }
 
     /// Builds a [`Error::MemoryBudgetExceeded`] diagnostic for a rejected `requested` byte
-    /// reservation in `class`, reporting whichever cap (class share or global `total_budget`) was
-    /// hit.
+    /// reservation in `class`, reporting whichever cap (soft process ceiling, class share, or
+    /// global `total_budget`) was hit.
     #[must_use]
     pub fn budget_exceeded_error(&self, class: MemoryClass, requested: u64) -> Error {
+        let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
+        if soft_limit > 0
+            && let Some(actual) = self.process_allocated_bytes()
+        {
+            let projected = actual.saturating_add(requested);
+            if projected > soft_limit {
+                return Error::MemoryBudgetExceeded {
+                    used: usize::try_from(projected).unwrap_or(usize::MAX),
+                    budget: usize::try_from(soft_limit).unwrap_or(usize::MAX),
+                };
+            }
+        }
         let class_used = self.used(class).saturating_add(requested);
         let class_cap = self.share(class);
         if class_cap != u64::MAX && class_used > class_cap {
@@ -727,16 +865,20 @@ impl MemoryManager {
         self.fail_allocations.load(Ordering::Acquire)
     }
 
-    /// Attempts to reserve `bytes` in `class` within both `class`'s fixed share
-    /// (`used(class) + bytes <= share(class)`) and the global cap
-    /// (`total_used + bytes <= total_budget`). Returns `None` without charging if either cap
-    /// would be exceeded.
+    /// Attempts to reserve `bytes` in `class` within `class`'s fixed share
+    /// (`used(class) + bytes <= share(class)`), the global cap
+    /// (`total_used + bytes <= total_budget`), and any configured [`Self::soft_process_limit`].
+    /// Returns `None` without charging if any cap would be exceeded.
     #[must_use]
     pub fn try_reserve(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> Option<MemoryGuard> {
         if bytes > 0 && self.fail_allocations.load(Ordering::Acquire) {
             return None;
         }
-        if bytes == 0 || (self.share(class) == u64::MAX && self.total_budget == u64::MAX) {
+        if bytes == 0
+            || (self.share(class) == u64::MAX
+                && self.total_budget == u64::MAX
+                && self.soft_process_limit.load(Ordering::Acquire) == 0)
+        {
             return Some(self.reserve_mandatory(class, bytes));
         }
         if self.try_claim_bounded(class, bytes) {
@@ -746,8 +888,13 @@ impl MemoryManager {
                 bytes,
             });
         }
-        if class == MemoryClass::Cache {
-            self.reclaim();
+        let soft_exceeded = self.soft_limit_exceeded(bytes);
+        if soft_exceeded || class == MemoryClass::Cache {
+            if soft_exceeded {
+                self.reclaim_for_soft_limit(bytes);
+            } else {
+                self.reclaim();
+            }
             if self.try_claim_bounded(class, bytes) {
                 return Some(MemoryGuard {
                     manager: Arc::clone(self),
@@ -759,13 +906,14 @@ impl MemoryManager {
         None
     }
 
-    /// Reserves `bytes` in `class` against `class`'s fixed share and `total_budget`, failing with
-    /// [`Error::MemoryBudgetExceeded`] if either cap would be exceeded.
+    /// Reserves `bytes` in `class` against `class`'s fixed share, `total_budget`, and any
+    /// configured [`Self::soft_process_limit`], failing with [`Error::MemoryBudgetExceeded`] if
+    /// any cap would be exceeded.
     ///
     /// # Errors
     ///
-    /// `MemoryBudgetExceeded` when `used(class) + bytes > share(class)` or
-    /// `total_used + bytes > total_budget`.
+    /// `MemoryBudgetExceeded` when `used(class) + bytes > share(class)`,
+    /// `total_used + bytes > total_budget`, or `process_allocated_bytes + bytes > soft_process_limit`.
     pub fn reserve_hard(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> Result<MemoryGuard> {
         if let Some(guard) = self.try_reserve(class, bytes) {
             return Ok(guard);
@@ -773,13 +921,21 @@ impl MemoryManager {
         Err(self.budget_exceeded_error(class, bytes))
     }
 
-    /// Atomically claims `bytes` in `class` iff `used(class) + bytes <= share(class)` AND
-    /// `total_used + bytes <= total_budget`.
+    /// Atomically and lock-freely claims `bytes` in `class` iff
+    /// `used(class) + bytes <= share(class)`, `total_used + bytes <= total_budget`, and (when
+    /// configured) `process_allocated_bytes + bytes <= soft_process_limit`.
+    ///
+    /// Never acquires locks or invokes reclaim hooks so it is safe inside `Allocator::allocate`
+    /// (`ADR-0113`); higher-level fallible boundaries (`try_reserve`, `MemoryGuard::try_grow`,
+    /// `QueryMemoryPool`) invoke [`Self::reclaim_for_soft_limit`] outside allocator boundaries.
     pub fn try_claim_bounded(&self, class: MemoryClass, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
         }
         if self.fail_allocations.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.soft_limit_exceeded(bytes) {
             return false;
         }
         let Ok(delta) = i64::try_from(bytes) else {
@@ -963,8 +1119,13 @@ impl MemoryGuard {
             self.bytes = next;
             return true;
         }
-        if self.class == MemoryClass::Cache {
-            self.manager.reclaim();
+        let soft_exceeded = self.manager.soft_limit_exceeded(delta);
+        if soft_exceeded || self.class == MemoryClass::Cache {
+            if soft_exceeded {
+                self.manager.reclaim_for_soft_limit(delta);
+            } else {
+                self.manager.reclaim();
+            }
             if self.manager.try_claim_bounded(self.class, delta) {
                 self.bytes = next;
                 return true;
@@ -1415,6 +1576,74 @@ mod tests {
         assert_eq!(unl.query, 4 << 20);
         assert_eq!(unl.cache, u64::MAX);
     }
+
+    #[test]
+    fn process_allocated_hook_reports_untracked_bytes_and_enforces_soft_limit() {
+        let mgr = MemoryManager::new(16 << 20);
+        assert_eq!(mgr.process_allocated_bytes(), None);
+        assert_eq!(mgr.untracked_bytes(), 0);
+        assert_eq!(mgr.soft_process_limit(), 0);
+
+        let simulated_live = Arc::new(AtomicU64::new(500));
+        let hook_live = Arc::clone(&simulated_live);
+        mgr.set_process_allocated_hook(Arc::new(move || hook_live.load(Ordering::Acquire)));
+
+        // 200 tracked vs 500 live -> 300 untracked.
+        let _tracked = mgr.reserve_mandatory(MemoryClass::Cache, 200);
+        assert_eq!(mgr.process_allocated_bytes(), Some(500));
+        assert_eq!(mgr.untracked_bytes(), 300);
+        let snap = mgr.snapshot();
+        assert_eq!(snap.process_allocated_bytes, Some(500));
+        assert_eq!(snap.untracked_bytes, 300);
+        assert_eq!(snap.soft_process_limit_bytes, 0);
+
+        // Configure a 600-byte soft ceiling with a reclaim hook that verifies `cache_target()`
+        // shrinks during soft-limit reclaim and drops 250 bytes of live heap.
+        mgr.set_soft_process_limit(600);
+        assert_eq!(mgr.remaining(MemoryClass::Query), 100);
+        let cache_target_before = mgr.cache_target(1024, 0);
+        assert_eq!(cache_target_before, 1024);
+        let seen_shrunk_target = Arc::new(AtomicU64::new(u64::MAX));
+        let seen_shrunk_hook = Arc::clone(&seen_shrunk_target);
+        let mgr_hook = Arc::clone(&mgr);
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        let reclaim_calls_hook = Arc::clone(&reclaim_calls);
+        let reclaim_live = Arc::clone(&simulated_live);
+        mgr.set_reclaim_hook(Arc::new(move || {
+            reclaim_calls_hook.fetch_add(1, Ordering::Relaxed);
+            seen_shrunk_hook.store(mgr_hook.cache_target(1024, 0), Ordering::Release);
+            // Evict 250 B on first reclaim pass.
+            let cur = reclaim_live.load(Ordering::Acquire);
+            if cur >= 450 {
+                reclaim_live.store(cur - 250, Ordering::Release);
+            }
+        }));
+
+        // Requesting 200 B exceeds 600 B (500 + 200 > 600), triggers reclaim (500 -> 250), and
+        // succeeds on retry (250 + 200 <= 600).
+        let g1 = mgr
+            .reserve_hard(MemoryClass::Query, 200)
+            .expect("reclaim clears soft limit");
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            seen_shrunk_target.load(Ordering::Acquire) < cache_target_before,
+            "expected soft-limit reclaim to shrink cache_target during hook"
+        );
+        assert_eq!(mgr.cache_target(1024, 0), cache_target_before);
+        simulated_live.store(450, Ordering::Release);
+
+        // Reclaim hook will drop 450 -> 200, still too small for a 500 B request (200 + 500 > 600).
+        let err = mgr.reserve_hard(MemoryClass::Query, 500).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MemoryBudgetExceeded {
+                used: 700,
+                budget: 600
+            }
+        ));
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 2);
+        drop(g1);
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -1549,6 +1778,37 @@ mod loom_tests {
             drop(g1);
             drop(g2);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_concurrent_classes_global_budget_and_slot_zero_drift() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(160)
+                .with_query(120)
+                .with_txn_spill(120)
+                .with_cache(120);
+            let mgr = MemoryManager::with_shares(160, shares);
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || {
+                let g = m1.try_reserve(MemoryClass::Query, 100);
+                drop(g);
+            });
+            let t2 = loom::thread::spawn(move || {
+                let mut g = MemoryGuard::empty(Arc::clone(&m2), MemoryClass::TxnSpill);
+                let _ = g.try_grow(100);
+                let slot = m2.slot(MemoryClass::Cache);
+                slot.set(40);
+                drop(slot);
+                drop(g);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(mgr.used(MemoryClass::Query), 0);
+            assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+            assert_eq!(mgr.used(MemoryClass::Cache), 0);
             assert_eq!(mgr.total_used(), 0);
         });
     }

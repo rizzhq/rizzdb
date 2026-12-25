@@ -47,12 +47,12 @@ server-suite = { max-threads = 4 }
 # spurious timeouts under virtualized `/tmp` `fsync` latency on 2–4 vCPU hosts while keeping
 # the 1 s / 5 s budget strict for all in-memory and `SimVfs` fast tests.
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb::suite) | binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-txn::chunked_memory_bound) | binary_id(rizzdb-bench::fast) | (binary_id(rizzdb-txn::fast) & test(/^real_fs_durability::/))"
+filter = "binary_id(rizzdb::suite) | binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-txn::chunked_memory_bound) | binary_id(rizzdb-bench::fast) | binary_id(rizzdb-bench::resource) | (binary_id(rizzdb-txn::fast) & test(/^real_fs_durability::/))"
 threads-required = 2
 slow-timeout = { period = "2s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb-server::suite)"
+filter = "binary_id(rizzdb-server::suite) | binary_id(rizzdb-server::alloc_telemetry)"
 threads-required = 2
 test-group = "server-suite"
 slow-timeout = { period = "2s", terminate-after = 5 }

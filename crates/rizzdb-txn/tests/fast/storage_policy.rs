@@ -1087,11 +1087,18 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     );
     drop(tx);
 
-    // On a standard-budget engine (32 MiB Query share), the same > 16 MiB blob reads back intact.
+    // On a 512 MiB engine (64 MiB Query share, fitting the 2x `Arc<str>` decode overlap for a
+    // > 16 MiB Text blob), the same value reads back intact.
     let bulk_vfs = SimVfs::new(4305);
     let bulk_engine = Engine::create(
         shared(&bulk_vfs),
-        config(RowStorage::Column, LsmConfig::standard()),
+        config(
+            RowStorage::Column,
+            LsmConfig {
+                memory_budget: 512 << 20,
+                ..LsmConfig::standard()
+            },
+        ),
     )
     .unwrap();
     let (bulk_tbl_std, _) = bulk_engine.create_table(table("bulk_cap_std")).unwrap();

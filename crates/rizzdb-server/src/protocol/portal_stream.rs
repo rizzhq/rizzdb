@@ -208,6 +208,7 @@ impl StreamingPortal {
         let ch_bg = Arc::clone(&channel);
         let cancel_bg = Arc::clone(&portal_cancel);
         let pool_bg = query_pool.clone();
+        let alloc_scope = rizzdb_core::QueryAllocScope::current();
 
         let builder = std::thread::Builder::new().name("rizzdb-portal".to_owned());
         #[cfg(debug_assertions)]
@@ -215,6 +216,7 @@ impl StreamingPortal {
 
         let join = match builder.spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _alloc_guard = alloc_scope.map(rizzdb_core::QueryAllocScope::enter);
                 let stmt = Arc::new(
                     rizzdb_query::Statement::new()
                         .metered(pool_bg.as_ref())

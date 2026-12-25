@@ -370,11 +370,11 @@ impl Database {
                     message: "query() expects a SELECT statement".to_owned(),
                 });
             };
-            return Ok(QueryRows::from_result_set(rs));
+            return QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref());
         }
         let ro = self.engine.begin_read_only();
         let rs = stmt.run(&ro, || prepared.query(&ro, &[]))?;
-        Ok(QueryRows::from_result_set(rs))
+        QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
     }
 
     /// Executes a read-only SQL `SELECT` query and returns both rows and [`SqlQueryStats`]
@@ -387,7 +387,10 @@ impl Database {
             .run(&ro, || rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
         let after = rizzdb_txn::thread_ordered_entries_asked();
         stats.ordered_entries_asked = after.wrapping_sub(before);
-        Ok((QueryRows::from_result_set(rs), stats))
+        Ok((
+            QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())?,
+            stats,
+        ))
     }
 
     /// Executes a disjunctive [`FacetQuery`] (OR within each selected column, AND across
@@ -415,7 +418,10 @@ impl Database {
         let rows = self.statement().run(&ro, || {
             rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit)
         })?;
-        Ok((rows.total, QueryRows::from_result_set(rows.rows)))
+        Ok((
+            rows.total,
+            QueryRows::try_from_result_set_metered(rows.rows, self.query_pool.as_ref())?,
+        ))
     }
 
     /// Like [`Self::facet_rows`], starting strictly after the sort-key tuple `after` (keyset
@@ -435,7 +441,10 @@ impl Database {
         let rows = self.statement().run(&ro, || {
             rizzdb_query::facet_rows_after(&ro, query, columns, order_by, after, limit)
         })?;
-        Ok((rows.total, QueryRows::from_result_set(rows.rows)))
+        Ok((
+            rows.total,
+            QueryRows::try_from_result_set_metered(rows.rows, self.query_pool.as_ref())?,
+        ))
     }
 
     /// Prepares a SQL statement with optional positional parameters (`$1`, `$2`, ...) for
@@ -920,7 +929,7 @@ impl Database {
         let rs = self
             .statement()
             .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
-        Ok(QueryRows::from_result_set(rs))
+        QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
     }
 
     /// Executes a read-only SQL `SELECT` at snapshot timestamp `ts` and returns both rows and
@@ -937,7 +946,10 @@ impl Database {
             .run(&ro, || rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
         let after = rizzdb_txn::thread_ordered_entries_asked();
         stats.ordered_entries_asked = after.wrapping_sub(before);
-        Ok((QueryRows::from_result_set(rs), stats))
+        Ok((
+            QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())?,
+            stats,
+        ))
     }
 
     /// Executes a disjunctive [`FacetQuery`] at snapshot timestamp `ts`.
@@ -1042,13 +1054,13 @@ impl PreparedStatement {
                     message: "PreparedSql::query accepts SELECT statements only".to_owned(),
                 });
             };
-            return Ok(QueryRows::from_result_set(rs));
+            return QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref());
         }
         let ro = engine.session().begin_read_only()?;
         let rs = self
             .statement()
             .run(&ro, || self.inner.query(&ro, params))?;
-        Ok(QueryRows::from_result_set(rs))
+        QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
     }
 }
 
@@ -1236,7 +1248,7 @@ impl Connection {
         let rs = self
             .statement()
             .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
-        Ok(QueryRows::from_result_set(rs))
+        QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
     }
 
     /// The highest commit timestamp visible to new snapshots.
@@ -1561,7 +1573,9 @@ impl Connection {
         let _ = self.engine()?;
         let res = self.run_prepared_sql(&prepared, &[])?;
         match res {
-            SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            SqlResult::Query(rs) => {
+                QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
+            }
             SqlResult::Explain(plan) => Ok(QueryRows {
                 columns: vec![("QUERY PLAN".to_owned(), DataType::Text)],
                 rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
@@ -1586,7 +1600,9 @@ impl Connection {
             });
         }
         match self.execute_prepared(stmt, params)? {
-            SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            SqlResult::Query(rs) => {
+                QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())
+            }
             SqlResult::Explain(plan) => Ok(QueryRows {
                 columns: vec![("QUERY PLAN".to_owned(), DataType::Text)],
                 rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
@@ -1626,6 +1642,28 @@ impl QueryRows {
             columns: rs.columns().to_vec(),
             rows: rs.to_rows(),
         }
+    }
+
+    /// Builds [`QueryRows`] from a columnar [`ResultSet`] while metering the peak overlap of the
+    /// columnar result and the materialized `Vec<Vec<Value>>` table against `pool` (`ADR-0113`).
+    fn try_from_result_set_metered(
+        rs: ResultSet,
+        pool: Option<&Arc<QueryMemoryPool>>,
+    ) -> Result<Self> {
+        let _guard = if let Some(pool) = pool {
+            let mat_bytes = rs.row_count().saturating_mul(
+                std::mem::size_of::<Vec<Value>>().saturating_add(
+                    rs.columns()
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                ),
+            );
+            let peak_bytes = rizzdb_query::estimate_result_set_bytes(&rs).saturating_add(mat_bytes);
+            Some(pool.reserve(peak_bytes)?)
+        } else {
+            None
+        };
+        Ok(Self::from_result_set(rs))
     }
 
     /// Output column names and types.

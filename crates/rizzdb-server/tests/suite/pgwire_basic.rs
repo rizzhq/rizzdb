@@ -1056,9 +1056,9 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
         .unwrap();
     // 1,200 rows × ~1.5 KiB text = ~1.8 MiB total (> 3.5× the 512 KiB query memory limit).
     let payload = "p".repeat(1_500);
-    for chunk_start in (1..=1_200_i64).step_by(400) {
+    for chunk_start in (1..=1_200_i64).step_by(100) {
         let mut sql = String::from("INSERT INTO big VALUES ");
-        for i in chunk_start..(chunk_start + 400).min(1_201) {
+        for i in chunk_start..(chunk_start + 100).min(1_201) {
             if i > chunk_start {
                 sql.push(',');
             }
@@ -1163,9 +1163,9 @@ fn pgwire_mixed_direction_top_n_and_spilled_sort_under_tight_budget() {
     db.execute("CREATE INDEX idx_catalog_price ON catalog USING ORDERED (price, id)")
         .unwrap();
     let payload = "q".repeat(1_200);
-    for chunk_start in (1..=1_500_i64).step_by(500) {
+    for chunk_start in (1..=1_500_i64).step_by(100) {
         let mut sql = String::from("INSERT INTO catalog VALUES ");
-        for i in chunk_start..(chunk_start + 500).min(1_501) {
+        for i in chunk_start..(chunk_start + 100).min(1_501) {
             if i > chunk_start {
                 sql.push(',');
             }

@@ -7,6 +7,7 @@
 //!   [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>]
 //!   [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
 //!   [--statement-timeout-secs <n>] [--max-connections <n>]
+//!   [--memory-budget-mb <n>] [--soft-memory-limit-mb <n> | --soft-memory-limit-bytes <n>]
 //!   [--write-set-spill-bytes <n>]`
 //! - Verify: `rizzdb-server verify --data <dir> [--storage row|column] [--json]`
 //!
@@ -16,11 +17,18 @@
 use std::env;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use rizzdb::{Database, DatabaseConfig, ScrubConfig, StorageKind, VerifyOptions, VerifyReport};
 use rizzdb_server::{AuthConfig, AuthMethod, Server, ServerConfig, TlsConfig};
+
+/// Abort-free process-wide allocator wrapper observing live heap bytes and per-query
+/// `QueryAllocScope` telemetry (`ADR-0113`). Never arms a hard abort cap.
+#[global_allocator]
+static SERVER_ALLOC: rizzdb_core::CountingAlloc<std::alloc::System> =
+    rizzdb_core::CountingAlloc::new();
 
 fn parse_u64_flag(flag: &str, val: Option<String>) -> u64 {
     match val.as_deref().and_then(|s| s.parse::<u64>().ok()) {
@@ -333,6 +341,14 @@ fn main() {
                 let n = parse_u64_flag("--memory-budget-mb", args.next());
                 memory_budget = Some(n.saturating_mul(1024 * 1024));
             }
+            "--soft-memory-limit-mb" => {
+                let n = parse_u64_flag("--soft-memory-limit-mb", args.next());
+                server_cfg.soft_memory_limit_bytes = Some(n.saturating_mul(1024 * 1024));
+            }
+            "--soft-memory-limit-bytes" => {
+                let n = parse_u64_flag("--soft-memory-limit-bytes", args.next());
+                server_cfg.soft_memory_limit_bytes = Some(n);
+            }
             "--query-memory-limit-mb" => {
                 let n = parse_u64_flag("--query-memory-limit-mb", args.next());
                 let bytes = usize::try_from(n)
@@ -375,6 +391,7 @@ fn main() {
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
                      [--max-pre-auth-connections <n>] [--memory-budget-mb <n>] \
+                     [--soft-memory-limit-mb <n> | --soft-memory-limit-bytes <n>] \
                      [--query-memory-limit-mb <n>] [--write-set-spill-bytes <n>] \
                      [--shutdown-drain-secs <n>]\n  \
                      rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
@@ -461,6 +478,7 @@ fn main() {
     if memory_budget.is_some() && !explicit_query_limit {
         server_cfg.query_memory_limit = None;
     }
+    server_cfg.process_allocated_bytes = Some(Arc::new(|| SERVER_ALLOC.live() as u64));
     let cfg = DatabaseConfig {
         storage,
         memory_budget,

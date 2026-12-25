@@ -1,7 +1,7 @@
 ---
 id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
-status: proposed
+status: accepted
 created: 2026-12-24
 issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh]
 ---

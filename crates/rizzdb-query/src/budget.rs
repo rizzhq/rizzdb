@@ -44,8 +44,8 @@ struct Account {
     charged: usize,
     /// The most pool bytes it held at once.
     peak_charged: usize,
-    /// The pool's would-be use of the first refused charge.
-    exceeded: Option<usize>,
+    /// The `(used, budget)` pair of the first refused charge.
+    exceeded: Option<(usize, usize)>,
 }
 
 impl Account {
@@ -55,16 +55,16 @@ impl Account {
         if bytes == 0 {
             return Ok(());
         }
-        if let Some(used) = self.exceeded {
-            return Err(self.exceeded_error(used));
+        if let Some((used, budget)) = self.exceeded {
+            return Err(Error::MemoryBudgetExceeded { used, budget });
         }
         let from_free = bytes.min(self.free);
         let need = bytes - from_free;
         if need > 0
             && let Err(err) = self.pool.try_add_used(need)
         {
-            if latch && let Error::MemoryBudgetExceeded { used, .. } = err {
-                self.exceeded = Some(used);
+            if latch && let Error::MemoryBudgetExceeded { used, budget } = err {
+                self.exceeded = Some((used, budget));
             }
             return Err(err);
         }
@@ -72,13 +72,6 @@ impl Account {
         self.charged += need;
         self.peak_charged = self.peak_charged.max(self.charged);
         Ok(())
-    }
-
-    fn exceeded_error(&self, used: usize) -> Error {
-        Error::MemoryBudgetExceeded {
-            used,
-            budget: self.pool.effective_limit(),
-        }
     }
 
     fn release(&mut self, bytes: usize) {
@@ -400,8 +393,8 @@ impl Statement {
     fn check_memory(&self) -> Result<()> {
         if let Some(account) = &self.account {
             let account = lock(account);
-            if let Some(used) = account.exceeded {
-                return Err(account.exceeded_error(used));
+            if let Some((used, budget)) = account.exceeded {
+                return Err(Error::MemoryBudgetExceeded { used, budget });
             }
         }
         Ok(())
@@ -434,6 +427,12 @@ impl Statement {
     #[must_use]
     pub fn charged(&self) -> usize {
         self.account.as_ref().map_or(0, |a| lock(a).charged)
+    }
+
+    /// Peak bytes charged by this statement against its [`QueryMemoryPool`].
+    #[must_use]
+    pub fn peak_charged(&self) -> usize {
+        self.account.as_ref().map_or(0, |a| lock(a).peak_charged)
     }
 
     fn trip(&self, reason: &'static str) -> Error {
@@ -812,23 +811,13 @@ impl QueryMemoryPool {
         self.limit
     }
 
-    /// Effective ceiling considering both `self.limit` and the attached `MemoryManager`'s fixed
-    /// `MemoryClass::Query` share.
-    fn effective_limit(&self) -> usize {
-        let share = self.manager.share(rizzdb_core::MemoryClass::Query);
-        if share != u64::MAX {
-            let b = usize::try_from(share).unwrap_or(usize::MAX);
-            return self.limit.min(b);
-        }
-        self.limit
-    }
-
     /// Remaining bytes available before hitting either `self.limit` or the attached
-    /// `MemoryManager`'s `MemoryClass::Query` share / global `total_budget`.
+    /// `MemoryManager`'s `MemoryClass::Query` share / global `total_budget` / soft process limit.
     fn remaining_bytes(&self) -> usize {
         let pool_rem = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
         if self.manager.share(rizzdb_core::MemoryClass::Query) != u64::MAX
             || self.manager.total_budget() != u64::MAX
+            || self.manager.soft_process_limit() > 0
         {
             let mgr_rem = usize::try_from(self.manager.remaining(rizzdb_core::MemoryClass::Query))
                 .unwrap_or(usize::MAX);
@@ -864,16 +853,19 @@ impl QueryMemoryPool {
             .manager
             .try_claim_bounded(rizzdb_core::MemoryClass::Query, b)
         {
+            if self.manager.soft_process_limit() > 0 {
+                self.manager.reclaim_for_soft_limit(b);
+                if self
+                    .manager
+                    .try_claim_bounded(rizzdb_core::MemoryClass::Query, b)
+                {
+                    return Ok(());
+                }
+            }
             self.used.fetch_sub(bytes, Ordering::Relaxed);
-            let used = usize::try_from(
-                self.manager
-                    .used(rizzdb_core::MemoryClass::Query)
-                    .saturating_add(b),
-            )
-            .unwrap_or(usize::MAX);
-            let budget = usize::try_from(self.manager.share(rizzdb_core::MemoryClass::Query))
-                .unwrap_or(usize::MAX);
-            return Err(Error::MemoryBudgetExceeded { used, budget });
+            return Err(self
+                .manager
+                .budget_exceeded_error(rizzdb_core::MemoryClass::Query, b));
         }
         Ok(())
     }
