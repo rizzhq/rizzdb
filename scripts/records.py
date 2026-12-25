@@ -1310,8 +1310,9 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             print(
-                "review: run `cargo xtask health`, record before -> after structural delta in "
-                "## Retrospective, and update docs/project/readiness-rubric.md",
+                "review: run `cargo xtask health --update-baseline`, record before -> after "
+                "structural delta in ## Retrospective, and update telemetry and Action in "
+                "docs/project/readiness-rubric.md (no self-graded BARS bumps)",
                 file=sys.stderr,
             )
             for note in review_notes():
@@ -1333,8 +1334,8 @@ def main(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
             print(
-                "closeout: verify docs/project/readiness-rubric.md scorecard reflects current "
-                "`cargo xtask health` metrics and BARS ratings",
+                "closeout: verify docs/project/readiness-rubric.md and "
+                "docs/project/health-baseline.json reflect current `cargo xtask health` metrics",
                 file=sys.stderr,
             )
             print(

@@ -6,21 +6,24 @@ measures deterministic structural health via `cargo xtask health`
 ([`tools/xtask/src/health.rs`](../../tools/xtask/src/health.rs)), and evaluates production readiness
 using a calibrated 1–10 Behaviorally Anchored Rating Scale (BARS).
 
-Per [`docs/development-process.md`](development-process.md#structural--production-readiness-metrics),
-**no new feature milestones are activated while existing core subsystems remain below v1 production
-readiness (`Readiness < 7.0`)**, and this scorecard is **mandatorily updated at every milestone
-review / close** alongside a `before → after` delta in the milestone's `## Retrospective`.
+Per [Development Process](development-process.md#structural--production-readiness-metrics),
+**no new feature milestones activate while any core subsystem is in `Rewrite` or `Harden`
+(`Readiness < 7.0`)**, milestones touching a **`Prep on touch`** subsystem pay down its named
+structural hotspot first, and every push runs `cargo xtask health --check` against
+[`docs/project/health-baseline.json`](health-baseline.json).
 
 ---
 
-## 1. Two-Score Model: Weakest-Link Gate (`Readiness`) vs. Engineering Quality (`Health`)
+## 1. Two-Score Model: Weakest-Link Gate (`Readiness`) vs. Engineering Quality (`Health` & `Det-Struct`)
 
 A weighted average hides fatal defects: a subsystem with 9/10 throughput and 9/10 code clarity but
 3/10 resource bounds (an OOM bomb on a 1 KB query) is **not** 7.5/10 production-ready. Every
 subsystem therefore carries **three distinct numbers**:
 
 1. **`Readiness` (`min` of Gate Dimensions 1–4, 1–10):** Bounded by the weakest safety/correctness
-   dimension. Any open structural P0/P1 defect caps `Readiness` below `7`.
+   dimension. Drops automatically on an open structural P0/P1 or Rule-of-3 recurrence; moves **up**
+   only on an independent review ([`docs/records/reviews/`](../records/reviews/README.md)) or a
+   newly verified oracle class — never by self-grading at milestone close.
 2. **`Health` (`avg` of Engineering Dimensions 5–8, 1–10):** Captures code simplicity, DRY-ness,
    efficiency, and operability.
 3. **`Det-Struct` (0.0–10.0, 100% automated):** Computed deterministically by
@@ -28,14 +31,14 @@ subsystem therefore carries **three distinct numbers**:
    SonarSource cognitive complexity and function size, 60-token normalized shingle clone rate,
    static panic surface, and file-verified oracle coverage.
 
-### Mechanical Action Matrix
+### Action Matrix
 
-| `Readiness` (`min` 1–4) | `Health` (`avg` 5–8) | Decision |
-| :---: | :---: | :--- |
-| `< 7` | `< 6` | **Delete & Rewrite** — recurring bugs stem from broken structure or copy-pasted state machines |
-| `< 7` | `>= 6` | **Targeted Hardening** — sound architecture missing specific guards, bounds, or concurrency fixes |
-| `>= 7` | `< 6` | **Refactor / Split Later** — production-safe today, high maintenance drag (monoliths, long functions) |
-| `>= 7` | `>= 7` | **Keep** — solid core asset |
+| Condition | `Action` | Process rule |
+| :--- | :--- | :--- |
+| `Readiness < 7.0` and (`Health < 6.0` or `Det-Struct < 4.5`) | **Rewrite** *(blocking)* | Blocks new feature milestones; delete & rewrite the broken structure / state machine |
+| `Readiness < 7.0`, `Health >= 6.0`, `Det-Struct >= 4.5` | **Harden** *(blocking)* | Blocks new feature milestones; targeted safety, bounds, or oracle fixes |
+| `Readiness >= 7.0` and (`Health < 7.0` or `Det-Struct < 5.5`) | **Prep on touch** | Non-blocking; when a milestone touches this subsystem, its first 1–2 issues pay down the named hotspot |
+| `Readiness >= 7.0`, `Health >= 7.0`, `Det-Struct >= 5.5` | **Steady** | Maintain via the CI ratchet (`cargo xtask health --check`) |
 
 ---
 
@@ -99,16 +102,21 @@ reference engines such as SQLite, Pebble, DuckDB, PostgreSQL, and FoundationDB/T
 
 ## 4. Deterministic Structural Telemetry (`cargo xtask health`)
 
-Run anytime to reproduce exact structural metrics across all 12 core crates (13 disjoint
-subsystems; 100% file coverage enforced on every push by `cargo xtask health --check-coverage` in
-`scripts/check-closeout.py --pre-push` and `.github/workflows/ci.yml`):
+Run anytime to reproduce exact structural metrics across the core crates (disjoint subsystems;
+100% file coverage and structural ratchet enforced on every push by `cargo xtask health --check`
+in [`scripts/check-closeout.py`](../../scripts/check-closeout.py) and
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)):
 
 ```bash
 cargo xtask health                      # full markdown report + oracle matrix + top clone pairs
 cargo xtask health --subsystem seg-orch # drill into largest files, highest cognitive complexity & longest fns
 cargo xtask health --json               # machine-readable JSON for milestone before -> after diffs
-cargo xtask health --check-coverage     # fast push gate: 0 unassigned files & 0 stale oracle paths
+cargo xtask health --check              # push gate: 0 unassigned files, valid oracles, ratchet vs health-baseline.json
+cargo xtask health --update-baseline    # refresh docs/project/health-baseline.json at milestone close
 ```
+
+The push ratchet fails if any subsystem gains a new `> 1,500`-LOC file (`big_files > baseline`) or
+drops `Det-Struct` by more than `0.2` below [`docs/project/health-baseline.json`](health-baseline.json).
 
 Every `.rs` file is parsed with `syn::parse_file` into a full Rust AST, excluding any item gated
 solely under `#[cfg(test|loom|shuttle)]` (including compound `all(...)` / `any(...)` predicates on
@@ -140,24 +148,24 @@ Starting from `10.0`, subtract bounded penalties:
 
 ## 5. Current Subsystem Scorecard (Measured Baseline)
 
-Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all 292 core production files
-(`208,984` prod LOC; **0 oracle gaps** workspace-wide; all 13/13 core subsystems at `Readiness >= 7.5`):
+Measured via `cargo xtask health` (`syn` AST + 60-token DRY) across all core production files
+(`208,984` prod LOC; **0 oracle gaps** workspace-wide; all core subsystems at `Readiness >= 7.5`):
 
-| Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` | Verdict |
+| Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | Oracle gaps | `Det-Struct` | BARS `Readiness` | BARS `Health` | Action |
 | --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `sync` Sync & Concurrency | 868 | 6 (0) | 19 (0) | 2 (0) | 8.0% / 6.6% | 0 | **8.4** | **9.0** | **9.0** | **Keep** |
-| `log` Log, WAL, Manifest & VFS | 15,887 | 22 (2) | 63 (18) | 19 (27) | 13.3% / 2.0% | 0 | **7.3** | **8.5** | **8.2** | **Keep** (unified `FilePool`, zero-copy `Bytes`/`Array` blob reads) |
-| `storage` LSM & Columnar Storage | 36,570 | 65 (5) | 76 (43) | 24 (69) | 19.1% / 1.8% | 0 | **6.6** | **8.0** | **7.8** | **Keep** (`AccountingBuf` `BlockCache` + `TrackedBuf` decode/flush/compaction) |
-| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **7.5** | **7.8** | **Keep** (CTE DAG/spool, RAII `Reservation`, spilling `Window`/set-ops) |
-| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **8.0** | **7.8** | **Keep** (live drift `/metrics`, soft admission ceiling, `QueryAllocScope` `EXPLAIN ANALYZE`, metered `QueryRows`) |
-| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **7.5** | **7.3** | **Keep** (4-state `GucStack`, unified metered `prepare_sql_with` entry, RAII savepoint guard) |
-| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **7.5** | **7.2** | **Keep** (unified `SegmentedIndexStore<F>`, shared `FilePool`, parallel wave backfill; split `fts.rs` later) |
-| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **8.0** | **7.6** | **Keep** (Rust 1.100 `Allocator` `TrackedVec`/`TrackedBuf`, `ConsumerGuard`, zero-DOM flat-tape JSON, 0 prod deps) |
-| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **7.5** | **7.1** | **Keep** (`ConsumerGuard` fair `TxnSpill`/`MaintenanceRecovery`, chunked wait + drain; split `ddl.rs` later) |
-| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **7.5** | **6.6** | **Keep** (calibrated `TrackedRoaring` + header pre-reservation; share `.seg` format boilerplate later) |
-| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 30,450 | 28 (7) | 120 (57) | 52 (96) | 19.9% / 1.7% | 0 | **3.9** | **7.5** | **7.2** | **Keep** (`TrackedVec`/`TrackedBuf` operators, 4× resource oracle; split `join.rs`/`funcs.rs` later) |
-| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **7.5** | **7.3** | **Keep** (`TrackedBuf` wire/COPY frames, calibrated `TrackedTlsConn`, RFC 5929 OID check; split `copy.rs` later) |
-| `sql` SQL Frontend, Parser & Binder | 14,547 | 13 (2) | 113 (29) | 38 (42) | 19.1% / 3.0% | 0 | **3.9** | **7.5** | **6.8** | **Keep** (split `parser.rs` later) |
+| `sync` Sync & Concurrency | 868 | 6 (0) | 19 (0) | 2 (0) | 8.0% / 6.6% | 0 | **8.4** | **9.0** | **9.0** | **Steady** |
+| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **7.5** | **7.8** | **Steady** |
+| `log` Log, WAL, Manifest & VFS | 15,887 | 22 (2) | 63 (18) | 19 (27) | 13.3% / 2.0% | 0 | **7.3** | **8.5** | **8.2** | **Steady** |
+| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **8.0** | **7.8** | **Steady** |
+| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **7.5** | **7.3** | **Steady** |
+| `storage` LSM & Columnar Storage | 36,570 | 65 (5) | 76 (43) | 24 (69) | 19.1% / 1.8% | 0 | **6.6** | **8.0** | **7.8** | **Steady** |
+| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **7.5** | **7.2** | **Steady** |
+| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **8.0** | **7.6** | **Steady** |
+| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **7.5** | **7.1** | **Prep on touch** — split `ddl.rs` (4.0k LOC); dedup `commit.rs`↔`ddl.rs` |
+| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **7.5** | **6.6** | **Prep on touch** — unify `.seg` reader/footer/delta framing (1,900 shingles) |
+| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **7.5** | **7.3** | **Prep on touch** — split `copy.rs` (2.1k LOC); trim cog p95 (49) |
+| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 30,450 | 28 (7) | 120 (57) | 52 (96) | 19.9% / 1.7% | 0 | **3.9** | **7.5** | **7.2** | **Prep on touch** — split `join.rs` / `funcs.rs` (`eval_scalar`); trim cog p95 (52) |
+| `sql` SQL Frontend, Parser & Binder | 14,547 | 13 (2) | 113 (29) | 38 (42) | 19.1% / 3.0% | 0 | **3.9** | **7.5** | **6.8** | **Prep on touch** — split `parser.rs` (5.1k LOC) & `ir.rs` |
 
 ### Top Measured DRY & Cognitive-Complexity Hotspots
 
@@ -171,7 +179,7 @@ shingles) and deeply nested control-flow hotspots (SonarSource Cognitive Complex
    - `crates/rizzdb-txn/src/bitmap_segments.rs` ↔ `crates/rizzdb-txn/src/fts.rs` — **353 shared shingles** in segment registration/cleanup wiring.
    - `crates/rizzdb-txn/src/ordered.rs` ↔ `crates/rizzdb-txn/src/txn/read.rs` — **346 shared shingles** in ordered-index probing & snapshot checks.
    - `crates/rizzdb-lsm/src/cache.rs` ↔ `crates/rizzdb-store/src/lsm/row_cache.rs` — **270 shared shingles** in sharded cache eviction & `MemorySlot` bookkeeping.
-2. **Cognitive complexity & monoliths (refactor/split later):**
+2. **Cognitive complexity & monoliths (`Prep on touch` targets):**
    - `crates/rizzdb-exec/src/funcs.rs` (`eval_scalar`), `crates/rizzdb-exec/src/join.rs`, `crates/rizzdb-exec/src/select.rs` (`exec-core`).
    - `crates/rizzdb-sql/src/parser.rs` (5,074 LOC) and `crates/rizzdb-sql/src/ir.rs` (`sql`).
    - `crates/rizzdb-txn/src/txn/ddl.rs` (4,017 LOC) and `crates/rizzdb-txn/src/recovery.rs` (`txn-core`).

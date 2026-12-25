@@ -42,14 +42,17 @@
   milestone including `nightly.yml` closeout, reproducers, and tooling for unlogged friction and
   append entries via `scripts/records.py suggest` **before** proposing triage, (2) give every exit
   criterion in `## Outcome` an explicit `MET` or `NOT MET` verdict (with user-waiver note if
-  applicable) — never soften an unmet criterion into a euphemism, and (3) run `cargo xtask health`,
-  record the `before → after` structural delta in `## Retrospective`, and update the live scorecard
-  in [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md) (mandatory at every
-  milestone close).
+  applicable) — never soften an unmet criterion into a euphemism, and (3) run
+  `cargo xtask health --update-baseline`, record the `before → after` structural delta in
+  `## Retrospective`, and update telemetry and `Action` in
+  [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md) (do not self-grade BARS
+  `Readiness` upward without an independent review or newly verified oracle class).
 - **Guardrails:**
-  - **Readiness before new features:** Do not activate new feature milestones while existing core
-    production subsystems (excluding `experimental/`) remain below target production readiness
-    (`Readiness < 7.0` in [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md)).
+  - **Readiness & Prep on touch:** Do not activate new feature milestones while any core
+    production subsystem (excluding `experimental/`) is in `Rewrite`/`Harden` (`Readiness < 7.0`
+    in [docs/project/readiness-rubric.md](docs/project/readiness-rubric.md)). When activating a
+    milestone that touches a `Prep on touch` subsystem (`Det-Struct < 5.5` or `Health < 7.0`),
+    its first 1–2 issues pay down the named structural hotspot before adding new surface.
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
     ([Measurements](docs/project/development-process.md#measurements)).
   - **Continuous milestone execution:** Once a milestone is active, work through all of its issues
@@ -75,10 +78,11 @@
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
     or session branches; this rule overrides any default session branch named by the cloud harness).
     All docs are in English; living docs state current rules and behavior only — no historical
-    dates, decision-log provenance, or milestone/phase anecdotes (history belongs in
-    `docs/records/` and `git log`). User-facing docs (`README.md` and `docs/user/`) must contain
-    zero internal IDs (`ADR-`/`MS-`/`IS-`), internal workspace crate names, or engine-internal
-    jargon (enforced by `cargo xtask check-disallowed`).
+    dates, decision-log provenance, milestone/phase anecdotes, or hardcoded counts of enumerable
+    items (crates, subsystems, workflows, table rows; history belongs in `docs/records/` and
+    `git log`). User-facing docs (`README.md` and `docs/user/`) must contain zero internal IDs
+    (`ADR-`/`MS-`/`IS-`), internal workspace crate names, or engine-internal jargon (enforced by
+    `cargo xtask check-disallowed`).
 
 ## Commands
 
@@ -105,8 +109,8 @@ RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized
   plus an interactive Playwright + Chrome walkthrough inspecting screenshots with zero console/page
   errors. Do not commit `web/dist/`.
 - Source lints, line count & subsystem health are Rust (`tools/xtask`): `cargo xtask check-disallowed`,
-  `cargo xtask count-lines`, `cargo xtask health` (`--json`, `--subsystem <slug>`,
-  `--check-coverage`). Scripts are Python; **do not add shell scripts or awk/sed over source
+  `cargo xtask count-lines`, `cargo xtask health` (`--json`, `--subsystem <slug>`, `--check`,
+  `--update-baseline`). Scripts are Python; **do not add shell scripts or awk/sed over source
   code** ([Tooling](docs/project/development-process.md#tooling)).
 - **After every push to `main`:** start `scripts/watch-ci.py` in the background (Antigravity:
   `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`

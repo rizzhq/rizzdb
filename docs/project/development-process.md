@@ -46,7 +46,7 @@ suggestions. The user reviews and closes the milestone (`scripts/records.py mile
 | Positioning | [`docs/positioning.md`](../user/concepts.md) | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
 | Compatibility | [`docs/postgresql-compatibility.md`](../user/reference/postgresql-compatibility.md) | PostgreSQL SQL/wire compatibility matrix, PCI scorecard, and behavioural difference catalogue |
 | Architecture | [`docs/internals/architecture.md`](../internals/architecture.md) | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
-| Readiness rubric | [`docs/project/readiness-rubric.md`](readiness-rubric.md) | 13-subsystem production-readiness scorecard (BARS 1–10 + deterministic `cargo xtask health` telemetry), updated at every milestone close |
+| Readiness rubric | [`docs/project/readiness-rubric.md`](readiness-rubric.md) | Core-subsystem production-readiness scorecard (BARS 1–10 + deterministic `cargo xtask health` telemetry), updated at every milestone close |
 | Roadmap | [`docs/project/roadmap.md`](roadmap.md) | The direction: active milestone, high-level upcoming milestones, later backlog, and completed summary |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: high-level design while `planned` (issues optional), then exit criteria/protocol at activation, then outcome ([rules](../records/milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](../records/issues/README.md)) |
@@ -263,25 +263,28 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ### Structural & production-readiness metrics
 
-RizzDB tracks production readiness across 13 disjoint core subsystems (the 12 core production
-crates; [`experimental/`](../../experimental/) is excluded) in
-[`docs/project/readiness-rubric.md`](readiness-rubric.md) using both deterministic code/oracle telemetry
-(`cargo xtask health`) and calibrated 1–10 BARS scores (`Readiness = min` of gate dimensions 1–4,
-`Health = avg` of engineering dimensions 5–8):
+RizzDB tracks core code quality across disjoint core subsystems (the core production crates;
+[`experimental/`](../../experimental/) is excluded) in
+[Production Readiness Rubric](readiness-rubric.md):
 
-- **Readiness before new features:** do not activate new feature milestones while existing core
-  production subsystems remain below the v1 readiness bar (`Readiness < 7.0`) or carry open
-  structural P0/P1 defects. Finish rewrite and hardening milestones until the existing core meets
-  the readiness standard.
-- **At milestone activation:** record the `cargo xtask health` baseline for affected subsystems
-  and anchor concrete structural/readiness targets (`Det-Struct`, DRY duplication, oracle gaps,
-  BARS `Readiness`) in `## Exit criteria`.
-- **At milestone review / close (mandatory):** run `cargo xtask health`, report the `before →
-  after` structural delta in `## Retrospective` (explicitly calling out any regression in
-  `Det-Struct`, monolith share, DRY clone rate, or oracle coverage), and update the live scorecard
-  in [`docs/project/readiness-rubric.md`](readiness-rubric.md) before closing the milestone.
-- **On every push:** `cargo xtask health --check-coverage` runs in `--pre-push` and `ci.yml` to
-  guarantee 100% core production file assignment and zero stale oracle evidence paths.
+- **Readiness before new features:** do not activate new feature milestones while any core
+  subsystem is in `Rewrite` or `Harden` (`Readiness < 7.0`) or carries open structural P0/P1
+  defects.
+- **Prep on touch (at milestone activation):** when a milestone touches a subsystem marked
+  `Prep on touch` (`Det-Struct < 5.5` or `Health < 7.0`), its first 1–2 issues pay down the named
+  structural hotspot before adding new surface. `## Exit criteria` records the `cargo xtask health`
+  baseline for touched subsystems and names the new automated oracle covering any newly added
+  surface (static file-existence `oracle_gaps == 0` alone is not sufficient).
+- **CI ratchet (on every push):** `cargo xtask health --check` runs in `--pre-push` and `ci.yml`
+  to enforce 100% core file assignment, valid oracle paths, zero unapproved new `> 1,500`-LOC
+  files, and no `Det-Struct` regression `> 0.2` against
+  [`docs/project/health-baseline.json`](health-baseline.json).
+- **No self-graded BARS inflation (at milestone review / close):** run
+  `cargo xtask health --update-baseline`, record the `before → after` structural delta in
+  `## Retrospective`, and update telemetry and `Action` in
+  [Production Readiness Rubric](readiness-rubric.md). `Readiness` moves **down** automatically on
+  an open structural P0 or Rule-of-3 recurrence, and moves **up** only on an independent review
+  ([`docs/records/reviews/`](../records/reviews/README.md)) or a newly verified oracle class.
 
 ## Tooling
 
@@ -309,8 +312,10 @@ crates; [`experimental/`](../../experimental/) is excluded) in
 Documents and commits are in English. A commit subject says what changed and ends with its
 issue (`(IS-XXXX)`) when it belongs to one. Living docs ([`AGENTS.md`](../../AGENTS.md), process/testing/reference
 guides, operational docs, READMEs) state current rules and behavior only — no dates,
-decision-log provenance, or milestone/phase history; history belongs in ADRs, issues,
-milestones, and `git log`. In user-facing docs ([`README.md`](../README.md), `docs/*.md`, [`experimental/README.md`](../../experimental/README.md)),
+decision-log provenance, milestone/phase history, or hardcoded counts of enumerable workspace
+items (crates, subsystems, workflows, suites, or table rows — adding an item must not require
+renumbering prose); history belongs in ADRs, issues, milestones, and `git log`. In user-facing
+docs ([`README.md`](../README.md), `docs/*.md`, [`experimental/README.md`](../../experimental/README.md)),
 always format `ADR-NNNN`, `MS-NNNN`, `IS-XXXX`, and tracked repository file/directory path
 references as clickable relative Markdown links rather than bare IDs or unlinked paths, and use
 human-readable titles (rather than raw filenames or relative paths) as the link text when linking

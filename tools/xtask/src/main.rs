@@ -36,9 +36,17 @@ fn main() -> ExitCode {
             "health",
             health::run(&root, health::HealthMode::Json).map(|out| print!("{out}")),
         ),
+        ["health", "--check"] => (
+            "health",
+            health::run(&root, health::HealthMode::Check).map(|out| print!("{out}")),
+        ),
         ["health", "--check-coverage"] => (
             "health",
             health::run(&root, health::HealthMode::CheckCoverage).map(|out| print!("{out}")),
+        ),
+        ["health", "--update-baseline"] => (
+            "health",
+            health::run(&root, health::HealthMode::UpdateBaseline).map(|out| print!("{out}")),
         ),
         ["health", "--subsystem", slug] => (
             "health",
@@ -47,7 +55,7 @@ fn main() -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "usage: cargo xtask check-disallowed | count-lines | health [--json | --check-coverage | --subsystem <slug>]"
+                "usage: cargo xtask check-disallowed | count-lines | health [--json | --check | --check-coverage | --update-baseline | --subsystem <slug>]"
             );
             return ExitCode::from(2);
         }

@@ -1,0 +1,57 @@
+{
+  "det_struct_tolerance": 0.2,
+  "subsystems": {
+    "core": {
+      "big_files": 2,
+      "det_struct": 5.9
+    },
+    "exec-core": {
+      "big_files": 7,
+      "det_struct": 3.9
+    },
+    "exec-subq": {
+      "big_files": 0,
+      "det_struct": 8.0
+    },
+    "index-fmt": {
+      "big_files": 4,
+      "det_struct": 4.3
+    },
+    "log": {
+      "big_files": 2,
+      "det_struct": 7.3
+    },
+    "query": {
+      "big_files": 1,
+      "det_struct": 6.7
+    },
+    "seg-orch": {
+      "big_files": 1,
+      "det_struct": 6.2
+    },
+    "server-ops": {
+      "big_files": 0,
+      "det_struct": 7.2
+    },
+    "sql": {
+      "big_files": 2,
+      "det_struct": 3.9
+    },
+    "storage": {
+      "big_files": 5,
+      "det_struct": 6.6
+    },
+    "sync": {
+      "big_files": 0,
+      "det_struct": 8.4
+    },
+    "txn-core": {
+      "big_files": 8,
+      "det_struct": 4.9
+    },
+    "wire-copy": {
+      "big_files": 2,
+      "det_struct": 4.2
+    }
+  }
+}

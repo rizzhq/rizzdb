@@ -1,7 +1,7 @@
 //! `cargo xtask health`: deterministic subsystem structural health & oracle telemetry.
 //!
-//! Partitions every tracked production Rust file across the 12 core crates (excluding
-//! `experimental/`, `rizzdb-bench`, and `rizzdb-demo-shop`) into 13 disjoint subsystems.
+//! Partitions every tracked production Rust file across the core crates (excluding
+//! `experimental/`, `rizzdb-bench`, and `rizzdb-demo-shop`) into disjoint subsystems.
 //! Uses a full Rust AST parser (`syn`) for exact item-level `#[cfg(test|loom|shuttle)]`
 //! exclusion, function length & SonarSource cognitive complexity, panic/unsafe hygiene,
 //! and struct-field/call-site `VfsReadFile` tracking, paired with `proc-macro2` 60-token
@@ -317,7 +317,9 @@ pub(crate) enum HealthMode {
     Markdown,
     Json,
     Subsystem(String),
+    Check,
     CheckCoverage,
+    UpdateBaseline,
 }
 
 fn is_support_file(rel: &str) -> bool {
@@ -1595,7 +1597,8 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL (12 core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | — |",
+            CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
             tot_big,
@@ -1713,6 +1716,120 @@ fn format_json(report: &FullReport) -> Result<String, String> {
     serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))
 }
 
+const BASELINE_REL_PATH: &str = "docs/project/health-baseline.json";
+const DET_STRUCT_TOLERANCE: f64 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BaselineEntry {
+    det_struct: f64,
+    big_files: usize,
+}
+
+fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> {
+    let parsed: JsonValue =
+        serde_json::from_str(raw).map_err(|e| format!("parse {BASELINE_REL_PATH}: {e}"))?;
+    let subs = parsed
+        .get("subsystems")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| format!("{BASELINE_REL_PATH}: missing \"subsystems\" object"))?;
+    let mut out = BTreeMap::new();
+    for (slug, val) in subs {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("{BASELINE_REL_PATH}: subsystem `{slug}` must be an object"))?;
+        let det_struct = obj
+            .get("det_struct")
+            .and_then(JsonValue::as_f64)
+            .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing numeric `det_struct`"))?;
+        let big_files_u64 = obj
+            .get("big_files")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing integer `big_files`"))?;
+        let big_files = usize::try_from(big_files_u64)
+            .map_err(|_| format!("{BASELINE_REL_PATH}: `{slug}` `big_files` overflow"))?;
+        out.insert(
+            slug.clone(),
+            BaselineEntry {
+                det_struct,
+                big_files,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn format_baseline(report: &FullReport) -> Result<String, String> {
+    let mut subs = serde_json::Map::new();
+    for r in &report.subsystems {
+        subs.insert(
+            r.slug.to_owned(),
+            json!({
+                "big_files": r.big_files,
+                "det_struct": r.det_struct,
+            }),
+        );
+    }
+    let payload = json!({
+        "det_struct_tolerance": DET_STRUCT_TOLERANCE,
+        "subsystems": subs,
+    });
+    let mut s = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("baseline json serialize: {e}"))?;
+    s.push('\n');
+    Ok(s)
+}
+
+fn evaluate_ratchet(
+    report: &FullReport,
+    baseline: &BTreeMap<String, BaselineEntry>,
+) -> Result<(), String> {
+    let mut violations = Vec::new();
+    let mut seen = HashSet::new();
+    for r in &report.subsystems {
+        seen.insert(r.slug);
+        let Some(base) = baseline.get(r.slug) else {
+            violations.push(format!("- `{}` missing from {BASELINE_REL_PATH}", r.slug));
+            continue;
+        };
+        if r.det_struct + DET_STRUCT_TOLERANCE + 1e-9 < base.det_struct {
+            violations.push(format!(
+                "- `{}` Det-Struct regressed: {:.1} < {:.1} (baseline {:.1}, max drop {:.1})",
+                r.slug,
+                r.det_struct,
+                base.det_struct - DET_STRUCT_TOLERANCE,
+                base.det_struct,
+                DET_STRUCT_TOLERANCE,
+            ));
+        }
+        if r.big_files > base.big_files {
+            violations.push(format!(
+                "- `{}` files >{} LOC grew: {} -> {} (largest: `{}` at {} LOC)",
+                r.slug,
+                BIG_FILE_THRESHOLD,
+                base.big_files,
+                r.big_files,
+                r.max_file_rel,
+                r.max_file_loc,
+            ));
+        }
+    }
+    for slug in baseline.keys() {
+        if !seen.contains(slug.as_str()) {
+            violations.push(format!(
+                "- `{slug}` in {BASELINE_REL_PATH} does not match any subsystem"
+            ));
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "structural health ratchet failed against {BASELINE_REL_PATH}:\n{}\nsplit/simplify the regression or run `cargo xtask health --update-baseline` with justification",
+            violations.join("\n")
+        ))
+    }
+}
+
 /// Fast coverage-only gate: verifies 100% core production file assignment and valid oracle paths.
 pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     let prod_files = collect_prod_files(root)?;
@@ -1729,9 +1846,46 @@ pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     ))
 }
 
+/// Full push gate: verifies 100% core file coverage, oracle paths, and no structural regression
+/// against [`BASELINE_REL_PATH`].
+pub(crate) fn check_all(root: &Path) -> Result<String, String> {
+    let report = build_report(root)?;
+    let baseline_path = root.join(BASELINE_REL_PATH);
+    let raw = std::fs::read_to_string(&baseline_path).map_err(|e| {
+        format!(
+            "read {}: {e} (run `cargo xtask health --update-baseline` to generate it)",
+            baseline_path.display()
+        )
+    })?;
+    let baseline = parse_baseline(&raw)?;
+    evaluate_ratchet(&report, &baseline)?;
+    let files: usize = report.subsystems.iter().map(|r| r.files).sum();
+    let gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
+    Ok(format!(
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet ok vs {BASELINE_REL_PATH})\n",
+        report.subsystems.len(),
+        files,
+        gaps,
+    ))
+}
+
+pub(crate) fn update_baseline(root: &Path) -> Result<String, String> {
+    let report = build_report(root)?;
+    let encoded = format_baseline(&report)?;
+    let baseline_path = root.join(BASELINE_REL_PATH);
+    std::fs::write(&baseline_path, encoded)
+        .map_err(|e| format!("write {}: {e}", baseline_path.display()))?;
+    Ok(format!(
+        "health: updated {BASELINE_REL_PATH} ({} subsystems)\n",
+        report.subsystems.len()
+    ))
+}
+
 pub(crate) fn run(root: &Path, mode: HealthMode) -> Result<String, String> {
     match mode {
+        HealthMode::Check => check_all(root),
         HealthMode::CheckCoverage => check_coverage(root),
+        HealthMode::UpdateBaseline => update_baseline(root),
         HealthMode::Markdown => {
             let report = build_report(root)?;
             format_markdown(&report, None)
@@ -1935,10 +2089,84 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
         assert!(messy >= 0.0);
     }
 
+    fn sample_report(slug: &'static str, det_struct: f64, big_files: usize) -> FullReport {
+        FullReport {
+            subsystems: vec![SubsystemReport {
+                slug,
+                title: slug,
+                files: 4,
+                prod_loc: 2_000,
+                big_files,
+                max_file_loc: 1_600,
+                max_file_rel: format!("crates/{slug}/src/big.rs"),
+                fns: 20,
+                p95_fn_loc: 50,
+                fns_gt_100: 0,
+                p95_cog: 10,
+                fns_high_cog: 0,
+                max_ctrl_depth: 2,
+                dup_intra_pct: 0.0,
+                dup_cross_pct: 0.0,
+                panics: 0,
+                unsafe_cnt: 0,
+                disallowed_allows: 0,
+                direct_vfs_handles: 0,
+                oracles: ["-"; 7],
+                oracle_gaps: 0,
+                det_struct,
+                top_files: Vec::new(),
+                top_fns_loc: Vec::new(),
+                top_fns_cog: Vec::new(),
+            }],
+            top_clone_pairs: Vec::new(),
+        }
+    }
+
     #[test]
-    fn live_repo_has_full_coverage_and_valid_oracles() {
+    fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
+        let base_report = sample_report("seg-orch", 6.2, 1);
+        let raw = format_baseline(&base_report).unwrap();
+        let baseline = parse_baseline(&raw).unwrap();
+        assert_eq!(
+            baseline["seg-orch"],
+            BaselineEntry {
+                det_struct: 6.2,
+                big_files: 1,
+            }
+        );
+
+        // Improvement and exact -0.2 tolerance boundary pass.
+        evaluate_ratchet(&sample_report("seg-orch", 6.8, 0), &baseline).unwrap();
+        evaluate_ratchet(&sample_report("seg-orch", 6.0, 1), &baseline).unwrap();
+
+        // Drop beyond tolerance (>0.2) fails.
+        let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1), &baseline).unwrap_err();
+        assert!(err.contains("Det-Struct regressed"), "err={err}");
+
+        // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
+        let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2), &baseline).unwrap_err();
+        assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
+
+        // Missing or stale subsystem slug fails.
+        let err = evaluate_ratchet(&sample_report("sql", 6.2, 1), &baseline).unwrap_err();
+        assert!(err.contains("missing from"), "err={err}");
+        assert!(err.contains("does not match any subsystem"), "err={err}");
+    }
+
+    #[test]
+    fn live_repo_has_full_coverage_valid_oracles_and_baseline_entries() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let msg = check_coverage(&root).unwrap();
         assert!(msg.contains("0 unassigned"), "msg={msg}");
+        let raw = std::fs::read_to_string(root.join(BASELINE_REL_PATH)).unwrap();
+        let baseline = parse_baseline(&raw).unwrap();
+        assert_eq!(baseline.len(), SUBSYSTEMS.len());
+        for sub in SUBSYSTEMS {
+            assert!(
+                baseline.contains_key(sub.slug),
+                "baseline missing {}",
+                sub.slug
+            );
+        }
     }
 }
