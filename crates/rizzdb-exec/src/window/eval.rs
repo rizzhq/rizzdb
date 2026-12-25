@@ -16,8 +16,8 @@ use crate::storage::Storage;
 
 use super::WindowCall;
 use super::frame::{
-    NonNullRange, compute_peer_groups, const_nonneg_int_offset, default_frame, frame_bounds,
-    keys_equal,
+    NonNullRange, compute_peer_groups, const_nonneg_int_offset, const_signed_int_offset,
+    default_frame, frame_bounds, keys_equal,
 };
 use super::sliding::{InvertibleAgg, MonotonicDeque};
 
@@ -377,11 +377,7 @@ fn eval_agg(
             return eval_agg_sliding_invertible(inv, &arg_vals, &bounds);
         }
         if matches!(agg_func, AggFunc::Min | AggFunc::Max) {
-            return Ok(eval_agg_sliding_extremum(
-                agg_func == AggFunc::Max,
-                &arg_vals,
-                &bounds,
-            ));
+            return eval_agg_sliding_extremum(agg_func == AggFunc::Max, &arg_vals, &bounds, env);
         }
     }
 
@@ -489,11 +485,15 @@ fn eval_agg_sliding_extremum(
     is_max: bool,
     arg_vals: &[Option<Value>],
     bounds: &[Option<(usize, usize)>],
-) -> Vec<Value> {
-    let mut dq = MonotonicDeque::new(is_max);
+    env: &Env<'_>,
+) -> Result<Vec<Value>> {
+    let mut dq = MonotonicDeque::new(is_max, env.rc);
     let mut out = Vec::with_capacity(bounds.len());
     let mut next_push = 0usize;
-    for &b in bounds {
+    for (i, &b) in bounds.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
         let Some((fs, fe)) = b else {
             out.push(Value::Null);
             continue;
@@ -502,13 +502,13 @@ fn eval_agg_sliding_extremum(
             next_push = fs;
         }
         while next_push <= fe {
-            dq.push(next_push, arg_vals[next_push].as_ref());
+            dq.push(next_push, arg_vals[next_push].as_ref())?;
             next_push += 1;
         }
         dq.evict_before(fs);
         out.push(dq.current());
     }
-    out
+    Ok(out)
 }
 
 fn eval_agg_general(
@@ -585,7 +585,15 @@ pub(crate) fn eval_partition_spilled(
         WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
             let def = default_frame(has_order);
             let frame = call.over.frame.as_ref().unwrap_or(&def);
-            eval_spilled_value_nav(call, frame, part_file, base_width, env, &mut out_file)?;
+            eval_spilled_value_nav(
+                call,
+                frame,
+                part_file,
+                base_width,
+                has_order,
+                env,
+                &mut out_file,
+            )?;
         }
         WindowFunc::Agg(agg_func) => {
             let def = default_frame(has_order);
@@ -639,7 +647,10 @@ fn eval_spilled_ranking(
             if call.func == WindowFunc::CumeDist && peer_count > 0 {
                 let r = (i as f64) / mf;
                 let ratio = Value::float(r);
-                for _ in 0..peer_count {
+                for j in 0..peer_count {
+                    if j.is_multiple_of(256) {
+                        env.rc.check_cancel()?;
+                    }
                     out.append_row(std::slice::from_ref(&ratio))?;
                 }
             }
@@ -676,7 +687,10 @@ fn eval_spilled_ranking(
     if call.func == WindowFunc::CumeDist && peer_count > 0 {
         let r = (m as f64) / mf;
         let ratio = Value::float(r);
-        for _ in 0..peer_count {
+        for j in 0..peer_count {
+            if j.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             out.append_row(std::slice::from_ref(&ratio))?;
         }
     }
@@ -691,71 +705,144 @@ fn eval_spilled_lag_lead(
     env: &Env<'_>,
     out: &mut SpillFile,
 ) -> Result<()> {
-    let off = match call.args.get(1) {
-        None => 1usize,
-        Some(e) => const_nonneg_int_offset(e, env)?
+    let raw_off = match call.args.get(1) {
+        None => Some(1i64),
+        Some(e) => const_signed_int_offset(e, env, "LAG/LEAD offset must be an integer")?
             .ok_or(Error::MemoryBudgetExceeded { used: m, budget: 0 })?,
     };
-    let is_lead = call.func == WindowFunc::Lead;
-    let mut reader = part_file.reader()?;
+    let Some(raw) = raw_off else {
+        return emit_repeated_value(&Value::Null, m, env, out);
+    };
+
+    let mut is_lead = call.func == WindowFunc::Lead;
+    if raw < 0 {
+        is_lead = !is_lead;
+    }
+    let off = usize::try_from(raw.unsigned_abs()).unwrap_or(m).min(m);
+    if off == 0 {
+        return eval_spilled_expr_stream(&call.args[0], part_file, base_width, env, out);
+    }
+    if off >= m {
+        return eval_spilled_default_stream(call.args.get(2), part_file, base_width, env, out);
+    }
     if !is_lead {
-        let mut ring: VecDeque<Value> = VecDeque::with_capacity(off + 1);
-        let mut i = 0usize;
-        while let Some(rec) = reader.next_row()? {
-            if i.is_multiple_of(256) {
-                env.rc.check_cancel()?;
-            }
-            let base = &rec[..base_width];
-            let cur = expr::eval_row(&call.args[0], base, &[], env)?;
-            let v = if i >= off {
-                if off == 0 {
-                    cur.clone()
-                } else {
-                    ring.pop_front().unwrap_or(Value::Null)
-                }
-            } else if let Some(def_e) = call.args.get(2) {
-                expr::eval_row(def_e, base, &[], env)?
-            } else {
-                Value::Null
-            };
-            if off > 0 {
-                ring.push_back(cur);
-            }
-            out.append_row(&[v])?;
-            i += 1;
-        }
+        eval_spilled_lag_stream(call, part_file, base_width, off, env, out)
     } else {
-        let mut ahead = part_file.reader()?;
-        for _ in 0..off {
-            if ahead.next_row()?.is_none() {
-                break;
-            }
+        eval_spilled_lead_stream(call, part_file, base_width, off, env, out)
+    }
+}
+
+fn eval_spilled_expr_stream(
+    expr_arg: &TypedExpr,
+    part_file: &SpillFile,
+    base_width: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let mut reader = part_file.reader()?;
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
         }
-        let mut i = 0usize;
-        while let Some(rec) = reader.next_row()? {
-            if i.is_multiple_of(256) {
-                env.rc.check_cancel()?;
-            }
-            let base = &rec[..base_width];
-            let v = if let Some(target_rec) = ahead.next_row()? {
-                expr::eval_row(&call.args[0], &target_rec[..base_width], &[], env)?
-            } else if let Some(def_e) = call.args.get(2) {
-                expr::eval_row(def_e, base, &[], env)?
-            } else {
-                Value::Null
-            };
-            out.append_row(&[v])?;
-            i += 1;
-        }
+        let v = expr::eval_row(expr_arg, &rec[..base_width], &[], env)?;
+        out.append_row(&[v])?;
+        i += 1;
     }
     Ok(())
 }
 
+fn eval_spilled_default_stream(
+    def_expr: Option<&TypedExpr>,
+    part_file: &SpillFile,
+    base_width: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let Some(def_e) = def_expr else {
+        return emit_repeated_value(&Value::Null, part_file.row_count() as usize, env, out);
+    };
+    eval_spilled_expr_stream(def_e, part_file, base_width, env, out)
+}
+
+fn eval_spilled_lag_stream(
+    call: &WindowCall,
+    part_file: &SpillFile,
+    base_width: usize,
+    off: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    // Two-reader streaming LAG cursor in O(1) RAM: `lag_reader` starts at row 0 and advances
+    // in lockstep with `reader` once `i >= off`.
+    let mut reader = part_file.reader()?;
+    let mut lag_reader = part_file.reader()?;
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let base = &rec[..base_width];
+        let v = if i >= off {
+            match lag_reader.next_row()? {
+                Some(target) => expr::eval_row(&call.args[0], &target[..base_width], &[], env)?,
+                None => Value::Null,
+            }
+        } else if let Some(def_e) = call.args.get(2) {
+            expr::eval_row(def_e, base, &[], env)?
+        } else {
+            Value::Null
+        };
+        out.append_row(&[v])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn eval_spilled_lead_stream(
+    call: &WindowCall,
+    part_file: &SpillFile,
+    base_width: usize,
+    off: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let mut reader = part_file.reader()?;
+    let mut ahead = part_file.reader()?;
+    for step in 0..off {
+        if step.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        if ahead.next_row()?.is_none() {
+            break;
+        }
+    }
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let base = &rec[..base_width];
+        let v = if let Some(target_rec) = ahead.next_row()? {
+            expr::eval_row(&call.args[0], &target_rec[..base_width], &[], env)?
+        } else if let Some(def_e) = call.args.get(2) {
+            expr::eval_row(def_e, base, &[], env)?
+        } else {
+            Value::Null
+        };
+        out.append_row(&[v])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_spilled_value_nav(
     call: &WindowCall,
     frame: &WindowFrame,
     part_file: &SpillFile,
     base_width: usize,
+    has_order: bool,
     env: &Env<'_>,
     out: &mut SpillFile,
 ) -> Result<()> {
@@ -768,34 +855,224 @@ fn eval_spilled_value_nav(
             Some(rec) => expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?,
             None => return Ok(()),
         };
-        for _ in 0..m {
-            out.append_row(std::slice::from_ref(&first))?;
-        }
-        return Ok(());
+        return emit_repeated_value(&first, m, env, out);
     }
     if call.func == WindowFunc::LastValue
         && matches!(frame.end, WindowFrameBound::UnboundedFollowing)
     {
         let mut last = Value::Null;
+        let mut i = 0usize;
         while let Some(rec) = reader.next_row()? {
+            if i.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+            i += 1;
         }
-        for _ in 0..m {
-            out.append_row(std::slice::from_ref(&last))?;
-        }
-        return Ok(());
+        return emit_repeated_value(&last, m, env, out);
     }
-    if call.func == WindowFunc::LastValue
-        && frame.units == WindowFrameUnits::Rows
-        && matches!(frame.end, WindowFrameBound::CurrentRow)
+    if call.func == WindowFunc::LastValue && matches!(frame.end, WindowFrameBound::CurrentRow) {
+        return eval_spilled_last_value_current(
+            call,
+            frame,
+            &mut reader,
+            base_width,
+            has_order,
+            env,
+            out,
+        );
+    }
+    if call.func == WindowFunc::NthValue
+        && matches!(frame.start, WindowFrameBound::UnboundedPreceding)
+        && matches!(
+            frame.end,
+            WindowFrameBound::UnboundedFollowing | WindowFrameBound::CurrentRow
+        )
     {
-        while let Some(rec) = reader.next_row()? {
-            let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-            out.append_row(&[v])?;
-        }
-        return Ok(());
+        return eval_spilled_nth_value(
+            call,
+            frame,
+            &mut reader,
+            base_width,
+            m,
+            has_order,
+            env,
+            out,
+        );
     }
     Err(Error::MemoryBudgetExceeded { used: m, budget: 0 })
+}
+
+fn emit_repeated_value(
+    val: &Value,
+    count: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    for i in 0..count {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        out.append_row(std::slice::from_ref(val))?;
+    }
+    Ok(())
+}
+
+/// Streams a spilled partition grouped by equal `ORDER BY` peer keys, invoking
+/// `on_row(state, idx, base)` for each row and `on_peer_end(state, end_excl, peer_count)` at the
+/// end of every peer group.
+fn for_each_peer_group<S>(
+    reader: &mut rizzdb_txn::SpillReader,
+    base_width: usize,
+    has_order: bool,
+    env: &Env<'_>,
+    state: &mut S,
+    mut on_row: impl FnMut(&mut S, usize, &[Value]) -> Result<()>,
+    mut on_peer_end: impl FnMut(&S, usize, usize) -> Result<()>,
+) -> Result<()> {
+    let mut prev_ok: Option<Vec<Value>> = None;
+    let mut peer_count = 0usize;
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let okey = &rec[base_width..];
+        let new_peer = has_order && prev_ok.as_deref().is_some_and(|p| !keys_equal(p, okey));
+        if new_peer && peer_count > 0 {
+            on_peer_end(state, i, peer_count)?;
+            peer_count = 0;
+        }
+        if prev_ok.is_none() || new_peer {
+            prev_ok = Some(okey.to_vec());
+        }
+        on_row(state, i, &rec[..base_width])?;
+        peer_count += 1;
+        i += 1;
+    }
+    if peer_count > 0 {
+        on_peer_end(state, i, peer_count)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_spilled_last_value_current(
+    call: &WindowCall,
+    frame: &WindowFrame,
+    reader: &mut rizzdb_txn::SpillReader,
+    base_width: usize,
+    has_order: bool,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    if frame.units == WindowFrameUnits::Rows {
+        let mut i = 0usize;
+        while let Some(rec) = reader.next_row()? {
+            if i.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
+            let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+            out.append_row(&[v])?;
+            i += 1;
+        }
+        return Ok(());
+    }
+    let mut peer_last = Value::Null;
+    for_each_peer_group(
+        reader,
+        base_width,
+        has_order,
+        env,
+        &mut peer_last,
+        |last, _i, base| {
+            *last = expr::eval_row(&call.args[0], base, &[], env)?;
+            Ok(())
+        },
+        |last, _end, count| emit_repeated_value(last, count, env, out),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_spilled_nth_value(
+    call: &WindowCall,
+    frame: &WindowFrame,
+    reader: &mut rizzdb_txn::SpillReader,
+    base_width: usize,
+    m: usize,
+    has_order: bool,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let nth_opt =
+        const_signed_int_offset(&call.args[1], env, "NTH_VALUE argument must be an integer")?
+            .ok_or(Error::MemoryBudgetExceeded { used: m, budget: 0 })?;
+    let Some(nth) = nth_opt else {
+        return emit_repeated_value(&Value::Null, m, env, out);
+    };
+    if nth <= 0 {
+        return Err(Error::InvalidQuery {
+            message: "argument of nth_value must be greater than zero".to_owned(),
+        });
+    }
+    let target_idx = usize::try_from(nth - 1).unwrap_or(usize::MAX);
+    let mut nth_val = Value::Null;
+    if matches!(frame.end, WindowFrameBound::UnboundedFollowing) {
+        if target_idx < m {
+            let mut i = 0usize;
+            while let Some(rec) = reader.next_row()? {
+                if i.is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
+                if i == target_idx {
+                    nth_val = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        return emit_repeated_value(&nth_val, m, env, out);
+    }
+    if frame.units == WindowFrameUnits::Rows {
+        let mut i = 0usize;
+        while let Some(rec) = reader.next_row()? {
+            if i.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
+            if i == target_idx {
+                nth_val = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+            }
+            let emit = if i >= target_idx {
+                &nth_val
+            } else {
+                &Value::Null
+            };
+            out.append_row(std::slice::from_ref(emit))?;
+            i += 1;
+        }
+        return Ok(());
+    }
+    for_each_peer_group(
+        reader,
+        base_width,
+        has_order,
+        env,
+        &mut nth_val,
+        |val, i, base| {
+            if i == target_idx {
+                *val = expr::eval_row(&call.args[0], base, &[], env)?;
+            }
+            Ok(())
+        },
+        |val, end_excl, count| {
+            let emit = if target_idx < end_excl {
+                val
+            } else {
+                &Value::Null
+            };
+            emit_repeated_value(emit, count, env, out)
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -817,93 +1094,27 @@ fn eval_spilled_agg(
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::UnboundedFollowing)
     {
-        let mut agg_mem = Reservation::new(env.rc);
-        let mut state = AggState::new(agg_func).with_input(input_ty);
-        let mut reader = part_file.reader()?;
-        let mut i = 0usize;
-        while let Some(rec) = reader.next_row()? {
-            if i.is_multiple_of(256) {
-                env.rc.check_cancel()?;
-            }
-            if let Some(v) = eval_agg_arg(call, &rec[..base_width], env)? {
-                if is_star {
-                    state.push_star();
-                } else {
-                    state.push(v, &mut agg_mem)?;
-                }
-            }
-            i += 1;
-        }
-        let res = state.finish()?;
-        for _ in 0..m {
-            out.append_row(std::slice::from_ref(&res))?;
-        }
-        return Ok(());
+        return eval_spilled_agg_whole(
+            call, agg_func, input_ty, is_star, part_file, base_width, m, env, out,
+        );
     }
 
     // 2. Running-prefix O(1)-RAM pass (`UNBOUNDED PRECEDING .. CURRENT ROW`).
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::CurrentRow)
     {
-        let mut agg_mem = Reservation::new(env.rc);
-        let mut state = AggState::new(agg_func).with_input(input_ty);
-        let mut reader = part_file.reader()?;
-        if frame.units == WindowFrameUnits::Rows {
-            let mut i = 0usize;
-            while let Some(rec) = reader.next_row()? {
-                if i.is_multiple_of(256) {
-                    env.rc.check_cancel()?;
-                }
-                if let Some(v) = eval_agg_arg(call, &rec[..base_width], env)? {
-                    if is_star {
-                        state.push_star();
-                    } else {
-                        state.push(v, &mut agg_mem)?;
-                    }
-                }
-                let snap = state.clone().finish()?;
-                out.append_row(&[snap])?;
-                i += 1;
-            }
-        } else {
-            let mut prev_ok: Option<Vec<Value>> = None;
-            let mut peer_count = 0usize;
-            let mut i = 0usize;
-            while let Some(rec) = reader.next_row()? {
-                if i.is_multiple_of(256) {
-                    env.rc.check_cancel()?;
-                }
-                let okey = &rec[base_width..];
-                let new_peer =
-                    has_order && prev_ok.as_deref().is_some_and(|p| !keys_equal(p, okey));
-                if new_peer && peer_count > 0 {
-                    let snap = state.clone().finish()?;
-                    for _ in 0..peer_count {
-                        out.append_row(std::slice::from_ref(&snap))?;
-                    }
-                    peer_count = 0;
-                }
-                if prev_ok.is_none() || new_peer {
-                    prev_ok = Some(okey.to_vec());
-                }
-                if let Some(v) = eval_agg_arg(call, &rec[..base_width], env)? {
-                    if is_star {
-                        state.push_star();
-                    } else {
-                        state.push(v, &mut agg_mem)?;
-                    }
-                }
-                peer_count += 1;
-                i += 1;
-            }
-            if peer_count > 0 {
-                let snap = state.finish()?;
-                for _ in 0..peer_count {
-                    out.append_row(std::slice::from_ref(&snap))?;
-                }
-            }
-        }
-        return Ok(());
+        return eval_spilled_agg_running(
+            call,
+            agg_func,
+            input_ty,
+            is_star,
+            frame.units,
+            part_file,
+            base_width,
+            has_order,
+            env,
+            out,
+        );
     }
 
     // 3. Sliding `ROWS BETWEEN N PRECEDING AND M FOLLOWING` via 2-pointer `SpillReader`s.
@@ -946,6 +1157,97 @@ fn eval_spilled_agg(
     Err(Error::MemoryBudgetExceeded { used: m, budget: 0 })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_spilled_agg_whole(
+    call: &WindowCall,
+    agg_func: AggFunc,
+    input_ty: Option<rizzdb_core::DataType>,
+    is_star: bool,
+    part_file: &SpillFile,
+    base_width: usize,
+    m: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let mut agg_mem = Reservation::new(env.rc);
+    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut reader = part_file.reader()?;
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        if let Some(v) = eval_agg_arg(call, &rec[..base_width], env)? {
+            if is_star {
+                state.push_star();
+            } else {
+                state.push(v, &mut agg_mem)?;
+            }
+        }
+        i += 1;
+    }
+    let res = state.finish()?;
+    emit_repeated_value(&res, m, env, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_spilled_agg_running(
+    call: &WindowCall,
+    agg_func: AggFunc,
+    input_ty: Option<rizzdb_core::DataType>,
+    is_star: bool,
+    units: WindowFrameUnits,
+    part_file: &SpillFile,
+    base_width: usize,
+    has_order: bool,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    let mut agg_mem = Reservation::new(env.rc);
+    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut reader = part_file.reader()?;
+    if units == WindowFrameUnits::Rows {
+        let mut i = 0usize;
+        while let Some(rec) = reader.next_row()? {
+            if i.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
+            if let Some(v) = eval_agg_arg(call, &rec[..base_width], env)? {
+                if is_star {
+                    state.push_star();
+                } else {
+                    state.push(v, &mut agg_mem)?;
+                }
+            }
+            let snap = state.clone().finish()?;
+            out.append_row(&[snap])?;
+            i += 1;
+        }
+        return Ok(());
+    }
+    for_each_peer_group(
+        &mut reader,
+        base_width,
+        has_order,
+        env,
+        &mut state,
+        |st, _i, base| {
+            if let Some(v) = eval_agg_arg(call, base, env)? {
+                if is_star {
+                    st.push_star();
+                } else {
+                    st.push(v, &mut agg_mem)?;
+                }
+            }
+            Ok(())
+        },
+        |st, _end, count| {
+            let snap = st.clone().finish()?;
+            emit_repeated_value(&snap, count, env, out)
+        },
+    )
+}
+
 /// Evaluates any non-invertible aggregate (e.g. `Decimal`/`Float64` `SUM`/`AVG`) over a bounded
 /// `ROWS BETWEEN n_pre PRECEDING AND n_fol FOLLOWING` frame on a spilled partition using a
 /// bounded ring buffer of size `n_pre + n_fol + 1`.
@@ -972,8 +1274,11 @@ fn eval_spilled_sliding_rows_ring(
             env.rc.check_cancel()?;
         }
         let lo = i.saturating_sub(n_pre);
-        let hi = (i.saturating_add(n_fol) + 1).min(m);
+        let hi = i.saturating_add(n_fol).saturating_add(1).min(m);
         while head_idx < hi {
+            if head_idx.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             let Some(rec) = head.next_row()? else {
                 break;
             };
@@ -1031,9 +1336,12 @@ fn eval_spilled_sliding_rows_inv(
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        let target_end = i.saturating_add(n_fol).min(m - 1);
+        let target_end = i.saturating_add(n_fol).min(m.saturating_sub(1));
         let target_start = i.saturating_sub(n_pre);
         while head_idx <= target_end {
+            if head_idx.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             if let Some(rec) = head.next_row()? {
                 let v = eval_agg_arg(call, &rec[..base_width], env)?;
                 inv.push(v.as_ref());
@@ -1041,6 +1349,9 @@ fn eval_spilled_sliding_rows_inv(
             head_idx += 1;
         }
         while tail_idx < target_start {
+            if tail_idx.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             if let Some(rec) = tail.next_row()? {
                 let v = eval_agg_arg(call, &rec[..base_width], env)?;
                 inv.retract(v.as_ref());
@@ -1065,19 +1376,22 @@ fn eval_spilled_sliding_rows_ext(
     env: &Env<'_>,
     out: &mut SpillFile,
 ) -> Result<()> {
-    let mut dq = MonotonicDeque::new(is_max);
+    let mut dq = MonotonicDeque::new(is_max, env.rc);
     let mut head = part_file.reader()?;
     let mut head_idx = 0usize;
     for i in 0..m {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        let target_end = i.saturating_add(n_fol).min(m - 1);
+        let target_end = i.saturating_add(n_fol).min(m.saturating_sub(1));
         let target_start = i.saturating_sub(n_pre);
         while head_idx <= target_end {
+            if head_idx.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             if let Some(rec) = head.next_row()? {
                 let v = eval_agg_arg(call, &rec[..base_width], env)?;
-                dq.push(head_idx, v.as_ref());
+                dq.push(head_idx, v.as_ref())?;
             }
             head_idx += 1;
         }

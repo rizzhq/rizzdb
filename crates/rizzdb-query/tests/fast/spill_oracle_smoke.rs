@@ -28,6 +28,26 @@ fn spill_equivalence_and_memory_manager_smoke_column() {
     });
 }
 
+#[test]
+fn pre_agg_join_fallback_and_monotonic_deque_budget_row() {
+    rizzdb_seed::for_seeds([0x5B11_0002u64], |seed| {
+        spill_oracle_harness::run_pre_agg_join_fallback_and_monotonic_deque_budget(
+            seed,
+            RowStorage::Lsm,
+        );
+    });
+}
+
+#[test]
+fn pre_agg_join_fallback_and_monotonic_deque_budget_column() {
+    rizzdb_seed::for_seeds([0x5B11_C012u64], |seed| {
+        spill_oracle_harness::run_pre_agg_join_fallback_and_monotonic_deque_budget(
+            seed,
+            RowStorage::Column,
+        );
+    });
+}
+
 /// Simulated allocation failure (`MemoryManager::set_fail_allocations`) on SQL query execution
 /// returns `Error::MemoryBudgetExceeded` cleanly without leaking memory reservations or spill
 /// files, and leaves the engine healthy for subsequent queries and writes.

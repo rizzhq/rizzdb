@@ -4617,3 +4617,65 @@ fn pgwire_array_column_materialization_enforces_query_memory_limit() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_spilled_lag_lead_large_offset_bounded_memory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            query_memory_limit: Some(128 * 1024),
+            ..Default::default()
+        },
+    )
+    .expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+    c.simple_query("CREATE TABLE lag_wire (id INT PRIMARY KEY, body TEXT)");
+    let pad = "x".repeat(512);
+    let mut vals = Vec::with_capacity(400);
+    for id in 0..400 {
+        vals.push(format!("({id}, '{pad}-{id:04}')"));
+    }
+    for chunk in vals.chunks(100) {
+        let (msgs, status) =
+            c.simple_query(&format!("INSERT INTO lag_wire VALUES {}", chunk.join(", ")));
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "insert failed: {msgs:?}"
+        );
+    }
+
+    // Tight 128 KiB pool forces window partition spill; i64::MAX and large offsets must stream in
+    // O(1) RAM without OOM/overflow and return exact defaults.
+    let (msgs, status) = c.simple_query(
+        "SELECT id, LAG(id, 9223372036854775807, -1) OVER (ORDER BY body, id) AS lg_max, \
+         LAG(id, 3, -9) OVER (ORDER BY body, id) AS lg3, \
+         LEAD(id, 9223372036854775807, -2) OVER (ORDER BY body, id) AS ld_max \
+         FROM lag_wire ORDER BY id ASC LIMIT 5",
+    );
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().all(|m| m.tag != b'E'),
+        "spilled LAG/LEAD over pgwire failed: {msgs:?}"
+    );
+    let data_rows: Vec<_> = msgs.iter().filter(|m| m.tag == b'D').collect();
+    assert_eq!(data_rows.len(), 5);
+    assert_eq!(
+        handle.database_metrics().query_memory_used_bytes,
+        0,
+        "query memory must return to 0 after spilled LAG/LEAD"
+    );
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

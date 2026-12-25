@@ -21,10 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use rizzdb_core::ast::AggFunc;
 use rizzdb_core::profile::{Counter, capture};
 use rizzdb_core::{MemoryClass, Value};
 use rizzdb_log::{SimVfs, Vfs};
 use rizzdb_query::{QueryMemoryPool, Statement, StreamItem, execute_sql, prepare_sql};
+use rizzdb_sql::WindowFunc;
 use rizzdb_txn::{Engine, EngineConfig, RowStorage};
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,7 @@ enum OpFamily {
     WithRecursive,
     Correlated,
     StringAggDistinct,
+    PreAggJoin,
     Combined,
 }
 
@@ -354,6 +357,208 @@ fn build_dataset(
     (vfs, engine, rng)
 }
 
+#[derive(Clone, Copy)]
+enum WindowSpecGroup {
+    /// `ORDER BY body DESC NULLS LAST, id ASC` (single large spilled partition with wide rows).
+    WideOrder,
+    /// `ORDER BY grp ASC NULLS FIRST` (peer-group ties + NULL peers).
+    PeerOrder,
+    /// `PARTITION BY grp ORDER BY amt ASC NULLS FIRST, id ASC` (multi-partition).
+    Partitioned,
+}
+
+/// Compile-time exhaustive mapping from every [`WindowFunc`] variant (no `_ =>` wildcard) to its
+/// spill-equivalence SQL expression(s) grouped by shared `OVER (...)` specification. Adding a new
+/// [`WindowFunc`] variant forces adding a matching spill oracle expression here.
+fn window_func_spill_exprs(func: WindowFunc) -> Vec<(WindowSpecGroup, &'static str)> {
+    match func {
+        WindowFunc::RowNumber => vec![(
+            WindowSpecGroup::WideOrder,
+            "ROW_NUMBER() OVER (ORDER BY body DESC NULLS LAST, id ASC) AS rn",
+        )],
+        WindowFunc::Rank => vec![(
+            WindowSpecGroup::PeerOrder,
+            "RANK() OVER (ORDER BY grp ASC NULLS FIRST) AS rnk",
+        )],
+        WindowFunc::DenseRank => vec![(
+            WindowSpecGroup::PeerOrder,
+            "DENSE_RANK() OVER (ORDER BY grp ASC NULLS FIRST) AS drnk",
+        )],
+        WindowFunc::PercentRank => vec![(
+            WindowSpecGroup::PeerOrder,
+            "PERCENT_RANK() OVER (ORDER BY grp ASC NULLS FIRST) AS prnk",
+        )],
+        WindowFunc::CumeDist => vec![(
+            WindowSpecGroup::PeerOrder,
+            "CUME_DIST() OVER (ORDER BY grp ASC NULLS FIRST) AS cdist",
+        )],
+        WindowFunc::Ntile => vec![(
+            WindowSpecGroup::WideOrder,
+            "NTILE(7) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS bkt",
+        )],
+        WindowFunc::Lag => vec![
+            (
+                WindowSpecGroup::WideOrder,
+                "LAG(amt, 3) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS lg3",
+            ),
+            (
+                WindowSpecGroup::WideOrder,
+                "LAG(amt, 0) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS lg0",
+            ),
+            (
+                WindowSpecGroup::WideOrder,
+                "LAG(amt, -2) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS lg_neg",
+            ),
+            // Huge and `i64::MAX` offsets must stream in O(1) RAM without OOM/overflow.
+            (
+                WindowSpecGroup::WideOrder,
+                "LAG(amt, 9223372036854775807, DECIMAL '-1.00') OVER (ORDER BY body DESC NULLS LAST, id ASC) AS lg_max",
+            ),
+            (
+                WindowSpecGroup::WideOrder,
+                "LAG(amt, NULL) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS lg_null",
+            ),
+        ],
+        WindowFunc::Lead => vec![
+            (
+                WindowSpecGroup::WideOrder,
+                "LEAD(amt, 3) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS ld3",
+            ),
+            (
+                WindowSpecGroup::WideOrder,
+                "LEAD(amt, -2) OVER (ORDER BY body DESC NULLS LAST, id ASC) AS ld_neg",
+            ),
+            (
+                WindowSpecGroup::WideOrder,
+                "LEAD(amt, 9223372036854775807, DECIMAL '-2.00') OVER (ORDER BY body DESC NULLS LAST, id ASC) AS ld_max",
+            ),
+        ],
+        WindowFunc::FirstValue => vec![(
+            WindowSpecGroup::WideOrder,
+            "FIRST_VALUE(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS fv",
+        )],
+        WindowFunc::LastValue => vec![
+            (
+                WindowSpecGroup::WideOrder,
+                "LAST_VALUE(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS lv_row",
+            ),
+            (
+                WindowSpecGroup::PeerOrder,
+                "LAST_VALUE(amt) OVER (ORDER BY grp ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS lv_peer",
+            ),
+        ],
+        WindowFunc::NthValue => vec![
+            (
+                WindowSpecGroup::WideOrder,
+                "NTH_VALUE(amt, 5) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nv_all",
+            ),
+            (
+                WindowSpecGroup::PeerOrder,
+                "NTH_VALUE(amt, 3) OVER (ORDER BY grp ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nv_peer",
+            ),
+        ],
+        WindowFunc::Agg(AggFunc::Sum) => vec![(
+            WindowSpecGroup::WideOrder,
+            "SUM(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS win_sum",
+        )],
+        WindowFunc::Agg(AggFunc::Avg) => vec![(
+            WindowSpecGroup::Partitioned,
+            "AVG(amt) OVER (PARTITION BY grp ORDER BY amt ASC NULLS FIRST, id ASC) AS grp_avg",
+        )],
+        WindowFunc::Agg(AggFunc::Min) => vec![(
+            // Exercises metered `MonotonicDeque` over spilled sliding `MIN`.
+            WindowSpecGroup::WideOrder,
+            "MIN(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN 4 PRECEDING AND 4 FOLLOWING) AS win_min",
+        )],
+        WindowFunc::Agg(AggFunc::Max) => vec![(
+            // Exercises metered `MonotonicDeque` over spilled sliding `MAX`.
+            WindowSpecGroup::WideOrder,
+            "MAX(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN 4 PRECEDING AND 4 FOLLOWING) AS win_max",
+        )],
+        WindowFunc::Agg(AggFunc::Count) => vec![
+            // Exercises spilled `RANGE` and `GROUPS` peer-group frames.
+            (
+                WindowSpecGroup::PeerOrder,
+                "COUNT(*) OVER (ORDER BY grp ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rng_cnt",
+            ),
+            (
+                WindowSpecGroup::PeerOrder,
+                "COUNT(amt) OVER (ORDER BY grp ASC NULLS FIRST GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS grp_cnt",
+            ),
+        ],
+        WindowFunc::Agg(
+            AggFunc::CountDistinct
+            | AggFunc::SumDistinct
+            | AggFunc::AvgDistinct
+            | AggFunc::BoolAnd
+            | AggFunc::BoolOr
+            | AggFunc::ArrayAgg
+            | AggFunc::ArrayAggDistinct
+            | AggFunc::StringAgg
+            | AggFunc::StringAggDistinct,
+        ) => vec![],
+    }
+}
+
+fn all_window_func_spill_queries() -> Vec<GeneratedQuery> {
+    let variants = [
+        WindowFunc::RowNumber,
+        WindowFunc::Rank,
+        WindowFunc::DenseRank,
+        WindowFunc::PercentRank,
+        WindowFunc::CumeDist,
+        WindowFunc::Ntile,
+        WindowFunc::Lag,
+        WindowFunc::Lead,
+        WindowFunc::FirstValue,
+        WindowFunc::LastValue,
+        WindowFunc::NthValue,
+        WindowFunc::Agg(AggFunc::Count),
+        WindowFunc::Agg(AggFunc::Sum),
+        WindowFunc::Agg(AggFunc::Avg),
+        WindowFunc::Agg(AggFunc::Min),
+        WindowFunc::Agg(AggFunc::Max),
+    ];
+    let mut wide_exprs = Vec::new();
+    let mut peer_exprs = Vec::new();
+    let mut part_exprs = Vec::new();
+    for v in variants {
+        for (grp, expr) in window_func_spill_exprs(v) {
+            match grp {
+                WindowSpecGroup::WideOrder => wide_exprs.push(expr),
+                WindowSpecGroup::PeerOrder => peer_exprs.push(expr),
+                WindowSpecGroup::Partitioned => part_exprs.push(expr),
+            }
+        }
+    }
+    vec![
+        GeneratedQuery {
+            family: OpFamily::Window,
+            ordered: true,
+            sql: format!(
+                "SELECT id, grp, body, {} FROM t_main ORDER BY id ASC",
+                wide_exprs.join(", ")
+            ),
+        },
+        GeneratedQuery {
+            family: OpFamily::Window,
+            ordered: true,
+            sql: format!(
+                "SELECT id, grp, body, {} FROM t_main ORDER BY id ASC",
+                peer_exprs.join(", ")
+            ),
+        },
+        GeneratedQuery {
+            family: OpFamily::Window,
+            ordered: true,
+            sql: format!(
+                "SELECT id, grp, body, {} FROM t_main ORDER BY id ASC",
+                part_exprs.join(", ")
+            ),
+        },
+    ]
+}
+
 fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
     // Baseline queries guaranteeing every spilling operator family runs at least once per seed.
     let mut queries = vec![
@@ -398,19 +603,14 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
             sql: "SELECT DISTINCT l.grp, l.amt, l.body FROM t_main l LEFT JOIN t_right r ON l.grp = r.k ORDER BY l.amt ASC NULLS LAST, l.body DESC NULLS FIRST, l.grp ASC NULLS LAST LIMIT 120 OFFSET 15".to_owned(),
         },
         GeneratedQuery {
-            family: OpFamily::Window,
+            family: OpFamily::WithRecursive,
             ordered: true,
-            sql: "SELECT id, grp, body, ROW_NUMBER() OVER (ORDER BY body DESC NULLS LAST, id ASC) AS rn, SUM(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS win_sum FROM t_main ORDER BY id ASC".to_owned(),
-        },
-        GeneratedQuery {
-            family: OpFamily::Window,
-            ordered: true,
-            sql: "SELECT id, grp, body, AVG(amt) OVER (PARTITION BY grp ORDER BY amt ASC NULLS FIRST, id ASC) AS grp_avg FROM t_main ORDER BY id ASC".to_owned(),
+            sql: "WITH RECURSIVE r(n, payload) AS (SELECT 1, body FROM t_main WHERE id = 1 UNION ALL SELECT n + 1, payload FROM r WHERE n < 450) SELECT n, length(payload) FROM r ORDER BY n ASC".to_owned(),
         },
         GeneratedQuery {
             family: OpFamily::WithRecursive,
             ordered: true,
-            sql: "WITH RECURSIVE r(n, payload) AS (SELECT 1, body FROM t_main WHERE id = 1 UNION ALL SELECT n + 1, payload FROM r WHERE n < 450) SELECT n, length(payload) FROM r ORDER BY n ASC".to_owned(),
+            sql: "WITH RECURSIVE r(n, payload) AS (SELECT 1, body FROM t_main WHERE id = 1 UNION SELECT CASE WHEN n < 420 THEN n + 1 ELSE 1 END, payload FROM r) SELECT n, length(payload) FROM r ORDER BY n ASC".to_owned(),
         },
         GeneratedQuery {
             family: OpFamily::SetOp,
@@ -437,7 +637,14 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
             ordered: false,
             sql: "SELECT grp, STRING_AGG(DISTINCT body, '|' ORDER BY body) FROM t_main GROUP BY grp".to_owned(),
         },
+        // Star-schema PreAggJoin reagg: generous pool uses PreAggJoin, tight pool falls back cleanly.
+        GeneratedQuery {
+            family: OpFamily::PreAggJoin,
+            ordered: false,
+            sql: "SELECT d.note, COUNT(*), SUM(f.amt), AVG(f.amt) FROM t_main f INNER JOIN t_third d ON d.id = f.grp GROUP BY d.note".to_owned(),
+        },
     ];
+    queries.extend(all_window_func_spill_queries());
 
     let order_cols = ["grp", "tag", "amt", "body", "flag"];
     let dirs = ["ASC", "DESC"];
@@ -677,4 +884,154 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
     }
 
     verify_cancel_and_error_cleanup(&vfs, &engine, &generous_pool, &tight_pool, seed);
+}
+
+/// Verifies `PreAggJoin` soft-reserve fallback (both `should_use` upfront rejection and `try_run`
+/// wide-row `prescan_dim` fallback) to Grace hash join + spilled aggregate, plus `MonotonicDeque`
+/// `Reservation` budget enforcement with zero leaks on `storage`.
+#[allow(dead_code)]
+pub fn run_pre_agg_join_fallback_and_monotonic_deque_budget(seed: u64, storage: RowStorage) {
+    let vfs = Arc::new(SimVfs::new(seed));
+    let mut cfg = EngineConfig {
+        row_storage: storage,
+        inline_value_threshold: 128,
+        stream_batch_rows: 128,
+        ..EngineConfig::default()
+    };
+    cfg.durable.preallocate = false;
+    let engine = Engine::create(vfs.clone(), cfg).expect("create engine");
+    let mgr = engine.memory_manager();
+    let generous_pool = QueryMemoryPool::with_manager(256 << 20, mgr.clone());
+
+    // 1. PreAggJoin reagg:
+    //    (a) `should_use` fallback when estimated working set exceeds `FREE_BYTES + pool` (500 dim
+    //        rows × 4 fan-in = 2,000 fact rows), verified via EXPLAIN + spilled execution parity.
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_paj_dim (id INT PRIMARY KEY, grp_txt TEXT)",
+    )
+    .expect("create t_paj_dim");
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_paj_fact (id INT PRIMARY KEY, dim_id INT, v INT)",
+    )
+    .expect("create t_paj_fact");
+    let pad = "p".repeat(600);
+    let dim_vals: Vec<String> = (0..500).map(|i| format!("({i}, '{pad}-{i:04}')")).collect();
+    insert_chunked(&engine, "t_paj_dim", &dim_vals);
+    let fact_vals: Vec<String> = (0..2_000)
+        .map(|i| format!("({i}, {}, {})", i % 500, (i * 7) % 100))
+        .collect();
+    insert_chunked(&engine, "t_paj_fact", &fact_vals);
+
+    let paj_sql = "SELECT d.grp_txt, COUNT(*), SUM(f.v), AVG(f.v) FROM t_paj_fact f INNER JOIN t_paj_dim d ON d.id = f.dim_id GROUP BY d.grp_txt";
+    let gen_explain = execute_sql(&engine, &format!("EXPLAIN {paj_sql}")).expect("explain paj");
+    let gen_plan = format!("{gen_explain:?}");
+    assert!(
+        gen_plan.contains("PreAggJoin"),
+        "seed={seed} ({storage:?}): expected PreAggJoin under generous pool, got {gen_plan}"
+    );
+    let mut gen_out = stream_query(&engine, &generous_pool, paj_sql, seed);
+    assert_no_leaks(&vfs, &engine, &generous_pool, seed, "generous PreAggJoin");
+
+    let very_tight = QueryMemoryPool::with_manager(256 * 1024, mgr.clone());
+    let tight_stmt = Arc::new(Statement::new().metered(Some(&very_tight)));
+    let tight_explain_res =
+        rizzdb_query::execute_sql_with(&engine, &format!("EXPLAIN {paj_sql}"), &tight_stmt)
+            .expect("tight explain");
+    let tight_plan = format!("{tight_explain_res:?}");
+    assert!(
+        !tight_plan.contains("PreAggJoin"),
+        "seed={seed} ({storage:?}): expected PreAggJoin to fall back under 256 KiB pool, got {tight_plan}"
+    );
+    assert_no_leaks(&vfs, &engine, &very_tight, seed, "tight PreAggJoin EXPLAIN");
+
+    let mut tight_out = stream_query(&engine, &very_tight, paj_sql, seed);
+    assert!(
+        tight_out.spill_bytes > 0 && tight_out.spill_files > 0,
+        "seed={seed} ({storage:?}): expected tight 256 KiB PreAggJoin fallback to spill"
+    );
+    assert_results_equal(
+        seed,
+        storage,
+        paj_sql,
+        false,
+        &mut gen_out.rows,
+        &mut tight_out.rows,
+    );
+    assert_no_leaks(
+        &vfs,
+        &engine,
+        &very_tight,
+        seed,
+        "tight PreAggJoin fallback",
+    );
+
+    //    (b) Defense-in-depth `try_run` fallback when row-count estimate is small (300 dim rows)
+    //        but wide TEXT payloads (~1.4 KiB each) overflow the pool during `prescan_dim`.
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_paj_wide_dim (id INT PRIMARY KEY, wide TEXT)",
+    )
+    .expect("create t_paj_wide_dim");
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_paj_wide_fact (id INT PRIMARY KEY, dim_id INT, v INT)",
+    )
+    .expect("create t_paj_wide_fact");
+    let wide_pad = "w".repeat(1_400);
+    let wide_dim_vals: Vec<String> = (0..300)
+        .map(|i| format!("({i}, '{wide_pad}-{i:04}')"))
+        .collect();
+    insert_chunked(&engine, "t_paj_wide_dim", &wide_dim_vals);
+    let wide_fact_vals: Vec<String> = (0..1_200)
+        .map(|i| format!("({i}, {}, {})", i % 300, i % 50))
+        .collect();
+    insert_chunked(&engine, "t_paj_wide_fact", &wide_fact_vals);
+
+    let wide_sql = "SELECT d.wide, COUNT(*), SUM(f.v) FROM t_paj_wide_fact f INNER JOIN t_paj_wide_dim d ON d.id = f.dim_id GROUP BY d.wide";
+    let mut wide_gen = stream_query(&engine, &generous_pool, wide_sql, seed);
+    assert_no_leaks(
+        &vfs,
+        &engine,
+        &generous_pool,
+        seed,
+        "generous wide PreAggJoin",
+    );
+    let mut wide_tight = stream_query(&engine, &very_tight, wide_sql, seed);
+    assert!(
+        wide_tight.spill_bytes > 0 && wide_tight.spill_files > 0,
+        "seed={seed} ({storage:?}): expected wide-dim PreAggJoin try_run fallback to spill"
+    );
+    assert_results_equal(
+        seed,
+        storage,
+        wide_sql,
+        false,
+        &mut wide_gen.rows,
+        &mut wide_tight.rows,
+    );
+    assert_no_leaks(&vfs, &engine, &very_tight, seed, "wide PreAggJoin fallback");
+
+    // 2. Metered MonotonicDeque: sliding MAX over strictly descending wide TEXT values (`grp_txt`)
+    //    keeps all 500 rows queued in the deque (~300 KiB > `FREE_BYTES + 16 KiB`), failing cleanly
+    //    with `MemoryBudgetExceeded` (not OOM) and leaking 0 bytes.
+    let tiny_pool = QueryMemoryPool::with_manager(16 * 1024, mgr);
+    let dq_sql = "SELECT id, MAX(grp_txt) OVER (ORDER BY grp_txt DESC NULLS LAST ROWS BETWEEN 500 PRECEDING AND 500 FOLLOWING) FROM t_paj_dim";
+    let prep = prepare_sql(dq_sql).expect("prepare sliding MAX(grp_txt)");
+    let st = Arc::new(Statement::new().metered(Some(&tiny_pool)));
+    let ro = engine.begin_read_only();
+    let res = st.run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())));
+    drop(ro);
+    assert!(
+        matches!(res, Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })),
+        "seed={seed} ({storage:?}): expected MemoryBudgetExceeded from metered MonotonicDeque on tiny 16 KiB pool, got {res:?}"
+    );
+    assert_no_leaks(
+        &vfs,
+        &engine,
+        &tiny_pool,
+        seed,
+        "tiny MonotonicDeque budget",
+    );
 }
