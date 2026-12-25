@@ -297,7 +297,7 @@ class RecordsTest(unittest.TestCase):
     def test_new_issue_avoids_extra_names_and_is_base32_with_letter(self) -> None:
         rid = records.next_id(records.ISSUE, [], extra_names=["4k9m-remote.md"])
         self.assertRegex(rid, r"^IS-[0-9a-hjkmnp-tv-z]{4}$")
-        self.assertFalse(rid[4:].isdigit())
+        self.assertFalse(rid.removeprefix("IS-").isdigit())
         chars = iter("4k9m9x2v")
         rid2 = records.next_id(
             records.ISSUE, [], extra_names=["4k9m-remote.md"], rng=lambda _alphabet: next(chars)
