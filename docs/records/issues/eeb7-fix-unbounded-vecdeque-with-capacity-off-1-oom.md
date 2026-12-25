@@ -3,6 +3,7 @@ id: IS-eeb7
 title: "Fix unbounded VecDeque::with_capacity(off + 1) OOM/overflow in spilled LAG window evaluation"
 status: planned
 priority: P0
+milestone: MS-0049
 depends: []
 created: 2026-12-25
 ---
@@ -11,21 +12,24 @@ created: 2026-12-25
 
 ## Goal
 
-In `crates/rizzdb-exec/src/window/eval.rs:686-726` (`eval_spilled_lag_lead`), `LAG(expr, off)` on
-a spilled window partition takes an uncapped `usize` offset from `const_nonneg_int_offset`
-(`crates/rizzdb-exec/src/window/frame.rs:261-267`) and unconditionally calls
-`VecDeque::with_capacity(off + 1)` without clamping `off` to partition size `m`, without overflow
-protection on `off + 1`, and without reserving against `QueryMemoryPool`.
+Eliminate the executor/window spill-bound bypasses found in
+[`2026-12-25-bars-baseline.md`](../reviews/2026-12-25-bars-baseline.md) (Findings #1, #2, #8)
+and prevent future operator spill blind spots by construction:
 
-A small SQL query such as `SELECT LAG(x, 1000000000) OVER (ORDER BY id) FROM t` on a spilled
-partition immediately aborts the process with an unbounded allocation (and `i64::MAX` overflows
-`off + 1`).
-
-Replace the in-memory `LAG` ring in `eval_spilled_lag_lead` with a two-reader streaming lag cursor
-(mirroring the `LEAD` branch with `off.min(m)` clamping and periodic `check_cancel()` in both
-`LAG` and `LEAD` advance loops), and add regression coverage in `spill_oracle_harness` covering
-spilled `LAG`/`LEAD` with large offsets (including `> partition_len` and `i64::MAX`).
+1. **P0 (`exec-subq`):** Replace the uncapped, unmetered `VecDeque::with_capacity(off + 1)` ring
+   in `eval_spilled_lag_lead` (`crates/rizzdb-exec/src/window/eval.rs:686-726`) with a two-reader
+   streaming lag cursor (mirroring `LEAD`, clamping `off.min(m)`, eliminating `off + 1` overflow
+   on `i64::MAX`, and polling `check_cancel()` in both advance loops).
+2. **P1 (`exec-subq`):** Meter `MonotonicDeque` (`crates/rizzdb-exec/src/window/sliding.rs:112-161`)
+   through `Reservation` (removing its unbacked `// mem-bounded:` bypass) and add `check_cancel()`
+   in `eval_spilled_value_nav` / `eval_spilled_agg`.
+3. **P1 (`exec-core`):** Gate `PreAggJoin::should_use()` (`crates/rizzdb-exec/src/pre_agg_join.rs:217-243`)
+   on soft `try_reserve` with fallback to Grace hash join + spilled aggregate under tight budgets.
+4. **Permanent prevention:** Expand `spill_oracle_harness` with a compile-time exhaustive `match`
+   over every `WindowFunc` variant (no `_ =>` wildcard) covering spilled `LAG`/`LEAD` (including
+   large/`i64::MAX` offsets), sliding `MIN`/`MAX`, `RANGE`/`GROUPS`, `WITH RECURSIVE ... UNION`,
+   and tight-pool `PreAggJoin`.
 
 ## References
 
-- `docs/records/reviews/2026-12-25-bars-baseline.md` (independent blind BARS audit finding #1).
+- `docs/records/reviews/2026-12-25-bars-baseline.md` (Findings #1, #2, #8).

@@ -35,8 +35,8 @@ subsystem therefore carries **three distinct numbers**:
 
 | Condition | `Action` | Process rule |
 | :--- | :--- | :--- |
-| `Readiness < 7.0` and (`Health < 6.0` or `Det-Struct < 4.5`) | **Rewrite** *(blocking)* | Blocks new feature milestones; delete & rewrite the broken structure / state machine |
-| `Readiness < 7.0`, `Health >= 6.0`, `Det-Struct >= 4.5` | **Harden** *(blocking)* | Blocks new feature milestones; targeted safety, bounds, or oracle fixes |
+| `Readiness < 6.0` and `Health < 5.5` | **Rewrite** *(blocking)* | Blocks new feature milestones; delete & rewrite the broken structure / state machine |
+| `Readiness < 7.0` *(all other cases)* | **Harden** *(blocking)* | Blocks new feature milestones; targeted safety, bounds, or oracle fixes |
 | `Readiness >= 7.0` and (`Health < 7.0` or `Det-Struct < 5.5`) | **Prep on touch** | Non-blocking; when a milestone touches this subsystem, its first 1–2 issues pay down the named hotspot |
 | `Readiness >= 7.0`, `Health >= 7.0`, `Det-Struct >= 5.5` | **Steady** | Maintain via the CI ratchet (`cargo xtask health --check`) |
 
@@ -157,16 +157,16 @@ independent blind review ([`docs/records/reviews/`](../records/reviews/README.md
 | `sync` Sync & Concurrency | 868 | 6 (0) | 19 (0) | 2 (0) | 8.0% / 6.6% | 0 | **8.4** | **7.5** | **7.9** | **Steady** |
 | `log` Log, WAL, Manifest & VFS | 15,887 | 22 (2) | 63 (18) | 19 (27) | 13.3% / 2.0% | 0 | **7.3** | **7.0** | **7.1** | **Steady** |
 | `storage` LSM & Columnar Storage | 36,798 | 66 (5) | 76 (43) | 24 (70) | 19.0% / 1.8% | 0 | **6.6** | **7.0** | **6.8** | **Prep on touch** — split `fetch.rs`; dedup slab LRU & `MaintenanceRecovery`; type `colscan/group.rs` |
-| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **6.5** | **7.3** | **Harden** — chunk `insert_rows_with_durability`; fix `SET LOCAL statement_timeout` & `VERIFY` `42501` |
-| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **6.5** | **6.8** | **Harden** — quote `pg_catalog.rs` deparsers, fix `public.` / `* 1000` OID stride, add cancel checks |
-| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **6.5** | **6.6** | **Harden** — add dedicated `core` parser fuzz target & `MemoryManager` Loom model |
-| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **6.5** | **6.4** | **Harden** — meter/cancel staged `CREATE UNIQUE INDEX` (`ddl.rs`); bound concurrent `txn/spill.rs` FDs |
-| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **6.0** | **7.4** | **Harden** — meter parallel FTS build (`fts.rs`) & `verify/cross.rs` blob reads via `MemoryManager` |
-| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **4.0** | **7.4** | **Harden** — fix P0 `LAG` `VecDeque::with_capacity(off+1)` ([IS-eeb7](../records/issues/eeb7-fix-unbounded-vecdeque-with-capacity-off-1-oom.md)), meter `MonotonicDeque`, widen spill oracle |
-| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **6.5** | **5.9** | **Rewrite** — split `copy.rs`, meter `COPY TO STDOUT` + `write_msg`, fuzz `COPY` & X.509 DER |
-| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 31,032 | 28 (7) | 120 (60) | 54 (101) | 20.4% / 1.7% | 0 | **3.8** | **6.5** | **5.9** | **Rewrite** — gate unspillable `PreAggJoin` on soft reserve/fallback; split `select.rs`/`access.rs`/`join.rs` |
-| `sql` SQL Frontend, Parser & Binder | 14,576 | 13 (2) | 113 (29) | 38 (42) | 19.0% / 3.0% | 0 | **3.9** | **5.5** | **5.9** | **Rewrite** — cap view-DAG expansions & add binder cancel (`ir.rs`); split `parser.rs` & `ir.rs` |
-| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **5.5** | **5.6** | **Rewrite** — unify `.seg` framing & `Candidates` codec (fix FTS `rb.max()` bug); wire `TrackedRoaring` + `Resources` |
+| `server-ops` Server Runtime, Proto & Facade | 8,318 | 14 (0) | 122 (15) | 27 (16) | 13.2% / 1.6% | 0 | **7.2** | **6.5** | **7.3** | **Harden** ([IS-2y3b](../records/issues/2y3b-unify-sql-quoting-and-guc-control-parsing-bound.md)) — chunk `insert_rows_with_durability`; unify GUC/control & `VERIFY` `42501` |
+| `query` Query, Session, DDL & Catalog | 13,121 | 21 (1) | 75 (21) | 22 (25) | 20.6% / 3.3% | 0 | **6.7** | **6.5** | **6.8** | **Harden** ([IS-2y3b](../records/issues/2y3b-unify-sql-quoting-and-guc-control-parsing-bound.md)) — quote `pg_catalog.rs` deparsers, fix `public.` / `* 1000` OID stride, add cancel checks |
+| `core` Core Types, Values & Memory | 20,631 | 28 (2) | 61 (21) | 22 (45) | 21.3% / 3.2% | 0 | **5.9** | **6.5** | **6.6** | **Harden** ([IS-dk7q](../records/issues/dk7q-tighten-xtask-memory-vfs-mem-bounded-guardrails.md)) — add dedicated `core` parser fuzz target & `MemoryManager` Loom model |
+| `txn-core` Txn, MVCC, Locks & Pipeline | 30,989 | 43 (8) | 85 (46) | 27 (64) | 18.1% / 2.1% | 0 | **4.9** | **6.5** | **6.4** | **Harden** ([IS-4y0p](../records/issues/4y0p-route-fts-build-online-verify-staged-unique.md)) — meter/cancel staged `CREATE UNIQUE INDEX` (`ddl.rs`); pool `txn/spill.rs` FDs |
+| `wire-copy` pgwire Framing, SCRAM & COPY | 4,319 | 3 (2) | 115 (8) | 49 (11) | 20.1% / 2.6% | 0 | **4.2** | **6.5** | **5.9** | **Harden** ([IS-2y3b](../records/issues/2y3b-unify-sql-quoting-and-guc-control-parsing-bound.md)) — meter `COPY TO STDOUT` + `write_msg`; fuzz `COPY` & X.509 DER (split `copy.rs` on touch) |
+| `exec-core` Exec Core (Scan/Join/Agg/Vec) | 31,032 | 28 (7) | 120 (60) | 54 (101) | 20.4% / 1.7% | 0 | **3.8** | **6.5** | **5.9** | **Harden** ([IS-eeb7](../records/issues/eeb7-fix-unbounded-vecdeque-with-capacity-off-1-oom.md)) — gate unspillable `PreAggJoin` on soft reserve/fallback (split monoliths on touch) |
+| `seg-orch` Derived `.seg` Orch & Recovery | 10,934 | 14 (1) | 105 (19) | 34 (24) | 14.6% / 2.4% | 0 | **6.2** | **6.0** | **7.4** | **Harden** ([IS-4y0p](../records/issues/4y0p-route-fts-build-online-verify-staged-unique.md)) — meter parallel FTS build (`fts.rs`) & `verify/cross.rs` blob reads via `MemoryManager` |
+| `sql` SQL Frontend, Parser & Binder | 14,576 | 13 (2) | 113 (29) | 38 (42) | 19.0% / 3.0% | 0 | **3.9** | **5.5** | **5.9** | **Harden** ([IS-2y3b](../records/issues/2y3b-unify-sql-quoting-and-guc-control-parsing-bound.md)) — cap view-DAG expansions & add binder cancel (`ir.rs`) (split `parser.rs`/`ir.rs` on touch) |
+| `index-fmt` Index Formats & Evaluators | 15,837 | 21 (4) | 94 (26) | 33 (37) | 26.3% / 2.3% | 0 | **4.3** | **5.5** | **5.6** | **Harden** ([IS-hd59](../records/issues/hd59-unify-seg-framing-and-validated-candidates-codec.md)) — unify `.seg` framing & `Candidates` codec (fix FTS `rb.max()` bug); wire `TrackedRoaring` + `Resources` |
+| `exec-subq` Exec Subqueries, CTE & Window | 6,513 | 14 (0) | 83 (7) | 24 (9) | 14.5% / 2.6% | 0 | **8.0** | **4.0** | **7.4** | **Harden** ([IS-eeb7](../records/issues/eeb7-fix-unbounded-vecdeque-with-capacity-off-1-oom.md)) — fix P0 `LAG` `VecDeque::with_capacity(off+1)`, meter `MonotonicDeque`, exhaustive spill oracle |
 
 ### Top Measured DRY & Cognitive-Complexity Hotspots
 
