@@ -177,7 +177,7 @@ impl TlsConfig {
 }
 
 /// Configuration for [`Server`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Socket address to bind (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:0"` for an ephemeral port).
     pub listen_addr: String,
@@ -221,6 +221,42 @@ pub struct ServerConfig {
     /// to complete during two-phase graceful drain before cancelling remaining sessions
     /// (`ADR-0110`, defaults to [`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`]).
     pub shutdown_drain_timeout: Duration,
+    /// Optional process-wide live allocated-bytes hook (e.g. `CountingAlloc::live()` in
+    /// `rizzdb-server`), wired into the engine's `MemoryManager` for `rizzdb_memory_untracked_bytes`
+    /// drift telemetry and soft admission control (`ADR-0113`).
+    pub process_allocated_bytes: Option<rizzdb_core::ProcessAllocatedHook>,
+    /// Optional soft admission-control ceiling on live process-wide allocated bytes (`ADR-0113`).
+    /// When set alongside `process_allocated_bytes`, bounded reservations trigger cache reclaim
+    /// and then reject cleanly with SQLSTATE `53200` before crossing this ceiling.
+    pub soft_memory_limit_bytes: Option<u64>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("auth", &self.auth)
+            .field("tls", &self.tls)
+            .field("connection_timeout", &self.connection_timeout)
+            .field(
+                "idle_in_transaction_timeout",
+                &self.idle_in_transaction_timeout,
+            )
+            .field("metrics_addr", &self.metrics_addr)
+            .field("max_connections", &self.max_connections)
+            .field("max_pre_auth_connections", &self.max_pre_auth_connections)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("query_memory_limit", &self.query_memory_limit)
+            .field("backup_root", &self.backup_root)
+            .field("allow_maintenance", &self.allow_maintenance)
+            .field("shutdown_drain_timeout", &self.shutdown_drain_timeout)
+            .field(
+                "process_allocated_bytes",
+                &self.process_allocated_bytes.is_some(),
+            )
+            .field("soft_memory_limit_bytes", &self.soft_memory_limit_bytes)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -239,6 +275,8 @@ impl Default for ServerConfig {
             backup_root: None,
             allow_maintenance: false,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            process_allocated_bytes: None,
+            soft_memory_limit_bytes: None,
         }
     }
 }
@@ -632,6 +670,13 @@ impl Server {
         };
 
         let engine_arc = db.engine_arc();
+        let mem_mgr = engine_arc.memory_manager();
+        if let Some(hook) = config.process_allocated_bytes {
+            mem_mgr.set_process_allocated_hook(hook);
+        }
+        if let Some(soft_limit) = config.soft_memory_limit_bytes {
+            mem_mgr.set_soft_process_limit(soft_limit);
+        }
         let rec = engine_arc.recovery_report();
         eprintln!(
             "rizzdb-server event=startup_recovery listen={local_addr} replayed={} torn_tail={} discarded_tail_bytes={} lost_after_tear={} checkpointed={} components={} orphans_deleted={} orphans_kept={} derived_rebuilt={}",

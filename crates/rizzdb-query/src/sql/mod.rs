@@ -56,10 +56,9 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
 pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<PreparedSql> {
     use rizzdb_core::ctx::Resources;
     statement.check_cancel()?;
-    let pool_max_tokens = statement.remaining_bytes().map(|rem| {
-        // Each spanned token entry in the lexer + parser unzip costs ~64 bytes transiently.
-        (rem / 64).clamp(1_024, rizzdb_sql::Limit::Tokens.max())
-    });
+    let pool_max_tokens = statement
+        .remaining_bytes()
+        .map(|rem| (rem / 64).clamp(1_024, rizzdb_sql::Limit::Tokens.max()));
     let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::Limit::Tokens.max());
     let stmt = match rizzdb_sql::parse_with_token_limit(sql, max_tokens) {
         Ok(s) => s,
@@ -83,7 +82,8 @@ pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<Prepa
         routed_write: routed::WriteMemo::default(),
     };
     if statement.metered() {
-        statement.reserve(prepared.estimated_ast_bytes())?;
+        // Reserve AST + transient bind/plan working factor (`2x` AST estimate) against the pool.
+        statement.reserve(prepared.estimated_ast_bytes().saturating_mul(2))?;
     }
     Ok(prepared)
 }
@@ -471,26 +471,20 @@ pub fn execute_sql_with(
     sql: &str,
     statement: &std::sync::Arc<crate::Statement>,
 ) -> Result<SqlResult> {
-    let stmt = parse(sql)?;
+    let prepared = prepare_sql_with(sql, statement)?;
+    let stmt = &prepared.stmt;
     #[cfg(feature = "testing")]
     let declared = {
         let ro = engine.begin_read_only();
         let _g = ro.enter_statement(statement.shared());
-        agreement::described_if_rows(&ro, &stmt, &[])
+        agreement::described_if_rows(&ro, stmt, &[])
     };
     statement.check_now()?;
-    let res = exec_stmt_on_engine(
-        engine,
-        &stmt,
-        &std::sync::Arc::from(sql),
-        None,
-        &[],
-        statement,
-    )?;
+    let res = exec_stmt_on_engine(engine, stmt, &prepared.text, None, &[], statement)?;
     statement.finish()?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
-        agreement::check(&declared, &stmt, Some(sql), rs);
+        agreement::check(&declared, stmt, Some(sql), rs);
     }
     Ok(res)
 }
@@ -512,14 +506,34 @@ fn exec_explain(
     }
     // `EXPLAIN ANALYZE` runs the query and reports the plan of every select it ran (one per
     // subquery run once, in execution order) and what the run did.
-    let ((rs, profile), capture) = capturing_plans(reader, || {
-        rizzdb_core::profile::capture(|| {
-            let text: std::sync::Arc<str> =
-                std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
-            routed::select(reader, None, &text, stmt, params)
-        })
+    let text: std::sync::Arc<str> = std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
+    let alloc_stats = rizzdb_core::QueryAllocStats::new();
+    let ((rs, profile, tracked_peak), capture) = capturing_plans(reader, || {
+        let (rs, profile) = {
+            let _alloc_scope =
+                rizzdb_core::QueryAllocScope::enter(std::sync::Arc::clone(&alloc_stats));
+            rizzdb_core::profile::capture(|| routed::select(reader, None, &text, stmt, params))
+        };
+        let tracked_peak = routed::txn_of(reader)
+            .ok()
+            .and_then(|txn| {
+                let res = txn.statement();
+                crate::Statement::of(&res).map(crate::Statement::peak_charged)
+            })
+            .unwrap_or(0);
+        (rs, profile, tracked_peak)
     })?;
     let plans = capture.plans;
     let rows = rs?.row_count();
-    Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")))
+    let alloc = alloc_stats.snapshot();
+    let mut out = format!("{}\nRows: {rows}\n{profile}", plans.join("\n"));
+    if alloc.alloc_count > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "\nAllocator: alloc_bytes={} alloc_count={} peak_live_bytes={} tracked_peak_bytes={}",
+            alloc.alloc_bytes, alloc.alloc_count, alloc.peak_live_bytes, tracked_peak
+        );
+    }
+    Ok(out)
 }

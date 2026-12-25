@@ -709,6 +709,7 @@ impl BlockCache {
     }
 
     fn insert_entry(&self, key: Key, entry: Entry) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         self.check_allowed();
         let is_meta = entry.is_meta();
         let c = entry.charge();
@@ -757,6 +758,7 @@ impl BlockCache {
     /// Evicts the entries of `file` at `keys`, `(offset, part)` pairs (a run handle's blocks or
     /// chunks, when it drops); one shard hold per entry.
     pub fn evict_file(&self, file: FileId, keys: impl IntoIterator<Item = (u64, u32)>) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         for (offset, part) in keys {
             let key = (file, offset, part);
             // Dropped after the shard lock is released.
@@ -774,6 +776,7 @@ impl BlockCache {
     /// Evicts every cached entry (data blocks, chunks, custom segments, and run metadata)
     /// belonging to `file` across all shards, in memory with zero disk I/O (ADR-0014).
     pub fn evict_all_of_file(&self, file: FileId) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         for shard in &self.shards {
             let removed = {
                 let mut s = lock(shard);
@@ -791,6 +794,7 @@ impl BlockCache {
     /// shards when the effective capacity shrinks (ADR-0014). Must be called outside the commit
     /// section.
     pub fn set_effective_capacity(&self, capacity: u64) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         let target_shard =
             (capacity / self.shards.len() as u64).min(self.configured_shard_capacity);
         if self.effective_shard_capacity.load(Ordering::Acquire) == target_shard {

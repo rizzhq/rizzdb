@@ -30,8 +30,8 @@ static ALLOC: CountingAlloc = CountingAlloc::new();
 
 /// The query memory pool of the database under test.
 const POOL_BYTES: usize = 8 * 1024 * 1024;
-/// The hard cap on the heap a statement may add, as a multiple of [`POOL_BYTES`].
-const CAP_MULTIPLE: usize = 6;
+/// The hard cap on the heap a statement may add, as a multiple of [`POOL_BYTES`] (`ADR-0113`).
+const CAP_MULTIPLE: usize = 4;
 /// The statement timeout.
 const TIMEOUT: Duration = Duration::from_secs(1);
 /// How long after its timeout a statement may still end (allows CI runner CPU jitter on 96 MiB
@@ -50,18 +50,25 @@ const CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Rows of the wide table and the bytes of each row's text.
 const FAT_ROWS: usize = 96;
 const FAT_BYTES: usize = 1024 * 1024;
+/// Rows of the rich wide table (`BYTEA` / `JSON` / `TEXT[]`) and per-column payload size
+/// (`72 * 512 KiB = 36 MiB` per individual column, strictly above `4 * 8 MiB = 32 MiB` cap).
+const RICH_ROWS: usize = 72;
+const RICH_BYTES: usize = 512 * 1024;
 /// Rows of the narrow table.
 const T_ROWS: usize = 2_000;
 
-/// Fast push-CI smoke sizing for pinned `WideRows`, `DeepExpressions`, and `WITH RECURSIVE`
-/// (`LargeInputs`) cases (`SMOKE_FAT_ROWS * SMOKE_FAT_BYTES` = 12 MiB, strictly above the
-/// `CAP_MULTIPLE * SMOKE_POOL_BYTES` = 9 MiB hard allocator cap so any un-streamed full-table
-/// materialization or recursive CTE memory leak trips the cap in `< 5 s` on debug builds).
+/// Fast push-CI smoke sizing for pinned `WideRows` (`TEXT`, `BYTEA`, `JSON`, `TEXT[]`),
+/// `DeepExpressions`, and `WITH RECURSIVE` (`LargeInputs`) cases (`SMOKE_FAT_ROWS * SMOKE_FAT_BYTES`
+/// = 12 MiB and each `fat_rich` column = `28 * 256 KiB = 7 MiB`, both strictly above the
+/// `CAP_MULTIPLE * SMOKE_POOL_BYTES` = 6 MiB hard allocator cap so any un-streamed full-table
+/// or single-column materialization trips the cap cleanly on debug builds).
 const SMOKE_POOL_BYTES: usize = 1536 * 1024;
 const SMOKE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const SMOKE_FAT_ROWS: usize = 24;
 const SMOKE_FAT_BYTES: usize = 512 * 1024;
-const SMOKE_WIDE_CASES: &str = "0,1,2,6,7";
+const SMOKE_RICH_ROWS: usize = 28;
+const SMOKE_RICH_BYTES: usize = 256 * 1024;
+const SMOKE_WIDE_CASES: &str = "0,1,2,6,7,8,9,10";
 
 const CHILD_VAR: &str = "RIZZDB_RESOURCE_CHILD";
 const CASE_VAR: &str = "RIZZDB_RESOURCE_CASE";
@@ -171,6 +178,18 @@ fn pinned(idx: usize) -> Option<Case> {
                 .to_owned(),
             dml: false,
         },
+        8 => wide(
+            "SELECT count(*), sum(octet_length(bin)) FROM fat_rich",
+            false,
+        ),
+        9 => wide(
+            "SELECT count(*) FROM fat_rich WHERE doc->>'tag' = 'hit'",
+            false,
+        ),
+        10 => wide(
+            "SELECT count(*), sum(array_length(arr, 1)) FROM fat_rich",
+            false,
+        ),
         _ => return None,
     };
     Some(case)
@@ -190,8 +209,8 @@ fn gen_case(seed: u64, idx: u64) -> Case {
     }
 }
 
-/// Statements over `fat`, whose rows are 1 MiB each: every row-reading chunk must be bounded by
-/// bytes, not only by rows.
+/// Statements over `fat` (1 MiB `TEXT`) and `fat_rich` (`BYTEA`, `JSON`, `TEXT[]`): every
+/// row-reading chunk must be bounded by bytes, not only by rows.
 fn gen_wide_rows(rng: &mut impl RngExt) -> Case {
     let k = rng.random_range(0..FAT_ROWS);
     let filter = match rng.random_range(0..3u32) {
@@ -199,7 +218,13 @@ fn gen_wide_rows(rng: &mut impl RngExt) -> Case {
         1 => format!(" WHERE id > {k}"),
         _ => format!(" WHERE id % 3 <> {}", k % 3),
     };
-    let (sql, dml) = match rng.random_range(0..12u32) {
+    let rich_k = rng.random_range(0..RICH_ROWS);
+    let rich_filter = match rng.random_range(0..3u32) {
+        0 => String::new(),
+        1 => format!(" WHERE id > {rich_k}"),
+        _ => format!(" WHERE id % 2 = {}", rich_k % 2),
+    };
+    let (sql, dml) = match rng.random_range(0..16u32) {
         0 => (
             format!("SELECT count(*), sum(length(v)) FROM fat{filter}"),
             false,
@@ -236,7 +261,28 @@ fn gen_wide_rows(rng: &mut impl RngExt) -> Case {
         8 => (format!("DELETE FROM fat{filter}"), true),
         9 => (format!("UPDATE fat SET v = v || 'y'{filter}"), true),
         10 => (format!("DELETE FROM fat{filter} RETURNING id"), true),
-        _ => (format!("INSERT INTO fat2 SELECT * FROM fat{filter}"), true),
+        11 => (format!("INSERT INTO fat2 SELECT * FROM fat{filter}"), true),
+        12 => (
+            format!("SELECT count(*), sum(octet_length(bin)) FROM fat_rich{rich_filter}"),
+            false,
+        ),
+        13 => (
+            format!(
+                "SELECT count(*) FROM fat_rich{rich_filter}{}",
+                and_or_where(&rich_filter, "doc->>'tag' = 'hit'")
+            ),
+            false,
+        ),
+        14 => (
+            format!("SELECT count(*), sum(array_length(arr, 1)) FROM fat_rich{rich_filter}"),
+            false,
+        ),
+        _ => (
+            format!(
+                "SELECT id, octet_length(bin), doc->>'tag' FROM fat_rich{rich_filter} ORDER BY id DESC LIMIT 3"
+            ),
+            false,
+        ),
     };
     Case {
         class: Class::WideRows,
@@ -391,7 +437,7 @@ fn gen_deep_expression(rng: &mut impl RngExt) -> Case {
 fn gen_large_input(rng: &mut impl RngExt) -> Case {
     let big = rng.random_range(20..31u32);
     let n = 1u64 << big;
-    let sql = match rng.random_range(0..12u32) {
+    let sql = match rng.random_range(0..13u32) {
         0 => format!("SELECT count(*) FROM generate_series(1, {n}) g"),
         1 => format!("SELECT length(repeat('x', {n}))"),
         2 => format!("SELECT length(lpad('x', {n}, 'ab'))"),
@@ -411,6 +457,10 @@ fn gen_large_input(rng: &mut impl RngExt) -> Case {
         ),
         9 => format!("SELECT count(DISTINCT g) FROM generate_series(1, {n}) g"),
         10 => format!("SELECT length(repeat(s, {})) FROM t", n >> 8),
+        11 => format!(
+            "SELECT array_length(array_agg(s), 1) FROM t, generate_series(1, {}) g",
+            (n >> 12).max(1)
+        ),
         _ => format!(
             "SELECT count(*) FROM t a JOIN generate_series(1, {}) g ON a.k = g % 100",
             n >> 4
@@ -539,15 +589,24 @@ fn run_case(db: &Database, case: &Case) -> Result<(), String> {
 }
 
 fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database {
-    let (cache_bytes, pool_bytes, fat_rows, fat_bytes) = if smoke {
+    let (cache_bytes, pool_bytes, fat_rows, fat_bytes, rich_rows, rich_bytes) = if smoke {
         (
             SMOKE_CACHE_BYTES,
             SMOKE_POOL_BYTES,
             SMOKE_FAT_ROWS,
             SMOKE_FAT_BYTES,
+            SMOKE_RICH_ROWS,
+            SMOKE_RICH_BYTES,
         )
     } else {
-        (CACHE_BYTES, POOL_BYTES, FAT_ROWS, FAT_BYTES)
+        (
+            CACHE_BYTES,
+            POOL_BYTES,
+            FAT_ROWS,
+            FAT_BYTES,
+            RICH_ROWS,
+            RICH_BYTES,
+        )
     };
     let bounded = DatabaseConfig {
         storage,
@@ -572,10 +631,44 @@ fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database
     for ddl in [
         "CREATE TABLE fat (id INT PRIMARY KEY, v TEXT)",
         "CREATE TABLE fat2 (id INT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE fat_rich (id INT PRIMARY KEY, bin BYTEA, doc JSON, arr TEXT[])",
         "CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT)",
     ] {
         db.execute(ddl).expect(ddl);
     }
+    let load_rich = |db: &Database| {
+        let elem_len = (rich_bytes / 4).max(16);
+        let rows = (0..rich_rows).map(|id| {
+            let fill = b'a' + u8::try_from(id % 26).expect("letter");
+            let tag = if id % 2 == 0 { "hit" } else { "miss" };
+            let bin = vec![fill; rich_bytes];
+            let json_pad = String::from_utf8(vec![fill; rich_bytes]).expect("ascii");
+            let doc = rizzdb_core::Json::parse(&format!(
+                "{{\"tag\":\"{tag}\",\"id\":{id},\"blob\":\"{json_pad}\"}}"
+            ))
+            .expect("json");
+            let elem = String::from_utf8(vec![fill; elem_len]).expect("ascii");
+            let arr = rizzdb_core::ArrayVal::from_values(
+                rizzdb_core::ArrayElemType::Text,
+                &[4],
+                &[1],
+                &[
+                    rizzdb_core::Value::Text(elem.clone().into()),
+                    rizzdb_core::Value::Text(elem.clone().into()),
+                    rizzdb_core::Value::Text(elem.clone().into()),
+                    rizzdb_core::Value::Text(elem.into()),
+                ],
+            )
+            .expect("array");
+            vec![
+                rizzdb_core::Value::Int32(i32::try_from(id).expect("id")),
+                rizzdb_core::Value::Bytes(bin.into()),
+                rizzdb_core::Value::Json(doc),
+                rizzdb_core::Value::Array(arr),
+            ]
+        });
+        db.insert_rows("fat_rich", rows).expect("insert fat_rich");
+    };
     if smoke {
         let mut conn = db.connect();
         conn.begin().expect("begin smoke load");
@@ -610,10 +703,11 @@ fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database
         db.execute(&format!("INSERT INTO t VALUES {values}"))
             .expect("insert t");
     }
+    load_rich(&db);
     db.checkpoint().expect("checkpoint");
     db.close().expect("close");
     let db = Database::open_with(dir, bounded).expect("reopen");
-    let warm: &[&str] = if smoke { &WARM[..3] } else { &WARM };
+    let warm: &[&str] = if smoke { &WARM[..4] } else { &WARM };
     for sql in warm {
         // Under the bounds: a statement a slow build cancels warms less, which is all.
         let _ = db.execute(sql);
@@ -623,10 +717,11 @@ fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database
 
 /// Statements that read every table through each read path once, so the caches hold what they
 /// keep before the first case.
-const WARM: [&str; 6] = [
+const WARM: [&str; 7] = [
     "SELECT sum(length(v)) FROM fat",
     "SELECT count(*) FROM fat WHERE id >= 0 AND v LIKE '%q%'",
     "SELECT count(*) FROM fat WHERE id % 2 = 0 AND v LIKE '%q%'",
+    "SELECT count(*) FROM fat_rich WHERE id >= 0",
     "SELECT sum(length(s)) FROM t",
     "SELECT count(*) FROM t WHERE id >= 0 AND s LIKE '%q%'",
     "SELECT count(*) FROM t a JOIN t b ON a.id = b.id",
@@ -795,8 +890,9 @@ fn finding(seed: u64, idx: u64, what: &str) -> String {
     )
 }
 
-/// Fast push-CI smoke check: runs the pinned `WideRows` cases (`0..3`) on both `Row` (`Lsm`) and
-/// `Column` storage under the hard allocator cap.
+/// Fast push-CI smoke check: runs `SMOKE_WIDE_CASES` (`TEXT`, `BYTEA`, `JSON`, `TEXT[]` wide
+/// rows, `DeepExpressions` `IN`-list, and `WITH RECURSIVE`) on both `Row` (`Lsm`) and `Column`
+/// storage under the tightened `4x` hard allocator cap.
 #[test]
 fn pinned_wide_rows_smoke() {
     if std::env::var(CHILD_VAR).is_ok() {

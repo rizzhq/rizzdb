@@ -539,56 +539,83 @@ pub fn read_blob_metered(
         ));
     }
 
+    let total_len = bref.len as usize;
+    let read_chunks_into = |dst: &mut [u8]| -> Result<()> {
+        let mut pos = hdr_end;
+        let mut written = 0usize;
+        let mut running_crc = 0u32;
+        for _ in 0..chunk_count {
+            let chdr_end = pos
+                .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
+                .ok_or_else(|| corrupt(&name, pos, "chunk header overflow"))?;
+            if chdr_end > file_len {
+                return Err(corrupt(&name, pos, "blob chunk header truncated"));
+            }
+            let chdr = rf.read_at(pos, BLOB_CHUNK_HEADER_LEN)?;
+            let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
+            let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
+            if clen == 0 || clen > BLOB_CHUNK_BYTES {
+                return Err(corrupt(&name, pos, format!("invalid chunk length {clen}")));
+            }
+            let data_end = chdr_end
+                .checked_add(clen as u64)
+                .ok_or_else(|| corrupt(&name, pos, "chunk data overflow"))?;
+            if data_end > file_len || written.saturating_add(clen) > total_len {
+                return Err(corrupt(&name, pos, "blob chunk exceeds payload bounds"));
+            }
+            let slice = &mut dst[written..written + clen];
+            rf.read_into(chdr_end, slice)?;
+            if crc32c(slice) != ccrc {
+                return Err(corrupt(&name, chdr_end, "blob chunk CRC mismatch"));
+            }
+            running_crc = crc32c_append(running_crc, slice);
+            written += clen;
+            pos = data_end;
+        }
+        if written != total_len {
+            return Err(corrupt(
+                &name,
+                bref.offset,
+                "blob chunk total length mismatch",
+            ));
+        }
+        if running_crc != bref.crc {
+            return Err(corrupt(&name, bref.offset, "blob payload CRC mismatch"));
+        }
+        Ok(())
+    };
+
+    // `Bytes` and `Array` own an `Arc<[u8]>`, so reading chunks directly into one pre-reserved
+    // `Arc<[u8]>` avoids a second copy (`1x` peak heap instead of `2x`; `ADR-0113`).
+    if matches!(kind, BlobKind::Bytes | BlobKind::Array) {
+        let _guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
+        let mut arc: Arc<[u8]> = std::iter::repeat_n(0u8, total_len).collect();
+        let slice = Arc::get_mut(&mut arc).expect("freshly allocated Arc has unique ownership");
+        read_chunks_into(slice)?;
+        return match kind {
+            BlobKind::Bytes => Ok(Value::Bytes(arc)),
+            BlobKind::Array => {
+                let arr = rizzdb_core::ArrayVal::from_bytes(arc)
+                    .map_err(|e| corrupt(&name, bref.offset, format!("invalid Array blob: {e}")))?;
+                Ok(Value::Array(arr))
+            }
+            BlobKind::Text | BlobKind::Json => unreachable!(),
+        };
+    }
+
     let mut out = rizzdb_core::TrackedBuf::try_with_capacity(
-        bref.len as usize,
+        total_len,
         Arc::clone(memory),
         rizzdb_core::MemoryClass::Query,
     )?;
-    let mut pos = hdr_end;
-    let mut running_crc = 0u32;
-    for _ in 0..chunk_count {
-        let chdr_end = pos
-            .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
-            .ok_or_else(|| corrupt(&name, pos, "chunk header overflow"))?;
-        if chdr_end > file_len {
-            return Err(corrupt(&name, pos, "blob chunk header truncated"));
-        }
-        let chdr = rf.read_at(pos, BLOB_CHUNK_HEADER_LEN)?;
-        let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
-        let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
-        if clen == 0 || clen > BLOB_CHUNK_BYTES {
-            return Err(corrupt(&name, pos, format!("invalid chunk length {clen}")));
-        }
-        let data_end = chdr_end
-            .checked_add(clen as u64)
-            .ok_or_else(|| corrupt(&name, pos, "chunk data overflow"))?;
-        if data_end > file_len || out.len().saturating_add(clen) > bref.len as usize {
-            return Err(corrupt(&name, pos, "blob chunk exceeds payload bounds"));
-        }
-        let start = out.len();
-        out.try_resize(start + clen, 0)?;
-        rf.read_into(chdr_end, &mut out[start..start + clen])?;
-        let slice = &out[start..start + clen];
-        if crc32c(slice) != ccrc {
-            return Err(corrupt(&name, chdr_end, "blob chunk CRC mismatch"));
-        }
-        running_crc = crc32c_append(running_crc, slice);
-        pos = data_end;
-    }
+    out.try_resize(total_len, 0)?;
+    read_chunks_into(out.as_mut_slice())?;
 
-    if out.len() != bref.len as usize {
-        return Err(corrupt(
-            &name,
-            bref.offset,
-            "blob chunk total length mismatch",
-        ));
-    }
-    if running_crc != bref.crc {
-        return Err(corrupt(&name, bref.offset, "blob payload CRC mismatch"));
-    }
-
+    // Safe Rust cannot construct `Arc<str>` in-place from a mutable byte buffer, so `Text` and
+    // `Json` transiently overlap `out` and the returned `Arc<str>` (`2 * bref.len` peak heap);
+    // meter the overlap explicitly (`ADR-0113`).
+    let _copy_guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
     match kind {
-        BlobKind::Bytes => Ok(Value::Bytes(Arc::from(out.as_slice()))),
         BlobKind::Text => {
             let s = std::str::from_utf8(out.as_slice())
                 .map_err(|_| corrupt(&name, bref.offset, "invalid UTF-8 in text blob"))?;
@@ -604,11 +631,7 @@ pub fn read_blob_metered(
             }
             Ok(Value::Json(j))
         }
-        BlobKind::Array => {
-            let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(out.as_slice()))
-                .map_err(|e| corrupt(&name, bref.offset, format!("invalid Array blob: {e}")))?;
-            Ok(Value::Array(arr))
-        }
+        BlobKind::Bytes | BlobKind::Array => unreachable!(),
     }
 }
 

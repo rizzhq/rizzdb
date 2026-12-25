@@ -93,6 +93,7 @@ CI_NEXTEST_TARGETS = (
     "pgwire_decoupled",
     "roaring_calibration",
     "tls_calibration",
+    "alloc_telemetry",
 )
 
 CI_NEXTEST_DEFAULTS: dict[str, str] = {

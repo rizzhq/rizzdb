@@ -141,6 +141,9 @@ pub struct Json(Arc<str>);
 impl Json {
     /// Parses and normalizes JSON text using the pure-Rust RFC 8259 validator and tape normalizer.
     pub fn parse(text: &str) -> Result<Self> {
+        if crate::json::is_already_canonical_json(text)? {
+            return Ok(Self(Arc::from(text)));
+        }
         let canonical = crate::json::normalize_json(text)?;
         Ok(Self(Arc::from(canonical)))
     }

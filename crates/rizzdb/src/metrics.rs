@@ -311,6 +311,28 @@ impl DatabaseMetrics {
             "Cache reclamation passes triggered by unified memory pressure.",
             m.reclaims,
         );
+        metric(
+            "rizzdb_memory_untracked_bytes",
+            "gauge",
+            "Live process-wide allocated bytes not accounted by the unified memory manager (0 when no process allocator hook is installed).",
+            m.untracked_bytes,
+        );
+        if let Some(process_allocated) = m.process_allocated_bytes {
+            metric(
+                "rizzdb_memory_process_allocated_bytes",
+                "gauge",
+                "Live process-wide heap bytes reported by the installed global allocator.",
+                process_allocated,
+            );
+        }
+        if m.process_allocated_bytes.is_some() && m.soft_process_limit_bytes > 0 {
+            metric(
+                "rizzdb_memory_soft_limit_bytes",
+                "gauge",
+                "Configured soft admission-control ceiling on live process-wide allocated bytes.",
+                m.soft_process_limit_bytes,
+            );
+        }
         // Background checksum scrubbing
         let s = &e.scrub;
         metric(
@@ -383,7 +405,12 @@ impl DatabaseMetrics {
         let c = &e.block_cache;
         let i = &e.indexes;
         let s = &e.scrub;
+        let m = &e.memory;
         let limit_json = match self.query_memory_limit_bytes {
+            Some(v) => v.to_string(),
+            None => "null".to_owned(),
+        };
+        let proc_alloc_json = match m.process_allocated_bytes {
             Some(v) => v.to_string(),
             None => "null".to_owned(),
         };
@@ -405,6 +432,7 @@ impl DatabaseMetrics {
                 "\"indexes\":{{\"builds\":{},\"index_scans\":{},\"candidates\":{},\"false_positives\":{},",
                 "\"ordered_entries_asked\":{},\"representation_bytes\":{}}},",
                 "\"scrub\":{{\"steps\":{},\"files_scrubbed\":{},\"bytes_scrubbed\":{},\"corruption_count\":{},\"last_step_ok\":{}}},",
+                "\"memory\":{{\"budget_bytes\":{},\"used_bytes\":{},\"peak_bytes\":{},\"reclaims\":{},\"process_allocated_bytes\":{},\"untracked_bytes\":{},\"soft_limit_bytes\":{}}},",
                 "\"query_memory\":{{\"used_bytes\":{},\"limit_bytes\":{}}}}}"
             ),
             e.assigned_ts.get(),
@@ -455,6 +483,13 @@ impl DatabaseMetrics {
             s.bytes_scrubbed,
             s.corruption_count,
             s.last_step_ok,
+            m.total_budget,
+            m.total_used(),
+            m.peak_total,
+            m.reclaims,
+            proc_alloc_json,
+            m.untracked_bytes,
+            m.soft_process_limit_bytes,
             self.query_memory_used_bytes,
             limit_json,
         )

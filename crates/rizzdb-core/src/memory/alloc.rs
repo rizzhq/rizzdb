@@ -128,17 +128,352 @@ impl<A> CountingAlloc<A> {
             .fetch_add(bytes, StdOrdering::Relaxed)
             .wrapping_add(bytes);
         self.peak.fetch_max(now, StdOrdering::Relaxed);
+        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
+            record_query_alloc(bytes as u64);
+        }
     }
 
     #[inline]
     fn shrank(&self, bytes: usize) {
         self.live.fetch_sub(bytes, StdOrdering::Relaxed);
+        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
+            record_query_dealloc(bytes as u64);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-query real allocation telemetry (QueryAllocScope / PauseScope; ADR-0113)
+// ---------------------------------------------------------------------------
+
+/// Global count of live [`QueryAllocScope`] guards across all threads. When `0`, [`CountingAlloc`]
+/// skips TLS access completely on a single relaxed atomic load.
+static ACTIVE_QUERY_SCOPES: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread-local batch flush thresholds (16 KiB or 64 ops) so hot inner loops avoid per-allocation
+/// atomic RMW contention on the shared [`QueryAllocStats`] (`ADR-0113`).
+const QUERY_ALLOC_FLUSH_OPS: u64 = 64;
+const QUERY_ALLOC_FLUSH_BYTES: u64 = 16 * 1024;
+
+/// Point-in-time snapshot of real heap allocations observed for one query under [`CountingAlloc`]
+/// (`ADR-0113`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryAllocSnapshot {
+    /// Cumulative bytes allocated while the query's [`QueryAllocScope`] was active (unpaused).
+    pub alloc_bytes: u64,
+    /// Cumulative bytes deallocated while the query's [`QueryAllocScope`] was active (unpaused).
+    pub dealloc_bytes: u64,
+    /// Cumulative allocation calls (`alloc` / `alloc_zeroed` / growing `realloc`).
+    pub alloc_count: u64,
+    /// Signed net live byte delta (`alloc_bytes - dealloc_bytes`, may be negative if this query
+    /// freed objects allocated before entering the scope).
+    pub live_bytes: i64,
+    /// Peak positive live byte watermark observed during the query (including intra-batch spikes).
+    pub peak_live_bytes: u64,
+}
+
+/// Shared lock-free accumulator for real per-query allocation telemetry (`ADR-0113`).
+///
+/// Wrapped in `Arc<QueryAllocStats>` so a connection thread and a background streaming worker
+/// thread (such as `rizzdb-server`'s `portal_stream`) attribute allocations to the same query.
+/// Uses `std::sync::atomic::*` directly because [`CountingAlloc`] executes outside `loom`.
+#[derive(Debug, Default)]
+pub struct QueryAllocStats {
+    alloc_bytes: std::sync::atomic::AtomicU64,
+    dealloc_bytes: std::sync::atomic::AtomicU64,
+    alloc_count: std::sync::atomic::AtomicU64,
+    live_bytes: std::sync::atomic::AtomicI64,
+    peak_live_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl QueryAllocStats {
+    /// Creates a zeroed accumulator shared across one query's thread(s).
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Flushes any pending thread-local batch on the calling thread and returns a snapshot of the
+    /// accumulated real allocation telemetry.
+    #[must_use]
+    pub fn snapshot(&self) -> QueryAllocSnapshot {
+        QueryAllocScope::flush_current();
+        QueryAllocSnapshot {
+            alloc_bytes: self.alloc_bytes.load(StdOrdering::Relaxed),
+            dealloc_bytes: self.dealloc_bytes.load(StdOrdering::Relaxed),
+            alloc_count: self.alloc_count.load(StdOrdering::Relaxed),
+            live_bytes: self.live_bytes.load(StdOrdering::Relaxed),
+            peak_live_bytes: self.peak_live_bytes.load(StdOrdering::Relaxed),
+        }
+    }
+
+    fn flush_batch(
+        &self,
+        alloc_bytes: u64,
+        dealloc_bytes: u64,
+        alloc_count: u64,
+        live_delta: i64,
+        peak_delta: i64,
+    ) {
+        if alloc_bytes > 0 {
+            self.alloc_bytes
+                .fetch_add(alloc_bytes, StdOrdering::Relaxed);
+        }
+        if dealloc_bytes > 0 {
+            self.dealloc_bytes
+                .fetch_add(dealloc_bytes, StdOrdering::Relaxed);
+        }
+        if alloc_count > 0 {
+            self.alloc_count
+                .fetch_add(alloc_count, StdOrdering::Relaxed);
+        }
+        let prev_live = if live_delta != 0 {
+            self.live_bytes.fetch_add(live_delta, StdOrdering::Relaxed)
+        } else {
+            self.live_bytes.load(StdOrdering::Relaxed)
+        };
+        let batch_peak = prev_live.saturating_add(peak_delta.max(live_delta));
+        if batch_peak > 0 {
+            self.peak_live_bytes
+                .fetch_max(batch_peak as u64, StdOrdering::Relaxed);
+        }
+    }
+}
+
+struct QueryAllocTls {
+    active: Option<Arc<QueryAllocStats>>,
+    paused: u32,
+    pending_alloc_bytes: u64,
+    pending_dealloc_bytes: u64,
+    pending_alloc_count: u64,
+    pending_live_delta: i64,
+    pending_peak_delta: i64,
+}
+
+impl QueryAllocTls {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            paused: 0,
+            pending_alloc_bytes: 0,
+            pending_dealloc_bytes: 0,
+            pending_alloc_count: 0,
+            pending_live_delta: 0,
+            pending_peak_delta: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(stats) = &self.active
+            && (self.pending_alloc_bytes != 0
+                || self.pending_dealloc_bytes != 0
+                || self.pending_alloc_count != 0
+                || self.pending_live_delta != 0)
+        {
+            stats.flush_batch(
+                self.pending_alloc_bytes,
+                self.pending_dealloc_bytes,
+                self.pending_alloc_count,
+                self.pending_live_delta,
+                self.pending_peak_delta,
+            );
+        }
+        self.pending_alloc_bytes = 0;
+        self.pending_dealloc_bytes = 0;
+        self.pending_alloc_count = 0;
+        self.pending_live_delta = 0;
+        self.pending_peak_delta = 0;
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        if self.pending_alloc_count >= QUERY_ALLOC_FLUSH_OPS
+            || self
+                .pending_alloc_bytes
+                .saturating_add(self.pending_dealloc_bytes)
+                >= QUERY_ALLOC_FLUSH_BYTES
+        {
+            self.flush();
+        }
+    }
+}
+
+// thread-local: per-thread CountingAlloc query telemetry observer; holds no SQL or transaction state and is RAII-cleared on drop (ADR-0080, ADR-0113)
+thread_local! {
+    static QUERY_ALLOC_REENTRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QUERY_ALLOC_SLOT: std::cell::UnsafeCell<QueryAllocTls> = const { std::cell::UnsafeCell::new(QueryAllocTls::new()) };
+}
+
+struct QueryAllocReentrantReset;
+
+impl Drop for QueryAllocReentrantReset {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = QUERY_ALLOC_REENTRANT.try_with(|flag| flag.set(false));
+    }
+}
+
+/// Runs `f` on the current thread's [`QueryAllocTls`] while preventing allocator re-entrancy
+/// (e.g., during TLS init or `Arc` drop) and handling thread teardown without panicking.
+#[inline]
+fn with_tls_slot<R>(f: impl FnOnce(&mut QueryAllocTls) -> R) -> Option<R> {
+    let entered = QUERY_ALLOC_REENTRANT
+        .try_with(|flag| {
+            if flag.get() {
+                false
+            } else {
+                flag.set(true);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !entered {
+        return None;
+    }
+    let _reset = QueryAllocReentrantReset;
+    QUERY_ALLOC_SLOT
+        .try_with(|cell| {
+            // SAFETY: `QUERY_ALLOC_REENTRANT` is `true` for the entire execution of `f` on this
+            // thread, preventing any nested call from reaching `cell.get()` while `&mut QueryAllocTls`
+            // is live; `thread_local!` guarantees single-thread access.
+            let slot = unsafe { &mut *cell.get() };
+            f(slot)
+        })
+        .ok()
+}
+
+#[inline]
+fn record_query_alloc(bytes: u64) {
+    let _ = with_tls_slot(|slot| {
+        if slot.paused != 0 || slot.active.is_none() {
+            return;
+        }
+        slot.pending_alloc_bytes = slot.pending_alloc_bytes.saturating_add(bytes);
+        slot.pending_alloc_count = slot.pending_alloc_count.saturating_add(1);
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+        slot.pending_live_delta = slot.pending_live_delta.saturating_add(delta);
+        if slot.pending_live_delta > slot.pending_peak_delta {
+            slot.pending_peak_delta = slot.pending_live_delta;
+        }
+        slot.maybe_flush();
+    });
+}
+
+#[inline]
+fn record_query_dealloc(bytes: u64) {
+    let _ = with_tls_slot(|slot| {
+        if slot.paused != 0 || slot.active.is_none() {
+            return;
+        }
+        slot.pending_dealloc_bytes = slot.pending_dealloc_bytes.saturating_add(bytes);
+        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+        slot.pending_live_delta = slot.pending_live_delta.saturating_sub(delta);
+        slot.maybe_flush();
+    });
+}
+
+/// RAII guard attaching a [`QueryAllocStats`] accumulator to the current thread so
+/// [`CountingAlloc`] attributes real heap allocations/deallocations to this query (`ADR-0113`).
+///
+/// Nesting is supported: dropping an inner scope flushes its batch and restores the outer scope.
+/// Intentionally `!Send + !Sync` so a guard always restores the thread that entered it.
+pub struct QueryAllocScope {
+    prev: Option<Arc<QueryAllocStats>>,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl QueryAllocScope {
+    /// Enters a per-query allocation telemetry scope on the current thread.
+    #[must_use]
+    pub fn enter(stats: Arc<QueryAllocStats>) -> Self {
+        ACTIVE_QUERY_SCOPES.fetch_add(1, StdOrdering::Relaxed);
+        let prev = with_tls_slot(|slot| {
+            slot.flush();
+            slot.active.replace(stats)
+        })
+        .flatten();
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Returns a clone of the currently active thread-local [`QueryAllocStats`], if any (used to
+    /// propagate attribution into worker threads such as streaming portals).
+    #[must_use]
+    pub fn current() -> Option<Arc<QueryAllocStats>> {
+        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+            return None;
+        }
+        with_tls_slot(|slot| slot.active.clone()).flatten()
+    }
+
+    /// Temporarily pauses per-query allocation attribution on the current thread until the
+    /// returned guard drops (used around shared `BlockCache` / `RowCache` allocations/evictions).
+    #[inline]
+    #[must_use]
+    pub fn pause() -> QueryAllocPauseGuard {
+        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+            return QueryAllocPauseGuard {
+                active: false,
+                _not_send: std::marker::PhantomData,
+            };
+        }
+        let active = with_tls_slot(|slot| {
+            slot.paused = slot.paused.saturating_add(1);
+            true
+        })
+        .unwrap_or(false);
+        QueryAllocPauseGuard {
+            active,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Flushes any batched thread-local counts into the active [`QueryAllocStats`].
+    pub fn flush_current() {
+        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+            return;
+        }
+        let _ = with_tls_slot(QueryAllocTls::flush);
+    }
+}
+
+impl Drop for QueryAllocScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        // Drop the replaced `Arc` outside the re-entrancy guard after restoring `prev`.
+        let dropped = with_tls_slot(|slot| {
+            slot.flush();
+            std::mem::replace(&mut slot.active, prev)
+        })
+        .flatten();
+        ACTIVE_QUERY_SCOPES.fetch_sub(1, StdOrdering::Relaxed);
+        drop(dropped);
+    }
+}
+
+/// RAII guard returned by [`QueryAllocScope::pause`] that suspends per-query attribution around
+/// shared cache mutations (`ADR-0113`). Intentionally `!Send + !Sync`.
+pub struct QueryAllocPauseGuard {
+    active: bool,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for QueryAllocPauseGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            let _ = with_tls_slot(|slot| {
+                slot.paused = slot.paused.saturating_sub(1);
+            });
+        }
     }
 }
 
 // SAFETY: Every method forwards its arguments unchanged to `self.inner`, which upholds the
 // `GlobalAlloc` contract, and returns `self.inner`'s result; counting touches only lock-free
-// atomics and never allocates or unwinds.
+// atomics and re-entrancy-guarded thread-local batching, and never unwinds.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if self.over_cap(layout.size()) {
@@ -181,9 +516,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             let old = layout.size();
-            if new_size >= old {
+            if new_size > old {
                 self.grew(new_size - old);
-            } else {
+            } else if new_size < old {
                 self.shrank(old - new_size);
             }
         }
@@ -347,7 +682,13 @@ impl BoundedAlloc {
         }
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
-                manager.try_claim_bounded(*class, bytes as u64)
+                // Guard against a panicking `ProcessAllocatedHook` unwinding across `Allocator`.
+                matches!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        manager.try_claim_bounded(*class, bytes as u64)
+                    })),
+                    Ok(true)
+                )
             }
             BoundedBacking::Query(res) => {
                 if !res.is_some() {
@@ -402,25 +743,7 @@ impl BoundedAlloc {
         }
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
-                let req = requested_bytes as u64;
-                let class_used = manager.used(*class).saturating_add(req);
-                let class_cap = manager.share(*class);
-                if class_cap != u64::MAX && class_used > class_cap {
-                    return Error::MemoryBudgetExceeded {
-                        used: usize::try_from(class_used).unwrap_or(usize::MAX),
-                        budget: usize::try_from(class_cap).unwrap_or(usize::MAX),
-                    };
-                }
-                let total_used = manager.total_used().saturating_add(req);
-                let total_cap = if manager.total_budget() == u64::MAX {
-                    class_cap
-                } else {
-                    manager.total_budget()
-                };
-                Error::MemoryBudgetExceeded {
-                    used: usize::try_from(total_used).unwrap_or(usize::MAX),
-                    budget: usize::try_from(total_cap).unwrap_or(usize::MAX),
-                }
+                manager.budget_exceeded_error(*class, requested_bytes as u64)
             }
             BoundedBacking::Query(res) => {
                 let budget = if res.is_some() {
@@ -1797,6 +2120,79 @@ mod tests {
         buf.clear_and_release();
         assert_eq!(buf.capacity(), 0);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // multi-threaded telemetry verification in leaf crate
+    fn query_alloc_scope_tracks_nested_paused_and_worker_allocations() {
+        let a = CountingAlloc::new();
+        let outer_stats = QueryAllocStats::new();
+        let inner_stats = QueryAllocStats::new();
+        let layout_small = Layout::from_size_align(128, 8).expect("layout");
+        let layout_big = Layout::from_size_align(24 * 1024, 8).expect("layout");
+
+        assert!(QueryAllocScope::current().is_none());
+
+        {
+            let _outer = QueryAllocScope::enter(Arc::clone(&outer_stats));
+            assert!(QueryAllocScope::current().is_some());
+
+            // SAFETY: Valid non-zero layouts paired with matching deallocs.
+            unsafe {
+                let p1 = a.alloc(layout_small);
+                assert!(!p1.is_null());
+
+                // Paused allocations (shared cache insert/eviction) are excluded from query stats.
+                let p_paused = {
+                    let _pause = QueryAllocScope::pause();
+                    let p = a.alloc(layout_big);
+                    assert!(!p.is_null());
+                    p
+                };
+
+                // Nested scope attributes exclusively to inner_stats and restores outer_stats.
+                {
+                    let _inner = QueryAllocScope::enter(Arc::clone(&inner_stats));
+                    let p_inner = a.alloc(layout_big);
+                    assert!(!p_inner.is_null());
+                    a.dealloc(p_inner, layout_big);
+                }
+
+                // Propagate outer scope into a worker thread (e.g. portal_stream).
+                let propagated = QueryAllocScope::current().expect("outer active");
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _worker_scope = QueryAllocScope::enter(propagated);
+                        let p_worker = a.alloc(layout_small);
+                        assert!(!p_worker.is_null());
+                        a.dealloc(p_worker, layout_small);
+                    });
+                });
+
+                {
+                    let _pause = QueryAllocScope::pause();
+                    a.dealloc(p_paused, layout_big);
+                }
+                a.dealloc(p1, layout_small);
+            }
+        }
+
+        assert!(QueryAllocScope::current().is_none());
+        assert_eq!(a.live(), 0);
+
+        let outer_snap = outer_stats.snapshot();
+        assert_eq!(outer_snap.alloc_bytes, 256);
+        assert_eq!(outer_snap.dealloc_bytes, 256);
+        assert_eq!(outer_snap.alloc_count, 2);
+        assert_eq!(outer_snap.live_bytes, 0);
+        assert!(outer_snap.peak_live_bytes >= 128);
+
+        let inner_snap = inner_stats.snapshot();
+        assert_eq!(inner_snap.alloc_bytes, 24 * 1024);
+        assert_eq!(inner_snap.dealloc_bytes, 24 * 1024);
+        assert_eq!(inner_snap.alloc_count, 1);
+        assert_eq!(inner_snap.live_bytes, 0);
+        assert_eq!(inner_snap.peak_live_bytes, 24 * 1024);
     }
 }
 

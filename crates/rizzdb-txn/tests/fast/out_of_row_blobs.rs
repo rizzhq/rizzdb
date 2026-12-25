@@ -311,7 +311,9 @@ fn parity_across_all_storages_crud_abort_savepoint_and_reopen() {
 #[test]
 fn large_value_above_16mib_commits_via_txn_and_bulk_load_and_survives_reopen() {
     let vfs = Arc::new(SimVfs::new(9010));
-    let cfg = cfg_for(RowStorage::Column, 4096);
+    let mut cfg = cfg_for(RowStorage::Column, 4096);
+    // Decoding an 18 MiB Text blob transiently overlaps the read buffer and `Arc<str>` (36 MiB).
+    cfg.lsm.memory_budget = 512 << 20;
     let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
     let (tid, _) = e.create_table(wide_table("huge_txn")).unwrap();
     let (btid, _) = e.create_table(wide_table("huge_bulk")).unwrap();

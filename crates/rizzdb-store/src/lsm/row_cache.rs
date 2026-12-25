@@ -416,6 +416,7 @@ impl RowCache {
     /// Adjusts the effective total capacity (clamped to the configured maximum) and immediately
     /// evicts excess cached entries across all shards (`ADR-0014`).
     pub fn set_effective_capacity(&self, capacity_bytes: u64) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shards.is_empty() {
             return;
         }
@@ -594,6 +595,7 @@ impl TableRowCache {
         write_gen: &AtomicU64,
         expected_gen: u64,
     ) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shared.shards.is_empty() {
             return;
         }
@@ -642,6 +644,7 @@ impl TableRowCache {
         commit_ts: Timestamp,
         value: Option<(RowId, Row)>,
     ) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shared.shards.is_empty() || self.entries.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -657,6 +660,7 @@ impl TableRowCache {
     /// Drops all cached entries belonging to this table (called on schema change / DDL / bulk
     /// load under an odd `write_gen`, and on `LsmAuthority::drop`) without evicting other tables.
     pub(crate) fn clear(&self) {
+        let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shared.shards.is_empty() {
             return;
         }

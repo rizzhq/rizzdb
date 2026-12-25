@@ -97,7 +97,7 @@ jobs:
           cargo nextest run --workspace --exclude rizzdb-bench
           --lib --bins --test fast --test suite --test sim_pages --test block_charge
           --test chunked_memory_bound --test pgwire_decoupled
-          --test roaring_calibration --test tls_calibration
+          --test roaring_calibration --test tls_calibration --test alloc_telemetry
           --profile ci
         env:
           PROPTEST_CASES: "32"

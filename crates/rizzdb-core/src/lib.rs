@@ -53,7 +53,9 @@ pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
     AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, CountingAlloc, MemoryClass,
-    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, TrackedBuf, TrackedVec,
+    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, ProcessAllocatedHook,
+    QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedBuf,
+    TrackedVec,
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};

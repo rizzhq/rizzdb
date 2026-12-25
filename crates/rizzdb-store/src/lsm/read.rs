@@ -787,6 +787,7 @@ impl TableReader for LsmAuthority {
                     if is_pk && self.row_cache.enabled() && (wgen & 1) == 0 {
                         let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
                         if ts >= applied {
+                            let _pause = rizzdb_core::QueryAllocScope::pause();
                             self.row_cache.insert_if_clean(
                                 key_bytes,
                                 applied,
@@ -819,14 +820,17 @@ impl TableReader for LsmAuthority {
                         return match Self::row_in(&root, seq, ts)? {
                             Some(row) => {
                                 let rid = row_id(seq);
-                                self.row_cache.insert_if_clean(
-                                    key_bytes,
-                                    applied,
-                                    rid,
-                                    row.clone(),
-                                    &self.write_gen,
-                                    wgen,
-                                );
+                                {
+                                    let _pause = rizzdb_core::QueryAllocScope::pause();
+                                    self.row_cache.insert_if_clean(
+                                        key_bytes,
+                                        applied,
+                                        rid,
+                                        row.clone(),
+                                        &self.write_gen,
+                                        wgen,
+                                    );
+                                }
                                 Ok(Some((rid, row)))
                             }
                             None => Err(self.missing_row(ts, prefix, seq)),
