@@ -410,6 +410,18 @@ impl Aggregate {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        self.fold_keyed(env, storage, None)
+    }
+
+    /// Like [`Aggregate::fold`], optionally narrowing a single-table input scan with a semi-join
+    /// `IN` key list (`slot`, `keys`) for index selection (used by `PreAggJoin` filtered-dimension
+    /// pushdown).
+    pub(crate) fn fold_keyed<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        keys: Option<(usize, Vec<Value>)>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         const VOLATILE_FUNCS: &[&str] = &[
             "NEXTVAL",
             "SETVAL",
@@ -424,43 +436,45 @@ impl Aggregate {
             // Volatile inputs (e.g. `nextval()`) must be scanned exactly once: never risk a
             // kernel `Overflow` or `Spill` retry that would re-evaluate input expressions.
             if can_spill && env.rc.metered() {
-                return self.fold_spilled(env, storage);
+                return self.fold_spilled(env, storage, keys.as_ref());
             }
-            return match self.fold_rows(env, storage, false)? {
+            return match self.fold_rows(env, storage, false, keys.as_ref())? {
                 RowsOutcome::Done(iter) => Ok(iter),
                 RowsOutcome::Spill => unreachable!("can_spill is false for non-spilling fold_rows"),
             };
         }
-        if let Some((t, ends)) = self.extremes(&env, storage)? {
-            let row = self.read_extremes(t, &ends, env, storage)?;
-            return Ok(Box::new(std::iter::once(Ok(row))));
-        }
-        if let Some(n) = self.count_only(env, storage)? {
-            let mut cols: Vec<Column> = self
-                .types
-                .iter()
-                .map(|t| Column::with_capacity(*t, 1))
-                .collect();
-            let n = Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
-            for c in &mut cols {
-                c.try_push(&n)
-                    .map_err(|message| Error::InvalidQuery { message })?;
+        if keys.is_none() {
+            if let Some((t, ends)) = self.extremes(&env, storage)? {
+                let row = self.read_extremes(t, &ends, env, storage)?;
+                return Ok(Box::new(std::iter::once(Ok(row))));
             }
-            return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
-        }
-        if let Some(batches) = self.bitmap_group_count(env, storage)? {
-            return Ok(Box::new(batches.into_iter().map(Ok)));
-        }
-        if let Some(row) = self.bitmap_conditional_row(env, storage)? {
-            return Ok(Box::new(std::iter::once(Ok(row))));
-        }
-        if let Some(paj) = &self.pre_agg_join
-            && paj.should_use(storage)
-        {
-            return paj.run(env, storage);
+            if let Some(n) = self.count_only(env, storage)? {
+                let mut cols: Vec<Column> = self
+                    .types
+                    .iter()
+                    .map(|t| Column::with_capacity(*t, 1))
+                    .collect();
+                let n = Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
+                for c in &mut cols {
+                    c.try_push(&n)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                }
+                return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
+            }
+            if let Some(batches) = self.bitmap_group_count(env, storage)? {
+                return Ok(Box::new(batches.into_iter().map(Ok)));
+            }
+            if let Some(row) = self.bitmap_conditional_row(env, storage)? {
+                return Ok(Box::new(std::iter::once(Ok(row))));
+            }
+            if let Some(paj) = &self.pre_agg_join
+                && paj.should_use(storage)
+            {
+                return paj.run(env, storage);
+            }
         }
         if let Some(q) = &self.kernel {
-            match self.fold_kernel(q, env, storage, can_spill)? {
+            match self.fold_kernel(q, env, storage, can_spill, keys.as_ref())? {
                 KernelOutcome::Done(batches, held) => {
                     return Ok(Box::new(HeldBatches {
                         rows: batches.into_iter(),
@@ -469,13 +483,25 @@ impl Aggregate {
                 }
                 KernelOutcome::Overflow => {}
                 KernelOutcome::Spill => {
-                    return self.fold_spilled(env, storage);
+                    return self.fold_spilled(env, storage, keys.as_ref());
                 }
             }
         }
-        match self.fold_rows(env, storage, can_spill)? {
+        match self.fold_rows(env, storage, can_spill, keys.as_ref())? {
             RowsOutcome::Done(iter) => Ok(iter),
-            RowsOutcome::Spill => self.fold_spilled(env, storage),
+            RowsOutcome::Spill => self.fold_spilled(env, storage, keys.as_ref()),
+        }
+    }
+
+    fn open_input<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        keys: Option<&(usize, Vec<Value>)>,
+    ) -> Result<crate::select::Rows<'a>> {
+        match keys {
+            Some((slot, vals)) => self.input.rows_keyed(env, storage, *slot, vals.clone()),
+            None => self.input.rows(env, storage),
         }
     }
 
@@ -672,6 +698,7 @@ impl Aggregate {
         env: Env<'a>,
         storage: &'a dyn Storage,
         can_spill: bool,
+        keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<KernelOutcome<'a>> {
         let mem = if can_spill {
             Meter::new_spillable(env.rc)
@@ -684,7 +711,7 @@ impl Aggregate {
         // from the last one's.
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        for batch in self.input.rows(env, storage)? {
+        for batch in self.open_input(env, storage, keys)? {
             let batch = batch?;
             let len = batch.len();
             max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), len));
@@ -743,13 +770,14 @@ impl Aggregate {
         env: Env<'a>,
         storage: &'a dyn Storage,
         can_spill: bool,
+        keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<RowsOutcome<'a>> {
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
         let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        for batch in self.input.rows(env, storage)? {
+        for batch in self.open_input(env, storage, keys)? {
             let batch = batch?;
             max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
             let _t = profile::timer(Phase::Aggregate);
@@ -874,6 +902,7 @@ impl Aggregate {
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
+        keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         if self.groups == 0 {
             // Ungrouped query that exceeded budget (e.g. `COUNT(DISTINCT x)` over many values):
@@ -882,7 +911,7 @@ impl Aggregate {
                 .create_spill_file()
                 .expect("spill support checked by caller");
             let mut saw_any = false;
-            for batch in self.input.rows(env, storage)? {
+            for batch in self.open_input(env, storage, keys)? {
                 let batch = batch?;
                 let _t = profile::timer(Phase::Aggregate);
                 profile::count(Counter::AggregateRows, batch.len() as u64);
@@ -911,7 +940,7 @@ impl Aggregate {
         let mut parts =
             crate::spill::create_partition_files(storage, crate::spill::SPILL_PARTITIONS)
                 .expect("spill support checked by caller");
-        for batch in self.input.rows(env, storage)? {
+        for batch in self.open_input(env, storage, keys)? {
             let batch = batch?;
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, batch.len() as u64);

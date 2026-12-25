@@ -1536,11 +1536,12 @@ fn star_schema_pre_agg_join_reagg_parity() {
             "storage={storage} expected star-schema PreAggJoin reagg in EXPLAIN, got:\n{plan_text}"
         );
 
-        // Cross-check against a subquery forced onto standard HashAggregate (via AVG).
+        // Cross-check against a query forced onto standard HashAggregate (via COUNT(DISTINCT ...),
+        // which is non-decomposable without dim.pk in GROUP BY).
         let got = query_rows(&e, sql);
         let ref_sql = "SELECT c.name, COUNT(*), COUNT(p.opt_val), SUM(p.opt_val), \
                        MIN(p.price_cents) / 100, MAX(p.price_cents) / 100, \
-                       BOOL_AND(p.flag), BOOL_OR(p.flag), AVG(p.price_cents) \
+                       BOOL_AND(p.flag), BOOL_OR(p.flag), COUNT(DISTINCT p.price_cents) \
                        FROM products p JOIN categories c ON p.category_id = c.id \
                        GROUP BY c.name ORDER BY c.name ASC";
         let ref_plan = match execute_sql(&e, &format!("EXPLAIN {ref_sql}")).unwrap() {
@@ -1549,7 +1550,7 @@ fn star_schema_pre_agg_join_reagg_parity() {
         };
         assert!(
             ref_plan.contains("HashAggregate") && !ref_plan.contains("PreAggJoin"),
-            "storage={storage} AVG without dim.pk must fall back to HashAggregate, got:\n{ref_plan}"
+            "storage={storage} COUNT(DISTINCT) without dim.pk must fall back to HashAggregate, got:\n{ref_plan}"
         );
         let expected: Vec<Vec<Value>> = query_rows(&e, ref_sql)
             .into_iter()
@@ -1579,7 +1580,7 @@ fn star_schema_pre_agg_join_reagg_parity() {
         let got_filtered = query_rows(&e, filtered_sql);
         let ref_filtered: Vec<Vec<Value>> = query_rows(
             &e,
-            "SELECT c.name, COUNT(*) AS cnt, MIN(p.price_cents) / 100 AS lo, AVG(p.price_cents) \
+            "SELECT c.name, COUNT(*) AS cnt, MIN(p.price_cents) / 100 AS lo, COUNT(DISTINCT p.price_cents) \
              FROM products p JOIN categories c ON p.category_id = c.id \
              WHERE p.in_stock = true \
              GROUP BY c.name HAVING COUNT(*) > 5 ORDER BY cnt DESC, c.name ASC",
@@ -1623,6 +1624,272 @@ fn star_schema_pre_agg_join_reagg_parity() {
             other => panic!("expected Query, got {other:?}"),
         };
         assert_eq!(a, b, "storage={storage} uncommitted reagg overlay mismatch");
+        rw.abort();
+    }
+}
+
+#[test]
+fn pre_agg_join_avg_filtered_dims_and_multi_dim_star_parity() {
+    use rizzdb_query::{SqlResult, execute_sql_in_txn};
+
+    for storage in ["row", "column"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(9910 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE cats (
+                    id BIGINT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    active BOOL NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE regions (
+                    id BIGINT PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    tier BIGINT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE sales (
+                    id BIGINT PRIMARY KEY,
+                    cat_id BIGINT,
+                    region_id BIGINT,
+                    price_int BIGINT,
+                    price_dec DECIMAL(10, 2),
+                    weight_f64 DOUBLE PRECISION,
+                    promo BOOL NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_sales_cat ON sales USING ORDERED (cat_id)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_sales_reg ON sales USING ORDERED (region_id)",
+        )
+        .unwrap();
+
+        // Duplicate dim names ('Laptops' for cat 1 and 3; 'EU' for region 1 and 3) force Stage-2
+        // re-aggregation to merge partial (SUM, COUNT) pairs across multiple PKs.
+        execute_sql(
+            &e,
+            "INSERT INTO cats VALUES
+                (1, 'Laptops', true),
+                (2, 'Audio', false),
+                (3, 'Laptops', true),
+                (4, 'Monitors', true),
+                (5, 'Unused', true)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO regions VALUES
+                (1, 'EU', 1),
+                (2, 'US', 2),
+                (3, 'EU', 1),
+                (4, 'APAC', 3)",
+        )
+        .unwrap();
+
+        // 400 fact rows (>= 4 * (5 * 4) = 80) trigger star-schema PreAggJoin for both 1-dim and 2-dim.
+        let mut vals = Vec::new();
+        for id in 1..=400_i64 {
+            let cid = if id % 41 == 0 {
+                "NULL".to_owned()
+            } else {
+                (((id - 1) % 4) + 1).to_string()
+            };
+            let rid = if id % 43 == 0 {
+                "NULL".to_owned()
+            } else {
+                (((id / 4) % 4) + 1).to_string()
+            };
+            // Make cat 4 have all-NULL numeric columns to test all-NULL AVG groups, and include
+            // large Int64 values near i64::MAX / 4 on two rows to test non-overflow i128 AVG.
+            let (pi, pd, wf) = if id == 1 || id == 5 {
+                (
+                    "4000000000000000000".to_owned(),
+                    "123.45".to_owned(),
+                    "1.5".to_owned(),
+                )
+            } else if id == 9 {
+                (
+                    "4000000000000000000".to_owned(),
+                    "678.90".to_owned(),
+                    "2.5".to_owned(),
+                )
+            } else if ((id - 1) % 4) + 1 == 4 || id % 7 == 0 {
+                ("NULL".to_owned(), "NULL".to_owned(), "NULL".to_owned())
+            } else {
+                let p = 1_000 + (id * 37) % 900;
+                let dec = format!("{}.{:02}", p / 100, p % 100);
+                let flt = format!("{}.25", (id % 20) + 1);
+                (p.to_string(), dec, flt)
+            };
+            let promo = id % 3 == 0;
+            vals.push(format!("({id}, {cid}, {rid}, {pi}, {pd}, {wf}, {promo})"));
+        }
+        execute_sql(&e, &format!("INSERT INTO sales VALUES {}", vals.join(","))).unwrap();
+        e.checkpoint_flushing().unwrap();
+
+        let assert_preagg_matches_hash =
+            |tx_opt: Option<&mut rizzdb_txn::Txn>,
+             tag: &str,
+             select_prefix: &str,
+             from_where_group: &str,
+             order_by: &str,
+             want_plan: &str| {
+                let sql = format!("SELECT {select_prefix} {from_where_group} {order_by}");
+                // Force HashJoin + HashAggregate reference via non-decomposable COUNT(DISTINCT id).
+                let ref_sql = format!(
+                    "SELECT {select_prefix}, COUNT(DISTINCT s.id) {from_where_group} {order_by}"
+                );
+                let (got, expected, plan_text) = match tx_opt {
+                    None => {
+                        let plan = match execute_sql(&e, &format!("EXPLAIN {sql}")).unwrap() {
+                            SqlResult::Explain(p) => p,
+                            other => panic!("expected Explain, got {other:?}"),
+                        };
+                        let got = query_rows(&e, &sql);
+                        let exp: Vec<Vec<Value>> = query_rows(&e, &ref_sql)
+                            .into_iter()
+                            .map(|mut r| {
+                                r.pop();
+                                r
+                            })
+                            .collect();
+                        (got, exp, plan)
+                    }
+                    Some(tx) => {
+                        let plan = match execute_sql_in_txn(tx, &format!("EXPLAIN {sql}")).unwrap()
+                        {
+                            SqlResult::Explain(p) => p,
+                            other => panic!("expected Explain, got {other:?}"),
+                        };
+                        let got = match execute_sql_in_txn(tx, &sql).unwrap() {
+                            SqlResult::Query(rs) => rs.to_rows(),
+                            other => panic!("expected Query, got {other:?}"),
+                        };
+                        let exp: Vec<Vec<Value>> = match execute_sql_in_txn(tx, &ref_sql).unwrap() {
+                            SqlResult::Query(rs) => rs
+                                .to_rows()
+                                .into_iter()
+                                .map(|mut r| {
+                                    r.pop();
+                                    r
+                                })
+                                .collect(),
+                            other => panic!("expected Query, got {other:?}"),
+                        };
+                        (got, exp, plan)
+                    }
+                };
+                assert!(
+                    plan_text.contains(want_plan),
+                    "[{storage}] {tag}: expected `{want_plan}` in EXPLAIN, got:\n{plan_text}"
+                );
+                assert_eq!(got, expected, "[{storage}] {tag}: result mismatch");
+            };
+
+        // 1. AVG decomposition (Int64 near i64::MAX, Decimal(10, 2) scale parity, Float64,
+        //    all-NULL group, FILTER clause) with duplicate dim names (`GROUP BY c.name`).
+        assert_preagg_matches_hash(
+            None,
+            "avg_reagg_types_and_filter",
+            "c.name, COUNT(*), AVG(s.price_int), AVG(s.price_dec), AVG(s.weight_f64), \
+             AVG(s.price_dec) FILTER (WHERE s.promo = true)",
+            "FROM sales s JOIN cats c ON s.cat_id = c.id GROUP BY c.name",
+            "ORDER BY c.name ASC",
+            "PreAggJoin cats on=(id) reagg",
+        );
+
+        // 2. Filtered dimension (`c.active = true`): pre-scans dim + pushes surviving PKs into
+        //    Stage 1 (`fold_keyed`) and re-aggregates AVG + SUM + COUNT.
+        assert_preagg_matches_hash(
+            None,
+            "filtered_dim_selective",
+            "c.name, COUNT(*), SUM(s.price_dec), AVG(s.price_dec)",
+            "FROM sales s JOIN cats c ON s.cat_id = c.id WHERE c.active = true GROUP BY c.name",
+            "ORDER BY c.name ASC",
+            "PreAggJoin cats on=(id) reagg",
+        );
+
+        // 3. Filtered dimension matching ZERO rows: short-circuits cleanly without touching fact.
+        assert_preagg_matches_hash(
+            None,
+            "filtered_dim_empty",
+            "c.name, COUNT(*), AVG(s.price_dec)",
+            "FROM sales s JOIN cats c ON s.cat_id = c.id WHERE c.name = 'NoSuchCategory' GROUP BY c.name",
+            "ORDER BY c.name ASC",
+            "PreAggJoin cats on=(id) reagg",
+        );
+
+        // 4. Two-dimension star join (`sales JOIN cats JOIN regions`) with non-PK GROUP BY
+        //    re-aggregating across duplicate names in BOTH dimensions + AVG + dim filters!
+        assert_preagg_matches_hash(
+            None,
+            "two_dim_star_reagg_filtered",
+            "c.name, r.code, COUNT(*), SUM(s.price_dec), AVG(s.price_dec), AVG(s.weight_f64)",
+            "FROM sales s \
+             JOIN cats c ON s.cat_id = c.id \
+             JOIN regions r ON s.region_id = r.id \
+             WHERE c.active = true AND r.tier <= 2 \
+             GROUP BY c.name, r.code",
+            "ORDER BY c.name ASC, r.code ASC",
+            "PreAggJoin cats,regions on=(id,id) reagg",
+        );
+
+        // 5. Two-dimension star join with BOTH PKs in GROUP BY (no Stage-2 re-aggregation).
+        assert_preagg_matches_hash(
+            None,
+            "two_dim_star_pk_preserved",
+            "c.id, c.name, r.id, r.code, COUNT(*), AVG(s.price_dec)",
+            "FROM sales s \
+             JOIN cats c ON s.cat_id = c.id \
+             JOIN regions r ON s.region_id = r.id \
+             GROUP BY c.id, c.name, r.id, r.code",
+            "ORDER BY c.id ASC, r.id ASC",
+            "PreAggJoin cats,regions on=(id,id)",
+        );
+
+        // 6. Uncommitted own writes across fact and both dims.
+        let mut rw = e.begin();
+        execute_sql_in_txn(&mut rw, "UPDATE cats SET active = true WHERE id = 2").unwrap();
+        execute_sql_in_txn(
+            &mut rw,
+            "INSERT INTO sales VALUES (999, 2, 1, 2500, 25.00, 4.5, true)",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut rw, "DELETE FROM regions WHERE id = 3").unwrap();
+        assert_preagg_matches_hash(
+            Some(&mut rw),
+            "uncommitted_two_dim_star",
+            "c.name, r.code, COUNT(*), AVG(s.price_dec), AVG(s.price_int)",
+            "FROM sales s \
+             JOIN cats c ON s.cat_id = c.id \
+             JOIN regions r ON s.region_id = r.id \
+             WHERE c.active = true \
+             GROUP BY c.name, r.code",
+            "ORDER BY c.name ASC, r.code ASC",
+            "PreAggJoin cats,regions on=(id,id) reagg",
+        );
         rw.abort();
     }
 }
