@@ -2232,6 +2232,13 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
+                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                            let mut col = Column::with_capacity(out_type, n);
+                            for s in &slots {
+                                col.push(&out_type.sum_finish(s.sum)?);
+                            }
+                            col
+                        }
                         AggFunc::Sum if agg.input == DataType::Int64 => {
                             let mut vals = Vec::with_capacity(n);
                             for s in &slots {
@@ -2305,6 +2312,15 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
+                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                            let si = summed;
+                            summed += 1;
+                            let mut col = Column::with_capacity(out_type, n);
+                            for s in &slots {
+                                col.push(&out_type.sum_finish(s.sums[si])?);
+                            }
+                            col
+                        }
                         AggFunc::Sum if agg.input == DataType::Int64 => {
                             let si = summed;
                             summed += 1;
@@ -2400,6 +2416,15 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
+                        AggFunc::Sum if agg.input == DataType::Int64 && out_type.is_decimal() => {
+                            let si = summed;
+                            summed += 1;
+                            let mut col = Column::with_capacity(out_type, n);
+                            for &v in &sums[si] {
+                                col.push(&out_type.sum_finish(v)?);
+                            }
+                            col
+                        }
                         AggFunc::Sum if agg.input == DataType::Int64 => {
                             let si = summed;
                             summed += 1;
@@ -2477,7 +2502,8 @@ impl<'q> Aggregator<'q> {
                                 int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
                             }
                             // ADR-0026 / ADR-0058: integer inputs (`Int16`, `Int32`, `Int64`)
-                            // sum exactly in `i128` and finish as `Int64` with checked overflow.
+                            // sum exactly in `i128` and finish as `Int64` with checked overflow
+                            // (or `Decimal(38, 0)` when widened for partial `AVG` pre-aggregation).
                             AggFunc::Sum if agg.input.is_integer() => {
                                 let mut col = Column::with_capacity(out_type, n);
                                 for s in sums {
@@ -2487,9 +2513,13 @@ impl<'q> Aggregator<'q> {
                                         let sum = s
                                             .exact_i128()
                                             .ok_or(rizzdb_core::Error::NumericOverflow)?;
-                                        let x = i64::try_from(sum)
-                                            .map_err(|_| rizzdb_core::Error::NumericOverflow)?;
-                                        col.push_i64(x);
+                                        if out_type.is_decimal() {
+                                            col.push(&out_type.sum_finish(sum)?);
+                                        } else {
+                                            let x = i64::try_from(sum)
+                                                .map_err(|_| rizzdb_core::Error::NumericOverflow)?;
+                                            col.push_i64(x);
+                                        }
                                     }
                                 }
                                 col

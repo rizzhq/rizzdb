@@ -1893,3 +1893,162 @@ fn pre_agg_join_avg_filtered_dims_and_multi_dim_star_parity() {
         rw.abort();
     }
 }
+
+#[test]
+fn pre_agg_join_vectorized_int_avg_no_cast_and_spill_parity() {
+    use rizzdb_query::SqlResult;
+
+    for storage in ["row", "column"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(9940 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE cats (
+                    id BIGINT PRIMARY KEY,
+                    name TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE items (
+                    id BIGINT PRIMARY KEY,
+                    cat_id BIGINT NOT NULL,
+                    p64 BIGINT NOT NULL,
+                    p64_opt BIGINT,
+                    p32 INT NOT NULL,
+                    p16 SMALLINT NOT NULL,
+                    flag BOOL NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO cats VALUES (1, 'Alpha'), (2, 'Beta'), (3, 'Alpha'), (4, 'Gamma')",
+        )
+        .unwrap();
+
+        let mut rows = Vec::new();
+        for id in 1..=200_i64 {
+            let cid = ((id - 1) % 4) + 1;
+            // Push per-group sums well past i64::MAX on cat 1 and 3 (both map to 'Alpha')
+            // to exercise widened i128->Decimal(38, 0) finalization across SparseGroups,
+            // general Aggregator, fold_rows (FILTER), and fold_spilled.
+            let p64 = if cid == 1 || cid == 3 {
+                4_000_000_000_000_000_000_i64 + (id % 7)
+            } else {
+                1_000 + id * 13
+            };
+            let p64_opt = if cid == 4 || id % 5 == 0 {
+                "NULL".to_owned()
+            } else {
+                p64.to_string()
+            };
+            let p32 = 100_000 + (id % 97);
+            let p16 = 100 + (id % 53);
+            let flag = id % 2 == 0;
+            rows.push(format!(
+                "({id}, {cid}, {p64}, {p64_opt}, {p32}, {p16}, {flag})"
+            ));
+        }
+        execute_sql(&e, &format!("INSERT INTO items VALUES {}", rows.join(","))).unwrap();
+        e.checkpoint_flushing().unwrap();
+
+        let cases = [
+            // 1. Non-NULL Int64 single-sum (hits Kernel + SparseGroups::One directly, zero CAST).
+            (
+                "sparse_one_non_null_i64",
+                "c.name, COUNT(*), AVG(i.p64)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                None,
+            ),
+            // 2. Two Int64 AVGs (hits Kernel + SparseGroups::Two).
+            (
+                "sparse_two_non_null_i64",
+                "c.name, AVG(i.p64), AVG(i.p64)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                None,
+            ),
+            // 3. Three Int64 AVGs (hits Kernel + SparseGroups::Many).
+            (
+                "sparse_many_non_null_i64",
+                "c.name, AVG(i.p64), AVG(i.p64), AVG(i.p64)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                None,
+            ),
+            // 4. Mixed Int64 nullable (all-NULL group + mixed NULLs), Int32, Int16 (general Aggregator).
+            (
+                "general_aggregator_int_widths_and_nulls",
+                "c.name, COUNT(*), AVG(i.p64), AVG(i.p64_opt), AVG(i.p32), AVG(i.p16)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                None,
+            ),
+            // 5. Filtered integer AVG near i64::MAX (hits AggState / fold_rows with widen_int).
+            (
+                "filtered_int_avg_fold_rows",
+                "c.name, AVG(i.p64) FILTER (WHERE i.flag = true), AVG(i.p64_opt) FILTER (WHERE i.flag = true)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                None,
+            ),
+            // 6. Tight memory budget forcing Stage-1 spill with widened integer SUM.
+            (
+                "spilled_stage1_widened_int_sum",
+                "c.name, COUNT(*), AVG(i.p64), AVG(i.p64_opt)",
+                "FROM items i JOIN cats c ON i.cat_id = c.id GROUP BY c.name",
+                "ORDER BY c.name ASC",
+                Some(32 * 1024),
+            ),
+        ];
+
+        for (tag, sel, body, ord, mem_limit) in cases {
+            let sql = format!("SELECT {sel} {body} {ord}");
+            let ref_sql = format!("SELECT {sel}, COUNT(DISTINCT i.id) {body} {ord}");
+            let plan = match execute_sql(&e, &format!("EXPLAIN {sql}")).unwrap() {
+                SqlResult::Explain(p) => p,
+                other => panic!("expected Explain, got {other:?}"),
+            };
+            assert!(
+                plan.contains("PreAggJoin cats on=(id) reagg"),
+                "[{storage}] {tag}: expected PreAggJoin reagg, got:\n{plan}"
+            );
+            assert!(
+                !plan.contains("CAST("),
+                "[{storage}] {tag}: Stage-1 AVG sum must not emit per-row CAST, got:\n{plan}"
+            );
+            let got = match mem_limit {
+                None => query_rows(&e, &sql),
+                Some(bytes) => {
+                    let pool = rizzdb_query::QueryMemoryPool::new(bytes);
+                    super::under(pool.statement(), |st| {
+                        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(&e, &sql, st)?
+                        else {
+                            panic!("expected Query");
+                        };
+                        Ok(rs.to_rows())
+                    })
+                    .unwrap()
+                }
+            };
+            let expected: Vec<Vec<Value>> = query_rows(&e, &ref_sql)
+                .into_iter()
+                .map(|mut r| {
+                    r.pop();
+                    r
+                })
+                .collect();
+            assert_eq!(got, expected, "[{storage}] {tag}: result mismatch");
+        }
+    }
+}
