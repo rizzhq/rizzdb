@@ -2049,9 +2049,12 @@ def suite_needs_verify(suite):
 
 
 def suite_needs_cargo(suite):
-    """Whether `suite` executes any step that invokes `cargo` (e.g. A/B base or prof builds)."""
+    """Whether `suite` executes any step that invokes `cargo` (e.g. A/B base, prof, or standing-driver builds)."""
     for step in SUITES.get(suite, ()):
-        if isinstance(step, Cmd) and any(a == "cargo" for a in step.argv):
+        if isinstance(step, Cmd) and (
+            any(a == "cargo" for a in step.argv)
+            or (any(a.endswith("standing_table.py") for a in step.argv) and "setup" in step.argv)
+        ):
             return True
     return False
 
