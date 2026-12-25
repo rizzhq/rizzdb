@@ -65,6 +65,15 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         self.txn.bitmap_scan(s, columns)
     }
 
+    fn bitmap_scan_with_json(
+        &self,
+        s: &BitmapScan,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        self.txn.bitmap_scan_with_json(s, columns, json_projs)
+    }
+
     fn plan_catalog_version(&self) -> Option<CatalogVersion> {
         Storage::plan_catalog_version(self.txn)
     }
@@ -128,6 +137,16 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
 
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
         self.txn.rows_by_id(t, ids, columns)
+    }
+
+    fn rows_by_id_with_json(
+        &self,
+        t: TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        self.txn.rows_by_id_with_json(t, ids, columns, json_projs)
     }
 
     fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {

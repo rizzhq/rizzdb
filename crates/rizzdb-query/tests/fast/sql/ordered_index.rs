@@ -1679,19 +1679,20 @@ fn planner_stop_prefilter_walk_cap_json_cost_and_patch_derived_skip() {
             .collect::<Vec<_>>()
     );
 
-    // 2b. Unshredded JSON reconstruction cost: large category_id=1 slice with shredded JSON
-    //     aggregation prefers TableColumnsScan over full-JSON BitmapScan.
+    // 2b. Shredded JSON aggregation over category_id = 1: both BitmapScan and TableColumnsScan
+    //     now gather shredded JSON subcolumns directly without full JSON reconstruction.
     let shredded_sql = "SELECT specs->>'cpu', COUNT(*), AVG(JSON_INT(specs, 'ram')) \
                         FROM catalog WHERE category_id = 1 GROUP BY specs->>'cpu' ORDER BY 1 ASC";
-    let shredded_plan = match execute_sql(&engine, &format!("EXPLAIN {shredded_sql}")).unwrap() {
-        SqlResult::Explain(p) => p,
-        other => panic!("expected Explain, got {other:?}"),
-    };
-    assert!(
-        shredded_plan.contains("TableColumnsScan") && !shredded_plan.contains("BitmapScan"),
-        "expected shredded TableColumnsScan over unshredded BitmapScan, got:\n{shredded_plan}"
-    );
-    assert_eq!(query_rows(&engine, shredded_sql).len(), 3);
+    let shredded_rows = query_rows(&engine, shredded_sql);
+    assert_eq!(shredded_rows.len(), 3);
+    let total_cat1: i64 = shredded_rows
+        .iter()
+        .map(|r| match r[1] {
+            Value::Int64(n) => n,
+            ref other => panic!("expected Int64 count, got {other:?}"),
+        })
+        .sum();
+    assert_eq!(total_cat1, 1_000);
 
     // 2c. Reverse cursor (prev_key_into) + bounded walk cap returns None when exceeded and
     //     exact descending results when uncapped.
@@ -2047,5 +2048,225 @@ fn read_stop_adaptive_max_walk_fallback_on_empty_and_sparse_ranges() {
             "[{storage}] expected max_walk fallback to cap rows_fetched below full 10k scan, got {}",
             sparse_stats.rows_fetched
         );
+    }
+}
+
+#[test]
+fn shredded_json_multi_get_and_bitmap_scan_parity() {
+    use rizzdb_core::{ColumnId, DataType, JsonPathProj, RowId};
+
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(8860 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE devices (
+                    id BIGINT PRIMARY KEY,
+                    category_id BIGINT NOT NULL,
+                    name TEXT NOT NULL,
+                    specs JSON
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_dev_cat ON devices USING BITMAP (category_id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_dev_specs ON devices USING BITMAP (specs)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_dev_fts ON devices USING FULLTEXT (name)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "devices");
+
+        // Flush batch 1 to create shredded column groups, then keep batch 2 in memtable.
+        let mut batch1 = Vec::new();
+        for id in 1..=1_500_i64 {
+            let cat = (id % 15) + 1;
+            let name = if id % 10 == 0 {
+                format!("workstation pro {id}")
+            } else {
+                format!("notebook air {id}")
+            };
+            let specs = if id % 30 == 0 {
+                "NULL".to_owned()
+            } else {
+                let cpu = match id % 3 {
+                    0 => "M4",
+                    1 => "Core",
+                    _ => "Ryzen",
+                };
+                let ram = if id % 2 == 0 { 16 } else { 32 };
+                let weight = if id % 2 == 0 { "1.25" } else { "1.75" };
+                let pro = if id % 4 == 0 { "true" } else { "false" };
+                let extra = if id % 7 == 0 {
+                    format!(",\"note\":\"rare-{id}\"")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "JSON '{{\"cpu\":\"{cpu}\",\"ram\":{ram},\"weight\":{weight},\"pro\":{pro}{extra}}}'"
+                )
+            };
+            batch1.push(format!("({id}, {cat}, '{name}', {specs})"));
+        }
+        for chunk in batch1.chunks(300) {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO devices VALUES {}", chunk.join(",")),
+            )
+            .unwrap();
+        }
+        engine.checkpoint_flushing().unwrap();
+
+        // Keep memtable rows alongside flushed column groups.
+        execute_sql(
+            &engine,
+            "INSERT INTO devices VALUES
+                (1501, 1, 'workstation pro mem1', JSON '{\"cpu\":\"M4\",\"ram\":64,\"weight\":2.5,\"pro\":true,\"note\":\"mem\"}'),
+                (1502, 1, 'workstation pro mem2', NULL)",
+        )
+        .unwrap();
+
+        // Stage uncommitted own writes (INSERT + UPDATE + DELETE) inside a read-write txn.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO devices VALUES (1503, 1, 'workstation pro own', JSON '{\"cpu\":\"Ryzen\",\"ram\":128,\"weight\":3.0,\"pro\":false,\"note\":\"own\"}')",
+        )
+        .unwrap();
+        execute_sql_in_txn(
+            &mut tx,
+            "UPDATE devices SET specs = JSON '{\"cpu\":\"M5\",\"ram\":48,\"weight\":1.5,\"pro\":true}' WHERE id = 15",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut tx, "DELETE FROM devices WHERE id = 30").unwrap();
+
+        // 1. Direct Txn::fetch_rows_columns_with_json parity against full-JSON fetch + eval.
+        {
+            let tid = tx.table("devices").unwrap();
+            let ids: Vec<RowId> = (1..=1503).step_by(5).map(RowId::new).collect();
+            let projs = vec![
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "cpu".to_owned(),
+                    target_type: DataType::Text,
+                },
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "ram".to_owned(),
+                    target_type: DataType::Int64,
+                },
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "weight".to_owned(),
+                    target_type: DataType::Float64,
+                },
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "pro".to_owned(),
+                    target_type: DataType::Bool,
+                },
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "note".to_owned(),
+                    target_type: DataType::Text,
+                },
+                JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "absent".to_owned(),
+                    target_type: DataType::Text,
+                },
+            ];
+            let got = tx
+                .fetch_rows_columns_with_json(tid, &ids, &[ColumnId::new(0)], &projs)
+                .unwrap();
+            let raw = tx
+                .fetch_rows_columns(tid, &ids, &[ColumnId::new(0), ColumnId::new(3)])
+                .unwrap();
+            assert_eq!(got.row_ids, raw.row_ids);
+            assert_eq!(got.columns.len(), 1 + projs.len());
+            for r in 0..raw.row_ids.len() {
+                assert_eq!(got.columns[0].get(r), raw.columns[0].get(r));
+                let jval = raw.columns[1].get(r);
+                for (p, jp) in projs.iter().enumerate() {
+                    assert_eq!(
+                        got.columns[1 + p].get(r),
+                        jp.eval(&jval).unwrap(),
+                        "[{storage}] mismatch at row {:?} path {}",
+                        raw.row_ids[r],
+                        jp.path
+                    );
+                }
+            }
+        }
+
+        // 2. SQL BitmapScan + JsonBitmap (Read::Rows) + FTS + Late Top-N with shredded JSON projs.
+        let query_tx = |tx: &mut rizzdb_txn::Txn, sql: &str| -> Vec<Vec<Value>> {
+            let SqlResult::Query(rs) = execute_sql_in_txn(tx, sql).unwrap() else {
+                panic!("expected query for {sql}");
+            };
+            rs.to_rows()
+        };
+
+        // BitmapScan (category_id = 1, ~6.7% selectivity) projecting 5 shredded/residual paths.
+        let bm_sql = "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), JSON_FLOAT(specs, 'weight'), \
+                             JSON_BOOL(specs, 'pro'), specs->>'note' \
+                      FROM devices WHERE category_id = 1 ORDER BY id ASC";
+        let bm_rows = query_tx(&mut tx, bm_sql);
+        let full_scan_ref = query_tx(
+            &mut tx,
+            "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), JSON_FLOAT(specs, 'weight'), \
+                    JSON_BOOL(specs, 'pro'), specs->>'note' \
+             FROM devices WHERE category_id + 0 = 1 ORDER BY id ASC",
+        );
+        assert_eq!(
+            bm_rows, full_scan_ref,
+            "[{storage}] BitmapScan shredded JSON parity"
+        );
+
+        // JsonBitmap (Read::Rows) projecting shredded + residual JSON paths.
+        let jb_sql = "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), specs->>'note' \
+                      FROM devices WHERE specs->>'cpu' = 'M4' AND category_id = 1 \
+                      ORDER BY id DESC LIMIT 10 OFFSET 2";
+        let jb_ref = query_tx(
+            &mut tx,
+            "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), specs->>'note' \
+             FROM devices WHERE category_id + 0 = 1 AND specs->>'cpu' = 'M4' \
+             ORDER BY id DESC",
+        );
+        assert_eq!(
+            query_tx(&mut tx, jb_sql),
+            jb_ref.into_iter().skip(2).take(10).collect::<Vec<_>>(),
+            "[{storage}] JsonBitmap shredded JSON Top-N parity"
+        );
+
+        // FTS + shredded JSON projection.
+        let fts_sql = "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), bm25() \
+                       FROM devices WHERE MATCH (name) AGAINST ('workstation') \
+                       ORDER BY id DESC LIMIT 8";
+        let fts_ref = query_tx(
+            &mut tx,
+            "SELECT id, specs->>'cpu', JSON_INT(specs, 'ram'), bm25() \
+             FROM devices WHERE MATCH (name) AGAINST ('workstation') \
+             ORDER BY id DESC",
+        );
+        assert_eq!(
+            query_tx(&mut tx, fts_sql),
+            fts_ref.into_iter().take(8).collect::<Vec<_>>(),
+            "[{storage}] FTS shredded JSON parity"
+        );
+        drop(tx);
     }
 }

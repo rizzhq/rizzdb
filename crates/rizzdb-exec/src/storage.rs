@@ -147,6 +147,48 @@ pub trait Storage {
     /// The read's error.
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
 
+    /// Like [`Storage::rows_by_id`], also projecting typed JSON paths (`json_projs`) appended
+    /// after `columns`. Columnar storages gather shredded JSON subcolumns directly without
+    /// reconstructing full JSON documents.
+    ///
+    /// # Errors
+    ///
+    /// The read's error or a JSON path evaluation error.
+    fn rows_by_id_with_json(
+        &self,
+        t: TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        if json_projs.is_empty() {
+            return self.rows_by_id(t, ids, columns);
+        }
+        let (fetch, sources) = json_proj_fetch_columns(columns, json_projs);
+        let batch = self.rows_by_id(t, ids, &fetch)?;
+        Ok(project_json(batch, columns.len(), json_projs, &sources))
+    }
+
+    /// Like [`Storage::bitmap_scan`], also projecting typed JSON paths (`json_projs`) appended
+    /// after `columns` via shredded columnar `multi_get`.
+    ///
+    /// # Errors
+    ///
+    /// The read's error or a JSON path evaluation error.
+    fn bitmap_scan_with_json(
+        &self,
+        s: &BitmapScan,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        if json_projs.is_empty() {
+            return self.bitmap_scan(s, columns);
+        }
+        let (fetch, sources) = json_proj_fetch_columns(columns, json_projs);
+        let batch = self.bitmap_scan(s, &fetch)?;
+        Ok(project_json(batch, columns.len(), json_projs, &sources))
+    }
+
     /// The rows of `t` that `cut` reads in the order of ordered index `index` (including a
     /// table's primary-key ordered unique index), in `range`, keeping those `predicate` holds for
     /// until `cut.n` are kept and the entries tied with the last on `cut.tie` are seen; in
@@ -416,6 +458,20 @@ impl Storage for Txn<'_> {
         Ok(batch)
     }
 
+    fn bitmap_scan_with_json(
+        &self,
+        s: &BitmapScan,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        let batch = profile::timed(Phase::Scan, || {
+            Txn::try_bitmap_scan_with_json(self, s, columns, json_projs)
+        })?;
+        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        Ok(batch)
+    }
+
     fn plan_catalog_version(&self) -> Option<CatalogVersion> {
         Txn::plan_catalog_version(self)
     }
@@ -538,6 +594,21 @@ impl Storage for Txn<'_> {
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
         let batch = profile::timed(Phase::Scan, || {
             Txn::fetch_rows_columns(self, t, ids, columns)
+        })?;
+        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        Ok(batch)
+    }
+
+    fn rows_by_id_with_json(
+        &self,
+        t: TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        let batch = profile::timed(Phase::Scan, || {
+            Txn::fetch_rows_columns_with_json(self, t, ids, columns, json_projs)
         })?;
         profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
         profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
@@ -733,12 +804,43 @@ impl Iterator for Profiled<'_> {
 /// Rows fetched per batch of a read by row id.
 const FETCH_ROWS: usize = 1_024;
 
+fn json_proj_fetch_columns(
+    columns: &[ColumnId],
+    json_projs: &[rizzdb_core::JsonPathProj],
+) -> (Vec<ColumnId>, Vec<usize>) {
+    let mut fetch = columns.to_vec();
+    let mut sources = Vec::with_capacity(json_projs.len());
+    for jp in json_projs {
+        let pos = fetch
+            .iter()
+            .position(|&c| c == jp.column)
+            .unwrap_or_else(|| {
+                fetch.push(jp.column);
+                fetch.len() - 1
+            });
+        sources.push(pos);
+    }
+    (fetch, sources)
+}
+
 /// The rows of `t` among `ids` (ascending), fetched a batch at a time; `held` stays reserved
 /// while the read lasts.
 pub(crate) fn rows_by_ids<'a>(
     storage: &'a dyn Storage,
     t: TableId,
     columns: &'a [ColumnId],
+    ids: Vec<RowId>,
+    held: Option<Reservation<'a>>,
+) -> Batches<'a> {
+    rows_by_ids_with_json(storage, t, columns, &[], ids, held)
+}
+
+/// Like [`rows_by_ids`], also fetching shredded JSON path projections (`json_projs`).
+pub(crate) fn rows_by_ids_with_json<'a>(
+    storage: &'a dyn Storage,
+    t: TableId,
+    columns: &'a [ColumnId],
+    json_projs: &'a [rizzdb_core::JsonPathProj],
     ids: Vec<RowId>,
     held: Option<Reservation<'a>>,
 ) -> Batches<'a> {
@@ -751,7 +853,11 @@ pub(crate) fn rows_by_ids<'a>(
         let end = ids.len().min(at + FETCH_ROWS);
         let chunk = &ids[at..end];
         at = end;
-        Some(storage.rows_by_id(t, chunk, columns))
+        if json_projs.is_empty() {
+            Some(storage.rows_by_id(t, chunk, columns))
+        } else {
+            Some(storage.rows_by_id_with_json(t, chunk, columns, json_projs))
+        }
     }))
 }
 

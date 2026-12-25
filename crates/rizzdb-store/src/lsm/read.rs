@@ -516,6 +516,22 @@ impl LsmAuthority {
         columns: &[ColumnId],
         blob_reader: &dyn rizzdb_core::BlobReader,
     ) -> Result<Fetched> {
+        Self::columns_in_with_json(root, ids, ts, def, columns, &[], blob_reader)
+            .map(Fetched::Columns)
+    }
+
+    /// Like [`Self::columns_in`], also pushing typed JSON path projections (`json_projs`) down to
+    /// [`rizzdb_lsm::multi_point_read_columns_with_json`] so dense column groups gather shredded
+    /// subcolumns directly without reconstructing full JSON documents.
+    fn columns_in_with_json(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+        blob_reader: &dyn rizzdb_core::BlobReader,
+    ) -> Result<rizzdb_core::Batch> {
         // The slots read from storage: the columns `def` does not drop.
         let stored: Vec<usize> = columns
             .iter()
@@ -524,23 +540,30 @@ impl LsmAuthority {
             .collect();
         let types: Vec<rizzdb_core::DataType> =
             stored.iter().map(|c| def.columns[*c].data_type).collect();
+        let stored_projs: Vec<(usize, &rizzdb_core::JsonPathProj)> = json_projs
+            .iter()
+            .filter(|jp| !def.is_dropped(jp.column))
+            .map(|jp| (jp.column.index(), jp))
+            .collect();
         let seqs: Vec<u64> = ids.iter().map(|id| id.sequence).collect();
-        let fetch = rizzdb_lsm::multi_point_read_columns(
+        let fetch = rizzdb_lsm::multi_point_read_columns_with_json(
             &root.row_mems(),
             root.version.rows(),
             &seqs,
             ts,
             &stored,
             &types,
+            &stored_projs,
         )?;
         if fetch.read.is_empty()
             && fetch.gathered.iter().all(|g| *g)
             && stored.len() == columns.len()
+            && stored_projs.len() == json_projs.len()
         {
-            return Ok(Fetched::Columns(rizzdb_core::Batch {
+            return Ok(rizzdb_core::Batch {
                 row_ids: ids.to_vec(),
                 columns: fetch.columns,
-            }));
+            });
         }
         let mut row_ids = Vec::with_capacity(ids.len());
         let mut out: Vec<rizzdb_core::Column> = columns
@@ -548,13 +571,28 @@ impl LsmAuthority {
             .map(|c| {
                 rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, ids.len())
             })
+            .chain(
+                json_projs
+                    .iter()
+                    .map(|jp| rizzdb_core::Column::with_capacity(jp.target_type, ids.len())),
+            )
             .collect();
-        // `out`'s column of each stored slot, in `stored` order.
+        // `out`'s column of each stored slot and stored JSON projection, in `fetch.columns` order.
         let at_out: Vec<usize> = (0..columns.len())
             .filter(|i| !def.is_dropped(columns[*i]))
+            .chain(
+                (0..json_projs.len())
+                    .filter(|i| !def.is_dropped(json_projs[*i].column))
+                    .map(|i| columns.len() + i),
+            )
             .collect();
         let dropped: Vec<usize> = (0..columns.len())
             .filter(|i| def.is_dropped(columns[*i]))
+            .chain(
+                (0..json_projs.len())
+                    .filter(|i| def.is_dropped(json_projs[*i].column))
+                    .map(|i| columns.len() + i),
+            )
             .collect();
         // The gathered keys from `from` to `to` (exclusive) of `fetch.columns`, appended.
         let flush = |out: &mut [rizzdb_core::Column], from: &mut Option<usize>, to: usize| {
@@ -581,17 +619,22 @@ impl LsmAuthority {
                 && let Some(RunValue::Row(row)) = value
             {
                 row_ids.push(*id);
-                for (col, c) in out.iter_mut().zip(columns) {
+                for (col, c) in out[..columns.len()].iter_mut().zip(columns) {
                     let v = crate::blobs::resolve_slot_cow(row, def, *c, blob_reader)?;
                     col.push(&v);
+                }
+                for (col, jp) in out[columns.len()..].iter_mut().zip(json_projs) {
+                    let v = crate::blobs::resolve_slot_cow(row, def, jp.column, blob_reader)?;
+                    let extracted = jp.eval(&v)?;
+                    col.push(&extracted);
                 }
             }
         }
         flush(&mut out, &mut from, next);
-        Ok(Fetched::Columns(rizzdb_core::Batch {
+        Ok(rizzdb_core::Batch {
             row_ids,
             columns: out,
-        }))
+        })
     }
 
     /// **Test oracle** (item A10c): `multi_get`'s answer by the per-key path
@@ -1037,6 +1080,40 @@ impl TableReader for LsmAuthority {
         let fill_cache = cache == crate::table::ReadCache::Fill;
         let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), fill_cache)?;
         Ok(crate::chunked::shape(rows, projection, &[]))
+    }
+
+    fn multi_get_columns_with_json(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        def: &TableDef,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+        _cache: crate::table::ReadCache,
+    ) -> Result<rizzdb_core::Batch> {
+        assert_outside_commit_section();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "multi_get ids strictly ascending"
+        );
+        let _ = crate::chunked::projected_slots(Projection::Columns { def, columns })?;
+        for jp in json_projs {
+            if jp.column.index() >= def.columns.len() {
+                return Err(Error::UnknownColumnName {
+                    name: format!("#{}", jp.column.index()),
+                });
+            }
+        }
+        let root = self.load();
+        Self::columns_in_with_json(
+            &root,
+            ids,
+            ts,
+            def,
+            columns,
+            json_projs,
+            self.env.files.blob_reader().as_ref(),
+        )
     }
 
     /// `Projection::Columns` over the whole table uses the columnar merge over the memtables

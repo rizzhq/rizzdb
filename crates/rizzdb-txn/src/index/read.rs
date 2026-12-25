@@ -56,6 +56,18 @@ pub(crate) fn merge_batch(
     columns: &[ColumnId],
     blob_reader: &dyn rizzdb_core::BlobReader,
 ) -> Result<Batch> {
+    merge_batch_with_json(committed, own, table, columns, &[], blob_reader)
+}
+
+/// Like [`merge_batch`], also appending typed JSON path projections (`json_projs`) after `columns`.
+pub(crate) fn merge_batch_with_json(
+    committed: Batch,
+    own: &[(RowId, &Row)],
+    table: &rizzdb_core::TableDef,
+    columns: &[ColumnId],
+    json_projs: &[rizzdb_core::JsonPathProj],
+    blob_reader: &dyn rizzdb_core::BlobReader,
+) -> Result<Batch> {
     if own.is_empty() {
         return Ok(committed);
     }
@@ -72,13 +84,23 @@ pub(crate) fn merge_batch(
             ),
             _ => rizzdb_core::Column::with_capacity(table.columns[c.index()].data_type, n),
         })
+        .chain(
+            json_projs
+                .iter()
+                .map(|jp| rizzdb_core::Column::with_capacity(jp.target_type, n)),
+        )
         .collect();
     let mut row_ids = Vec::with_capacity(n);
     let mut own = own.iter().peekable();
     let push_own = |out: &mut Vec<rizzdb_core::Column>, row: &Row| -> Result<()> {
-        for (col, c) in out.iter_mut().zip(columns) {
+        for (col, c) in out[..columns.len()].iter_mut().zip(columns) {
             let v = crate::blobs::resolve_slot_cow(row, table, *c, blob_reader)?;
             col.push(&v);
+        }
+        for (col, jp) in out[columns.len()..].iter_mut().zip(json_projs) {
+            let v = crate::blobs::resolve_slot_cow(row, table, jp.column, blob_reader)?;
+            let extracted = jp.eval(&v)?;
+            col.push(&extracted);
         }
         Ok(())
     };
@@ -397,7 +419,20 @@ impl Txn<'_> {
         ids: &[RowId],
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        if columns.is_empty() {
+        self.fetch_from_store_with_json(authority, table, ids, columns, &[])
+    }
+
+    /// Like [`Self::fetch_from_store`], also fetching shredded JSON path projections (`json_projs`)
+    /// directly via [`TableReader::multi_get_columns_with_json`].
+    pub(crate) fn fetch_from_store_with_json(
+        &self,
+        authority: &dyn TableReader,
+        table: &rizzdb_core::TableDef,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        if columns.is_empty() && json_projs.is_empty() {
             return Ok(Batch {
                 row_ids: ids.to_vec(),
                 columns: Vec::new(),
@@ -409,23 +444,20 @@ impl Txn<'_> {
             .store_fetches
             .fetch_add(1, Ordering::Relaxed);
         // Projected `multi_get`s of at most a work batch each (the storage may decode only
-        // `columns`), polling cancellation and charging the query's memory pool between them.
+        // `columns` and shredded `json_projs`), polling cancellation and charging the query's
+        // memory pool between them.
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut out: Option<Batch> = None;
         for part in ids.chunks(self.engine.work_batch().max(1)) {
             budget.grow(0)?;
-            let batch = authority
-                .multi_get(
-                    self.snapshot.read_ts,
-                    part,
-                    Projection::Columns {
-                        def: table,
-                        columns,
-                    },
-                    crate::table::ReadCache::Fill,
-                )?
-                .into_batch()
-                .expect("a projected read");
+            let batch = authority.multi_get_columns_with_json(
+                self.snapshot.read_ts,
+                part,
+                table,
+                columns,
+                json_projs,
+                crate::table::ReadCache::Fill,
+            )?;
             if let Some(missing) = first_missing(part, batch.row_ids.iter().copied()) {
                 return Err(self.missing_index_row(missing).expect_err("never a row"));
             }
@@ -446,6 +478,11 @@ impl Txn<'_> {
             columns: columns
                 .iter()
                 .map(|c| rizzdb_core::Column::empty(table.columns[c.index()].data_type))
+                .chain(
+                    json_projs
+                        .iter()
+                        .map(|jp| rizzdb_core::Column::empty(jp.target_type)),
+                )
                 .collect(),
         }))
     }
@@ -465,15 +502,39 @@ impl Txn<'_> {
         ids: &[RowId],
         columns: &[ColumnId],
     ) -> Result<Batch> {
+        self.fetch_rows_columns_with_json(table, ids, columns, &[])
+    }
+
+    /// Like [`Txn::fetch_rows_columns`], also pushing typed JSON path projections (`json_projs`)
+    /// down to shredded column storage on committed rows and evaluating them on own writes.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, JSON extraction, or storage read errors.
+    pub fn fetch_rows_columns_with_json(
+        &self,
+        table: rizzdb_core::TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
         self.guarded(Some(table), || {
             let def = self.table_def_unguarded(table)?;
+            let empty_cols = || {
+                columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .chain(
+                        json_projs
+                            .iter()
+                            .map(|jp| rizzdb_core::Column::empty(jp.target_type)),
+                    )
+                    .collect()
+            };
             if ids.is_empty() {
                 return Ok(Batch {
                     row_ids: Vec::new(),
-                    columns: columns
-                        .iter()
-                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
-                        .collect(),
+                    columns: empty_cols(),
                 });
             }
             let mut sorted: Vec<RowId> = ids.to_vec();
@@ -496,28 +557,25 @@ impl Txn<'_> {
             let committed = if committed_ids.is_empty() {
                 Batch {
                     row_ids: Vec::new(),
-                    columns: columns
-                        .iter()
-                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
-                        .collect(),
+                    columns: empty_cols(),
                 }
             } else {
-                self.reader_of(table)
-                    .multi_get(
-                        self.snapshot.read_ts,
-                        &committed_ids,
-                        Projection::Columns { def: &def, columns },
-                        crate::table::ReadCache::Fill,
-                    )?
-                    .into_batch()
-                    .expect("a projected read")
+                self.reader_of(table).multi_get_columns_with_json(
+                    self.snapshot.read_ts,
+                    &committed_ids,
+                    &def,
+                    columns,
+                    json_projs,
+                    crate::table::ReadCache::Fill,
+                )?
             };
             let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
-            merge_batch(
+            merge_batch_with_json(
                 committed,
                 &own,
                 &def,
                 columns,
+                json_projs,
                 self.engine.blob_reader.as_ref(),
             )
         })

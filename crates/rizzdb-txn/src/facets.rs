@@ -274,7 +274,7 @@ impl Txn<'_> {
     /// `NotCovered` after `reattach_wait`.
     pub fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
         self.guarded(Some(s.table), || {
-            self.bitmap_scan_unguarded(s, columns, true)
+            self.bitmap_scan_unguarded(s, columns, &[], true)
         })
     }
 
@@ -287,7 +287,24 @@ impl Txn<'_> {
     /// As [`Txn::bitmap_scan`], `NotCovered` without waiting.
     pub fn try_bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
         self.guarded(Some(s.table), || {
-            self.bitmap_scan_unguarded(s, columns, false)
+            self.bitmap_scan_unguarded(s, columns, &[], false)
+        })
+    }
+
+    /// Like [`Txn::try_bitmap_scan`], also pushing typed JSON path projections (`json_projs`)
+    /// down to shredded column storage.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::try_bitmap_scan`], plus JSON extraction errors.
+    pub fn try_bitmap_scan_with_json(
+        &self,
+        s: &BitmapScan,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+    ) -> Result<Batch> {
+        self.guarded(Some(s.table), || {
+            self.bitmap_scan_unguarded(s, columns, json_projs, false)
         })
     }
 
@@ -295,6 +312,7 @@ impl Txn<'_> {
         &self,
         s: &BitmapScan,
         columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
         wait: bool,
     ) -> Result<Batch> {
         let r = s.as_request();
@@ -322,19 +340,21 @@ impl Txn<'_> {
             },
             self.statement().get(),
         )?;
-        // The columns, from the table's store.
+        // The columns (and shredded JSON path projections), from the table's store.
         let authority = self.reader_of(s.table);
-        let fetched = self.fetch_from_store(&*authority, &table, &scan.ids, columns)?;
+        let fetched =
+            self.fetch_from_store_with_json(&*authority, &table, &scan.ids, columns, json_projs)?;
         self.count_index_scan(
             usize::try_from(scan.committed).unwrap_or(usize::MAX),
             usize::try_from(scan.rechecked).unwrap_or(usize::MAX),
             usize::try_from(scan.rechecked - scan.passed).unwrap_or(usize::MAX),
         );
-        merge_batch(
+        crate::index::merge_batch_with_json(
             fetched,
             &scan.own,
             &table,
             columns,
+            json_projs,
             self.engine.blob_reader.as_ref(),
         )
     }
