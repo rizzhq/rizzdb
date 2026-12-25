@@ -84,6 +84,43 @@ class SetupDevboxTests(unittest.TestCase):
             )
             self.assertEqual(plan, [])
 
+    def test_with_cache_installs_zstd_and_restores_cache(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pg_bin = Path(tmp)
+            for name in ("initdb", "postgres", "psql"):
+                (pg_bin / name).write_text("", encoding="utf-8")
+            plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_cache=True,
+                use_sudo=True,
+                find_spec=lambda _: object(),
+                which=lambda tool: None if tool == "zstd" else f"/usr/bin/{tool}",
+                python_exe="python3",
+            )
+            labels = [label for label, _ in plan]
+            self.assertEqual(
+                labels,
+                ["apt-get update", "install zstd", "restore CI Cargo build cache"],
+            )
+            self.assertEqual(
+                plan[-1][1],
+                ["python3", str(mod.DEVBOX_CACHE_SCRIPT), "restore", "--best-effort"],
+            )
+
+            plan_with_zstd = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_cache=True,
+                use_sudo=True,
+                find_spec=lambda _: object(),
+                which=lambda tool: f"/usr/bin/{tool}",
+                python_exe="python3",
+            )
+            self.assertEqual(
+                [label for label, _ in plan_with_zstd],
+                ["restore CI Cargo build cache"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

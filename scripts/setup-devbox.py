@@ -7,6 +7,7 @@ by `scripts/compat-smoke.py`, `scripts/verify-pg-compat.py`, and `scripts/verify
 
 Usage:
   scripts/setup-devbox.py                 # install PostgreSQL 19 + psql + Python compat clients
+  scripts/setup-devbox.py --with-cache    # also install zstd and hydrate CI-warmed Cargo cache
   scripts/setup-devbox.py --check         # exit 0 if all prerequisites are present, 1 otherwise
   scripts/setup-devbox.py --dry-run       # print commands without executing
   scripts/setup-devbox.py --with-lints    # also install ruff and shellcheck-py
@@ -23,9 +24,11 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 PG_MAJOR = 19
 PG_BIN_DIR = Path(f"/usr/lib/postgresql/{PG_MAJOR}/bin")
 PGDG_SCRIPT = Path("/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh")
+DEVBOX_CACHE_SCRIPT = ROOT / "scripts" / "devbox-cache.py"
 
 COMPAT_PYTHON_PACKAGES: tuple[str, ...] = (
     "psycopg[binary]>=3.2",
@@ -60,8 +63,10 @@ def build_install_plan(
     *,
     pg_bin_dir: Path = PG_BIN_DIR,
     with_lints: bool = False,
+    with_cache: bool = False,
     use_sudo: bool | None = None,
     find_spec: Callable[[str], object] = importlib.util.find_spec,
+    which: Callable[[str], str | None] = shutil.which,
     pgdg_script: Path = PGDG_SCRIPT,
     python_exe: str = sys.executable,
 ) -> list[tuple[str, list[str]]]:
@@ -69,14 +74,18 @@ def build_install_plan(
     sudo = (
         use_sudo
         if use_sudo is not None
-        else (hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo") is not None)
+        else (hasattr(os, "geteuid") and os.geteuid() != 0 and which("sudo") is not None)
     )
     prefix = ["sudo"] if sudo else []
     plan: list[tuple[str, list[str]]] = []
 
     need_pg = any(not (pg_bin_dir / b).is_file() for b in ("initdb", "postgres", "psql"))
-    if need_pg:
+    need_zstd = with_cache and which("zstd") is None
+    if need_pg or need_zstd:
         plan.append(("apt-get update", [*prefix, "apt-get", "update", "-qq"]))
+    if need_zstd:
+        plan.append(("install zstd", [*prefix, "apt-get", "install", "-y", "-qq", "zstd"]))
+    if need_pg:
         if not pgdg_script.is_file():
             plan.append(
                 (
@@ -125,6 +134,14 @@ def build_install_plan(
             )
         )
 
+    if with_cache:
+        plan.append(
+            (
+                "restore CI Cargo build cache",
+                [python_exe, str(DEVBOX_CACHE_SCRIPT), "restore", "--best-effort"],
+            )
+        )
+
     return plan
 
 
@@ -145,6 +162,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Also install script lint tools (ruff==0.16.9, shellcheck-py).",
     )
+    p.add_argument(
+        "--with-cache",
+        action="store_true",
+        help="Also install zstd and hydrate the latest CI-warmed Cargo build cache.",
+    )
     return p.parse_args(argv)
 
 
@@ -158,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"setup-devbox: ok (PostgreSQL {PG_MAJOR}, psql, and Python compat clients ready)")
         return 0
 
-    plan = build_install_plan(with_lints=args.with_lints)
+    plan = build_install_plan(with_lints=args.with_lints, with_cache=args.with_cache)
     if not plan:
         print(
             f"setup-devbox: already provisioned (PostgreSQL {PG_MAJOR} and Python compat clients)"
