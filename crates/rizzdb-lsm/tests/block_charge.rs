@@ -361,7 +361,10 @@ fn slow_run_cursor_holds_one_group() {
 fn slow_row_read_cursor_holds_17_bytes_an_entry() {
     use rizzdb_lsm::group::ChunkId;
     let (_vfs, h) = group_run_of(70_000, 65_536);
-    let cache = std::sync::Arc::new(rizzdb_lsm::BlockCache::new(256 << 20));
+    let cache = std::sync::Arc::new(rizzdb_lsm::BlockCache::new(
+        256 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = std::sync::Arc::new(h.with_cache(cache));
     let m = h.groups().unwrap()[0].clone();
     let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];

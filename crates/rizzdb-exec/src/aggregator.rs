@@ -771,7 +771,7 @@ impl<'q> Aggregator<'q> {
         let mut a = Self {
             q,
             mem,
-            table: crate::kernels::GroupTable::default(),
+            table: crate::kernels::GroupTable::new(mem.tracked_resources()),
             direct: false,
             strings: Default::default(),
             code_texts: vec![None; q.group_by.len()],
@@ -963,7 +963,14 @@ impl<'q> Aggregator<'q> {
 
     /// The group whose key the caller has just pushed onto the key columns.
     fn new_group(&mut self, hash: u64) -> u32 {
-        let g = u32::try_from(self.counts.len()).expect("groups fit in u32");
+        let existing = self.counts.len();
+        if self.mem.is_refused() && existing > 0 {
+            for col in &mut self.keys {
+                col.truncate(existing);
+            }
+            return 0;
+        }
+        let g = u32::try_from(existing).expect("groups fit in u32");
         let gi = g as usize;
         let mut key_bytes = 0usize;
         for col in &self.keys {
@@ -979,10 +986,34 @@ impl<'q> Aggregator<'q> {
             }
         }
         crate::kernels::count_group_keys(1);
-        self.mem
-            .charge(crate::meter::GROUP_BYTES.saturating_add(key_bytes));
-        let made = self.table.insert(hash);
-        debug_assert_eq!(made, g);
+        // `GroupTable`'s `slots` and `hashes` are metered directly by `TrackedVec<u64>`, so
+        // `Meter` charges the remaining per-group state beyond the hash table spine.
+        self.mem.charge(
+            crate::meter::GROUP_BYTES
+                .saturating_sub(32)
+                .saturating_add(key_bytes),
+        );
+        if self.mem.is_refused() {
+            if existing > 0 {
+                for col in &mut self.keys {
+                    col.truncate(existing);
+                }
+                return 0;
+            }
+        } else {
+            match self.table.try_insert(hash) {
+                Ok(made) => debug_assert_eq!(made, g),
+                Err(err) => {
+                    self.mem.record_refusal(err);
+                    if existing > 0 {
+                        for col in &mut self.keys {
+                            col.truncate(existing);
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
         self.counts.push(0);
         // A slot only where the aggregate reads one: sums of a column, extremes of MIN/MAX.
         for ((s, e), agg) in self

@@ -66,6 +66,13 @@ pub trait Resources {
         SharedResources::default()
     }
 
+    /// A [`SharedResources`] handle for allocator-backed query collections (`TrackedVec`,
+    /// `TrackedBuf`) that enforces both any local execution budget and the underlying statement
+    /// pool (`ADR-0113`).
+    fn tracked_resources(&self) -> SharedResources {
+        self.statement()
+    }
+
     /// These resources as [`std::any::Any`], so the layer that made them can reach its own
     /// statement state (the plans it reports); none by default.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

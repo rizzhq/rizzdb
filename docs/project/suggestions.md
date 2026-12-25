@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](../record
 ## Open
 
 - 2026-12-25 (IS-xmnm): Cold toolchain-bump --pre-push exceeded the 600s hosted command cap at step 20/21 because rustdoc/experimental/loom/shuttle/rizzdb-bench all rebuilt fresh under 1.100.1; supporting --build-only/--no-build on --pre-push (like --pre-nightly) would prevent 600s caps on cold builds.
+- 2026-12-25 (IS-s8mr): Deploy demo (deploy-demo.yml) raced its own rizzdb-server:latest push: rizzdb-demo-db's systemd timer restarted rizzdb-server during gcloud run services update, causing PgShopApp::connect to panic on transient Connection refused (os error 111) without retry. Add startup retry backoff in rizzdb-demo-shop or push rizzdb-server:latest after Cloud Run rollout.

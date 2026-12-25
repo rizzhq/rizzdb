@@ -3125,7 +3125,11 @@ impl Iterator for UnionRows<'_> {
 }
 
 impl UnionRows<'_> {
-    fn start_spill(&mut self, types: Vec<DataType>, buffered_rows: Vec<Vec<Value>>) -> Result<()> {
+    fn start_spill(
+        &mut self,
+        types: Vec<DataType>,
+        buffered_batch: Option<(&ResultBatch, usize)>,
+    ) -> Result<()> {
         let visible = types.len();
         let emitted_keys = std::mem::take(&mut self.seen);
         self.held.clear();
@@ -3161,7 +3165,7 @@ impl UnionRows<'_> {
             visible,
             types,
             emitted_keys,
-            buffered_rows,
+            buffered_batch,
             &mut remaining,
             self.env.rc,
             self.storage,
@@ -3191,12 +3195,7 @@ impl UnionRows<'_> {
             }
             if !self.seen.is_empty() && self.storage.create_spill_file().is_some() {
                 let types: Vec<DataType> = batch.columns().iter().map(Column::data_type).collect();
-                let mut buffered_rows = Vec::with_capacity(batch.len() - i);
-                buffered_rows.push(row);
-                for j in (i + 1)..batch.len() {
-                    buffered_rows.push(batch.columns().iter().map(|c| c.get(j)).collect());
-                }
-                self.start_spill(types, buffered_rows)?;
+                self.start_spill(types, Some((&batch, i)))?;
                 break;
             }
             self.held.grow(bytes)?;
@@ -3214,7 +3213,7 @@ impl UnionRows<'_> {
             })
         {
             let types: Vec<DataType> = batch.columns().iter().map(Column::data_type).collect();
-            self.start_spill(types, Vec::new())?;
+            self.start_spill(types, None)?;
         }
         Ok(match new.len() {
             0 => None,
@@ -3270,7 +3269,11 @@ impl Iterator for Rows<'_> {
 }
 
 impl Rows<'_> {
-    fn start_spill(&mut self, types: Vec<DataType>, buffered_rows: Vec<Vec<Value>>) -> Result<()> {
+    fn start_spill(
+        &mut self,
+        types: Vec<DataType>,
+        buffered_batch: Option<(&ResultBatch, usize)>,
+    ) -> Result<()> {
         let emitted_keys = std::mem::take(&mut self.seen);
         self.held.clear();
 
@@ -3301,7 +3304,7 @@ impl Rows<'_> {
             self.visible,
             types,
             emitted_keys,
-            buffered_rows,
+            buffered_batch,
             &mut remaining,
             self.env.rc,
             self.storage,
@@ -3345,11 +3348,7 @@ impl Rows<'_> {
             }
             if !self.seen.is_empty() && self.storage.create_spill_file().is_some() {
                 let types: Vec<DataType> = out.columns().iter().map(Column::data_type).collect();
-                let mut buffered_rows = Vec::with_capacity(out.len() - i);
-                for j in i..out.len() {
-                    buffered_rows.push(out.columns().iter().map(|col| col.get(j)).collect());
-                }
-                self.start_spill(types, buffered_rows)?;
+                self.start_spill(types, Some((&out, i)))?;
                 break;
             }
             self.held.grow(bytes)?;
@@ -3367,7 +3366,7 @@ impl Rows<'_> {
             })
         {
             let types: Vec<DataType> = out.columns().iter().map(Column::data_type).collect();
-            self.start_spill(types, Vec::new())?;
+            self.start_spill(types, None)?;
         }
         Ok(match new.len() {
             0 => None,

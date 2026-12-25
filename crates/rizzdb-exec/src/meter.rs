@@ -51,6 +51,32 @@ impl<'a> Meter<'a> {
         self.budget_hit.get()
     }
 
+    /// Whether any refusal (hard error or soft spill trigger) has been recorded.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        self.budget_hit.get() || self.refused.borrow().is_some()
+    }
+
+    /// Returns a [`rizzdb_core::ctx::SharedResources`] handle for [`rizzdb_core::TrackedVec`]
+    /// collections owned by operators metered through `self`.
+    #[must_use]
+    pub fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
+        self.res.tracked_resources()
+    }
+
+    /// Records a refusal returned by a [`rizzdb_core::TrackedVec`] allocation, treating
+    /// `MemoryBudgetExceeded` on a spillable meter as a soft spill signal.
+    pub fn record_refusal(&self, err: Error) {
+        if self.budget_hit.get() || self.refused.borrow().is_some() {
+            return;
+        }
+        if self.soft && matches!(err, Error::MemoryBudgetExceeded { .. }) {
+            self.budget_hit.set(true);
+            return;
+        }
+        *self.refused.borrow_mut() = Some(err);
+    }
+
     /// Whether charges count against a limit (a caller may skip measuring them).
     pub fn metered(&self) -> bool {
         self.res.metered()

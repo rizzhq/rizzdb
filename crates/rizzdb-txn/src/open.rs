@@ -473,7 +473,7 @@ impl EngineInner {
                     lsm_env.cache.clone(),
                     lsm_env.files.pool().clone(),
                     memtable_bytes,
-                    Some(lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta)),
+                    lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta),
                 );
                 store.install_recovered(recovered_bitmaps);
                 store
@@ -488,7 +488,7 @@ impl EngineInner {
                 let store = crate::fts::FtsStore::new(
                     cache,
                     delta_cap,
-                    Some(lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta)),
+                    lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta),
                 );
                 store.install_recovered(recovered_fts);
                 store
@@ -503,7 +503,7 @@ impl EngineInner {
                 let store = crate::json_bitmap::JsonBitmapStore::new(
                     cache,
                     delta_cap,
-                    Some(lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta)),
+                    lsm_env.memory.slot(rizzdb_core::MemoryClass::IndexDelta),
                 );
                 store.install_recovered(recovered_json_bitmaps);
                 store

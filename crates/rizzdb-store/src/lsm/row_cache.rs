@@ -361,12 +361,13 @@ pub struct RowCache {
     max_capacity: u64,
     shard_capacity: AtomicU64,
     used_bytes: AtomicU64,
-    memory_slot: Option<rizzdb_core::MemorySlot>,
+    memory_slot: rizzdb_core::MemorySlot,
 }
 
 impl RowCache {
-    /// Creates a new shared row cache with `capacity_bytes` maximum budget (`0` disables caching).
-    pub fn new(capacity_bytes: u64) -> Self {
+    /// Creates a new shared row cache with `capacity_bytes` maximum budget (`0` disables caching),
+    /// reporting live charged bytes to `memory_slot` (`MemoryClass::Cache`).
+    pub fn new(capacity_bytes: u64, memory_slot: rizzdb_core::MemorySlot) -> Self {
         let shard_capacity = capacity_bytes / (SHARDS as u64);
         let shards = if shard_capacity == 0 {
             Vec::new().into_boxed_slice()
@@ -378,15 +379,8 @@ impl RowCache {
             max_capacity: shard_capacity.saturating_mul(SHARDS as u64),
             shard_capacity: AtomicU64::new(shard_capacity),
             used_bytes: AtomicU64::new(0),
-            memory_slot: None,
+            memory_slot,
         }
-    }
-
-    /// Attaches a unified [`rizzdb_core::MemorySlot`] (`MemoryClass::Cache`) updated in O(1) as
-    /// rows are cached or evicted.
-    pub fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
-        self.memory_slot = Some(slot);
-        self
     }
 
     /// Creates a per-table view backed by this shared engine-wide cache.
@@ -454,9 +448,7 @@ impl RowCache {
                 .fetch_sub(before - after, Ordering::Relaxed)
                 .saturating_sub(before - after)
         };
-        if let Some(slot) = &self.memory_slot {
-            slot.set(now);
-        }
+        self.memory_slot.set(now);
     }
 
     #[inline]
@@ -686,9 +678,13 @@ mod tests {
     use super::*;
     use rizzdb_core::Value;
 
+    fn test_slot() -> rizzdb_core::MemorySlot {
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache)
+    }
+
     #[test]
     fn mvcc_validity_invalidation_and_write_gen_guard() {
-        let shared = Arc::new(RowCache::new(64 * 1024));
+        let shared = Arc::new(RowCache::new(64 * 1024, test_slot()));
         let cache = RowCache::for_table(&shared, 1);
         let wgen = AtomicU64::new(0);
         let k = b"key-1";
@@ -722,7 +718,7 @@ mod tests {
 
     #[test]
     fn get_batch_respects_mvcc_seq_and_shards() {
-        let shared = Arc::new(RowCache::new(256 * 1024));
+        let shared = Arc::new(RowCache::new(256 * 1024, test_slot()));
         let cache = RowCache::for_table(&shared, 7);
         let wgen = AtomicU64::new(0);
         let mut arena = Vec::new();
@@ -764,7 +760,7 @@ mod tests {
     #[test]
     fn shared_row_cache_isolates_tables_bounds_memory_and_shrinks() {
         let cap = 64 * 1024u64;
-        let shared = Arc::new(RowCache::new(cap));
+        let shared = Arc::new(RowCache::new(cap, test_slot()));
         let t1 = RowCache::for_table(&shared, 1);
         let t2 = RowCache::for_table(&shared, 2);
         let wgen = AtomicU64::new(0);
@@ -825,7 +821,7 @@ mod tests {
         let old_row = Row::new(vec![Value::Int64(1), Value::Int64(10)]);
         let new_row = Row::new(vec![Value::Int64(1), Value::Int64(20)]);
         for iter in 0..200u64 {
-            let shared = Arc::new(RowCache::new(64 * 1024));
+            let shared = Arc::new(RowCache::new(64 * 1024, test_slot()));
             let cache = std::sync::Arc::new(RowCache::for_table(&shared, 1));
             let wgen = std::sync::Arc::new(AtomicU64::new(0));
             let c_reader = std::sync::Arc::clone(&cache);
@@ -865,7 +861,7 @@ mod tests {
 
     #[test]
     fn clear_with_aborted_insert_keeps_entries_exact() {
-        let shared = Arc::new(RowCache::new(64 * 1024));
+        let shared = Arc::new(RowCache::new(64 * 1024, test_slot()));
         let cache = RowCache::for_table(&shared, 1);
         let wgen = AtomicU64::new(0);
         let k = b"k";
@@ -890,6 +886,10 @@ mod loom_tests {
     use loom::thread;
     use rizzdb_core::Value;
 
+    fn test_slot() -> rizzdb_core::MemorySlot {
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache)
+    }
+
     /// Exhaustive loom proof that populating an initially empty `TableRowCache` concurrently with
     /// an `LsmAuthority::apply` update or delete can never leave the stale row visible at
     /// `commit_ts`.
@@ -897,7 +897,7 @@ mod loom_tests {
     fn loom_row_cache_empty_fast_path_coherency() {
         for delete_case in [false, true] {
             loom::model(move || {
-                let shared = Arc::new(RowCache::new(64 * 1024));
+                let shared = Arc::new(RowCache::new(64 * 1024, test_slot()));
                 let cache = Arc::new(RowCache::for_table(&shared, 1));
                 let wgen = Arc::new(AtomicU64::new(0));
                 let c_reader = Arc::clone(&cache);
@@ -954,7 +954,7 @@ mod loom_tests {
     #[test]
     fn loom_row_cache_clear_concurrent_with_insert() {
         loom::model(|| {
-            let shared = Arc::new(RowCache::new(64 * 1024));
+            let shared = Arc::new(RowCache::new(64 * 1024, test_slot()));
             let cache = Arc::new(RowCache::for_table(&shared, 1));
             let wgen = Arc::new(AtomicU64::new(0));
             let c_reader = Arc::clone(&cache);

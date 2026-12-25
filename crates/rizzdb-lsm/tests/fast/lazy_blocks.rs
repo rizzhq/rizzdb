@@ -163,7 +163,10 @@ fn a_corrupt_value_fails_at_access_and_names_its_block() {
     let at = bad.windows(4).position(|w| w == b"zzzz").unwrap();
     bad[at] = 0xFF; // invalid UTF-8, same length: the framing stays valid
     let (vfs, h) = write_rows(&rows, Some((7, bad)));
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let run = h.run().clone();
     let h = Arc::new(
         RunHandle::open(&vfs, &run, Tree::Rows, TABLE)
@@ -246,7 +249,10 @@ fn a_batched_run_read_touches_each_needed_block_once() {
         (17, 5, None),
         (40, 0, Some(vec![4])),
     ] {
-        let cache = Arc::new(BlockCache::new(64 << 20));
+        let cache = Arc::new(BlockCache::new(
+            64 << 20,
+            rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+        ));
         let run = h.run().clone();
         let handle = RunHandle::open(&vfs, &run, Tree::Rows, TABLE)
             .unwrap()
@@ -323,7 +329,10 @@ fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
         )
     };
     // A scan: every block eager.
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let scanned = open(&cache);
     let mut c = RunCursor::seek(scanned.clone(), Seek::First).unwrap();
     while c.entry().is_some() {
@@ -339,7 +348,10 @@ fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
     eager.value(0).unwrap();
     assert_eq!(eager.charge(), full, "an eager block's charge is fixed");
     // A point read: the block is lazy, charged without values, then grows.
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let pointed = open(&cache);
     let key = row_key(0);
     pointed
@@ -499,7 +511,10 @@ fn raw_keys_block_reads_without_allocating_cells_and_tracks_lazy_growth() {
         w.push(&key, Timestamp::new(5), val).unwrap();
     }
     let run = w.finish().unwrap();
-    let cache = Arc::new(BlockCache::new(64 << 20));
+    let cache = Arc::new(BlockCache::new(
+        64 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = Arc::new(
         RunHandle::open(&vfs, &run, idx_tree, TABLE)
             .unwrap()
@@ -582,7 +597,10 @@ fn multi_point_read_columns_entries_matches_projected_across_levels() {
     use rizzdb_lsm::{Levels, multi_point_read_columns, multi_point_read_projected};
 
     let vfs = SimVfs::new(12);
-    let cache = Arc::new(BlockCache::new(64 << 20));
+    let cache = Arc::new(BlockCache::new(
+        64 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let opts = RunOptions {
         block_bytes: 512,
         ..RunOptions::default()

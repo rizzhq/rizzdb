@@ -94,7 +94,10 @@ fn open(vfs: &SimVfs, run: &RunRef, cache: &Arc<BlockCache>) -> Arc<RunHandle> {
 }
 
 fn new_cache() -> Arc<BlockCache> {
-    Arc::new(BlockCache::new(64 << 20))
+    Arc::new(BlockCache::new(
+        64 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ))
 }
 
 /// Sorted, unique `(seq, ts desc)` entries.

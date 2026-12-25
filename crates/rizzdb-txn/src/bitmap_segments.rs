@@ -60,7 +60,7 @@ impl BitmapSegmentStore {
         cache: Arc<rizzdb_lsm::BlockCache>,
         file_pool: Arc<rizzdb_log::FilePool>,
         memtable_bytes: u64,
-        memory_slot: Option<rizzdb_core::MemorySlot>,
+        memory_slot: rizzdb_core::MemorySlot,
     ) -> Self {
         let max_delta_bytes =
             (memtable_bytes / 2).clamp(MIN_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES);

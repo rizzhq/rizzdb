@@ -165,9 +165,9 @@ impl Engine {
         config.maintenance = Maintenance::Manual;
         config.scrub.enabled = false;
         let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
-        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::with_memory(
+        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::new(
             Arc::clone(&ro_vfs),
-            &overlay_memory,
+            Arc::clone(&overlay_memory),
             rizzdb_core::MemoryClass::MaintenanceRecovery,
         ));
         match Engine::open(overlay_vfs, config) {

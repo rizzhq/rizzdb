@@ -133,7 +133,7 @@ pub(crate) fn create_partition_files(
 const TOPN_HEAP_MAX_ROWS: usize = 65_536;
 
 /// Heap element keeping input `seq` for deterministic tie-breaking identical to `Vec::sort_by`.
-struct TopNEntry {
+pub(crate) struct TopNEntry {
     row: Vec<Value>,
     seq: u64,
     bytes: usize,
@@ -143,7 +143,7 @@ struct TopNEntry {
 /// O(1) boundary rejection before materializing full rows).
 struct TopNState {
     bound: usize,
-    heap: Vec<TopNEntry>,
+    heap: rizzdb_core::TrackedVec<TopNEntry>,
     heapified: bool,
     next_seq: u64,
 }
@@ -211,7 +211,7 @@ pub(crate) struct RunSorter<'a> {
     sort: Vec<(usize, Order)>,
     bound: Option<usize>,
     top_n: Option<TopNState>,
-    mem: Vec<Vec<Value>>,
+    mem: rizzdb_core::TrackedVec<Vec<Value>>,
     runs: Vec<SpillFile>,
     max_row_bytes: usize,
     held: Reservation<'a>,
@@ -237,10 +237,11 @@ impl<'a> RunSorter<'a> {
         rc: &'a dyn Resources,
         storage: &'a dyn Storage,
     ) -> Self {
+        let res = rc.tracked_resources();
         let top_n = match bound {
             Some(k) if k > 0 && k <= TOPN_HEAP_MAX_ROWS => Some(TopNState {
                 bound: k,
-                heap: Vec::with_capacity(k.min(256)),
+                heap: rizzdb_core::TrackedVec::new_query(res.clone()),
                 heapified: false,
                 next_seq: 0,
             }),
@@ -250,7 +251,7 @@ impl<'a> RunSorter<'a> {
             sort,
             bound,
             top_n,
-            mem: Vec::new(),
+            mem: rizzdb_core::TrackedVec::new_query(res),
             runs: Vec::new(),
             max_row_bytes: 0,
             held: Reservation::new(rc),
@@ -289,20 +290,33 @@ impl<'a> RunSorter<'a> {
     }
 
     /// Transitions an active Top-N heap into an external spilled run when even `bound` wide rows
-    /// exceed the available memory budget.
+    /// exceed the available memory budget, writing directly from the heap without allocating a
+    /// second in-memory spine.
     fn spill_top_n(&mut self) -> Result<()> {
-        let Some(top) = self.top_n.take() else {
+        let Some(mut top) = self.top_n.take() else {
             return Ok(());
         };
-        let mut entries = top.heap;
+        if top.heap.is_empty() {
+            self.held.clear();
+            return Ok(());
+        }
+        self.rc.check_cancel()?;
         let sort = &self.sort;
-        entries.sort_by(|a, b| cmp_rows(&a.row, &b.row, sort).then_with(|| a.seq.cmp(&b.seq)));
-        self.mem.extend(entries.into_iter().map(|e| e.row));
-        self.flush_run()
+        top.heap
+            .sort_by(|a, b| cmp_rows(&a.row, &b.row, sort).then_with(|| a.seq.cmp(&b.seq)));
+        let mut sf = self.new_run_file();
+        for entry in top.heap.iter() {
+            sf.append_row(&entry.row)?;
+        }
+        sf.finish_write()?;
+        self.runs.push(sf);
+        drop(top);
+        self.held.clear();
+        Ok(())
     }
 
     /// Pushes one row, maintaining the bounded Top-N heap when active or spilling the current
-    /// buffered run to disk if the memory reservation refuses.
+    /// buffered run to disk if the memory reservation or `TrackedVec` spine refuses.
     pub(crate) fn push(&mut self, row: Vec<Value>) -> Result<()> {
         if self.bound == Some(0) {
             return Ok(());
@@ -310,36 +324,44 @@ impl<'a> RunSorter<'a> {
         if self.top_n.is_some() {
             return self.push_top_n(row);
         }
-        let bytes = row_bytes(&row);
-        self.max_row_bytes = self.max_row_bytes.max(bytes);
-        if self.held.try_grow(bytes)? {
-            self.mem.push(row);
+        // `self.mem` (`TrackedVec<Vec<Value>>`) accounts the outer `Vec<Value>` spine directly;
+        // `self.held` tracks the inner row payload bytes so there is no double-counting.
+        let payload_bytes: usize = row.iter().map(value_bytes).sum();
+        self.max_row_bytes = self.max_row_bytes.max(row_bytes(&row));
+        if self.mem.try_reserve_or_full(1)? && self.held.try_grow(payload_bytes)? {
+            self.mem.try_push(row)?;
             return Ok(());
         }
         if !self.mem.is_empty() && self.storage.create_spill_file().is_some() {
             self.flush_run()?;
             // Now reserve for this row in the fresh buffer; if a single row exceeds the entire
-            // budget, `grow` reports `MemoryBudgetExceeded`.
-            self.held.grow(bytes)?;
-            self.mem.push(row);
+            // budget, `grow` / `try_push` reports `MemoryBudgetExceeded`.
+            self.mem.try_reserve(1)?;
+            self.held.grow(payload_bytes)?;
+            self.mem.try_push(row)?;
             return Ok(());
         }
         // Unspillable storage or even the very first row does not fit in the budget.
-        self.held.grow(bytes)?;
-        self.mem.push(row);
+        self.mem.try_reserve(1)?;
+        self.held.grow(payload_bytes)?;
+        self.mem.try_push(row)?;
         Ok(())
     }
 
     fn push_top_n(&mut self, row: Vec<Value>) -> Result<()> {
-        let bytes = row_bytes(&row);
-        self.max_row_bytes = self.max_row_bytes.max(bytes);
+        let payload_bytes: usize = row.iter().map(value_bytes).sum();
+        self.max_row_bytes = self.max_row_bytes.max(row_bytes(&row));
         let needs_spill = {
             let top = self.top_n.as_mut().expect("top_n checked");
             let seq = top.next_seq;
             top.next_seq = top.next_seq.wrapping_add(1);
             if top.heap.len() < top.bound {
-                if self.held.try_grow(bytes)? {
-                    top.heap.push(TopNEntry { row, seq, bytes });
+                if top.heap.try_reserve_or_full(1)? && self.held.try_grow(payload_bytes)? {
+                    top.heap.try_push(TopNEntry {
+                        row,
+                        seq,
+                        bytes: payload_bytes,
+                    })?;
                     return Ok(());
                 }
                 true
@@ -352,15 +374,23 @@ impl<'a> RunSorter<'a> {
                     return Ok(());
                 }
                 let old_bytes = top.heap[0].bytes;
-                if bytes <= old_bytes {
-                    self.held.shrink(old_bytes - bytes);
-                    top.heap[0] = TopNEntry { row, seq, bytes };
+                if payload_bytes <= old_bytes {
+                    self.held.shrink(old_bytes - payload_bytes);
+                    top.heap[0] = TopNEntry {
+                        row,
+                        seq,
+                        bytes: payload_bytes,
+                    };
                     sift_down(&mut top.heap, 0, &self.sort);
                     return Ok(());
                 }
-                let delta = bytes - old_bytes;
+                let delta = payload_bytes - old_bytes;
                 if self.held.try_grow(delta)? {
-                    top.heap[0] = TopNEntry { row, seq, bytes };
+                    top.heap[0] = TopNEntry {
+                        row,
+                        seq,
+                        bytes: payload_bytes,
+                    };
                     sift_down(&mut top.heap, 0, &self.sort);
                     return Ok(());
                 }
@@ -377,14 +407,23 @@ impl<'a> RunSorter<'a> {
             // Unspillable storage or single row larger than budget: surface MemoryBudgetExceeded.
             let top = self.top_n.as_mut().expect("top_n checked");
             if top.heap.len() < top.bound {
-                self.held.grow(bytes)?;
+                top.heap.try_reserve(1)?;
+                self.held.grow(payload_bytes)?;
                 let seq = top.next_seq.wrapping_sub(1);
-                top.heap.push(TopNEntry { row, seq, bytes });
+                top.heap.try_push(TopNEntry {
+                    row,
+                    seq,
+                    bytes: payload_bytes,
+                })?;
             } else {
-                let delta = bytes.saturating_sub(top.heap[0].bytes);
+                let delta = payload_bytes.saturating_sub(top.heap[0].bytes);
                 self.held.grow(delta)?;
                 let seq = top.next_seq.wrapping_sub(1);
-                top.heap[0] = TopNEntry { row, seq, bytes };
+                top.heap[0] = TopNEntry {
+                    row,
+                    seq,
+                    bytes: payload_bytes,
+                };
                 sift_down(&mut top.heap, 0, &self.sort);
             }
         }
@@ -402,8 +441,13 @@ impl<'a> RunSorter<'a> {
         }
         if !self.mem.is_empty() {
             self.flush_run()?;
-        } else if self.top_n.as_ref().is_some_and(|t| !t.heap.is_empty())
-            && self.held.bytes() > 64 * 1024
+        } else if let Some(t) = self.top_n.as_ref()
+            && !t.heap.is_empty()
+            && self.held.bytes().saturating_add(
+                t.heap
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TopNEntry>()),
+            ) > 64 * 1024
         {
             self.spill_top_n()?;
         }
@@ -435,12 +479,13 @@ impl<'a> RunSorter<'a> {
             self.mem.truncate(k);
         }
         let mut sf = self.new_run_file();
-        for row in self.mem.drain(..) {
-            sf.append_row(&row)?;
+        for row in self.mem.iter() {
+            sf.append_row(row)?;
         }
         sf.finish_write()?;
         self.runs.push(sf);
-        self.mem.shrink_to_fit();
+        self.mem.clear();
+        self.mem.shrink_to(0);
         self.held.clear();
         Ok(())
     }
@@ -451,7 +496,8 @@ impl<'a> RunSorter<'a> {
         self.rc.check_cancel()?;
         if self.bound == Some(0) {
             return Ok(SortedRowIter::InMemory {
-                rows: Vec::new().into_iter(),
+                rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
+                pos: 0,
                 _held: self.held,
             });
         }
@@ -460,7 +506,8 @@ impl<'a> RunSorter<'a> {
         }
         if self.runs.is_empty() && self.mem.is_empty() {
             return Ok(SortedRowIter::InMemory {
-                rows: Vec::new().into_iter(),
+                rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
+                pos: 0,
                 _held: self.held,
             });
         }
@@ -473,7 +520,8 @@ impl<'a> RunSorter<'a> {
         self.rc.check_cancel()?;
         if self.bound == Some(0) {
             return Ok(SortedRowIter::InMemory {
-                rows: Vec::new().into_iter(),
+                rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
+                pos: 0,
                 _held: self.held,
             });
         }
@@ -481,9 +529,9 @@ impl<'a> RunSorter<'a> {
             let sort = &self.sort;
             top.heap
                 .sort_by(|a, b| cmp_rows(&a.row, &b.row, sort).then_with(|| a.seq.cmp(&b.seq)));
-            let rows: Vec<Vec<Value>> = top.heap.into_iter().map(|e| e.row).collect();
-            return Ok(SortedRowIter::InMemory {
-                rows: rows.into_iter(),
+            return Ok(SortedRowIter::TopN {
+                entries: top.heap,
+                pos: 0,
                 _held: self.held,
             });
         }
@@ -496,7 +544,8 @@ impl<'a> RunSorter<'a> {
                 self.mem.truncate(k);
             }
             return Ok(SortedRowIter::InMemory {
-                rows: self.mem.into_iter(),
+                rows: self.mem,
+                pos: 0,
                 _held: self.held,
             });
         }
@@ -553,7 +602,13 @@ impl<'a> RunSorter<'a> {
 /// Streaming iterator of rows in stable sort order (either in-memory or K-way merged from disk).
 pub(crate) enum SortedRowIter<'a> {
     InMemory {
-        rows: std::vec::IntoIter<Vec<Value>>,
+        rows: rizzdb_core::TrackedVec<Vec<Value>>,
+        pos: usize,
+        _held: Reservation<'a>,
+    },
+    TopN {
+        entries: rizzdb_core::TrackedVec<TopNEntry>,
+        pos: usize,
         _held: Reservation<'a>,
     },
     Merged {
@@ -567,7 +622,22 @@ impl Iterator for SortedRowIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::InMemory { rows, .. } => rows.next().map(Ok),
+            Self::InMemory { rows, pos, .. } => {
+                if *pos >= rows.len() {
+                    return None;
+                }
+                let row = std::mem::take(&mut rows[*pos]);
+                *pos += 1;
+                Some(Ok(row))
+            }
+            Self::TopN { entries, pos, .. } => {
+                if *pos >= entries.len() {
+                    return None;
+                }
+                let row = std::mem::take(&mut entries[*pos].row);
+                *pos += 1;
+                Some(Ok(row))
+            }
             Self::Merged { merge, left } => {
                 if *left == Some(0) {
                     return None;
@@ -718,7 +788,7 @@ impl<'a> SpilledDistinctIter<'a> {
         visible: usize,
         types: Vec<DataType>,
         emitted_keys: HashSet<Vec<SqlSetKey>>,
-        buffered_rows: Vec<Vec<Value>>,
+        buffered_batch: Option<(&ResultBatch, usize)>,
         remaining: &mut dyn Iterator<Item = Result<ResultBatch>>,
         rc: &'a dyn Resources,
         storage: &'a dyn Storage,
@@ -733,10 +803,13 @@ impl<'a> SpilledDistinctIter<'a> {
             write_distinct_record(&mut parts[p], true, &vals)?;
         }
 
-        // 2. Write buffered rows from the current batch.
-        for row in buffered_rows {
-            let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
-            write_distinct_record(&mut parts[p], false, &row)?;
+        // 2. Write remaining rows from the triggering batch directly without staging a full Vec.
+        if let Some((batch, start_row)) = buffered_batch {
+            for r in start_row..batch.len() {
+                let row: Vec<Value> = batch.columns().iter().map(|c| c.get(r)).collect();
+                let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
+                write_distinct_record(&mut parts[p], false, &row)?;
+            }
         }
 
         // 3. Drain remaining input batches into partitions.

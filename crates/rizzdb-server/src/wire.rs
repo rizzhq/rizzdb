@@ -834,7 +834,9 @@ pub(crate) fn read_startup_packet(
         return Ok(StartupPacket::Closed);
     }
     let body_len = (len as usize) - 4;
-    let rest = read_incremental_polling(stream, body_len, shutdown, deadline)?;
+    let mut rest = rizzdb_core::TrackedBuf::new_query(rizzdb_core::ctx::SharedResources::default());
+    read_incremental_tracked_polling(stream, body_len, &mut rest, shutdown, deadline)?
+        .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err.to_string()))?;
     Ok(parse_startup_packet_body(&rest))
 }
 
@@ -900,36 +902,64 @@ pub(crate) fn read_exact_polling(
     Ok(())
 }
 
-/// Reads `total_len` bytes incrementally in bounded chunks so a spoofed length prefix never
-/// allocates the declared payload upfront before bytes arrive from the peer.
+/// Reads `total_len` bytes incrementally into a [`rizzdb_core::TrackedBuf`] in bounded chunks
+/// (`<= READ_CHUNK_CAP`) so a peer advertising a large frame and disconnecting cannot trigger a
+/// giant upfront allocation, growth never overshoots `total_len`, and a concurrent budget breach
+/// drains remaining bytes cleanly.
 #[allow(clippy::disallowed_methods)]
-fn read_incremental_polling(
+fn read_incremental_tracked_polling(
     stream: &mut ClientStream,
     total_len: usize,
+    out: &mut rizzdb_core::TrackedBuf,
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
-) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(total_len.min(READ_CHUNK_CAP));
-    let mut chunk = [0u8; READ_CHUNK_CAP];
-    while out.len() < total_len {
-        let want = (total_len - out.len()).min(READ_CHUNK_CAP);
-        read_exact_polling(stream, &mut chunk[..want], shutdown, deadline)?;
-        out.extend_from_slice(&chunk[..want]);
+) -> io::Result<std::result::Result<(), Error>> {
+    if let Err(err) = out.try_reserve_exact(total_len.min(READ_CHUNK_CAP)) {
+        drain_exact_polling(stream, total_len, shutdown, deadline)?;
+        return Ok(Err(err));
     }
-    Ok(out)
+    let mut chunk = [0u8; READ_CHUNK_CAP];
+    let mut read_so_far = 0usize;
+    while read_so_far < total_len {
+        let want = (total_len - read_so_far).min(READ_CHUNK_CAP);
+        read_exact_polling(stream, &mut chunk[..want], shutdown, deadline)?;
+        read_so_far += want;
+        let needed = out.len().saturating_add(want);
+        if out.capacity() < needed {
+            // Double amortized capacity up to `total_len` using `try_reserve_exact` so frames that
+            // fit the pool never spuriously fail from 2x power-of-two overshoot.
+            let target = out.capacity().saturating_mul(2).max(needed).min(total_len);
+            if let Err(err) = out.try_reserve_exact(target.saturating_sub(out.len())) {
+                let remaining = total_len - read_so_far;
+                if remaining > 0 {
+                    drain_exact_polling(stream, remaining, shutdown, deadline)?;
+                }
+                return Ok(Err(err));
+            }
+        }
+        if let Err(err) = out.try_extend_from_slice(&chunk[..want]) {
+            let remaining = total_len - read_so_far;
+            if remaining > 0 {
+                drain_exact_polling(stream, remaining, shutdown, deadline)?;
+            }
+            return Ok(Err(err));
+        }
+    }
+    Ok(Ok(()))
 }
 
-/// Threshold above which incoming wire frame bodies reserve bytes from the shared
-/// `QueryMemoryPool` before allocating (`ADR-0111`).
+/// Threshold above which incoming wire frame bodies charge the shared `QueryMemoryPool`
+/// (`ADR-0111`).
 const METERED_FRAME_MIN_BYTES: usize = 64 * 1024;
 
-/// A decoded wire message paired with its optional `QueryMemoryPool` reservation (`ADR-0111`).
+/// A decoded wire message whose `body` is a [`rizzdb_core::TrackedBuf`] automatically charging its
+/// live heap capacity to `QueryMemoryPool` when `>= METERED_FRAME_MIN_BYTES` (`ADR-0111`,
+/// `ADR-0113`).
 pub(crate) struct WireFrame {
     pub(crate) tag: u8,
-    pub(crate) body: Vec<u8>,
-    pub(crate) mem: Option<rizzdb_query::MemoryReservation>,
+    pub(crate) body: rizzdb_core::TrackedBuf,
     /// Populated when the frame's body exceeded `QueryMemoryPool` and was drained into a fixed
-    /// stack buffer without heap allocation.
+    /// stack buffer without retaining heap memory.
     pub(crate) oom: Option<Error>,
 }
 
@@ -978,7 +1008,7 @@ pub(crate) fn try_read_message_poll(
     else {
         return Ok(None);
     };
-    Ok(Some((frame.tag, frame.body)))
+    Ok(Some((frame.tag, frame.body.as_slice().to_vec())))
 }
 
 /// Reads and discards a single regular frontend message `(tag, body)` into a fixed stack buffer
@@ -1077,29 +1107,44 @@ pub(crate) fn try_read_message_metered(
         ));
     }
     let body_len = (len as usize) - 4;
-    let mem = if body_len >= METERED_FRAME_MIN_BYTES
+    let empty_buf =
+        || rizzdb_core::TrackedBuf::new_query(rizzdb_core::ctx::SharedResources::default());
+    let body_res = if body_len >= METERED_FRAME_MIN_BYTES
         && let Some(pool) = query_pool
     {
-        match pool.reserve(body_len) {
-            Ok(res) => Some(res),
-            Err(err) => {
-                drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
-                return Ok(Some(WireFrame {
-                    tag: tag[0],
-                    body: Vec::new(),
-                    mem: None,
-                    oom: Some(err),
-                }));
-            }
+        let res = pool.shared_resources();
+        // Fast-fail upfront before reading chunks if the advertised body cannot fit in the pool.
+        if let Some(rem) = res.get().remaining_bytes()
+            && body_len > rem
+        {
+            drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+            return Ok(Some(WireFrame {
+                tag: tag[0],
+                body: empty_buf(),
+                oom: Some(Error::MemoryBudgetExceeded {
+                    used: pool.used().saturating_add(body_len),
+                    budget: pool.limit(),
+                }),
+            }));
         }
+        res
     } else {
-        None
+        rizzdb_core::ctx::SharedResources::default()
     };
-    let body = read_incremental_polling(stream, body_len, shutdown, body_deadline)?;
+    let mut body = rizzdb_core::TrackedBuf::new_query(body_res);
+    if let Err(err) =
+        read_incremental_tracked_polling(stream, body_len, &mut body, shutdown, body_deadline)?
+    {
+        drop(body);
+        return Ok(Some(WireFrame {
+            tag: tag[0],
+            body: empty_buf(),
+            oom: Some(err),
+        }));
+    }
     Ok(Some(WireFrame {
         tag: tag[0],
         body,
-        mem,
         oom: None,
     }))
 }

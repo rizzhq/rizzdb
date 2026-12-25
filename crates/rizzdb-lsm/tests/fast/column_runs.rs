@@ -139,7 +139,7 @@ proptest! {
         let run = write(&vfs, 5, &entries, options(max_entries, column_bytes));
         let mut h = open(&vfs, &run).unwrap();
         if cached {
-            h = h.with_cache(Arc::new(BlockCache::new(1 << 20)));
+            h = h.with_cache(Arc::new(BlockCache::new(1 << 20, rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache))));
         }
         let h = Arc::new(h);
         prop_assert_eq!(collect(RunCursor::seek(h.clone(), Seek::First).unwrap()), entries.clone());
@@ -409,7 +409,10 @@ fn a_row_that_does_not_fit_poisons_the_writer() {
 #[test]
 fn read_raw_peeks_the_cache() {
     let (_, data, run) = fixture();
-    let cache = Arc::new(BlockCache::new(1 << 20));
+    let cache = Arc::new(BlockCache::new(
+        1 << 20,
+        rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+    ));
     let h = open(&with_content(&data), &run)
         .unwrap()
         .with_cache(cache.clone());

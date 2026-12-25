@@ -123,20 +123,22 @@ impl LsmEnv {
             .effective_row_cache_bytes()
             .min(max_cache_bytes / 2);
         let write_buffer_bytes = config.lsm.write_buffer_bytes().min(shares.write_buffer);
-        let cache = BlockCache::new(max_cache_bytes.saturating_sub(max_row_cache_bytes))
-            .with_guard(rizzdb_sync::locks::in_commit_section)
-            .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache));
+        let cache = BlockCache::new(
+            max_cache_bytes.saturating_sub(max_row_cache_bytes),
+            memory.slot(rizzdb_core::MemoryClass::Cache),
+        )
+        .with_guard(rizzdb_sync::locks::in_commit_section);
         let cache = if config.lsm.scan_chunks_cached() {
             cache
         } else {
             cache.without_scan_chunks()
         };
-        let row_cache = rizzdb_sync::sync::Arc::new(
-            super::RowCache::new(max_row_cache_bytes)
-                .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache)),
-        );
+        let row_cache = rizzdb_sync::sync::Arc::new(super::RowCache::new(
+            max_row_cache_bytes,
+            memory.slot(rizzdb_core::MemoryClass::Cache),
+        ));
         let env = std::sync::Arc::new(Self {
-            files: std::sync::Arc::new(RunFiles::with_memory(
+            files: std::sync::Arc::new(RunFiles::new(
                 vfs.clone(),
                 config.lsm.max_open_runs,
                 memory.clone(),

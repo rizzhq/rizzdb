@@ -469,22 +469,24 @@ pub fn validate_blob_file_unreferenced(vfs: &dyn Vfs, id: FileId) -> Result<(Fil
 /// `Error::CheckpointCorrupted` or VFS I/O errors on framing, bounds, checksum, or UTF-8/JSON
 /// failure.
 pub fn read_blob(vfs: &dyn Vfs, kind: BlobKind, bref: BlobRef) -> Result<Value> {
-    read_blob_metered(vfs, kind, bref, None)
+    let unlimited = rizzdb_core::MemoryManager::unlimited();
+    read_blob_metered(vfs, kind, bref, &unlimited)
 }
 
 /// Reads, CRC-verifies, and decodes one out-of-row blob referenced by `(kind, bref)` from `vfs`,
-/// metering the decode buffer against `memory` when provided (`ADR-0088`).
+/// backing the decode output buffer with a [`rizzdb_core::TrackedBuf`] bounded by `memory`
+/// (`MemoryClass::Query`, `ADR-0088`, `ADR-0113`).
 ///
 /// # Errors
 ///
-/// `Error::MemoryBudgetExceeded` when `memory` is in simulated OOM (`fail_allocations`), or
-/// `Error::CheckpointCorrupted` / VFS I/O errors on framing, bounds, checksum, or UTF-8/JSON
-/// failure.
+/// `Error::MemoryBudgetExceeded` when `bref.len` exceeds `MemoryClass::Query` share, global
+/// `total_budget`, or simulated OOM (`fail_allocations`), or `Error::CheckpointCorrupted` / VFS
+/// I/O errors on framing, bounds, checksum, or UTF-8/JSON failure.
 pub fn read_blob_metered(
     vfs: &dyn Vfs,
     kind: BlobKind,
     bref: BlobRef,
-    memory: Option<&Arc<rizzdb_core::MemoryManager>>,
+    memory: &Arc<rizzdb_core::MemoryManager>,
 ) -> Result<Value> {
     let id = FileId(bref.file_id);
     let name = file_name(id, FileKind::Blob);
@@ -548,14 +550,11 @@ pub fn read_blob_metered(
         ));
     }
 
-    let _mem_guard = if let Some(mem) = memory {
-        let need = u64::from(bref.len);
-        Some(mem.reserve_hard(rizzdb_core::MemoryClass::Query, need)?)
-    } else {
-        None
-    };
-
-    let mut out = Vec::with_capacity(bref.len as usize);
+    let mut out = rizzdb_core::TrackedBuf::try_with_capacity(
+        bref.len as usize,
+        Arc::clone(memory),
+        rizzdb_core::MemoryClass::Query,
+    )?;
     let mut pos = hdr_end;
     let mut running_crc = 0u32;
     for _ in 0..chunk_count {
@@ -578,7 +577,7 @@ pub fn read_blob_metered(
             return Err(corrupt(&name, pos, "blob chunk exceeds payload bounds"));
         }
         let start = out.len();
-        out.resize(start + clen, 0);
+        out.try_resize(start + clen, 0)?;
         rf.read_into(chdr_end, &mut out[start..start + clen])?;
         let slice = &out[start..start + clen];
         if crc32c(slice) != ccrc {
@@ -600,16 +599,16 @@ pub fn read_blob_metered(
     }
 
     match kind {
-        BlobKind::Bytes => Ok(Value::Bytes(Arc::from(out))),
+        BlobKind::Bytes => Ok(Value::Bytes(Arc::from(out.as_slice()))),
         BlobKind::Text => {
-            let s = String::from_utf8(out)
+            let s = std::str::from_utf8(out.as_slice())
                 .map_err(|_| corrupt(&name, bref.offset, "invalid UTF-8 in text blob"))?;
             Ok(Value::Text(Arc::from(s)))
         }
         BlobKind::Json => {
-            let s = String::from_utf8(out)
+            let s = std::str::from_utf8(out.as_slice())
                 .map_err(|_| corrupt(&name, bref.offset, "invalid UTF-8 in JSON blob"))?;
-            let j = Json::parse(&s)
+            let j = Json::parse(s)
                 .map_err(|e| corrupt(&name, bref.offset, format!("invalid JSON blob: {e}")))?;
             if j.as_str() != s {
                 return Err(corrupt(&name, bref.offset, "non-normalized JSON blob"));
@@ -617,41 +616,32 @@ pub fn read_blob_metered(
             Ok(Value::Json(j))
         }
         BlobKind::Array => {
-            let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(out))
+            let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(out.as_slice()))
                 .map_err(|e| corrupt(&name, bref.offset, format!("invalid Array blob: {e}")))?;
             Ok(Value::Array(arr))
         }
     }
 }
 
-/// [`BlobReader`] backed directly by a [`Vfs`] (`ADR-0089`), optionally metered by a
-/// [`rizzdb_core::MemoryManager`] (`ADR-0088`).
+/// [`BlobReader`] backed directly by a [`Vfs`] (`ADR-0089`), metering every decode buffer through
+/// `memory` (`ADR-0088`, `ADR-0113`).
 #[derive(Clone)]
 pub struct VfsBlobReader {
     vfs: Arc<dyn Vfs>,
-    memory: Option<Arc<rizzdb_core::MemoryManager>>,
+    memory: Arc<rizzdb_core::MemoryManager>,
 }
 
 impl VfsBlobReader {
-    /// Creates an unmetered blob reader over `vfs`.
-    #[must_use]
-    pub fn new(vfs: Arc<dyn Vfs>) -> Self {
-        Self { vfs, memory: None }
-    }
-
     /// Creates a blob reader over `vfs` that meters decode buffers through `memory`.
     #[must_use]
-    pub fn with_memory(vfs: Arc<dyn Vfs>, memory: Arc<rizzdb_core::MemoryManager>) -> Self {
-        Self {
-            vfs,
-            memory: Some(memory),
-        }
+    pub fn new(vfs: Arc<dyn Vfs>, memory: Arc<rizzdb_core::MemoryManager>) -> Self {
+        Self { vfs, memory }
     }
 }
 
 impl BlobReader for VfsBlobReader {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
-        read_blob_metered(self.vfs.as_ref(), kind, bref, self.memory.as_ref())
+        read_blob_metered(self.vfs.as_ref(), kind, bref, &self.memory)
     }
 }
 
@@ -681,7 +671,7 @@ mod tests {
         let (un_ref, _) = validate_blob_file_unreferenced(vfs.as_ref(), id).unwrap();
         assert_eq!(un_ref, fref);
 
-        let reader = VfsBlobReader::new(vfs.clone());
+        let reader = VfsBlobReader::new(vfs.clone(), rizzdb_core::MemoryManager::unlimited());
         assert_eq!(
             reader.read_blob(BlobKind::Text, r_text).unwrap(),
             Value::text(&big_text)
@@ -716,12 +706,12 @@ mod tests {
         vfs.sync_dir().unwrap();
 
         let mem = rizzdb_core::MemoryManager::new(64 * 1024);
-        let reader = VfsBlobReader::with_memory(vfs.clone(), Arc::clone(&mem));
+        let reader = VfsBlobReader::new(vfs.clone(), Arc::clone(&mem));
         assert_eq!(
             reader.read_blob(BlobKind::Text, bref).unwrap(),
             Value::text(&payload)
         );
-        // Guard released on return, peak recorded during decode.
+        // TrackedBuf released on return, peak recorded during decode.
         assert_eq!(mem.used(rizzdb_core::MemoryClass::Query), 0);
         assert!(mem.snapshot().peak(rizzdb_core::MemoryClass::Query) >= 4096);
 
@@ -739,7 +729,7 @@ mod tests {
             64 * 1024,
             rizzdb_core::MemoryShares::from_budget(64 * 1024).with_query(2048),
         );
-        let tight_reader = VfsBlobReader::with_memory(vfs.clone(), Arc::clone(&tight));
+        let tight_reader = VfsBlobReader::new(vfs.clone(), Arc::clone(&tight));
         assert!(matches!(
             tight_reader.read_blob(BlobKind::Text, bref),
             Err(Error::MemoryBudgetExceeded { .. })
@@ -750,7 +740,7 @@ mod tests {
         let global_tight = rizzdb_core::MemoryManager::new(64 * 1024);
         let _hold =
             global_tight.reserve_mandatory(rizzdb_core::MemoryClass::Cache, 64 * 1024 - 1024);
-        let global_reader = VfsBlobReader::with_memory(vfs, Arc::clone(&global_tight));
+        let global_reader = VfsBlobReader::new(vfs, Arc::clone(&global_tight));
         assert!(matches!(
             global_reader.read_blob(BlobKind::Text, bref),
             Err(Error::MemoryBudgetExceeded { .. })

@@ -261,7 +261,10 @@ impl Harness {
         let (rows, keys) = mem_writers();
         Self {
             vfs: SimVfs::new(1),
-            cache: Arc::new(BlockCache::new(1 << 20)),
+            cache: Arc::new(BlockCache::new(
+                1 << 20,
+                rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+            )),
             next_id: 1,
             rows,
             keys,

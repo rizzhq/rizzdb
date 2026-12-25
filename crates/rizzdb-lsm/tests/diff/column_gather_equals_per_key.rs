@@ -80,7 +80,10 @@ fn write(vfs: &SimVfs, id: u64, entries: &[Entry], target: usize, grouped: bool)
     Arc::new(
         RunHandle::open_format(vfs, &run, Tree::Rows, TABLE, &format)
             .unwrap()
-            .with_cache(Arc::new(BlockCache::new(64 << 20))),
+            .with_cache(Arc::new(BlockCache::new(
+                64 << 20,
+                rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache),
+            ))),
     )
 }
 
