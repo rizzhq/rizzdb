@@ -129,22 +129,19 @@ pub(crate) struct TableSource {
 }
 
 impl TableSource {
-    /// Builds a planner [`Target`] for this table, charging full JSON document reconstruction when
-    /// a columnar table's shredded JSON projections (`scan.projs`) fall back to `&self.fetch`.
+    /// Total projected columns read from storage: table columns plus shredded JSON subcolumns.
+    fn projected_cols(&self) -> usize {
+        self.columns.len() + self.scan.projs.len()
+    }
+
+    /// Builds a planner [`Target`] for this table. Shredded JSON projections (`scan.projs`) are
+    /// gathered directly by both `TableColumnsScan` and columnar `multi_get`/`bitmap_scan`.
     fn target(&self, read_cols: usize, filters: bool) -> Target<'_> {
-        let unshredded_json = self.fetch.len().saturating_sub(self.columns.len());
-        let fetch_cols = if read_cols == 0 {
-            0
-        } else if self.def.storage == rizzdb_core::TableStorage::Column && unshredded_json > 0 {
-            read_cols.saturating_add(unshredded_json.saturating_mul(40))
-        } else {
-            read_cols
-        };
         Target {
             def: &self.def,
             slots: &self.slots,
             read_cols,
-            fetch_cols,
+            fetch_cols: read_cols,
             pk: self.pk.as_ref(),
             filters,
         }
@@ -1420,7 +1417,7 @@ impl SelectPlan {
         let (read, exact) = match point {
             Some(keys) => (Read::Points(keys), true),
             None => {
-                let target = t.target(t.columns.len(), t.fts.is_none() && self.filter.is_some());
+                let target = t.target(t.projected_cols(), t.fts.is_none() && self.filter.is_some());
                 choose(&t.facts, &target, keep, env, storage)?
             }
         };
@@ -1448,7 +1445,7 @@ impl SelectPlan {
                     && let Ok(Some(cands)) =
                         fts::resolve_where_candidates(f, t.table, &t.def, env, storage)
                 {
-                    let target = t.target(t.fetch.len(), true);
+                    let target = t.target(t.projected_cols(), true);
                     if let Ok((fts_read, _)) = choose_with_base(
                         &f.non_fts_facts,
                         &target,
@@ -2040,7 +2037,7 @@ impl SelectPlan {
             }
         };
         let columns: &'a [ColumnId] = &t.columns;
-        let mut target = t.target(columns.len(), false);
+        let mut target = t.target(t.projected_cols(), false);
         if let Some(f) = &t.fts {
             let (within_top_k, top_k_empty) = if f.top_k.is_some() && f.non_fts_facts.conjuncts > 0
             {
@@ -2063,17 +2060,11 @@ impl SelectPlan {
                 if t.scan.projs.is_empty() {
                     storage.rows_by_id(t.table, ids, columns)
                 } else {
-                    let batch = storage.rows_by_id(t.table, ids, &t.fetch)?;
-                    Ok(crate::storage::project_json(
-                        batch,
-                        columns.len(),
-                        &t.scan.projs,
-                        &t.sources,
-                    ))
+                    storage.rows_by_id_with_json(t.table, ids, columns, &t.scan.projs)
                 }
             };
             let read_matched = |matched: &rizzdb_txn::Candidates| -> Result<Batches<'a>> {
-                let matched_target = t.target(t.fetch.len(), !f.non_fts_filter_has_fts);
+                let matched_target = t.target(t.projected_cols(), !f.non_fts_filter_has_fts);
                 let (read, _) = choose_with_base(
                     &f.non_fts_facts,
                     &matched_target,
@@ -2118,7 +2109,8 @@ impl SelectPlan {
     }
 
     /// The batches of `read`; `filter`, over `t`'s columns, is what a [`Read::Stop`] keeps
-    /// rows by. A read of the plan's columns carries the scan's JSON-path reads after them.
+    /// rows by. A read of the plan's columns carries the scan's JSON-path reads after them,
+    /// pushed directly into shredded columnar `multi_get` / `bitmap_scan` where supported.
     fn read<'a>(
         t: &'a TableSource,
         read: Read,
@@ -2127,31 +2119,94 @@ impl SelectPlan {
         env: &Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Batches<'a>> {
-        let stop_exact = matches!(
-            &read,
-            Read::Stop(
-                _,
-                _,
-                crate::access::Stop {
-                    prefilter: Some(
+        let projs: &'a [rizzdb_core::JsonPathProj] =
+            if !t.scan.projs.is_empty() && columns.len() == t.columns.len() {
+                &t.scan.projs
+            } else {
+                &[]
+            };
+        Ok(match read {
+            Read::Stop(index, ranges, stop) => {
+                let prefilter_exact = matches!(
+                    stop.prefilter,
+                    Some(
                         crate::access::Prefilter::Bitmap(_, true)
                             | crate::access::Prefilter::Rows(_, _, true)
-                    ),
-                    ..
+                    )
+                );
+                // Without the filter (and without an exact prefilter), the scan's rows.
+                if filter.is_none() && !prefilter_exact {
+                    return storage.scan(t.table, columns, t.scan_filters(env));
                 }
-            )
-        );
-        let scanned = matches!(read, Read::Full)
-            || (matches!(read, Read::Stop(..)) && filter.is_none() && !stop_exact);
-        if t.scan.projs.is_empty() || columns.len() != t.columns.len() || scanned {
-            return Self::read_rows(t, read, columns, filter, env, storage);
-        }
-        // Other reads read the JSON columns and compute the paths from them.
-        let batches = Self::read_rows(t, read, &t.fetch, filter, env, storage)?;
-        let keep = columns.len();
-        Ok(Box::new(batches.map(move |b| {
-            b.map(|b| crate::storage::project_json(b, keep, &t.scan.projs, &t.sources))
-        })))
+                let stop_cols = if projs.is_empty() { columns } else { &t.fetch };
+                if let Some(batches) =
+                    stop_read(t, index, &ranges, &stop, stop_cols, filter, env, storage)?
+                {
+                    if projs.is_empty() {
+                        Box::new(batches.into_iter().map(Ok))
+                    } else {
+                        let keep = columns.len();
+                        Box::new(batches.into_iter().map(move |b| {
+                            Ok(crate::storage::project_json(b, keep, projs, &t.sources))
+                        }))
+                    }
+                } else if let Some(fallback) = stop.fallback {
+                    return Self::read(t, *fallback, columns, filter, env, storage);
+                } else if let Some(crate::access::Prefilter::Rows(set, _, _)) = &stop.prefilter {
+                    let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
+                    let mut held = Reservation::new(env.rc);
+                    held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                    crate::storage::rows_by_ids_with_json(
+                        storage,
+                        t.table,
+                        columns,
+                        projs,
+                        ids,
+                        Some(held),
+                    )
+                } else {
+                    storage.scan(t.table, columns, t.scan_filters(env))?
+                }
+            }
+            Read::Full => storage.scan(t.table, columns, t.scan_filters(env))?,
+            Read::Nothing => Box::new(std::iter::empty()),
+            Read::Bitmap(scan) => {
+                let res = if projs.is_empty() {
+                    storage.bitmap_scan(&scan, columns)
+                } else {
+                    storage.bitmap_scan_with_json(&scan, columns, projs)
+                };
+                match res {
+                    Err(Error::NotCovered { .. }) => {
+                        storage.scan(t.table, columns, t.scan_filters(env))?
+                    }
+                    other => Box::new(std::iter::once(other)),
+                }
+            }
+            Read::Rows(ids, _) => {
+                let mut held = Reservation::new(env.rc);
+                held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                crate::storage::rows_by_ids_with_json(
+                    storage,
+                    t.table,
+                    columns,
+                    projs,
+                    ids,
+                    Some(held),
+                )
+            }
+            other @ (Read::Points(_) | Read::Index(..)) => {
+                if projs.is_empty() {
+                    Self::read_rows(t, other, columns, filter, env, storage)?
+                } else {
+                    let batches = Self::read_rows(t, other, &t.fetch, filter, env, storage)?;
+                    let keep = columns.len();
+                    Box::new(batches.map(move |b| {
+                        b.map(|b| crate::storage::project_json(b, keep, projs, &t.sources))
+                    }))
+                }
+            }
+        })
     }
 
     fn read_rows<'a>(
@@ -2326,7 +2381,7 @@ impl SelectPlan {
             if matched.is_empty() {
                 return Ok(Some(Box::new(std::iter::empty())));
             }
-            let matched_target = t.target(t.fetch.len(), true);
+            let matched_target = t.target(t.projected_cols(), true);
             let (read, exact) = choose_with_base(
                 &f.non_fts_facts,
                 &matched_target,
@@ -2365,7 +2420,7 @@ impl SelectPlan {
                 (read, exact, f.non_fts_filter.as_ref())
             }
         } else {
-            let target = t.target(t.columns.len(), self.filter.is_some());
+            let target = t.target(t.projected_cols(), self.filter.is_some());
             let (read, exact) = choose(&t.facts, &target, Some(k), &env, storage)?;
             let exact = exact || (matches!(read, Read::Full) && t.scan_answers(&env, storage));
             (read, exact, self.filter.as_ref())
@@ -2556,6 +2611,27 @@ impl SelectPlan {
             Read::Full => {
                 p1_scan.projs = p1_projs;
                 storage.scan(t.table, &p1_cols, &p1_scan)?
+            }
+            Read::Bitmap(scan) if !p1_projs.is_empty() => {
+                match storage.bitmap_scan_with_json(&scan, &p1_cols, &p1_projs) {
+                    Err(Error::NotCovered { .. }) => {
+                        p1_scan.projs = p1_projs;
+                        storage.scan(t.table, &p1_cols, &p1_scan)?
+                    }
+                    other => Box::new(std::iter::once(other)),
+                }
+            }
+            Read::Rows(ids, _) if !p1_projs.is_empty() => {
+                let mut held_ids = Reservation::new(env.rc);
+                held_ids.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                crate::storage::rows_by_ids_with_json(
+                    storage,
+                    t.table,
+                    &p1_cols,
+                    &p1_projs,
+                    ids,
+                    Some(held_ids),
+                )
             }
             other => {
                 if p1_projs.is_empty() {
@@ -3761,8 +3837,12 @@ impl Iterator for LateMaterializeIter<'_> {
                 let fetched = if t.scan.projs.is_empty() {
                     self.storage.rows_by_id(t.table, &sorted_ids, &t.columns)?
                 } else {
-                    let batch = self.storage.rows_by_id(t.table, &sorted_ids, &t.fetch)?;
-                    crate::storage::project_json(batch, t.columns.len(), &t.scan.projs, &t.sources)
+                    self.storage.rows_by_id_with_json(
+                        t.table,
+                        &sorted_ids,
+                        &t.columns,
+                        &t.scan.projs,
+                    )?
                 };
                 let mut batch = in_order_batch(fetched, chunk_order);
                 if let Some(f) = &t.fts {

@@ -1382,17 +1382,93 @@ pub fn multi_point_read_columns(
     slots: &[usize],
     types: &[rizzdb_core::DataType],
 ) -> Result<ColumnFetch> {
+    multi_point_read_columns_with_json(mems, levels, seqs, at, slots, types, &[])
+}
+
+/// Like [`multi_point_read_columns`], also gathering typed JSON path projections (`json_projs`,
+/// each `(json_slot, proj)`) directly from shredded JSON subcolumns on clean, dense column groups
+/// (`ValueChunk::gather_json_subcolumn`) without reconstructing full JSON documents.
+///
+/// Output `columns` holds `slots` followed by `json_projs` (each typed as `proj.target_type`).
+/// Keys answered through memtables, entries-format runs, or per-key fallbacks are returned in
+/// `read` with all regular and JSON source slots projected so the caller can resolve blobs and
+/// evaluate `JsonPathProj::eval`.
+///
+/// # Errors
+///
+/// A chunk's `StorageCorrupted` or `Io`.
+///
+/// # Panics
+///
+/// If `seqs` is not strictly ascending, or `types` and `slots` differ in length.
+pub fn multi_point_read_columns_with_json(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    seqs: &[u64],
+    at: Timestamp,
+    slots: &[usize],
+    types: &[rizzdb_core::DataType],
+    json_projs: &[(usize, &rizzdb_core::JsonPathProj)],
+) -> Result<ColumnFetch> {
     use crate::group::ChunkId;
     assert!(
         seqs.windows(2).all(|w| w[0] < w[1]),
         "multi_point_read_columns sequences strictly ascending"
     );
     assert_eq!(slots.len(), types.len(), "a type per slot");
+    let mut unique_slots: Vec<usize> = Vec::with_capacity(slots.len() + json_projs.len());
+    let mut slot_chunk_idx: Vec<usize> = Vec::with_capacity(slots.len());
+    for &c in slots {
+        let idx = unique_slots
+            .iter()
+            .position(|&u| u == c)
+            .unwrap_or_else(|| {
+                unique_slots.push(c);
+                unique_slots.len() - 1
+            });
+        slot_chunk_idx.push(idx);
+    }
+    let mut proj_chunk_idx: Vec<usize> = Vec::with_capacity(json_projs.len());
+    for &(c, _) in json_projs {
+        let idx = unique_slots
+            .iter()
+            .position(|&u| u == c)
+            .unwrap_or_else(|| {
+                unique_slots.push(c);
+                unique_slots.len() - 1
+            });
+        proj_chunk_idx.push(idx);
+    }
+    let all_types: Vec<rizzdb_core::DataType> = types
+        .iter()
+        .copied()
+        .chain(json_projs.iter().map(|(_, jp)| jp.target_type))
+        .collect();
     if !levels.runs().any(|(_, r)| r.is_grouped()) {
-        // Entries runs (or memtables only): append projected columns directly from lazy row
-        // bytes without materializing an intermediate `Row` per hit.
         let keys: Vec<[u8; 8]> = seqs.iter().map(|s| row_key(*s)).collect();
         let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+        if !json_projs.is_empty() {
+            // Entries runs (or memtables only) do not store shredded JSON subcolumns: fetch the
+            // projected rows so the caller resolves blobs and evaluates `JsonPathProj::eval`.
+            let mut found = Vec::with_capacity(seqs.len());
+            multi_point_read_projected(mems, levels, &refs, at, Some(&unique_slots), &mut found)?;
+            let read: Vec<_> = found
+                .into_iter()
+                .enumerate()
+                .filter_map(|(k, f)| f.map(|(t, v)| (k, t, v)))
+                .collect();
+            let columns = all_types
+                .iter()
+                .map(|t| rizzdb_core::Column::empty(*t))
+                .collect();
+            return Ok(ColumnFetch {
+                gathered: vec![false; seqs.len()],
+                read,
+                columns,
+            });
+        }
+        // Entries runs (or memtables only): append projected columns directly from lazy row
+        // bytes without materializing an intermediate `Row` per hit.
         let mut resolved = vec![false; seqs.len()];
         let mut is_gathered = vec![false; seqs.len()];
         let mut read = Vec::new();
@@ -1491,7 +1567,14 @@ pub fn multi_point_read_columns(
         // deeper level and its run's index).
         let mut decided: Option<(&Arc<RunHandle>, Probe, usize, Option<usize>)> = None;
         for (r, run) in l0.iter().enumerate() {
-            match probe(run, &mut l0_dirs[r], &mut l0_groups[r], s, at, slots)? {
+            match probe(
+                run,
+                &mut l0_dirs[r],
+                &mut l0_groups[r],
+                s,
+                at,
+                &unique_slots,
+            )? {
                 Probe::Absent => {}
                 other => {
                     decided = Some((run, other, r, None));
@@ -1517,7 +1600,7 @@ pub fn multi_point_read_columns(
                 if cmp_row_key(&run.props().min_key, s).is_gt() {
                     continue;
                 }
-                match probe(run, &mut deep_dirs[l], gi, s, at, slots)? {
+                match probe(run, &mut deep_dirs[l], gi, s, at, &unique_slots)? {
                     Probe::Absent => {}
                     other => {
                         decided = Some((run, other, l, Some(*ri)));
@@ -1561,7 +1644,7 @@ pub fn multi_point_read_columns(
         let all: Vec<Mem<'_>> = Vec::new();
         let mut found = Vec::new();
         // The memtables held none of these keys at `at` (probed above).
-        multi_point_read_projected(&all, levels, &refs, at, Some(slots), &mut found)?;
+        multi_point_read_projected(&all, levels, &refs, at, Some(&unique_slots), &mut found)?;
         for (k, f) in per_key.into_iter().zip(found) {
             if let Some((t, v)) = f {
                 found_at.push((k, t, v));
@@ -1575,17 +1658,49 @@ pub fn multi_point_read_columns(
     // each into its own columns, then appended stretch by stretch.
     let in_order = gathered.windows(2).all(|w| w[0] <= w[1]);
     let new_columns = |n: usize| -> Vec<rizzdb_core::Column> {
-        types
+        all_types
             .iter()
             .map(|t| rizzdb_core::Column::with_capacity(*t, n))
             .collect()
     };
     let mut columns = new_columns(gathered.len());
     let mut parts: Vec<Vec<rizzdb_core::Column>> = Vec::new();
-    let ids: Vec<ChunkId> = slots
+    let ids: Vec<ChunkId> = unique_slots
         .iter()
         .map(|&c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
         .collect();
+    #[allow(clippy::too_many_arguments)]
+    fn gather_group<'a>(
+        run: &Arc<RunHandle>,
+        g: usize,
+        positions: &[u32],
+        slots: &[usize],
+        slot_chunk_idx: &[usize],
+        json_projs: &[(usize, &rizzdb_core::JsonPathProj)],
+        proj_chunk_idx: &[usize],
+        outs: &mut [rizzdb_core::Column],
+        get_vc: impl Fn(usize) -> &'a crate::encoding::ValueChunk,
+    ) -> Result<()> {
+        for (i, (&c, &ci)) in slots.iter().zip(slot_chunk_idx).enumerate() {
+            get_vc(ci).gather(positions, &mut outs[i]).map_err(|r| {
+                run.decode_err_block(g, r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")))
+            })?;
+        }
+        for (j, (&(c, jp), &ci)) in json_projs.iter().zip(proj_chunk_idx).enumerate() {
+            get_vc(ci)
+                .gather_json_subcolumn(
+                    &jp.path,
+                    jp.target_type,
+                    positions,
+                    &mut outs[slots.len() + j],
+                )
+                .map_err(|r| {
+                    run.decode_err_block(g, r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")))
+                })?;
+        }
+        Ok(())
+    }
+    let total_out_cols = slots.len() + json_projs.len();
     let use_parallel = batches.len() >= 2
         && !ids.is_empty()
         && batches
@@ -1622,26 +1737,32 @@ pub fn multi_point_read_columns(
                 };
                 let outs = if in_order { &mut columns } else { &mut part };
                 if let Some((_, map)) = prefetched.iter().find(|(id, _)| *id == run.id()) {
-                    for ((out, &c), &cid) in outs.iter_mut().zip(slots).zip(&ids) {
-                        map[&(*g, cid)].slot().gather(positions, out).map_err(|r| {
-                            run.decode_err_block(
-                                *g,
-                                r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")),
-                            )
-                        })?;
-                    }
+                    gather_group(
+                        run,
+                        *g,
+                        positions,
+                        slots,
+                        &slot_chunk_idx,
+                        json_projs,
+                        &proj_chunk_idx,
+                        outs,
+                        |ci| map[&(*g, ids[ci])].slot(),
+                    )?;
                 } else {
                     let chunks = run.chunks(*g, &ids)?;
-                    for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
-                        chunk.slot().gather(positions, out).map_err(|r| {
-                            run.decode_err_block(
-                                *g,
-                                r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")),
-                            )
-                        })?;
-                    }
+                    gather_group(
+                        run,
+                        *g,
+                        positions,
+                        slots,
+                        &slot_chunk_idx,
+                        json_projs,
+                        &proj_chunk_idx,
+                        outs,
+                        |ci| chunks[ci].slot(),
+                    )?;
                 }
-                run.count_column_values((positions.len() * slots.len()) as u64);
+                run.count_column_values((positions.len() * total_out_cols) as u64);
                 if !in_order {
                     parts.push(part);
                 }
@@ -1672,12 +1793,18 @@ pub fn multi_point_read_columns(
             };
             let outs = if in_order { &mut columns } else { &mut part };
             let chunks = run.chunks(*g, &ids)?;
-            for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
-                chunk.slot().gather(positions, out).map_err(|r| {
-                    run.decode_err_block(*g, r.map_corrupt(|m| format!("{m} (chunk Slot({c}))")))
-                })?;
-            }
-            run.count_column_values((positions.len() * slots.len()) as u64);
+            gather_group(
+                run,
+                *g,
+                positions,
+                slots,
+                &slot_chunk_idx,
+                json_projs,
+                &proj_chunk_idx,
+                outs,
+                |ci| chunks[ci].slot(),
+            )?;
+            run.count_column_values((positions.len() * total_out_cols) as u64);
             if !in_order {
                 parts.push(part);
             }

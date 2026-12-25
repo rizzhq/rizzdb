@@ -237,6 +237,70 @@ pub trait TableReader: Send + Sync {
         cache: ReadCache,
     ) -> Result<Fetched>;
 
+    /// Like [`TableReader::multi_get`] with `Projection::Columns`, also projecting typed JSON
+    /// paths (`json_projs`) appended after `columns`. Columnar storages override this to gather
+    /// shredded JSON subcolumns directly without reconstructing full JSON documents.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::multi_get`], plus JSON path evaluation errors.
+    fn multi_get_columns_with_json(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        def: &TableDef,
+        columns: &[ColumnId],
+        json_projs: &[rizzdb_core::JsonPathProj],
+        cache: ReadCache,
+    ) -> Result<Batch> {
+        if json_projs.is_empty() {
+            return Ok(self
+                .multi_get(ts, ids, Projection::Columns { def, columns }, cache)?
+                .into_batch()
+                .expect("a projected read"));
+        }
+        let mut fetch: Vec<ColumnId> = columns.to_vec();
+        let mut sources: Vec<usize> = Vec::with_capacity(json_projs.len());
+        for jp in json_projs {
+            let pos = fetch
+                .iter()
+                .position(|&c| c == jp.column)
+                .unwrap_or_else(|| {
+                    fetch.push(jp.column);
+                    fetch.len() - 1
+                });
+            sources.push(pos);
+        }
+        let mut batch = self
+            .multi_get(
+                ts,
+                ids,
+                Projection::Columns {
+                    def,
+                    columns: &fetch,
+                },
+                cache,
+            )?
+            .into_batch()
+            .expect("a projected read");
+        let n = batch.row_ids.len();
+        let mut extra: Vec<rizzdb_core::Column> = json_projs
+            .iter()
+            .map(|jp| rizzdb_core::Column::with_capacity(jp.target_type, n))
+            .collect();
+        for ((jp, &src), out_col) in json_projs.iter().zip(&sources).zip(&mut extra) {
+            let col = &batch.columns[src];
+            for r in 0..n {
+                let v = col.get(r);
+                let extracted = jp.eval(&v)?;
+                out_col.push(&extracted);
+            }
+        }
+        batch.columns.truncate(columns.len());
+        batch.columns.extend(extra);
+        Ok(batch)
+    }
+
     /// A chunked scan in `RowId` order described by `req`.
     ///
     /// # Errors
