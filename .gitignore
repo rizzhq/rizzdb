@@ -10,3 +10,4 @@ web/dist/
 fuzz/Cargo.lock
 fuzz/artifacts/
 experimental/Cargo.lock
+tools/standing-driver/Cargo.lock

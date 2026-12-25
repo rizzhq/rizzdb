@@ -1,7 +1,7 @@
 """Live-differential PostgreSQL `pg_regress` SQL file parser, skip-tag validator, and runner.
 
 Parses adapted upstream PostgreSQL regression files (`tests/pg_regress/*.sql`) and executes them
-statement-by-statement against both a live PostgreSQL 16 instance and `rizzdb-server` across `row`
+statement-by-statement against both a live PostgreSQL 19 instance and `rizzdb-server` across `row`
 and `column` storage layouts, enforcing zero failures and machine-checked `@skip[...]` accounting.
 
 Supported comment directives inside `.sql` files:

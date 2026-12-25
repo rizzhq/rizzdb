@@ -36,7 +36,7 @@ rand_chacha = "0.10"
 proptest = { version = "1", default-features = false, features = ["std"] }
 loom = "0.7"
 shuttle = "0.9"
-roaring = "0.10"
+roaring = "0.12"
 rustix = { version = "1", features = ["fs"] }
 signal-hook = { version = "0.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }

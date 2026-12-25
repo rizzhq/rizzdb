@@ -40,7 +40,7 @@ RizzDB collapses that stack into one engine built around three properties:
 | **Multi-model developer DBs** *(MongoDB Atlas, SurrealDB)* | All-in-one developer ergonomics | Custom query languages or separate synchronized search processes under the hood without columnar SQL analytics. |
 | **Single-discipline specialists** *(SQLite, DuckDB, ClickHouse, Meilisearch)* | Best-in-class in one niche | Still requires combining multiple systems and building CDC sync glue for mixed workloads. |
 
-For reproducible cross-database numbers (vs. PostgreSQL 16, PostgreSQL + extensions, DuckDB,
+For reproducible cross-database numbers (vs. PostgreSQL 19, PostgreSQL + extensions, DuckDB,
 SQLite, and ClickHouse), see the [benchmark reports](../records/experiments/README.md).
 
 ## Current Status & Boundaries (Alpha)

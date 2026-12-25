@@ -212,10 +212,10 @@ class PgExtensionsBenchTest(unittest.TestCase):
             rizzdb_bin=Path("/tmp/rizzdb-server"),
         )
         pg_cmd = bench.build_docker_run_cmd(
-            engine="pg16",
+            engine="pg19",
             cname="c_pg",
             port=15433,
-            image="postgres:16",
+            image="postgres:19",
             limits=limits,
         )
         for cmd in (rizz_cmd, pg_cmd):
@@ -253,34 +253,34 @@ class PgExtensionsBenchTest(unittest.TestCase):
         full_fps = {k: f"fp_{k}" for k in bench.REQUIRED_FINGERPRINT_KEYS}
         results = {
             "rizzdb": {"fingerprints": dict(full_fps)},
-            "pg16": {"fingerprints": dict(full_fps)},
+            "pg19": {"fingerprints": dict(full_fps)},
         }
-        ok = bench.verify_fingerprint_agreement(["rizzdb", "pg16"], results)
+        ok = bench.verify_fingerprint_agreement(["rizzdb", "pg19"], results)
         self.assertTrue(ok["all_agreed"])
 
         # Missing fingerprint on one participating system MUST fail agreement
         missing_results = {
             "rizzdb": {"fingerprints": dict(full_fps)},
-            "pg16": {
+            "pg19": {
                 "fingerprints": {k: v for k, v in full_fps.items() if k != "json_attr_filter"}
             },
         }
-        missing = bench.verify_fingerprint_agreement(["rizzdb", "pg16"], missing_results)
+        missing = bench.verify_fingerprint_agreement(["rizzdb", "pg19"], missing_results)
         self.assertFalse(missing["all_agreed"])
         self.assertFalse(missing["queries"]["json_attr_filter"]["agreed"])
-        self.assertEqual(missing["queries"]["json_attr_filter"]["missing"], ["pg16"])
+        self.assertEqual(missing["queries"]["json_attr_filter"]["missing"], ["pg19"])
 
         # Missing entire engine MUST fail agreement
-        dropped = bench.verify_fingerprint_agreement(["rizzdb", "pg16", "paradedb"], results)
+        dropped = bench.verify_fingerprint_agreement(["rizzdb", "pg19", "paradedb"], results)
         self.assertFalse(dropped["all_agreed"])
         self.assertEqual(dropped["queries"]["htap_revenue_by_cat"]["missing"], ["paradedb"])
 
         # Differing fingerprint MUST fail agreement
         diff_results = {
             "rizzdb": {"fingerprints": dict(full_fps)},
-            "pg16": {"fingerprints": {**full_fps, "htap_top_products": "different_hash"}},
+            "pg19": {"fingerprints": {**full_fps, "htap_top_products": "different_hash"}},
         }
-        diff = bench.verify_fingerprint_agreement(["rizzdb", "pg16"], diff_results)
+        diff = bench.verify_fingerprint_agreement(["rizzdb", "pg19"], diff_results)
         self.assertFalse(diff["all_agreed"])
         self.assertFalse(diff["queries"]["htap_top_products"]["agreed"])
         self.assertEqual(diff["queries"]["htap_top_products"]["distinct_count"], 2)

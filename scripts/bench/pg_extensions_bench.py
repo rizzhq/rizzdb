@@ -8,9 +8,9 @@ load + maintenance compaction and backup) across:
 
   1. rizzdb       — RizzDB (`rizzdb-server` over TCP pgwire inside a matched Docker container,
                     column-primary tables + ordered/bitmap/JSON-bitmap/FULLTEXT indexes)
-  2. pg16         — Vanilla PostgreSQL 16 (B-tree + tsvector GIN + pg_trgm + JSONB GIN)
+  2. pg19         — Vanilla PostgreSQL 19 (B-tree + tsvector GIN + pg_trgm + JSONB GIN)
   3. paradedb     — ParadeDB (PostgreSQL + `pg_search` Tantivy BM25/fuzzy/fast-field facets)
-  4. pg_duckdb    — PostgreSQL + `pg_duckdb` (`duckdb.force_execution = true` over PG heap)
+  4. pg_duckdb    — PostgreSQL 19 + `pg_duckdb` (`duckdb.force_execution = true` over PG heap, DuckDB v2)
   5. pg_mooncake  — PostgreSQL + `pg_mooncake` (live Iceberg/Parquet columnstore mirror + DuckDB)
 
 Runs one engine at a time inside identically constrained Docker containers over TCP loopback
@@ -112,9 +112,10 @@ ORDER_STATUSES = ["paid", "shipped", "delivered", "delivered", "cancelled"]
 
 DEFAULT_IMAGES = {
     "rizzdb": "ubuntu:24.04",
+    "pg19": "postgres:19",
     "pg16": "postgres:16",
     "paradedb": "paradedb/paradedb:latest",
-    "pg_duckdb": "pgduckdb/pgduckdb:16-main",
+    "pg_duckdb": "pgduckdb/pgduckdb:19-main",
     "pg_mooncake": "mooncakelabs/pg_mooncake:latest",
 }
 
@@ -706,7 +707,7 @@ def build_relevance_sql(engine: str, spec: RelevanceQuerySpec, k: int = 10) -> s
             f"WHERE name ||| '{escaped}' ORDER BY score DESC, id ASC LIMIT {k}"
         )
 
-    # Vanilla PG 16, pg_duckdb, pg_mooncake
+    # Vanilla PG 19, pg_duckdb, pg_mooncake
     escaped = q.replace("'", "''")
     if spec.category == "phrase":
         return (
@@ -1924,7 +1925,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--engines",
-        default="rizzdb,pg16,paradedb,pg_duckdb,pg_mooncake",
+        default="rizzdb,pg19,paradedb,pg_duckdb,pg_mooncake",
         help="Comma-separated engines to benchmark",
     )
     ap.add_argument(

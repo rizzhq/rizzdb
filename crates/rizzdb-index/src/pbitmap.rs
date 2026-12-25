@@ -63,17 +63,17 @@ impl PBitmap {
             let (hi, lo) = split(v);
             match cur_hi {
                 Some(h) if h == hi => {
-                    cur_rb.push(lo);
+                    let _ = cur_rb.try_push(lo);
                 }
                 Some(h) => {
                     out.len += cur_rb.len();
                     out.chunks.insert(h, Arc::new(std::mem::take(&mut cur_rb)));
                     cur_hi = Some(hi);
-                    cur_rb.push(lo);
+                    let _ = cur_rb.try_push(lo);
                 }
                 None => {
                     cur_hi = Some(hi);
-                    cur_rb.push(lo);
+                    let _ = cur_rb.try_push(lo);
                 }
             }
         }

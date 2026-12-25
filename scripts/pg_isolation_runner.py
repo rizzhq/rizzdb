@@ -8,7 +8,7 @@ Parses adapted PostgreSQL isolation specifications (`tests/pg_isolation/*.spec`)
   - `session <name>` with optional `setup { ... }`, `teardown { ... }`, and `step <id> { <sql> }`
   - `permutation <step1> <step2> ...`
   - Directives immediately preceding a `permutation`:
-      * `# @pg_compare`                       Compare step outcomes & verify queries vs live PG 16
+      * `# @pg_compare`                       Compare step outcomes & verify queries vs live PG 19
       * `# @expect <step>=<OK|ERR|ERR:CODE|...>`  Allowed step outcome(s), `|`-separated
       * `# @verify <sql> == <json_rows>`      Independent-connection committed-state assertion
       * `# @verify_nonempty <sql>`            Independent-connection non-empty check
