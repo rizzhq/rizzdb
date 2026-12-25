@@ -98,6 +98,7 @@ pub enum Polarity {
 
 /// One cached decoded data block of a bitmap segment: sorted `(Value, Candidates)` pairs.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct BitmapBlock {
     /// Strictly ascending values with non-empty bitmaps.
     pub entries: Vec<(Value, Candidates)>,
@@ -152,13 +153,7 @@ pub struct RangeUnionStats {
 
 /// Approximate heap bytes of a [`Value`] (for cache charge and active-delta byte accounting).
 pub(crate) fn value_heap_bytes(v: &Value) -> u64 {
-    let extra = match v {
-        Value::Text(s) => s.len() as u64,
-        Value::Bytes(b) => b.len() as u64,
-        Value::Json(j) => j.as_str().len() as u64,
-        _ => 0,
-    };
-    std::mem::size_of::<Value>() as u64 + extra
+    std::mem::size_of::<Value>() as u64 + v.heap_bytes() as u64
 }
 
 /// Directory entry for one data block in a segment's metadata.
@@ -199,6 +194,7 @@ pub struct LevelNodeEntry {
 
 /// In-memory metadata for one indexed position of a bitmap segment.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct PositionMeta {
     /// Column, type, and optional bands (cross-checked against catalog on open).
     pub header: PositionHeader,
@@ -219,6 +215,7 @@ pub struct PositionMeta {
 
 /// Fixed metadata of a bitmap segment header.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BitmapSegmentMeta {
     /// The index.
     pub index: IndexId,
@@ -244,6 +241,7 @@ pub struct BitmapSegmentMeta {
 
 /// Expected identity and schema passed to [`BitmapSegmentReader::open`].
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BitmapSegmentExpect {
     /// Owning index definition from catalog.
     pub def: IndexDef,
@@ -263,6 +261,7 @@ struct PendingLevelNode {
 }
 
 /// Writer for one immutable bitmap `.seg` file.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct BitmapSegmentWriter {
     file: Box<dyn VfsFile>,
     file_id: FileId,
@@ -1419,12 +1418,7 @@ fn union_block_range(
 // ---- codec helpers --------------------------------------------------------------------------
 
 fn estimate_encoded_entry_bytes(value: &Value, bm: &Candidates) -> usize {
-    let val_bytes = match value {
-        Value::Text(s) => 8 + s.len(),
-        Value::Bytes(b) => 8 + b.len(),
-        Value::Json(j) => 8 + j.as_str().len(),
-        _ => 16,
-    };
+    let val_bytes = 16 + value.heap_bytes();
     let bm_bytes: usize = bm.chunks().map(|(_, c)| 12 + c.serialized_size()).sum();
     val_bytes + 4 + bm_bytes
 }

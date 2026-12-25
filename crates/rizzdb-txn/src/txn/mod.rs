@@ -177,6 +177,7 @@ struct SavepointMark {
 /// [`Txn::rollback_to_fresh_snapshot`] (`ADR-0082`). Keeping every mutable field inside this
 /// sub-struct guarantees that a fresh-snapshot retry can never leave stale per-field state behind.
 #[derive(Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct TxnMutableState {
     /// Unified in-memory + disk-spilled write overlay (`ADR-0102`, `ADR-0081`).
     pub(crate) overlay: overlay::WriteOverlay,
@@ -2341,6 +2342,7 @@ impl Conformer {
 }
 
 #[derive(Clone)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct StagedSeqAccessor {
     staged_defs: std::collections::BTreeMap<String, rizzdb_core::SequenceDef>,
     staged_drops: std::collections::BTreeSet<String>,
@@ -2352,6 +2354,7 @@ struct StagedSeqAccessor {
 /// `'static + Send + Sync` handle for evaluating `nextval` / `setval` from query execution or
 /// `DEFAULT` evaluation against a transaction's effective catalog.
 #[derive(Clone)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct SequenceAccessor {
     engine: std::sync::Weak<EngineInner>,
     visible_sequences: std::collections::BTreeSet<String>,

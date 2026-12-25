@@ -133,6 +133,7 @@ pub(crate) fn create_partition_files(
 const TOPN_HEAP_MAX_ROWS: usize = 65_536;
 
 /// Heap element keeping input `seq` for deterministic tie-breaking identical to `Vec::sort_by`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct TopNEntry {
     row: Vec<Value>,
     seq: u64,
@@ -207,6 +208,7 @@ fn cmp_batch_row_to_vec(
 /// Accumulates rows in memory up to the statement budget (or a bounded `O(bound)` Top-N heap when
 /// `bound` is finite and fits in RAM), flushing sorted runs to [`SpillFile`]s when `try_grow`
 /// refuses, then produces a stable [`SortedRowIter`] via multi-pass K-way merge.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct RunSorter<'a> {
     sort: Vec<(usize, Order)>,
     bound: Option<usize>,
@@ -653,6 +655,7 @@ impl Iterator for SortedRowIter<'_> {
 }
 
 /// Stable K-way min-heap merge over finalized sorted [`SpillFile`]s.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct KWayMerge<'a> {
     readers: Vec<OwnedSpillReader>,
     heap: BinaryHeap<MergeEntry>,
@@ -661,6 +664,7 @@ pub(crate) struct KWayMerge<'a> {
     emitted: u64,
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct MergeEntry {
     row: Vec<Value>,
     run_idx: usize,
@@ -770,6 +774,7 @@ enum DistinctPart<'a> {
 /// emission) followed by candidate rows (`already_emitted = false`). Partitions are processed
 /// lazily one at a time, recursively re-partitioned on overflow, and fall back to external
 /// sort-distinct at [`MAX_PARTITION_DEPTH`].
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct SpilledDistinctIter<'a> {
     visible: usize,
     types: Vec<DataType>,

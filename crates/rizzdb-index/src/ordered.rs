@@ -13,6 +13,7 @@ pub use rizzdb_core::IndexDelta;
 
 /// An ordered index of a written table, as the write path encodes it.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct OrderedIx {
     /// The index.
     pub id: IndexId,
@@ -126,6 +127,7 @@ impl OldEntry {
 
 /// What a write's index check found, applied to the bookkeeping once the write is buffered.
 #[derive(Debug, Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct IndexWrite {
     /// The committed version's entries (first touch of a committed row only).
     pub old: Option<Vec<OldEntry>>,
@@ -151,6 +153,7 @@ pub struct Taken {
 
 /// Reversible per-row ordered-index mutation for transaction savepoint rollback.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct IndexUndo {
     table: TableId,
     id: RowId,
@@ -164,6 +167,7 @@ struct IndexUndo {
 /// A transaction's ordered-index bookkeeping (empty for transactions that write no table with
 /// ordered indexes).
 #[derive(Clone, Debug, Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct TxnIndexes {
     old: BTreeMap<(TableId, RowId), Vec<OldEntry>>,
     own: HashMap<(TableId, IndexId, Key), RowId>,
@@ -611,6 +615,7 @@ impl TxnIndexes {
 
 /// A commit's unique-index tuples.
 #[derive(Debug, Default)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct WriteIndexes {
     /// The tuples the commit takes.
     pub taken: Vec<Taken>,

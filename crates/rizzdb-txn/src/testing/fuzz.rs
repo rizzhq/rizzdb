@@ -1974,8 +1974,7 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
 pub fn fuzz_blob_bytes(data: &[u8]) {
     use rizzdb_core::{BlobKind, BlobRef};
     use rizzdb_log::blob::{
-        BLOB_FOOTER_LEN, BlobFooter, read_blob, validate_blob_file_unreferenced,
-        verify_blob_file_full,
+        BLOB_FOOTER_LEN, BlobFooter, validate_blob_file_unreferenced, verify_blob_file_full,
     };
 
     let data = &data[..data.len().min(MAX_FUZZ_DECODER_BYTES)];
@@ -2012,7 +2011,12 @@ pub fn fuzz_blob_bytes(data: &[u8]) {
                 len: bytes.len().min(u32::MAX as usize) as u32,
                 crc: 0,
             };
-            let _ = read_blob(&vfs, kind, bref);
+            let _ = rizzdb_log::blob::read_blob_metered(
+                &vfs,
+                kind,
+                bref,
+                &rizzdb_core::MemoryManager::unlimited(),
+            );
         }
     };
 

@@ -30,6 +30,7 @@ use rizzdb_core::BlobReader;
 use super::{BuildContext, SegmentFamily, alloc_segment_file_id, remove_seg_file};
 
 /// In-flight recovered state for one segmented derived index during WAL replay.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct RecoveredSeg<F: SegmentFamily> {
     pub(crate) def: IndexDef,
     pub(crate) spec: F::Spec,
@@ -44,6 +45,7 @@ pub(crate) struct RecoveredSeg<F: SegmentFamily> {
 }
 
 /// Finalized recovered segmented index handed from `recovery::open` to `EngineInner::from_parts`.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct RecoveredSegLive<F: SegmentFamily> {
     pub(crate) def: IndexDef,
     pub(crate) spec: F::Spec,
@@ -60,6 +62,7 @@ pub(crate) struct RecoveredSegLive<F: SegmentFamily> {
 }
 
 /// Mutable Step 5b output accumulator shared across all 3 families in `recovery::open`.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct Step5bAcc {
     pub(crate) extra_ops: Vec<EditOp>,
     pub(crate) staged_seg_files: Vec<FileId>,
@@ -70,6 +73,7 @@ pub(crate) struct Step5bAcc {
 }
 
 /// Generic per-family map of recovered segmented indexes used by `recovery::open`.
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct RecoveredSegMap<F: SegmentFamily> {
     pub(crate) active: BTreeMap<IndexId, RecoveredSeg<F>>,
     pub(crate) uncreated: BTreeMap<IndexId, IndexSegmentsEntry>,

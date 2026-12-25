@@ -241,6 +241,7 @@ pub(super) fn block_slice<'a>(
 // FloatXor (128-value blocked Gorilla/Chimp XOR bitstream)
 
 /// MSB-first bit writer for [`encode_float_xor`].
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
     cur: u8,

@@ -69,6 +69,7 @@ pub trait RowChunks {
 
 /// One chunk of [`RowChunks::next_rows`].
 #[derive(Debug)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RowChunk {
     /// The chunk's rows, ascending by row id, with the timestamp of each visible version.
     pub rows: Vec<(RowId, Timestamp, Row)>,

@@ -43,6 +43,7 @@ struct MemSource {
 }
 
 /// The block a run source is in.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct RunBlock {
     keys: BlockKeys,
     /// Put index of each entry (`u32::MAX` for a tombstone).
@@ -72,6 +73,7 @@ enum Candidate {
 /// Per-entry merging scan: every sequence merged per entry (the oracle, `#[doc(hidden)]` in
 /// spirit: tests and the `merge_all` switch only). Its rows equal [`super::LsmColumnScan`]'s
 /// (README invariant 1).
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct MergeAllScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,

@@ -57,6 +57,7 @@ struct IndexSpillFile {
     len: u64,
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct IndexSpillCursor {
     file: String,
     rf: Box<dyn rizzdb_log::VfsReadFile>,
@@ -220,6 +221,7 @@ fn write_index_spill_file(
 }
 
 /// Bounded-memory external sorter for one `Tree::Index(id)` during chunked L0 build (`ADR-0081`).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct ChunkedIndexSorter {
     vfs: std::sync::Arc<dyn Vfs>,
     table_id: rizzdb_core::TableId,
@@ -432,6 +434,7 @@ impl ChunkedIndexSorter {
 /// Mutations must be pushed in strictly ascending `RowId` order. On [`Self::finish`], any
 /// pre-commit memtable (`< commit_ts`) is frozen and flushed first, and the newly built
 /// single-timestamp L0 runs (`min_ts == max_ts == commit_ts`) are installed atomically.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct ChunkedL0Builder {
     lsm: std::sync::Arc<LsmAuthority>,
     commit_ts: Timestamp,

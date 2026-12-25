@@ -18,6 +18,7 @@ use super::LsmAuthority;
 
 /// The retained-bytes prefix log (ADR-0017 amendment 3).
 #[derive(Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct RetainedLog {
     /// `(commit_ts, cumulative superseded bytes)`, ascending, except the **gap**
     /// `[write, cursor)`: slots the current coarsening sweep emptied, which every reader skips

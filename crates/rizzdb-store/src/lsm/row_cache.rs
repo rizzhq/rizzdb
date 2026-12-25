@@ -107,6 +107,7 @@ struct Node {
     next: usize,
 }
 
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Shard {
     map: HashMap<Box<[u8]>, usize, BytesHashBuilder>,
     nodes: Vec<Option<Node>>,

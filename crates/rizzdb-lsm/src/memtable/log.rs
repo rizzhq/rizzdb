@@ -390,6 +390,7 @@ pub struct SealStats {
 
 /// The single writer of one generation of the delta log (lives in the commit section once
 /// attached; private during a build).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct DeltaWriter {
     generation: u64,
     schema: Arc<MemSchema>,

@@ -2616,6 +2616,7 @@ pub const MAX_SPAN: usize = 65_536;
 ///   the slot's `i128` spill and restarts the lane at the value (a predictable branch, no
 ///   pre-pass over the batch).
 #[derive(Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Kernel {
     /// Whether the kernel groups by one key (else one slot).
     grouped: bool,
@@ -2647,6 +2648,7 @@ pub enum Step {
 }
 
 /// One slot's totals ([`Kernel::totals`]): its key, rows, and per summed aggregate the sum.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct SlotTotals {
     pub key: i64,
     pub rows: u64,

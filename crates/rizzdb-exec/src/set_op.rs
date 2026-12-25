@@ -227,6 +227,7 @@ impl Iterator for UnionDistinctIter<'_> {
 
 /// $O(1)$-RAM sorted merge iterator for `INTERSECT [ALL]` and `EXCEPT [ALL]`, backed by two
 /// external [`RunSorter`] streams.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SortedSetOpIter<'a> {
     left: SortedRowIter<'a>,
     right: SortedRowIter<'a>,

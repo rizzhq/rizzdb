@@ -53,6 +53,7 @@ const MOVED_ROWS: usize = 128;
 /// [`Txn::rows`]). Each batch has at most `EngineConfig::stream_batch_rows` rows and at least
 /// one unless it is the last; a stream yields at least one batch. After an error the stream
 /// ends.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct BatchStream<'t> {
     txn: &'t Txn<'t>,
     table: TableId,

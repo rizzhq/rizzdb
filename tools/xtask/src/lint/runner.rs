@@ -9,11 +9,12 @@ use std::rc::Rc;
 use super::deps_rules::is_workspace_crate;
 use super::query_rules::THREAD_LOCAL_CRATES;
 use super::{
-    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links, canonical_semantics,
-    crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word, hidden_calls,
-    index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names, model_uses,
-    raw_parts_uses, scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates,
-    thread_locals, tree_features, unsafe_words, user_doc_leaks, whole_reads,
+    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links, byte_estimator_wildcards,
+    canonical_semantics, crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word,
+    hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
+    memory_method_bans, model_uses, raw_parts_uses, scope_rules, slot_reads, std_locks,
+    test_feature_cfgs, testing_gates, thread_locals, tree_features, unsafe_words,
+    untracked_struct_collections, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1003,6 +1004,131 @@ impl Lint<'_> {
         println!(
             "check-disallowed: bin exe lookups ok ({} files; fixture: {fixture} flagged)",
             paths.len()
+        );
+        Ok(())
+    }
+
+    /// `ADR-0113`: enforces workspace memory-accounting invariants statically across production
+    /// code:
+    /// 1. Bans `MemoryManager::unlimited`, `QueryMemoryPool::new`, and unmarked `*_mandatory`
+    ///    allocations.
+    /// 2. Forbids `_ =>` wildcards inside integer-returning `*_bytes` / `approx_bytes` estimators
+    ///    in `rizzdb-core` and `rizzdb-index`.
+    /// 3. Requires `Tracked*`/`Accounting*` or `// mem-bounded: <reason>` on production `struct`
+    ///    collection fields across `rizzdb-{exec,lsm,txn,store,index,server}` (excluding a small
+    ///    allowlist of non-data-path files).
+    pub(super) fn memory_accounting(&self) -> Res<()> {
+        // 1. Method bans across all production crates (excluding rizzdb-bench and the defining
+        //    impls of `MemoryManager` and `QueryMemoryPool::new`).
+        let methods_fixture = self.fixture(
+            "memory-methods",
+            &["memory/methods.rs"],
+            &memory_method_bans,
+        )?;
+        let bench = self.root.join("crates/rizzdb-bench");
+        let demo = self.root.join("crates/rizzdb-demo-shop");
+        let defining = [
+            self.root.join("crates/rizzdb-core/src/memory/mod.rs"),
+            self.root.join("crates/rizzdb-query/src/budget.rs"),
+        ];
+        let method_paths = self.non_empty(
+            "memory-methods",
+            files(&crate_srcs(self.root)?, &|p| {
+                is_production_name(p)
+                    && !p.starts_with(&bench)
+                    && !p.starts_with(&demo)
+                    && !defining.iter().any(|d| d == p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+        self.scan(
+            &method_paths,
+            "MemoryManager::unlimited, QueryMemoryPool::new, or unmarked *_mandatory call in production code (ADR-0113)",
+            &memory_method_bans,
+        )?;
+
+        // 2. Exhaustive byte estimators in `rizzdb-core` and `rizzdb-index`.
+        let wild_fixture = self.fixture(
+            "byte-estimator-wildcards",
+            &["memory/wildcards.rs"],
+            &byte_estimator_wildcards,
+        )?;
+        let estimator_dirs = [
+            self.root.join("crates/rizzdb-core/src"),
+            self.root.join("crates/rizzdb-index/src"),
+        ];
+        let estimator_paths = self.non_empty(
+            "byte-estimator-wildcards",
+            files(&estimator_dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+        self.scan(
+            &estimator_paths,
+            "wildcard `_ =>` inside integer-returning `*_bytes` / `approx_bytes` estimator (ADR-0113)",
+            &byte_estimator_wildcards,
+        )?;
+
+        // 3. Data-path struct collection fields across core runtime crates.
+        let struct_fixture = self.fixture(
+            "struct-collections",
+            &["memory/structs.rs"],
+            &untracked_struct_collections,
+        )?;
+        let struct_crates = [
+            "rizzdb-exec",
+            "rizzdb-lsm",
+            "rizzdb-txn",
+            "rizzdb-store",
+            "rizzdb-index",
+            "rizzdb-server",
+        ];
+        // Small explicit allowlist of non-data-path files (EXPLAIN formatting, reference test
+        // store, offline verification helpers, DST simulation executors, diagnostic event maps).
+        let struct_allowlist = [
+            "crates/rizzdb-exec/src/explain.rs",
+            "crates/rizzdb-store/src/reference.rs",
+            "crates/rizzdb-txn/src/verify/mod.rs",
+            "crates/rizzdb-txn/src/verify/cross.rs",
+            "crates/rizzdb-txn/src/verify/raw.rs",
+            "crates/rizzdb-txn/src/executor/sim.rs",
+            "crates/rizzdb-txn/src/executor/seeded.rs",
+            "crates/rizzdb-txn/src/checkpoint_capture.rs",
+            "crates/rizzdb-txn/src/events.rs",
+        ];
+        let mut struct_dirs = Vec::new();
+        for name in struct_crates {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the memory-accounting check's directory crates/{name}/src does not exist"
+                ));
+            }
+            struct_dirs.push(dir);
+        }
+        let struct_paths = self.non_empty(
+            "struct-collections",
+            files(&struct_dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+                    && !struct_allowlist.iter().any(|rel| p.ends_with(rel))
+            })?,
+        )?;
+        self.scan(
+            &struct_paths,
+            "untracked std collection field in production struct (use Tracked*/Accounting* or add `// mem-bounded: <reason>`; ADR-0113)",
+            &untracked_struct_collections,
+        )?;
+
+        println!(
+            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs: {} files [fixture: {struct_fixture}])",
+            method_paths.len(),
+            estimator_paths.len(),
+            struct_paths.len(),
         );
         Ok(())
     }

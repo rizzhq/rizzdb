@@ -22,6 +22,7 @@ use super::{
 };
 
 /// Snapshot of one segmented index captured inside `capture_checkpoint` (`O(1)`).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct CapturedSegmentIndex<F: SegmentFamily> {
     pub(crate) live: Arc<LiveSegmentIndex<F>>,
     pub(crate) frozen_up_to: Vec<Arc<F::Delta>>,
@@ -38,6 +39,7 @@ pub(crate) type FlushedFrozen<F> = (
 
 /// Result of writing checkpoint `.seg` files for one captured segmented index (before manifest
 /// install).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct StagedSegmentCheckpoint<F: SegmentFamily> {
     pub(crate) live: Arc<LiveSegmentIndex<F>>,
     pub(crate) flushed_frozen: Vec<FlushedFrozen<F>>,

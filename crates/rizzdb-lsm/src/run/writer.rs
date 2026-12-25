@@ -110,6 +110,7 @@ impl Default for RunOptions {
 /// by block, and synced by `finish`; the caller syncs the directory before a manifest
 /// references it (13a: until then it is an orphan). A failed append poisons the writer, so a
 /// file whose bytes are unknown is never finished.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RunWriter {
     file: Box<dyn VfsFile>,
     name: String,

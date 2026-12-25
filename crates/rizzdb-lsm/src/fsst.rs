@@ -373,6 +373,7 @@ impl HashSlot {
 
 /// Working lookup table used both during iterative training and final compression.
 #[derive(Clone)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct WorkingTable {
     symbols: Vec<Sym>,
     n_syms: usize,

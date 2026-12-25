@@ -67,6 +67,7 @@ impl Default for RunMergePolicy {
 
 /// A run merged outside every lock, to install with [`crate::memtable::DeltaWriter::install_merged_run`].
 #[derive(Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct MergedRun {
     pub(super) generation: u64,
     pub(super) inputs: Vec<Arc<SortedRun>>,

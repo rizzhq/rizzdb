@@ -149,6 +149,7 @@ struct Node {
 
 /// Per-shard O(1) LRU cache: hash map to slot index + intrusive index-based doubly-linked list
 /// (`head` = LRU, `tail` = MRU), inspired by SQLite `pcache1.c` and RocksDB `lru_cache.cc`.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Shard {
     map: HashMap<Key, usize, KeyHashBuilder>,
     nodes: Vec<Option<Node>>,

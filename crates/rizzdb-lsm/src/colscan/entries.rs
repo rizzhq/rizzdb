@@ -15,6 +15,7 @@ pub(super) enum EntriesCurrent {
 }
 
 /// An entries-format source: its runs in order, one block at a time.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct EntriesSource {
     pub(super) runs: Vec<Handle>,
     pub(super) run: usize,

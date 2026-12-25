@@ -55,6 +55,7 @@ use crate::storage::Storage;
 /// A statement prepared for execution: its plan, reusable with any parameter values of its
 /// parameter types.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Prepared {
     params: Vec<DataType>,
     columns: Vec<(String, DataType)>,
@@ -128,6 +129,7 @@ pub use storage::Writer;
 
 /// A write (`INSERT`, `UPDATE`, `DELETE`) prepared for execution.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct PreparedWrite {
     params: Vec<DataType>,
     plan: dml::Write,
@@ -270,6 +272,7 @@ fn scan_cells(n: usize) -> Box<[std::cell::OnceCell<storage::ScanFilters>]> {
 /// Parameter values of a statement's parameter types ([`Prepared::bind_params`]), with the
 /// table scans' filters each execution makes from them.
 #[derive(Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct Params {
     values: Vec<Value>,
     scans: Box<[std::cell::OnceCell<storage::ScanFilters>]>,

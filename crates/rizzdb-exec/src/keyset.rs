@@ -11,6 +11,7 @@ use crate::access::{column_cmp, conjuncts};
 /// key columns from the one after the fixed prefix on, `inclusive` of it. `exact`: the rows
 /// in the range are those the conjunct holds for (else the range only contains them).
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Keyset<'f> {
     pub above: bool,
     pub inclusive: bool,

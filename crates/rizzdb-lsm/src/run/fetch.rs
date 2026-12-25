@@ -44,6 +44,7 @@ const PARALLEL_BLOCK_WINDOW: usize = 32;
 pub(crate) const PARALLEL_PREFETCH_GROUPS: usize = 16;
 
 /// One coalesced file read span covering one or more non-empty chunk ranges.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CoalescedSpan<T> {
     start: u64,
     end: u64,
@@ -2720,6 +2721,7 @@ pub(super) fn count_row_materialized() {
 
 /// One group touched by a point read or a fetch: the chunks it has needed so far, read once
 /// each and held while the group serves its keys, and the search position.
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct Touched<'a> {
     run: &'a RunHandle,
     index: &'a Index,

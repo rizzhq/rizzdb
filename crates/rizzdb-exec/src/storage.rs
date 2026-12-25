@@ -370,6 +370,7 @@ pub trait Storage {
 /// The conjuncts a table scan applies: value ranges of columns, and `LIKE` tests of text
 /// columns.
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct ScanFilters {
     /// One range per column.
     pub ranges: Vec<ValueRange>,
@@ -863,6 +864,7 @@ pub(crate) fn rows_by_ids_with_json<'a>(
 
 /// An ordered-index range read in index order, with the transaction's own writes merged: one
 /// bounded chunk per pull, the next resuming after the last encoded entry key read (ADR-0067).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct OrderedOrder<'a> {
     txn: &'a Txn<'a>,
     index: IndexId,

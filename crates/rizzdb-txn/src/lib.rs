@@ -185,6 +185,7 @@ pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 use crate::catalog::CatalogSnapshot;
 use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (no row mirror).
     pub durable: Durable,
@@ -276,6 +277,7 @@ impl Drop for PoisonOnUnwind<'_> {
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
 /// (released in that order); then the roots and writers retired during the section are
 /// dropped, outside the commit mutex (`SyncReps::retired`).
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
     timed: Option<
@@ -716,6 +718,7 @@ struct CommitPipeline {
 }
 
 /// [`EngineInner`]'s representations.
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct Representations {
     /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
     /// `maintain()` never maintain the same representation at once; the only structural
@@ -763,6 +766,7 @@ struct Checkpoints {
 }
 
 /// [`EngineInner`]'s executor and background tasks.
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct Tasks {
     /// The executor running the background tasks (from `EngineConfig::maintenance`; `None`
     /// under `Maintenance::Manual`).
@@ -810,6 +814,7 @@ enum IndexBuildEntry {
 /// [`EngineInner`]'s ordered-index builds (`crate::build`): a single leaf-locked state map
 /// tracking active jobs and terminal build failures atomically.
 #[derive(Default)]
+// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct IndexBuilds {
     // lock: leaf (ordered-index build state map)
     entries: std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, IndexBuildEntry>>,

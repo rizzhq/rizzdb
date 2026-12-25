@@ -17,6 +17,7 @@ use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk};
 
 /// One hold's worth of row chains ([`ChunkSource::row_chunk`]).
 #[derive(Debug, Default)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(crate) struct RowsChunk {
     /// The visible rows among the chains walked, with their versions' commit timestamps.
     pub rows: Vec<(RowId, Timestamp, Row)>,
@@ -28,6 +29,7 @@ pub(crate) struct RowsChunk {
 
 /// One hold's worth of keys ([`ChunkSource::key_chunk`]).
 #[derive(Debug, Default)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(crate) struct KeysChunk {
     /// The visible rows of the keys walked, in key order.
     pub rows: Vec<(RowId, Timestamp, Row)>,
@@ -519,6 +521,7 @@ pub(crate) fn index_range<'a, S: ChunkSource + ?Sized>(
     }))
 }
 
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct KeyCursor<'a, S: ?Sized> {
     src: &'a S,
     ts: Timestamp,

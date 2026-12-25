@@ -96,6 +96,7 @@ type Handle = std::sync::Arc<RunHandle>;
 /// `rizzdb-txn`'s `LsmStorage` facade and `TableProbe::lsm`; workspace dependency lints keep
 /// `rizzdb-store` private to `rizzdb-txn`.
 #[doc(hidden)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct LsmAuthority {
     /// The definition at creation or open: its id, name and primary key never change; the
     /// current slots are in `schema`.

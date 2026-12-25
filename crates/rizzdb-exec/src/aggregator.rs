@@ -28,6 +28,7 @@ pub type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 /// A dictionary's codes as key texts: per code seen in a valid row, its part of a key's hash
 /// and its one string ([`Aggregator::strings`]).
 #[derive(Clone)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct CodeTexts {
     dict: DictEntries,
     hashes: Vec<u64>,
@@ -39,12 +40,14 @@ const DENSE_GROUP_MAX: usize = 65_536;
 
 /// Dense direct-indexed group cache for one `I64` key column (when `Kernel` does not apply,
 /// such as grouped `MIN`/`MAX` or `Float64` `SUM`/`AVG`).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DenseIntGroups {
     base: i64,
     groups: Vec<u32>,
 }
 
 /// Dense 2D direct-indexed group cache for a `(I64, Dict)` or `(Dict, I64)` key pair.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DensePairGroups {
     base: i64,
     int_span: usize,
@@ -53,6 +56,7 @@ struct DensePairGroups {
 }
 
 /// Dense 2D direct-indexed group cache for an `(I64, I64)` key pair.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DenseIntPairGroups {
     base0: i64,
     span0: usize,
@@ -81,6 +85,7 @@ enum DenseGroups {
 /// running `MIN`/`MAX`. Folding the batches of a scan in order equals aggregating their
 /// concatenation in one batch: sums add in row order, and the running extremes keep the first
 /// minimum and the last maximum, as `Iterator::min`/`max` do.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Aggregator<'q> {
     q: &'q BoundQuery,
     mem: &'q crate::meter::Meter<'q>,

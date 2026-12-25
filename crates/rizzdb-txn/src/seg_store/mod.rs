@@ -253,6 +253,7 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
 /// Prepared signed changes for one transaction across all live indexes of family `F`, computed
 /// outside `CommitSection`.
 #[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct PreparedSegCommit<F: SegmentFamily> {
     pub(crate) prepared_indexes: BTreeSet<IndexId>,
     pub(crate) by_index: Vec<(IndexId, Vec<F::RowChange>, F::ChangeMeta)>,
@@ -315,6 +316,7 @@ impl<F: SegmentFamily> BuildState<F> {
 }
 
 /// Mutable state of one live segmented index under its leaf mutex (never held across VFS I/O).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct SegmentIndexState<F: SegmentFamily> {
     pub(crate) base: Option<Arc<F::Reader>>,
     pub(crate) deltas: Vec<Arc<F::Reader>>,
@@ -508,6 +510,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
     }
 }
 
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct SegmentRegistry<F: SegmentFamily> {
     by_id: BTreeMap<IndexId, Arc<LiveSegmentIndex<F>>>,
     by_table: BTreeMap<TableId, Vec<IndexId>>,
@@ -524,6 +527,7 @@ impl<F: SegmentFamily> Default for SegmentRegistry<F> {
 
 /// Engine-wide registry and lifecycle coordinator for one segmented derived-index family
 /// (`ADR-0107`).
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct SegmentedIndexStore<F: SegmentFamily> {
     registry: RwLock<SegmentRegistry<F>>,
     cache: Arc<dyn SegmentCache>,

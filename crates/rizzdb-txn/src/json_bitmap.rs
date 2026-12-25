@@ -64,6 +64,7 @@ pub enum JsonBitmapPred<'a> {
 
 /// Result of [`crate::Txn::json_bitmap_facet_counts`] (`ADR-0049`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct JsonFacetResult {
     /// Rows matching all base, range, and selection conditions.
     pub matched: usize,

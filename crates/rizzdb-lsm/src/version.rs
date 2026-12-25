@@ -27,6 +27,7 @@ pub const LEVELS: usize = MAX_LSM_LEVELS;
 
 /// The open runs of one tree, level by level.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Levels {
     tree: Tree,
     table: TableId,
@@ -868,6 +869,7 @@ pub const PRIMARY_TREES: usize = Tree::PRIMARY.len();
 /// (including the primary key index for keyed tables, ADR-0090), each tree at most once; flush,
 /// compaction and install iterate it.
 #[derive(Clone, Debug)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Version {
     trees: Vec<Levels>,
 }
@@ -1013,6 +1015,7 @@ impl Version {
 /// edit, which the assumption excludes) makes it stale, since the drop rule's base-level
 /// sources were fixed at pick time.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct LevelEdit {
     /// Runs removed, with their levels.
     pub removed: Vec<(usize, FileId)>,

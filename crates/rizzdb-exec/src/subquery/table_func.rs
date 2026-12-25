@@ -14,6 +14,7 @@ const SERIES_MAX_ROWS: usize = 1_000_000;
 const TABLE_FUNC_BATCH: usize = 1024;
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct TableFunc {
     pub(crate) name: String,
     pub(crate) args: Vec<TypedExpr>,

@@ -17,6 +17,7 @@ use super::split::correlated_type;
 /// that may contain zero or more scalar, `EXISTS`, `IN`, or `ARRAY` subqueries (uncorrelated or
 /// correlated against `0..input_len`).
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct RowExprPlan {
     expr: TypedExpr,
     subs: Vec<Correlated>,
@@ -108,6 +109,7 @@ impl RowExprPlan {
 
 /// Evaluates a slice of [`RowExprPlan`]s with per-subquery memoization across rows of a DML
 /// statement (`UPDATE`, `INSERT VALUES`, `RETURNING`).
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct RowExprMemos(Vec<Vec<HashMap<Vec<Value>, Memo>>>);
 
 impl RowExprMemos {

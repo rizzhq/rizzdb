@@ -17,6 +17,7 @@ pub type CatalogFuncs = dyn Fn(&str, &[Value]) -> Option<Result<Value>>;
 /// What an evaluation reads besides the row: parameter values (`$1` is `params[0]`), the
 /// statement's resources and, for the old engine, its catalog functions.
 #[derive(Clone, Copy)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub struct Env<'a> {
     /// Parameter values.
     pub params: &'a [Value],

@@ -22,12 +22,14 @@ use super::{Kind, Statement, Sub, plan};
 /// Subqueries that read outer columns, run once per distinct outer value (unless volatile):
 /// their outer columns are parameters after the statement's own.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Apply {
     pub(crate) input: Box<Statement>,
     pub(crate) subs: Vec<Correlated>,
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Correlated {
     pub(crate) sub: Sub,
     pub(crate) outer: Vec<usize>,
@@ -441,6 +443,7 @@ impl Correlated {
 /// A `LEFT JOIN` whose `ON` clause contains one or more correlated subqueries reading left, right,
 /// or both sides of the join.
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct CorrelatedLeftJoin {
     left: Box<Statement>,
     right: Box<Statement>,

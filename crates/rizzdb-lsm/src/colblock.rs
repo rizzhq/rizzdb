@@ -817,6 +817,7 @@ pub fn zoned(t: DataType) -> bool {
 
 /// The sequence, ts and kind sections of a block or row group (rules G3–G5).
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct BlockKeys {
     /// Entry sequences.
     pub sequences: Vec<u64>,

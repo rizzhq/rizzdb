@@ -214,6 +214,7 @@ pub(super) fn decode_value(
 /// The properties block: statistics of the run, checked against the manifest's [`RunRef`] at
 /// open.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RunProps {
     /// Entries.
     pub entries: u64,

@@ -1295,6 +1295,7 @@ fn read_v3_key(
 /// and reusing its internal buffers for Format-3 compressed blocks, while running the exact same
 /// CRC-32C, ordering, key-length and row-framing checks as [`Block::decode_owned`].
 #[derive(Default)]
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RowBlockScratch {
     pub(crate) seqs: Vec<u64>,
     pub(crate) ts: Vec<u64>,

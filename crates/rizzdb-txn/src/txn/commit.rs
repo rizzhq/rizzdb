@@ -44,6 +44,7 @@ impl CrossCheck {
 }
 
 /// What the commit pipeline's `prepare` phase computes outside the commit section.
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Prepared {
     /// Each write's encoded key, in write-set order (`None` for a table without a primary key).
     keys: Vec<Option<Key>>,

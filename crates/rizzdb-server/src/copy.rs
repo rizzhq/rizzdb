@@ -670,6 +670,7 @@ impl<'a> CopySqlParser<'a> {
 }
 
 /// Resolved target table and column mapping validated before emitting `CopyInResponse`.
+// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct ResolvedCopyTarget {
     table_id: TableId,
     catalog_version: rizzdb_core::CatalogVersion,
@@ -1588,6 +1589,7 @@ fn estimate_row_bytes(row: &Row) -> usize {
     std::mem::size_of::<Row>() + row.values().iter().map(estimate_value_bytes).sum::<usize>()
 }
 
+// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CopyRecordParser {
     format: CopyFormat,
     delimiter: u8,
