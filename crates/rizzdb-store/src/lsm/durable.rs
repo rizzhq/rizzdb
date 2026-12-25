@@ -876,6 +876,10 @@ impl LsmAuthority {
         spill_files: &mut Vec<FileId>,
         blob_files: &mut Vec<FileId>,
     ) -> Result<BulkLoadRuns> {
+        let _consumer = self
+            .env
+            .memory
+            .register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
         let schema = self.schema();
         let [_, deep] = self.group_bounds();
         let rows_opts = rizzdb_lsm::RunOptions {
@@ -896,17 +900,51 @@ impl LsmAuthority {
         };
         let target = self.config.compaction().run_target_bytes.max(1);
         let slot_count = schema.slot_count();
-        let key_buf_cap = max_key_buf_bytes
-            .unwrap_or_else(|| {
-                self.env
-                    .memory
-                    .scaled_buffer_cap(16 * 1024 * 1024, 16, 256 * 1024)
-            })
-            .max(256 * 1024);
-        let _bulk_mem_guard = self.env.memory.reserve_tracked(
-            rizzdb_core::MemoryClass::MaintenanceRecovery,
-            key_buf_cap as u64,
-        );
+        let configured_cap = max_key_buf_bytes.unwrap_or(16 * 1024 * 1024);
+        let fair = _consumer.fair_budget(256 << 10);
+        let mut key_buf_cap = if fair == u64::MAX {
+            configured_cap.max(256 * 1024)
+        } else {
+            configured_cap
+                .min(usize::try_from(fair).unwrap_or(usize::MAX))
+                .max(4096)
+        };
+        let _bulk_mem_guard = if def.primary_key_index.is_none() {
+            rizzdb_core::MemoryGuard::empty(
+                self.env.memory.clone(),
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            )
+        } else {
+            match self.env.memory.try_reserve(
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+                key_buf_cap as u64,
+            ) {
+                Some(g) => g,
+                None => {
+                    let rem = usize::try_from(
+                        self.env
+                            .memory
+                            .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery),
+                    )
+                    .unwrap_or(usize::MAX);
+                    let shrunk = rem.min(key_buf_cap);
+                    if shrunk >= 4096
+                        && let Some(g) = self.env.memory.try_reserve(
+                            rizzdb_core::MemoryClass::MaintenanceRecovery,
+                            shrunk as u64,
+                        )
+                    {
+                        key_buf_cap = shrunk;
+                        g
+                    } else {
+                        return Err(self.env.memory.budget_exceeded_error(
+                            rizzdb_core::MemoryClass::MaintenanceRecovery,
+                            key_buf_cap as u64,
+                        ));
+                    }
+                }
+            }
+        };
 
         let mut row_runs = Vec::new();
         let mut row_writer: Option<rizzdb_lsm::RunWriter> = None;

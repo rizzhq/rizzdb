@@ -997,7 +997,8 @@ pub(crate) fn open(
     let replay_work_bytes = segment_size
         .saturating_mul(2)
         .saturating_add(config.lsm.write_buffer_bytes());
-    let replay_guard = env.memory.reserve_tracked(
+    // mem-mandatory: startup WAL replay working state cannot fail on budget exhaustion
+    let replay_guard = env.memory.reserve_mandatory(
         rizzdb_core::MemoryClass::MaintenanceRecovery,
         replay_work_bytes,
     );

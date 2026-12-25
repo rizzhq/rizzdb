@@ -20,9 +20,9 @@
 //! and `loom`/`shuttle` schedules) can update counters in O(1) without introducing lock ranks.
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(loom))]
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub mod alloc;
@@ -365,6 +365,7 @@ pub struct MemoryManager {
     total_used: AtomicI64,
     peak: [AtomicU64; MemoryClass::COUNT],
     peak_total: AtomicU64,
+    active_consumers: [AtomicUsize; MemoryClass::COUNT],
     reclaims: AtomicU64,
     reclaim_hook: OnceLock<ReclaimHook>,
     reclaiming: AtomicBool,
@@ -409,6 +410,7 @@ impl MemoryManager {
             total_used: AtomicI64::new(0),
             peak: std::array::from_fn(|_| AtomicU64::new(0)),
             peak_total: AtomicU64::new(0),
+            active_consumers: std::array::from_fn(|_| AtomicUsize::new(0)),
             reclaims: AtomicU64::new(0),
             reclaim_hook: OnceLock::new(),
             reclaiming: AtomicBool::new(false),
@@ -637,9 +639,69 @@ impl MemoryManager {
         }
     }
 
-    /// Reserves `bytes` in `class` unconditionally (for mandatory work buffers such as WAL replay
-    /// segments, flush/compaction buffers, or active write-set accounting).
-    pub fn reserve_tracked(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> MemoryGuard {
+    /// Registers an active consumer in `class` and returns an RAII [`ConsumerGuard`] that
+    /// unregisters it on drop (`ADR-0113`).
+    pub fn register_consumer(self: &Arc<Self>, class: MemoryClass) -> ConsumerGuard {
+        self.active_consumers[class.index()].fetch_add(1, Ordering::AcqRel);
+        ConsumerGuard {
+            manager: Arc::clone(self),
+            class,
+        }
+    }
+
+    /// Number of currently registered active consumers in `class`.
+    #[inline]
+    #[must_use]
+    pub fn active_consumers(&self, class: MemoryClass) -> usize {
+        self.active_consumers[class.index()].load(Ordering::Acquire)
+    }
+
+    /// Fair byte budget for one active consumer in `class`: `share(class) / active.max(1)`,
+    /// floored at `min_bytes.min(share(class))` so work remains clearable (`ADR-0113`).
+    #[inline]
+    #[must_use]
+    pub fn fair_budget(&self, class: MemoryClass, min_bytes: u64) -> u64 {
+        let share = self.share(class);
+        if share == u64::MAX {
+            return u64::MAX;
+        }
+        let active = self.active_consumers(class).max(1) as u64;
+        let slice = share / active;
+        let floor = min_bytes.min(share);
+        slice.max(floor)
+    }
+
+    /// Builds a [`Error::MemoryBudgetExceeded`] diagnostic for a rejected `requested` byte
+    /// reservation in `class`, reporting whichever cap (class share or global `total_budget`) was
+    /// hit.
+    #[must_use]
+    pub fn budget_exceeded_error(&self, class: MemoryClass, requested: u64) -> Error {
+        let class_used = self.used(class).saturating_add(requested);
+        let class_cap = self.share(class);
+        if class_cap != u64::MAX && class_used > class_cap {
+            return Error::MemoryBudgetExceeded {
+                used: usize::try_from(class_used).unwrap_or(usize::MAX),
+                budget: usize::try_from(class_cap).unwrap_or(usize::MAX),
+            };
+        }
+        let total_used = self.total_used().saturating_add(requested);
+        let total_cap = if self.total_budget == u64::MAX {
+            class_cap
+        } else {
+            self.total_budget
+        };
+        Error::MemoryBudgetExceeded {
+            used: usize::try_from(total_used).unwrap_or(usize::MAX),
+            budget: usize::try_from(total_cap).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Reserves `bytes` in `class` unconditionally.
+    ///
+    /// Reserved strictly for audited startup/recovery and deadlock-avoidance paths that cannot
+    /// fail; steady-state code must use [`Self::try_reserve`], [`Self::reserve_hard`], or
+    /// [`MemoryGuard::try_grow`] (`ADR-0113`).
+    pub fn reserve_mandatory(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> MemoryGuard {
         self.add_bytes(class, bytes);
         if class == MemoryClass::Cache {
             self.reclaim_if_pressured();
@@ -652,7 +714,8 @@ impl MemoryManager {
     }
 
     /// Forces subsequent non-zero bounded reservations (`try_reserve`, `reserve_hard`,
-    /// `try_claim_bounded`) to fail as simulated OOM / allocation failure (`ADR-0011`).
+    /// `try_claim_bounded`, `MemoryGuard::try_grow`) to fail as simulated OOM / allocation failure
+    /// (`ADR-0011`).
     pub fn set_fail_allocations(&self, fail: bool) {
         self.fail_allocations.store(fail, Ordering::Release);
     }
@@ -674,7 +737,7 @@ impl MemoryManager {
             return None;
         }
         if bytes == 0 || (self.share(class) == u64::MAX && self.total_budget == u64::MAX) {
-            return Some(self.reserve_tracked(class, bytes));
+            return Some(self.reserve_mandatory(class, bytes));
         }
         if self.try_claim_bounded(class, bytes) {
             return Some(MemoryGuard {
@@ -707,24 +770,7 @@ impl MemoryManager {
         if let Some(guard) = self.try_reserve(class, bytes) {
             return Ok(guard);
         }
-        let class_used = self.used(class).saturating_add(bytes);
-        let class_cap = self.share(class);
-        if class_cap != u64::MAX && class_used > class_cap {
-            return Err(Error::MemoryBudgetExceeded {
-                used: usize::try_from(class_used).unwrap_or(usize::MAX),
-                budget: usize::try_from(class_cap).unwrap_or(usize::MAX),
-            });
-        }
-        let total_used = self.total_used().saturating_add(bytes);
-        let total_cap = if self.total_budget == u64::MAX {
-            class_cap
-        } else {
-            self.total_budget
-        };
-        Err(Error::MemoryBudgetExceeded {
-            used: usize::try_from(total_used).unwrap_or(usize::MAX),
-            budget: usize::try_from(total_cap).unwrap_or(usize::MAX),
-        })
+        Err(self.budget_exceeded_error(class, bytes))
     }
 
     /// Atomically claims `bytes` in `class` iff `used(class) + bytes <= share(class)` AND
@@ -736,15 +782,15 @@ impl MemoryManager {
         if self.fail_allocations.load(Ordering::Acquire) {
             return false;
         }
+        let Ok(delta) = i64::try_from(bytes) else {
+            return false;
+        };
         let cap = self.share(class);
         let total_cap = self.total_budget;
         if cap == u64::MAX && total_cap == u64::MAX {
             self.add_bytes(class, bytes);
             return true;
         }
-        let Ok(delta) = i64::try_from(bytes) else {
-            return false;
-        };
 
         let slot = &self.used[class.index()];
         let after_class = if cap == u64::MAX {
@@ -816,6 +862,49 @@ impl MemoryManager {
     }
 }
 
+/// RAII registration of one active consumer within a [`MemoryClass`] (`ADR-0113`).
+///
+/// Increments the class's lock-free active consumer counter on creation and decrements it on drop
+/// so [`MemoryManager::fair_budget`] divides the class share dynamically among active consumers
+/// without idle consumers hoarding budget.
+#[derive(Debug)]
+#[must_use]
+pub struct ConsumerGuard {
+    manager: Arc<MemoryManager>,
+    class: MemoryClass,
+}
+
+impl ConsumerGuard {
+    /// The [`MemoryClass`] this consumer is registered under.
+    #[inline]
+    #[must_use]
+    pub fn class(&self) -> MemoryClass {
+        self.class
+    }
+
+    /// Current fair byte budget for this consumer (`share(class) / active.max(1)`), floored at
+    /// `min_bytes.min(share(class))`.
+    #[inline]
+    #[must_use]
+    pub fn fair_budget(&self, min_bytes: u64) -> u64 {
+        self.manager.fair_budget(self.class, min_bytes)
+    }
+
+    /// Current number of active consumers registered in this consumer's class (at least 1 while
+    /// `self` is alive).
+    #[inline]
+    #[must_use]
+    pub fn active_consumers(&self) -> usize {
+        self.manager.active_consumers(self.class)
+    }
+}
+
+impl Drop for ConsumerGuard {
+    fn drop(&mut self) {
+        self.manager.active_consumers[self.class.index()].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// RAII reservation of bytes against a [`MemoryManager`] class; releases automatically on drop.
 #[derive(Debug)]
 #[must_use]
@@ -849,8 +938,59 @@ impl MemoryGuard {
         self.class
     }
 
+    /// Builds a [`Error::MemoryBudgetExceeded`] error for a failed growth of `delta` bytes on this
+    /// guard.
+    #[must_use]
+    pub fn budget_exceeded_error(&self, delta: u64) -> Error {
+        self.manager.budget_exceeded_error(self.class, delta)
+    }
+
+    /// Attempts to grow this reservation by `delta` bytes within both the class share and global
+    /// `total_budget` (`ADR-0113`). Returns `false` without changing `self.bytes` if either cap
+    /// would be exceeded or simulated allocation failure is active.
+    #[must_use]
+    pub fn try_grow(&mut self, delta: u64) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        if self.manager.fail_allocations.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(next) = self.bytes.checked_add(delta) else {
+            return false;
+        };
+        if self.manager.try_claim_bounded(self.class, delta) {
+            self.bytes = next;
+            return true;
+        }
+        if self.class == MemoryClass::Cache {
+            self.manager.reclaim();
+            if self.manager.try_claim_bounded(self.class, delta) {
+                self.bytes = next;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Attempts to resize this reservation to `new_bytes`, using [`Self::try_grow`] when growing
+    /// and [`Self::shrink`] when shrinking (`ADR-0113`). Returns `false` without mutating
+    /// `self.bytes` if growing exceeds the class share or global `total_budget`.
+    #[must_use]
+    pub fn try_resize(&mut self, new_bytes: u64) -> bool {
+        if new_bytes > self.bytes {
+            self.try_grow(new_bytes - self.bytes)
+        } else {
+            self.shrink(self.bytes - new_bytes);
+            true
+        }
+    }
+
     /// Grows this reservation unconditionally by `delta` bytes.
-    pub fn grow_tracked(&mut self, delta: u64) {
+    ///
+    /// Reserved strictly for audited startup/recovery and deadlock-avoidance paths; steady-state
+    /// callers must use [`Self::try_grow`] (`ADR-0113`).
+    pub fn grow_mandatory(&mut self, delta: u64) {
         if delta == 0 {
             return;
         }
@@ -872,9 +1012,12 @@ impl MemoryGuard {
     }
 
     /// Resizes this reservation unconditionally to `new_bytes`.
-    pub fn resize_tracked(&mut self, new_bytes: u64) {
+    ///
+    /// Reserved strictly for audited startup/recovery and deadlock-avoidance paths; steady-state
+    /// callers must use [`Self::try_resize`] (`ADR-0113`).
+    pub fn resize_mandatory(&mut self, new_bytes: u64) {
         if new_bytes > self.bytes {
-            self.grow_tracked(new_bytes - self.bytes);
+            self.grow_mandatory(new_bytes - self.bytes);
         } else if new_bytes < self.bytes {
             self.shrink(self.bytes - new_bytes);
         }
@@ -965,29 +1108,121 @@ impl Drop for MemorySlot {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
 
     #[test]
     fn guard_tracks_class_and_releases_on_drop() {
         let mgr = MemoryManager::new(1024);
         {
-            let mut g = mgr.reserve_tracked(MemoryClass::TxnSpill, 200);
+            let mut g = mgr.reserve_mandatory(MemoryClass::TxnSpill, 200);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 200);
             assert_eq!(mgr.total_used(), 200);
-            g.grow_tracked(150);
+            g.grow_mandatory(150);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 350);
             g.shrink(100);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 250);
-            g.resize_tracked(400);
+            g.resize_mandatory(400);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 400);
-            g.resize_tracked(100);
+            g.resize_mandatory(100);
             assert_eq!(mgr.used(MemoryClass::TxnSpill), 100);
         }
         assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
         assert_eq!(mgr.total_used(), 0);
         assert_eq!(mgr.snapshot().peak(MemoryClass::TxnSpill), 400);
+    }
+
+    #[test]
+    fn guard_try_grow_and_try_resize_enforce_class_global_and_oom() {
+        let shares = MemoryShares::from_budget(1000).with_txn_spill(300);
+        let mgr = MemoryManager::with_shares(1000, shares);
+
+        let mut g = MemoryGuard::empty(Arc::clone(&mgr), MemoryClass::TxnSpill);
+        assert!(g.try_grow(0));
+        assert!(g.try_grow(200));
+        assert_eq!(g.bytes(), 200);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 200);
+
+        // Class share (300) blocks +150 without changing g.bytes() or manager counters.
+        assert!(!g.try_grow(150));
+        assert_eq!(g.bytes(), 200);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 200);
+        assert!(matches!(
+            g.budget_exceeded_error(150),
+            Error::MemoryBudgetExceeded {
+                used: 350,
+                budget: 300
+            }
+        ));
+
+        // Exact fit succeeds; try_resize shrinks and grows cleanly.
+        assert!(g.try_resize(300));
+        assert_eq!(g.bytes(), 300);
+        assert!(g.try_resize(100));
+        assert_eq!(g.bytes(), 100);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 100);
+
+        // Global total_budget (1000) blocks growth even when class share has headroom.
+        let _other = mgr.reserve_mandatory(MemoryClass::WriteBuffer, 850);
+        assert!(!g.try_grow(100));
+        assert_eq!(g.bytes(), 100);
+        assert!(g.try_grow(50));
+        assert_eq!(g.bytes(), 150);
+
+        // Overflow delta fails without mutating manager.
+        assert!(!g.try_grow(u64::MAX));
+        assert_eq!(g.bytes(), 150);
+
+        // Simulated OOM blocks non-zero growth, allows shrinking.
+        mgr.set_fail_allocations(true);
+        assert!(!g.try_grow(1));
+        assert!(g.try_resize(50));
+        assert_eq!(g.bytes(), 50);
+        mgr.set_fail_allocations(false);
+
+        drop(g);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+    }
+
+    #[test]
+    fn consumer_guard_divides_fair_budget_and_unregisters_on_drop() {
+        let shares = MemoryShares::from_budget(16 << 20).with_txn_spill(1 << 20);
+        let mgr = MemoryManager::with_shares(16 << 20, shares);
+
+        assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 0);
+        assert_eq!(mgr.fair_budget(MemoryClass::TxnSpill, 64 << 10), 1 << 20);
+
+        let c1 = mgr.register_consumer(MemoryClass::TxnSpill);
+        assert_eq!(c1.active_consumers(), 1);
+        assert_eq!(c1.fair_budget(64 << 10), 1 << 20);
+
+        let c2 = mgr.register_consumer(MemoryClass::TxnSpill);
+        let c3 = mgr.register_consumer(MemoryClass::TxnSpill);
+        let c4 = mgr.register_consumer(MemoryClass::TxnSpill);
+        assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 4);
+        assert_eq!(c1.fair_budget(64 << 10), 256 << 10);
+
+        // Many consumers still respect floor `min_bytes.min(share)`.
+        let mut extra = Vec::new();
+        for _ in 0..32 {
+            extra.push(mgr.register_consumer(MemoryClass::TxnSpill));
+        }
+        assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 36);
+        assert_eq!(c1.fair_budget(64 << 10), 64 << 10);
+        drop(extra);
+        drop((c2, c3, c4));
+        assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 1);
+        assert_eq!(c1.fair_budget(64 << 10), 1 << 20);
+        drop(c1);
+        assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 0);
+
+        // Tiny share floors at share itself (never exceeds class share).
+        let tiny = MemoryManager::with_shares(16 << 10, MemoryShares::from_budget(16 << 10));
+        assert_eq!(tiny.share(MemoryClass::TxnSpill), 1024);
+        assert_eq!(tiny.fair_budget(MemoryClass::TxnSpill, 64 << 10), 1024);
+
+        // Unlimited returns u64::MAX.
+        let unl = MemoryManager::unlimited();
+        assert_eq!(unl.fair_budget(MemoryClass::TxnSpill, 64 << 10), u64::MAX);
     }
 
     #[test]
@@ -1045,9 +1280,9 @@ mod tests {
 
         // Heavy pressure in MaintenanceRecovery, ResidentMeta, and IndexDelta must NOT shrink
         // Cache or WriteBuffer and must NOT trigger cache reclamation.
-        let _g1 = mgr.reserve_tracked(MemoryClass::MaintenanceRecovery, 400);
-        let _g2 = mgr.reserve_tracked(MemoryClass::ResidentMeta, 800);
-        let _g3 = mgr.reserve_tracked(MemoryClass::IndexDelta, 200);
+        let _g1 = mgr.reserve_mandatory(MemoryClass::MaintenanceRecovery, 400);
+        let _g2 = mgr.reserve_mandatory(MemoryClass::ResidentMeta, 800);
+        let _g3 = mgr.reserve_mandatory(MemoryClass::IndexDelta, 200);
         assert_eq!(mgr.cache_target(384, 192), 384);
         assert_eq!(mgr.effective_write_buffer(384, 192, 64), 192);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -1056,7 +1291,7 @@ mod tests {
         assert!(!mgr.is_over_share(MemoryClass::Cache));
 
         // Cache exceeding its own share still triggers reclamation.
-        let _g4 = mgr.reserve_tracked(MemoryClass::Cache, 64);
+        let _g4 = mgr.reserve_mandatory(MemoryClass::Cache, 64);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -1066,8 +1301,8 @@ mod tests {
         let mgr = MemoryManager::with_shares(4000, shares);
 
         // Filling WriteBuffer and ResidentMeta within total_budget does not steal Query's share.
-        let _wb = mgr.reserve_tracked(MemoryClass::WriteBuffer, 1000);
-        let _meta = mgr.reserve_tracked(MemoryClass::ResidentMeta, 2000);
+        let _wb = mgr.reserve_mandatory(MemoryClass::WriteBuffer, 1000);
+        let _meta = mgr.reserve_mandatory(MemoryClass::ResidentMeta, 2000);
 
         let g1 = mgr.reserve_hard(MemoryClass::Query, 300).unwrap();
         assert_eq!(mgr.remaining(MemoryClass::Query), 200);
@@ -1083,7 +1318,7 @@ mod tests {
         assert_eq!(mgr.used(MemoryClass::Query), 0);
 
         // Exceeding total_budget blocks bounded reservations even when class share has headroom.
-        let _extra = mgr.reserve_tracked(MemoryClass::Cache, 800);
+        let _extra = mgr.reserve_mandatory(MemoryClass::Cache, 800);
         assert_eq!(mgr.total_used(), 3800);
         assert!(matches!(
             mgr.reserve_hard(MemoryClass::Query, 300),
@@ -1259,6 +1494,61 @@ mod loom_tests {
             }
             assert_eq!(mgr.used(MemoryClass::Query), 0);
             assert_eq!(mgr.used(MemoryClass::Cache), 0);
+            assert_eq!(mgr.total_used(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_consumer_guard_concurrent_register_drop_zero_drift() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(512).with_txn_spill(128);
+            let mgr = MemoryManager::with_shares(512, shares);
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || {
+                let c = m1.register_consumer(MemoryClass::TxnSpill);
+                let budget = c.fair_budget(32);
+                assert!(budget == 64 || budget == 128);
+                drop(c);
+            });
+            let t2 = loom::thread::spawn(move || {
+                let c = m2.register_consumer(MemoryClass::TxnSpill);
+                let budget = c.fair_budget(32);
+                assert!(budget == 64 || budget == 128);
+                drop(c);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(mgr.active_consumers(MemoryClass::TxnSpill), 0);
+        });
+    }
+
+    #[test]
+    fn loom_memory_guard_try_grow_enforces_share_zero_drift() {
+        loom::model(|| {
+            let shares = MemoryShares::from_budget(512).with_txn_spill(128);
+            let mgr = MemoryManager::with_shares(512, shares);
+            let m1 = Arc::clone(&mgr);
+            let m2 = Arc::clone(&mgr);
+            let t1 = loom::thread::spawn(move || {
+                let mut g = MemoryGuard::empty(m1, MemoryClass::TxnSpill);
+                let ok = g.try_grow(80);
+                (ok, g)
+            });
+            let t2 = loom::thread::spawn(move || {
+                let mut g = MemoryGuard::empty(m2, MemoryClass::TxnSpill);
+                let ok = g.try_grow(80);
+                (ok, g)
+            });
+            let (ok1, g1) = t1.join().unwrap();
+            let (ok2, g2) = t2.join().unwrap();
+            assert!(!(ok1 && ok2), "both guards grew past 128-byte class share");
+            assert!(mgr.used(MemoryClass::TxnSpill) <= 128);
+            assert_eq!(g1.bytes(), if ok1 { 80 } else { 0 });
+            assert_eq!(g2.bytes(), if ok2 { 80 } else { 0 });
+            drop(g1);
+            drop(g2);
+            assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
             assert_eq!(mgr.total_used(), 0);
         });
     }

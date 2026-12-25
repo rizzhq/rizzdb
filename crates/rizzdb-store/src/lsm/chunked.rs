@@ -451,6 +451,7 @@ pub struct ChunkedL0Builder {
     had_mutations: bool,
     installed: bool,
     _mem_guard: rizzdb_core::MemoryGuard,
+    _consumer: rizzdb_core::ConsumerGuard,
 }
 
 impl Drop for ChunkedL0Builder {
@@ -473,6 +474,10 @@ impl LsmAuthority {
         commit_ts: Timestamp,
         stage_only: bool,
     ) -> ChunkedL0Builder {
+        let consumer = self
+            .env
+            .memory
+            .register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
         let schema = self.schema();
         let slot_count = schema.slot_count();
         let rows_opts = self.tuning_options(Origin::Flush, &schema.format);
@@ -486,26 +491,75 @@ impl LsmAuthority {
                 Tree::Rows => None,
             })
             .collect();
-        let total_idx_cap = self
-            .env
-            .memory
-            .scaled_buffer_cap(8 * 1024 * 1024, 16, 256 * 1024)
-            .max(256 * 1024);
-        let per_idx_cap = if attached.is_empty() {
+        let fair = consumer.fair_budget(256 << 10);
+        let total_idx_cap = if fair == u64::MAX {
+            8 * 1024 * 1024
+        } else {
+            (8 * 1024 * 1024)
+                .min(usize::try_from(fair).unwrap_or(usize::MAX))
+                .max(64 * 1024)
+        };
+        let row_reserve = match rows_opts.format {
+            BlockFormat::Columns(_) => rows_opts.cluster_bytes as u64,
+            BlockFormat::Entries => (rows_opts.block_bytes as u64).saturating_mul(4),
+        };
+        let mut per_idx_cap = if attached.is_empty() {
             0
         } else {
             (total_idx_cap / attached.len()).max(64 * 1024)
         };
-        let mem_guard = if attached.is_empty() {
-            rizzdb_core::MemoryGuard::empty(
-                self.env.memory.clone(),
-                rizzdb_core::MemoryClass::MaintenanceRecovery,
-            )
+        let reserve_bytes =
+            row_reserve.saturating_add((per_idx_cap as u64).saturating_mul(attached.len() as u64));
+        let mem_guard = if stage_only {
+            // mem-mandatory: startup WAL replay chunked L0 row/index sort buffers
+            self.env
+                .memory
+                .reserve_mandatory(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes)
+        } else if let Some(g) = self
+            .env
+            .memory
+            .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes)
+        {
+            g
         } else {
-            self.env.memory.reserve_tracked(
-                rizzdb_core::MemoryClass::MaintenanceRecovery,
-                total_idx_cap as u64,
-            )
+            let rem = self
+                .env
+                .memory
+                .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+            let idx_budget = usize::try_from(rem.saturating_sub(row_reserve)).unwrap_or(usize::MAX);
+            if !attached.is_empty()
+                && idx_budget >= attached.len().saturating_mul(64 * 1024)
+                && let Some(shrunk_per) = idx_budget.checked_div(attached.len())
+            {
+                let shrunk_total = row_reserve
+                    .saturating_add((shrunk_per as u64).saturating_mul(attached.len() as u64));
+                if let Some(g) = self
+                    .env
+                    .memory
+                    .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, shrunk_total)
+                {
+                    per_idx_cap = shrunk_per;
+                    g
+                } else {
+                    per_idx_cap = 64 * 1024;
+                    let min_total = row_reserve
+                        .saturating_add((per_idx_cap as u64).saturating_mul(attached.len() as u64));
+                    // mem-mandatory: post-WAL-sequence live chunked L0 publish minimal spill buffer
+                    self.env
+                        .memory
+                        .reserve_mandatory(rizzdb_core::MemoryClass::MaintenanceRecovery, min_total)
+                }
+            } else {
+                if !attached.is_empty() {
+                    per_idx_cap = 64 * 1024;
+                }
+                let min_total = row_reserve
+                    .saturating_add((per_idx_cap as u64).saturating_mul(attached.len() as u64));
+                // mem-mandatory: post-WAL-sequence live chunked L0 publish minimal spill buffer
+                self.env
+                    .memory
+                    .reserve_mandatory(rizzdb_core::MemoryClass::MaintenanceRecovery, min_total)
+            }
         };
         let mut index_sorters = HashMap::with_capacity(attached.len());
         for idx_id in attached {
@@ -538,6 +592,7 @@ impl LsmAuthority {
             had_mutations: false,
             installed: false,
             _mem_guard: mem_guard,
+            _consumer: consumer,
         }
     }
 }
@@ -676,7 +731,10 @@ impl ChunkedL0Builder {
                     .freeze_locked_with(&mut w, prev_ts, self.stage_only);
             }
         }
-        while self.lsm.flush_locked(&mut flush_state, manifest)? {}
+        while self
+            .lsm
+            .flush_locked_mandatory(&mut flush_state, manifest)?
+        {}
 
         // 2. Drop runs for any index detached concurrently, then open handles outside `MANIFEST`.
         let attached = self.lsm.index_trees();

@@ -748,7 +748,8 @@ mod tests {
 
         // Global total_budget cap rejects when other classes consume headroom.
         let global_tight = rizzdb_core::MemoryManager::new(64 * 1024);
-        let _hold = global_tight.reserve_tracked(rizzdb_core::MemoryClass::Cache, 64 * 1024 - 1024);
+        let _hold =
+            global_tight.reserve_mandatory(rizzdb_core::MemoryClass::Cache, 64 * 1024 - 1024);
         let global_reader = VfsBlobReader::with_memory(vfs, Arc::clone(&global_tight));
         assert!(matches!(
             global_reader.read_blob(BlobKind::Text, bref),

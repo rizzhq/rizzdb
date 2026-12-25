@@ -45,7 +45,7 @@ fn config(events: &Arc<Events>) -> EngineConfig {
         clock: SimClock::new(),
         events: events.clone(),
         lsm: LsmConfig {
-            memory_budget: 1 << 20,
+            memory_budget: 4 << 20,
             l0_trigger: 2,
             ..LsmConfig::default()
         }

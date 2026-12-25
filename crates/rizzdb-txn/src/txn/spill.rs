@@ -1137,17 +1137,19 @@ impl SpilledWriteSet {
     }
 }
 
-/// Bounded-memory buffer of [`RowId`]s that stays in memory up to `threshold_bytes` and spills
-/// to a private `txn-spill-*.tmp` file on the engine's [`Vfs`] above it (`ADR-0081`).
+/// Bounded-memory buffer of [`RowId`]s that stays in memory up to `fair_budget` (capped by
+/// `threshold_bytes`) and spills to a private `txn-spill-*.tmp` file on the engine's [`Vfs`]
+/// above it (`ADR-0081`, `ADR-0113`).
 pub struct IdSpillBuffer {
     vfs: Arc<dyn Vfs>,
     file_name: String,
-    threshold_ids: usize,
+    threshold_bytes: usize,
     mem: Vec<RowId>,
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
     spilled_count: u64,
     spilled_len: u64,
     mem_guard: rizzdb_core::MemoryGuard,
+    consumer: Option<rizzdb_core::ConsumerGuard>,
 }
 
 impl std::fmt::Debug for IdSpillBuffer {
@@ -1176,17 +1178,29 @@ impl IdSpillBuffer {
         threshold_bytes: usize,
         memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
-        let threshold_ids = (threshold_bytes / std::mem::size_of::<RowId>()).max(1024);
+        let consumer = memory.register_consumer(rizzdb_core::MemoryClass::TxnSpill);
         Self {
             vfs,
             file_name: spill_filename(txn_id, seq),
-            threshold_ids,
+            threshold_bytes: threshold_bytes.max(1024 * std::mem::size_of::<RowId>()),
             mem: Vec::new(),
             spilled_file: None,
             spilled_count: 0,
             spilled_len: 0,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
+            consumer: Some(consumer),
         }
+    }
+
+    fn effective_threshold_ids(&self) -> usize {
+        let fair = self
+            .consumer
+            .as_ref()
+            .map_or(u64::MAX, |c| c.fair_budget(64 << 10));
+        let bytes = self
+            .threshold_bytes
+            .min(usize::try_from(fair).unwrap_or(usize::MAX));
+        (bytes / std::mem::size_of::<RowId>()).max(1)
     }
 
     /// Whether no [`RowId`]s have been buffered or spilled.
@@ -1194,16 +1208,49 @@ impl IdSpillBuffer {
         self.mem.is_empty() && self.spilled_count == 0
     }
 
-    /// Appends `ids` to the buffer, spilling to disk when the threshold is reached.
+    /// Appends `ids` to the buffer, spilling to disk when the fair threshold or `TxnSpill` share
+    /// is reached. Splits large incoming slices to fit tight `TxnSpill` shares without spurious
+    /// OOM.
     pub fn push_slice(&mut self, ids: &[RowId]) -> Result<()> {
-        self.mem.extend_from_slice(ids);
-        let held = self
-            .mem
-            .capacity()
-            .saturating_mul(std::mem::size_of::<RowId>()) as u64;
-        self.mem_guard.resize_tracked(held);
-        if self.mem.len() >= self.threshold_ids {
-            self.flush_to_disk()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let threshold_ids = self.effective_threshold_ids();
+            let mut take = rest.len().min(threshold_ids);
+            let projected_bytes =
+                self.mem
+                    .len()
+                    .saturating_add(take)
+                    .saturating_mul(std::mem::size_of::<RowId>()) as u64;
+            if (self.mem.len().saturating_add(take) >= threshold_ids
+                || !self.mem_guard.try_resize(projected_bytes))
+                && !self.mem.is_empty()
+            {
+                self.flush_to_disk()?;
+            }
+            loop {
+                let needed_bytes =
+                    self.mem
+                        .len()
+                        .saturating_add(take)
+                        .saturating_mul(std::mem::size_of::<RowId>()) as u64;
+                if self.mem_guard.try_resize(needed_bytes) {
+                    break;
+                }
+                if take > 1 {
+                    take /= 2;
+                    continue;
+                }
+                let delta = needed_bytes.saturating_sub(self.mem_guard.bytes());
+                return Err(self.mem_guard.budget_exceeded_error(delta));
+            }
+            self.mem.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.mem.len() >= threshold_ids || !rest.is_empty() {
+                self.flush_to_disk()?;
+            }
         }
         Ok(())
     }
@@ -1216,18 +1263,15 @@ impl IdSpillBuffer {
             self.spilled_file = Some(self.vfs.create(&self.file_name)?);
         }
         let mut buf = Vec::with_capacity(self.mem.len() * 8);
-        let drained = self.mem.len() as u64;
-        for id in self.mem.drain(..) {
+        for &id in &self.mem {
             buf.extend_from_slice(&id.sequence.to_le_bytes());
         }
+        let drained = self.mem.len() as u64;
         let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &buf)?;
         self.spilled_count += drained;
         self.spilled_len += written;
-        let held = self
-            .mem
-            .capacity()
-            .saturating_mul(std::mem::size_of::<RowId>()) as u64;
-        self.mem_guard.resize_tracked(held);
+        self.mem = Vec::new();
+        self.mem_guard.clear();
         Ok(())
     }
 
@@ -1238,8 +1282,13 @@ impl IdSpillBuffer {
         mut f: impl FnMut(&[RowId]) -> Result<()>,
     ) -> Result<()> {
         let chunk_size = chunk_size.max(1);
+        // Unregister our `TxnSpill` consumer before streaming into `f` (which typically writes to
+        // the owning `Txn`) so we do not halve `Txn`'s `fair_budget` while consuming.
+        self.consumer = None;
         if self.spilled_count == 0 {
-            for chunk in self.mem.chunks(chunk_size) {
+            let mem = std::mem::take(&mut self.mem);
+            self.mem_guard.clear();
+            for chunk in mem.chunks(chunk_size) {
                 f(chunk)?;
             }
             return Ok(());
@@ -1279,9 +1328,9 @@ impl IdSpillBuffer {
     }
 }
 
-/// Bounded-memory buffer of `Vec<Value>` rows that stays in memory up to `threshold_bytes` and
-/// spills CRC-32C framed length-prefixed rows to a private `txn-spill-*.tmp` file on the engine's
-/// [`Vfs`] above it (`ADR-0081`).
+/// Bounded-memory buffer of `Vec<Value>` rows that stays in memory up to `fair_budget` (capped by
+/// `threshold_bytes`) and spills CRC-32C framed length-prefixed rows to a private `txn-spill-*.tmp`
+/// file on the engine's [`Vfs`] above it (`ADR-0081`, `ADR-0113`).
 pub struct RowSpillBuffer {
     vfs: Arc<dyn Vfs>,
     file_name: String,
@@ -1292,6 +1341,7 @@ pub struct RowSpillBuffer {
     spilled_len: u64,
     first_len: Option<usize>,
     mem_guard: rizzdb_core::MemoryGuard,
+    consumer: Option<rizzdb_core::ConsumerGuard>,
 }
 
 impl std::fmt::Debug for RowSpillBuffer {
@@ -1320,6 +1370,7 @@ impl RowSpillBuffer {
         threshold_bytes: usize,
         memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
+        let consumer = memory.register_consumer(rizzdb_core::MemoryClass::TxnSpill);
         Self {
             vfs,
             file_name: spill_filename(txn_id, seq),
@@ -1330,7 +1381,18 @@ impl RowSpillBuffer {
             spilled_len: 0,
             first_len: None,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
+            consumer: Some(consumer),
         }
+    }
+
+    fn effective_threshold_bytes(&self) -> usize {
+        let fair = self
+            .consumer
+            .as_ref()
+            .map_or(u64::MAX, |c| c.fair_budget(64 << 10));
+        self.threshold_bytes
+            .min(usize::try_from(fair).unwrap_or(usize::MAX))
+            .max(1)
     }
 
     /// Column count of the first row pushed (`None` if empty).
@@ -1338,8 +1400,10 @@ impl RowSpillBuffer {
         self.first_len
     }
 
-    /// Appends one row to the buffer, spilling to disk when the byte threshold is reached.
+    /// Appends one row to the buffer, spilling to disk when the fair threshold or `TxnSpill` share
+    /// is reached.
     pub fn push(&mut self, row: Vec<rizzdb_core::Value>) -> Result<()> {
+        const CHARGE_QUANTUM: usize = 16 * 1024;
         if self.first_len.is_none() {
             self.first_len = Some(row.len());
         }
@@ -1348,12 +1412,29 @@ impl RowSpillBuffer {
             .map(rizzdb_core::query_memory::value_bytes)
             .sum::<usize>()
             .saturating_add(24);
+        let effective_threshold = self.effective_threshold_bytes();
+        let projected = self.mem_bytes.saturating_add(est);
+        if projected >= effective_threshold && !self.mem.is_empty() {
+            self.flush_to_disk()?;
+        }
+        let needed = self.mem_bytes.saturating_add(est);
+        if needed > self.mem_guard.bytes() as usize {
+            let quantum = CHARGE_QUANTUM.min(effective_threshold);
+            let rounded = needed.saturating_add(quantum.saturating_sub(1)) / quantum * quantum;
+            let desired = rounded.min(effective_threshold.max(needed)) as u64;
+            if !self.mem_guard.try_resize(desired) && !self.mem_guard.try_resize(needed as u64) {
+                if !self.mem.is_empty() {
+                    self.flush_to_disk()?;
+                }
+                if !self.mem_guard.try_resize(est as u64) {
+                    let delta = (est as u64).saturating_sub(self.mem_guard.bytes());
+                    return Err(self.mem_guard.budget_exceeded_error(delta));
+                }
+            }
+        }
         self.mem.push(row);
         self.mem_bytes = self.mem_bytes.saturating_add(est);
-        if self.mem_bytes.abs_diff(self.mem_guard.bytes() as usize) >= 16 * 1024 {
-            self.mem_guard.resize_tracked(self.mem_bytes as u64);
-        }
-        if self.mem_bytes >= self.threshold_bytes {
+        if self.mem_bytes >= effective_threshold {
             self.flush_to_disk()?;
         }
         Ok(())
@@ -1367,13 +1448,14 @@ impl RowSpillBuffer {
             self.spilled_file = Some(self.vfs.create(&self.file_name)?);
         }
         let mut w = Writer::with_capacity(self.mem_bytes.min(SPILL_BLOCK_BYTES * 2));
-        for vals in self.mem.drain(..) {
-            let row = rizzdb_core::Row::new(vals);
+        for vals in &self.mem {
+            let row = rizzdb_core::Row::new(vals.clone());
             put_row(&mut w, &row);
         }
         let bytes = w.into_bytes();
         let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &bytes)?;
         self.spilled_len += written;
+        self.mem = Vec::new();
         self.mem_bytes = 0;
         self.mem_guard.clear();
         Ok(())
@@ -1384,14 +1466,27 @@ impl RowSpillBuffer {
         mut self,
         mut f: impl FnMut(Vec<rizzdb_core::Value>) -> Result<()>,
     ) -> Result<()> {
+        // Release our `TxnSpill` consumer registration before streaming rows into `f` so we do
+        // not contend with the owning `Txn` for `fair_budget`.
+        self.consumer = None;
         if self.spilled_len == 0 {
-            for row in self.mem.drain(..) {
+            let mem = std::mem::take(&mut self.mem);
+            self.mem_bytes = 0;
+            for row in mem {
+                let est: usize = row
+                    .iter()
+                    .map(rizzdb_core::query_memory::value_bytes)
+                    .sum::<usize>()
+                    .saturating_add(24);
+                self.mem_guard.shrink(est as u64);
                 f(row)?;
             }
+            self.mem_guard.clear();
             return Ok(());
         }
         self.flush_to_disk()?;
         self.mem = Vec::new();
+        self.mem_guard.clear();
         self.spilled_file.take();
         let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;
