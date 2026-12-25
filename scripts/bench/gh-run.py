@@ -86,9 +86,13 @@ class Serial:
 
 def main():
     run, suite, commit = os.environ["RUN"], os.environ["SUITE"], os.environ["COMMIT"]
+    prebuilt = os.environ.get("RIZZDB_PREBUILT") == "1"
     poll = int(os.environ.get("RIZZDB_POLL_SECONDS", "60"))
     tick = min(poll, int(os.environ.get("RIZZDB_SERIAL_SECONDS", "15")))
-    code, body = request("POST", "/runs", {"run": run, "suite": suite, "commit": commit})
+    payload = {"run": run, "suite": suite, "commit": commit}
+    if prebuilt:
+        payload["prebuilt"] = True
+    code, body = request("POST", "/runs", payload)
     print(f"launch: HTTP {code}: {body}", flush=True)
     if code != 202:
         summary([f"### Bench `{run}`: not launched", "", f"HTTP {code}: `{body}`"])
@@ -130,11 +134,12 @@ def main():
     serial.read(flush=True)
     files = body.get("files") or []
     minutes = int((time.monotonic() - start) / 60)
+    build_mode = "ci-prebuilt" if prebuilt else "vm-cargo"
     summary(
         [
             f"### Bench `{run}`: {status}",
             "",
-            f"- suite `{suite}`, commit `{commit}`, {minutes} min",
+            f"- suite `{suite}`, commit `{commit}`, `{build_mode}`, {minutes} min",
             f"- {len(files)} files, artifact `bench-{run}`; bucket path `runs/{run}/`",
         ]
     )

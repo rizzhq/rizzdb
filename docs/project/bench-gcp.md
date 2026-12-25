@@ -9,8 +9,9 @@ and deletes itself.
 The GCP resources below were created before the project was renamed and keep the name
 `nexdb` (project, bucket, service, secret, labels, metadata keys, VM paths).
 
-- **Also hosts** the Demo E-shop (Cloud Run `rizzdb-demo-shop` in `europe-west1`, Artifact
-  Registry `rizzdb-demo`, service accounts `rizzdb-demo-*`, WIF provider `rizzdb-demo`):
+- **Also hosts** the Demo E-shop (standalone `rizzdb-server` on GCE VM `rizzdb-demo-db` +
+  stateless Cloud Run `rizzdb-demo-shop-pgwire` in `us-east1`, Artifact Registry `rizzdb-demo` in
+  `europe-west1`, service accounts `rizzdb-demo-*`, WIF provider `rizzdb-demo`):
   [Demo E-shop Deployment](../user/guides/demo-shop.md).
 - **Project:** `jsedlacek-nexdb-bench`, separate from the user's other projects. Its billing
   account is linked by the user.
@@ -71,19 +72,19 @@ nothing has to be approved.
   - at most 4 h per run;
   - one project and one bucket;
   - no deletes;
-  - the Cloud Run job: at most 20 launches a day, 60 tasks, one execution at a time, sources
-    of at most 256 KiB.
+  - prebuilt binary staging: allowlisted `.gz` binary names and `manifest.sha256` only, at most
+    24 MiB per upload (`BENCH_MAX_BIN_BYTES`).
 - **Endpoints:**
 
   | Request | Does |
   | --- | --- |
   | `GET /runs` | Lists active VMs, the run ids so far and the limits |
-  | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite"}` | Launches a VM; returns 202 |
+  | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite", "prebuilt"?}` | Launches a VM; returns 202 (when `prebuilt: true`, requires `bins/<commit>/manifest.sha256` in GCS and sets `nexdb-prebuilt=1`) |
   | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `partial`, `failed`, or missing while running; the first three are final) and the file list |
   | `GET /runs/<run>/files/<name>` | Returns one result file |
   | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |
-  | `POST /jobs` with `{"run", "commit", "src" (base64 tar.gz of the job's sources), "tasks"}` | Builds, deploys and executes the Cloud Run job (below); returns 202 |
-  | `GET /jobs/<run>` | Returns the build status, the execution's task counts, `done` and the result lines |
+  | `GET /bins/<commit>` | Lists staged prebuilt binary objects under `bins/<commit>/` and returns `manifest.sha256` if present |
+  | `PUT /bins/<commit>/<name>` | Uploads one allowlisted gzipped binary or `manifest.sha256` under `bins/<commit>/<name>` |
 
 - **What the VM runs:** it clones the commit and runs that commit's own
   [`scripts/bench/gce-startup.sh`](../../scripts/bench/gce-startup.sh), a shim that starts [`scripts/bench/gce_startup.py`](../../scripts/bench/gce_startup.py) (Python 3,
@@ -111,84 +112,56 @@ curl -s $G/runs/p18-baseline-1
 - **Changing a limit** (for example a larger machine after the discussion with the user) means
   redeploying with a changed environment variable.
 
-## Cloud Run job: first requests outside production
+## Where benchmarks run and how binaries are built
 
-First requests on a fresh Cloud Run instance are measured by a job of its own, not on the
-production demo ([process, "Measurements"](development-process.md#measurements)). Each task of
-the job is a fresh instance (1 vCPU, 512 MiB, gen2, `europe-west1`, as the demo's service) and
-runs one mode of [`scripts/bench/cloudrun-job/bench.py`](../../scripts/bench/cloudrun-job/bench.py):
-
-- `rizz-*`: the demo server's first request (engine ms from the query profile, file reads);
-- `duck-*`: the same query on DuckDB, over the same products exported at the image build;
-- `probe-*`: read patterns on the image's run files (scattered small reads, the same bytes
-  contiguous, a sequential stream).
-
-The image is the demo's image of a commit (binary and `/data` unchanged) plus the DuckDB file.
-A session launches the job through the gateway, with nothing to approve:
-
-```bash
-scripts/bench/cloudrun_job.py launch --run e2-1 --commit "$(git rev-parse HEAD)" --wait
-scripts/bench/cloudrun_job.py results --run e2-1          # again later; --json for the lines
-```
-
-`launch` sends the job's sources ([`scripts/bench/cloudrun-job/`](../../scripts/bench/cloudrun-job/), as they are in the working
-tree) and the commit; the commit's demo image must exist (a deploy of that commit, or an
-earlier one whose engine is the one to measure). The gateway builds the job's image with Cloud
-Build, deploys the job `rizzdb-bench-job` and executes it: 30 tasks by default (10 modes, 3
-times each), one at a time, about 10 minutes and a few cents. Each task prints one JSON line
-with its run id; `results` reads them from Cloud Logging and prints the median per mode.
-
-**The engine comparison** runs as the same job with other sources (`--job compare`,
-[`scripts/bench/compare/`](../../scripts/bench/compare/)): synthetic data (1M rows) and the databases of RizzDB (row-primary
-and column-primary tables), DuckDB, SQLite and ClickHouse are built at image build; a task runs
-one engine and one class of queries (`scan`, `serving`, `cold`) in a fresh instance, 45 tasks
-(5 engines, 3 classes, 3 times each). The demo image of the commit must hold
-`rizzdb-sqlbench` (every image since [IS-0085](../records/issues/0085-a-synthetic-benchmark-compares-rizzdb-with.md)).
-
-```bash
-scripts/bench/cloudrun_job.py launch --run cmp-1 --commit "$(git rev-parse HEAD)" --job compare --wait
-scripts/bench/cloudrun_job.py results --run cmp-1 --lines > cmp-1.jsonl
-scripts/bench/compare/compare.py report cmp-1.jsonl
-```
-
-In a session the same comparison runs with `compare.py gen`, `build` and `run` (its header;
-`pip install duckdb chdb`, `RIZZDB_SQLBENCH=target/release/rizzdb-sqlbench`).
-
-The writing classes (`write`, `mixed`) need a disk with a real sync: the job's file system is
-memory and a session's disk answers a sync in 0.01 or 4 ms by the file's state. The VM suite
-`compare-write` runs them on the local NVMe SSD and on the `pd-balanced` volume (and `scan`
-and `serving` on the NVMe SSD), after `fio`'s fdatasync rate of each disk; its reports are
-`compare-report-nvme.txt` and `compare-report-pd.txt`, the result lines `compare-nvme.jsonl`
-and `compare-pd.jsonl`.
-
-By hand, through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project`
-for `builds submit`): `cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
-REPO/rizzdb-bench-job:TAG` prints a Cloud Build config for `gcloud builds submit --no-source
---region=europe-west1`, then `gcloud run jobs deploy` and `execute` as the gateway's build
-does, and `gcloud logging read ... --format=json | cloudrun_job.py summary`.
-
-The job costs nothing between executions.
+- **Development session (local):** routine CPU, warm-cache, and algorithmic iteration runs locally
+  in the dev environment (including [`scripts/bench/compare/compare.py`](../../scripts/bench/compare/compare.py)
+  `gen` / `build` / `run`; `pip install duckdb chdb`,
+  `RIZZDB_SQLBENCH=target/release/rizzdb-sqlbench`).
+- **GCE Spot VM (`c3-standard-4-lssd`):** all decision-grade storage (`fdatasync` on local NVMe
+  and `pd-balanced`), cold-cache (`drop_caches`), multi-core, and cross-engine comparison
+  (`compare-write`, `ms46-*`, `engine-ab`) measurements run on the dedicated GCE VM. Cloud Run is
+  not used for benchmarking.
+- **CI compilation (`prebuilt: true`, default in `bench.yml`):** GitHub Actions compiles stripped
+  release binaries inside a Debian 12 (`mirror.gcr.io/library/rust:slim-bookworm`, `glibc 2.36` —
+  matching the `debian-12` GCE bench VM) container with warm Cargo cache.
+  [`scripts/bench/stage-bins.py`](../../scripts/bench/stage-bins.py) determines the binaries
+  needed by the suite (`plan`), gzips them deterministically with `manifest.sha256` (`pack`), and
+  uploads each `.gz` followed by `manifest.sha256` last via `PUT /bins/<commit>/<name>` (`upload`).
+  When the VM boots with `nexdb-prebuilt=1`, [`scripts/bench/gce_startup.py`](../../scripts/bench/gce_startup.py)
+  downloads `gs://<bucket>/bins/<commit>/`, verifies every file with `sha256sum -c -`, unpacks
+  into `target/release/` (and `target/verify/release/` when needed), records
+  `build_source: ci-prebuilt` in `host.txt`, and skips installing `rustup` and compiling on the VM
+  unless the suite itself runs `cargo` (e.g., A/B baseline worktrees or frame-pointer profiling
+  builds). Passing `-f prebuilt=false` (or launching without `prebuilt: true`) falls back to
+  compiling on the VM.
 
 ## Launch through GitHub Actions
 
-The workflow `Bench` ([`.github/workflows/bench.yml`](../../.github/workflows/bench.yml), started by hand) runs one measurement and
-waits for it, so a run needs neither a session on the `rizzdb` environment nor gcloud:
+The workflow `Bench` ([`.github/workflows/bench.yml`](../../.github/workflows/bench.yml), started by hand) builds the release
+binaries (when `prebuilt=true`, the default), launches the VM, and waits for it, so a run needs
+neither a session on the `rizzdb` environment nor `gcloud`:
 
 ```bash
 gh workflow run bench.yml -f suite=smoke
+gh workflow run bench.yml -f suite=smoke -f prebuilt=false   # fallback: compile on the VM
 gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref=main -f 'inputs[suite]=smoke'
 ```
 
 - **Inputs:** `suite` (required), `commit` (40 hex, pushed; empty means the head of `main`),
-  `run` (empty means `<suite>-<date>-<commit7>-<attempt>`).
-- **What it does:** [`scripts/bench/gh-run.py`](../../scripts/bench/gh-run.py) launches the run (`POST /runs`) and polls
-  `GET /runs/<run>` each minute until the VM writes `status`; the job fails unless it is `ok`,
-  or if the VM is gone with no status. Meanwhile the job log streams the startup script's output from
-  the VM's serial console (`GET /runs/<run>/serial?start=`, every 15 s; boot and kernel lines
-  left out, `RIZZDB_SERIAL=all` keeps them). Then `fetch-run.py` downloads the run's files, uploaded
-  as the artifact `bench-<run>` (kept 90 days; the bucket keeps them too). The job summary
-  names the run, the commit, the duration and the file count. The `bench` concurrency group
-  queues a second dispatch behind the first, as the gateway allows one VM.
+  `run` (empty means `<suite>-<date>-<commit7>-<attempt>`), `prebuilt` (boolean, default `true`).
+- **What it does:** the `build` job compiles the suite's release binaries in a Debian 12 container
+  and packs them with [`scripts/bench/stage-bins.py`](../../scripts/bench/stage-bins.py); the `run`
+  job uploads them to `PUT /bins/<commit>/<name>` and runs
+  [`scripts/bench/gh-run.py`](../../scripts/bench/gh-run.py) (`RIZZDB_PREBUILT=1`), which launches
+  the VM (`POST /runs`) and polls `GET /runs/<run>` each minute until the VM writes `status`; the
+  job fails unless it is `ok`, or if the VM is gone with no status. Meanwhile the job log streams
+  the startup script's output from the VM's serial console (`GET /runs/<run>/serial?start=`, every
+  15 s; boot and kernel lines left out, `RIZZDB_SERIAL=all` keeps them). Then `fetch-run.py`
+  downloads the run's files, uploaded as the artifact `bench-<run>` (kept 90 days; the bucket
+  keeps them too). The job summary names the run, the commit, the build mode, the duration and the
+  file count. The `bench` concurrency group queues a second dispatch behind the first, as the
+  gateway allows one VM.
 - **Access to GCP:** Workload Identity Federation, no key in GitHub. Pool `github`, provider
   `rizzdb-bench` (project `jsedlacek-nexdb-bench`); its condition admits only a token of this
   repository (by id, so a re-created repository of the same name does not match), from

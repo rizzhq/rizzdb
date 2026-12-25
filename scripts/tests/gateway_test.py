@@ -126,9 +126,13 @@ class FakeRequest:
         self.headers = {}
         self.args = {}
         self.body = {}
+        self.raw_body = b""
 
     def get_json(self, force=False, silent=False):
         return self.body
+
+    def get_data(self, cache=False):
+        return self.raw_body
 
 
 class FakeFlask:
@@ -138,7 +142,7 @@ class FakeFlask:
     def _route(self, *args, **kwargs):
         return lambda f: f
 
-    get = post = _route
+    get = post = put = _route
 
     def before_request(self, f):
         return f
@@ -317,93 +321,77 @@ class Gateway(unittest.TestCase):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
 
-class Jobs(unittest.TestCase):
-    """The Cloud Run measurement job's launch (`POST /jobs`)."""
+class PrebuiltBins(unittest.TestCase):
+    """Prebuilt CI binary staging (`PUT`/`GET /bins/<commit>/...`) and `prebuilt` runs."""
 
     @classmethod
     def setUpClass(cls):
         cls.gw, cls.request = load_gateway()
 
-    def test_the_build_builds_pushes_deploys_and_executes(self):
-        gw = self.gw
-        build = gw.job_build("r1", "a" * 40, "QUJD", 30)
-        docker, deploy = build["steps"]
-        tag = f"{gw.JOB_REPO}/{gw.JOB_NAME}:r1"
-        self.assertEqual(docker["env"], ["SRC=QUJD"])
-        script = docker["args"][1]
-        self.assertIn('echo "$$SRC" | base64 -d | tar xzf -', script)
-        self.assertIn(f"DEMO_IMAGE={gw.JOB_REPO}/rizzdb-demo-shop:{'a' * 40} -t {tag} .", script)
-        self.assertIn(f"docker push {tag}", script)
-        self.assertRegex(deploy["name"], r"@sha256:[0-9a-f]{64}$")
-        for flag in (
-            f"--image={tag}",
-            "--tasks=30",
-            "--parallelism=1",
-            "--max-retries=0",
-            "--cpu=1",
-            "--memory=512Mi",
-            "--set-env-vars=BENCH_RUN=r1",
-            "--execute-now",
-        ):
-            self.assertIn(flag, deploy["args"])
-
-    def test_the_results_follow_the_log_pages_from_the_execution_start(self):
-        gw = self.gw
-        pages = [
-            {"nextPageToken": "t1"},
-            {
-                "entries": [{"jsonPayload": {"run": "r1", "n": 1}}, {"textPayload": "x"}],
-                "nextPageToken": "t2",
-            },
-            {"entries": [{"jsonPayload": {"run": "r1", "n": 2}}]},
-        ]
-        bodies = []
-
-        def call(method, url, json=None):
-            bodies.append(dict(json))
-            return FakeResponse(200, pages[len(bodies) - 1])
-
-        real, gw.call = gw.call, call
-        try:
-            lines = gw.job_results("r1", "2026-12-06T01:00:00Z")
-        finally:
-            gw.call = real
-        self.assertEqual([line["n"] for line in lines], [1, 2])
-        self.assertEqual([b.get("pageToken") for b in bodies], [None, "t1", "t2"])
-        self.assertIn('timestamp>="2026-12-06T01:00:00Z"', bodies[0]["filter"])
-
-    def test_a_launch_is_validated_before_anything_is_sent(self):
-        gw, req = self.gw, self.request
-        good = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 30}
-        for change in (
-            {"run": "Bad Run"},
-            {"commit": "abc"},
-            {"tasks": 0},
-            {"tasks": gw.MAX_JOB_TASKS + 1},
-            {"tasks": "many"},
-            {"src": ""},
-            {"src": "not base64!"},
-            {"src": "A" * (gw.MAX_JOB_SRC + 4)},
-        ):
-            FakeSession.calls.clear()
-            req.body = {**good, **change}
-            answer = gw.create_job()
-            self.assertEqual(answer[1], 400, change)
-            self.assertEqual(FakeSession.calls, [], change)
-
-    def test_a_launch_submits_one_build_and_records_it(self):
-        gw, req = self.gw, self.request
+    def setUp(self):
         FakeSession.calls.clear()
-        req.body = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 12}
-        answer, status = gw.create_job()
-        self.assertEqual((status, answer["run"], answer["tasks"]), (202, "r1", 12))
+
+    def test_put_bin_validates_commit_name_and_size(self):
+        gw, req = self.gw, self.request
+        commit = "a" * 40
+        req.raw_body = b"abc"
+        self.assertEqual(gw.put_bin("bad", "manifest.sha256")[1], 400)
+        self.assertEqual(gw.put_bin(commit, "evil.sh")[1], 400)
+        req.raw_body = b""
+        self.assertEqual(gw.put_bin(commit, "manifest.sha256")[1], 400)
+        req.raw_body = b"x" * (gw.MAX_BIN_BYTES + 1)
+        self.assertEqual(gw.put_bin(commit, "rizzdb-experiment.gz")[1], 413)
+        self.assertEqual(FakeSession.calls, [])
+
+    def test_put_and_list_bins_write_and_read_gcs(self):
+        gw, req = self.gw, self.request
+        commit = "b" * 40
+        req.raw_body = b"\x1f\x8bpayload"
+        body, status = gw.put_bin(commit, "rizzdb-experiment.gz")
+        self.assertEqual((status, body["name"], body["bytes"]), (200, "rizzdb-experiment.gz", 9))
         posts = [(url, kw) for _, _, method, url, kw in FakeSession.calls if method == "POST"]
-        builds = [kw["json"] for url, kw in posts if url == gw.CLOUDBUILD]
-        self.assertEqual(builds, [gw.job_build("r1", "a" * 40, "QUJD", 12)])
-        written = [kw["params"]["name"] for url, kw in posts if "upload/storage" in url]
-        self.assertEqual(len(written), 2)
-        self.assertEqual(written[0], "jobs/r1/launch")
-        self.assertRegex(written[1], r"^gw/jobs/\d{4}-\d\d-\d\d/r1$")
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][1]["params"]["name"], f"bins/{commit}/rizzdb-experiment.gz")
+        self.assertEqual(posts[0][1]["headers"]["Content-Type"], "application/gzip")
+
+        req.raw_body = b"0" * 64 + b"  rizzdb-experiment.gz\n"
+        body, status = gw.put_bin(commit, "manifest.sha256")
+        self.assertEqual(status, 200)
+        posts = [(url, kw) for _, _, method, url, kw in FakeSession.calls if method == "POST"]
+        self.assertEqual(posts[-1][1]["headers"]["Content-Type"], "text/plain")
+
+        self.assertEqual(gw.list_bins("not-a-sha")[1], 400)
+        listed = gw.list_bins(commit)
+        self.assertEqual(listed["commit"], commit)
+        self.assertEqual(listed["files"], [])
+        self.assertIsNone(listed["manifest"])
+
+    def test_create_run_prebuilt_requires_staged_manifest_and_sets_metadata(self):
+        gw, req = self.gw, self.request
+        commit = "c" * 40
+        req.body = {"run": "p1", "commit": commit, "suite": "smoke", "prebuilt": True}
+        # FakeSession returns 404 for alt=media by default, so manifest is absent.
+        _, status = gw.create_run()
+        self.assertEqual(status, 400)
+
+        real_read = gw.read_object
+        gw.read_object = lambda name: (
+            (200, b"manifest") if name.endswith("manifest.sha256") else (404, b"")
+        )
+        try:
+            FakeSession.calls.clear()
+            body, status = gw.create_run()
+        finally:
+            gw.read_object = real_read
+        self.assertEqual((status, body["prebuilt"]), (202, True))
+        compute_posts = [
+            kw["json"]
+            for _, _, method, url, kw in FakeSession.calls
+            if method == "POST" and url.endswith("/instances")
+        ]
+        self.assertEqual(len(compute_posts), 1)
+        md_items = compute_posts[0]["metadata"]["items"]
+        self.assertIn({"key": "nexdb-prebuilt", "value": "1"}, md_items)
 
 
 if __name__ == "__main__":

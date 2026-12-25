@@ -39,7 +39,9 @@ inspired by `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`):
    - Add an optional `process_allocated_bytes: Option<Arc<dyn Fn() -> u64 + Send + Sync>>` hook
      to `MemoryManager` (default `None` in the embedded library so `loom` and embedders remain
      unaffected).
-   - Install a thin, abort-free `CountingAlloc` in the `rizzdb-server` binary (no hard abort cap)
-     wired to `MemoryManager`, exposing `rizzdb_memory_untracked_bytes` in Prometheus/JSON
-     metrics and an optional soft admission-control ceiling that triggers `reclaim()` or rejects
-     new allocations with `MemoryBudgetExceeded` before the Linux OOM killer fires.
+   - Install a thin, abort-free `CountingAlloc<A = std::alloc::System>` generic over any
+     `GlobalAlloc` in the `rizzdb-server` binary (no hard abort cap) wired to `MemoryManager`,
+     exposing `rizzdb_memory_untracked_bytes` in Prometheus/JSON metrics and an optional soft
+     admission-control ceiling that triggers `reclaim()` or rejects new allocations with
+     `MemoryBudgetExceeded` before the Linux OOM killer fires (keeping the backing allocator
+     trivially swappable for `MS-0048` standalone `musl` + allocator evaluation).

@@ -4,11 +4,16 @@ name: Bench
 #   gh workflow run bench.yml -f suite=smoke
 #   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches \
 #     -f ref=main -f 'inputs[suite]=smoke'
-# The job launches the run through the gateway, waits for the VM to finish, and uploads the
-# raw output as the artifact `bench-<run>` (also kept in the bucket). It authenticates to GCP
-# through Workload Identity Federation (pool `github`, provider `rizzdb-bench`), whose condition
-# admits only this workflow on `main` of this repository, started by `workflow_dispatch`; that
-# identity can read the secret `bench-gw-key` and nothing else. No key is stored in GitHub.
+#
+# By default (`prebuilt: true`), the `build` job compiles release binaries inside a Debian 12
+# (`bookworm`, glibc 2.36 — matching the GCE bench VM) container with warm Cargo cache, packs
+# them with a SHA-256 manifest, and the `run` job uploads them through the bench gateway before
+# launching the VM so the VM skips cold Rust compilation. Set `prebuilt=false` to build on the VM
+# instead (fallback or historical commits).
+#
+# GCP access uses Workload Identity Federation (pool `github`, provider `rizzdb-bench`), whose
+# condition admits only this workflow on `main` of this repository, started by `workflow_dispatch`;
+# that identity can read the secret `bench-gw-key` and nothing else. No key is stored in GitHub.
 on:
   workflow_dispatch:
     inputs:
@@ -24,6 +29,11 @@ on:
         description: "Run id ([a-z0-9-], at most 40); empty = <suite>-<date>-<commit7>-<attempt>"
         required: false
         default: ""
+      prebuilt:
+        description: "Compile benchmark binaries in GitHub Actions (Debian 12 glibc) and ship to VM"
+        required: false
+        type: boolean
+        default: true
 
 # The gateway runs one VM at a time; a second dispatch waits for the first.
 concurrency:
@@ -38,14 +48,29 @@ env:
   RIZZDB_BENCH_GW: https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
 
 jobs:
-  run:
+  build:
+    if: ${{ inputs.prebuilt }}
     runs-on: ubuntu-latest
-    # The gateway's per-run limit is 4 h; the build before the suite and the upload add some.
-    timeout-minutes: 300
+    # Debian 12 (`bookworm`, glibc 2.36) matches the GCE bench VM (`debian-12`) 1:1 while
+    # staying portable to Debian 12+, Debian 13, and Ubuntu 24.04+.
+    container:
+      image: mirror.gcr.io/library/rust:slim-bookworm
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.ids.outputs.commit }}
+      run: ${{ steps.ids.outputs.run }}
+      suite: ${{ steps.ids.outputs.suite }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install build prerequisites
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git pkg-config python3 ca-certificates >/dev/null
 
-      - name: Run id and commit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+
+      - name: Run id, commit, and binary plan
         id: ids
         env:
           SUITE: ${{ inputs.suite }}
@@ -58,7 +83,85 @@ jobs:
           run="${RUN:-$SUITE-$(date -u +%Y%m%d)-${commit:0:7}-$GITHUB_RUN_ATTEMPT}"
           run="${run:0:40}"
           [[ "$run" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "::error::bad run id: $run"; exit 1; }
+          plan=$(python3 scripts/bench/stage-bins.py plan "$SUITE")
+          echo "plan: $plan"
+          verify=$(python3 -c 'import json,sys; print("true" if json.loads(sys.argv[1])["verify"] else "false")' "$plan")
+          extra=$(python3 -c 'import json,sys; bins=json.loads(sys.argv[1])["bins"]; print(" ".join(b for b in bins if b in ("rizzdb-server","rizzdb-demo-shop")))' "$plan")
+          {
+            echo "commit=$commit"
+            echo "run=$run"
+            echo "suite=$SUITE"
+            echo "verify=$verify"
+            echo "extra=$extra"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: bench-bookworm
+
+      - name: Build release benchmark binaries
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          EXTRA_BINS: ${{ steps.ids.outputs.extra }}
+          NEED_VERIFY: ${{ steps.ids.outputs.verify }}
+        run: |
+          args=(-p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-memory --bin rizzdb-sqlbench)
+          for bin in $EXTRA_BINS; do
+            case "$bin" in
+              rizzdb-server) args+=(-p rizzdb-server --bin rizzdb-server) ;;
+              rizzdb-demo-shop) args+=(-p rizzdb-demo-shop --bin rizzdb-demo-shop) ;;
+            esac
+          done
+          cargo build --release --locked "${args[@]}"
+          pack_args=(--bin-dir target/release --out-dir dist-bins)
+          if [[ "$NEED_VERIFY" == "true" ]]; then
+            CARGO_TARGET_DIR=target/verify cargo build --release --locked \
+              -p rizzdb-bench --bin rizzdb-experiment --features verify
+            pack_args+=(--verify-bin target/verify/release/rizzdb-experiment)
+          fi
+          python3 scripts/bench/stage-bins.py pack "${pack_args[@]}"
+          ls -lh dist-bins
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-bins-${{ steps.ids.outputs.run }}
+          path: dist-bins/
+          retention-days: 1
+          if-no-files-found: error
+
+  run:
+    needs: [build]
+    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    # The gateway's per-run limit is 4 h; upload and teardown add a small margin.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run id and commit
+        id: ids
+        env:
+          SUITE: ${{ needs.build.outputs.suite || inputs.suite }}
+          COMMIT: ${{ needs.build.outputs.commit || inputs.commit }}
+          RUN: ${{ needs.build.outputs.run || inputs.run }}
+        run: |
+          commit="${COMMIT:-$GITHUB_SHA}"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be 40 hex"; exit 1; }
+          [[ "$SUITE" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || { echo "::error::bad suite"; exit 1; }
+          run="${RUN:-$SUITE-$(date -u +%Y%m%d)-${commit:0:7}-$GITHUB_RUN_ATTEMPT}"
+          run="${run:0:40}"
+          [[ "$run" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "::error::bad run id: $run"; exit 1; }
           { echo "commit=$commit"; echo "run=$run"; echo "suite=$SUITE"; } >>"$GITHUB_OUTPUT"
+
+      - name: Download prebuilt benchmark binaries
+        if: ${{ inputs.prebuilt }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: bench-bins-${{ steps.ids.outputs.run }}
+          path: dist-bins/
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
@@ -74,11 +177,18 @@ jobs:
           echo "::add-mask::$key"
           echo "RIZZDB_BENCH_KEY=$key" >>"$GITHUB_ENV"
 
+      - name: Stage prebuilt binaries via gateway
+        if: ${{ inputs.prebuilt }}
+        env:
+          COMMIT: ${{ steps.ids.outputs.commit }}
+        run: python3 -I scripts/bench/stage-bins.py upload --dir dist-bins --commit "$COMMIT"
+
       - name: Launch and wait
         env:
           RUN: ${{ steps.ids.outputs.run }}
           SUITE: ${{ steps.ids.outputs.suite }}
           COMMIT: ${{ steps.ids.outputs.commit }}
+          RIZZDB_PREBUILT: ${{ inputs.prebuilt && '1' || '0' }}
         run: python3 -I scripts/bench/gh-run.py
 
       - name: Fetch the raw output

@@ -189,6 +189,12 @@ class Fake:
     # gcloud: `storage cp` fails with upload-fails, or its first N times with upload-fails-n.
     def tool_gcloud(self, argv, data, env):
         if argv[1:3] == ["storage", "cp"]:
+            if len(argv) >= 5 and argv[3].startswith("gs://"):
+                gcs = self.flags.get("gcs", {})
+                if argv[3] not in gcs:
+                    return 1, b"", f"ERROR: not found: {argv[3]}\n".encode()
+                Path(argv[4]).write_bytes(gcs[argv[3]])
+                return 0, b"", b""
             self.uploads += 1
             if self.flags.get("upload-fails"):
                 return 1, b"", b"ERROR: (gcloud.storage.cp) stubbed failure\n"
@@ -1251,6 +1257,55 @@ class VmRun(Case):
                 f"git -C {self.tmp}/repo checkout -q c0ffee",
             ],
         )
+
+    def _stage_prebuilt_gcs(self, commit="c0ffee", *, include_verify=False, corrupt=False):
+        import gzip as _gzip
+
+        prefix = f"gs://bkt/bins/{commit}"
+        gcs = {}
+        manifest_lines = []
+        items = [("rizzdb-experiment.gz", b"#!/bin/sh\n# exp\n")]
+        if include_verify:
+            items.append(("verify-rizzdb-experiment.gz", b"#!/bin/sh\n# verify\n"))
+        for name, raw in items:
+            gz_bytes = _gzip.compress(raw, mtime=0)
+            digest = hashlib.sha256(gz_bytes).hexdigest()
+            if corrupt:
+                digest = "0" * 64
+            gcs[f"{prefix}/{name}"] = gz_bytes
+            manifest_lines.append(f"{digest}  {name}\n")
+        gcs[f"{prefix}/manifest.sha256"] = "".join(manifest_lines).encode("utf-8")
+        return gcs
+
+    def test_prebuilt_skips_rustup_and_cargo_and_unpacks_verified_bins(self):
+        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["gcs"] = self._stage_prebuilt_gcs()
+        self.main()
+        self.assertEqual(self.rc, 0, self.stdout)
+        self.assertEqual(self.text("status"), "ok\n")
+        self.assertEqual(self.fake.logged("rustup"), [])
+        self.assertEqual(self.fake.logged("cargo"), [])
+        self.assertIn("build_source: ci-prebuilt", self.text("host.txt"))
+        self.assertIn("build_seconds: 0", self.text("host.txt"))
+        unpacked = Path(self.vm.bin) / "rizzdb-experiment"
+        self.assertEqual(unpacked.read_bytes(), b"#!/bin/sh\n# exp\n")
+        self.assertTrue(os.access(unpacked, os.X_OK))
+
+    def test_prebuilt_bad_checksum_fails_setup(self):
+        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["gcs"] = self._stage_prebuilt_gcs(corrupt=True)
+        self.main()
+        self.expect_failed()
+        self.assertIn("setup failed: prebuilt binary checksum", self.stdout)
+        self.assertEqual(self.fake.logged("fio "), [])
+
+    def test_prebuilt_verify_suite_requires_verify_bin(self):
+        self.flags["md"]["instance/attributes/nexdb-suite"] = "baseline"
+        self.flags["md"]["instance/attributes/nexdb-prebuilt"] = "1"
+        self.flags["gcs"] = self._stage_prebuilt_gcs(include_verify=False)
+        self.main()
+        self.expect_failed()
+        self.assertIn("missing verify-rizzdb-experiment.gz", self.stdout)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import glob
+import gzip
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -64,6 +66,15 @@ CLONE_URL = "https://github.com/rizzhq/rizzdb.git"
 PACKAGES = ("build-essential", "git", "fio", "jq", "pkg-config", "python3", "time", "unzip")
 NVME_DEVICE = "/dev/disk/by-id/google-local-nvme-ssd-0"
 PD_DEVICE = "/dev/disk/by-id/google-nexdb-pd"
+PREBUILT_DEST = {
+    "rizzdb-experiment.gz": ("bin", "rizzdb-experiment"),
+    "rizzdb-memory.gz": ("bin", "rizzdb-memory"),
+    "rizzdb-sqlbench.gz": ("bin", "rizzdb-sqlbench"),
+    "rizzdb-server.gz": ("bin", "rizzdb-server"),
+    "rizzdb-demo-shop.gz": ("bin", "rizzdb-demo-shop"),
+    "verify-rizzdb-experiment.gz": ("vbin", "rizzdb-experiment"),
+}
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass
@@ -93,6 +104,7 @@ class Vm:
     project: str = ""
     zone: str = ""
     name: str = ""
+    prebuilt: bool = False
     dry: bool = False
     env: dict = field(default_factory=lambda: dict(os.environ))
     sleep: object = time.sleep
@@ -2014,24 +2026,24 @@ def toolchain(path):
     return "\n".join(found)
 
 
-def setup(vm):
-    """The VM's setup: tools, disks, host.txt, the source, the toolchain and both builds. A
-    failing step raises SetupError."""
-    say(f"run={vm.run} commit={vm.commit} suite={vm.suite} start={now_iso()}")
-    if vm.suite != "list" and vm.suite not in SUITES:
-        raise SetupError(f"unknown suite {vm.suite}")
-    raise_open_files()
-    # Disks: the local NVMe SSD and the pd-balanced comparison disk.
-    must(run(["apt-get", "update", "-qq"]))
-    must(run(["apt-get", "install", "-y", "-qq", *PACKAGES], stdout=subprocess.DEVNULL))
-    mount_disk(NVME_DEVICE, vm.nvme)
-    mount_disk(PD_DEVICE, vm.pd)
-    host_info(vm)
-    # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM
-    # started with this program directly clones it here.
-    if not os.path.isdir(f"{vm.repo}/.git"):
-        clone_repo(vm)
-    os.chdir(vm.repo)
+def suite_needs_verify(suite):
+    """Whether `suite` executes any step using `{vbin}`."""
+    for step in SUITES.get(suite, ()):
+        if isinstance(step, Cmd) and any(isinstance(a, str) and "{vbin}" in a for a in step.argv):
+            return True
+    return False
+
+
+def suite_needs_cargo(suite):
+    """Whether `suite` executes any step that invokes `cargo` (e.g. A/B base or prof builds)."""
+    for step in SUITES.get(suite, ()):
+        if isinstance(step, Cmd) and any(a == "cargo" for a in step.argv):
+            return True
+    return False
+
+
+def install_rust_toolchain():
+    """Installs rustup and the pinned toolchain from `rust-toolchain.toml`."""
     script = must(run(["curl", "-sSf", "https://sh.rustup.rs"], stdout=subprocess.PIPE)).stdout
     must(
         run(
@@ -2061,15 +2073,104 @@ def setup(vm):
             stdout=subprocess.DEVNULL,
         )
     )
-    t0 = int(time.time())
-    must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench"]))
-    append(f"{vm.out}/host.txt", f"build_seconds: {int(time.time()) - t0}\n")
-    must(
-        run(
-            ["cargo", "build", "--release", "-q", "-p", "rizzdb-bench", "--features", "verify"],
-            env=dict(os.environ, CARGO_TARGET_DIR="target/verify"),
+
+
+def install_prebuilt_bins(vm):
+    """Downloads CI-built benchmark binaries for `vm.commit` from GCS, verifies every `.gz`
+    file against `manifest.sha256`, and unpacks them into `{bin}` / `{vbin}`."""
+    prefix = f"gs://{vm.bucket}/bins/{vm.commit}"
+    with tempfile.TemporaryDirectory(prefix="rizzdb-prebuilt-") as stage:
+        manifest_path = os.path.join(stage, "manifest.sha256")
+        must(
+            run(
+                ["gcloud", "storage", "cp", f"{prefix}/manifest.sha256", manifest_path],
+                stdout=subprocess.DEVNULL,
+            ),
+            "prebuilt manifest download",
         )
-    )
+        entries = []
+        with open(manifest_path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                parts = line.split("  ", 1)
+                if len(parts) != 2 or not SHA256_HEX_RE.match(parts[0]):
+                    raise SetupError(f"bad prebuilt manifest line: {raw!r}")
+                digest, name = parts
+                if name not in PREBUILT_DEST:
+                    raise SetupError(f"unexpected prebuilt binary in manifest: {name}")
+                entries.append((digest, name))
+        if not entries:
+            raise SetupError("prebuilt manifest.sha256 is empty")
+        present = {name for _, name in entries}
+        if suite_needs_verify(vm.suite) and "verify-rizzdb-experiment.gz" not in present:
+            raise SetupError(
+                f"prebuilt manifest missing verify-rizzdb-experiment.gz for suite {vm.suite}"
+            )
+        check_lines = []
+        for digest, name in entries:
+            local_gz = os.path.join(stage, name)
+            must(
+                run(
+                    ["gcloud", "storage", "cp", f"{prefix}/{name}", local_gz],
+                    stdout=subprocess.DEVNULL,
+                ),
+                f"prebuilt binary download {name}",
+            )
+            check_lines.append(f"{digest}  {local_gz}\n")
+        must(
+            run(
+                ["sha256sum", "-c", "-"],
+                input="".join(check_lines).encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+            ),
+            "prebuilt binary checksum",
+        )
+        for _, name in entries:
+            attr, dest_name = PREBUILT_DEST[name]
+            dest_dir = getattr(vm, attr)
+            os.makedirs(dest_dir, exist_ok=True)
+            dest_path = os.path.join(dest_dir, dest_name)
+            with gzip.open(os.path.join(stage, name), "rb") as fin, open(dest_path, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            os.chmod(dest_path, 0o755)
+    append(f"{vm.out}/host.txt", "build_source: ci-prebuilt\nbuild_seconds: 0\n")
+
+
+def setup(vm):
+    """The VM's setup: tools, disks, host.txt, the source, and binaries (either CI-prebuilt
+    from GCS or built on the VM). A failing step raises SetupError."""
+    say(f"run={vm.run} commit={vm.commit} suite={vm.suite} start={now_iso()}")
+    if vm.suite != "list" and vm.suite not in SUITES:
+        raise SetupError(f"unknown suite {vm.suite}")
+    raise_open_files()
+    # Disks: the local NVMe SSD and the pd-balanced comparison disk.
+    must(run(["apt-get", "update", "-qq"]))
+    must(run(["apt-get", "install", "-y", "-qq", *PACKAGES], stdout=subprocess.DEVNULL))
+    mount_disk(NVME_DEVICE, vm.nvme)
+    mount_disk(PD_DEVICE, vm.pd)
+    host_info(vm)
+    # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM
+    # started with this program directly clones it here.
+    if not os.path.isdir(f"{vm.repo}/.git"):
+        clone_repo(vm)
+    os.chdir(vm.repo)
+    if vm.prebuilt:
+        install_prebuilt_bins(vm)
+        if suite_needs_cargo(vm.suite):
+            install_rust_toolchain()
+    else:
+        install_rust_toolchain()
+        t0 = int(time.time())
+        must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench"]))
+        append(f"{vm.out}/host.txt", f"build_seconds: {int(time.time()) - t0}\n")
+        must(
+            run(
+                ["cargo", "build", "--release", "-q", "-p", "rizzdb-bench", "--features", "verify"],
+                env=dict(os.environ, CARGO_TARGET_DIR="target/verify"),
+            )
+        )
     upload(vm)
 
 
@@ -2094,6 +2195,7 @@ def job_from_metadata(vm):
     vm.project = md("project/project-id") or ""
     vm.zone = (md("instance/zone") or "").rsplit("/", 1)[-1]
     vm.name = md("instance/name") or ""
+    vm.prebuilt = (md("instance/attributes/nexdb-prebuilt") or "").strip() == "1"
 
 
 def vm_main(vm):

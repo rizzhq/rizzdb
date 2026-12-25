@@ -40,23 +40,20 @@ SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 
-# The Cloud Run measurement job (docs/project/bench-gcp.md, "Cloud Run job"): one job, built from the
-# demo's image of a commit and the caller's sources, executed once per launch.
-JOB_REGION = os.environ.get("BENCH_JOB_REGION", "europe-west1")
-JOB_REPO = f"{JOB_REGION}-docker.pkg.dev/{PROJECT}/rizzdb-demo"
-JOB_NAME = "rizzdb-bench-job"
-MAX_JOBS_PER_DAY = int(os.environ.get("BENCH_MAX_JOBS_PER_DAY", "20"))
-MAX_JOB_TASKS = 60
-MAX_JOB_SRC = 256 * 1024
-SRC_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
-CLOUDBUILD = (
-    f"https://cloudbuild.googleapis.com/v1/projects/{PROJECT}/locations/{JOB_REGION}/builds"
-)
-RUN_JOB = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{JOB_REGION}/jobs/{JOB_NAME}"
-# The `slim` tag as resolved on 2026-11-28 (as cloudbuild.yaml).
-SDK_IMAGE = (
-    "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:"
-    "58661d3e1ea51bdf05fb4cb536467f186dd14304eb128ea0a2184653b2dce548"
+# Prebuilt benchmark binaries uploaded by GitHub Actions (docs/project/bench-gcp.md).
+# Stored under `bins/<commit>/<name>` in the results bucket so runs on the same commit reuse
+# CI builds without polluting `runs/` and each upload stays well below Cloud Run's 32 MiB limit.
+MAX_BIN_BYTES = int(os.environ.get("BENCH_MAX_BIN_BYTES", str(24 * 1024 * 1024)))
+ALLOWED_BINS = frozenset(
+    {
+        "manifest.sha256",
+        "rizzdb-experiment.gz",
+        "rizzdb-memory.gz",
+        "rizzdb-sqlbench.gz",
+        "rizzdb-server.gz",
+        "rizzdb-demo-shop.gz",
+        "verify-rizzdb-experiment.gz",
+    }
 )
 
 # (connect, read) seconds for every outbound request; the session's own token refresh is
@@ -172,13 +169,13 @@ def read_object(name):
     return r.status_code, r.content
 
 
-def write_object(name, data):
+def write_object(name, data, content_type="text/plain"):
     r = call(
         "POST",
         f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o",
         params={"uploadType": "media", "name": name},
         data=data,
-        headers={"Content-Type": "text/plain"},
+        headers={"Content-Type": content_type},
     )
     r.raise_for_status()
 
@@ -211,6 +208,7 @@ def create_run():
     body = request.get_json(force=True, silent=True) or {}
     run, suite = body.get("run", ""), body.get("suite", "smoke")
     commit, machine = body.get("commit", ""), body.get("machine", MACHINES[0])
+    prebuilt = bool(body.get("prebuilt", False))
     hours = int(body.get("hours", MAX_HOURS))
     if not RUN_RE.match(run) or not SUITE_RE.match(suite) or not COMMIT_RE.match(commit):
         return jsonify(error="run [a-z0-9-]{1,40}, suite [a-z0-9-]{1,32}, commit = 40 hex"), 400
@@ -229,8 +227,22 @@ def create_run():
         existing, _ = objects(f"runs/{run}/")
         if existing:
             return jsonify(error="run id already used"), 409
+        if prebuilt:
+            code, _ = read_object(f"bins/{commit}/manifest.sha256")
+            if code != 200:
+                return jsonify(error=f"prebuilt binaries not staged for commit {commit}"), 400
         name = f"nexdb-run-{run}"
         disk = f"zones/{ZONE}/diskTypes/pd-balanced"
+        metadata_items = [
+            {"key": "startup-script", "value": BOOTSTRAP},
+            {"key": "nexdb-commit", "value": commit},
+            {"key": "nexdb-suite", "value": suite},
+            {"key": "nexdb-run", "value": run},
+            {"key": "nexdb-bucket", "value": BUCKET},
+            {"key": "nexdb-repo", "value": REPO},
+        ]
+        if prebuilt:
+            metadata_items.append({"key": "nexdb-prebuilt", "value": "1"})
         instance = {
             "name": name,
             "machineType": f"zones/{ZONE}/machineTypes/{machine}",
@@ -271,23 +283,16 @@ def create_run():
             "serviceAccounts": [
                 {"email": "default", "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}
             ],
-            "metadata": {
-                "items": [
-                    {"key": "startup-script", "value": BOOTSTRAP},
-                    {"key": "nexdb-commit", "value": commit},
-                    {"key": "nexdb-suite", "value": suite},
-                    {"key": "nexdb-run", "value": run},
-                    {"key": "nexdb-bucket", "value": BUCKET},
-                    {"key": "nexdb-repo", "value": REPO},
-                ]
-            },
+            "metadata": {"items": metadata_items},
         }
         r = call("POST", f"{COMPUTE}/instances", json=instance)
         if r.status_code >= 300:
             return jsonify(error="compute API", detail=r.json()), 502
         at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
         write_object(f"gw/launches/{today}/{run}", f"{commit} {suite} {machine} {at}Z")
-    return jsonify(run=run, instance=name, machine=machine, suite=suite, commit=commit), 202
+    return jsonify(
+        run=run, instance=name, machine=machine, suite=suite, commit=commit, prebuilt=prebuilt
+    ), 202
 
 
 @app.get("/runs/<run>")
@@ -330,159 +335,31 @@ def serial(run):
     return jsonify(next=body.get("next"), contents=body.get("contents", "")[-200_000:])
 
 
-def job_build(run, commit, src, tasks):
-    """The Cloud Build request of one job launch: build and push the image from the demo's
-    image of `commit` and the sources `src` (base64 of a tar.gz with a Dockerfile), then deploy
-    the job with it and execute it once (`tasks` tasks, one at a time, each a fresh instance
-    of 1 vCPU and 512 MiB; the tasks see BENCH_RUN)."""
-    tag = f"{JOB_REPO}/{JOB_NAME}:{run}"
-    build = (
-        f'set -e; mkdir job && cd job && echo "$$SRC" | base64 -d | tar xzf - && '
-        f"docker build --build-arg DEMO_IMAGE={JOB_REPO}/rizzdb-demo-shop:{commit} "
-        f"-t {tag} . && docker push {tag}"
-    )
-    deploy = [
-        "run",
-        "jobs",
-        "deploy",
-        JOB_NAME,
-        f"--image={tag}",
-        f"--region={JOB_REGION}",
-        f"--project={PROJECT}",
-        "--cpu=1",
-        "--memory=512Mi",
-        f"--tasks={tasks}",
-        "--parallelism=1",
-        "--max-retries=0",
-        "--task-timeout=300s",
-        f"--set-env-vars=BENCH_RUN={run}",
-        "--labels=purpose=nexdb-bench",
-        "--execute-now",
-        "--quiet",
-    ]
-    return {
-        "steps": [
-            {
-                "name": "gcr.io/cloud-builders/docker",
-                "entrypoint": "bash",
-                "args": ["-c", build],
-                "env": [f"SRC={src}"],
-            },
-            {"name": SDK_IMAGE, "entrypoint": "gcloud", "args": deploy},
-        ],
-        "options": {"logging": "CLOUD_LOGGING_ONLY", "machineType": "E2_HIGHCPU_8"},
-        "timeout": "1800s",
-    }
-
-
-def job_execution(run):
-    """The job's execution launched for `run` (its tasks see BENCH_RUN=run), or None."""
-    r = call("GET", f"{RUN_JOB}/executions", params={"pageSize": "50"})
-    if r.status_code != 200:
-        return None
-    for e in r.json().get("executions", []):
-        for c in e.get("template", {}).get("containers", []):
-            if {"name": "BENCH_RUN", "value": run} in c.get("env", []):
-                return e
-    return None
-
-
-def job_running():
-    """Whether an execution of the job has not completed."""
-    r = call("GET", f"{RUN_JOB}/executions", params={"pageSize": "50"})
-    if r.status_code != 200:
-        return False
-    return any(not e.get("completionTime") for e in r.json().get("executions", []))
-
-
-# The pages of `entries:list` read for one answer: an empty page with a token only says the
-# search has not finished.
-MAX_LOG_PAGES = 30
-
-
-def job_results(run, since=""):
-    """The result lines the tasks of `run` logged (JSON lines with "run": run), from `since`
-    (the execution's creation time; without a bound the search covers the whole retention)."""
-    body = {
-        "resourceNames": [f"projects/{PROJECT}"],
-        "filter": (
-            f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB_NAME}" '
-            f'AND jsonPayload.run="{run}"' + (f' AND timestamp>="{since}"' if since else "")
-        ),
-        "orderBy": "timestamp asc",
-        "pageSize": 1000,
-    }
-    lines = []
-    for _ in range(MAX_LOG_PAGES):
-        r = call("POST", "https://logging.googleapis.com/v2/entries:list", json=body)
-        r.raise_for_status()
-        answer = r.json()
-        lines += [e["jsonPayload"] for e in answer.get("entries", []) if "jsonPayload" in e]
-        if not answer.get("nextPageToken"):
-            break
-        body["pageToken"] = answer["nextPageToken"]
-    return lines
-
-
-@app.post("/jobs")
-def create_job():
-    body = request.get_json(force=True, silent=True) or {}
-    run, commit, src = body.get("run", ""), body.get("commit", ""), body.get("src", "")
-    try:
-        tasks = int(body.get("tasks", 30))
-    except (TypeError, ValueError):
-        tasks = 0
-    if not RUN_RE.match(run) or not COMMIT_RE.match(commit):
-        return jsonify(error="run [a-z0-9-]{1,40}, commit = 40 hex (a deployed demo image)"), 400
-    if not 1 <= tasks <= MAX_JOB_TASKS:
-        return jsonify(error=f"tasks 1..{MAX_JOB_TASKS}"), 400
-    if not src or len(src) > MAX_JOB_SRC or not SRC_RE.match(src):
-        return jsonify(error=f"src: base64 of a tar.gz, at most {MAX_JOB_SRC} characters"), 400
-    with _launch_lock:
-        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        launched, _ = objects(f"gw/jobs/{today}/")
-        if len(launched) >= MAX_JOBS_PER_DAY:
-            return jsonify(error=f"daily job limit {MAX_JOBS_PER_DAY} reached"), 429
-        existing, _ = objects(f"jobs/{run}/")
-        if existing:
-            return jsonify(error="run id already used"), 409
-        if job_running():
-            return jsonify(error="an execution of the job is still running"), 409
-        r = call("POST", CLOUDBUILD, json=job_build(run, commit, src, tasks))
-        if r.status_code >= 300:
-            return jsonify(error="cloud build API", detail=r.json()), 502
-        build = r.json().get("metadata", {}).get("build", {}).get("id", "")
-        write_object(f"jobs/{run}/launch", f"{build} {commit} {tasks}")
-        write_object(f"gw/jobs/{today}/{run}", f"{build} {commit} {tasks}")
-    return jsonify(run=run, build=build, commit=commit, tasks=tasks), 202
-
-
-@app.get("/jobs/<run>")
-def get_job(run):
-    if not RUN_RE.match(run):
-        return jsonify(error="bad run id"), 400
-    code, launch = read_object(f"jobs/{run}/launch")
-    if code != 200:
-        return jsonify(error="not found"), 404
-    build, commit, tasks = launch.decode().split()
-    r = call("GET", f"{CLOUDBUILD}/{build}")
-    build_status = r.json().get("status") if r.status_code == 200 else None
-    execution = job_execution(run)
-    results = job_results(run, (execution or {}).get("createTime", ""))
-    failed = build_status in ("FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED")
+@app.get("/bins/<commit>")
+def list_bins(commit):
+    if not COMMIT_RE.match(commit):
+        return jsonify(error="commit = 40 hex"), 400
+    prefix = f"bins/{commit}/"
+    names, _ = objects(prefix)
+    code, manifest = read_object(f"{prefix}manifest.sha256")
     return jsonify(
-        run=run,
         commit=commit,
-        tasks=int(tasks),
-        build=build_status,
-        execution=None
-        if execution is None
-        else {
-            "name": execution.get("name", "").rsplit("/", 1)[-1],
-            "succeeded": execution.get("succeededCount", 0),
-            "failed": execution.get("failedCount", 0),
-            "completed": bool(execution.get("completionTime")),
-        },
-        done=failed or bool(execution and execution.get("completionTime")),
-        results=results,
+        files=sorted(n[len(prefix) :] for n in names),
+        manifest=manifest.decode("utf-8", errors="replace") if code == 200 else None,
     )
+
+
+@app.put("/bins/<commit>/<name>")
+def put_bin(commit, name):
+    if not COMMIT_RE.match(commit):
+        return jsonify(error="commit = 40 hex"), 400
+    if name not in ALLOWED_BINS:
+        return jsonify(error=f"binary name not allowed; allowed: {sorted(ALLOWED_BINS)}"), 400
+    data = request.get_data(cache=False)
+    if not data:
+        return jsonify(error="empty body"), 400
+    if len(data) > MAX_BIN_BYTES:
+        return jsonify(error=f"payload exceeds {MAX_BIN_BYTES} bytes"), 413
+    content_type = "text/plain" if name.endswith(".sha256") else "application/gzip"
+    write_object(f"bins/{commit}/{name}", data, content_type=content_type)
+    return jsonify(commit=commit, name=name, bytes=len(data)), 200

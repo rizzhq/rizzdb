@@ -29,19 +29,24 @@ below v1 readiness, excluding `experimental/`):
    parser in `rizzdb-core` (`IS-p090`), enforce rules via `clippy.toml` and
    `cargo xtask check-disallowed` (`IS-dncb`), and verify `>= 85%` `O(N)` coverage with an
    exhaustive `N`-vs-`4N` Drift Coverage Oracle and server drift telemetry (`IS-knzh`, `ADR-0113`).
-2. **[MS-0010 — Single-node analytical scaling](../records/milestones/0010-scaling-on-one-node-and-beyond.md):**
+2. **[MS-0048 — Standalone static Linux builds and global allocator evaluation](../records/milestones/0048-standalone-static-linux-builds-and-global.md):**
+   Building on `MS-0047`'s `CountingAlloc<A>` and drift/RSS pressure tests, evaluate static
+   `musl` builds paired with a production multithreaded global allocator (`mimalloc` with purge
+   tuning, `jemalloc`, or alternatives) against the portable `glibc` baseline (`ADR-0045`), and
+   deliver zero-dependency Linux release binaries and `FROM scratch` server images.
+3. **[MS-0010 — Single-node analytical scaling](../records/milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
    multi-way join reordering, SIMD `LIKE`, zero-copy high-cardinality text `GROUP BY`, flat join
    hash tables, PK `LIMIT` early-stop, and idle regrouping of insert-only runs.
-3. **[MS-0043 — Native vector type and hybrid search](../records/milestones/0043-native-vector-type-and-hybrid-search.md):**
+4. **[MS-0043 — Native vector type and hybrid search](../records/milestones/0043-native-vector-type-and-hybrid-search.md):**
    Native `VECTOR(N)` type with `pgvector`-compatible distance operators, MVCC-consistent
    manifest-registered vector index segments, and single-query hybrid search (BM25 + vector +
    facets via RRF/weighted fusion) ahead of the v1.0 format freeze.
-4. **[MS-0035 — Real-world application workloads: analytics and search stacks on one engine](../records/milestones/0035-real-world-application-workloads-analytics-and.md):**
+5. **[MS-0035 — Real-world application workloads: analytics and search stacks on one engine](../records/milestones/0035-real-world-application-workloads-analytics-and.md):**
    Schemas and query shapes from real open-source stacks that run PostgreSQL + ClickHouse /
    OpenSearch today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured head-to-head
    against the reference databases.
-5. **[MS-0025 — Production durability, HA, and replication](../records/milestones/0025-production-durability-ha-and-replication.md):**
+6. **[MS-0025 — Production durability, HA, and replication](../records/milestones/0025-production-durability-ha-and-replication.md):**
    Frozen versioned on-disk format with forward-compatible post-v1 hooks and cross-version upgrade
    paths, instant Copy-on-Write local database cloning/branching (`IS-2zwe`), primary-follower
    streaming WAL replication, continuous WAL archiving, PITR, and cross-host restore drills.
