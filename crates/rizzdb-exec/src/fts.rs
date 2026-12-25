@@ -350,6 +350,56 @@ pub(crate) fn decorate_batch(
     Ok(batch)
 }
 
+/// Evaluates the BM25 Top-K candidate page for `fts.top_k` (including score ties when `tk.ties`
+/// is set) without fetching table rows. Returns `Ok(None)` when the `top_k` fast path does not
+/// apply (for example when non-FTS predicates could not be answered exactly by bitmaps).
+pub(crate) fn rank_top_k_page(
+    fts: &Fts,
+    t: TableId,
+    def: &TableDef,
+    within_top_k: Option<&Candidates>,
+    top_k_empty: bool,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<Vec<(RowId, f32)>>> {
+    let Some(tk) = &fts.top_k else {
+        return Ok(None);
+    };
+    let indexes = storage.indexes_of(t);
+    let mut wheres: Vec<Spec> = Vec::new();
+    let mut null_where = false;
+    for k in &fts.wheres {
+        match resolve(&fts.calls[*k], def, &indexes, Default::None, env)? {
+            Some(s) if !wheres.contains(&s) => wheres.push(s),
+            Some(_) => {}
+            None => null_where = true,
+        }
+    }
+    let default = match wheres.as_slice() {
+        [one] if !null_where => Default::Spec(one),
+        [] if null_where => Default::Null,
+        _ => Default::None,
+    };
+    let specs = fts
+        .calls
+        .iter()
+        .map(|c| resolve(c, def, &indexes, default, env))
+        .collect::<Result<Vec<_>>>()?;
+    if null_where {
+        return Ok(Some(Vec::new()));
+    }
+    let top_k_filter_ok = fts.non_fts_facts.conjuncts == 0 || within_top_k.is_some() || top_k_empty;
+    if !(top_k_filter_ok && wheres.len() == 1 && specs[tk.order].as_ref() == Some(&wheres[0])) {
+        return Ok(None);
+    }
+    if top_k_empty || tk.ask == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let spec = &wheres[0];
+    let page = storage.fts_ranked(&spec.index, &spec.query, within_top_k, tk.ask, tk.ties)?;
+    Ok(Some(page))
+}
+
 /// The table read by the full-text path: uses `fts_ranked` with optional `within_top_k` when
 /// `top_k` applies, else delegates matched candidates to `read_matched` (which runs unified
 /// `choose_with_base` for bitmap/JSON-bitmap intersection and ordered-stop prefiltering) or
@@ -407,8 +457,12 @@ pub(crate) fn open<'a>(
         };
         held.grow(page.len().saturating_mul(32))?;
         let mut set = Candidates::new();
+        // The page's rows, in its rank order: the sort keeps that order among equal keys.
+        let mut order: Vec<RowId> = Vec::with_capacity(page.len());
         for (id, _) in &page {
-            set.insert(id.sequence);
+            if set.insert(id.sequence) {
+                order.push(*id);
+            }
         }
         let mut computed = Vec::with_capacity(specs.len());
         for (call, s) in fts.calls.iter().zip(&specs) {
@@ -428,13 +482,6 @@ pub(crate) fn open<'a>(
                         .collect(),
                 )),
             });
-        }
-        // The page's rows, in its rank order: the sort keeps that order among equal keys.
-        let mut order: Vec<RowId> = Vec::with_capacity(page.len());
-        for (id, _) in &page {
-            if !order.contains(id) {
-                order.push(*id);
-            }
         }
         let batch = if order.is_empty() {
             None

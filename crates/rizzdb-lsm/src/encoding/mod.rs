@@ -169,6 +169,7 @@ pub enum Checked {
 
 mod analyze;
 mod decode;
+mod decode_int;
 mod for_pack;
 mod fused;
 mod json_shred;

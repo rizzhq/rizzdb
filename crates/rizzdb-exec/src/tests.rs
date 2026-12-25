@@ -1646,3 +1646,152 @@ fn a_keyset_bound_reads_one_side_of_the_index() {
     );
     assert_eq!(ints(&rows), [1, 9]);
 }
+
+#[test]
+fn int16_int32_aggregates_and_fts_late_top_k_ties() {
+    let e = Engine::create(
+        Arc::new(rizzdb_log::SimVfs::new(42)),
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let col = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "m".to_owned(),
+            columns: vec![
+                col("id", DataType::Int32, false),
+                col("grp", DataType::Int16, false),
+                col("sparse_k", DataType::Int32, false),
+                col("val", DataType::Int32, true),
+                col("tag", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut txn = e.begin();
+    for i in 1..=200i32 {
+        let grp = (i % 4) as i16 - 1;
+        let sparse_k = if i % 2 == 0 {
+            i * 100_000
+        } else {
+            -i * 100_000
+        };
+        let val = if i % 10 == 0 {
+            Value::Null
+        } else {
+            Value::Int32(i * 10)
+        };
+        let tag = Value::text(if i % 3 == 0 {
+            "pro laptop"
+        } else {
+            "air laptop"
+        });
+        txn.insert(
+            t,
+            Row::new(vec![
+                Value::Int32(i),
+                Value::Int16(grp),
+                Value::Int32(sparse_k),
+                val,
+                tag,
+            ]),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    e.create_fulltext_index("m_fts", t, vec![ColumnId::new(4)])
+        .unwrap();
+
+    // 1. Ungrouped Int32/Int16 SUM, MIN, MAX, COUNT(DISTINCT).
+    let rows = run(
+        &e,
+        "SELECT SUM(val), MIN(val), MAX(val), COUNT(DISTINCT grp), COUNT(DISTINCT id) FROM m",
+        &[],
+    )
+    .unwrap();
+    let expected_sum: i64 = (1..=200i64).filter(|i| i % 10 != 0).map(|i| i * 10).sum();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Int64(expected_sum),
+            Value::Int32(10),
+            Value::Int32(1990),
+            Value::Int64(4),
+            Value::Int64(200),
+        ]]
+    );
+
+    // 2. Dense single-key Int16 GROUP BY, sparse Int32 GROUP BY, and 2-key (Int16, Text) / (Int16, Int32) GROUP BY.
+    let rows = run(
+        &e,
+        "SELECT grp, COUNT(*), SUM(val), MIN(id), MAX(id) FROM m GROUP BY grp ORDER BY grp",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][0], Value::Int16(-1));
+    assert_eq!(rows[0][1], Value::Int64(50));
+
+    let sparse = run(
+        &e,
+        "SELECT COUNT(*) FROM (SELECT sparse_k, SUM(id) AS s FROM m GROUP BY sparse_k) d",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sparse, vec![vec![Value::Int64(200)]]);
+
+    let pair = run(
+        &e,
+        "SELECT grp, tag, COUNT(*) FROM m GROUP BY grp, tag ORDER BY grp, tag",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(pair.len(), 8);
+
+    // 3. FTS Top-K with many tied BM25 scores and tie-breaker `id ASC` / `id DESC` + `OFFSET`.
+    let asc = run(
+        &e,
+        "SELECT id, tag, bm25() FROM m WHERE fts_match('pro') ORDER BY bm25() DESC, id ASC LIMIT 5",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        asc.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        vec![
+            Value::Int32(3),
+            Value::Int32(6),
+            Value::Int32(9),
+            Value::Int32(12),
+            Value::Int32(15),
+        ]
+    );
+    let desc = run(
+        &e,
+        "SELECT id, tag, bm25() FROM m WHERE fts_match('pro') ORDER BY bm25() DESC, id DESC LIMIT 4",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        desc.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        vec![
+            Value::Int32(198),
+            Value::Int32(195),
+            Value::Int32(192),
+            Value::Int32(189),
+        ]
+    );
+    let off = run(
+        &e,
+        "SELECT id, tag, bm25() FROM m WHERE fts_match('pro') ORDER BY bm25() DESC, id ASC LIMIT 3 OFFSET 2",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        off.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        vec![Value::Int32(9), Value::Int32(12), Value::Int32(15)]
+    );
+}

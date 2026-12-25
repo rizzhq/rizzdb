@@ -9,7 +9,7 @@ use rizzdb_core::{Column, ColumnVec, DataType, F64, Value, ValueRange, reconstru
 use crate::colblock::packed_len;
 
 use super::for_pack::{ForHdr, unbias, unpack_block};
-use super::fused::{FOR_BLOCK, i64_ok, rle_run_of, slice_at, text_value};
+use super::fused::{FOR_BLOCK, rle_run_of, slice_at, text_value};
 use super::{
     Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk, shredded_leaf_key_min_bytes,
 };
@@ -96,21 +96,39 @@ impl ValueChunk {
         // A FOR slot without NULLs unpacks word-wise, one unaligned 8-byte load per value
         // instead of a loop over its bytes.
         if self.validity.is_none()
-            && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut *data)
+            && let Data::For(h) = &self.data
         {
-            let before = v.len();
-            v.reserve(r.len());
-            let base = h.base;
-            let f = if folding { fused.as_deref_mut() } else { None };
-            let result = self.unpack_for(h, r, f, |_, deltas| {
-                v.extend(deltas.iter().map(|d| unbias(base.wrapping_add(*d))));
-            });
-            validity.extend(std::iter::repeat_n(true, v.len() - before));
-            if folding && let Some(f) = fused {
-                f.folded(end, result.is_ok());
+            let res = match &mut *data {
+                ColumnVec::Int16(v) => Some(self.decode_for_int(
+                    h,
+                    r.clone(),
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                ColumnVec::Int32(v) => Some(self.decode_for_int(
+                    h,
+                    r.clone(),
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                ColumnVec::Int64(v) => Some(self.decode_for_int(
+                    h,
+                    r.clone(),
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                _ => None,
+            };
+            if let Some(res) = res {
+                out.debug_assert_parts();
+                return res;
             }
-            out.debug_assert_parts();
-            return result.map_err(rizzdb_core::DecodeError::from);
         }
         // A BOOL or FLOAT slot without NULLs: its bits or bytes read in one loop, as the
         // values one by one (G12 a float, the fold of the extremes or of the two values).
@@ -221,61 +239,23 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result.map_err(rizzdb_core::DecodeError::from);
                 }
-                (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
-                    let before = v.len();
-                    v.reserve(r.len());
-                    let t = self.spec.data_type;
-                    let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is I64");
-                    let mut result = Ok(());
-                    let (mut bmin, mut bmax) = (u64::MAX, 0u64);
-                    let mut any = false;
-                    let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
-                    if r.start < r.end {
-                        let first_blk = r.start / super::ts_codecs::DELTA2_BLOCK;
-                        let last_blk = (r.end - 1) / super::ts_codecs::DELTA2_BLOCK;
-                        'blks: for blk in first_blk..=last_blk {
-                            let blk_start = blk * super::ts_codecs::DELTA2_BLOCK;
-                            let blk_len = super::ts_codecs::DELTA2_BLOCK.min(self.q - blk_start);
-                            let slice = match super::ts_codecs::block_slice(
-                                b, offsets, bytes, blk, "Delta2",
-                            ) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    result = Err(e);
-                                    break;
-                                }
-                            };
-                            if let Err(e) =
-                                super::ts_codecs::decode_delta2_block(slice, blk_len, &mut blk_buf)
-                            {
-                                result = Err(e);
-                                break;
-                            }
-                            let sub_lo = r.start.saturating_sub(blk_start);
-                            let sub_hi = (r.end - blk_start).min(blk_len);
-                            for &x in &blk_buf[sub_lo..sub_hi] {
-                                if x < t_lo || x > t_hi {
-                                    result = Err(format!("G12: {x} is not a value of {t:?}"));
-                                    break 'blks;
-                                }
-                                let bx = super::for_pack::bias(x);
-                                bmin = bmin.min(bx);
-                                bmax = bmax.max(bx);
-                                any = true;
-                                v.push(x);
-                            }
-                        }
-                    }
-                    validity.extend(std::iter::repeat_n(true, v.len() - before));
-                    if folding && let Some(f) = fused {
-                        if any {
-                            f.fold_raw(bmin);
-                            f.fold_raw(bmax);
-                        }
-                        f.folded(end, result.is_ok());
-                    }
+                (Data::Delta2 { offsets, bytes }, ColumnVec::Int16(v)) => {
+                    let res =
+                        self.decode_delta2_int(offsets, bytes, r, v, validity, folding, fused);
                     out.debug_assert_parts();
-                    return result.map_err(rizzdb_core::DecodeError::from);
+                    return res;
+                }
+                (Data::Delta2 { offsets, bytes }, ColumnVec::Int32(v)) => {
+                    let res =
+                        self.decode_delta2_int(offsets, bytes, r, v, validity, folding, fused);
+                    out.debug_assert_parts();
+                    return res;
+                }
+                (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
+                    let res =
+                        self.decode_delta2_int(offsets, bytes, r, v, validity, folding, fused);
+                    out.debug_assert_parts();
+                    return res;
                 }
                 (Data::FloatXor { offsets, bytes }, ColumnVec::Float64(v)) => {
                     let before = v.len();
@@ -327,59 +307,23 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result.map_err(rizzdb_core::DecodeError::from);
                 }
-                (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
-                    let before = v.len();
-                    v.reserve(r.len());
-                    let t = self.spec.data_type;
-                    let mut result = Ok(());
-                    let mut pos = r.start;
-                    if pos < r.end {
-                        match rle_run_of(b, ends, *runs, pos) {
-                            Ok(mut run) => {
-                                while pos < r.end {
-                                    if run >= *runs {
-                                        result = Err("G7: RLE run out of bounds".to_owned());
-                                        break;
-                                    }
-                                    let run_end = match ends.get(b, run, "RLE ends") {
-                                        Ok(e) => e as usize,
-                                        Err(e) => {
-                                            result = Err(e);
-                                            break;
-                                        }
-                                    };
-                                    if run_end <= pos || run_end > self.q {
-                                        result =
-                                            Err("G7: RLE ends not strictly ascending".to_owned());
-                                        break;
-                                    }
-                                    let raw = match values.get(b, run, "RLE values") {
-                                        Ok(w) => w,
-                                        Err(e) => {
-                                            result = Err(e);
-                                            break;
-                                        }
-                                    };
-                                    let x = unbias(raw);
-                                    if !i64_ok(t, x) {
-                                        result = Err(format!("G12: {x} is not a value of {t:?}"));
-                                        break;
-                                    }
-                                    let take = run_end.min(r.end) - pos;
-                                    v.extend(std::iter::repeat_n(x, take));
-                                    pos += take;
-                                    run += 1;
-                                }
-                            }
-                            Err(e) => result = Err(e),
-                        }
-                    }
-                    validity.extend(std::iter::repeat_n(true, v.len() - before));
-                    if folding && let Some(f) = fused {
-                        f.folded(end, result.is_ok());
-                    }
+                (Data::RleI64 { runs, ends, values }, ColumnVec::Int16(v)) => {
+                    let res =
+                        self.decode_rle_int(*runs, ends, values, r, v, validity, folding, fused);
                     out.debug_assert_parts();
-                    return result.map_err(rizzdb_core::DecodeError::from);
+                    return res;
+                }
+                (Data::RleI64 { runs, ends, values }, ColumnVec::Int32(v)) => {
+                    let res =
+                        self.decode_rle_int(*runs, ends, values, r, v, validity, folding, fused);
+                    out.debug_assert_parts();
+                    return res;
+                }
+                (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
+                    let res =
+                        self.decode_rle_int(*runs, ends, values, r, v, validity, folding, fused);
+                    out.debug_assert_parts();
+                    return res;
                 }
                 (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
                     let before = v.len();
@@ -697,67 +641,59 @@ impl ValueChunk {
             out.debug_assert_parts();
             return result.map_err(rizzdb_core::DecodeError::from);
         }
-        // A DICT Int64 slot over at least as many slots as entries: each entry used is decoded
+        // A DICT integer slot over at least as many slots as entries: each entry used is decoded
         // and checked (G12) once, its value shared by the slots holding it.
-        if let (
-            Data::DictI64 {
-                k,
-                entries,
-                width,
-                codes,
-            },
-            ColumnVec::Int64(v),
-        ) = (&self.data, &mut *data)
+        if let Data::DictI64 {
+            k,
+            entries,
+            width,
+            codes,
+        } = &self.data
             && *k <= r.len()
         {
-            let b = self.body();
-            let t = self.spec.data_type;
-            let mut memo: Vec<Option<i64>> = vec![None; *k];
-            v.reserve(r.len());
-            validity.reserve(r.len());
-            let mut result = Ok(());
-            for i in r {
-                if !self.is_valid(i) {
-                    if folding && let Some(f) = fused.as_deref_mut() {
-                        f.nulls += 1;
-                    }
-                    v.push(0); // a NULL slot's placeholder, as `ColumnVec::push_value`
-                    validity.push(false);
-                    continue;
-                }
-                let x = self.code(b, *codes, *width, j, *k).and_then(|code| {
-                    if folding && let Some(f) = fused.as_deref_mut() {
-                        f.fold_code(code);
-                    }
-                    match memo[code] {
-                        Some(x) => Ok(x),
-                        None => {
-                            let x = unbias(entries.get(b, code, "DICT entries")?);
-                            if !i64_ok(t, x) {
-                                return Err(format!("G12: {x} is not a value of {t:?}"));
-                            }
-                            memo[code] = Some(x);
-                            Ok(x)
-                        }
-                    }
-                });
-                match x {
-                    Ok(x) => {
-                        v.push(x);
-                        validity.push(true);
-                        j += 1;
-                    }
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
+            let res = match &mut *data {
+                ColumnVec::Int16(v) => Some(self.decode_dict_int(
+                    *k,
+                    entries,
+                    *width,
+                    *codes,
+                    r.clone(),
+                    j,
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                ColumnVec::Int32(v) => Some(self.decode_dict_int(
+                    *k,
+                    entries,
+                    *width,
+                    *codes,
+                    r.clone(),
+                    j,
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                ColumnVec::Int64(v) => Some(self.decode_dict_int(
+                    *k,
+                    entries,
+                    *width,
+                    *codes,
+                    r.clone(),
+                    j,
+                    v,
+                    validity,
+                    folding,
+                    fused.as_deref_mut(),
+                )),
+                _ => None,
+            };
+            if let Some(res) = res {
+                out.debug_assert_parts();
+                return res;
             }
-            if folding && let Some(f) = fused {
-                f.folded(end, result.is_ok());
-            }
-            out.debug_assert_parts();
-            return result.map_err(rizzdb_core::DecodeError::from);
         }
         let mut sink = crate::decode_sink::BoundedDecodeSink::new("G12: decoded column bytes");
         let mut result = Ok(());
@@ -898,7 +834,8 @@ impl ValueChunk {
                 .map_err(rizzdb_core::DecodeError::from);
         }
         if self.validity.is_none()
-            && let (Data::For(h), ColumnVec::Int64(_)) = (&self.data, out.data())
+            && let (Data::For(h), ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_)) =
+                (&self.data, out.data())
         {
             return self
                 .gather_for(h, sel, out)
@@ -1078,47 +1015,13 @@ impl ValueChunk {
     /// [`ValueChunk::gather`] of a FOR chunk without NULLs: each slot's delta read word-wise
     /// (item A10's unpack) and checked as [`ValueChunk::decode_range`] checks it (G7, G12).
     fn gather_for(&self, h: &ForHdr, sel: &[u32], out: &mut Column) -> Result<(), String> {
-        let b = self.body();
-        let t = self.spec.data_type;
-        let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
-        let packed = h.packed(b);
-        let w = usize::from(h.width);
-        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-        let wide = if w == 0 || w > 56 || packed.len() < 8 {
-            0
-        } else {
-            (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
-        };
         let (data, validity) = out.raw_parts_mut();
-        let ColumnVec::Int64(v) = data else {
-            unreachable!("an Int64 column")
+        let result = match data {
+            ColumnVec::Int16(v) => self.gather_for_int(h, sel, v, validity),
+            ColumnVec::Int32(v) => self.gather_for_int(h, sel, v, validity),
+            ColumnVec::Int64(v) => self.gather_for_int(h, sel, v, validity),
+            _ => unreachable!("an integer column"),
         };
-        v.reserve(sel.len());
-        let before = v.len();
-        let mut result = Ok(());
-        for &i in sel {
-            let i = i as usize;
-            assert!(i < self.puts, "slot {i} of {}", self.puts);
-            let d = if i < wide {
-                let bit = i * w;
-                let o = bit / 8;
-                let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
-                (word >> (bit % 8)) & mask
-            } else {
-                h.delta(b, i)
-            };
-            let Some(raw) = h.base.checked_add(d) else {
-                result = Err("G7: FOR: base + delta overflows".to_owned());
-                break;
-            };
-            let x = unbias(raw);
-            if x < lo || x > hi {
-                result = Err(format!("G12: {x} is not a value of {t:?}"));
-                break;
-            }
-            v.push(x);
-        }
-        validity.extend(std::iter::repeat_n(true, v.len() - before));
         out.debug_assert_parts();
         result
     }

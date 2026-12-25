@@ -1737,3 +1737,145 @@ fn json_shredded_tiled_cap_and_o1_float_zone_check() {
         "non-finite Float64 subcolumn must be rejected with G12, got: {err_inf}"
     );
 }
+
+#[test]
+fn int16_and_int32_bulk_decode_gather_and_select_i64() {
+    for (dt, mk) in [
+        (
+            DataType::Int16,
+            (|x: i64| Value::Int16(i16::try_from(x).expect("i16"))) as fn(i64) -> Value,
+        ),
+        (
+            DataType::Int32,
+            (|x: i64| Value::Int32(i32::try_from(x).expect("i32"))) as fn(i64) -> Value,
+        ),
+    ] {
+        let s = spec(dt, false);
+        // 1. FOR: random-like spread across negative and positive values.
+        let for_vals: Vec<Value> = (0..320i64).map(|i| mk(((i * 97) % 500) - 250)).collect();
+        let (enc, bytes) = encode(s, &for_vals);
+        assert_eq!(enc, Encoding::For, "{dt:?} expected FOR");
+        let z = zone_of(dt, &for_vals);
+        let full =
+            ValueChunk::full_zoned(bytes.clone(), s, for_vals.len() as u32, z.as_ref()).unwrap();
+        let structural = ValueChunk::structural(bytes, s, for_vals.len() as u32).unwrap();
+        assert_eq!(decoded(&full), for_vals);
+        assert_eq!(decoded(&structural), for_vals);
+        let mut f = FusedCheck::new(&structural);
+        let mut col = Column::empty(dt);
+        structural
+            .decode_range(0..for_vals.len(), &mut col, Some(&mut f))
+            .unwrap();
+        f.finish(&structural, z.as_ref()).unwrap();
+        assert_eq!(decoded_of(&col), for_vals);
+
+        let sel = [0u32, 7, 63, 64, 128, 319];
+        let mut gcol = Column::empty(dt);
+        full.gather(&sel, &mut gcol).unwrap();
+        assert_eq!(
+            decoded_of(&gcol),
+            sel.iter()
+                .map(|&i| for_vals[i as usize].clone())
+                .collect::<Vec<_>>()
+        );
+
+        assert!(full.selects_i64());
+        let mut kept = Vec::new();
+        let mut scol = Column::empty(dt);
+        let mut sf = FusedCheck::new(&structural);
+        structural
+            .select_i64(
+                0..for_vals.len(),
+                (-50, 50),
+                Some(&mut sf),
+                &mut kept,
+                &mut scol,
+            )
+            .unwrap();
+        sf.finish(&structural, z.as_ref()).unwrap();
+        let want_idx: Vec<usize> = for_vals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_i64().filter(|&x| (-50..=50).contains(&x)).map(|_| i))
+            .collect();
+        assert_eq!(kept, want_idx);
+        assert_eq!(
+            decoded_of(&scol),
+            want_idx
+                .iter()
+                .map(|&i| for_vals[i].clone())
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Delta2: monotonic series across multiple 128-value blocks.
+        let d2_vals: Vec<Value> = (0..320i64)
+            .map(|i| mk(-10_000 + i * 60 + (i % 5)))
+            .collect();
+        let (enc, bytes) = encode(s, &d2_vals);
+        assert_eq!(enc, Encoding::Delta2, "{dt:?} expected Delta2");
+        let z = zone_of(dt, &d2_vals);
+        let structural = ValueChunk::structural(bytes, s, d2_vals.len() as u32).unwrap();
+        assert!(structural.selects_i64());
+        let mut f = FusedCheck::new(&structural);
+        let mut col = Column::empty(dt);
+        structural
+            .decode_range(0..d2_vals.len(), &mut col, Some(&mut f))
+            .unwrap();
+        f.finish(&structural, z.as_ref()).unwrap();
+        assert_eq!(decoded_of(&col), d2_vals);
+        let mut kept = Vec::new();
+        let mut scol = Column::empty(dt);
+        let mut sf = FusedCheck::new(&structural);
+        structural
+            .select_i64(
+                0..d2_vals.len(),
+                (-5000, 0),
+                Some(&mut sf),
+                &mut kept,
+                &mut scol,
+            )
+            .unwrap();
+        sf.finish(&structural, z.as_ref()).unwrap();
+        let want_idx: Vec<usize> = d2_vals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_i64().filter(|&x| (-5000..=0).contains(&x)).map(|_| i))
+            .collect();
+        assert_eq!(kept, want_idx);
+        assert_eq!(
+            decoded_of(&scol),
+            want_idx
+                .iter()
+                .map(|&i| d2_vals[i].clone())
+                .collect::<Vec<_>>()
+        );
+
+        // 3. RleI64: long runs of identical values.
+        let rle_vals: Vec<Value> = (0..320i64).map(|i| mk((i / 64) * 10 - 20)).collect();
+        let (enc, bytes) = encode(s, &rle_vals);
+        assert_eq!(enc, Encoding::Rle, "{dt:?} expected RLE");
+        let chunk = ValueChunk::full(bytes, s, rle_vals.len() as u32).unwrap();
+        assert_eq!(decoded(&chunk), rle_vals);
+
+        // 4. DictI64: few distinct values, including nullable variant.
+        let sn = spec(dt, true);
+        let dict_vals: Vec<Value> = (0..320i64)
+            .map(|i| {
+                if i % 11 == 0 {
+                    Value::Null
+                } else {
+                    mk(match i % 4 {
+                        0 => -10_000,
+                        1 => 10_000,
+                        2 => -5_000,
+                        _ => 5_000,
+                    })
+                }
+            })
+            .collect();
+        let (enc, bytes) = encode(sn, &dict_vals);
+        assert_eq!(enc, Encoding::Dict, "{dt:?} expected Dict");
+        let chunk = ValueChunk::full(bytes, sn, dict_vals.len() as u32).unwrap();
+        assert_eq!(decoded(&chunk), dict_vals);
+    }
+}

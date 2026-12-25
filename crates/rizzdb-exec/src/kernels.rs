@@ -768,7 +768,10 @@ pub enum Extremes {
 impl Extremes {
     /// An empty accumulator for `data_type` (`is_min` = `true` for `MIN`, `false` for `MAX`).
     pub fn new(data_type: DataType, is_min: bool) -> Self {
-        if data_type.physical() == PhysicalType::I64 {
+        if matches!(
+            data_type.physical(),
+            PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64
+        ) {
             Self::I64 {
                 values: Vec::new(),
                 valid: Vec::new(),
@@ -883,6 +886,34 @@ impl Extremes {
                     unset,
                     is_min: stored_min,
                 },
+                ColumnVec::Int16(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                let x = extreme(src, src_valid, is_min).map(i64::from);
+                keep(&mut values[0], &mut valid[0], unset, x, is_min);
+                true
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int32(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                let x = extreme(src, src_valid, is_min).map(i64::from);
+                keep(&mut values[0], &mut valid[0], unset, x, is_min);
+                true
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
                 ColumnVec::Int64(src),
             ) => {
                 debug_assert_eq!(*stored_min, is_min);
@@ -908,6 +939,103 @@ impl Extremes {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_int_whole<T: Copy + Into<i64>>(
+        src: &[T],
+        src_valid: &[bool],
+        whole_valid: bool,
+        group: &[u32],
+        is_min: bool,
+        values: &mut [i64],
+        valid: &mut [bool],
+        unset: &mut usize,
+    ) {
+        if whole_valid {
+            if *unset == 0 {
+                if is_min {
+                    for (&x, &g) in src.iter().zip(group) {
+                        let m = &mut values[g as usize];
+                        *m = (*m).min(x.into());
+                    }
+                } else {
+                    for (&x, &g) in src.iter().zip(group) {
+                        let m = &mut values[g as usize];
+                        *m = (*m).max(x.into());
+                    }
+                }
+            } else if is_min {
+                for (&x, &g) in src.iter().zip(group) {
+                    let idx = g as usize;
+                    values[idx] = values[idx].min(x.into());
+                    if !valid[idx] {
+                        valid[idx] = true;
+                        *unset -= 1;
+                    }
+                }
+            } else {
+                for (&x, &g) in src.iter().zip(group) {
+                    let idx = g as usize;
+                    values[idx] = values[idx].max(x.into());
+                    if !valid[idx] {
+                        valid[idx] = true;
+                        *unset -= 1;
+                    }
+                }
+            }
+        } else if is_min {
+            for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                if ok {
+                    let idx = g as usize;
+                    values[idx] = values[idx].min(x.into());
+                    if !valid[idx] {
+                        valid[idx] = true;
+                        *unset -= 1;
+                    }
+                }
+            }
+        } else {
+            for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                if ok {
+                    let idx = g as usize;
+                    values[idx] = values[idx].max(x.into());
+                    if !valid[idx] {
+                        valid[idx] = true;
+                        *unset -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_int_rows<T: Copy + Into<i64>>(
+        src: &[T],
+        src_valid: &[bool],
+        rows: &[usize],
+        group: &[u32],
+        is_min: bool,
+        values: &mut [i64],
+        valid: &mut [bool],
+        unset: &mut usize,
+    ) {
+        for (&r, &g) in rows.iter().zip(group) {
+            if !src_valid[r] {
+                continue;
+            }
+            let x = src[r].into();
+            let idx = g as usize;
+            if is_min {
+                values[idx] = values[idx].min(x);
+            } else {
+                values[idx] = values[idx].max(x);
+            }
+            if !valid[idx] {
+                valid[idx] = true;
+                *unset -= 1;
+            }
+        }
+    }
+
     /// Accumulates every row of `col` into `self` for each group `group[i]` without a row list.
     pub fn accumulate_whole(&mut self, col: &Column, group: &[u32], is_min: bool) {
         let src_valid = col.validity();
@@ -920,64 +1048,61 @@ impl Extremes {
                     unset,
                     is_min: stored_min,
                 },
+                ColumnVec::Int16(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                Self::accumulate_int_whole(
+                    src,
+                    src_valid,
+                    whole_valid,
+                    group,
+                    is_min,
+                    values,
+                    valid,
+                    unset,
+                );
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int32(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                Self::accumulate_int_whole(
+                    src,
+                    src_valid,
+                    whole_valid,
+                    group,
+                    is_min,
+                    values,
+                    valid,
+                    unset,
+                );
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
                 ColumnVec::Int64(src),
             ) => {
                 debug_assert_eq!(*stored_min, is_min);
-                if whole_valid {
-                    if *unset == 0 {
-                        if is_min {
-                            for (&x, &g) in src.iter().zip(group) {
-                                let m = &mut values[g as usize];
-                                *m = (*m).min(x);
-                            }
-                        } else {
-                            for (&x, &g) in src.iter().zip(group) {
-                                let m = &mut values[g as usize];
-                                *m = (*m).max(x);
-                            }
-                        }
-                    } else if is_min {
-                        for (&x, &g) in src.iter().zip(group) {
-                            let idx = g as usize;
-                            values[idx] = values[idx].min(x);
-                            if !valid[idx] {
-                                valid[idx] = true;
-                                *unset -= 1;
-                            }
-                        }
-                    } else {
-                        for (&x, &g) in src.iter().zip(group) {
-                            let idx = g as usize;
-                            values[idx] = values[idx].max(x);
-                            if !valid[idx] {
-                                valid[idx] = true;
-                                *unset -= 1;
-                            }
-                        }
-                    }
-                } else if is_min {
-                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
-                        if ok {
-                            let idx = g as usize;
-                            values[idx] = values[idx].min(x);
-                            if !valid[idx] {
-                                valid[idx] = true;
-                                *unset -= 1;
-                            }
-                        }
-                    }
-                } else {
-                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
-                        if ok {
-                            let idx = g as usize;
-                            values[idx] = values[idx].max(x);
-                            if !valid[idx] {
-                                valid[idx] = true;
-                                *unset -= 1;
-                            }
-                        }
-                    }
-                }
+                Self::accumulate_int_whole(
+                    src,
+                    src_valid,
+                    whole_valid,
+                    group,
+                    is_min,
+                    values,
+                    valid,
+                    unset,
+                );
             }
             (
                 Self::F64 {
@@ -1144,25 +1269,40 @@ impl Extremes {
                     unset,
                     is_min: stored_min,
                 },
+                ColumnVec::Int16(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                Self::accumulate_int_rows(
+                    src, src_valid, rows, group, is_min, values, valid, unset,
+                );
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int32(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                Self::accumulate_int_rows(
+                    src, src_valid, rows, group, is_min, values, valid, unset,
+                );
+            }
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
                 ColumnVec::Int64(src),
             ) => {
                 debug_assert_eq!(*stored_min, is_min);
-                for (&r, &g) in rows.iter().zip(group) {
-                    if !src_valid[r] {
-                        continue;
-                    }
-                    let x = src[r];
-                    let idx = g as usize;
-                    if is_min {
-                        values[idx] = values[idx].min(x);
-                    } else {
-                        values[idx] = values[idx].max(x);
-                    }
-                    if !valid[idx] {
-                        valid[idx] = true;
-                        *unset -= 1;
-                    }
-                }
+                Self::accumulate_int_rows(
+                    src, src_valid, rows, group, is_min, values, valid, unset,
+                );
             }
             (
                 Self::F64 {
@@ -1274,11 +1414,22 @@ impl Extremes {
     }
 
     /// Consumes the accumulator into a typed output [`Column`] of type `out_type`.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn into_column(self, out_type: DataType) -> Column {
         match self {
-            Self::I64 { values, valid, .. } => {
-                Column::typed(out_type, ColumnVec::Int64(values), valid)
-            }
+            Self::I64 { values, valid, .. } => match out_type.physical() {
+                PhysicalType::I16 => Column::typed(
+                    out_type,
+                    ColumnVec::Int16(values.into_iter().map(|x| x as i16).collect()),
+                    valid,
+                ),
+                PhysicalType::I32 => Column::typed(
+                    out_type,
+                    ColumnVec::Int32(values.into_iter().map(|x| x as i32).collect()),
+                    valid,
+                ),
+                _ => Column::typed(out_type, ColumnVec::Int64(values), valid),
+            },
             Self::F64 { values, valid, .. } => {
                 Column::typed(out_type, ColumnVec::Float64(values), valid)
             }
