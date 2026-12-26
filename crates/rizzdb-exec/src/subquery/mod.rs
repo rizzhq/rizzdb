@@ -53,48 +53,60 @@ pub(crate) fn plain(s: &BoundSelect) -> bool {
     ok
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmptySkip {
+    Never,
+    OnEmptyFrom,
+    OnEmptyFiltered,
+}
+
 fn for_each_uncorrelated_with_scope(
     s: &mut BoundSelect,
-    f: &mut dyn FnMut(&mut TypedExpr, bool) -> Result<()>,
+    f: &mut dyn FnMut(&mut TypedExpr, EmptySkip) -> Result<()>,
 ) -> Result<()> {
     let ungrouped_agg = s.group_by.is_empty() && crate::aggregate::aggregates(s);
     if let Some(BoundFrom::TableFunc { args, .. }) = &mut s.from {
         for a in args {
-            uncorrelated_in(a, false, false, f)?;
+            uncorrelated_in(a, EmptySkip::Never, false, f)?;
         }
     }
     for j in &mut s.joins {
         if let BoundFrom::TableFunc { args, .. } = &mut j.right {
             for a in args {
-                uncorrelated_in(a, false, false, f)?;
+                uncorrelated_in(a, EmptySkip::Never, false, f)?;
             }
         }
         if let Some(on) = &mut j.on {
-            uncorrelated_in(on, true, false, f)?;
+            uncorrelated_in(on, EmptySkip::OnEmptyFrom, false, f)?;
         }
     }
     if let Some(fl) = &mut s.filter {
-        uncorrelated_in(fl, true, false, f)?;
+        uncorrelated_in(fl, EmptySkip::OnEmptyFrom, false, f)?;
     }
     for g in &mut s.group_by {
-        uncorrelated_in(g, true, false, f)?;
+        uncorrelated_in(g, EmptySkip::OnEmptyFiltered, false, f)?;
     }
+    let post_filter = if ungrouped_agg {
+        EmptySkip::Never
+    } else {
+        EmptySkip::OnEmptyFiltered
+    };
     if let Some(h) = &mut s.having {
-        uncorrelated_in(h, !ungrouped_agg, ungrouped_agg, f)?;
+        uncorrelated_in(h, post_filter, ungrouped_agg, f)?;
     }
     for p in &mut s.projections {
-        uncorrelated_in(&mut p.expr, !ungrouped_agg, ungrouped_agg, f)?;
+        uncorrelated_in(&mut p.expr, post_filter, ungrouped_agg, f)?;
     }
     for o in &mut s.order_by {
         if let rizzdb_sql::BoundOrderTarget::Expr(e) = &mut o.target {
-            uncorrelated_in(e, !ungrouped_agg, ungrouped_agg, f)?;
+            uncorrelated_in(e, post_filter, ungrouped_agg, f)?;
         }
     }
     if let Some(l) = &mut s.limit_expr {
-        uncorrelated_in(l, false, false, f)?;
+        uncorrelated_in(l, EmptySkip::Never, false, f)?;
     }
     if let Some(o) = &mut s.offset_expr {
-        uncorrelated_in(o, false, false, f)?;
+        uncorrelated_in(o, EmptySkip::Never, false, f)?;
     }
     Ok(())
 }
@@ -108,19 +120,19 @@ fn for_each_uncorrelated(
 
 fn uncorrelated_in(
     e: &mut TypedExpr,
-    skip_on_empty_from: bool,
+    empty_skip: EmptySkip,
     skip_inside_agg: bool,
-    f: &mut dyn FnMut(&mut TypedExpr, bool) -> Result<()>,
+    f: &mut dyn FnMut(&mut TypedExpr, EmptySkip) -> Result<()>,
 ) -> Result<()> {
     if let TypedExpr::InSubquery { expr, subquery, .. } = e
         && subquery.outer_refs.is_empty()
     {
-        uncorrelated_in(expr, skip_on_empty_from, skip_inside_agg, f)?;
-        return f(e, skip_on_empty_from);
+        uncorrelated_in(expr, empty_skip, skip_inside_agg, f)?;
+        return f(e, empty_skip);
     }
     if let Some(sub) = subquery_of(e) {
         if sub.outer_refs.is_empty() {
-            return f(e, skip_on_empty_from);
+            return f(e, empty_skip);
         }
         return Ok(());
     }
@@ -130,9 +142,9 @@ fn uncorrelated_in(
             TypedExpr::Func { name, .. } => rizzdb_sql::grouping::is_agg_func(name),
             _ => false,
         } {
-        true
+        EmptySkip::OnEmptyFiltered
     } else {
-        skip_on_empty_from
+        empty_skip
     };
     let mut err: Option<Error> = None;
     e.for_each_child_mut(|c| {
@@ -161,7 +173,7 @@ pub(crate) struct Sub {
     pub(crate) kind: Kind,
     pub(crate) plan: Box<Statement>,
     pub(crate) column: DataType,
-    pub(crate) skip_on_empty_from: bool,
+    pub(crate) empty_skip: EmptySkip,
 }
 
 /// A materialized or recursive CTE planned for execution inside [`Statement::WithCtes`].
@@ -294,15 +306,13 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
         if let Some((s1, columns1)) = split_correlated(s, columns) {
             return plan(&s1, &columns1);
         }
-        if correlated_in(s) {
-            return None;
-        }
+        return None;
     }
     let mut select = s.clone();
     let mut subs = Vec::new();
     let mut ok = true;
-    let _ = for_each_uncorrelated_with_scope(&mut select, &mut |e, skip_on_empty_from| {
-        match sub_of(e, skip_on_empty_from) {
+    let _ = for_each_uncorrelated_with_scope(&mut select, &mut |e, empty_skip| {
+        match sub_of(e, empty_skip) {
             Some(sub) => subs.push(sub),
             None => ok = false,
         }
@@ -328,7 +338,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     })
 }
 
-fn sub_of(e: &TypedExpr, skip_on_empty_from: bool) -> Option<Sub> {
+fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
     let (kind, q) = match e {
         TypedExpr::ScalarSubquery { subquery, ty } => (Kind::Scalar(*ty), subquery),
         TypedExpr::Exists { subquery, negated } => (Kind::Exists(*negated), subquery),
@@ -348,7 +358,7 @@ fn sub_of(e: &TypedExpr, skip_on_empty_from: bool) -> Option<Sub> {
         kind,
         plan: Box::new(plan(q, &columns)?),
         column,
-        skip_on_empty_from,
+        empty_skip,
     })
 }
 
@@ -788,13 +798,31 @@ impl Statement {
     }
 }
 
-/// Returns `true` iff `select`'s `FROM` + `JOIN`s (without outer `WHERE`/subqueries) produce 0 rows.
-fn from_is_empty(select: &BoundSelect, env: Env<'_>, storage: &dyn Storage) -> Result<bool> {
+/// Returns `true` iff `select`'s `FROM` + `JOIN`s (plus pure non-subquery `WHERE` conjuncts when
+/// `keep_filter` is true) produce 0 rows.
+fn probe_is_empty(
+    select: &BoundSelect,
+    keep_filter: bool,
+    env: Env<'_>,
+    storage: &dyn Storage,
+) -> Result<bool> {
     if select.from.is_none() {
         return Ok(false);
     }
     let mut probe = select.clone();
-    probe.filter = None;
+    probe.filter = if keep_filter {
+        probe.filter.take().and_then(|f| {
+            let mut parts = Vec::new();
+            crate::decorrelate::conjuncts(f, &mut parts);
+            let pure: Vec<TypedExpr> = parts
+                .into_iter()
+                .filter(|c| !crate::decorrelate::has_subquery(c) && !c.is_volatile())
+                .collect();
+            rizzdb_sql::combine_typed_conjuncts(pure)
+        })
+    } else {
+        None
+    };
     probe.group_by.clear();
     probe.having = None;
     probe.order_by.clear();
@@ -899,6 +927,7 @@ fn eval_with_subqueries<'a>(
     let mut sets = Vec::with_capacity(subs.len());
     let mut sub_held = Vec::with_capacity(subs.len());
     let mut empty_from_cache: Option<bool> = None;
+    let mut empty_filtered_cache: Option<bool> = None;
     for sub in subs {
         env.rc.check_cancel()?;
         let soft_in = matches!(sub.kind, Kind::In(false))
@@ -936,16 +965,31 @@ fn eval_with_subqueries<'a>(
                 }
                 return Err(e);
             }
-            Err(e @ Error::CardinalityViolation { .. })
-                if sub.skip_on_empty_from && select.from.is_some() =>
+            Err(e)
+                if !matches!(
+                    e,
+                    Error::QueryCancelled { .. } | Error::MemoryBudgetExceeded { .. }
+                ) && sub.empty_skip != EmptySkip::Never
+                    && select.from.is_some() =>
             {
-                let empty = match empty_from_cache {
-                    Some(v) => v,
-                    None => {
-                        let v = from_is_empty(select, env, storage)?;
-                        empty_from_cache = Some(v);
-                        v
-                    }
+                let empty = match sub.empty_skip {
+                    EmptySkip::OnEmptyFrom => match empty_from_cache {
+                        Some(v) => v,
+                        None => {
+                            let v = probe_is_empty(select, false, env, storage)?;
+                            empty_from_cache = Some(v);
+                            v
+                        }
+                    },
+                    EmptySkip::OnEmptyFiltered => match empty_filtered_cache {
+                        Some(v) => v,
+                        None => {
+                            let v = probe_is_empty(select, true, env, storage)?;
+                            empty_filtered_cache = Some(v);
+                            v
+                        }
+                    },
+                    EmptySkip::Never => false,
                 };
                 if empty {
                     values.push(Value::Null);

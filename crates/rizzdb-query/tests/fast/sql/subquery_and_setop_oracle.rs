@@ -402,3 +402,213 @@ fn set_op_order_by_binds_strictly_against_output_schema() {
         vec![vec![Value::Int64(1)]]
     );
 }
+
+#[test]
+fn exec_subq_r6_correlated_filter_guards_apply_order_empty_where_and_spilled_windows() {
+    use rizzdb_query::{QueryMemoryPool, Statement, StreamItem, prepare_sql};
+    use rizzdb_txn::RowStorage;
+
+    let mut cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        stream_batch_rows: 32,
+        ..EngineConfig::default()
+    };
+    cfg.durable.preallocate = false;
+    let engine = Engine::create(Arc::new(SimVfs::new(0x2806)), cfg).unwrap();
+
+    execute_sql(&engine, "CREATE TABLE t_out (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t_ok (k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t_two (k INT, v INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO t_out VALUES (1, 10), (2, 20)").unwrap();
+    execute_sql(&engine, "INSERT INTO t_ok VALUES (10)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t_two VALUES (10, 100), (20, 1), (20, 2)",
+    )
+    .unwrap();
+
+    // 1. P0 #1: Correlated WHERE must filter out id=2 BEFORE evaluating correlated/uncorrelated
+    // SELECT-list subqueries (which would throw CardinalityViolation on id=2).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT o.id, (SELECT v FROM t_two w WHERE w.k = o.k) \
+             FROM t_out o \
+             WHERE EXISTS (SELECT 1 FROM t_ok ok WHERE ok.k = o.k) \
+             ORDER BY o.id"
+        ),
+        vec![vec![Value::Int32(1), Value::Int32(100)]]
+    );
+    // Same when correlated WHERE filters out ALL rows and SELECT has an uncorrelated multi-row scalar.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT v FROM t_two) \
+             FROM t_out o \
+             WHERE EXISTS (SELECT 1 FROM t_ok ok WHERE ok.k = o.k + 999)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    // 2. P0 #2: Guard-position uncorrelated subqueries in CASE / AND / OR / COALESCE must be
+    // pulled into slots so guarded branches short-circuit cleanly without eager evaluation.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT CASE WHEN (SELECT false) THEN (SELECT 1 / 0) ELSE 42 END"
+        ),
+        vec![vec![Value::Int32(42)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT (SELECT false) AND ((SELECT 1 / 0) = 1)"),
+        vec![vec![Value::Bool(false)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT (SELECT true) OR ((SELECT 1 / 0) = 1)"),
+        vec![vec![Value::Bool(true)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COALESCE((SELECT 7), (SELECT 1 / 0))"),
+        vec![vec![Value::Int32(7)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT CASE (SELECT 1) WHEN (SELECT 1) THEN 99 ELSE (SELECT 1 / 0) END"
+        ),
+        vec![vec![Value::Int32(99)]]
+    );
+    // Unsupported guarded subquery in RIGHT JOIN ON must NOT silently fall through to eager eval.
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT o.id FROM t_out o RIGHT JOIN t_ok ok \
+             ON (o.k = ok.k AND false AND (SELECT 1 / 0) = 1)"
+        )
+        .is_err()
+    );
+
+    // 3. P1 #3: Apply::run must evaluate multi-step volatile expressions row-major (row 0 step 0,
+    // row 0 step 1, row 1 step 0, row 1 step 1), NOT column-major.
+    execute_sql(&engine, "CREATE SEQUENCE apply_ord_seq START 1").unwrap();
+    let seq_rows = query_rows(
+        &engine,
+        "SELECT o.id, \
+                (SELECT nextval('apply_ord_seq') WHERE o.id > 0) AS a, \
+                (SELECT nextval('apply_ord_seq') WHERE o.id > 0) AS b \
+         FROM t_out o ORDER BY o.id",
+    );
+    assert_eq!(
+        seq_rows,
+        vec![
+            vec![Value::Int32(1), Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int32(2), Value::Int64(3), Value::Int64(4)],
+        ]
+    );
+
+    // 4. P1 #4: Uncorrelated SELECT-list scalar subquery with `WHERE false` / empty filtered WHERE
+    // must return 0 rows instead of throwing CardinalityViolation.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT v FROM t_two) FROM t_out WHERE false"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT v FROM t_two) FROM t_out WHERE id = -999"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    // 5. P1 #5 & P2 #6: General spilled window frames (`ROWS`, `GROUPS`, `RANGE`) under a tight
+    // query pool must match in-memory results with exact parity and validate temporal RANGE offsets.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_spill (id INT PRIMARY KEY, k INT, d DATE, v INT, pad TEXT)",
+    )
+    .unwrap();
+    let pad = "w".repeat(160);
+    let vals: Vec<String> = (0..180)
+        .map(|i| {
+            let k = (i / 3) * 10;
+            let day = (i % 28) + 1;
+            format!(
+                "({i}, {k}, DATE '2026-01-{day:02}', {}, '{pad}')",
+                (i % 17) + 1
+            )
+        })
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO win_spill VALUES {}", vals.join(", ")),
+    )
+    .unwrap();
+
+    let mgr = engine.memory_manager();
+    let big_pool = QueryMemoryPool::with_manager(32 << 20, mgr.clone());
+    // Tight pool forces partition spooling to SpillFile while staying above minimum scan batch.
+    let spill_pool = QueryMemoryPool::with_manager(24 * 1024, mgr.clone());
+
+    let run_with_pool =
+        |pool: &Arc<QueryMemoryPool>, sql: &str| -> Result<Vec<Vec<Value>>, Error> {
+            let prep = prepare_sql(sql)?;
+            let st = Arc::new(Statement::new().metered(Some(pool)));
+            let ro = engine.begin_read_only();
+            let mut out = Vec::new();
+            let res = st.run(&ro, || {
+                prep.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(b) = item {
+                        for r in 0..b.len() {
+                            out.push(b.columns().iter().map(|c| c.get(r)).collect());
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            drop(ro);
+            res.map(|_| out)
+        };
+
+    for sql in [
+        // Suffix frame (`CURRENT ROW AND UNBOUNDED FOLLOWING`)
+        "SELECT id, \
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), \
+                COUNT(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), \
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING), \
+                LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING), \
+                NTH_VALUE(v, 2) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 3 FOLLOWING) \
+         FROM win_spill ORDER BY id",
+        // General `GROUPS` frame
+        "SELECT id, \
+                SUM(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), \
+                MIN(v) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING), \
+                LAST_VALUE(k) OVER (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING) \
+         FROM win_spill ORDER BY id",
+        // General `RANGE` frame (both ASC and DESC)
+        "SELECT id, \
+                SUM(v) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING), \
+                MAX(v) OVER (ORDER BY k DESC RANGE BETWEEN 20 PRECEDING AND 10 FOLLOWING), \
+                FIRST_VALUE(k) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) \
+         FROM win_spill ORDER BY id",
+    ] {
+        let want = run_with_pool(&big_pool, sql).unwrap();
+        let got = run_with_pool(&spill_pool, sql).unwrap();
+        assert_eq!(got, want, "spilled window frame mismatch for: {sql}");
+        assert_eq!(spill_pool.used(), 0);
+    }
+
+    // P2 #6: Spilled `LAST_VALUE` with temporal `ORDER BY` and non-interval numeric RANGE offset
+    // must reject identically to in-memory evaluation.
+    let bad_temporal_sql = "SELECT LAST_VALUE(v) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM win_spill";
+    assert!(matches!(
+        run_with_pool(&big_pool, bad_temporal_sql),
+        Err(Error::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        run_with_pool(&spill_pool, bad_temporal_sql),
+        Err(Error::InvalidQuery { .. })
+    ));
+}

@@ -111,8 +111,7 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
             .all(|(i, p)| match &p.expr {
                 TypedExpr::Column(b) => i < width && b.depth == 0 && b.slot.0 == i,
                 e => {
-                    i >= width
-                        && (guarded(e, false).is_some() || guarded_volatile_expr(e).is_some())
+                    i >= width && (guarded(e, true).is_some() || guarded_volatile_expr(e).is_some())
                 }
             })
         && s.projections[width..]
@@ -121,7 +120,7 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
 }
 
 /// `s` as an apply when it is its `FROM` columns followed by correlated (or guarded/volatile)
-/// subqueries (and any pulled volatile guard expressions) and nothing else.
+/// subqueries (and any pulled guard expressions/subqueries) and nothing else.
 pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
     if s.filter.as_ref().is_some_and(needs_apply_eval)
         || s.joins
@@ -153,11 +152,17 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
             _ => return None,
         }
     }
+    if !s.projections[width..]
+        .iter()
+        .any(|p| guarded(&p.expr, false).is_some())
+    {
+        return None;
+    }
     let pulled: Vec<(TypedExpr, DataType)> = s.projections[width..]
         .iter()
         .map(|p| (p.expr.clone(), p.data_type))
         .collect();
-    let steps = pulled_to_steps(&pulled, false, false)?;
+    let steps = pulled_to_steps(&pulled, true, false)?;
     if !steps.iter().any(|st| matches!(st, ApplyStep::Sub(_))) {
         return None;
     }
@@ -282,7 +287,7 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
             kind,
             plan: Box::new(plan(body, &body_columns)?),
             column: sub_column,
-            skip_on_empty_from: false,
+            empty_skip: super::EmptySkip::Never,
         },
         outer,
         own_params,
@@ -548,18 +553,29 @@ impl Apply {
             let b = b?;
             let n = b.len();
             let mut cols = b.into_columns();
-            // Each step's column joins the row as soon as it is computed: a later one's
-            // guard may read it (a `CASE` branch under a subquery or volatile condition).
-            for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
-                let mut out = Column::with_capacity(s.data_type(), n);
-                for i in 0..n {
-                    let row: Vec<Value> = cols.iter().map(|col| col.get(i)).collect();
-                    let v = s.eval_row(memo, &row, env, storage, &mut held)?;
-                    out.try_push(&v)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+            let base_width = cols.len();
+            let mut step_cols: Vec<Column> = self
+                .steps
+                .iter()
+                .map(|s| Column::with_capacity(s.data_type(), n))
+                .collect();
+            let mut row: Vec<Value> = Vec::with_capacity(base_width + self.steps.len());
+            // Evaluate steps row-by-row left-to-right so volatile steps (`nextval`, `random`)
+            // advance in row order while still feeding each step's value into later guards.
+            for i in 0..n {
+                row.clear();
+                for col in &cols {
+                    row.push(col.get(i));
                 }
-                cols.push(out);
+                for (step_idx, (s, memo)) in self.steps.iter().zip(memo.iter_mut()).enumerate() {
+                    let v = s.eval_row(memo, &row, env, storage, &mut held)?;
+                    step_cols[step_idx]
+                        .try_push(&v)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                    row.push(v);
+                }
             }
+            cols.extend(step_cols);
             Ok(ResultBatch::new(cols))
         })))
     }

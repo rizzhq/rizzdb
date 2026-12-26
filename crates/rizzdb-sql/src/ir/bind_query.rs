@@ -157,7 +157,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<Vec<BoundCte>> {
         let mut bound_ctes = Vec::with_capacity(select.ctes.len());
+        let mut seen_cte_names = std::collections::HashSet::with_capacity(select.ctes.len());
         for cte in &select.ctes {
+            if !seen_cte_names.insert(cte.name.clone()) {
+                return Err(Error::InvalidQuery {
+                    message: format!("WITH query name \"{}\" specified more than once", cte.name),
+                });
+            }
             if select.recursive && select_references_table(&cte.query, &cte.name) {
                 let Some(rec_idx) = cte
                     .query

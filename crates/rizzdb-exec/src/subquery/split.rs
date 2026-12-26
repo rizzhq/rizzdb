@@ -306,15 +306,25 @@ pub(crate) fn split_correlated(
             BoundOrderTarget::Expr(e) => outside_aggregates(e, false),
             BoundOrderTarget::OutputSlot(_) => false,
         });
-    if (in_select || in_having) && aggregates && per_group {
-        if !pulled_row_filter {
-            return split_aggregate(s, columns);
-        }
+    let any_post_filter_sub = s1
+        .projections
+        .iter()
+        .any(|p| crate::decorrelate::has_subquery(&p.expr))
+        || s1
+            .having
+            .as_ref()
+            .is_some_and(crate::decorrelate::has_subquery)
+        || s1.order_by.iter().any(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => crate::decorrelate::has_subquery(e),
+            BoundOrderTarget::OutputSlot(_) => false,
+        });
+    if pulled_row_filter && any_post_filter_sub {
         if !ok || pulled.is_empty() {
             return None;
         }
         // Isolate the correlated row-level `WHERE` (and `INNER JOIN ON`) into a derived table so
-        // the outer aggregating query sees plain filtered rows and can then run `split_aggregate`.
+        // `SELECT`/`HAVING`/`ORDER BY` subqueries only execute for rows surviving the `WHERE`
+        // filter (and aggregating queries can subsequently run `split_aggregate`).
         let base_projections: Vec<BoundProjection> = types
             .iter()
             .enumerate()
@@ -376,6 +386,9 @@ pub(crate) fn split_correlated(
         });
         s1.joins.clear();
         return Some((s1, columns.to_vec()));
+    }
+    if (in_select || in_having) && aggregates && per_group {
+        return split_aggregate(s, columns);
     }
     for p in &mut s1.projections {
         pull(&mut p.expr, &mut ok);
@@ -756,9 +769,76 @@ pub(crate) fn has_lazy_uncorrelated(s: &BoundSelect) -> bool {
     found
 }
 
+fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Column(_) | TypedExpr::Literal(_, _) | TypedExpr::Param { .. } => true,
+        TypedExpr::IsNull(x) | TypedExpr::Not(x) | TypedExpr::InSet { expr: x, .. } => {
+            expr_is_pure_infallible(x)
+        }
+        TypedExpr::And(a, b)
+        | TypedExpr::Or(a, b)
+        | TypedExpr::Cmp { lhs: a, rhs: b, .. }
+        | TypedExpr::Like {
+            expr: a,
+            pattern: b,
+            ..
+        } => expr_is_pure_infallible(a) && expr_is_pure_infallible(b),
+        _ => false,
+    }
+}
+
+fn select_is_pure_infallible(q: &BoundSelect) -> bool {
+    if !q.ctes.is_empty()
+        || !q.unions.is_empty()
+        || !q.group_by.is_empty()
+        || q.having.is_some()
+        || q.limit_expr.is_some()
+        || q.offset_expr.is_some()
+    {
+        return false;
+    }
+    let from_ok = |f: &BoundFrom| match f {
+        BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => true,
+        BoundFrom::Subquery { query, .. } => select_is_pure_infallible(query),
+        BoundFrom::TableFunc { .. } => false,
+    };
+    if q.from.as_ref().is_some_and(|f| !from_ok(f)) {
+        return false;
+    }
+    if q.joins
+        .iter()
+        .any(|j| !from_ok(&j.right) || j.on.as_ref().is_some_and(|e| !expr_is_pure_infallible(e)))
+    {
+        return false;
+    }
+    if q.filter
+        .as_ref()
+        .is_some_and(|e| !expr_is_pure_infallible(e))
+    {
+        return false;
+    }
+    q.projections
+        .iter()
+        .all(|p| expr_is_pure_infallible(&p.expr))
+        && q.order_by.iter().all(|o| match &o.target {
+            BoundOrderTarget::OutputSlot(_) => true,
+            BoundOrderTarget::Expr(e) => expr_is_pure_infallible(e),
+        })
+}
+
+fn uncorrelated_needs_lazy_in_guard(e: &TypedExpr, q: &BoundSelect) -> bool {
+    match e {
+        TypedExpr::ScalarSubquery { .. } | TypedExpr::ArraySubquery { .. } => true,
+        TypedExpr::Exists { .. } | TypedExpr::InSubquery { .. } => !select_is_pure_infallible(q),
+        _ => true,
+    }
+}
+
 fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
     if let Some(q) = subquery_of(e) {
-        if q.outer_refs.is_empty() && (in_guard || q.is_volatile()) {
+        if q.outer_refs.is_empty()
+            && (q.is_volatile() || (in_guard && uncorrelated_needs_lazy_in_guard(e, q)))
+        {
             return true;
         }
         return matches!(e, TypedExpr::InSubquery { expr, .. } if expr_has_lazy_uncorrelated(expr, in_guard));
@@ -775,7 +855,11 @@ fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
 /// Whether `e` is a correlated subquery OR a volatile/guarded subquery that must be evaluated
 /// lazily via `Apply`.
 pub(crate) fn is_apply_subquery(e: &TypedExpr, guarded: bool) -> bool {
-    subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty() || guarded || q.is_volatile())
+    subquery_of(e).is_some_and(|q| {
+        !q.outer_refs.is_empty()
+            || q.is_volatile()
+            || (guarded && uncorrelated_needs_lazy_in_guard(e, q))
+    })
 }
 
 /// Configuration for guarded subquery extraction (`pull_correlated`, `pull_correlated_guarded`,
@@ -801,6 +885,13 @@ impl PullMode {
             || bs
                 .iter()
                 .any(|(w, t)| self.has_target(w, true) || self.has_target(t, true))
+    }
+
+    fn with_pull_all(self) -> Self {
+        Self {
+            pull_all: true,
+            ..self
+        }
     }
 
     fn pull(
@@ -851,15 +942,23 @@ impl PullMode {
         }
         match e {
             TypedExpr::And(a, b) => {
-                self.pull(a, pulled, guard, ok);
                 let later = self.has_target(b, true);
+                if later {
+                    self.with_pull_all().pull(a, pulled, guard, ok);
+                } else {
+                    self.pull(a, pulled, guard, ok);
+                }
                 pull_volatile_guard(a, later, self.width, pulled, guard, ok);
                 let inner = extend(guard, taken_unless(a, false));
                 self.pull(b, pulled, inner.as_deref(), ok);
             }
             TypedExpr::Or(a, b) => {
-                self.pull(a, pulled, guard, ok);
                 let later = self.has_target(b, true);
+                if later {
+                    self.with_pull_all().pull(a, pulled, guard, ok);
+                } else {
+                    self.pull(a, pulled, guard, ok);
+                }
                 pull_volatile_guard(a, later, self.width, pulled, guard, ok);
                 let inner = extend(guard, taken_unless(a, true));
                 self.pull(b, pulled, inner.as_deref(), ok);
@@ -880,8 +979,13 @@ impl PullMode {
             TypedExpr::Func { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
                 let mut path = guard.map(<[TypedExpr]>::to_vec);
                 for idx in 0..args.len() {
-                    self.pull(&mut args[idx], pulled, path.as_deref(), ok);
                     let later = args[idx + 1..].iter().any(|x| self.has_target(x, true));
+                    if later {
+                        self.with_pull_all()
+                            .pull(&mut args[idx], pulled, path.as_deref(), ok);
+                    } else {
+                        self.pull(&mut args[idx], pulled, path.as_deref(), ok);
+                    }
                     pull_volatile_guard(
                         &mut args[idx],
                         later,
@@ -913,8 +1017,12 @@ impl PullMode {
             .is_some_and(|x| self.has_target(x, true));
         let mut path = guard.map(<[TypedExpr]>::to_vec);
         let not_null = if let Some(op) = operand {
-            self.pull(op, pulled, guard, ok);
             let any_branch = self.branches_have(branches, else_has);
+            if any_branch {
+                self.with_pull_all().pull(op, pulled, guard, ok);
+            } else {
+                self.pull(op, pulled, guard, ok);
+            }
             pull_volatile_guard(op, any_branch, self.width, pulled, guard, ok);
             let nn = guard_condition(op)
                 .map(|x| TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(x)))));
@@ -932,7 +1040,12 @@ impl PullMode {
                 Some(c) => c.as_deref(),
                 None => path.as_deref(),
             };
-            self.pull(&mut branches[idx].0, pulled, when_guard, ok);
+            if later {
+                self.with_pull_all()
+                    .pull(&mut branches[idx].0, pulled, when_guard, ok);
+            } else {
+                self.pull(&mut branches[idx].0, pulled, when_guard, ok);
+            }
             pull_volatile_guard(
                 &mut branches[idx].0,
                 later,

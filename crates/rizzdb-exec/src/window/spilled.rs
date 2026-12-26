@@ -17,9 +17,10 @@ use super::WindowCall;
 use super::eval::{eval_agg_arg, eval_ntile_row};
 use super::frame::{
     const_nonneg_int_offset, const_signed_int_offset, default_frame, eval_nonneg_int_offset,
-    eval_range_offset, keys_equal,
+    eval_range_offset, keys_equal, validate_range_key_offset,
 };
 use super::sliding::{InvertibleAgg, MonotonicDeque};
+use super::spilled_frames::{try_eval_spilled_agg_general, try_eval_spilled_value_nav_general};
 
 /// Evaluates `call` over a spilled partition [`SpillFile`] (each record is
 /// `[base_cols..., o_keys...]`), writing one `[result_val]` record per row into a returned
@@ -444,6 +445,10 @@ fn eval_spilled_value_nav(
             out,
         );
     }
+    if try_eval_spilled_value_nav_general(call, frame, part_file, base_width, has_order, env, out)?
+    {
+        return Ok(());
+    }
     Err(spilled_window_budget_err(m, env))
 }
 
@@ -518,14 +523,17 @@ fn eval_spilled_last_value_current(
     env: &Env<'_>,
     out: &mut SpillFile,
 ) -> Result<()> {
-    let validate_start = |base: &[Value]| -> Result<()> {
+    let validate_start = |base: &[Value], okey: &[Value]| -> Result<()> {
         if let WindowFrameBound::Preceding(off_e) = &frame.start {
             match frame.units {
                 WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
                     let _ = eval_nonneg_int_offset(off_e, base, env)?;
                 }
                 WindowFrameUnits::Range => {
-                    let _ = eval_range_offset(off_e, base, env)?;
+                    let off = eval_range_offset(off_e, base, env)?;
+                    if let Some(key) = okey.first() {
+                        validate_range_key_offset(key, &off)?;
+                    }
                 }
             }
         }
@@ -538,27 +546,41 @@ fn eval_spilled_last_value_current(
                 env.rc.check_cancel()?;
             }
             let base = &rec[..base_width];
-            validate_start(base)?;
+            let okey = &rec[base_width..];
+            validate_start(base, okey)?;
             let v = expr::eval_row(&call.args[0], base, &[], env)?;
             out.append_row(&[v])?;
             i += 1;
         }
         return Ok(());
     }
+    let mut prev_ok: Option<Vec<Value>> = None;
     let mut peer_last = Value::Null;
-    for_each_peer_group(
-        reader,
-        base_width,
-        has_order,
-        env,
-        &mut peer_last,
-        |last, _i, base| {
-            validate_start(base)?;
-            *last = expr::eval_row(&call.args[0], base, &[], env)?;
-            Ok(())
-        },
-        |last, _end, count| emit_repeated_value(last, count, env, out),
-    )
+    let mut peer_count = 0usize;
+    let mut i = 0usize;
+    while let Some(rec) = reader.next_row()? {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let base = &rec[..base_width];
+        let okey = &rec[base_width..];
+        let new_peer = has_order && prev_ok.as_deref().is_some_and(|p| !keys_equal(p, okey));
+        if new_peer && peer_count > 0 {
+            emit_repeated_value(&peer_last, peer_count, env, out)?;
+            peer_count = 0;
+        }
+        if prev_ok.is_none() || new_peer {
+            prev_ok = Some(okey.to_vec());
+        }
+        validate_start(base, okey)?;
+        peer_last = expr::eval_row(&call.args[0], base, &[], env)?;
+        peer_count += 1;
+        i += 1;
+    }
+    if peer_count > 0 {
+        emit_repeated_value(&peer_last, peer_count, env, out)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -722,6 +744,12 @@ fn eval_spilled_agg(
                 call, agg_func, is_star, input_ty, part_file, base_width, m, n_pre, n_fol, env, out,
             );
         }
+    }
+
+    if try_eval_spilled_agg_general(
+        call, agg_func, input_ty, is_star, frame, part_file, base_width, has_order, env, out,
+    )? {
+        return Ok(());
     }
 
     Err(spilled_window_budget_err(m, env))
