@@ -400,7 +400,7 @@ impl EngineInner {
                     reason: "verify cancelled".to_owned(),
                 });
             }
-            Ok(())
+            self.close.check()
         };
         let _gate = self.close.enter()?;
         if self.poisoned() {
@@ -635,6 +635,7 @@ impl EngineInner {
         let mut step_report = ScrubReport::default();
 
         for target in batch {
+            self.close.check()?;
             let mut tmp = VerifyReport::default();
             match &target {
                 ScrubTarget::Small(kind, fref) => {
@@ -676,7 +677,7 @@ impl EngineInner {
                         tdef.as_ref(),
                         &self.lsm_env.memory,
                         Some(self.lsm_env.files.pool()),
-                        &|| Ok(()),
+                        &|| self.close.check(),
                         &mut tmp,
                     )?;
                 }

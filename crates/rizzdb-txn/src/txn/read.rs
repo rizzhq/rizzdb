@@ -1361,11 +1361,7 @@ impl<'e> Txn<'e> {
         keep: &crate::IndexKeep,
     ) -> Result<Vec<(Key, RowId, Option<Row>)>> {
         use crate::IndexKeep;
-        let ties = |key: &Key, tie: &std::ops::Range<usize>| {
-            key.decode(def)
-                .map(|tuple| tuple[tie.clone()].to_vec())
-                .unwrap_or_default()
-        };
+        let ties = |key: &Key, tie: &std::ops::Range<usize>| decode_pk_tie_prefix(t, def, key, tie);
         match keep {
             IndexKeep::All => self.key_read_unguarded(t, def, authority, range, false, None),
             IndexKeep::First { n: 0, .. } | IndexKeep::Last { n: 0, .. } => Ok(Vec::new()),
@@ -1381,9 +1377,9 @@ impl<'e> Txn<'e> {
                     if read.len() <= *n {
                         return Ok(read);
                     }
-                    let at = ties(&read[*n - 1].0, tie);
+                    let at = ties(&read[*n - 1].0, tie)?;
                     let mut to = *n;
-                    while to < read.len() && ties(&read[to].0, tie) == at {
+                    while to < read.len() && ties(&read[to].0, tie)? == at {
                         to += 1;
                     }
                     if to < read.len() || read.len() < limit {
@@ -1409,9 +1405,9 @@ impl<'e> Txn<'e> {
                         read.reverse();
                         return Ok(read);
                     }
-                    let at = ties(&read[*n - 1].0, tie);
+                    let at = ties(&read[*n - 1].0, tie)?;
                     let mut to = *n;
-                    while to < read.len() && ties(&read[to].0, tie) == at {
+                    while to < read.len() && ties(&read[to].0, tie)? == at {
                         to += 1;
                     }
                     if to < read.len() || read.len() < limit {
@@ -1558,11 +1554,7 @@ impl<'e> Txn<'e> {
                 return Ok(Vec::new());
             }
             let full_pk = tie.start == 0 && tie.end == def.primary_key.len();
-            let ties = |key: &Key| {
-                key.decode(&def)
-                    .map(|tuple| tuple[tie.clone()].to_vec())
-                    .unwrap_or_default()
-            };
+            let ties = |key: &Key| decode_pk_tie_prefix(t, &def, key, tie);
             let mut cur_range = range.clone();
             let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
             let mut chunk_size = if allowed.is_some() {
@@ -1591,7 +1583,7 @@ impl<'e> Txn<'e> {
                 let last_key = entries[fetched_count - 1].0.clone();
                 let mut done_after_chunk = false;
                 if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(k) != *at)
+                    && let Some(pos) = crate::ordered::find_tie_break(&entries, at, ties)?
                 {
                     entries.truncate(pos);
                     done_after_chunk = true;
@@ -1649,9 +1641,9 @@ impl<'e> Txn<'e> {
                             entries.truncate(need);
                             done_after_chunk = true;
                         } else {
-                            let at = ties(&entries[need - 1].0);
+                            let at = ties(&entries[need - 1].0)?;
                             if let Some(end) =
-                                entries[need..].iter().position(|(k, _, _)| ties(k) != at)
+                                crate::ordered::find_tie_break(&entries[need..], &at, ties)?
                             {
                                 entries.truncate(need + end);
                                 done_after_chunk = true;
@@ -1691,7 +1683,7 @@ impl<'e> Txn<'e> {
                             },
                         };
                         if let Some(ref at) = cutoff_tie {
-                            if ties(&key) != *at {
+                            if ties(&key)? != *at {
                                 return Ok(out);
                             }
                             if predicate(&row) {
@@ -1706,7 +1698,7 @@ impl<'e> Txn<'e> {
                                 if full_pk {
                                     return Ok(out);
                                 }
-                                cutoff_tie = Some(ties(&key));
+                                cutoff_tie = Some(ties(&key)?);
                             }
                         }
                     }
@@ -1776,11 +1768,7 @@ impl<'e> Txn<'e> {
                 None
             };
             let full_pk = tie.start == 0 && tie.end == def.primary_key.len();
-            let ties = |key: &Key| {
-                key.decode(&def)
-                    .map(|tuple| tuple[tie.clone()].to_vec())
-                    .unwrap_or_default()
-            };
+            let ties = |key: &Key| decode_pk_tie_prefix(t, &def, key, tie);
             let mut cur_range = range.clone();
             let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
             let mut chunk_size = if allowed.is_some() {
@@ -1808,7 +1796,7 @@ impl<'e> Txn<'e> {
                 let last_key = entries[fetched_count - 1].0.clone();
                 let mut done_after_chunk = false;
                 if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(k) != *at)
+                    && let Some(pos) = crate::ordered::find_tie_break(&entries, at, ties)?
                 {
                     entries.truncate(pos);
                     done_after_chunk = true;
@@ -2465,4 +2453,31 @@ impl<'e> Txn<'e> {
         }
         Ok(out)
     }
+}
+
+fn decode_pk_tie_prefix(
+    table: TableId,
+    def: &rizzdb_core::TableDef,
+    key: &Key,
+    tie: &std::ops::Range<usize>,
+) -> Result<Vec<Value>> {
+    let Some(tuple) = key.decode(def) else {
+        return Err(Error::StorageCorrupted {
+            file: format!("table {table} primary key"),
+            offset: 0,
+            reason: "an undecodable primary-key entry".to_owned(),
+        });
+    };
+    tuple
+        .get(tie.clone())
+        .map(<[Value]>::to_vec)
+        .ok_or_else(|| Error::StorageCorrupted {
+            file: format!("table {table} primary key"),
+            offset: 0,
+            reason: format!(
+                "primary-key tie range {:?} out of bounds for tuple len {}",
+                tie,
+                tuple.len()
+            ),
+        })
 }

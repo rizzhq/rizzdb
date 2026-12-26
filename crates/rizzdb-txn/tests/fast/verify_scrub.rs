@@ -1265,3 +1265,248 @@ fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_f
         offline_seg.findings
     );
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // ADR-0011: concurrent test caller threads driving scrub + close
+fn scrub_step_aborts_cooperatively_on_engine_close() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use rizzdb_core::Error;
+    use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
+
+    struct CloseHookState {
+        armed: AtomicBool,
+        paused_once: AtomicBool,
+        released: AtomicBool,
+        opens_after_release: AtomicUsize,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct CloseHookVfs {
+        inner: SimVfs,
+        state: Arc<CloseHookState>,
+    }
+
+    impl Vfs for CloseHookVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsReadFile>> {
+            if self.state.armed.load(Ordering::Acquire) {
+                if self.state.released.load(Ordering::Acquire) {
+                    self.state
+                        .opens_after_release
+                        .fetch_add(1, Ordering::SeqCst);
+                } else if name.ends_with(".seg")
+                    && !self.state.paused_once.swap(true, Ordering::AcqRel)
+                {
+                    if let Some(tx) = self.state.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.state.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    self.state.released.store(true, Ordering::Release);
+                }
+            }
+            self.inner.open_read(name)
+        }
+
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn VfsLock>> {
+            self.inner.lock()
+        }
+
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    for (label, column_primary) in [("row", false), ("column", true)] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let state = Arc::new(CloseHookState {
+            armed: AtomicBool::new(false),
+            paused_once: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            opens_after_release: AtomicUsize::new(0),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let sim = SimVfs::new(9301 + u64::from(column_primary));
+        let vfs = Arc::new(CloseHookVfs {
+            inner: sim.clone(),
+            state: Arc::clone(&state),
+        });
+        let sink = Arc::new(RecordingSink::new());
+        let mut cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            durable: DurableConfig {
+                segment_size: 4096,
+                ..DurableConfig::default()
+            },
+            lsm: LsmConfig {
+                run_target_bytes: 8192,
+                l0_trigger: 2,
+                ..LsmConfig::standard()
+            }
+            .with_memtable_bytes(4096),
+            inline_value_threshold: 48,
+            maintenance: Maintenance::Manual,
+            scrub: ScrubConfig {
+                enabled: false,
+                max_files_per_step: 64,
+                ..ScrubConfig::default()
+            },
+            events: sink.clone(),
+            ..EngineConfig::default()
+        };
+        if column_primary {
+            cfg.column_primary_tables = vec!["docs".to_owned()];
+        }
+        let engine = Arc::new(Engine::create(vfs, cfg).unwrap());
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        let (ord_id, _) = engine
+            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (bmp_id, _) = engine
+            .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+            .unwrap();
+        let (json_id, _) = engine
+            .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+            .unwrap();
+        let (fts_id, _) = engine
+            .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
+            .unwrap();
+
+        let cats = ["alpha", "beta", "gamma", "delta"];
+        for batch in 0..3i64 {
+            let mut tx = engine.begin();
+            for i in 0..16i64 {
+                let id = batch * 16 + i;
+                let cat = cats[(id as usize) % cats.len()];
+                let body = format!("quantum storage document {id} {}", "payload ".repeat(24));
+                let meta = Json::parse(&format!(
+                    r#"{{"tier":"{}","rank":{},"active":{}}}"#,
+                    cat,
+                    id % 10,
+                    id % 2 == 0
+                ))
+                .unwrap();
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text(cat),
+                        Value::text(&body),
+                        Value::Json(meta),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        for _ in 0..64 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        engine.checkpoint_flushing().unwrap();
+        let ts = engine.visible_ts();
+        let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
+        let _ = engine.wait_for_index(bmp_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(json_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(fts_id, ts, Duration::from_secs(2));
+
+        let seg_count = sim
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|n| n.ends_with(".seg"))
+            .count();
+        assert!(
+            seg_count >= 2,
+            "[{label}] expected at least 2 .seg files on disk, got {seg_count}"
+        );
+
+        // Arm the VFS hook right before starting scrub_step in a background thread.
+        state.armed.store(true, Ordering::Release);
+        let scrub_engine = Arc::clone(&engine);
+        let scrub_handle = std::thread::spawn(move || scrub_engine.scrub_step());
+
+        // Wait deterministically until scrub_step opens its first `.seg` target.
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("scrub_step should enter .seg verification");
+
+        // Trigger concurrent Engine::close_shared() and wait until CloseGate is flipped closed.
+        let close_engine = Arc::clone(&engine);
+        let close_handle = std::thread::spawn(move || close_engine.close_shared());
+        while !matches!(engine.scrub_step(), Err(Error::Closed)) {
+            std::thread::yield_now();
+        }
+
+        // Release the paused `.seg` read: scrub_step must immediately abort with Error::Closed
+        // inside verify_all_blocks_cancellable / before the next batch target without opening
+        // remaining files or emitting false corruption events.
+        release_tx.send(()).unwrap();
+        let scrub_res = scrub_handle.join().unwrap();
+        let close_res = close_handle.join().unwrap();
+        assert!(
+            matches!(scrub_res, Err(Error::Closed)),
+            "[{label}] expected scrub_step to abort with Error::Closed, got {scrub_res:?}"
+        );
+        assert!(
+            close_res.is_ok(),
+            "[{label}] expected clean close_shared() after scrub abort, got {close_res:?}"
+        );
+        assert_eq!(
+            state.opens_after_release.load(Ordering::SeqCst),
+            0,
+            "[{label}] scrub_step must not open additional files after Engine::close()"
+        );
+        assert!(
+            !sink
+                .lines()
+                .iter()
+                .any(|line| line.contains("scrub_corruption")),
+            "[{label}] cooperative close abort must not emit ScrubCorruption events: {:?}",
+            sink.lines()
+        );
+    }
+}

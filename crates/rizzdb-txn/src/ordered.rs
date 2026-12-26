@@ -345,56 +345,73 @@ impl crate::Txn<'_> {
                 return Ok((empty_batch(), None));
             }
             let resume = (entries.len() >= max).then(|| entries[entries.len() - 1].0.clone());
+            let mut own: Vec<(RowId, &Row)> = entries
+                .iter()
+                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
+                .collect();
+            own.sort_unstable_by_key(|(id, _)| *id);
             let mut committed_ids: Vec<RowId> = entries
                 .iter()
                 .filter(|(_, _, own)| own.is_none())
                 .map(|(_, id, _)| *id)
                 .collect();
             committed_ids.sort_unstable();
-            let committed = if committed_ids.is_empty() {
-                empty_batch()
-            } else {
-                self.fetch_from_store(authority, def, &committed_ids, columns)?
-            };
-            let mut out_cols: Vec<rizzdb_core::Column> = columns
-                .iter()
-                .map(|c| {
-                    rizzdb_core::Column::with_capacity(
-                        def.columns[c.index()].data_type,
-                        entries.len(),
-                    )
-                })
-                .collect();
-            let mut row_ids = Vec::with_capacity(entries.len());
-            let blob_reader = self.engine.blob_reader.as_ref();
-            for (_, id, own) in entries {
-                if let Some(row) = own {
-                    row_ids.push(id);
-                    for (col, c) in out_cols.iter_mut().zip(columns) {
-                        let v = crate::blobs::resolve_slot_cow(&row, def, *c, blob_reader)?;
-                        col.push(&v);
-                    }
+            let mut merge_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let committed = self.fetch_from_store_budgeted(
+                authority,
+                def,
+                &committed_ids,
+                columns,
+                &mut merge_budget,
+            )?;
+            let merged = crate::index::merge_batch(
+                committed,
+                &own,
+                def,
+                columns,
+                self.engine.blob_reader.as_ref(),
+                &mut merge_budget,
+            )?;
+            let in_index_order = merged.row_ids.len() == entries.len()
+                && merged
+                    .row_ids
+                    .iter()
+                    .zip(&entries)
+                    .all(|(m, (_, id, _))| m == id);
+            let batch =
+                if in_index_order {
+                    merged
                 } else {
-                    let pos = match committed.row_ids.binary_search(&id) {
-                        Ok(pos) => pos,
-                        Err(_) => {
-                            self.missing_index_row(id)?;
-                            unreachable!("missing_index_row always returns Err");
+                    merge_budget.grow(entries.len().saturating_mul(
+                        std::mem::size_of::<usize>() + std::mem::size_of::<RowId>(),
+                    ))?;
+                    let mut positions = Vec::with_capacity(entries.len());
+                    let mut row_ids = Vec::with_capacity(entries.len());
+                    for (step, (_, id, _)) in entries.iter().enumerate() {
+                        if (step & 0xff) == 0 {
+                            self.check_cancel()?;
                         }
-                    };
-                    row_ids.push(id);
-                    for (dst, src) in out_cols.iter_mut().zip(&committed.columns) {
-                        dst.push_from(src, pos);
+                        let pos = match merged.row_ids.binary_search(id) {
+                            Ok(pos) => pos,
+                            Err(_) => {
+                                self.missing_index_row(*id)?;
+                                unreachable!("missing_index_row always returns Err");
+                            }
+                        };
+                        positions.push(pos);
+                        row_ids.push(*id);
                     }
-                }
-            }
-            Ok((
-                rizzdb_core::Batch {
-                    row_ids,
-                    columns: out_cols,
-                },
-                resume,
-            ))
+                    let out_cols: Vec<rizzdb_core::Column> = merged
+                        .columns
+                        .iter()
+                        .map(|col| col.gather(&positions))
+                        .collect();
+                    rizzdb_core::Batch {
+                        row_ids,
+                        columns: out_cols,
+                    }
+                };
+            Ok((batch, resume))
         })
     }
 
@@ -622,9 +639,7 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>> {
         {
             let ties = |ix: &OrderedIx, key: &Key, tie: &std::ops::Range<usize>| {
-                ix.decode(key)
-                    .map(|(tuple, _)| tuple[tie.clone()].to_vec())
-                    .unwrap_or_default()
+                decode_ordered_tie_prefix(i, ix, key, tie)
             };
             let read = match keep {
                 IndexKeep::All => self.index_read(i, range, None)?.1,
@@ -640,9 +655,9 @@ impl crate::Txn<'_> {
                             read.reverse();
                             break read;
                         }
-                        let at = ties(&ix, &read[*n - 1].0, tie);
+                        let at = ties(&ix, &read[*n - 1].0, tie)?;
                         let mut to = *n;
-                        while to < read.len() && ties(&ix, &read[to].0, tie) == at {
+                        while to < read.len() && ties(&ix, &read[to].0, tie)? == at {
                             to += 1;
                         }
                         if to < read.len() || read.len() < limit {
@@ -662,9 +677,9 @@ impl crate::Txn<'_> {
                         if read.len() <= *n {
                             break read;
                         }
-                        let at = ties(&ix, &read[*n - 1].0, tie);
+                        let at = ties(&ix, &read[*n - 1].0, tie)?;
                         let mut to = *n;
-                        while to < read.len() && ties(&ix, &read[to].0, tie) == at {
+                        while to < read.len() && ties(&ix, &read[to].0, tie)? == at {
                             to += 1;
                         }
                         if to < read.len() || read.len() < limit {
@@ -720,11 +735,7 @@ impl crate::Txn<'_> {
             {
                 return Ok(Vec::new());
             }
-            let ties = |ix: &OrderedIx, key: &Key| {
-                ix.decode(key)
-                    .map(|(tuple, _)| tuple[tie.clone()].to_vec())
-                    .unwrap_or_default()
-            };
+            let ties = |ix: &OrderedIx, key: &Key| decode_ordered_tie_prefix(i, ix, key, tie);
             let mut cur_range = range.clone();
             let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
             let mut chunk_size = if allowed.is_some() {
@@ -749,7 +760,7 @@ impl crate::Txn<'_> {
                 let last_key = entries[fetched_count - 1].0.clone();
                 let mut done_after_chunk = false;
                 if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(&ix, k) != *at)
+                    && let Some(pos) = find_tie_break(&entries, at, |k| ties(&ix, k))?
                 {
                     entries.truncate(pos);
                     done_after_chunk = true;
@@ -806,10 +817,8 @@ impl crate::Txn<'_> {
                     entries = kept;
                     let need = limit.saturating_sub(out.len());
                     if cutoff_tie.is_none() && need > 0 && entries.len() > need {
-                        let at = ties(&ix, &entries[need - 1].0);
-                        if let Some(end) = entries[need..]
-                            .iter()
-                            .position(|(k, _, _)| ties(&ix, k) != at)
+                        let at = ties(&ix, &entries[need - 1].0)?;
+                        if let Some(end) = find_tie_break(&entries[need..], &at, |k| ties(&ix, k))?
                         {
                             entries.truncate(need + end);
                             done_after_chunk = true;
@@ -821,7 +830,7 @@ impl crate::Txn<'_> {
                     let rows = self.index_rows(i, table, entries)?;
                     for (key, (id, row)) in keys.into_iter().zip(rows) {
                         if let Some(ref at) = cutoff_tie {
-                            if ties(&ix, &key) != *at {
+                            if ties(&ix, &key)? != *at {
                                 return Ok(out);
                             }
                             if predicate(&row) {
@@ -833,7 +842,7 @@ impl crate::Txn<'_> {
                             out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
                             out.push((id, row));
                             if out.len() == limit {
-                                cutoff_tie = Some(ties(&ix, &key));
+                                cutoff_tie = Some(ties(&ix, &key)?);
                             }
                         }
                     }
@@ -869,7 +878,7 @@ impl crate::Txn<'_> {
         predicate: &mut impl FnMut(&Row) -> bool,
         limit: usize,
         full_unique_key: bool,
-        ties: impl Fn(&Key) -> Vec<Value>,
+        ties: impl Fn(&Key) -> rizzdb_core::Result<Vec<Value>>,
         cutoff_tie: &mut Option<Vec<Value>>,
         accepted: &mut Vec<(Key, RowId, Option<Row>)>,
         budget: &mut rizzdb_core::ReadBudget,
@@ -900,7 +909,7 @@ impl crate::Txn<'_> {
                         self.check_cancel()?;
                     }
                     if let Some(ref at) = *cutoff_tie
-                        && ties(&key) != *at
+                        && ties(&key)? != *at
                     {
                         return Ok(true);
                     }
@@ -918,7 +927,7 @@ impl crate::Txn<'_> {
                     if ok {
                         let reach_limit = cutoff_tie.is_none() && accepted.len() + 1 == limit;
                         if reach_limit && !full_unique_key {
-                            *cutoff_tie = Some(ties(&key));
+                            *cutoff_tie = Some(ties(&key)?);
                         }
                         let entry = (key, id, own);
                         charge_entry(&entry, budget)?;
@@ -972,7 +981,7 @@ impl crate::Txn<'_> {
             let before_accepted = accepted.len();
             for (key, id, own) in sub.drain(..) {
                 if let Some(ref at) = *cutoff_tie
-                    && ties(&key) != *at
+                    && ties(&key)? != *at
                 {
                     return Ok(true);
                 }
@@ -993,7 +1002,7 @@ impl crate::Txn<'_> {
                 if ok {
                     let reach_limit = cutoff_tie.is_none() && accepted.len() + 1 == limit;
                     if reach_limit && !full_unique_key {
-                        *cutoff_tie = Some(ties(&key));
+                        *cutoff_tie = Some(ties(&key)?);
                     }
                     let entry = (key, id, own);
                     charge_entry(&entry, budget)?;
@@ -1102,11 +1111,7 @@ impl crate::Txn<'_> {
             } else {
                 None
             };
-            let ties = |ix: &OrderedIx, key: &Key| {
-                ix.decode(key)
-                    .map(|(tuple, _)| tuple[tie.clone()].to_vec())
-                    .unwrap_or_default()
-            };
+            let ties = |ix: &OrderedIx, key: &Key| decode_ordered_tie_prefix(i, ix, key, tie);
             let authority = self.reader_of(table);
             let mut cur_range = range.clone();
             let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
@@ -1134,7 +1139,7 @@ impl crate::Txn<'_> {
                 let last_key = entries[fetched_count - 1].0.clone();
                 let mut done_after_chunk = false;
                 if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(&ix, k) != *at)
+                    && let Some(pos) = find_tie_break(&entries, at, |k| ties(&ix, k))?
                 {
                     entries.truncate(pos);
                     done_after_chunk = true;
@@ -1918,4 +1923,44 @@ impl crate::Txn<'_> {
         }
         Ok(())
     }
+}
+
+fn decode_ordered_tie_prefix(
+    index: IndexId,
+    ix: &OrderedIx,
+    key: &Key,
+    tie: &std::ops::Range<usize>,
+) -> rizzdb_core::Result<Vec<Value>> {
+    let Some((tuple, _)) = ix.decode(key) else {
+        return Err(rizzdb_core::Error::StorageCorrupted {
+            file: format!("index {index}"),
+            offset: 0,
+            reason: "an undecodable ordered-index entry".to_owned(),
+        });
+    };
+    tuple
+        .get(tie.clone())
+        .map(<[Value]>::to_vec)
+        .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
+            file: format!("index {index}"),
+            offset: 0,
+            reason: format!(
+                "ordered-index tie range {:?} out of bounds for tuple len {}",
+                tie,
+                tuple.len()
+            ),
+        })
+}
+
+pub(crate) fn find_tie_break(
+    entries: &[(Key, RowId, Option<Row>)],
+    at: &[Value],
+    ties: impl Fn(&Key) -> rizzdb_core::Result<Vec<Value>>,
+) -> rizzdb_core::Result<Option<usize>> {
+    for (idx, (k, _, _)) in entries.iter().enumerate() {
+        if ties(k)? != at {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
 }

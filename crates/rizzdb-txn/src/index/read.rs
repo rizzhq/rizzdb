@@ -141,7 +141,10 @@ pub(crate) fn merge_batch_with_json(
         }
         row_ids.push(*id);
     }
-    for (o, row) in own {
+    for (step, (o, row)) in own.enumerate() {
+        if (step & 0xff) == 0 {
+            budget.grow(0)?;
+        }
         push_own(&mut out, row, budget)?;
         row_ids.push(*o);
     }

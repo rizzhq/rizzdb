@@ -1981,3 +1981,276 @@ fn spilled_write_and_own_key_read_faults_propagate_without_resurrection_or_panic
     assert_eq!(tx.get_by_pk(tid, &[Value::Int64(2)]).unwrap(), None);
     tx.commit().unwrap();
 }
+
+#[test]
+fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct BudgetResources {
+        cap: usize,
+        held: AtomicUsize,
+        peak: AtomicUsize,
+        cancel: AtomicBool,
+    }
+
+    impl BudgetResources {
+        fn new(cap: usize, cancelled: bool) -> Arc<Self> {
+            Arc::new(Self {
+                cap,
+                held: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                cancel: AtomicBool::new(cancelled),
+            })
+        }
+
+        fn held(&self) -> usize {
+            self.held.load(Ordering::SeqCst)
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+    }
+
+    impl rizzdb_core::ctx::Resources for BudgetResources {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(Error::QueryCancelled {
+                    reason: "test cancel".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            self.check_cancel()?;
+            if bytes == 0 {
+                return Ok(());
+            }
+            let prev = self.held.fetch_add(bytes, Ordering::SeqCst);
+            let next = prev.saturating_add(bytes);
+            if next > self.cap {
+                self.held.fetch_sub(bytes, Ordering::SeqCst);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.cap,
+                });
+            }
+            self.peak.fetch_max(next, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            if bytes > 0 {
+                self.held.fetch_sub(bytes, Ordering::SeqCst);
+            }
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    for (label, column_primary) in [("row", false), ("column", true)] {
+        let vfs = Arc::new(SimVfs::new(9201 + u64::from(column_primary)));
+        let cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            inline_value_threshold: 64,
+            column_primary_tables: if column_primary {
+                vec!["docs".to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(vfs, cfg).unwrap();
+        let (tid, _) = e
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "sort_key".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "payload".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (ix, _) = e
+            .create_ordered_index("by_sort", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        e.wait_index_ready(ix, std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // Commit 20 rows whose secondary index order (`sort_key`) is reversed relative to RowId
+        // and whose payloads spill to out-of-row `.blb` files (> 64 B threshold).
+        let mut committed_rids = Vec::new();
+        {
+            let mut tx = e.begin();
+            for i in 1..=20i64 {
+                let sort_key = 1000 - i * 10;
+                let payload = format!("committed-{i:02}-{}", "c".repeat(4096));
+                let rid = tx
+                    .insert(
+                        tid,
+                        Row::new(vec![
+                            Value::Int64(i),
+                            Value::Int64(sort_key),
+                            Value::text(&payload),
+                        ]),
+                    )
+                    .unwrap();
+                committed_rids.push((i, rid));
+            }
+            tx.commit().unwrap();
+        }
+
+        // Open a write transaction that interleaves uncommitted inserts and updated committed
+        // rows (carrying wide payloads / `.blb` refs) across the index order.
+        let mut tx = e.begin();
+        for &(i, rid) in committed_rids.iter().step_by(2) {
+            let new_sort_key = 1000 - i * 10 - 1;
+            let payload = format!("updated-{i:02}-{}", "u".repeat(4096));
+            tx.update(
+                tid,
+                rid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::Int64(new_sort_key),
+                    Value::text(&payload),
+                ]),
+            )
+            .unwrap();
+        }
+        // Uncommitted-only high range (`sort_key` in 2000..=2190) so tight-budget tests prove
+        // own-write resolution itself is metered even with zero committed rows in the chunk.
+        for j in 0..20i64 {
+            let id = 100 + j;
+            let sort_key = 2190 - j * 10;
+            let payload = format!("own-{id:03}-{}", "o".repeat(4096));
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(sort_key),
+                    Value::text(&payload),
+                ]),
+            )
+            .unwrap();
+        }
+
+        let cols = [ColumnId::new(0), ColumnId::new(1), ColumnId::new(2)];
+
+        // 1. Generous budget: exact index-key ordering across mixed committed + own rows, exact
+        //    payload resolution, nonzero peak budget charge, and zero leak after return.
+        let generous = BudgetResources::new(2 * 1024 * 1024, false);
+        {
+            let _stmt =
+                tx.enter_statement(rizzdb_core::ctx::SharedResources::new(generous.clone()));
+            let (batch, resume) = tx
+                .index_range_chunk_columns(ix, &rizzdb_core::KeyRange::all(), &cols, 100)
+                .unwrap();
+            assert!(resume.is_none(), "[{label}] expected single full chunk");
+            assert_eq!(
+                batch.len(),
+                40,
+                "[{label}] expected 20 committed + 20 own rows"
+            );
+            let mut prev_sort = i64::MIN;
+            for r in 0..batch.len() {
+                let Value::Int64(id) = batch.columns[0].get(r) else {
+                    panic!("[{label}] expected Int64 id");
+                };
+                let Value::Int64(sk) = batch.columns[1].get(r) else {
+                    panic!("[{label}] expected Int64 sort_key");
+                };
+                assert!(
+                    sk > prev_sort,
+                    "[{label}] index_range_chunk_columns must preserve index-key order: {sk} <= {prev_sort}"
+                );
+                prev_sort = sk;
+                let expected = if id >= 100 {
+                    format!("own-{id:03}-{}", "o".repeat(4096))
+                } else if id % 2 == 1 {
+                    format!("updated-{id:02}-{}", "u".repeat(4096))
+                } else {
+                    format!("committed-{id:02}-{}", "c".repeat(4096))
+                };
+                assert_eq!(
+                    text_of(&batch.columns[2].get(r)),
+                    expected,
+                    "[{label}] payload mismatch for id={id}"
+                );
+            }
+        }
+        assert!(
+            generous.peak() >= 40 * 4096,
+            "[{label}] expected ReadBudget peak >= 160 KiB, got {}",
+            generous.peak()
+        );
+        assert_eq!(
+            generous.held(),
+            0,
+            "[{label}] ReadBudget leaked after return"
+        );
+
+        // 2. Tight budget on 100%-uncommitted wide range: must reject with MemoryBudgetExceeded
+        //    and release all reservations cleanly.
+        let own_only_range = rizzdb_core::KeyRange::from_typed_values(
+            &[DataType::Int64],
+            std::ops::Bound::Included(&[Value::Int64(2000)][..]),
+            std::ops::Bound::Unbounded,
+        )
+        .unwrap();
+        let tight = BudgetResources::new(24 * 1024, false);
+        {
+            let _stmt = tx.enter_statement(rizzdb_core::ctx::SharedResources::new(tight.clone()));
+            let err = tx
+                .index_range_chunk_columns(ix, &own_only_range, &cols, 100)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::MemoryBudgetExceeded { .. }),
+                "[{label}] expected MemoryBudgetExceeded on own-write wide chunk, got {err:?}"
+            );
+        }
+        assert_eq!(
+            tight.held(),
+            0,
+            "[{label}] ReadBudget leaked after MemoryBudgetExceeded"
+        );
+
+        // 3. Cooperative cancellation on own-write chunk: must return QueryCancelled with zero
+        //    reservation leak.
+        let cancelled = BudgetResources::new(2 * 1024 * 1024, true);
+        {
+            let _stmt =
+                tx.enter_statement(rizzdb_core::ctx::SharedResources::new(cancelled.clone()));
+            let err = tx
+                .index_range_chunk_columns(ix, &own_only_range, &cols, 100)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::QueryCancelled { .. }),
+                "[{label}] expected QueryCancelled on own-write chunk, got {err:?}"
+            );
+        }
+        assert_eq!(
+            cancelled.held(),
+            0,
+            "[{label}] ReadBudget leaked after QueryCancelled"
+        );
+
+        tx.commit().unwrap();
+        e.close().unwrap();
+    }
+}
