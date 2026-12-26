@@ -71,6 +71,9 @@ pub(crate) struct StagedCatalog {
     pub(crate) staged_unique_existing: HashMap<(IndexId, Key), RowId>,
     /// Cumulative estimated heap bytes retained across all entries in `staged_unique_existing`.
     pub(crate) staged_unique_bytes: usize,
+    /// Engine `MemoryManager` (`TxnSpill`) reservation tracking `staged_unique_existing` bytes
+    /// (`ADR-0088`, `ADR-0113`); releases automatically on savepoint undo, commit, or rollback.
+    pub(crate) staged_unique_guard: rizzdb_core::MemoryGuard,
     /// Optional build-failure error recorded atomically when an online unique-index build
     /// auto-drops on `UniqueViolation` (`ADR-0030` decision 5).
     pub(crate) drop_index_failure: Option<(IndexId, Error)>,
@@ -293,6 +296,10 @@ impl<'e> Txn<'e> {
                 unique_index_tables: BTreeSet::new(),
                 staged_unique_existing: HashMap::new(),
                 staged_unique_bytes: 0,
+                staged_unique_guard: rizzdb_core::MemoryGuard::empty(
+                    Arc::clone(&self.engine.lsm_env.memory),
+                    rizzdb_core::MemoryClass::TxnSpill,
+                ),
                 drop_index_failure: None,
                 // lock: leaf (held only to update uncommitted transaction-local sequence value overrides)
                 staged_seq_overrides: std::sync::Arc::new(std::sync::Mutex::new(
@@ -373,6 +380,9 @@ impl<'e> Txn<'e> {
                 .keys()
                 .map(|(_, k)| k.as_bytes().len().saturating_add(64))
                 .sum();
+            let _ = s
+                .staged_unique_guard
+                .try_resize(s.staged_unique_bytes as u64);
         }
         if !mark.removed_seq_overrides.is_empty() {
             let mut guard = s
@@ -796,9 +806,15 @@ impl<'e> Txn<'e> {
         // by streaming only the indexed columns in bounded chunks rather than materializing the
         // full table in memory.
         let mut committed_unique_tuples: Vec<(Key, RowId)> = Vec::new();
+        let mut scan_guard = rizzdb_core::MemoryGuard::empty(
+            Arc::clone(&self.engine.lsm_env.memory),
+            rizzdb_core::MemoryClass::TxnSpill,
+        );
+        let mut retained_unique_bytes: usize = 0;
         if idx_def.is_ordered() {
             let ix = OrderedIx::new(&idx_def, &table_def);
             if idx_def.is_unique() || ix.has_variable_key_column() {
+                self.check_cancel()?;
                 let unique_budget = usize::try_from(
                     self.engine
                         .config
@@ -839,12 +855,16 @@ impl<'e> Txn<'e> {
                     let batch_size = self.engine.work_batch().max(1_024);
                     let mut tuple: Vec<Value> = Vec::with_capacity(ix.columns().len());
                     loop {
+                        self.check_cancel()?;
                         let chunk = cursor.next_chunk(batch_size)?;
                         let batch = chunk
                             .fetched
                             .into_batch()
                             .expect("a projected scan returns a batch");
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
+                            if (j & 0xFF) == 0 {
+                                self.check_cancel()?;
+                            }
                             if self
                                 .state
                                 .overlay
@@ -875,12 +895,17 @@ impl<'e> Txn<'e> {
                                     budget: unique_budget,
                                 });
                             }
+                            if !scan_guard.try_grow(entry_bytes as u64) {
+                                return Err(scan_guard.budget_exceeded_error(entry_bytes as u64));
+                            }
                             if !seen.insert(prefix.clone()) {
                                 return Err(Error::UniqueViolation {
                                     table,
                                     index: idx_def.id,
                                 });
                             }
+                            retained_unique_bytes = retained_unique_bytes
+                                .saturating_add(prefix.as_bytes().len().saturating_add(64));
                             committed_unique_tuples.push((prefix, rid));
                         }
                         if !chunk.more {
@@ -889,13 +914,17 @@ impl<'e> Txn<'e> {
                     }
                 }
 
-                for ((_, _), op) in self
+                for (idx, ((_, _), op)) in self
                     .state
                     .overlay
                     .unspilled_writes()
                     .range((table, RowId::new(0))..)
                     .take_while(|((wt, _), _)| *wt == table)
+                    .enumerate()
                 {
+                    if (idx & 0xFF) == 0 {
+                        self.check_cancel()?;
+                    }
                     let row = match op {
                         WriteOp::Insert(row)
                         | WriteOp::Update(row, _)
@@ -923,6 +952,9 @@ impl<'e> Txn<'e> {
                             budget: unique_budget,
                         });
                     }
+                    if !scan_guard.try_grow(entry_bytes as u64) {
+                        return Err(scan_guard.budget_exceeded_error(entry_bytes as u64));
+                    }
                     if !seen.insert(prefix) {
                         return Err(Error::UniqueViolation {
                             table,
@@ -930,6 +962,10 @@ impl<'e> Txn<'e> {
                         });
                     }
                 }
+                // Drop `seen` and shrink `scan_guard` to only the retained `committed_unique_tuples`
+                // bytes before transferring ownership to `StagedCatalog::staged_unique_guard`.
+                drop(seen);
+                let _ = scan_guard.try_resize(retained_unique_bytes as u64);
             }
         }
 
@@ -1059,6 +1095,12 @@ impl<'e> Txn<'e> {
                                 s.staged_unique_bytes.saturating_add(entry_bytes);
                         }
                     }
+                    s.staged_unique_guard.absorb(scan_guard);
+                    let _ = s
+                        .staged_unique_guard
+                        .try_resize(s.staged_unique_bytes as u64);
+                } else {
+                    drop(scan_guard);
                 }
             }
         }

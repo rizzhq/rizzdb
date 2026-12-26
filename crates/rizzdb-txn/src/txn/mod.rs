@@ -525,10 +525,12 @@ impl<'e> Txn<'e> {
                 });
             }
         }
-        let staged = self
-            .state
-            .staged_blobs
-            .get_or_insert_with(|| crate::blobs::StagedBlobs::new(self.engine.vfs.clone()));
+        let staged = self.state.staged_blobs.get_or_insert_with(|| {
+            crate::blobs::StagedBlobs::new(
+                self.engine.vfs.clone(),
+                Arc::clone(self.engine.lsm_env.files.pool()),
+            )
+        });
         staged.externalize_row(def, row, threshold, &self.engine.checkpoint.manifest)
     }
 
@@ -837,7 +839,7 @@ impl<'e> Txn<'e> {
             std::sync::atomic::AtomicU32::new(0x8000_0000);
         let seq = AUX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         spill::IdSpillBuffer::new(
-            self.engine.vfs.clone(),
+            Arc::clone(self.engine.lsm_env.files.pool()),
             self.txn_id,
             seq,
             self.engine.config.write_set_spill_bytes,
@@ -851,7 +853,7 @@ impl<'e> Txn<'e> {
             std::sync::atomic::AtomicU32::new(0xC000_0000);
         let seq = AUX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         spill::RowSpillBuffer::new(
-            self.engine.vfs.clone(),
+            Arc::clone(self.engine.lsm_env.files.pool()),
             self.txn_id,
             seq,
             self.engine.config.write_set_spill_bytes,
@@ -865,7 +867,7 @@ impl<'e> Txn<'e> {
         static QUERY_SPILL_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let seq = QUERY_SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = self.engine.vfs.random_u64() ^ self.txn_id.get();
-        spill::SpillFile::new(self.engine.vfs.clone(), id, seq)
+        spill::SpillFile::with_pool(Arc::clone(self.engine.lsm_env.files.pool()), id, seq)
     }
 
     /// Whether this transaction has any buffered or spilled writes.
@@ -1046,11 +1048,11 @@ impl<'e> Txn<'e> {
         if !self.state.savepoints.is_empty() {
             self.spill_with_savepoints()?;
         } else {
-            let vfs = self.engine.vfs.clone();
+            let pool = Arc::clone(self.engine.lsm_env.files.pool());
             let txn_id = self.txn_id;
             self.state
                 .overlay
-                .spill_mem(vfs, txn_id, &mut self.state.own_keys)?;
+                .spill_mem(pool, txn_id, &mut self.state.own_keys)?;
             self.state.delete_preimages.clear();
             self.state.writes_bytes = 31;
         }
@@ -1100,10 +1102,10 @@ impl<'e> Txn<'e> {
 
         if first_unpinned == self.state.savepoints.len() {
             let top = *self.state.savepoints.last().expect("savepoints non-empty");
-            let vfs = self.engine.vfs.clone();
+            let pool = Arc::clone(self.engine.lsm_env.files.pool());
             let txn_id = self.txn_id;
             self.state.overlay.spill_mem_above(
-                vfs,
+                pool,
                 txn_id,
                 &mut self.state.own_keys,
                 top.spilled_write_runs,
@@ -1241,9 +1243,9 @@ impl<'e> Txn<'e> {
         level_keys[0] = cur_keys;
 
         let had_spilled = self.state.overlay.is_spilled();
-        let vfs = self.engine.vfs.clone();
+        let pool = Arc::clone(self.engine.lsm_env.files.pool());
         let txn_id = self.txn_id;
-        let spilled = self.state.overlay.ensure_spilled(vfs, txn_id);
+        let spilled = self.state.overlay.ensure_spilled(pool, txn_id);
         let orig_w = spilled.write_run_count();
         let orig_k = spilled.key_run_count();
         let mut new_marks: Vec<(usize, usize)> = Vec::with_capacity(m.min(1024));

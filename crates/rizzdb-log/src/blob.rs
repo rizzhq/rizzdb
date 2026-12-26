@@ -260,6 +260,42 @@ fn corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
     }
 }
 
+fn read_exact_at(
+    rf: &dyn crate::vfs::VfsReadFile,
+    name: &str,
+    offset: u64,
+    len: usize,
+    reason: &str,
+) -> Result<Vec<u8>> {
+    let bytes = rf.read_at(offset, len)?;
+    if bytes.len() != len {
+        return Err(corrupt(
+            name,
+            offset,
+            format!("{reason} (short read: got {}, expected {len})", bytes.len()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_exact_into(
+    rf: &dyn crate::vfs::VfsReadFile,
+    name: &str,
+    offset: u64,
+    dst: &mut [u8],
+    reason: &str,
+) -> Result<()> {
+    let n = rf.read_into(offset, dst)?;
+    if n != dst.len() {
+        return Err(corrupt(
+            name,
+            offset,
+            format!("{reason} (short read: got {n}, expected {})", dst.len()),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a `.blb` file in O(1) by checking its length, 16-byte header, and 32-byte `RZBF`
 /// footer against `expected` (`ADR-0089`). Does not read blob payloads.
 ///
@@ -287,10 +323,16 @@ pub fn validate_blob_file(vfs: &dyn Vfs, expected: FileRef) -> Result<BlobFooter
             ),
         ));
     }
-    let hdr = rf.read_at(0, HEADER_LEN)?;
+    let hdr = read_exact_at(rf.as_ref(), &name, 0, HEADER_LEN, "truncated blob header")?;
     check_header(&hdr, FileKind::Blob, expected.id).map_err(|r| corrupt(&name, 0, r))?;
     let footer_at = expected.len - BLOB_FOOTER_LEN as u64;
-    let fbytes = rf.read_at(footer_at, BLOB_FOOTER_LEN)?;
+    let fbytes = read_exact_at(
+        rf.as_ref(),
+        &name,
+        footer_at,
+        BLOB_FOOTER_LEN,
+        "truncated blob footer",
+    )?;
     let footer = BlobFooter::decode(&fbytes).map_err(|r| corrupt(&name, footer_at, r))?;
     if footer.footer_crc != expected.footer_crc {
         return Err(corrupt(
@@ -315,7 +357,7 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
     let footer = validate_blob_file(vfs, expected)?;
     let name = file_name(expected.id, FileKind::Blob);
     let rf = vfs.open_read(&name)?;
-    let hdr = rf.read_at(0, HEADER_LEN)?;
+    let hdr = read_exact_at(rf.as_ref(), &name, 0, HEADER_LEN, "truncated blob header")?;
     let mut body_crc = crc32c(&hdr);
     let footer_at = expected.len - BLOB_FOOTER_LEN as u64;
     let mut pos = HEADER_LEN as u64;
@@ -330,7 +372,13 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
         if rec_end > footer_at {
             return Err(corrupt(&name, pos, "truncated blob record header"));
         }
-        let rhdr = rf.read_at(pos, BLOB_RECORD_HEADER_LEN)?;
+        let rhdr = read_exact_at(
+            rf.as_ref(),
+            &name,
+            pos,
+            BLOB_RECORD_HEADER_LEN,
+            "truncated blob record header",
+        )?;
         if rhdr[0..4] != BLOB_RECORD_MAGIC {
             return Err(corrupt(&name, pos, "blob record magic mismatch"));
         }
@@ -366,7 +414,13 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
             if chdr_end > footer_at {
                 return Err(corrupt(&name, pos, "truncated blob chunk header"));
             }
-            let chdr = rf.read_at(pos, BLOB_CHUNK_HEADER_LEN)?;
+            let chdr = read_exact_at(
+                rf.as_ref(),
+                &name,
+                pos,
+                BLOB_CHUNK_HEADER_LEN,
+                "truncated blob chunk header",
+            )?;
             let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
             let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
             if clen == 0 || clen > BLOB_CHUNK_BYTES {
@@ -379,7 +433,13 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
                 return Err(corrupt(&name, pos, "blob chunk exceeds footer offset"));
             }
             chunk_buf.resize(clen, 0);
-            rf.read_into(chdr_end, &mut chunk_buf)?;
+            read_exact_into(
+                rf.as_ref(),
+                &name,
+                chdr_end,
+                &mut chunk_buf,
+                "truncated blob chunk payload",
+            )?;
             if crc32c(&chunk_buf) != ccrc {
                 return Err(corrupt(&name, chdr_end, "blob chunk CRC mismatch"));
             }
@@ -449,10 +509,16 @@ pub fn validate_blob_file_unreferenced(vfs: &dyn Vfs, id: FileId) -> Result<(Fil
     if actual_len < min_len {
         return Err(corrupt(&name, 0, "blob file shorter than envelope"));
     }
-    let hdr = rf.read_at(0, HEADER_LEN)?;
+    let hdr = read_exact_at(rf.as_ref(), &name, 0, HEADER_LEN, "truncated blob header")?;
     check_header(&hdr, FileKind::Blob, id).map_err(|r| corrupt(&name, 0, r))?;
     let footer_at = actual_len - BLOB_FOOTER_LEN as u64;
-    let fbytes = rf.read_at(footer_at, BLOB_FOOTER_LEN)?;
+    let fbytes = read_exact_at(
+        rf.as_ref(),
+        &name,
+        footer_at,
+        BLOB_FOOTER_LEN,
+        "truncated blob footer",
+    )?;
     let footer = BlobFooter::decode(&fbytes).map_err(|r| corrupt(&name, footer_at, r))?;
     let fref = FileRef {
         id,
@@ -460,6 +526,168 @@ pub fn validate_blob_file_unreferenced(vfs: &dyn Vfs, id: FileId) -> Result<(Fil
         footer_crc: footer.footer_crc,
     };
     Ok((fref, footer))
+}
+
+fn read_blob_from_file(
+    rf: &dyn crate::vfs::VfsReadFile,
+    name: &str,
+    kind: BlobKind,
+    bref: BlobRef,
+    memory: &Arc<rizzdb_core::MemoryManager>,
+) -> Result<Value> {
+    let file_len = rf.len()?;
+    let hdr_end = bref
+        .offset
+        .checked_add(BLOB_RECORD_HEADER_LEN as u64)
+        .ok_or_else(|| corrupt(name, bref.offset, "blob offset overflow"))?;
+    if bref.offset < HEADER_LEN as u64 || hdr_end > file_len {
+        return Err(corrupt(name, bref.offset, "blob header out of bounds"));
+    }
+    let hdr = read_exact_at(
+        rf,
+        name,
+        bref.offset,
+        BLOB_RECORD_HEADER_LEN,
+        "truncated blob record header",
+    )?;
+    if hdr[0..4] != BLOB_RECORD_MAGIC {
+        return Err(corrupt(name, bref.offset, "blob record magic mismatch"));
+    }
+    let stored_kind = BlobKind::from_tag(hdr[4])
+        .ok_or_else(|| corrupt(name, bref.offset, format!("unknown blob kind {}", hdr[4])))?;
+    if stored_kind != kind {
+        return Err(corrupt(
+            name,
+            bref.offset,
+            format!("blob kind mismatch: expected {kind:?}, found {stored_kind:?}"),
+        ));
+    }
+    if hdr[5] != 0 || hdr[6..8] != [0, 0] {
+        return Err(corrupt(name, bref.offset, "unsupported blob flags"));
+    }
+    let payload_len = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+    let payload_crc = u32::from_le_bytes(hdr[16..20].try_into().expect("4 bytes"));
+    let chunk_count = u32::from_le_bytes(hdr[20..24].try_into().expect("4 bytes"));
+    if payload_len != u64::from(bref.len) || payload_crc != bref.crc {
+        return Err(corrupt(
+            name,
+            bref.offset,
+            "blob header does not match BlobRef length/CRC",
+        ));
+    }
+
+    let min_needed = hdr_end
+        .checked_add(u64::from(chunk_count).saturating_mul(BLOB_CHUNK_HEADER_LEN as u64))
+        .and_then(|x| x.checked_add(u64::from(bref.len)))
+        .ok_or_else(|| corrupt(name, bref.offset, "blob record length overflow"))?;
+    if min_needed > file_len {
+        return Err(corrupt(
+            name,
+            bref.offset,
+            "blob record exceeds file bounds",
+        ));
+    }
+
+    let total_len = bref.len as usize;
+    let read_chunks_into = |dst: &mut [u8]| -> Result<()> {
+        let mut pos = hdr_end;
+        let mut written = 0usize;
+        let mut running_crc = 0u32;
+        for _ in 0..chunk_count {
+            let chdr_end = pos
+                .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
+                .ok_or_else(|| corrupt(name, pos, "chunk header overflow"))?;
+            if chdr_end > file_len {
+                return Err(corrupt(name, pos, "blob chunk header truncated"));
+            }
+            let chdr = read_exact_at(
+                rf,
+                name,
+                pos,
+                BLOB_CHUNK_HEADER_LEN,
+                "truncated blob chunk header",
+            )?;
+            let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
+            let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
+            if clen == 0 || clen > BLOB_CHUNK_BYTES {
+                return Err(corrupt(name, pos, format!("invalid chunk length {clen}")));
+            }
+            let data_end = chdr_end
+                .checked_add(clen as u64)
+                .ok_or_else(|| corrupt(name, pos, "chunk data overflow"))?;
+            if data_end > file_len || written.saturating_add(clen) > total_len {
+                return Err(corrupt(name, pos, "blob chunk exceeds payload bounds"));
+            }
+            let slice = &mut dst[written..written + clen];
+            read_exact_into(rf, name, chdr_end, slice, "truncated blob chunk payload")?;
+            if crc32c(slice) != ccrc {
+                return Err(corrupt(name, chdr_end, "blob chunk CRC mismatch"));
+            }
+            running_crc = crc32c_append(running_crc, slice);
+            written += clen;
+            pos = data_end;
+        }
+        if written != total_len {
+            return Err(corrupt(
+                name,
+                bref.offset,
+                "blob chunk total length mismatch",
+            ));
+        }
+        if running_crc != bref.crc {
+            return Err(corrupt(name, bref.offset, "blob payload CRC mismatch"));
+        }
+        Ok(())
+    };
+
+    // `Bytes` and `Array` own an `Arc<[u8]>`, so reading chunks directly into one pre-reserved
+    // `Arc<[u8]>` avoids a second copy (`1x` peak heap instead of `2x`; `ADR-0113`).
+    if matches!(kind, BlobKind::Bytes | BlobKind::Array) {
+        let _guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
+        let mut arc: Arc<[u8]> = std::iter::repeat_n(0u8, total_len).collect();
+        let slice = Arc::get_mut(&mut arc).expect("freshly allocated Arc has unique ownership");
+        read_chunks_into(slice)?;
+        return match kind {
+            BlobKind::Bytes => Ok(Value::Bytes(arc)),
+            BlobKind::Array => {
+                let arr = rizzdb_core::ArrayVal::from_bytes(arc)
+                    .map_err(|e| corrupt(name, bref.offset, format!("invalid Array blob: {e}")))?;
+                Ok(Value::Array(arr))
+            }
+            BlobKind::Text | BlobKind::Json => unreachable!(),
+        };
+    }
+
+    let mut out = rizzdb_core::TrackedBuf::try_with_capacity(
+        total_len,
+        Arc::clone(memory),
+        rizzdb_core::MemoryClass::Query,
+    )?;
+    out.try_resize(total_len, 0)?;
+    read_chunks_into(out.as_mut_slice())?;
+
+    // Safe Rust cannot construct `Arc<str>` in-place from a mutable byte buffer, so `Text` and
+    // `Json` transiently overlap `out` and the returned `Arc<str>` (`2 * bref.len` peak heap);
+    // meter the overlap explicitly (`ADR-0113`).
+    let _copy_guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
+    match kind {
+        BlobKind::Text => {
+            let s = std::str::from_utf8(out.as_slice())
+                .map_err(|_| corrupt(name, bref.offset, "invalid UTF-8 in text blob"))?;
+            Ok(Value::Text(Arc::from(s)))
+        }
+        BlobKind::Json => {
+            let s = std::str::from_utf8(out.as_slice())
+                .map_err(|_| corrupt(name, bref.offset, "invalid UTF-8 in JSON blob"))?;
+            let j = Json::parse(s)
+                .map_err(|e| corrupt(name, bref.offset, format!("invalid JSON blob: {e}")))?;
+            if j.as_str() != s {
+                return Err(corrupt(name, bref.offset, "non-normalized JSON blob"));
+            }
+            Ok(Value::Json(j))
+        }
+        BlobKind::Bytes | BlobKind::Array => unreachable!(),
+    }
 }
 
 /// Reads, CRC-verifies, and decodes one out-of-row blob referenced by `(kind, bref)` from `vfs`,
@@ -492,168 +720,62 @@ pub fn read_blob_metered(
         }
         other => other,
     })?;
-    let file_len = rf.len()?;
-    let hdr_end = bref
-        .offset
-        .checked_add(BLOB_RECORD_HEADER_LEN as u64)
-        .ok_or_else(|| corrupt(&name, bref.offset, "blob offset overflow"))?;
-    if bref.offset < HEADER_LEN as u64 || hdr_end > file_len {
-        return Err(corrupt(&name, bref.offset, "blob header out of bounds"));
-    }
-    let hdr = rf.read_at(bref.offset, BLOB_RECORD_HEADER_LEN)?;
-    if hdr[0..4] != BLOB_RECORD_MAGIC {
-        return Err(corrupt(&name, bref.offset, "blob record magic mismatch"));
-    }
-    let stored_kind = BlobKind::from_tag(hdr[4])
-        .ok_or_else(|| corrupt(&name, bref.offset, format!("unknown blob kind {}", hdr[4])))?;
-    if stored_kind != kind {
-        return Err(corrupt(
-            &name,
-            bref.offset,
-            format!("blob kind mismatch: expected {kind:?}, found {stored_kind:?}"),
-        ));
-    }
-    if hdr[5] != 0 || hdr[6..8] != [0, 0] {
-        return Err(corrupt(&name, bref.offset, "unsupported blob flags"));
-    }
-    let payload_len = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
-    let payload_crc = u32::from_le_bytes(hdr[16..20].try_into().expect("4 bytes"));
-    let chunk_count = u32::from_le_bytes(hdr[20..24].try_into().expect("4 bytes"));
-    if payload_len != u64::from(bref.len) || payload_crc != bref.crc {
-        return Err(corrupt(
-            &name,
-            bref.offset,
-            "blob header does not match BlobRef length/CRC",
-        ));
-    }
-
-    let min_needed = hdr_end
-        .checked_add(u64::from(chunk_count).saturating_mul(BLOB_CHUNK_HEADER_LEN as u64))
-        .and_then(|x| x.checked_add(u64::from(bref.len)))
-        .ok_or_else(|| corrupt(&name, bref.offset, "blob record length overflow"))?;
-    if min_needed > file_len {
-        return Err(corrupt(
-            &name,
-            bref.offset,
-            "blob record exceeds file bounds",
-        ));
-    }
-
-    let total_len = bref.len as usize;
-    let read_chunks_into = |dst: &mut [u8]| -> Result<()> {
-        let mut pos = hdr_end;
-        let mut written = 0usize;
-        let mut running_crc = 0u32;
-        for _ in 0..chunk_count {
-            let chdr_end = pos
-                .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
-                .ok_or_else(|| corrupt(&name, pos, "chunk header overflow"))?;
-            if chdr_end > file_len {
-                return Err(corrupt(&name, pos, "blob chunk header truncated"));
-            }
-            let chdr = rf.read_at(pos, BLOB_CHUNK_HEADER_LEN)?;
-            let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
-            let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
-            if clen == 0 || clen > BLOB_CHUNK_BYTES {
-                return Err(corrupt(&name, pos, format!("invalid chunk length {clen}")));
-            }
-            let data_end = chdr_end
-                .checked_add(clen as u64)
-                .ok_or_else(|| corrupt(&name, pos, "chunk data overflow"))?;
-            if data_end > file_len || written.saturating_add(clen) > total_len {
-                return Err(corrupt(&name, pos, "blob chunk exceeds payload bounds"));
-            }
-            let slice = &mut dst[written..written + clen];
-            rf.read_into(chdr_end, slice)?;
-            if crc32c(slice) != ccrc {
-                return Err(corrupt(&name, chdr_end, "blob chunk CRC mismatch"));
-            }
-            running_crc = crc32c_append(running_crc, slice);
-            written += clen;
-            pos = data_end;
-        }
-        if written != total_len {
-            return Err(corrupt(
-                &name,
-                bref.offset,
-                "blob chunk total length mismatch",
-            ));
-        }
-        if running_crc != bref.crc {
-            return Err(corrupt(&name, bref.offset, "blob payload CRC mismatch"));
-        }
-        Ok(())
-    };
-
-    // `Bytes` and `Array` own an `Arc<[u8]>`, so reading chunks directly into one pre-reserved
-    // `Arc<[u8]>` avoids a second copy (`1x` peak heap instead of `2x`; `ADR-0113`).
-    if matches!(kind, BlobKind::Bytes | BlobKind::Array) {
-        let _guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
-        let mut arc: Arc<[u8]> = std::iter::repeat_n(0u8, total_len).collect();
-        let slice = Arc::get_mut(&mut arc).expect("freshly allocated Arc has unique ownership");
-        read_chunks_into(slice)?;
-        return match kind {
-            BlobKind::Bytes => Ok(Value::Bytes(arc)),
-            BlobKind::Array => {
-                let arr = rizzdb_core::ArrayVal::from_bytes(arc)
-                    .map_err(|e| corrupt(&name, bref.offset, format!("invalid Array blob: {e}")))?;
-                Ok(Value::Array(arr))
-            }
-            BlobKind::Text | BlobKind::Json => unreachable!(),
-        };
-    }
-
-    let mut out = rizzdb_core::TrackedBuf::try_with_capacity(
-        total_len,
-        Arc::clone(memory),
-        rizzdb_core::MemoryClass::Query,
-    )?;
-    out.try_resize(total_len, 0)?;
-    read_chunks_into(out.as_mut_slice())?;
-
-    // Safe Rust cannot construct `Arc<str>` in-place from a mutable byte buffer, so `Text` and
-    // `Json` transiently overlap `out` and the returned `Arc<str>` (`2 * bref.len` peak heap);
-    // meter the overlap explicitly (`ADR-0113`).
-    let _copy_guard = memory.reserve_hard(rizzdb_core::MemoryClass::Query, u64::from(bref.len))?;
-    match kind {
-        BlobKind::Text => {
-            let s = std::str::from_utf8(out.as_slice())
-                .map_err(|_| corrupt(&name, bref.offset, "invalid UTF-8 in text blob"))?;
-            Ok(Value::Text(Arc::from(s)))
-        }
-        BlobKind::Json => {
-            let s = std::str::from_utf8(out.as_slice())
-                .map_err(|_| corrupt(&name, bref.offset, "invalid UTF-8 in JSON blob"))?;
-            let j = Json::parse(s)
-                .map_err(|e| corrupt(&name, bref.offset, format!("invalid JSON blob: {e}")))?;
-            if j.as_str() != s {
-                return Err(corrupt(&name, bref.offset, "non-normalized JSON blob"));
-            }
-            Ok(Value::Json(j))
-        }
-        BlobKind::Bytes | BlobKind::Array => unreachable!(),
-    }
+    read_blob_from_file(rf.as_ref(), &name, kind, bref, memory)
 }
 
-/// [`BlobReader`] backed directly by a [`Vfs`] (`ADR-0089`), metering every decode buffer through
-/// `memory` (`ADR-0088`, `ADR-0113`).
+/// Reads, CRC-verifies, and decodes one out-of-row blob through the shared [`crate::FilePool`]
+/// (`ADR-0089`, `ADR-0106`), metering decode buffers through `memory`.
+pub fn read_blob_pooled(
+    pool: &crate::FilePool,
+    kind: BlobKind,
+    bref: BlobRef,
+    memory: &Arc<rizzdb_core::MemoryManager>,
+) -> Result<Value> {
+    let id = FileId(bref.file_id);
+    let name = file_name(id, FileKind::Blob);
+    if (bref.len as usize) > MAX_VALUE_BYTES {
+        return Err(corrupt(
+            &name,
+            bref.offset,
+            format!("blob length {} exceeds MAX_VALUE_BYTES", bref.len),
+        ));
+    }
+    let rf = pool
+        .get_unverified_len(id, FileKind::Blob)
+        .map_err(|e| match e {
+            Error::Io { .. } if matches!(pool.vfs().exists(&name), Ok(false)) => {
+                corrupt(&name, bref.offset, "referenced blob file missing")
+            }
+            other => other,
+        })?;
+    read_blob_from_file(rf.as_ref(), &name, kind, bref, memory)
+}
+
+/// [`BlobReader`] backed by a shared [`crate::FilePool`] (`ADR-0089`, `ADR-0106`), metering every
+/// decode buffer through `memory` (`ADR-0088`, `ADR-0113`).
 #[derive(Clone)]
 pub struct VfsBlobReader {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<crate::FilePool>,
     memory: Arc<rizzdb_core::MemoryManager>,
 }
 
 impl VfsBlobReader {
-    /// Creates a blob reader over `vfs` that meters decode buffers through `memory`.
+    /// Creates a blob reader backed by its own bounded [`crate::FilePool`] over `vfs`.
     #[must_use]
     pub fn new(vfs: Arc<dyn Vfs>, memory: Arc<rizzdb_core::MemoryManager>) -> Self {
-        Self { vfs, memory }
+        Self::with_pool(Arc::new(crate::FilePool::new(vfs, 64)), memory)
+    }
+
+    /// Creates a blob reader sharing the engine-wide [`crate::FilePool`] (`ADR-0106`).
+    #[must_use]
+    pub fn with_pool(pool: Arc<crate::FilePool>, memory: Arc<rizzdb_core::MemoryManager>) -> Self {
+        Self { pool, memory }
     }
 }
 
 impl BlobReader for VfsBlobReader {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
-        read_blob_metered(self.vfs.as_ref(), kind, bref, &self.memory)
+        read_blob_pooled(&self.pool, kind, bref, &self.memory)
     }
 }
 
@@ -758,5 +880,63 @@ mod tests {
             Err(Error::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(global_tight.used(rizzdb_core::MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn blob_reader_uses_file_pool_and_rejects_short_reads() {
+        let vfs = Arc::new(SimVfs::new(8903));
+        let mut refs = Vec::new();
+        for i in 1..=6u64 {
+            let id = FileId(100 + i);
+            let mut w = BlobFileWriter::create(vfs.as_ref(), id).unwrap();
+            let payload = format!("pooled-blob-{i}-{}", "z".repeat(128));
+            let bref = w.append_blob(BlobKind::Text, payload.as_bytes()).unwrap();
+            let _ = w.finish().unwrap();
+            refs.push((bref, payload));
+        }
+        vfs.sync_dir().unwrap();
+
+        let pool = Arc::new(crate::FilePool::new(vfs.clone(), 2));
+        let reader =
+            VfsBlobReader::with_pool(Arc::clone(&pool), rizzdb_core::MemoryManager::unlimited());
+        for _ in 0..2 {
+            for (bref, expected) in &refs {
+                assert_eq!(
+                    reader.read_blob(BlobKind::Text, *bref).unwrap(),
+                    Value::text(expected)
+                );
+            }
+        }
+        let stats = pool.stats();
+        assert!(stats.open <= 2, "open FDs must stay <= pool cap: {stats:?}");
+        assert!(
+            stats.evictions > 0,
+            "expected evictions under cap=2: {stats:?}"
+        );
+        assert!(stats.reopens > 0, "expected pooled reopens: {stats:?}");
+
+        // Short-read VfsReadFile (reports full file len but returns truncated slices) must return
+        // CheckpointCorrupted cleanly instead of panicking on slice indexing.
+        struct ShortReadFile(u64);
+        impl crate::vfs::VfsReadFile for ShortReadFile {
+            fn len(&self) -> Result<u64> {
+                Ok(self.0)
+            }
+            fn read_at(&self, _offset: u64, _len: usize) -> Result<Vec<u8>> {
+                Ok(vec![0u8; 2])
+            }
+        }
+        let err = read_blob_from_file(
+            &ShortReadFile(1024),
+            "short.blb",
+            BlobKind::Text,
+            refs[0].0,
+            &rizzdb_core::MemoryManager::unlimited(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointCorrupted { .. }),
+            "expected CheckpointCorrupted on short read, got {err:?}"
+        );
     }
 }

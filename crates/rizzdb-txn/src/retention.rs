@@ -202,6 +202,12 @@ impl EngineInner {
             });
         }
         if let Ok(outcome) = manifest.install_edit(&rizzdb_log::manifest::ManifestEdit::new(ops)) {
+            for &fid in &reclaimable {
+                self.lsm_env
+                    .files
+                    .pool()
+                    .forget(fid, rizzdb_log::files::FileKind::Blob);
+            }
             manifest.retire_queue().retire_all(outcome.unreferenced);
             manifest.cleanup();
             self.blobs.confirm_manifested(&added_ids);

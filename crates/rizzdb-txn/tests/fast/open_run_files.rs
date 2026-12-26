@@ -259,3 +259,108 @@ fn run_and_seg_files_share_unified_fd_cap_across_all_index_families() {
     let stats_after = reopened.lsm_stats();
     assert!(stats_after.open_run_files <= BOUND, "{stats_after:?}");
 }
+
+#[test]
+fn concurrent_spilled_txns_and_blobs_share_file_pool_fd_cap() {
+    const BOUND: usize = 4;
+    let vfs = SimVfs::new(4050);
+    let shared: Arc<dyn Vfs> = Arc::new(vfs);
+    let mut cfg = EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Lsm,
+        lsm: LsmConfig {
+            max_open_runs: BOUND,
+            block_bytes: 512,
+            run_target_bytes: 16 << 10,
+            level_base_bytes: 32 << 10,
+            ..LsmConfig::tiny()
+        },
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        write_set_spill_bytes: 4 * 1024,
+        inline_value_threshold: 64,
+        ..EngineConfig::default()
+    };
+    cfg.durable.segment_size = 256 << 10;
+    let e = Engine::create(shared, cfg).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "blobs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    // Commit 6 separate transactions each writing an out-of-row blob so multiple `.blb` files exist.
+    for batch in 0..6i64 {
+        let mut tx = e.begin();
+        for j in 0..4i64 {
+            let id = batch * 10 + j;
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(&format!("blob-{id}-{}", "b".repeat(256))),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        e.lsm_freeze(t).unwrap();
+        e.lsm_flush(t).unwrap();
+    }
+
+    // Open 6 concurrent transactions that all spill write sets to disk simultaneously and read
+    // both their own spilled writes and committed out-of-row blobs.
+    let mut txns = Vec::new();
+    for k in 0..6i64 {
+        let mut tx = e.begin();
+        for j in 0..30i64 {
+            let id = 1_000 + k * 100 + j;
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(&format!("spill-{k}-{j}-{}", "s".repeat(200))),
+                ]),
+            )
+            .unwrap();
+        }
+        txns.push(tx);
+    }
+
+    for (k, tx) in txns.iter().enumerate() {
+        let own_id = 1_000 + (k as i64) * 100 + 15;
+        let (_, own_row) = tx.get_by_pk(t, &[Value::Int64(own_id)]).unwrap().unwrap();
+        assert_eq!(own_row.values()[0], Value::Int64(own_id));
+
+        let committed_id = (k as i64) * 10;
+        let (_, blob_row) = tx
+            .get_by_pk(t, &[Value::Int64(committed_id)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob_row.values()[0], Value::Int64(committed_id));
+
+        let s = e.lsm_stats();
+        assert!(
+            s.open_run_files <= BOUND,
+            "shared FilePool must keep open .run + .blb + spill FDs <= {BOUND}: {s:?}"
+        );
+    }
+    let stats = e.lsm_stats();
+    assert!(
+        stats.run_file_evictions > 0,
+        "expected FilePool evictions across .run, .blb, and txn-spill files: {stats:?}"
+    );
+    drop(txns);
+    e.close().unwrap();
+}

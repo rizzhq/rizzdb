@@ -66,9 +66,10 @@ impl RunFiles {
         capacity: usize,
         memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
+        let pool = Arc::new(FilePool::new(vfs, capacity));
         let blob_reader: Arc<dyn BlobReader> =
-            Arc::new(VfsBlobReader::new(Arc::clone(&vfs), memory));
-        Self::with_pool(Arc::new(FilePool::new(vfs, capacity)), blob_reader)
+            Arc::new(VfsBlobReader::with_pool(Arc::clone(&pool), memory));
+        Self::with_pool(pool, blob_reader)
     }
 
     /// Wraps a shared [`FilePool`] so `.run` and `.seg` readers share one global FD cap

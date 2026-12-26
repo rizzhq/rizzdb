@@ -1147,6 +1147,21 @@ impl MemoryGuard {
         }
     }
 
+    /// Transfers all reserved bytes from `other` into `self` without releasing them back to the
+    /// manager in between (requires the same [`MemoryManager`] and [`MemoryClass`]).
+    pub fn absorb(&mut self, mut other: Self) {
+        assert!(
+            Arc::ptr_eq(&self.manager, &other.manager),
+            "MemoryGuard::absorb across different MemoryManagers"
+        );
+        assert_eq!(
+            self.class, other.class,
+            "MemoryGuard::absorb across different MemoryClasses"
+        );
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
     /// Grows this reservation unconditionally by `delta` bytes.
     ///
     /// Reserved strictly for audited startup/recovery and deadlock-avoidance paths; steady-state

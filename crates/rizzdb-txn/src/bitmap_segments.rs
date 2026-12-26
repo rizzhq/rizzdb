@@ -421,39 +421,49 @@ impl SegmentFamily for BitmapFamily {
         let mut spill =
             TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts, ctx.cache.memory());
         let mut acc = BitmapBulkBuilder::new(spec.len());
-        let spill_cap = ctx.max_delta_bytes;
+        const MIN_BITMAP_BUILD_BYTES: u64 = 64 * 1024;
+        let max_spill_cap = ctx.max_delta_bytes.max(MIN_BITMAP_BUILD_BYTES);
+        let (consumer, _initial_cap) =
+            ctx.maintenance_budget(max_spill_cap, MIN_BITMAP_BUILD_BYTES);
+        let mut mem_guard = rizzdb_core::MemoryGuard::empty(
+            ctx.cache.memory(),
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+        );
 
-        let spill_bulk =
-            |builder: &mut BitmapBulkBuilder, spill: &mut TempSegSpill<'_, Self>| -> Result<()> {
-                if builder.is_empty() {
-                    return Ok(());
+        let spill_bulk = |builder: &mut BitmapBulkBuilder,
+                          guard: &mut rizzdb_core::MemoryGuard,
+                          spill: &mut TempSegSpill<'_, Self>|
+         -> Result<()> {
+            if builder.is_empty() {
+                return Ok(());
+            }
+            let taken = std::mem::replace(builder, BitmapBulkBuilder::new(spec.len()));
+            guard.clear();
+            let fid = alloc_segment_file_id(ctx.manifest)?;
+            let seg_ref = match taken
+                .write_segment(ctx.vfs, fid, def.id, def.table, spec, false, at_ts, false)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    remove_seg_file(ctx.vfs, fid);
+                    return Err(e);
                 }
-                let taken = std::mem::replace(builder, BitmapBulkBuilder::new(spec.len()));
-                let fid = alloc_segment_file_id(ctx.manifest)?;
-                let seg_ref = match taken
-                    .write_segment(ctx.vfs, fid, def.id, def.table, spec, false, at_ts, false)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        remove_seg_file(ctx.vfs, fid);
-                        return Err(e);
-                    }
-                };
-                let r = match Self::open_reader_uncached(
-                    ctx.vfs,
-                    def,
-                    spec,
-                    &seg_ref,
-                    ctx.cache.memory(),
-                ) {
-                    Ok(r) => Arc::new(r),
-                    Err(e) => {
-                        remove_seg_file(ctx.vfs, fid);
-                        return Err(e);
-                    }
-                };
-                spill.push(seg_ref, r)
             };
+            let r = match Self::open_reader_uncached(
+                ctx.vfs,
+                def,
+                spec,
+                &seg_ref,
+                ctx.cache.memory(),
+            ) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    remove_seg_file(ctx.vfs, fid);
+                    return Err(e);
+                }
+            };
+            spill.push(seg_ref, r)
+        };
 
         let mut used_clean_runs = false;
         if let Some(lsm) = lsm_storage
@@ -476,13 +486,25 @@ impl SegmentFamily for BitmapFamily {
             } else {
                 1
             };
-            let groups_per_wave = (max_workers * 16).max(16);
             let pos_owned: Vec<BitmapColumn> = positions.to_vec();
-
-            for wave in all_groups.chunks(groups_per_wave) {
+            let mut cursor_idx = 0usize;
+            while cursor_idx < all_groups.len() {
                 ctx.check_closing()?;
                 ctx.maybe_spill_concurrent_deltas()?;
-                let num_shards = max_workers.min(wave.len()).max(1);
+                let (wave_budget, _wave_guard) =
+                    ctx.reserve_build_wave(&consumer, max_spill_cap, MIN_BITMAP_BUILD_BYTES);
+                let budget_workers =
+                    (wave_budget / (MIN_BITMAP_BUILD_BYTES as usize)).clamp(1, max_workers);
+                let groups_per_wave = if wave_budget <= 256 * 1024 {
+                    (budget_workers * 2).max(1)
+                } else {
+                    (budget_workers * 16).max(16)
+                };
+                let end_idx = (cursor_idx + groups_per_wave).min(all_groups.len());
+                let wave = &all_groups[cursor_idx..end_idx];
+                cursor_idx = end_idx;
+
+                let num_shards = budget_workers.min(wave.len()).max(1);
                 let mut tasks = Vec::with_capacity(num_shards);
                 for s in 0..num_shards {
                     let start = (s * wave.len()) / num_shards;
@@ -494,10 +516,15 @@ impl SegmentFamily for BitmapFamily {
                 }
                 let shards =
                     crate::executor::run_parallel(executor, crate::TaskName::Build(def.id), tasks)?;
+                drop(_wave_guard);
+                let cur_cap = consumer
+                    .fair_budget(MIN_BITMAP_BUILD_BYTES)
+                    .min(max_spill_cap);
                 for shard in shards {
                     acc.merge_from(shard);
-                    if acc.approx_bytes() >= spill_cap {
-                        spill_bulk(&mut acc, &mut spill)?;
+                    let est = acc.approx_bytes();
+                    if est >= cur_cap || !mem_guard.try_resize(est) {
+                        spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
                     }
                 }
             }
@@ -512,6 +539,9 @@ impl SegmentFamily for BitmapFamily {
             loop {
                 ctx.check_closing()?;
                 ctx.maybe_spill_concurrent_deltas()?;
+                let cur_cap = consumer
+                    .fair_budget(MIN_BITMAP_BUILD_BYTES)
+                    .min(max_spill_cap);
                 let chunk = cursor.next_chunk(ctx.work_batch)?;
                 let batch = chunk.fetched.into_batch().expect("a projected scan");
                 if !batch.row_ids.is_empty() {
@@ -521,8 +551,9 @@ impl SegmentFamily for BitmapFamily {
                     for (p_idx, pos_def) in positions.iter().enumerate() {
                         acc.add_column_rows(p_idx, pos_def, &batch.columns[p_idx], &row_ids);
                     }
-                    if acc.approx_bytes() >= spill_cap {
-                        spill_bulk(&mut acc, &mut spill)?;
+                    let est = acc.approx_bytes();
+                    if est >= cur_cap || !mem_guard.try_resize(est) {
+                        spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
                     }
                 }
                 if !chunk.more {
@@ -530,6 +561,7 @@ impl SegmentFamily for BitmapFamily {
                 }
             }
         }
+        mem_guard.clear();
 
         if acc.is_empty() && spill.is_empty() {
             return Ok(None);
@@ -545,7 +577,7 @@ impl SegmentFamily for BitmapFamily {
                 }
             }
         } else {
-            spill_bulk(&mut acc, &mut spill)?;
+            spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
             spill.finish_base()?
         };
 

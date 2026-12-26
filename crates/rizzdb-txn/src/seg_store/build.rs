@@ -75,6 +75,51 @@ impl<'a> BuildContext<'a> {
         }
         Ok(())
     }
+
+    /// Registers an active `MaintenanceRecovery` consumer and returns `(consumer_guard, cap_bytes)`
+    /// bounded by `MemoryManager::fair_budget(MaintenanceRecovery, min_bytes)` (`ADR-0113`).
+    pub(crate) fn maintenance_budget(
+        &self,
+        max_cap: u64,
+        min_bytes: u64,
+    ) -> (rizzdb_core::ConsumerGuard, u64) {
+        let mem = self.cache.memory();
+        let consumer = mem.register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        let fair = consumer.fair_budget(min_bytes);
+        let cap = max_cap.min(fair);
+        (consumer, cap)
+    }
+
+    /// Computes the current wave budget from `consumer.fair_budget` (capped at `max_cap`) and
+    /// acquires a best-effort [`rizzdb_core::MemoryGuard`] in `MaintenanceRecovery` so concurrent
+    /// base builds and LSM flushes share the budget (`ADR-0113`).
+    pub(crate) fn reserve_build_wave(
+        &self,
+        consumer: &rizzdb_core::ConsumerGuard,
+        max_cap: u64,
+        min_bytes: u64,
+    ) -> (usize, Option<rizzdb_core::MemoryGuard>) {
+        let mem = self.cache.memory();
+        let fair = consumer.fair_budget(min_bytes);
+        let desired = max_cap.min(fair);
+        if desired == 0 {
+            return (0, None);
+        }
+        if let Some(g) = mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, desired) {
+            return (usize::try_from(desired).unwrap_or(usize::MAX), Some(g));
+        }
+        let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        let fallback = rem.min(desired);
+        let floor = min_bytes.min(desired);
+        if fallback >= floor
+            && let Some(g) =
+                mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, fallback)
+        {
+            return (usize::try_from(fallback).unwrap_or(usize::MAX), Some(g));
+        }
+        let g = mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, floor);
+        (usize::try_from(floor).unwrap_or(usize::MAX), g)
+    }
 }
 
 /// RAII manager for temporary `.seg` spill files during base-segment construction with tiered
