@@ -383,6 +383,19 @@ fn seg_create_index_enospc_parks_pending_retry_and_recovers() {
 ///   full `Engine::verify` with zero findings.
 #[test]
 fn seg_enospc_step5b_chunked_commit_atomic_staging_nemesis() {
+    // Representative tight/mid-spill/fit headrooms kept well under `[profile.ci]`'s 1 s target.
+    run_step5b_enospc_nemesis(&[4_096, 16_384, 65_536]);
+}
+
+#[test]
+fn slow_seg_enospc_step5b_chunked_commit_atomic_staging_nemesis() {
+    // Full 9-point headroom sweep across every Step-5b write boundary (`default`/`nightly` tier).
+    run_step5b_enospc_nemesis(&[
+        2_048, 4_096, 8_192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536,
+    ]);
+}
+
+fn run_step5b_enospc_nemesis(headrooms: &[usize]) {
     let mut cfg = test_cfg(Maintenance::Manual);
     // Force multi-chunk WAL commits (`write_set_spill_bytes = 4 KiB`) and a 512 KiB
     // `replay_spill_bytes` (`memory_budget = 1 MiB`) during recovery replay so a single chunked
@@ -440,11 +453,6 @@ fn seg_enospc_step5b_chunked_commit_atomic_staging_nemesis() {
     drop(engine);
 
     let base_used = vfs_used_bytes(&crashed);
-    // Sweep tight headroom levels from 2 KiB through 64 KiB so ENOSPC strikes before, between,
-    // and after spilled same-timestamp `.seg` writes and final `seg.active` flushes.
-    let headrooms: &[usize] = &[
-        2_048, 4_096, 8_192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536,
-    ];
     for (trial_idx, &headroom) in headrooms.iter().enumerate() {
         let trial_vfs = crashed.crash(1_000 + trial_idx as u64);
         trial_vfs.set_max_bytes(Some(base_used + headroom));

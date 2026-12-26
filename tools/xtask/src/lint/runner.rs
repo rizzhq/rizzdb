@@ -847,10 +847,10 @@ impl Lint<'_> {
     /// ADR-0068: a join's scoping rules are `BindScope`'s alone.
     pub(super) fn scope_rules(&self) -> Res<()> {
         let fixture = self.fixture("scope-rules", &["scope/rules.rs"], &scope_rules)?;
-        let ir = self.root.join("crates/rizzdb-sql/src/ir.rs");
+        let ir = self.root.join("crates/rizzdb-sql/src/ir/scope.rs");
         if !ir.is_file() {
             return Err(
-                "the scope-rules check's namespace crates/rizzdb-sql/src/ir.rs does not exist (moved? update its scope)"
+                "the scope-rules check's namespace crates/rizzdb-sql/src/ir/scope.rs does not exist (moved? update its scope)"
                     .to_owned(),
             );
         }
