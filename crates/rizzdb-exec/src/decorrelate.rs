@@ -192,7 +192,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         let [out] = sub.projections.as_slice() else {
             return None;
         };
-        if escapes(&out.expr, 0) || escapes(lhs, 0) {
+        if lhs.is_volatile() || has_subquery(lhs) || escapes(&out.expr, 0) || escapes(lhs, 0) {
             return None;
         }
         let at = projections.len();
@@ -265,7 +265,21 @@ fn from_escapes(f: &BoundFrom) -> bool {
     }
 }
 
-fn escapes(e: &TypedExpr, n: u16) -> bool {
+pub(crate) fn has_subquery(e: &TypedExpr) -> bool {
+    let mut out = false;
+    crate::select::walk(e, |x| {
+        out |= matches!(
+            x,
+            TypedExpr::Exists { .. }
+                | TypedExpr::InSubquery { .. }
+                | TypedExpr::ScalarSubquery { .. }
+                | TypedExpr::ArraySubquery { .. }
+        );
+    });
+    out
+}
+
+pub(crate) fn escapes(e: &TypedExpr, n: u16) -> bool {
     let mut out = false;
     crate::select::walk(e, |x| match x {
         TypedExpr::Column(b) => out |= b.depth > n,

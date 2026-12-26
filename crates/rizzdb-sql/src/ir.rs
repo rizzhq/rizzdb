@@ -2356,7 +2356,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     rec_step.unions.extend(tail);
                 }
-                let mut bound_anchor = self.bind_select(&anchor, params)?;
+                let mut bound_anchor =
+                    crate::coercion::TypeCoercer::coerce_select(self.bind_select(&anchor, params)?);
                 let mut cols = bound_anchor.output_schema.clone();
                 if let Some(rename) = &cte.columns {
                     check_alias_count(&cte.name, cols.len(), rename.len())?;
@@ -2366,7 +2367,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 self.cte_schemas
                     .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                let mut bound_step = self.bind_select(&rec_step, params)?;
+                let mut bound_step = crate::coercion::TypeCoercer::coerce_select(
+                    self.bind_select(&rec_step, params)?,
+                );
                 if bound_step.output_schema.len() != cols.len() {
                     return Err(Error::InvalidQuery {
                         message: "each UNION query must have the same number of columns".into(),
@@ -2402,7 +2405,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if widened {
                     self.cte_schemas
                         .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                    bound_step = self.bind_select(&rec_step, params)?;
+                    bound_step = crate::coercion::TypeCoercer::coerce_select(
+                        self.bind_select(&rec_step, params)?,
+                    );
                     for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
                         propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
                     }
@@ -2418,7 +2423,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     recursive_term: Some(bound_step),
                 });
             } else {
-                let bound_cte = self.bind_select(&cte.query, params)?;
+                let bound_cte = crate::coercion::TypeCoercer::coerce_select(
+                    self.bind_select(&cte.query, params)?,
+                );
                 let mut cols = bound_cte.output_schema.clone();
                 if let Some(rename) = &cte.columns {
                     check_alias_count(&cte.name, cols.len(), rename.len())?;
@@ -3096,7 +3103,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<BoundTableRef> {
         let qualifier = tr.qualifier();
         if let Some(sub) = &tr.subquery {
-            let bound = self.bind_select_boxed(sub, params)?;
+            let bound = Box::new(crate::coercion::TypeCoercer::coerce_select(
+                *self.bind_select_boxed(sub, params)?,
+            ));
             let mut cols = bound.output_schema.clone();
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
@@ -4143,12 +4152,22 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let mut lhs = self.bind_expr_inner(expr, params)?;
-        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        let mut bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",
                 bound_sub.output_schema.len()
             )));
+        }
+        if bound_select_col_type(&bound_sub, 0).is_none()
+            && let Some(ldt) = lhs.data_type()
+        {
+            propagate_union_col_type(&mut bound_sub, 0, ldt, params)?;
+            if let Some((_, dt)) = bound_sub.output_schema.first_mut() {
+                *dt = ldt;
+            }
         }
         if let Some((_, sub_dt)) = bound_sub.output_schema.first() {
             if let TypedExpr::Param { index, ty } = &mut lhs {
@@ -4158,6 +4177,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
             } else {
                 coerce_untyped_literal_to(&mut lhs, *sub_dt)?;
+            }
+            if !matches!(lhs, TypedExpr::Literal(Value::Null, _))
+                && let (Some(ldt), Some(rdt)) =
+                    (lhs.data_type(), bound_select_col_type(&bound_sub, 0))
+                && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
+            {
+                return Err(invalid(format!(
+                    "operator does not exist: {} IN {}",
+                    ldt.pg_type_name(),
+                    rdt.pg_type_name()
+                )));
             }
         }
         Ok(TypedExpr::InSubquery {
@@ -4173,7 +4203,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         subquery: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",
@@ -4196,7 +4228,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         subquery: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",
