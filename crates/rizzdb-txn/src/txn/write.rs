@@ -130,15 +130,15 @@ impl<'e> Txn<'e> {
             .mem_get(t, id)
             .map_or(0, estimate_write_op_bytes);
         let (next_bytes, next_total) = self.check_write_budget(new_op, old_op)?;
-        if !self.state.savepoints.is_empty()
-            && old_op > 0
-            && self.state.undo_bytes.saturating_add(old_op) > MAX_UNDO_BYTES
-        {
-            self.compact_top_undo();
-            let next_undo = self.state.undo_bytes.saturating_add(old_op);
-            if next_undo > MAX_UNDO_BYTES {
-                return Err(Error::TransactionTooLarge { size: next_undo });
+        if !self.state.savepoints.is_empty() && old_op > 0 {
+            if self.state.undo_bytes.saturating_add(old_op) > MAX_UNDO_BYTES {
+                self.compact_top_undo();
+                let next_undo = self.state.undo_bytes.saturating_add(old_op);
+                if next_undo > MAX_UNDO_BYTES {
+                    return Err(Error::TransactionTooLarge { size: next_undo });
+                }
             }
+            self.reserve_undo_growth(old_op)?;
         }
         let had_spilled = !self.state.overlay.mem_contains(t, id)
             && self.state.overlay.spilled_has_active_checked(t, id)?;
@@ -181,14 +181,15 @@ impl<'e> Txn<'e> {
             return Ok(false);
         }
         let removed_bytes = estimate_write_op_bytes(existing);
-        if !self.state.savepoints.is_empty()
-            && self.state.undo_bytes.saturating_add(removed_bytes) > MAX_UNDO_BYTES
-        {
-            self.compact_top_undo();
-            let next_undo = self.state.undo_bytes.saturating_add(removed_bytes);
-            if next_undo > MAX_UNDO_BYTES {
-                return Err(Error::TransactionTooLarge { size: next_undo });
+        if !self.state.savepoints.is_empty() {
+            if self.state.undo_bytes.saturating_add(removed_bytes) > MAX_UNDO_BYTES {
+                self.compact_top_undo();
+                let next_undo = self.state.undo_bytes.saturating_add(removed_bytes);
+                if next_undo > MAX_UNDO_BYTES {
+                    return Err(Error::TransactionTooLarge { size: next_undo });
+                }
             }
+            self.reserve_undo_growth(removed_bytes)?;
         }
         let removed = if in_spilled {
             self.state
@@ -1354,7 +1355,7 @@ impl<'e> Txn<'e> {
                 };
                 self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
                 if from_committed && cache_preimages && !self.state.overlay.is_spilled() {
-                    self.state.delete_preimages.insert((t, id), current);
+                    self.record_delete_preimage(t, id, current);
                 }
                 affected += 1;
             }
@@ -1538,7 +1539,7 @@ impl<'e> Txn<'e> {
                 if !self.state.overlay.is_spilled()
                     && self.engine.bitmap_segments.has_table_indexes(t)
                 {
-                    self.state.delete_preimages.insert((t, id), current);
+                    self.record_delete_preimage(t, id, current);
                 }
                 affected += 1;
             }
@@ -1637,7 +1638,7 @@ impl<'e> Txn<'e> {
                 if !self.state.overlay.is_spilled()
                     && let Some(row) = preimage
                 {
-                    self.state.delete_preimages.insert((t, id), row);
+                    self.record_delete_preimage(t, id, row);
                 }
                 self.state.indexes.record_with_undo(
                     t,

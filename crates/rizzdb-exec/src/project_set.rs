@@ -324,15 +324,46 @@ fn eval_srf_call(
                 .and_then(|a| a.describe_data_type())
                 .and_then(DataType::array_elem)
                 .unwrap_or(call.out_type);
+            let metered = env.rc.metered();
             let items = match &vals[0] {
-                Value::Array(a) => a.decode_values(),
-                Value::Text(raw) => rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?,
+                Value::Array(a) => {
+                    let card = a.cardinality();
+                    let est = a.byte_len().saturating_add(card.saturating_mul(24));
+                    if metered {
+                        held.grow(est)?;
+                    }
+                    let mut out = Vec::with_capacity(card.min(1 << 16));
+                    for (idx, v) in a.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            env.rc.check_cancel()?;
+                        }
+                        out.push(v);
+                    }
+                    if metered {
+                        let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
+                        if actual > est {
+                            held.grow(actual - est)?;
+                        }
+                    }
+                    out
+                }
+                Value::Text(raw) => {
+                    env.rc.check_cancel()?;
+                    let pre = raw.len().saturating_mul(2).saturating_add(64);
+                    if metered {
+                        held.grow(pre)?;
+                    }
+                    let out = rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?;
+                    if metered {
+                        let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
+                        if actual > pre {
+                            held.grow(actual - pre)?;
+                        }
+                    }
+                    out
+                }
                 _ => return Ok(Vec::new()),
             };
-            if env.rc.metered() {
-                let bytes: usize = items.iter().map(|v| value_bytes(v) + 16).sum();
-                held.grow(bytes)?;
-            }
             Ok(items)
         }
         "GENERATE_SUBSCRIPTS" => {
@@ -357,24 +388,56 @@ fn eval_srf_call(
             let Ok(dim_i32) = i32::try_from(dim) else {
                 return Ok(Vec::new());
             };
-            let subs: Vec<i32> = match &vals[0] {
+            let metered = env.rc.metered();
+            match &vals[0] {
                 Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
-                    (Some(lo), Some(hi)) => {
-                        if reverse {
-                            (lo..=hi).rev().collect()
-                        } else {
-                            (lo..=hi).collect()
+                    (Some(lo), Some(hi)) if lo <= hi => {
+                        let count = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
+                        if metered {
+                            held.grow(count.saturating_mul(24))?;
                         }
+                        let mut out = Vec::with_capacity(count.min(1 << 16));
+                        if reverse {
+                            for (idx, v) in (lo..=hi).rev().enumerate() {
+                                if (idx & 0x3ff) == 0 {
+                                    env.rc.check_cancel()?;
+                                }
+                                out.push(Value::Int32(v));
+                            }
+                        } else {
+                            for (idx, v) in (lo..=hi).enumerate() {
+                                if (idx & 0x3ff) == 0 {
+                                    env.rc.check_cancel()?;
+                                }
+                                out.push(Value::Int32(v));
+                            }
+                        }
+                        Ok(out)
                     }
-                    _ => Vec::new(),
+                    _ => Ok(Vec::new()),
                 },
-                Value::Text(raw) => rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?,
-                _ => return Ok(Vec::new()),
-            };
-            if env.rc.metered() {
-                held.grow(subs.len().saturating_mul(24))?;
+                Value::Text(raw) => {
+                    env.rc.check_cancel()?;
+                    let pre = raw.len().saturating_add(64);
+                    if metered {
+                        held.grow(pre)?;
+                    }
+                    let subs = rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?;
+                    let actual = subs.len().saturating_mul(24);
+                    if metered && actual > pre {
+                        held.grow(actual - pre)?;
+                    }
+                    let mut out = Vec::with_capacity(subs.len().min(1 << 16));
+                    for (idx, v) in subs.into_iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            env.rc.check_cancel()?;
+                        }
+                        out.push(Value::Int32(v));
+                    }
+                    Ok(out)
+                }
+                _ => Ok(Vec::new()),
             }
-            Ok(subs.into_iter().map(Value::Int32).collect())
         }
         "GENERATE_SERIES" => eval_generate_series_vec(&vals, call.out_type, env, held),
         other => Err(Error::InvalidQuery {

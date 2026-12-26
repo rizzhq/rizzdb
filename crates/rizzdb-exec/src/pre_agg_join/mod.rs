@@ -380,7 +380,11 @@ impl PreAggJoin {
                 storage,
             );
         }
-        let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
+        let iter = match self.fact_agg.fold_keyed(env, storage, push_keys) {
+            Ok(it) => it,
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
+            Err(e) => return Err(e),
+        };
         Ok(Some(Box::new(StreamingDimLookup {
             plan: self,
             prescanned,
@@ -496,36 +500,13 @@ impl PreAggJoin {
         if groups.is_empty() {
             return Ok(Some(Box::new(std::iter::empty())));
         }
-        let mut out_batches = Vec::with_capacity(groups.len().div_ceil(OUT_BATCH_ROWS));
-        let mut iter = groups.into_iter();
-        loop {
-            let mut cols: Vec<Column> = self
-                .out_types
-                .iter()
-                .map(|t| Column::with_capacity(*t, OUT_BATCH_ROWS))
-                .collect();
-            let mut count = 0usize;
-            for (key, states) in iter.by_ref().take(OUT_BATCH_ROWS) {
-                env.rc.check_cancel()?;
-                for (i, gv) in key.into_iter().enumerate() {
-                    cols[i]
-                        .try_push(&gv)
-                        .map_err(|message| Error::InvalidQuery { message })?;
-                }
-                for (j, st) in states.into_iter().enumerate() {
-                    let v = st.finish()?;
-                    cols[gcount + j]
-                        .try_push(&v)
-                        .map_err(|message| Error::InvalidQuery { message })?;
-                }
-                count += 1;
-            }
-            if count == 0 {
-                break;
-            }
-            out_batches.push(ResultBatch::new(cols));
-        }
-        Ok(Some(Box::new(out_batches.into_iter().map(Ok))))
+        Ok(Some(stream_reagg_groups(
+            &self.out_types,
+            gcount,
+            env.rc,
+            groups,
+            held,
+        )))
     }
 
     /// Stage 2 with Top-N early stop (single-dimension, PK-preserving): order compact Stage-1 rows
@@ -944,8 +925,54 @@ impl PreAggJoin {
     }
 }
 
+/// Streams Stage-2 re-aggregation groups in `OUT_BATCH_ROWS` batches while keeping the group-table
+/// [`Reservation`] alive until the final batch is emitted or the iterator is dropped (`ADR-0088`).
+fn stream_reagg_groups<'a>(
+    out_types: &'a [DataType],
+    gcount: usize,
+    rc: &'a dyn rizzdb_core::ctx::Resources,
+    groups: Vec<(Vec<Value>, Vec<ReaggState>)>,
+    held: Reservation<'a>,
+) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
+    let mut iter = groups.into_iter();
+    Box::new(std::iter::from_fn(move || {
+        let _keep_held = &held;
+        let mut cols: Vec<Column> = out_types
+            .iter()
+            .map(|t| Column::with_capacity(*t, OUT_BATCH_ROWS))
+            .collect();
+        let mut count = 0usize;
+        for (key, states) in iter.by_ref().take(OUT_BATCH_ROWS) {
+            if let Err(e) = rc.check_cancel() {
+                return Some(Err(e));
+            }
+            for (i, gv) in key.into_iter().enumerate() {
+                if let Err(message) = cols[i].try_push(&gv) {
+                    return Some(Err(Error::InvalidQuery { message }));
+                }
+            }
+            for (j, st) in states.into_iter().enumerate() {
+                let v = match st.finish() {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                if let Err(message) = cols[gcount + j].try_push(&v) {
+                    return Some(Err(Error::InvalidQuery { message }));
+                }
+            }
+            count += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(Ok(ResultBatch::new(cols)))
+        }
+    }))
+}
+
 /// Scans a small/filtered dimension table once into an in-memory `HashMap<pk, dim_row>`.
-/// Returns `Ok(None)` when `can_spill` is true and the dimension exceeds available memory headroom.
+/// Returns `Ok(None)` when `can_spill` is true and the dimension exceeds half the remaining
+/// query budget or available headroom, leaving budget for Stage 1 and Stage 2.
 fn prescan_dim(
     dim: &DimJoin,
     env: &Env<'_>,
@@ -956,6 +983,12 @@ fn prescan_dim(
     let empty_filters = ScanFilters::default();
     let mut map: DimMap = HashMap::new();
     let metered = env.rc.metered();
+    let dim_cap = if metered && can_spill {
+        env.rc.remaining_bytes().map(|rem| rem / 2)
+    } else {
+        None
+    };
+    let mut dim_bytes = 0usize;
     for batch in storage.scan(dim.table, &dim.cols, &empty_filters)? {
         env.rc.check_cancel()?;
         let batch = batch?;
@@ -983,14 +1016,16 @@ fn prescan_dim(
                 let rb: usize = row.iter().map(value_bytes).sum();
                 let bytes = REAGG_GROUP_BYTES + rb + value_bytes(&row[0]);
                 if can_spill {
-                    if env
-                        .rc
-                        .remaining_bytes()
-                        .is_some_and(|rem| rem < bytes.saturating_add(headroom))
+                    if dim_cap.is_some_and(|cap| dim_bytes.saturating_add(bytes) > cap)
+                        || env
+                            .rc
+                            .remaining_bytes()
+                            .is_some_and(|rem| rem < bytes.saturating_add(headroom))
                         || !held.try_grow(bytes)?
                     {
                         return Ok(None);
                     }
+                    dim_bytes = dim_bytes.saturating_add(bytes);
                 } else {
                     held.grow(bytes)?;
                 }
@@ -1104,5 +1139,58 @@ fn cmp_values_order(a: &Value, b: &Value, order: Order) -> std::cmp::Ordering {
             let o = a.cmp(b);
             if order.is_desc() { o.reverse() } else { o }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRes {
+        used: AtomicUsize,
+    }
+    impl rizzdb_core::ctx::Resources for CountingRes {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            self.used.fetch_add(bytes, Ordering::Relaxed);
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn stream_reagg_groups_retains_reservation_until_dropped() {
+        let rc = CountingRes {
+            used: AtomicUsize::new(0),
+        };
+        let mut held = Reservation::new(&rc);
+        held.grow(4096).unwrap();
+        assert_eq!(rc.used.load(Ordering::Relaxed), 4096);
+
+        let out_types = [DataType::Int64];
+        let groups = vec![
+            (vec![Value::Int64(1)], Vec::new()),
+            (vec![Value::Int64(2)], Vec::new()),
+        ];
+        let mut stream = stream_reagg_groups(&out_types, 1, &rc, groups, held);
+        // Reservation must remain held after stream creation and across batch pulls.
+        assert_eq!(rc.used.load(Ordering::Relaxed), 4096);
+        let first = stream.next().unwrap().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(rc.used.load(Ordering::Relaxed), 4096);
+        assert!(stream.next().is_none());
+        drop(stream);
+        assert_eq!(rc.used.load(Ordering::Relaxed), 0);
     }
 }

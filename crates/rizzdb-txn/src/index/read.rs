@@ -5,19 +5,8 @@ use std::collections::BTreeMap;
 use rizzdb_core::{Batch, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, Value};
 
 use crate::table::{Projection, TableReader};
-use crate::txn::{Txn, WriteOp, overlay};
+use crate::txn::{Txn, WriteOp};
 use rizzdb_sync::sync::Ordering;
-
-/// Counts rows per code of `position` (its value or band), in code order (zero
-/// counts never appear).
-fn facets(rows: &[(RowId, Row)], position: &rizzdb_core::BitmapColumn) -> Vec<(Value, usize)> {
-    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
-    for (_, row) in rows {
-        let value = &row.values()[position.column.index()]; // slot: conformed or own rows
-        *counts.entry(position.code_of(value)).or_default() += 1;
-    }
-    counts.into_iter().collect()
-}
 
 /// The first of `wanted` (ascending) missing from `found` (ascending, a subsequence).
 fn first_missing(wanted: &[RowId], found: impl Iterator<Item = RowId>) -> Option<RowId> {
@@ -607,68 +596,77 @@ impl Txn<'_> {
         let table_def = self.table_def_unguarded(def.table)?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
         let reader = self.engine.blob_reader.as_ref();
-        // Filter by code (band) at the position, resolving out-of-row blobs when needed.
-        let mut committed = Vec::new();
-        for (rid, row) in self.scan_committed(&*self.reader_of(def.table), def.table)? {
-            let slot_val =
-                crate::blobs::resolve_slot_cow(&row, &table_def, position.column, reader)?;
-            if position.code_of(slot_val.as_ref()) == *value {
-                committed.push((rid, self.resolve_row(row)?));
-            }
-        }
-        let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
-        let mut iter = self.state.overlay.table_iter(def.table)?;
-        while let Some((rid, op)) = iter.next_entry()? {
-            let next_op = match op.as_ref() {
-                WriteOp::Insert(r) => WriteOp::Insert(self.resolve_row(r.clone())?),
-                WriteOp::Update(r, l) => WriteOp::Update(self.resolve_row(r.clone())?, *l),
-                WriteOp::Patch(r, c, l, b) => {
-                    WriteOp::Patch(self.resolve_row(r.clone())?, c.clone(), *l, *b)
+        // Stream overlaid rows in bounded chunks with cancellation, resolving out-of-row blobs
+        // only on the indexed column for non-matching rows and full rows only on matches.
+        let mut matched = Vec::new();
+        self.scan_chunks_raw_unguarded(def.table, |chunk| {
+            for (rid, row) in chunk {
+                let slot_val =
+                    crate::blobs::resolve_slot_cow(&row, &table_def, position.column, reader)?;
+                if position.code_of(slot_val.as_ref()) == *value {
+                    matched.push((rid, self.resolve_row(row)?));
                 }
-                other => other.clone(),
-            };
-            resolved_writes.insert((def.table, rid), next_op);
-        }
-        let column = position.column.index();
-        Ok(overlay(committed, &resolved_writes, def.table, |row| {
-            // slot: own rows have the snapshot's slot count and resolved blobs
-            position.code_of(&row.values()[column]) == *value
-        }))
+            }
+            Ok(true)
+        })?;
+        Ok(matched)
     }
 
     /// The facet counts computed from the row store: the reference and fallback path.
     pub(crate) fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
+        let table_def = self.table_def_unguarded(def.table)?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
         let reader = self.engine.blob_reader.as_ref();
-        let cols = [position.column];
-        let mut committed = Vec::new();
-        for (rid, row) in self.scan_committed(&*self.reader_of(def.table), def.table)? {
-            let resolved = crate::blobs::resolve_row_slots(&row, &cols, reader)?.into_owned();
-            committed.push((rid, resolved));
-        }
-        let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
-        let mut iter = self.state.overlay.table_iter(def.table)?;
-        while let Some((rid, op)) = iter.next_entry()? {
-            let next_op = match op.as_ref() {
-                WriteOp::Insert(r) => {
-                    WriteOp::Insert(crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned())
+        let stmt = self.statement();
+        let rc = stmt.get();
+        let metered = rc.metered();
+        let mut held = rizzdb_core::ctx::Reservation::new(rc);
+        let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+        let mut record = |code: Value| -> Result<()> {
+            if let Some(c) = counts.get_mut(&code) {
+                *c += 1;
+                return Ok(());
+            }
+            if metered {
+                held.grow(64usize.saturating_add(code.heap_bytes()))?;
+            }
+            counts.insert(code, 1);
+            Ok(())
+        };
+
+        // Stream only the indexed column from committed storage in bounded chunks, skipping rows
+        // shadowed by this transaction's own overlay.
+        self.scan_projected_chunks_unguarded(def.table, &[position.column], |batch| {
+            let col = &batch.columns[0];
+            for (r, &rid) in batch.row_ids.iter().enumerate() {
+                if (r & 0x3f) == 0 {
+                    self.check_cancel()?;
                 }
-                WriteOp::Update(r, l) => WriteOp::Update(
-                    crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned(),
-                    *l,
-                ),
-                WriteOp::Patch(r, c, l, b) => WriteOp::Patch(
-                    crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned(),
-                    c.clone(),
-                    *l,
-                    *b,
-                ),
-                other => other.clone(),
+                if self.has_write(def.table, rid)? {
+                    continue;
+                }
+                let val = col.get(r);
+                record(position.code_of(&val))?;
+            }
+            Ok(true)
+        })?;
+
+        let mut iter = self.state.overlay.table_iter(def.table)?;
+        let mut seen = 0usize;
+        while let Some((_, op)) = iter.next_entry()? {
+            if (seen & 0x3f) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
+            let row = match op.as_ref() {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
-            resolved_writes.insert((def.table, rid), next_op);
+            let slot_val =
+                crate::blobs::resolve_slot_cow(row, &table_def, position.column, reader)?;
+            record(position.code_of(slot_val.as_ref()))?;
         }
-        let rows = overlay(committed, &resolved_writes, def.table, |_| true);
-        Ok(facets(&rows, &position))
+        Ok(counts.into_iter().collect())
     }
 }
