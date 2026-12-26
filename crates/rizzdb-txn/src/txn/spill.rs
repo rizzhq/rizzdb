@@ -1147,6 +1147,7 @@ pub struct IdSpillBuffer {
     threshold_bytes: usize,
     mem: Vec<RowId>,
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    file_created: bool,
     spilled_count: u64,
     spilled_len: u64,
     mem_guard: rizzdb_core::MemoryGuard,
@@ -1165,7 +1166,7 @@ impl std::fmt::Debug for IdSpillBuffer {
 impl Drop for IdSpillBuffer {
     fn drop(&mut self) {
         self.spilled_file.take();
-        if self.spilled_count > 0 {
+        if self.file_created {
             self.pool.forget_named(&self.file_name);
             let _ = self.pool.vfs().remove(&self.file_name);
         }
@@ -1187,6 +1188,7 @@ impl IdSpillBuffer {
             threshold_bytes: threshold_bytes.max(1024 * std::mem::size_of::<RowId>()),
             mem: Vec::new(),
             spilled_file: None,
+            file_created: false,
             spilled_count: 0,
             spilled_len: 0,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
@@ -1263,6 +1265,7 @@ impl IdSpillBuffer {
         }
         if self.spilled_file.is_none() {
             self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
+            self.file_created = true;
         }
         let mut buf = Vec::with_capacity(self.mem.len() * 8);
         for &id in &self.mem {
@@ -1345,6 +1348,7 @@ pub struct RowSpillBuffer {
     mem: Vec<Vec<rizzdb_core::Value>>,
     mem_bytes: usize,
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    file_created: bool,
     spilled_len: u64,
     first_len: Option<usize>,
     mem_guard: rizzdb_core::MemoryGuard,
@@ -1363,7 +1367,7 @@ impl std::fmt::Debug for RowSpillBuffer {
 impl Drop for RowSpillBuffer {
     fn drop(&mut self) {
         self.spilled_file.take();
-        if self.spilled_len > 0 {
+        if self.file_created {
             self.pool.forget_named(&self.file_name);
             let _ = self.pool.vfs().remove(&self.file_name);
         }
@@ -1386,6 +1390,7 @@ impl RowSpillBuffer {
             mem: Vec::new(),
             mem_bytes: 0,
             spilled_file: None,
+            file_created: false,
             spilled_len: 0,
             first_len: None,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
@@ -1454,6 +1459,7 @@ impl RowSpillBuffer {
         }
         if self.spilled_file.is_none() {
             self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
+            self.file_created = true;
         }
         let mut w = Writer::with_capacity(self.mem_bytes.min(SPILL_BLOCK_BYTES * 2));
         for vals in &self.mem {
@@ -2275,6 +2281,48 @@ mod query_spill_tests {
             pool.stats().open,
             0,
             "Drop must forget all spill files from pool"
+        );
+    }
+
+    #[test]
+    fn id_and_row_spill_buffers_clean_up_tmp_file_on_first_flush_error() {
+        let vfs = Arc::new(SimVfs::new(0x5B11_E001));
+        vfs.fail_writes(1.0);
+        let pool = Arc::new(FilePool::new(vfs.clone(), 4));
+        let mem = rizzdb_core::MemoryManager::unlimited();
+
+        {
+            let mut ids =
+                IdSpillBuffer::new(Arc::clone(&pool), TxnId::new(7), 1, 8192, Arc::clone(&mem));
+            let batch: Vec<RowId> = (0..2048u64).map(RowId::new).collect();
+            assert!(
+                ids.push_slice(&batch).is_err(),
+                "first flush must fail under fail_writes(1.0)"
+            );
+        }
+        assert!(
+            vfs.list().unwrap().is_empty(),
+            "IdSpillBuffer Drop must remove created .tmp file after first-flush error"
+        );
+
+        {
+            let mut rows = RowSpillBuffer::new(pool, TxnId::new(7), 2, 64 * 1024, mem);
+            let pad = "p".repeat(1024);
+            let mut failed = false;
+            for i in 0..128i64 {
+                if rows.push(vec![Value::Int64(i), Value::text(&pad)]).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            assert!(
+                failed,
+                "RowSpillBuffer first flush must fail under fail_writes(1.0)"
+            );
+        }
+        assert!(
+            vfs.list().unwrap().is_empty(),
+            "RowSpillBuffer Drop must remove created .tmp file after first-flush error"
         );
     }
 }

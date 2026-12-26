@@ -191,6 +191,8 @@ pub(crate) struct TxnMutableState {
     /// bitmap indexes, avoiding a redundant `multi_get` in `Txn::prepare_derived_indexes`.
     /// Cleared on spill and on `rollback_to_fresh_snapshot`.
     pub(crate) delete_preimages: BTreeMap<(TableId, RowId), Row>,
+    /// Approximate heap bytes currently held in `delete_preimages` (`Row::heap_bytes() + 64` per entry).
+    pub(crate) delete_preimages_bytes: usize,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows and
     /// lowest `RowId`. Changed with `overlay`, by `insert`, `update`, `update_columns` and
@@ -239,6 +241,7 @@ impl TxnMutableState {
             writes_bytes: 31,
             total_write_bytes: 31,
             delete_preimages: BTreeMap::new(),
+            delete_preimages_bytes: 0,
             own_keys: HashMap::new(),
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
@@ -350,33 +353,6 @@ fn unsupported(authority: &dyn ApplySink, t: TableId, op: &str) -> Result<()> {
     Err(Error::Unsupported {
         message: format!("{op} on table {t}: its authority is append-only"),
     })
-}
-
-/// The one write-set overlay every access path uses (ADR-0005): removes committed
-/// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
-/// holds, and returns rows in `RowId` order.
-pub(crate) fn overlay(
-    committed: Vec<(RowId, Row)>,
-    writes: &BTreeMap<(TableId, RowId), WriteOp>,
-    table: TableId,
-    keep: impl Fn(&Row) -> bool,
-) -> Vec<(RowId, Row)> {
-    let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
-    for ((t, id), op) in writes.range((table, RowId::new(0))..) {
-        if *t != table {
-            break;
-        }
-        if matches!(op, WriteOp::Cancelled) {
-            continue;
-        }
-        rows.remove(id);
-        if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
-            && keep(row)
-        {
-            rows.insert(*id, row.clone());
-        }
-    }
-    rows.into_iter().collect()
 }
 
 /// `ids` sorted and deduplicated (the `multi_get` contract).
@@ -943,17 +919,103 @@ impl<'e> Txn<'e> {
         }
     }
 
+    /// Returns the total in-memory write-set heap estimate currently tracked against
+    /// `write_mem_guard`, including `delete_preimages_bytes` and `undo_bytes`.
+    pub(super) fn current_tracked_write_heap(&self) -> usize {
+        const WRITE_ENTRY_OVERHEAD: usize = 96;
+        const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
+        const KEY_REF_OVERHEAD: usize = 64;
+        let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
+        self.state
+            .writes_bytes
+            .saturating_add(
+                self.state
+                    .overlay
+                    .mem_len()
+                    .saturating_mul(WRITE_ENTRY_OVERHEAD),
+            )
+            .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD))
+            .saturating_add(self.state.delete_preimages_bytes)
+            .saturating_add(self.state.key_refs.len().saturating_mul(KEY_REF_OVERHEAD))
+            .saturating_add(self.state.indexes.approx_bytes())
+            .saturating_add(self.state.undo_bytes)
+    }
+
+    /// Ensures `write_mem_guard` covers an impending `added_undo` byte growth in `self.state.undo`
+    /// under an active savepoint, compacting the top savepoint level before failing with
+    /// `MemoryBudgetExceeded`.
+    pub(super) fn reserve_undo_growth(&mut self, added_undo: usize) -> Result<()> {
+        if added_undo == 0 {
+            return Ok(());
+        }
+        let needed = self.current_tracked_write_heap().saturating_add(added_undo) as u64;
+        if needed <= self.state.write_mem_guard.bytes()
+            || self.state.write_mem_guard.try_resize(needed)
+        {
+            return Ok(());
+        }
+        self.compact_top_undo();
+        let compacted_needed = self.current_tracked_write_heap().saturating_add(added_undo) as u64;
+        if compacted_needed <= self.state.write_mem_guard.bytes()
+            || self.state.write_mem_guard.try_resize(compacted_needed)
+        {
+            return Ok(());
+        }
+        let delta = compacted_needed.saturating_sub(self.state.write_mem_guard.bytes());
+        Err(self.state.write_mem_guard.budget_exceeded_error(delta))
+    }
+
+    /// Caches a committed delete pre-image when it fits inside the `TxnSpill` budget, tracking
+    /// exact `Row::heap_bytes() + 64`. On budget refusal the pre-image is simply skipped because
+    /// `prepare_derived_indexes` falls back to `multi_get` on cache misses.
+    pub(super) fn record_delete_preimage(&mut self, t: TableId, id: RowId, row: Row) {
+        let row_bytes = |r: &Row| -> usize {
+            r.values()
+                .iter()
+                .map(|v| v.heap_bytes().saturating_add(std::mem::size_of::<Value>()))
+                .fold(64usize, usize::saturating_add)
+        };
+        let entry_bytes = row_bytes(&row);
+        let prev_bytes = self
+            .state
+            .delete_preimages
+            .get(&(t, id))
+            .map_or(0, row_bytes);
+        let next_preimages = self
+            .state
+            .delete_preimages_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(entry_bytes);
+        if next_preimages > self.state.delete_preimages_bytes {
+            let needed = self
+                .current_tracked_write_heap()
+                .saturating_sub(self.state.delete_preimages_bytes)
+                .saturating_add(next_preimages) as u64;
+            if needed > self.state.write_mem_guard.bytes()
+                && !self.state.write_mem_guard.try_resize(needed)
+            {
+                return;
+            }
+        }
+        self.state.delete_preimages.insert((t, id), row);
+        self.state.delete_preimages_bytes = next_preimages;
+    }
+
+    pub(super) fn clear_delete_preimages(&mut self) {
+        self.state.delete_preimages.clear();
+        self.state.delete_preimages_bytes = 0;
+    }
+
     /// Running the spill before mutating `self.state.overlay` / `self.state.own_keys` / `self.state.indexes` ensures
     /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) or `MemoryBudgetExceeded`
     /// leaves the failing DML call completely unapplied rather than half-buffered.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead, `own_keys` `HashMap`
-        // bucket overhead, and auxiliary transaction state (`delete_preimages`, `key_refs`,
-        // `TxnIndexes`) alongside encoded payload bytes so the spill trigger and `MemoryManager`
-        // reservation reflect actual RAM without over-splitting into tiny runs.
+        // bucket overhead, and auxiliary transaction state (`delete_preimages_bytes`, `key_refs`,
+        // `TxnIndexes`, `undo_bytes`) alongside encoded payload bytes so the spill trigger and
+        // `MemoryManager` reservation reflect actual RAM without over-splitting into tiny runs.
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
-        const DELETE_PREIMAGE_OVERHEAD: usize = 128;
         const KEY_REF_OVERHEAD: usize = 64;
         const CHARGE_QUANTUM: usize = 16 * 1024;
 
@@ -979,18 +1041,14 @@ impl<'e> Txn<'e> {
                     .saturating_mul(WRITE_ENTRY_OVERHEAD),
             )
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD))
-            .saturating_add(
-                self.state
-                    .delete_preimages
-                    .len()
-                    .saturating_mul(DELETE_PREIMAGE_OVERHEAD),
-            );
+            .saturating_add(self.state.delete_preimages_bytes);
         let non_spillable_aux = self
             .state
             .key_refs
             .len()
             .saturating_mul(KEY_REF_OVERHEAD)
-            .saturating_add(self.state.indexes.approx_bytes());
+            .saturating_add(self.state.indexes.approx_bytes())
+            .saturating_add(self.state.undo_bytes);
         let approx_heap = spillable_heap.saturating_add(non_spillable_aux);
         let projected_total = approx_heap
             .saturating_add(additional_bytes)
@@ -1053,7 +1111,7 @@ impl<'e> Txn<'e> {
             self.state
                 .overlay
                 .spill_mem(pool, txn_id, &mut self.state.own_keys)?;
-            self.state.delete_preimages.clear();
+            self.clear_delete_preimages();
             self.state.writes_bytes = 31;
         }
 
@@ -1062,7 +1120,8 @@ impl<'e> Txn<'e> {
             .key_refs
             .len()
             .saturating_mul(KEY_REF_OVERHEAD)
-            .saturating_add(self.state.indexes.approx_bytes());
+            .saturating_add(self.state.indexes.approx_bytes())
+            .saturating_add(self.state.undo_bytes);
         let post_spill_projected = post_spill_aux
             .saturating_add(31)
             .saturating_add(additional_bytes)
@@ -1111,7 +1170,7 @@ impl<'e> Txn<'e> {
                 top.spilled_write_runs,
                 top.spilled_key_runs,
             )?;
-            self.state.delete_preimages.clear();
+            self.clear_delete_preimages();
             self.state.writes_bytes = 31;
             // Drop Write/OwnKey undo entries above `top` (now backed by truncated spill runs),
             // keeping KeyRefAdded and Ddl entries intact.
@@ -1269,7 +1328,7 @@ impl<'e> Txn<'e> {
         // All level runs succeeded: clear in-memory maps and compact undo/savepoint marks.
         self.state.overlay.clear_mem();
         self.state.own_keys.clear();
-        self.state.delete_preimages.clear();
+        self.clear_delete_preimages();
         self.state.writes_bytes = 31;
 
         let strip_from = if first_unpinned > 0 {
@@ -1598,7 +1657,7 @@ impl<'e> Txn<'e> {
             }
             self.state.overlay.clear_spilled_if_empty();
         }
-        self.state.delete_preimages.clear();
+        self.clear_delete_preimages();
         self.state.undo_bytes = mark.undo_bytes;
         self.state.writes_bytes = mark.writes_bytes;
         self.state.total_write_bytes = mark.total_write_bytes;
@@ -1615,14 +1674,7 @@ impl<'e> Txn<'e> {
             self.state.write_mem_guard.clear();
             self.state.spill_consumer = None;
         } else {
-            let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
-            let post_heap =
-                self.state
-                    .writes_bytes
-                    .saturating_add(self.state.overlay.mem_len().saturating_mul(96))
-                    .saturating_add(own_key_entries.saturating_mul(32))
-                    .saturating_add(self.state.key_refs.len().saturating_mul(64))
-                    .saturating_add(self.state.indexes.approx_bytes()) as u64;
+            let post_heap = self.current_tracked_write_heap() as u64;
             let cur = self.state.write_mem_guard.bytes();
             if post_heap < cur {
                 self.state.write_mem_guard.shrink(cur - post_heap);
@@ -2624,5 +2676,247 @@ mod unit_tests {
         drop(ddl_tx);
         assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
         assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+    }
+
+    #[test]
+    fn undo_bytes_and_delete_preimages_respect_txn_spill_budget() {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(0x7001));
+        let mut cfg = EngineConfig::default();
+        cfg.lsm.memory_budget = 512 << 10;
+        cfg.write_set_spill_bytes = 64 << 10;
+        let engine = Engine::create(vfs, cfg).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "items".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "pad".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        engine
+            .create_index("items_cat_bm", t, ColumnId::new(1))
+            .unwrap();
+
+        let big = "a".repeat(3 * 1024);
+        let mut init = engine.begin();
+        for i in 0..8i64 {
+            init.insert(
+                t,
+                Row::new(vec![Value::Int64(i), Value::text("c1"), Value::text(&big)]),
+            )
+            .unwrap();
+        }
+        init.commit().unwrap().unwrap();
+
+        // 1. Delete pre-images must track exact Row::heap_bytes() and account in TxnSpill.
+        let mut del_tx = engine.begin();
+        let (rid0, _) = del_tx.get_by_pk(t, &[Value::Int64(0)]).unwrap().unwrap();
+        del_tx.delete(t, rid0).unwrap();
+        assert!(
+            del_tx.state.delete_preimages_bytes >= 3 * 1024,
+            "delete_preimages_bytes {} must reflect actual Row heap bytes",
+            del_tx.state.delete_preimages_bytes
+        );
+        assert!(
+            del_tx.state.write_mem_guard.bytes() >= del_tx.state.delete_preimages_bytes as u64,
+            "write_mem_guard {} must cover delete_preimages_bytes {}",
+            del_tx.state.write_mem_guard.bytes(),
+            del_tx.state.delete_preimages_bytes
+        );
+        drop(del_tx);
+
+        // 2. Repeated overwrites under a savepoint must charge undo_bytes to write_mem_guard.
+        let mut sp_tx = engine.begin();
+        let sp = sp_tx.savepoint();
+        let (rid1, _) = sp_tx.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap();
+        sp_tx
+            .update(
+                t,
+                rid1,
+                Row::new(vec![Value::Int64(1), Value::text("c2"), Value::text(&big)]),
+            )
+            .unwrap();
+        sp_tx
+            .update(
+                t,
+                rid1,
+                Row::new(vec![Value::Int64(1), Value::text("c3"), Value::text(&big)]),
+            )
+            .unwrap();
+        assert!(sp_tx.state.undo_bytes >= 3 * 1024);
+        assert!(
+            sp_tx.state.write_mem_guard.bytes() >= sp_tx.state.undo_bytes as u64,
+            "write_mem_guard {} must cover undo_bytes {}",
+            sp_tx.state.write_mem_guard.bytes(),
+            sp_tx.state.undo_bytes
+        );
+        sp_tx.rollback_to(sp);
+        drop(sp_tx);
+        assert_eq!(
+            engine
+                .memory_manager()
+                .used(rizzdb_core::MemoryClass::TxnSpill),
+            0
+        );
+    }
+
+    #[test]
+    fn fallback_unique_lookup_and_facets_honour_cancel_and_overlay() {
+        struct CancelledRes;
+        impl rizzdb_core::ctx::Resources for CancelledRes {
+            fn check_cancel(&self) -> Result<()> {
+                Err(Error::QueryCancelled {
+                    reason: "test".into(),
+                })
+            }
+            fn reserve(&self, _bytes: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _bytes: usize) {}
+            fn metered(&self) -> bool {
+                false
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(0x7002));
+        let engine = Engine::create(
+            vfs,
+            EngineConfig {
+                maintenance: crate::Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "u".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "code".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "blob".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "uq".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (bm_id, _) = engine
+            .create_index("u_code_bm", t, ColumnId::new(1))
+            .unwrap();
+
+        let big_blob = "z".repeat(16 * 1024);
+        let mut w = engine.begin();
+        for i in 0..10i64 {
+            w.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("k{}", i % 3)),
+                    Value::text(&big_blob),
+                    Value::Int64(i * 10),
+                ]),
+            )
+            .unwrap();
+        }
+        w.commit().unwrap().unwrap();
+
+        // Create a unique index while Manual maintenance leaves it backfilling, forcing the
+        // streaming fallback scan path in `row_id_by_unique_index` / `assert_unique_index_exists`.
+        let (uq_id, _) = engine
+            .create_ordered_index("u_uq_idx", t, vec![ColumnId::new(3)], true)
+            .unwrap();
+
+        // Non-cancelled fallback lookup & facets with own overlay writes must match truth.
+        let mut tx = engine.begin();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(99),
+                Value::text("k_own"),
+                Value::text("small"),
+                Value::Int64(990),
+            ]),
+        )
+        .unwrap();
+        let probe_row = Row::new(vec![
+            Value::Int64(99),
+            Value::text("k_own"),
+            Value::text("small"),
+            Value::Int64(990),
+        ]);
+        assert!(
+            tx.row_id_by_unique_index(t, uq_id, &probe_row)
+                .unwrap()
+                .is_some()
+        );
+        assert!(tx.assert_unique_index_exists(t, uq_id, &probe_row).unwrap());
+
+        let looked = tx
+            .lookup_by_scan_unguarded(bm_id, &Value::text("k_own"))
+            .unwrap();
+        assert_eq!(looked.len(), 1);
+        let facets = tx.facets_by_scan_unguarded(bm_id).unwrap();
+        let total: usize = facets.iter().map(|(_, c)| *c).sum();
+        assert_eq!(total, 11);
+
+        // Pre-cancelled statement must abort fallback scans immediately.
+        let _stmt_guard = tx.enter_statement(rizzdb_core::ctx::SharedResources::new(Arc::new(
+            CancelledRes,
+        )));
+        let committed_probe = Row::new(vec![
+            Value::Int64(5),
+            Value::text("k2"),
+            Value::text("x"),
+            Value::Int64(50),
+        ]);
+        assert!(matches!(
+            tx.row_id_by_unique_index(t, uq_id, &committed_probe),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            tx.assert_unique_index_exists(t, uq_id, &committed_probe),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            tx.lookup_by_scan_unguarded(bm_id, &Value::text("k0")),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            tx.facets_by_scan_unguarded(bm_id),
+            Err(Error::QueryCancelled { .. })
+        ));
     }
 }

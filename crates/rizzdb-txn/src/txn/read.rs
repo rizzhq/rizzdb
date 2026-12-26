@@ -265,18 +265,9 @@ impl<'e> Txn<'e> {
                 }
             }
             // Index is still backfilling, completed after our snapshot, or staged in this txn:
-            // scan visible rows so snapshot isolation stays exact and virtual staged IndexIds
-            // never probe shared tables.
-            let mut found = None;
-            let rows = self.scan_unguarded(t)?;
-            for (rid, existing) in rows {
-                let (cand_prefix, cand_null) = ix.prefix(def, &existing);
-                if !cand_null && cand_prefix == prefix {
-                    found = Some(rid);
-                    break;
-                }
-            }
-            Ok(found)
+            // stream only the indexed columns in bounded chunks with cancellation and early exit
+            // so snapshot isolation stays exact without materializing the full table or blobs.
+            self.find_unique_index_holder_by_scan(t, def, ix, &prefix)
         })
     }
 
@@ -388,14 +379,9 @@ impl<'e> Txn<'e> {
                     Err(err) => return Err(err),
                 }
             }
-            let rows = self.scan_unguarded(t)?;
-            for (_, existing) in rows {
-                let (cand_prefix, cand_null) = ix.prefix(def, &existing);
-                if !cand_null && cand_prefix == prefix {
-                    return Ok(Some(prefix));
-                }
-            }
-            Ok(None)
+            Ok(self
+                .find_unique_index_holder_by_scan(t, def, ix, &prefix)?
+                .map(|_| prefix))
         })?;
         if let Some(prefix) = matched_prefix {
             self.record_key_ref(t, index_id, prefix);
@@ -702,61 +688,73 @@ impl<'e> Txn<'e> {
         self.scan_chunks_inner(t, false, on_chunk)
     }
 
-    fn scan_chunks_inner<F>(&self, t: TableId, resolve_blobs: bool, mut on_chunk: F) -> Result<()>
+    /// Unguarded counterpart of [`Self::scan_chunks_raw`] for callers already inside `self.guarded`.
+    pub(crate) fn scan_chunks_raw_unguarded<F>(&self, t: TableId, on_chunk: F) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        self.scan_chunks_inner_unguarded(t, false, on_chunk)
+    }
+
+    fn scan_chunks_inner<F>(&self, t: TableId, resolve_blobs: bool, on_chunk: F) -> Result<()>
     where
         F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
     {
         self.guarded(Some(t), || {
-            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            let mut own_iter = self.state.overlay.table_iter(t)?;
-            let work_batch = self.engine.work_batch().max(1);
-            let mut ask = 64usize.min(work_batch);
-            let mut cursor = authority.reader.scan(
-                self.snapshot.read_ts,
-                crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
-            )?;
-            let mut out = Vec::with_capacity(ask.min(4096));
-            loop {
-                self.check_cancel()?;
-                let chunk = cursor.next_chunk(ask)?;
-                self.pin.check_live()?;
-                for (id, _, raw) in chunk.fetched.into_rows() {
-                    while own_iter.peek_id().is_some_and(|oid| oid < id) {
-                        let (oid, op) = own_iter
-                            .next_entry()?
-                            .expect("peeked own write entry exists");
-                        if let WriteOp::Insert(row)
-                        | WriteOp::Update(row, _)
-                        | WriteOp::Patch(row, ..) = op.into_owned()
-                        {
-                            let row = if resolve_blobs {
-                                self.resolve_row(row)?
-                            } else {
-                                row
-                            };
-                            out.push((oid, row));
-                            if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
-                                return Ok(());
-                            }
+            self.scan_chunks_inner_unguarded(t, resolve_blobs, on_chunk)
+        })
+    }
+
+    fn scan_chunks_inner_unguarded<F>(
+        &self,
+        t: TableId,
+        resolve_blobs: bool,
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+        let mut own_iter = self.state.overlay.table_iter(t)?;
+        let work_batch = self.engine.work_batch().max(1);
+        let mut ask = 64usize.min(work_batch);
+        let mut cursor = authority.reader.scan(
+            self.snapshot.read_ts,
+            crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
+        )?;
+        let mut out = Vec::with_capacity(ask.min(4096));
+        loop {
+            self.check_cancel()?;
+            let chunk = cursor.next_chunk(ask)?;
+            self.pin.check_live()?;
+            for (id, _, raw) in chunk.fetched.into_rows() {
+                while own_iter.peek_id().is_some_and(|oid| oid < id) {
+                    let (oid, op) = own_iter
+                        .next_entry()?
+                        .expect("peeked own write entry exists");
+                    if let WriteOp::Insert(row)
+                    | WriteOp::Update(row, _)
+                    | WriteOp::Patch(row, ..) = op.into_owned()
+                    {
+                        let row = if resolve_blobs {
+                            self.resolve_row(row)?
+                        } else {
+                            row
+                        };
+                        out.push((oid, row));
+                        if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                            return Ok(());
                         }
                     }
-                    if own_iter.peek_id() == Some(id) {
-                        let (_, op) = own_iter
-                            .next_entry()?
-                            .expect("peeked own write entry exists");
-                        if let WriteOp::Insert(row)
-                        | WriteOp::Update(row, _)
-                        | WriteOp::Patch(row, ..) = op.into_owned()
-                        {
-                            let row = if resolve_blobs {
-                                self.resolve_row(row)?
-                            } else {
-                                row
-                            };
-                            out.push((id, row));
-                        }
-                    } else {
-                        let row = conform.row(raw);
+                }
+                if own_iter.peek_id() == Some(id) {
+                    let (_, op) = own_iter
+                        .next_entry()?
+                        .expect("peeked own write entry exists");
+                    if let WriteOp::Insert(row)
+                    | WriteOp::Update(row, _)
+                    | WriteOp::Patch(row, ..) = op.into_owned()
+                    {
                         let row = if resolve_blobs {
                             self.resolve_row(row)?
                         } else {
@@ -764,42 +762,50 @@ impl<'e> Txn<'e> {
                         };
                         out.push((id, row));
                     }
-                    if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
-                        return Ok(());
-                    }
-                }
-                if !out.is_empty() && !on_chunk(std::mem::take(&mut out))? {
-                    return Ok(());
-                }
-                if !chunk.more {
-                    break;
-                }
-                ask = ask.saturating_mul(2).min(work_batch);
-            }
-            drop(cursor);
-            while let Some((oid, op)) = own_iter.next_entry()? {
-                self.check_cancel()?;
-                self.pin.check_live()?;
-                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
-                    op.into_owned()
-                {
+                } else {
+                    let row = conform.row(raw);
                     let row = if resolve_blobs {
                         self.resolve_row(row)?
                     } else {
                         row
                     };
-                    out.push((oid, row));
-                    if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
-                        return Ok(());
-                    }
+                    out.push((id, row));
+                }
+                if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                    return Ok(());
                 }
             }
-            if !out.is_empty() {
-                self.pin.check_live()?;
-                let _ = on_chunk(out)?;
+            if !out.is_empty() && !on_chunk(std::mem::take(&mut out))? {
+                return Ok(());
             }
-            Ok(())
-        })
+            if !chunk.more {
+                break;
+            }
+            ask = ask.saturating_mul(2).min(work_batch);
+        }
+        drop(cursor);
+        while let Some((oid, op)) = own_iter.next_entry()? {
+            self.check_cancel()?;
+            self.pin.check_live()?;
+            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
+                op.into_owned()
+            {
+                let row = if resolve_blobs {
+                    self.resolve_row(row)?
+                } else {
+                    row
+                };
+                out.push((oid, row));
+                if out.len() >= work_batch && !on_chunk(std::mem::take(&mut out))? {
+                    return Ok(());
+                }
+            }
+        }
+        if !out.is_empty() {
+            self.pin.check_live()?;
+            let _ = on_chunk(out)?;
+        }
+        Ok(())
     }
 
     /// Streams projected columns of table `t` in bounded chunks at the transaction's snapshot
@@ -808,41 +814,117 @@ impl<'e> Txn<'e> {
         &self,
         t: TableId,
         columns: &[ColumnId],
-        mut on_batch: F,
+        on_batch: F,
     ) -> Result<()>
     where
         F: FnMut(&rizzdb_core::Batch) -> Result<bool>,
     {
         self.guarded(Some(t), || {
-            let (def, authority) = self.resolve(t, |d| Ok(d.clone()))?;
-            let work_batch = self.engine.work_batch().max(1);
-            let mut ask = 64usize.min(work_batch);
-            let mut cursor = authority.reader.scan(
-                self.snapshot.read_ts,
-                crate::table::ScanRequest::columns(
-                    crate::table::RowIdRange::all(),
-                    &def,
-                    columns,
-                    &[],
-                ),
-            )?;
-            loop {
-                self.check_cancel()?;
-                let chunk = cursor.next_chunk(ask)?;
-                self.pin.check_live()?;
-                if let Some(batch) = chunk.fetched.into_batch()
-                    && !batch.row_ids.is_empty()
-                    && !on_batch(&batch)?
-                {
-                    return Ok(());
-                }
-                if !chunk.more {
-                    break;
-                }
-                ask = ask.saturating_mul(2).min(work_batch);
-            }
-            Ok(())
+            self.scan_projected_chunks_unguarded(t, columns, on_batch)
         })
+    }
+
+    /// Unguarded counterpart of [`Self::scan_projected_chunks`] for callers already inside
+    /// `self.guarded`.
+    pub(crate) fn scan_projected_chunks_unguarded<F>(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        mut on_batch: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&rizzdb_core::Batch) -> Result<bool>,
+    {
+        let (def, authority) = self.resolve(t, |d| Ok(d.clone()))?;
+        let work_batch = self.engine.work_batch().max(1);
+        let mut ask = 64usize.min(work_batch);
+        let mut cursor = authority.reader.scan(
+            self.snapshot.read_ts,
+            crate::table::ScanRequest::columns(crate::table::RowIdRange::all(), &def, columns, &[]),
+        )?;
+        loop {
+            self.check_cancel()?;
+            let chunk = cursor.next_chunk(ask)?;
+            self.pin.check_live()?;
+            if let Some(batch) = chunk.fetched.into_batch()
+                && !batch.row_ids.is_empty()
+                && !on_batch(&batch)?
+            {
+                return Ok(());
+            }
+            if !chunk.more {
+                break;
+            }
+            ask = ask.saturating_mul(2).min(work_batch);
+        }
+        Ok(())
+    }
+
+    /// Streaming fallback probe for a unique ordered index whose tree is not yet ready at
+    /// `read_ts`: projects only `ix.columns()` in bounded chunks with cancellation and early exit,
+    /// avoiding full-table materialization and out-of-row blob reads on unrelated columns.
+    fn find_unique_index_holder_by_scan(
+        &self,
+        t: TableId,
+        def: &rizzdb_core::TableDef,
+        ix: &rizzdb_index::ordered::OrderedIx,
+        prefix: &Key,
+    ) -> Result<Option<RowId>> {
+        let mut found: Option<RowId> = None;
+        let cols = ix.columns();
+        let mut tuple: Vec<Value> = Vec::with_capacity(cols.len());
+        self.scan_projected_chunks_unguarded(t, cols, |batch| {
+            for (r, &rid) in batch.row_ids.iter().enumerate() {
+                if (r & 0x3f) == 0 {
+                    self.check_cancel()?;
+                }
+                if self.has_write(t, rid)? {
+                    continue;
+                }
+                tuple.clear();
+                let mut has_null = false;
+                for col in &batch.columns {
+                    let v = col.get(r);
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                        break;
+                    }
+                    tuple.push(v);
+                }
+                if has_null {
+                    continue;
+                }
+                let cand = Key::encode_index_prefix(ix.cols(), &tuple)
+                    .expect("a checked projected tuple encodes");
+                if cand == *prefix {
+                    found = Some(rid);
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if found.is_some() || !self.has_any_writes() {
+            return Ok(found);
+        }
+        let reader = self.engine.blob_reader.as_ref();
+        let mut iter = self.state.overlay.table_iter(t)?;
+        let mut seen = 0usize;
+        while let Some((rid, op)) = iter.next_entry()? {
+            if (seen & 0x3f) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
+            let row = match op.as_ref() {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+            };
+            let resolved = crate::blobs::resolve_row_slots(row, cols, reader)?;
+            let (cand_prefix, cand_null) = ix.prefix(def, resolved.as_ref());
+            if !cand_null && cand_prefix == *prefix {
+                return Ok(Some(rid));
+            }
+        }
+        Ok(None)
     }
 
     /// The overlaid rows with key in `range`, in key order (ADR-0025: `range` is a

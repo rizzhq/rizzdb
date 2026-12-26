@@ -570,30 +570,37 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let (Value::Text(s), Some(n)) = (s, n.as_i64()) else {
                 return Err(invalid(format!("{name} requires (Text, Int) arguments")));
             };
-            let _guard = reserve_scalar_bytes(rc, s.len())?;
-            let chars: Vec<char> = s.chars().collect();
-            let total = chars.len();
-            let slice: &[char] = if name == "LEFT" {
-                if n >= 0 {
-                    let take = usize::try_from(n).unwrap_or(total).min(total);
-                    &chars[..take]
+            let out_slice: &str = if n == 0 {
+                ""
+            } else if name == "LEFT" {
+                if n > 0 {
+                    let take = usize::try_from(n).unwrap_or(usize::MAX);
+                    let end = s.char_indices().nth(take).map_or(s.len(), |(i, _)| i);
+                    &s[..end]
                 } else {
+                    let total = s.chars().count();
                     let drop = usize::try_from(n.unsigned_abs())
                         .unwrap_or(total)
                         .min(total);
-                    &chars[..total - drop]
+                    let keep = total - drop;
+                    let end = s.char_indices().nth(keep).map_or(s.len(), |(i, _)| i);
+                    &s[..end]
                 }
-            } else if n >= 0 {
-                let take = usize::try_from(n).unwrap_or(total).min(total);
-                &chars[total - take..]
+            } else if n > 0 {
+                let take = usize::try_from(n).unwrap_or(usize::MAX);
+                let start = s
+                    .char_indices()
+                    .rev()
+                    .nth(take.saturating_sub(1))
+                    .map_or(0, |(i, _)| i);
+                &s[start..]
             } else {
-                let drop = usize::try_from(n.unsigned_abs())
-                    .unwrap_or(total)
-                    .min(total);
-                &chars[drop..]
+                let drop = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+                let start = s.char_indices().nth(drop).map_or(s.len(), |(i, _)| i);
+                &s[start..]
             };
-            let out: String = slice.iter().collect();
-            Ok(Value::text(&out))
+            let _guard = reserve_scalar_bytes(rc, out_slice.len())?;
+            Ok(Value::text(out_slice))
         }
         "REVERSE" => {
             if args.len() != 1 {
@@ -1348,10 +1355,30 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     )));
                 }
             };
-            let mut out_elems: Vec<String> = Vec::new();
+            let mut out = String::new();
+            let mut guard = Reservation::new(rc);
+            let mut first = true;
+            let mut push_piece = |piece: &str| -> Result<()> {
+                let extra = piece
+                    .len()
+                    .saturating_add(if first { 0 } else { delim_str.len() });
+                let next_len = out.len().saturating_add(extra);
+                if next_len > MAX_SCALAR_STRING_BYTES {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next_len,
+                        budget: MAX_SCALAR_STRING_BYTES,
+                    });
+                }
+                guard.grow(extra)?;
+                if !first {
+                    out.push_str(delim_str);
+                }
+                out.push_str(piece);
+                first = false;
+                Ok(())
+            };
             match &arr {
                 Value::Array(a) => {
-                    out_elems.reserve(a.cardinality());
                     for (idx, val) in a.iter().enumerate() {
                         if (idx & 0x3ff) == 0 {
                             rc.check_cancel()?;
@@ -1359,12 +1386,12 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         match val {
                             Value::Null => {
                                 if let Some(repl) = null_replacement {
-                                    out_elems.push(repl.to_owned());
+                                    push_piece(repl)?;
                                 }
                             }
                             other => {
                                 if let Some(s) = other.pg_text() {
-                                    out_elems.push(s);
+                                    push_piece(&s)?;
                                 }
                             }
                         }
@@ -1372,16 +1399,15 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 }
                 Value::Text(raw) => {
                     let (parsed, _parse_guard) = parse_pg_array_metered(rc, raw)?;
-                    out_elems.reserve(parsed.elems.len());
                     for (idx, elem) in parsed.elems.into_iter().enumerate() {
                         if (idx & 0x3ff) == 0 {
                             rc.check_cancel()?;
                         }
                         match elem {
-                            Some(s) => out_elems.push(s),
+                            Some(s) => push_piece(&s)?,
                             None => {
                                 if let Some(repl) = null_replacement {
-                                    out_elems.push(repl.to_owned());
+                                    push_piece(repl)?;
                                 }
                             }
                         }
@@ -1391,18 +1417,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             }
-            let total_bytes = out_elems
-                .iter()
-                .map(|e| e.len())
-                .fold(0usize, usize::saturating_add)
-                .saturating_add(
-                    out_elems
-                        .len()
-                        .saturating_sub(1)
-                        .saturating_mul(delim_str.len()),
-                );
-            let _guard = reserve_scalar_bytes(rc, total_bytes)?;
-            Ok(Value::text(&out_elems.join(delim_str)))
+            Ok(Value::text(&out))
         }
         "PG_ANY_EQ" => {
             if args.len() != 2 {
@@ -1713,43 +1728,76 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     rizzdb_core::ArrayElemType::Text,
                 )));
             }
-            let elems: Vec<Value> = match delim {
-                Value::Null => s
-                    .chars()
-                    .map(|c| {
-                        let cs = c.to_string();
-                        if null_str.as_deref() == Some(cs.as_str()) {
-                            Value::Null
-                        } else {
-                            Value::text(&cs)
+            let mut elems: Vec<Value> = Vec::new();
+            let mut split_guard = Reservation::new(rc);
+            let mut split_bytes = 0usize;
+            match delim {
+                Value::Null => {
+                    for (idx, c) in s.chars().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
                         }
-                    })
-                    .collect(),
+                        let add = std::mem::size_of::<Value>()
+                            .saturating_add(c.len_utf8())
+                            .saturating_add(16);
+                        split_bytes = split_bytes.saturating_add(add);
+                        if split_bytes > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: split_bytes,
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                        split_guard.grow(add)?;
+                        let mut buf = [0u8; 4];
+                        let cs = c.encode_utf8(&mut buf);
+                        if null_str.as_deref() == Some(cs) {
+                            elems.push(Value::Null);
+                        } else {
+                            elems.push(Value::text(cs));
+                        }
+                    }
+                }
                 Value::Text(d) if d.is_empty() => {
+                    let add = std::mem::size_of::<Value>().saturating_add(s.len());
+                    split_guard.grow(add)?;
                     let v = if null_str.as_deref() == Some(s.as_ref()) {
                         Value::Null
                     } else {
                         Value::Text(s.clone())
                     };
-                    vec![v]
+                    elems.push(v);
                 }
-                Value::Text(d) => s
-                    .split(d.as_ref())
-                    .map(|part| {
-                        if null_str.as_deref() == Some(part) {
-                            Value::Null
-                        } else {
-                            Value::text(part)
+                Value::Text(d) => {
+                    for (idx, part) in s.split(d.as_ref()).enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
                         }
-                    })
-                    .collect(),
+                        let add = std::mem::size_of::<Value>()
+                            .saturating_add(part.len())
+                            .saturating_add(16);
+                        split_bytes = split_bytes.saturating_add(add);
+                        if split_bytes > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: split_bytes,
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                        split_guard.grow(add)?;
+                        if null_str.as_deref() == Some(part) {
+                            elems.push(Value::Null);
+                        } else {
+                            elems.push(Value::text(part));
+                        }
+                    }
+                }
                 other => {
                     return Err(invalid(format!(
                         "STRING_TO_ARRAY delimiter must be Text, found {:?}",
                         value_data_type(&other)
                     )));
                 }
-            };
+            }
+            drop(split_guard);
             build_pg_array_values(rc, rizzdb_core::ArrayElemType::Text, &elems)
         }
         "ARRAY_APPEND" => {
@@ -1771,17 +1819,36 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     }
                     let elem = a.elem_type();
                     let lb = a.dim_lower(1).unwrap_or(1);
-                    let mut vals = a.decode_values();
                     let target_dt = elem.to_data_type();
                     let coerced = if elem_val == Value::Null || target_dt.admits(&elem_val) {
                         elem_val
                     } else {
                         rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
                     };
+                    let est = a
+                        .byte_len()
+                        .saturating_add(coerced.heap_bytes())
+                        .saturating_add(
+                            a.cardinality().saturating_mul(std::mem::size_of::<Value>()),
+                        )
+                        .saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
+                    let mut vals = Vec::with_capacity((a.cardinality() + 1).min(1 << 16));
+                    for (idx, v) in a.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        vals.push(v);
+                    }
                     vals.push(coerced);
                     let res =
                         rizzdb_core::ArrayVal::from_values(elem, &[vals.len()], &[lb], &vals)?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 Value::Text(raw) => {
@@ -1796,6 +1863,11 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         Value::Text(s) => Some(s.to_string()),
                         other => other.pg_text(),
                     };
+                    let est = raw
+                        .len()
+                        .saturating_add(elem_opt.as_ref().map_or(0, String::len))
+                        .saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
                     if parsed.dims.is_empty() {
                         parsed.dims.push(1);
                         parsed.lower_bounds.push(1);
@@ -1805,7 +1877,12 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     parsed.elems.push(elem_opt);
                     let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
                     let res = rizzdb_core::ArrayVal::from_pg_array(elem, &parsed)?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 other => Err(invalid(format!(
@@ -1839,12 +1916,30 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     } else {
                         rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
                     };
+                    let est = a
+                        .byte_len()
+                        .saturating_add(coerced.heap_bytes())
+                        .saturating_add(
+                            a.cardinality().saturating_mul(std::mem::size_of::<Value>()),
+                        )
+                        .saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
                     let mut vals = Vec::with_capacity((a.cardinality() + 1).min(1 << 16));
                     vals.push(coerced);
-                    vals.extend(a.iter());
+                    for (idx, v) in a.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        vals.push(v);
+                    }
                     let res =
                         rizzdb_core::ArrayVal::from_values(elem, &[vals.len()], &[lb], &vals)?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 Value::Text(raw) => {
@@ -1859,6 +1954,11 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         Value::Text(s) => Some(s.to_string()),
                         other => other.pg_text(),
                     };
+                    let est = raw
+                        .len()
+                        .saturating_add(elem_opt.as_ref().map_or(0, String::len))
+                        .saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
                     if parsed.dims.is_empty() {
                         parsed.dims.push(1);
                         parsed.lower_bounds.push(1);
@@ -1868,7 +1968,12 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     parsed.elems.insert(0, elem_opt);
                     let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
                     let res = rizzdb_core::ArrayVal::from_pg_array(elem, &parsed)?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 other => Err(invalid(format!(
@@ -1898,13 +2003,28 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     if ldims.len() != rdims.len() || ldims[1..] != rdims[1..] {
                         return Err(invalid("cannot concatenate incompatible arrays"));
                     }
+                    let total_card = la.cardinality().saturating_add(ra.cardinality());
+                    let est = la
+                        .byte_len()
+                        .saturating_add(ra.byte_len())
+                        .saturating_add(total_card.saturating_mul(std::mem::size_of::<Value>()))
+                        .saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
                     let elem = la.elem_type();
                     let target_dt = elem.to_data_type();
                     let lbounds = la.lbounds();
                     ldims[0] += rdims[0];
-                    let mut vals = la.decode_values();
-                    vals.reserve(ra.cardinality());
-                    for v in ra.iter() {
+                    let mut vals = Vec::with_capacity(total_card.min(1 << 16));
+                    for (idx, v) in la.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        vals.push(v);
+                    }
+                    for (idx, v) in ra.iter().enumerate() {
+                        if (idx & 0x3ff) == 0 {
+                            rc.check_cancel()?;
+                        }
                         if v == Value::Null || target_dt.admits(&v) {
                             vals.push(v);
                         } else {
@@ -1912,10 +2032,17 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         }
                     }
                     let res = rizzdb_core::ArrayVal::from_values(elem, &ldims, &lbounds, &vals)?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 (Value::Text(lraw), Value::Text(rraw)) => {
+                    let est = lraw.len().saturating_add(rraw.len()).saturating_add(64);
+                    let _guard = reserve_scalar_bytes(rc, est)?;
                     let (mut la, _lg) = parse_pg_array_metered(rc, &lraw)?;
                     let (ra, _rg) = parse_pg_array_metered(rc, &rraw)?;
                     if la.dims.is_empty() {
@@ -1941,7 +2068,12 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         rizzdb_core::ArrayElemType::Text,
                         &la,
                     )?;
-                    let _guard = reserve_scalar_bytes(rc, res.byte_len())?;
+                    if res.byte_len() > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: res.byte_len(),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     Ok(Value::Array(res))
                 }
                 _ => Err(invalid("ARRAY_CAT expects array arguments")),
@@ -2197,7 +2329,10 @@ pub(crate) fn build_multidim_array(
         }
         let sub = match v {
             Value::Array(a) => a.clone(),
-            Value::Text(s) => rizzdb_core::ArrayVal::parse_pg_text(elem, s)?,
+            Value::Text(s) => {
+                let _parse_guard = reserve_scalar_bytes(rc, s.len().saturating_mul(2))?;
+                rizzdb_core::ArrayVal::parse_pg_text(elem, s)?
+            }
             Value::Null => {
                 return Err(invalid(
                     "multidimensional arrays must have array expressions with matching dimensions",
@@ -2221,7 +2356,10 @@ pub(crate) fn build_multidim_array(
             sub_dims = Some(d);
             sub_lbounds = Some(sub.lbounds());
         }
-        let added = sub.byte_len();
+        let added = sub.byte_len().saturating_add(
+            sub.cardinality()
+                .saturating_mul(std::mem::size_of::<Value>()),
+        );
         est_bytes = est_bytes.saturating_add(added);
         if est_bytes > MAX_SCALAR_STRING_BYTES {
             return Err(invalid(format!(
@@ -2229,7 +2367,10 @@ pub(crate) fn build_multidim_array(
             )));
         }
         guard.grow(added)?;
-        for item in sub.iter() {
+        for (item_idx, item) in sub.iter().enumerate() {
+            if (item_idx & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
             if item == Value::Null || target_dt.admits(&item) {
                 flat.push(item);
             } else {
@@ -2649,6 +2790,127 @@ mod tests {
         assert!(matches!(
             eval_scalar("NO_SUCH_FUNCTION", &[], &rc),
             Err(Error::InvalidQuery { message }) if message.starts_with("unknown scalar function")
+        ));
+    }
+
+    #[test]
+    fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct TightRes {
+            budget: usize,
+            used: AtomicUsize,
+            cancelled: AtomicBool,
+        }
+        impl Resources for TightRes {
+            fn check_cancel(&self) -> Result<()> {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    Err(Error::QueryCancelled {
+                        reason: "test".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+                if prev.saturating_add(bytes) > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: prev + bytes,
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn metered(&self) -> bool {
+                true
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let rc = Unmetered { micros: 0 };
+        let s = Value::text("héllo🌍!");
+        assert_eq!(
+            eval_scalar("LEFT", &[s.clone(), Value::Int64(2)], &rc).unwrap(),
+            Value::text("hé")
+        );
+        assert_eq!(
+            eval_scalar("LEFT", &[s.clone(), Value::Int64(-2)], &rc).unwrap(),
+            Value::text("héllo")
+        );
+        assert_eq!(
+            eval_scalar("LEFT", &[s.clone(), Value::Int64(0)], &rc).unwrap(),
+            Value::text("")
+        );
+        assert_eq!(
+            eval_scalar("RIGHT", &[s.clone(), Value::Int64(2)], &rc).unwrap(),
+            Value::text("🌍!")
+        );
+        assert_eq!(
+            eval_scalar("RIGHT", &[s.clone(), Value::Int64(-2)], &rc).unwrap(),
+            Value::text("llo🌍!")
+        );
+        assert_eq!(
+            eval_scalar("RIGHT", &[s.clone(), Value::Int64(99)], &rc).unwrap(),
+            s
+        );
+
+        let big_str = Value::text(&"a,".repeat(256));
+        let arr_val =
+            eval_scalar("STRING_TO_ARRAY", &[big_str.clone(), Value::text(",")], &rc).unwrap();
+        let tight = TightRes {
+            budget: 128,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        };
+        assert!(matches!(
+            eval_scalar("STRING_TO_ARRAY", &[big_str, Value::text(",")], &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            eval_scalar(
+                "ARRAY_TO_STRING",
+                &[arr_val.clone(), Value::text("-")],
+                &tight
+            ),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            eval_scalar("ARRAY_APPEND", &[arr_val.clone(), Value::text("z")], &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            eval_scalar(
+                "ARRAY_PREPEND",
+                &[Value::text("z"), arr_val.clone()],
+                &tight
+            ),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            eval_scalar("ARRAY_CAT", &[arr_val.clone(), arr_val.clone()], &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+
+        let cancelled = TightRes {
+            budget: 1 << 20,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(true),
+        };
+        assert!(matches!(
+            eval_scalar("ARRAY_CAT", &[arr_val.clone(), arr_val], &cancelled),
+            Err(Error::QueryCancelled { .. })
         ));
     }
 }
