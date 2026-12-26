@@ -23,11 +23,11 @@ oracles alongside ordinary unit tests.
 
 | Layer | Suites & Locations | What It Proves |
 | --- | --- | --- |
-| **1. Fast Push Gate** | Unit tests (`src/`), grouped `tests/fast/` & `tests/suite/`, SLT (`rizzdb-query/tests/slt/`), `xtask check-disallowed`, `records.py check`, `compat-smoke.py` | Codec/type/planner invariants, fast `SimVfs` recovery, `pgwire` & server lifecycles, SQL edge cases, lint/doc/dependency rules, live PG 19 + SQLAlchemy/psycopg smoke. |
-| **2. Oracles & Differentials** | `tests/diff/`, `sql_oracle_harness/`, `spill_oracle_harness/`, stateful shrinking & metamorphic suites, type-agreement oracle, resource-cap oracle (`rizzdb-bench/tests/resource/`), `release-checked` `lsm-tiny` & `storage-column` | Row/column/index/model equivalence, spill equivalence + zero leaked `MemoryManager` reservations, strict type/wire agreement, bounded RAM/time under generated hostile SQL. |
-| **3. Simulation, Concurrency & Faults** | Whole-engine simulator (`rizzdb-experiment sim`, 1M ops nightly / 10M weekly), `loom` (`--cfg loom`), `shuttle` + `SimExecutor` (`--cfg shuttle`), `hostile_env`, `verify_scrub`, ASan/LSan/TSan/Miri, `stats_alloc` memory-bound binaries, `real-fs-crash.py` (1,000 `SIGKILL` + LazyFS cycles) | Zero lost committed writes, crash-consistency across kill/power-loss/bit-rot, race/deadlock/memory-safety freedom, bounded RSS. |
+| **1. Fast Push Gate** | Unit tests (`src/`), grouped `tests/fast/` & `tests/suite/`, SLT (`rizzdb-query/tests/slt/`), `roaring_calibration`, `tls_calibration`, `alloc_telemetry`, `shuttle_` (`rizzdb-txn`) & `--cfg loom` type-check, `xtask check-disallowed`, `xtask health --check`, `records.py check`, `compat-smoke.py` | Codec/type/planner invariants, fast `SimVfs` recovery, `pgwire` & server lifecycles, SQL edge cases, Roaring/TLS/server `CountingAlloc` calibration, lint/doc/dependency/structural ratchets, live PG 19 + SQLAlchemy/psycopg smoke. |
+| **2. Oracles & Differentials** | `tests/diff/`, `sql_oracle_harness/`, `spill_oracle_harness/`, `ltm-oracle` (larger-than-memory spill), `rizzdb-bench::drift_oracle` (`N`-vs-`4N` `CountingAlloc` coverage across every `DataType`), stateful shrinking & metamorphic suites, type-agreement oracle, resource-cap oracle (`rizzdb-bench/tests/resource/`), `release-checked` `lsm-tiny` & `storage-column` | Row/column/index/model equivalence, spill & LTM equivalence + zero leaked `MemoryManager` reservations, bounded `CountingAlloc` memory drift, strict type/wire agreement, bounded RAM/time under generated hostile SQL. |
+| **3. Simulation, Concurrency & Faults** | Whole-engine simulator (`rizzdb-experiment sim`, 1M ops nightly / 10M weekly), `loom` (`--cfg loom` across `core`/`log`/`store`/`txn`/`lsm`/`index`), `shuttle` + `SimExecutor` (`--cfg shuttle`), `hostile_env`, `verify_scrub`, ASan/LSan/TSan/Miri, `CountingAlloc` & `stats_alloc` memory-bound binaries, `real-fs-crash.py` (1,000 `SIGKILL` + LazyFS cycles) | Zero lost committed writes, crash-consistency across kill/power-loss/bit-rot, race/deadlock/memory-safety freedom, bounded RSS. |
 | **4. Decoders & Fuzzing** | `fuzz/` (`cargo-fuzz` targets + committed corpus), `fuzz-smoke.py` nightly, sharded `fuzz-weekly.yml` | Panic- and OOM-free decoding across SQL, `pgwire`, `core` parsers, WAL, manifest, `.run`, `.seg`, `.blb`, and spill formats. |
-| **5. Real-World PG & Cross-OS** | `verify-pg-compat.py` (42 `pg_regress` files, SQLancer, SQLsmith, Hermitage/Elle, 10 `pg_isolation` specs), `verify-blackbox.py`, `test-pg-drivers.py`, `verify-orm-compat.py` (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`), `macos-smoke.yml` | End-to-end PostgreSQL 19 client/ORM parity, black-box fault handling (`EMFILE`, `ENOSPC`, corruption), and macOS/BSD POSIX parity. |
+| **5. Real-World PG & Cross-OS** | `verify-pg-compat.py` (`pg_regress` suite, SQLancer, SQLsmith, Hermitage/Elle, `pg_isolation` specs), `verify-blackbox.py`, `test-pg-drivers.py`, `verify-orm-compat.py` (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`), `macos-smoke.yml` | End-to-end PostgreSQL 19 client/ORM parity, black-box fault handling (`EMFILE`, `ENOSPC`, corruption), and macOS/BSD POSIX parity. |
 
 ## 3. Everyday Commands
 
@@ -44,7 +44,7 @@ scripts/setup-devbox.py --check || scripts/setup-devbox.py --with-cache  # PG 19
 scripts/check-closeout.py --pre-push && git push origin HEAD:main        # split cold builds with --build-only / --no-build
 
 # Deeper local verification
-scripts/check-closeout.py --pre-nightly              # slow tier + column fast + lsm-tiny smoke (release-checked)
+scripts/check-closeout.py --pre-nightly              # slow tier + column fast + lsm-tiny smoke + drift_oracle + alloc_telemetry (release-checked)
 scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
 scripts/check-closeout.py                            # full local matrix (loom, shuttle, doctests)
 scripts/check-scripts.py                             # required when scripts/ changes
@@ -66,7 +66,12 @@ RIZZDB_SEED=<seed> cargo nextest run <test_name>
 # Storage mode / aggressive flushing / release-checked
 RIZZDB_STORAGE=column RIZZDB_LSM_TINY=1 cargo nextest run --cargo-profile release-checked <test_name>
 
-# Shuttle concurrency test
+# Memory drift / CountingAlloc calibration
+cargo nextest run -p rizzdb-bench --test drift_oracle --cargo-profile release-checked
+cargo nextest run -p rizzdb-server --test alloc_telemetry --profile ci
+
+# Loom / Shuttle concurrency models
+RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p <crate> --release --lib loom_<test>
 RIZZDB_SEED=<seed> RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle cargo test -p rizzdb-txn --release --lib <test>
 ```
 
