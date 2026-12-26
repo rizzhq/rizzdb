@@ -977,8 +977,8 @@ fn bind_insert(
     }
     let (mut source, on_conflict, returning) = bound;
     if let BoundInsertSource::Select(sel) = &mut source {
-        if sel.output_schema.len() == slots.len() {
-            for (i, &col_id) in slots.iter().enumerate() {
+        if sel.output_schema.len() <= slots.len() {
+            for (i, &col_id) in slots.iter().take(sel.output_schema.len()).enumerate() {
                 let target_ty = def.columns[col_id.index()].data_type;
                 if sel.unions.is_empty()
                     && let Some(proj) = sel.projections.get_mut(i)
@@ -1240,9 +1240,22 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
         TypedExpr::Literal(Value::Null, ty) if ty.as_data_type().is_none() => {
             *ty = ExprType::Known(expected.unwrap_or(DataType::Text));
         }
-        TypedExpr::Cmp { lhs, rhs, .. } | TypedExpr::BinOp { lhs, rhs, .. } => {
+        TypedExpr::Cmp { lhs, rhs, .. } => {
             finalize_expr(lhs, rhs.data_type());
             finalize_expr(rhs, lhs.data_type());
+        }
+        TypedExpr::BinOp { lhs, rhs, ty, .. } => {
+            let hint = ty.as_data_type().or(expected);
+            finalize_expr(lhs, rhs.data_type().or(hint));
+            finalize_expr(rhs, lhs.data_type().or(hint));
+            if ty.as_data_type().is_none() {
+                let dt = lhs
+                    .data_type()
+                    .or_else(|| rhs.data_type())
+                    .or(expected)
+                    .unwrap_or(DataType::Text);
+                *ty = ExprType::Known(dt);
+            }
         }
         TypedExpr::Case {
             operand,
@@ -1265,9 +1278,11 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
             if let Some(el) = else_expr {
                 finalize_expr(el, result);
             }
-            if ty.as_data_type().is_none()
-                && let Some(dt) = result
-            {
+            if ty.as_data_type().is_none() {
+                let dt = result
+                    .or_else(|| branches.iter().find_map(|(_, t)| t.data_type()))
+                    .or_else(|| else_expr.as_deref().and_then(TypedExpr::data_type))
+                    .unwrap_or(DataType::Text);
                 *ty = ExprType::Known(dt);
             }
         }
@@ -1278,9 +1293,68 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
             for a in args.iter_mut() {
                 finalize_expr(a, result);
             }
-            if ty.as_data_type().is_none()
-                && let Some(dt) = result
-            {
+            if ty.as_data_type().is_none() {
+                let dt = result
+                    .or_else(|| args.iter().find_map(TypedExpr::data_type))
+                    .unwrap_or(DataType::Text);
+                *ty = ExprType::Known(dt);
+            }
+        }
+        TypedExpr::Func { args, ty, .. } => {
+            let arg0_hint = if ty.as_data_type().is_none() {
+                expected
+            } else {
+                None
+            };
+            for (i, a) in args.iter_mut().enumerate() {
+                finalize_expr(a, if i == 0 { arg0_hint } else { None });
+            }
+            if ty.as_data_type().is_none() {
+                let dt = expected
+                    .or_else(|| args.first().and_then(TypedExpr::data_type))
+                    .unwrap_or(DataType::Text);
+                *ty = ExprType::Known(dt);
+            }
+        }
+        TypedExpr::Window {
+            args,
+            filter,
+            over,
+            ty,
+            ..
+        } => {
+            let arg0_hint = if ty.as_data_type().is_none() {
+                expected
+            } else {
+                None
+            };
+            for (i, a) in args.iter_mut().enumerate() {
+                finalize_expr(a, if i == 0 { arg0_hint } else { None });
+            }
+            if let Some(flt) = filter {
+                finalize_expr(flt, Some(DataType::Bool));
+            }
+            for p in &mut over.partition_by {
+                finalize_expr(p, None);
+            }
+            for o in &mut over.order_by {
+                finalize_expr(&mut o.expr, None);
+            }
+            if let Some(frame) = &mut over.frame {
+                for b in [&mut frame.start, &mut frame.end] {
+                    match b {
+                        crate::WindowFrameBound::Preceding(be)
+                        | crate::WindowFrameBound::Following(be) => {
+                            finalize_expr(be, None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if ty.as_data_type().is_none() {
+                let dt = expected
+                    .or_else(|| args.first().and_then(TypedExpr::data_type))
+                    .unwrap_or(DataType::Text);
                 *ty = ExprType::Known(dt);
             }
         }

@@ -403,6 +403,11 @@ pub fn validate_pg_array(raw: &str, elem_dt: DataType) -> bool {
     })
 }
 
+/// Converts one parsed PG array element token into a typed [`Value`].
+pub fn parse_pg_array_elem(elem_dt: DataType, s: &str) -> Result<Value> {
+    parse_array_elem(elem_dt, s)
+}
+
 /// Parses a PostgreSQL array literal and converts all leaf elements into typed [`Value`]s in
 /// row-major order (for `unnest(array)`).
 pub fn parse_pg_array_values(raw: &str, elem_dt: DataType) -> Result<Vec<Value>> {

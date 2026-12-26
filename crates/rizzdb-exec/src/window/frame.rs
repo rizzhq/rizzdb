@@ -414,6 +414,18 @@ fn compare_cand_to_bound(
             i128::from(ki) - i128::from(oi)
         };
         i128::from(ci).cmp(&bound)
+    } else if !matches!(cand, Value::Float32(_) | Value::Float64(_))
+        && !matches!(cur, Value::Float32(_) | Value::Float64(_))
+        && !matches!(off, Value::Float32(_) | Value::Float64(_))
+        && let (Some(cd), Some(kd), Some(od)) =
+            (cand.to_decimal(), cur.to_decimal(), off.to_decimal())
+    {
+        let bound = if add {
+            kd.checked_add_mixed(od)?
+        } else {
+            kd.checked_sub_mixed(od)?
+        };
+        cd.cmp_mixed(bound)
     } else {
         let cf = numeric_to_f64(cand)?;
         let kf = numeric_to_f64(cur)?;

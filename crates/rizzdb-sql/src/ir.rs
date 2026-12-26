@@ -2314,13 +2314,28 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         ),
                     });
                 }
+                if !cte.query.order_by.is_empty() {
+                    return Err(Error::Unsupported {
+                        message: "ORDER BY in a recursive query is not implemented".into(),
+                    });
+                }
+                if cte.query.offset.is_some() || cte.query.offset_expr.is_some() {
+                    return Err(Error::Unsupported {
+                        message: "OFFSET in a recursive query is not implemented".into(),
+                    });
+                }
+                if cte.query.limit.is_some() || cte.query.limit_expr.is_some() {
+                    return Err(Error::Unsupported {
+                        message: "LIMIT in a recursive query is not implemented".into(),
+                    });
+                }
+                if !cte.query.locking.is_empty() {
+                    return Err(Error::Unsupported {
+                        message: "FOR UPDATE/SHARE in a recursive query is not implemented".into(),
+                    });
+                }
                 let mut anchor = cte.query.clone();
                 let mut tail = anchor.unions.split_off(rec_idx);
-                anchor.order_by.clear();
-                anchor.limit = None;
-                anchor.offset = None;
-                anchor.limit_expr = None;
-                anchor.offset_expr = None;
                 if select_references_table(&anchor, &cte.name) {
                     return Err(Error::InvalidQuery {
                         message: format!(
@@ -2734,8 +2749,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             continue;
                         }
                     }
-                    match self.resolve_col(col) {
-                        Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
+                    match self.resolve_col_expr(col) {
+                        Ok(Some(e)) => BoundOrderTarget::Expr(e),
                         Ok(None) | Err(Error::UnknownColumnName { .. })
                             if let Some(call) = self.json_dot_path(col)? =>
                         {
