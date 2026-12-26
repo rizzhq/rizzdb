@@ -59,6 +59,11 @@
     sequentially in one continuous run without stopping between issues (push each completed issue,
     watch CI in the background, and immediately proceed to the next issue), pausing only for a
     fundamental blocker, milestone review sign-off, or a checkpoint below.
+  - **Fix the class, not the line:** Before patching any P0/P1 or recurring defect, ask whether a
+    compile-time/type boundary, single-authority classifier, shared error taxonomy, or adversarial
+    perturbation/fault-injection oracle eliminates the whole failure class instead of one call site.
+    When an architectural fix is uncertain, pause and open a design discussion with the user rather
+    than landing a local patch.
   - Stop and ask the user before: changing a milestone exit criterion, filing a safety/liveness/
     resource-bound defect below P0, or spending above plan limits.
   - Independent reviews ([docs/records/reviews/README.md](docs/records/reviews/README.md)): do not

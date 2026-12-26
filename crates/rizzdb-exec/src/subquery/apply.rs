@@ -14,7 +14,9 @@ use crate::select;
 use crate::storage::Storage;
 
 use super::cte::{for_each_expr_mut, subquery_mut, subquery_of};
-use super::split::{correlated_type, has_correlated, is_apply_subquery, pull_correlated};
+use super::split::{
+    correlated_type, has_correlated, is_apply_subquery, needs_apply_eval, pull_correlated_guarded,
+};
 use super::{Kind, Statement, Sub, plan};
 
 /// Subqueries that read outer columns (or guarded/volatile uncorrelated subqueries), run once per
@@ -78,7 +80,10 @@ fn guarded_volatile_expr(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExp
 }
 
 pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
-    if s.filter.as_ref().is_some_and(has_correlated)
+    if s.filter.as_ref().is_some_and(needs_apply_eval)
+        || s.joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
         || !s.group_by.is_empty()
         || s.having.is_some()
         || !s.order_by.is_empty()
@@ -105,17 +110,23 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
             .enumerate()
             .all(|(i, p)| match &p.expr {
                 TypedExpr::Column(b) => i < width && b.depth == 0 && b.slot.0 == i,
-                e => i >= width && (guarded(e).is_some() || guarded_volatile_expr(e).is_some()),
+                e => {
+                    i >= width
+                        && (guarded(e, false).is_some() || guarded_volatile_expr(e).is_some())
+                }
             })
         && s.projections[width..]
             .iter()
-            .any(|p| guarded(&p.expr).is_some())
+            .any(|p| guarded(&p.expr, false).is_some())
 }
 
 /// `s` as an apply when it is its `FROM` columns followed by correlated (or guarded/volatile)
 /// subqueries (and any pulled volatile guard expressions) and nothing else.
 pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
-    if s.filter.as_ref().is_some_and(has_correlated)
+    if s.filter.as_ref().is_some_and(needs_apply_eval)
+        || s.joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
         || !s.group_by.is_empty()
         || s.having.is_some()
         || !s.order_by.is_empty()
@@ -142,25 +153,12 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
             _ => return None,
         }
     }
-    let mut steps = Vec::new();
-    let mut has_sub = false;
-    for p in &s.projections[width..] {
-        if let Some((guard, e)) = guarded(&p.expr) {
-            let mut c = correlated_of(e)?;
-            c.guard = guard.cloned();
-            steps.push(ApplyStep::Sub(c));
-            has_sub = true;
-        } else if let Some((guard, e)) = guarded_volatile_expr(&p.expr) {
-            steps.push(ApplyStep::Expr {
-                expr: e.clone(),
-                guard: guard.cloned(),
-                data_type: p.data_type,
-            });
-        } else {
-            return None;
-        }
-    }
-    if !has_sub {
+    let pulled: Vec<(TypedExpr, DataType)> = s.projections[width..]
+        .iter()
+        .map(|p| (p.expr.clone(), p.data_type))
+        .collect();
+    let steps = pulled_to_steps(&pulled, false, false)?;
+    if !steps.iter().any(|st| matches!(st, ApplyStep::Sub(_))) {
         return None;
     }
     let input = if width == 0 && s.from.is_none() && s.joins.is_empty() && s.filter.is_none() {
@@ -179,8 +177,44 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
     Some(Apply { input, steps })
 }
 
-/// A pulled subquery: `e` itself (correlated or volatile), or `CASE WHEN <guard> THEN <subquery> END`.
-fn guarded(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
+/// Converts pulled `(expr, data_type)` items from `split::pull_*` into executable [`ApplyStep`]s.
+/// When `allow_uncorrelated` is true, unguarded uncorrelated subqueries are also accepted (used by
+/// `CorrelatedLeftJoin` after `plain_on` and by DML `RowExprPlan`). When `normalize_subs` is true,
+/// each extracted subquery runs `inline_ctes` + `flatten_derived` + `decorrelate` before planning.
+pub(crate) fn pulled_to_steps(
+    pulled: &[(TypedExpr, DataType)],
+    allow_uncorrelated: bool,
+    normalize_subs: bool,
+) -> Option<Vec<ApplyStep>> {
+    let mut steps = Vec::with_capacity(pulled.len());
+    for (e, data_type) in pulled {
+        if let Some((guard, inner)) = guarded(e, allow_uncorrelated) {
+            let mut sub_node = inner.clone();
+            if normalize_subs && let Some(q) = subquery_mut(&mut sub_node) {
+                let inlined = super::cte::inline_ctes(q)?;
+                *q = inlined;
+                super::cte::flatten_derived(q);
+                crate::decorrelate::decorrelate(q);
+            }
+            let mut c = correlated_of(&sub_node)?;
+            c.guard = guard.cloned();
+            steps.push(ApplyStep::Sub(c));
+        } else if let Some((guard, inner)) = guarded_volatile_expr(e) {
+            steps.push(ApplyStep::Expr {
+                expr: inner.clone(),
+                guard: guard.cloned(),
+                data_type: *data_type,
+            });
+        } else {
+            return None;
+        }
+    }
+    Some(steps)
+}
+
+/// A pulled subquery: `e` itself (correlated, volatile, or any subquery when
+/// `allow_uncorrelated`), or `CASE WHEN <guard> THEN <subquery> END`.
+fn guarded(e: &TypedExpr, allow_uncorrelated: bool) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
     match e {
         TypedExpr::Case {
             operand: None,
@@ -193,7 +227,9 @@ fn guarded(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
         {
             Some((Some(&branches[0].0), &branches[0].1))
         }
-        e if is_apply_subquery(e, false) => Some((None, e)),
+        e if (allow_uncorrelated && subquery_of(e).is_some()) || is_apply_subquery(e, false) => {
+            Some((None, e))
+        }
         _ => None,
     }
 }
@@ -371,7 +407,7 @@ impl ApplyStep {
         }
     }
 
-    fn calls(&self, names: &[&str]) -> bool {
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
         match self {
             Self::Sub(c) => {
                 c.sub.plan.calls(names)
@@ -385,20 +421,20 @@ impl ApplyStep {
         }
     }
 
-    fn number_scans(&mut self, next: &mut usize) {
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
         if let Self::Sub(c) = self {
             c.sub.plan.number_scans(next);
         }
     }
 
-    fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
+    pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
         match self {
             Self::Sub(c) => c.sub.plan.tables(),
             Self::Expr { .. } => Box::new(std::iter::empty()),
         }
     }
 
-    fn eval_row(
+    pub(crate) fn eval_row(
         &self,
         memo: &mut HashMap<Vec<Value>, Memo>,
         row: &[Value],
@@ -630,10 +666,10 @@ pub(crate) fn left_join_apply_shaped(s: &BoundSelect) -> bool {
     if last.kind != JoinKind::Left
         // scope: planner bail-out, not a scoping rule (SQL forbids NATURAL JOIN with ON).
         || last.natural
-        || !last.on.as_ref().is_some_and(has_correlated)
+        || !last.on.as_ref().is_some_and(needs_apply_eval)
         || earlier
             .iter()
-            .any(|j| j.on.as_ref().is_some_and(has_correlated))
+            .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
         || s.filter.is_some()
         || !s.group_by.is_empty()
         || s.having.is_some()
@@ -707,37 +743,36 @@ pub(crate) fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> 
     let total_width = left_width + right_width;
     let mut parts = Vec::new();
     crate::decorrelate::conjuncts(last.on?, &mut parts);
+    // Keep only leading pure (subquery-free) conjuncts in `plain_on`; once any subquery or
+    // apply-evaluated conjunct appears, recombine the tail with `AND` so `pull_correlated_guarded`
+    // preserves exact short-circuit order (with `implicit_guard = !plain_on.is_empty()` since
+    // `CorrelatedLeftJoin` evaluates `plain_on` before `steps`).
     let mut plain_on = Vec::new();
-    let mut corr_on = Vec::new();
+    let mut tail = Vec::new();
+    let mut in_tail = false;
+    for c in parts {
+        if !in_tail && !needs_apply_eval(&c) && !crate::decorrelate::has_subquery(&c) {
+            plain_on.push(c);
+        } else {
+            in_tail = true;
+            tail.push(c);
+        }
+    }
     let mut pulled: Vec<(TypedExpr, DataType)> = Vec::new();
     let mut ok = true;
-    for mut c in parts {
-        if has_correlated(&c) {
-            pull_correlated(&mut c, total_width, &mut pulled, &mut ok);
-            corr_on.push(c);
-        } else {
-            plain_on.push(c);
-        }
+    let implicit_guard = !plain_on.is_empty();
+    let mut corr_on = Vec::new();
+    if let Some(mut rem) = tail
+        .into_iter()
+        .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
+    {
+        pull_correlated_guarded(&mut rem, total_width, &mut pulled, implicit_guard, &mut ok);
+        corr_on.push(rem);
     }
     if !ok || pulled.is_empty() {
         return None;
     }
-    let mut steps = Vec::with_capacity(pulled.len());
-    for (e, data_type) in &pulled {
-        if let Some((guard, inner)) = guarded(e) {
-            let mut c = correlated_of(inner)?;
-            c.guard = guard.cloned();
-            steps.push(ApplyStep::Sub(c));
-        } else if let Some((guard, inner)) = guarded_volatile_expr(e) {
-            steps.push(ApplyStep::Expr {
-                expr: inner.clone(),
-                guard: guard.cloned(),
-                data_type: *data_type,
-            });
-        } else {
-            return None;
-        }
-    }
+    let steps = pulled_to_steps(&pulled, implicit_guard, false)?;
     let mut types = left_types;
     types.extend(right_types);
     Some(CorrelatedLeftJoin {

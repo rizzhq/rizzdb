@@ -392,7 +392,10 @@ fn substitute(
 
 enum SubEval<'a> {
     Done(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>),
-    SpillIn(rizzdb_core::ctx::Reservation<'a>, usize),
+    SpillIn {
+        held: rizzdb_core::ctx::Reservation<'a>,
+        oom: Option<Error>,
+    },
 }
 
 impl Sub {
@@ -403,10 +406,9 @@ impl Sub {
     ) -> Result<(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>)> {
         match self.value_inner(env, storage, false)? {
             SubEval::Done(v, vals, held) => Ok((v, vals, held)),
-            SubEval::SpillIn(mut held, needed) => {
-                held.grow(needed)?;
-                unreachable!("soft_in=false never returns SpillIn")
-            }
+            SubEval::SpillIn { oom, .. } => Err(oom.unwrap_or_else(|| Error::InvalidQuery {
+                message: "unexpected soft IN spill".into(),
+            })),
         }
     }
 
@@ -456,67 +458,7 @@ impl Sub {
                 }
                 Ok(SubEval::Done(v, Vec::new(), held))
             }
-            Kind::In(_) => {
-                let mut vals = Vec::new();
-                let mut seen: std::collections::HashSet<rizzdb_core::SqlSetKey> =
-                    std::collections::HashSet::new();
-                let mut has_null = false;
-                let mut spill_needed: Option<usize> = None;
-                let mut max_batch_bytes = 0usize;
-                self.plan.for_each(env, storage, &mut |b| {
-                    env.rc.check_cancel()?;
-                    let b_bytes = rizzdb_core::query_memory::columns_bytes(b.columns(), b.len());
-                    max_batch_bytes = max_batch_bytes.max(b_bytes);
-                    let col = &b.columns()[0];
-                    for r in 0..b.len() {
-                        let v = col.get(r);
-                        if matches!(v, Value::Null) {
-                            if !has_null {
-                                has_null = true;
-                                if soft_in {
-                                    if !held.try_grow(32)? {
-                                        spill_needed = Some(32);
-                                        return Ok(false);
-                                    }
-                                } else {
-                                    held.grow(32)?;
-                                }
-                                vals.push(Value::Null);
-                            }
-                            continue;
-                        }
-                        if seen.insert(rizzdb_core::SqlSetKey(v.clone())) {
-                            // Charge both `Vec<Value>` storage and downstream `InValueSet`
-                            // `HashSet` entry overhead.
-                            let delta = rizzdb_core::query_memory::value_bytes(&v) + 64;
-                            if soft_in {
-                                if !held.try_grow(delta)? {
-                                    spill_needed = Some(delta);
-                                    return Ok(false);
-                                }
-                            } else {
-                                held.grow(delta)?;
-                            }
-                            vals.push(v);
-                        }
-                    }
-                    if soft_in
-                        && env.rc.remaining_bytes().is_some_and(|rem| {
-                            rem < max_batch_bytes
-                                .max(env.rc.scan_batch_headroom())
-                                .saturating_add(8192)
-                        })
-                    {
-                        spill_needed = Some(0);
-                        return Ok(false);
-                    }
-                    Ok(true)
-                })?;
-                if let Some(needed) = spill_needed {
-                    return Ok(SubEval::SpillIn(held, needed));
-                }
-                Ok(SubEval::Done(Value::Null, vals, held))
-            }
+            Kind::In(_) => self.eval_in_set(env, storage, soft_in, held),
             Kind::Array => {
                 let mut vals = Vec::new();
                 self.plan.for_each(env, storage, &mut |b| {
@@ -543,6 +485,66 @@ impl Sub {
                 Ok(SubEval::Done(val, Vec::new(), held))
             }
         }
+    }
+
+    fn eval_in_set<'a>(
+        &self,
+        env: Env<'a>,
+        storage: &dyn Storage,
+        soft_in: bool,
+        mut held: rizzdb_core::ctx::Reservation<'a>,
+    ) -> Result<SubEval<'a>> {
+        let mut vals = Vec::new();
+        let mut seen: std::collections::HashSet<rizzdb_core::SqlSetKey> =
+            std::collections::HashSet::new();
+        let mut has_null = false;
+        let mut spill_oom: Option<Option<Error>> = None;
+        let mut max_batch_bytes = 0usize;
+        self.plan.for_each(env, storage, &mut |b| {
+            env.rc.check_cancel()?;
+            let b_bytes = rizzdb_core::query_memory::columns_bytes(b.columns(), b.len());
+            max_batch_bytes = max_batch_bytes.max(b_bytes);
+            let col = &b.columns()[0];
+            for r in 0..b.len() {
+                let v = col.get(r);
+                let delta = if matches!(v, Value::Null) {
+                    if has_null {
+                        continue;
+                    }
+                    has_null = true;
+                    32
+                } else if seen.insert(rizzdb_core::SqlSetKey(v.clone())) {
+                    // Charge both `Vec<Value>` storage and downstream `InValueSet` `HashSet` overhead.
+                    rizzdb_core::query_memory::value_bytes(&v) + 64
+                } else {
+                    continue;
+                };
+                match held.grow(delta) {
+                    Ok(()) => {}
+                    Err(e @ Error::MemoryBudgetExceeded { .. }) if soft_in => {
+                        spill_oom = Some(Some(e));
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+                vals.push(v);
+            }
+            if soft_in
+                && env.rc.remaining_bytes().is_some_and(|rem| {
+                    rem < max_batch_bytes
+                        .max(env.rc.scan_batch_headroom())
+                        .saturating_add(8192)
+                })
+            {
+                spill_oom = Some(None);
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if let Some(oom) = spill_oom {
+            return Ok(SubEval::SpillIn { held, oom });
+        }
+        Ok(SubEval::Done(Value::Null, vals, held))
     }
 }
 
@@ -906,15 +908,14 @@ fn eval_with_subqueries<'a>(
                 sets.push(set);
                 sub_held.push(res);
             }
-            Ok(SubEval::SpillIn(mut held, needed)) => {
+            Ok(SubEval::SpillIn { held, oom }) => {
                 if let Some(semi_stmt) = try_rewrite_uncorrelated_in_to_semi(select, columns) {
                     drop(held);
                     drop(sub_held);
                     return Ok((semi_stmt, Vec::new()));
                 }
-                if needed > 0 {
-                    held.grow(needed)?;
-                    unreachable!("try_grow failed so grow must fail")
+                if let Some(err) = oom {
+                    return Err(err);
                 }
                 drop(held);
                 let (v, set, res) = sub.value(env, storage)?;

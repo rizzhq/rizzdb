@@ -156,6 +156,12 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   `active`/`in-review` milestones alongside `## Exit criteria` and `## Protocol`, and included in
   issue and ADR templates) and append useful new pointers to
   [`docs/project/references.md`](references.md).
+- **Fix the class, not the line:** Before patching any P0/P1 or recurring defect, check whether a
+  type-enforced boundary (e.g., RAII metered buffers or resolved-vs-raw row guards), a
+  single-authority classifier, a shared error taxonomy, or an adversarial perturbation /
+  fault-injection oracle eliminates the entire defect class instead of a single call site. When the
+  right systemic design is unclear, pause and discuss options with the user rather than shipping a
+  local workaround.
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests ([Testing & Verification Guide](../internals/testing.md)):** new behaviour has a test; a defect's fix has a test in

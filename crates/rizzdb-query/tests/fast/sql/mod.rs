@@ -21,6 +21,7 @@ mod pk_pushdown;
 mod scope_limits;
 mod scope_table;
 mod spill;
+mod subquery_and_setop_oracle;
 mod type_integrity_and_planner_oracle;
 
 /// `f` as the statement `st` (ADR-0080).
