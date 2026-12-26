@@ -80,6 +80,13 @@ impl ReadBudget {
     pub fn held(&self) -> usize {
         self.held
     }
+
+    /// Creates a transient child budget sharing the same statement resources so callers can
+    /// pre-reserve short-lived allocations (such as out-of-row `.blb` payloads read for
+    /// projection or predicate evaluation) and release them automatically on drop.
+    pub fn child(&self) -> Self {
+        Self::new(self.res.clone())
+    }
 }
 
 impl Drop for ReadBudget {

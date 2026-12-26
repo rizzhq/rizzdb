@@ -12,7 +12,7 @@ use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 
 use super::{
-    VerifiedBlob, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyReport,
+    VerifiedBlob, VerifyCtx, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyReport,
     classify_verify_err,
 };
 use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
@@ -49,23 +49,15 @@ impl EngineInner {
         ro: &Txn,
         _blob_vfs: &dyn Vfs,
         verified_blobs: &HashMap<FileId, VerifiedBlob>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        ctx: VerifyCtx<'_>,
         report: &mut VerifyReport,
     ) -> rizzdb_core::Result<()> {
-        let check_cancel = || -> rizzdb_core::Result<()> {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(Error::QueryCancelled {
-                    reason: "VERIFY cancelled".to_owned(),
-                });
-            }
-            Ok(())
-        };
         let read_ts = ro.snapshot.read_ts;
         let mut tables = ro.live_tables();
         tables.sort_by_key(|t| t.id);
 
         for table_def in &tables {
-            check_cancel()?;
+            ctx.check()?;
             report.tables_checked += 1;
             let mut indexes = ro.indexes_of(table_def.id);
             indexes.sort_by_key(|d| d.id);
@@ -122,7 +114,7 @@ impl EngineInner {
             let scan_res = ro.scan_chunks_raw(table_def.id, |chunk: Vec<(RowId, Row)>| {
                 for (rid, raw_row) in chunk {
                     if table_row_count.is_multiple_of(64) {
-                        check_cancel()?;
+                        ctx.check()?;
                     }
                     table_row_count += 1;
                     // Validate blob registration/bounds first, then read and CRC-verify each
@@ -172,53 +164,37 @@ impl EngineInner {
                 continue;
             }
 
-            check_cancel()?;
-            verify_ordered_index_counts(
-                ro,
-                table_def,
-                &ordered_ixs,
-                table_row_count,
-                cancel,
-                report,
-            )?;
+            ctx.check()?;
+            verify_ordered_index_counts(ro, table_def, &ordered_ixs, table_row_count, ctx, report)?;
             if skipped_rows == 0 {
-                check_cancel()?;
+                ctx.check()?;
                 verify_bitmap_indexes(
                     ro,
                     table_def,
                     &bitmap_ixs,
                     &samples.bitmap,
                     table_row_count,
-                    cancel,
+                    ctx,
                     report,
                 )?;
             }
-            check_cancel()?;
+            ctx.check()?;
             verify_json_bitmap_indexes(
                 ro,
                 table_def,
                 &json_ixs,
                 &samples.json_probes,
                 table_row_count,
-                cancel,
+                ctx,
                 report,
             )?;
             if skipped_rows == 0 {
-                check_cancel()?;
-                verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, cancel, report)?;
+                ctx.check()?;
+                verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, ctx, report)?;
             }
         }
         Ok(())
     }
-}
-
-fn check_verify_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> rizzdb_core::Result<()> {
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-        return Err(Error::QueryCancelled {
-            reason: "verify cancelled".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 fn collect_ordered_indexes<'a>(
@@ -519,11 +495,11 @@ fn verify_ordered_index_counts(
     table_def: &TableDef,
     ordered_ixs: &[OrderedIndexInfo<'_>],
     table_row_count: u64,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     for (ix, _, _) in ordered_ixs {
-        check_verify_cancel(cancel)?;
+        ctx.check()?;
         report.indexes_checked += 1;
         match ro.index_range_count(ix.id, &KeyRange::all()) {
             Ok(got) if got != table_row_count => report.findings.push(VerifyFinding {
@@ -552,11 +528,11 @@ fn verify_bitmap_indexes(
     bitmap_ixs: &[&IndexDef],
     bitmap_samples: &[BTreeMap<Value, usize>],
     table_row_count: u64,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     for (bi, ix) in bitmap_ixs.iter().enumerate() {
-        check_verify_cancel(cancel)?;
+        ctx.check()?;
         report.indexes_checked += 1;
         let IndexKind::Bitmap { columns } = &ix.kind else {
             continue;
@@ -598,7 +574,7 @@ fn verify_bitmap_indexes(
             let mut iter = dirty.iter();
             let mut dirty_err = None;
             loop {
-                check_verify_cancel(cancel)?;
+                ctx.check()?;
                 chunk.clear();
                 for seq in iter.by_ref().take(1_024) {
                     chunk.push(RowId::new(seq));
@@ -651,7 +627,7 @@ fn verify_bitmap_indexes(
         // Probe only the bounded sample set (<= 32 distinct values) with `counts: Vec::new()`,
         // keeping memory O(sample_hits) instead of O(all distinct values).
         for (sample_val, want_cnt) in &bitmap_samples[bi] {
-            check_verify_cancel(cancel)?;
+            ctx.check()?;
             let req = FacetRequest {
                 table: table_def.id,
                 rows: None,
@@ -690,7 +666,7 @@ fn verify_json_bitmap_indexes(
     json_ixs: &[(&IndexDef, ColumnId)],
     json_probes: &[Vec<(String, Value)>],
     table_row_count: u64,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     // Compute exact expected counts for sampled JSON bitmap probes in one bounded projected
@@ -721,10 +697,10 @@ fn verify_json_bitmap_indexes(
             ix_proj_pos.push((ji, pos));
         }
         if let Err(e) = ro.scan_projected_chunks(table_def.id, &proj_cols, |batch| {
-            check_verify_cancel(cancel)?;
+            ctx.check()?;
             for row_i in 0..batch.row_ids.len() {
                 if (row_i & 0x3f) == 0 {
-                    check_verify_cancel(cancel)?;
+                    ctx.check()?;
                 }
                 for &(ji, col_pos) in &ix_proj_pos {
                     let val = batch.columns[col_pos].get(row_i);
@@ -752,7 +728,7 @@ fn verify_json_bitmap_indexes(
     }
 
     for (ji, (ix, _)) in json_ixs.iter().enumerate() {
-        check_verify_cancel(cancel)?;
+        ctx.check()?;
         report.indexes_checked += 1;
         match ro.json_bitmap_eval(ix.id, &[]) {
             Ok(all_cands) => {
@@ -778,7 +754,7 @@ fn verify_json_bitmap_indexes(
         }
         if json_eval_scan_ok {
             for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
-                check_verify_cancel(cancel)?;
+                ctx.check()?;
                 let want_cnt = json_expected[ji][pi];
                 let pred = [JsonBitmapPred::Values {
                     path: path.as_str(),
@@ -814,14 +790,14 @@ fn verify_fts_indexes(
     table_def: &TableDef,
     fts_ixs: &[(&IndexDef, &[ColumnId])],
     fts_samples: &[BTreeMap<String, usize>],
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     for (fi, (ix, _)) in fts_ixs.iter().enumerate() {
-        check_verify_cancel(cancel)?;
+        ctx.check()?;
         report.indexes_checked += 1;
         for (term, want_cnt) in &fts_samples[fi] {
-            check_verify_cancel(cancel)?;
+            ctx.check()?;
             match ro.fts_exact_term_count_by_id(ix.id, term) {
                 Ok(got_cnt) if got_cnt != *want_cnt as u64 => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
@@ -847,6 +823,7 @@ fn verify_fts_indexes(
 
 #[cfg(test)]
 mod tests {
+    use crate::verify::VerifyCtx;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -913,7 +890,7 @@ mod tests {
                 &ro,
                 engine.inner.vfs.as_ref(),
                 &std::collections::HashMap::new(),
-                Some(&cancel),
+                VerifyCtx::online(Some(&cancel), &engine.inner.close),
                 &mut report2,
             )
             .expect_err("cross-structure verify must honour cancellation");
@@ -1173,7 +1150,7 @@ mod tests {
                 &ro,
                 engine.inner.vfs.as_ref(),
                 &std::collections::HashMap::new(),
-                None,
+                VerifyCtx::offline(),
                 &mut report,
             )
             .expect_err("tiny budget must abort cross-verification with MemoryBudgetExceeded");

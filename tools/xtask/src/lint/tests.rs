@@ -33,6 +33,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
         ),
         ("query-limits", &["limits/uses.rs"], &limit_uses),
         ("whole-reads", &["reads/whole.rs"], &whole_reads),
+        (
+            "budgeted-blob-reads",
+            &["reads/unbudgeted_blobs.rs"],
+            &unbudgeted_blob_reads,
+        ),
         ("thread-locals", &["thread_locals/uses.rs"], &thread_locals),
         ("scope-rules", &["scope/rules.rs"], &scope_rules),
         ("tree", &["testing/tree.txt"], &tree_features),

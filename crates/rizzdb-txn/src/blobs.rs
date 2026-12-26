@@ -13,7 +13,8 @@ use rizzdb_log::{Checkpointer, Vfs};
 
 pub(crate) use rizzdb_store::blobs::{
     BLOB_FILE_TARGET_BYTES, BlobCatalog, blob_payload, check_row_value_sizes, check_value_size,
-    resolve_row_owned, resolve_row_slots, resolve_slot_cow,
+    resolve_row_blobs_budgeted, resolve_row_owned, resolve_row_owned_budgeted, resolve_row_slots,
+    resolve_row_slots_budgeted, resolve_slot_cow, resolve_slot_cow_budgeted,
 };
 
 use crate::authority::lock_manifest;

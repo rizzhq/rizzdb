@@ -14,7 +14,7 @@ use super::{
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, scope_rules, slot_reads, std_locks,
     test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_with_capacity,
-    unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
+    unbudgeted_blob_reads, unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -929,6 +929,44 @@ impl Lint<'_> {
         )?;
         println!(
             "check-disallowed: whole-range reads ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0089: query and index read modules in `rizzdb-txn` must resolve out-of-row `.blb`
+    /// values through pre-I/O `ReadBudget` helpers rather than raw `.read_blob(` or unbudgeted
+    /// `blobs::resolve_*`.
+    pub(super) fn budgeted_blob_reads(&self) -> Res<()> {
+        let fixture = self.fixture(
+            "budgeted-blob-reads",
+            &["reads/unbudgeted_blobs.rs"],
+            &unbudgeted_blob_reads,
+        )?;
+        let rels = [
+            "crates/rizzdb-txn/src/ordered.rs",
+            "crates/rizzdb-txn/src/index/read.rs",
+            "crates/rizzdb-txn/src/json_bitmap.rs",
+            "crates/rizzdb-txn/src/facets.rs",
+            "crates/rizzdb-txn/src/fts.rs",
+            "crates/rizzdb-txn/src/txn/read.rs",
+            "crates/rizzdb-txn/src/batch_stream.rs",
+        ];
+        let mut paths = Vec::with_capacity(rels.len());
+        for rel in rels {
+            let p = self.root.join(rel);
+            if !p.is_file() {
+                return Err(format!("budgeted-blob-reads target {rel} does not exist"));
+            }
+            paths.push(p);
+        }
+        self.scan(
+            &paths,
+            "an unbudgeted out-of-row blob read in a query/index read module (use resolve_*_budgeted or Txn::resolve_*; ADR-0089)",
+            &unbudgeted_blob_reads,
+        )?;
+        println!(
+            "check-disallowed: budgeted blob reads ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())

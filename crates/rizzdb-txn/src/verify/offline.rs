@@ -18,8 +18,8 @@ use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{RunHandle, Tree};
 
 use super::{
-    VerifiedBlob, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport,
-    classify_verify_err, enter_verify_statement,
+    VerifiedBlob, VerifyCtx, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyOptions,
+    VerifyReport, classify_verify_err, enter_verify_statement,
 };
 use crate::{Engine, EngineConfig, Maintenance};
 
@@ -170,6 +170,7 @@ impl Engine {
             held.min_replay_from(),
             true,
             true,
+            VerifyCtx::offline(),
             &mut report,
         )?;
 
@@ -288,12 +289,12 @@ impl Engine {
 
                 if options.check_cross_structures {
                     let ro = overlay.inner.begin_read_only();
-                    let _ro_stmt_guard = enter_verify_statement(&ro, &overlay_memory, None);
+                    let _ro_stmt_guard = enter_verify_statement(&ro, &overlay_memory, None, None);
                     overlay.inner.verify_cross_structures_with_vfs(
                         &ro,
                         ro_vfs.as_ref(),
                         &verified_blobs,
-                        None,
+                        VerifyCtx::offline(),
                         &mut report,
                     )?;
                 }
@@ -775,8 +776,10 @@ pub(super) fn verify_wal_on_vfs(
     pinned_wal_from: Timestamp,
     require_clean_tail: bool,
     check_all_segments: bool,
+    ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    ctx.check()?;
     match verify_wal_segments(vfs, replay_from, require_clean_tail) {
         Ok((segs, bytes)) => {
             report.wal_segments_checked += segs;
@@ -808,8 +811,10 @@ pub(super) fn verify_wal_on_vfs(
             }
         },
     }
+    ctx.check()?;
     if let Ok(all_segs) = list_segments(vfs) {
         for (i, (_, name)) in all_segs.iter().enumerate() {
+            ctx.check()?;
             let is_last = i + 1 == all_segs.len();
             if !check_all_segments && !is_last && all_segs[i + 1].0 <= pinned_wal_from.next() {
                 // Online verify skips already-covered segments not pinned by `FileHold` so it

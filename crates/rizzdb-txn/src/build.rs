@@ -897,9 +897,8 @@ impl EngineInner {
                             index: job.index,
                         }));
                     }
-                    let null = job.ix.decode(key).is_none_or(|(tuple, _)| {
-                        tuple.iter().any(|v| matches!(v, rizzdb_core::Value::Null))
-                    });
+                    let (tuple, _) = job.ix.decode_checked(job.index, key)?;
+                    let null = tuple.iter().any(|v| matches!(v, rizzdb_core::Value::Null));
                     prev = (!null).then(|| prefix.into());
                 }
                 job.phase = if chunk.more {

@@ -109,21 +109,23 @@ pub(crate) fn merge_batch_with_json(
                     row: &Row,
                     budget: &mut rizzdb_core::ReadBudget|
      -> Result<()> {
-        let mut row_bytes = 0usize;
         for (col, c) in out[..columns.len()].iter_mut().zip(columns) {
-            let v = crate::blobs::resolve_slot_cow(row, table, *c, blob_reader)?;
-            row_bytes = row_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(&v));
-            budget.grow(row_bytes)?;
-            row_bytes = 0;
+            let v = crate::blobs::resolve_slot_cow_budgeted(row, table, *c, blob_reader, budget)?;
             col.push(&v);
         }
         for (col, jp) in out[columns.len()..].iter_mut().zip(json_projs) {
-            let v = crate::blobs::resolve_slot_cow(row, table, jp.column, blob_reader)?;
+            let mut transient = budget.child();
+            let v = crate::blobs::resolve_slot_cow_budgeted(
+                row,
+                table,
+                jp.column,
+                blob_reader,
+                &mut transient,
+            )?;
             let extracted = jp.eval(&v)?;
-            row_bytes =
-                row_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(&extracted));
-            budget.grow(row_bytes)?;
-            row_bytes = 0;
+            drop(v);
+            drop(transient);
+            budget.grow(rizzdb_core::query_memory::value_bytes(&extracted))?;
             col.push(&extracted);
         }
         Ok(())
@@ -441,16 +443,14 @@ impl Txn<'_> {
                 return Err(self.missing_index_row(missing).expect_err("never a row"));
             }
             for (id, _, row) in fetched {
-                let resolved = self.resolve_row(conform.row(row))?;
-                budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                let resolved = self.resolve_row_budgeted(conform.row(row), &mut budget)?;
                 committed.push((id, resolved));
             }
         }
         let mut own_resolved = Vec::new();
         for (id, r) in self.own_matches(&def, value)? {
             self.check_cancel()?;
-            let resolved = self.resolve_row(r.into_owned())?;
-            budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+            let resolved = self.resolve_row_budgeted(r.into_owned(), &mut budget)?;
             own_resolved.push((id, resolved));
         }
         Ok(merge_by_id(committed, own_resolved.into_iter()))
@@ -732,18 +732,15 @@ impl Txn<'_> {
         let def = self.index_query(i, Some(value))?;
         let table_def = self.table_def_unguarded(def.table)?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
-        let reader = self.engine.blob_reader.as_ref();
         // Stream overlaid rows in bounded chunks with cancellation, resolving out-of-row blobs
         // only on the indexed column for non-matching rows and full rows only on matches.
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut matched = Vec::new();
         self.scan_chunks_raw_unguarded(def.table, |chunk| {
             for (rid, row) in chunk {
-                let slot_val =
-                    crate::blobs::resolve_slot_cow(&row, &table_def, position.column, reader)?;
+                let slot_val = self.resolve_slot(&row, &table_def, position.column)?;
                 if position.code_of(slot_val.as_ref()) == *value {
-                    let resolved = self.resolve_row(row)?;
-                    budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                    let resolved = self.resolve_row_budgeted(row, &mut budget)?;
                     matched.push((rid, resolved));
                 }
             }
@@ -757,7 +754,6 @@ impl Txn<'_> {
         let def = self.index_query(i, None)?;
         let table_def = self.table_def_unguarded(def.table)?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
-        let reader = self.engine.blob_reader.as_ref();
         let stmt = self.statement();
         let rc = stmt.get();
         let metered = rc.metered();
@@ -803,8 +799,7 @@ impl Txn<'_> {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
                 WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
-            let slot_val =
-                crate::blobs::resolve_slot_cow(row, &table_def, position.column, reader)?;
+            let slot_val = self.resolve_slot(row, &table_def, position.column)?;
             record(position.code_of(slot_val.as_ref()))?;
         }
         Ok(counts.into_iter().collect())

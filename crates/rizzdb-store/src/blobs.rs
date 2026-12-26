@@ -105,6 +105,95 @@ pub fn resolve_row_slots<'a>(
     )))
 }
 
+/// Resolves slot `c` of `row` under `def`, charging `ReadBudget` (and polling cancellation)
+/// *before* performing any `.blb` VFS read (`ADR-0089`).
+///
+/// For out-of-row blobs, reserves `size_of::<Value>() + bref.len` prior to calling
+/// `reader.read_blob`; for inline slots, reserves `value_bytes(slot)`.
+#[inline]
+pub fn resolve_slot_cow_budgeted<'a>(
+    row: &'a Row,
+    def: &'a TableDef,
+    c: ColumnId,
+    reader: &dyn BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
+) -> Result<std::borrow::Cow<'a, Value>> {
+    if row.has_blobs()
+        && !def.is_dropped(c)
+        && let Some((kind, bref)) = row.blob_at(c.index())
+    {
+        let est = std::mem::size_of::<Value>().saturating_add(bref.len as usize);
+        budget.grow(est)?;
+        return Ok(std::borrow::Cow::Owned(reader.read_blob(kind, bref)?));
+    }
+    let v = row.slot(def, c);
+    budget.grow(rizzdb_core::query_memory::value_bytes(v))?;
+    Ok(std::borrow::Cow::Borrowed(v))
+}
+
+/// Resolves all out-of-row blobs in `row`, reserving the sum of `bref.len` against `budget`
+/// *before* reading any `.blb` payload from VFS (`ADR-0089`).
+///
+/// Use this when `row`'s inline `row_entry_bytes` is already accounted for in `budget` (or on a
+/// transient budget); use [`resolve_row_owned_budgeted`] to charge the full resolved row.
+#[inline]
+pub fn resolve_row_blobs_budgeted(
+    row: Row,
+    reader: &dyn BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
+) -> Result<Row> {
+    if !row.has_blobs() {
+        return Ok(row);
+    }
+    let blob_bytes = row
+        .blobs()
+        .iter()
+        .map(|&(_, _, bref)| bref.len as usize)
+        .fold(0usize, usize::saturating_add);
+    budget.grow(blob_bytes)?;
+    resolve_row_owned(row, reader)
+}
+
+/// Resolves all out-of-row blobs in `row`, reserving `row_entry_bytes(&row) + sum(bref.len)`
+/// against `budget` *before* reading any `.blb` payload from VFS (`ADR-0089`).
+#[inline]
+pub fn resolve_row_owned_budgeted(
+    row: Row,
+    reader: &dyn BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
+) -> Result<Row> {
+    let base_bytes = rizzdb_core::query_memory::row_entry_bytes(&row);
+    let blob_bytes = row
+        .blobs()
+        .iter()
+        .map(|&(_, _, bref)| bref.len as usize)
+        .fold(0usize, usize::saturating_add);
+    budget.grow(base_bytes.saturating_add(blob_bytes))?;
+    resolve_row_owned(row, reader)
+}
+
+/// Resolves only `slots` of `row` into a new `Row`, reserving `sum(bref.len)` across all
+/// matching out-of-row slots against `budget` *before* reading any `.blb` payload from VFS
+/// (`ADR-0089`). Returns `Cow::Borrowed(row)` when none of `slots` holds a `BlobRef`.
+pub fn resolve_row_slots_budgeted<'a>(
+    row: &'a Row,
+    slots: &[ColumnId],
+    reader: &dyn BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
+) -> Result<std::borrow::Cow<'a, Row>> {
+    if !row.has_blobs() || !slots.iter().any(|c| row.blob_at(c.index()).is_some()) {
+        return Ok(std::borrow::Cow::Borrowed(row));
+    }
+    let blob_bytes = row
+        .blobs()
+        .iter()
+        .filter(|&&(slot, _, _)| slots.iter().any(|c| c.index() == usize::from(slot)))
+        .map(|&(_, _, bref)| std::mem::size_of::<Value>().saturating_add(bref.len as usize))
+        .fold(0usize, usize::saturating_add);
+    budget.grow(blob_bytes)?;
+    resolve_row_slots(row, slots, reader)
+}
+
 #[derive(Default)]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct BlobCatalogInner {
@@ -523,5 +612,131 @@ mod tests {
         cat.confirm_removed(&[FileId(10), FileId(11), FileId(12)]);
         assert!(!cat.has_tracked_blobs());
         assert!(cat.all_entries().is_empty());
+    }
+
+    #[test]
+    fn budgeted_blob_resolvers_reject_before_vfs_read() {
+        use rizzdb_core::ctx::{Resources, SharedResources};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReader {
+            reads: AtomicUsize,
+        }
+        impl BlobReader for CountingReader {
+            fn read_blob(&self, _kind: BlobKind, _bref: BlobRef) -> Result<Value> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Value::text(&"x".repeat(4096)))
+            }
+        }
+        struct CapResources {
+            limit: usize,
+            used: AtomicUsize,
+        }
+        impl Resources for CapResources {
+            fn check_cancel(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+                if prev + bytes > self.limit {
+                    self.used.fetch_sub(bytes, Ordering::SeqCst);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: prev + bytes,
+                        budget: self.limit,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+            }
+            fn remaining_bytes(&self) -> Option<usize> {
+                Some(self.limit.saturating_sub(self.used.load(Ordering::SeqCst)))
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let def = TableDef {
+            id: TableId::new(1),
+            name: "t".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "a".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "b".to_owned(),
+                    data_type: DataType::Bytes,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: TableStorage::default(),
+            evolution: Evolution::default(),
+            constraints: TableConstraints::default(),
+        };
+        let big_ref = BlobRef {
+            file_id: 7,
+            offset: 16,
+            len: 8192,
+            crc: 0,
+        };
+        let row = Row::with_blobs(
+            vec![Value::Int64(1), Value::Null, Value::Null],
+            vec![(1, BlobKind::Text, big_ref)],
+        );
+        let reader = CountingReader {
+            reads: AtomicUsize::new(0),
+        };
+        let tight = SharedResources::new(Arc::new(CapResources {
+            limit: 1024,
+            used: AtomicUsize::new(0),
+        }));
+
+        let mut b1 = rizzdb_core::ReadBudget::new(tight.clone());
+        assert!(matches!(
+            resolve_slot_cow_budgeted(&row, &def, ColumnId::new(1), &reader, &mut b1),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        let mut b2 = rizzdb_core::ReadBudget::new(tight.clone());
+        assert!(matches!(
+            resolve_row_slots_budgeted(&row, &[ColumnId::new(1)], &reader, &mut b2),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        let mut b3 = rizzdb_core::ReadBudget::new(tight.clone());
+        assert!(matches!(
+            resolve_row_blobs_budgeted(row.clone(), &reader, &mut b3),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        let mut b4 = rizzdb_core::ReadBudget::new(tight.clone());
+        assert!(matches!(
+            resolve_row_owned_budgeted(row.clone(), &reader, &mut b4),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(
+            reader.reads.load(Ordering::SeqCst),
+            0,
+            "oversized BlobRef must be rejected before any BlobReader::read_blob VFS read"
+        );
+
+        // With sufficient budget, resolution succeeds and reads once.
+        let roomy = SharedResources::new(Arc::new(CapResources {
+            limit: 64 * 1024,
+            used: AtomicUsize::new(0),
+        }));
+        let mut b5 = rizzdb_core::ReadBudget::new(roomy);
+        let v = resolve_slot_cow_budgeted(&row, &def, ColumnId::new(1), &reader, &mut b5).unwrap();
+        assert_eq!(v.as_ref(), &Value::text(&"x".repeat(4096)));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
     }
 }

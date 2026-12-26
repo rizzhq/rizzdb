@@ -265,19 +265,26 @@ impl Txn<'_> {
             let row = match op {
                 std::borrow::Cow::Borrowed(
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
-                ) => Some(crate::blobs::resolve_row_slots(row, &cols, reader)?),
+                ) => {
+                    let resolved =
+                        crate::blobs::resolve_row_slots_budgeted(row, &cols, reader, budget)?;
+                    if matches!(resolved, std::borrow::Cow::Owned(_)) {
+                        budget.grow(rizzdb_core::query_memory::row_entry_bytes(row))?;
+                    }
+                    Some(resolved)
+                }
                 std::borrow::Cow::Owned(
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
-                ) => Some(std::borrow::Cow::Owned(
-                    crate::blobs::resolve_row_slots(&row, &cols, reader)?.into_owned(),
-                )),
+                ) => {
+                    budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
+                    Some(std::borrow::Cow::Owned(
+                        crate::blobs::resolve_row_slots_budgeted(&row, &cols, reader, budget)?
+                            .into_owned(),
+                    ))
+                }
                 _ => None,
             };
-            let entry_bytes = 64usize.saturating_add(match &row {
-                Some(std::borrow::Cow::Owned(r)) => rizzdb_core::query_memory::row_entry_bytes(r),
-                _ => 0,
-            });
-            budget.grow(entry_bytes)?;
+            budget.grow(64)?;
             out.push((id, row));
         }
         Ok(out)

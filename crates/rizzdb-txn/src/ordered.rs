@@ -458,11 +458,7 @@ impl crate::Txn<'_> {
                         crate::txn::WriteOp::Insert(row)
                         | crate::txn::WriteOp::Update(row, _)
                         | crate::txn::WriteOp::Patch(row, ..) => {
-                            let resolved = crate::blobs::resolve_row_slots(
-                                row,
-                                ix.columns(),
-                                self.engine.blob_reader.as_ref(),
-                            )?;
+                            let resolved = self.resolve_row_slots(row, ix.columns())?;
                             let key = ix.entry(table_def, resolved.as_ref(), id);
                             if range.contains(&key) {
                                 own_in_range += 1;
@@ -518,13 +514,7 @@ impl crate::Txn<'_> {
             let Some((key, _, _)) = entries.into_iter().next() else {
                 return Ok(None);
             };
-            ix.decode(&key)
-                .map(|(tuple, _)| Some(tuple))
-                .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
-                    file: format!("index {i}"),
-                    offset: 0,
-                    reason: "an undecodable ordered-index entry".to_owned(),
-                })
+            ix.decode_checked(i, &key).map(|(tuple, _)| Some(tuple))
         })
     }
 
@@ -568,13 +558,7 @@ impl crate::Txn<'_> {
                 for (key, id, _) in &entries {
                     walked += 1;
                     if allowed.contains(id.sequence) {
-                        let tuple = ix.decode(key).map(|(tuple, _)| tuple).ok_or_else(|| {
-                            rizzdb_core::Error::StorageCorrupted {
-                                file: format!("index {i}"),
-                                offset: 0,
-                                reason: "an undecodable ordered-index entry".to_owned(),
-                            }
-                        })?;
+                        let (tuple, _) = ix.decode_checked(i, key)?;
                         return Ok(Some(Some(tuple)));
                     }
                     if walked >= max_walk {
@@ -797,16 +781,8 @@ impl crate::Txn<'_> {
                     for (k, id, own) in entries {
                         let matched = match &own {
                             Some(row) => {
-                                if row.has_blobs() {
-                                    let resolved = crate::blobs::resolve_row_slots(
-                                        row,
-                                        predicate_columns,
-                                        self.engine.blob_reader.as_ref(),
-                                    )?;
-                                    predicate(resolved.as_ref())
-                                } else {
-                                    predicate(row)
-                                }
+                                let resolved = self.resolve_row_slots(row, predicate_columns)?;
+                                predicate(resolved.as_ref())
                             }
                             None => pass.contains(&id),
                         };
@@ -915,11 +891,7 @@ impl crate::Txn<'_> {
                     }
                     let ok = match &own {
                         Some(row) => {
-                            let resolved = crate::blobs::resolve_row_slots(
-                                row,
-                                predicate_columns,
-                                self.engine.blob_reader.as_ref(),
-                            )?;
+                            let resolved = self.resolve_row_slots(row, predicate_columns)?;
                             predicate(resolved.as_ref())
                         }
                         None => true,
@@ -987,11 +959,7 @@ impl crate::Txn<'_> {
                 }
                 let ok = match &own {
                     Some(row) => {
-                        let resolved = crate::blobs::resolve_row_slots(
-                            row,
-                            predicate_columns,
-                            self.engine.blob_reader.as_ref(),
-                        )?;
+                        let resolved = self.resolve_row_slots(row, predicate_columns)?;
                         predicate(resolved.as_ref())
                     }
                     None if dirty_if_exact.is_some_and(|dirty| !dirty.contains(id.sequence)) => {
@@ -1305,13 +1273,7 @@ impl crate::Txn<'_> {
                     if cut.is_none() && !within {
                         continue;
                     }
-                    let Some((tuple, _)) = ix.decode(key) else {
-                        return Err(rizzdb_core::Error::StorageCorrupted {
-                            file: format!("table {table}"),
-                            offset: 0,
-                            reason: format!("index {i}: entry {key:?} is not one of its entries"),
-                        });
-                    };
+                    let (tuple, _) = ix.decode_checked(i, key)?;
                     if within
                         && !budget.try_grow(
                             rizzdb_core::query_memory::values_bytes(&tuple).saturating_add(16),
@@ -1395,14 +1357,7 @@ impl crate::Txn<'_> {
             let mut out = Vec::with_capacity(read.len());
             for (key, id, _) in read {
                 self.check_cancel()?;
-                let Some((tuple, _)) = ix.decode(&key) else {
-                    // A stored entry that is not one of the index's is corruption, not a panic.
-                    return Err(rizzdb_core::Error::StorageCorrupted {
-                        file: format!("table {table}"),
-                        offset: 0,
-                        reason: format!("index {i}: entry {key:?} is not one of its entries"),
-                    });
-                };
+                let (tuple, _) = ix.decode_checked(i, &key)?;
                 budget.grow(
                     rizzdb_core::query_memory::values_bytes(&tuple)
                         .saturating_add(std::mem::size_of::<(Vec<Value>, RowId)>()),
@@ -1529,11 +1484,7 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = crate::blobs::resolve_row_slots(
-                        row,
-                        ix.columns(),
-                        self.engine.blob_reader.as_ref(),
-                    )?;
+                    let resolved = self.resolve_row_slots(row, ix.columns())?;
                     let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
                         budget.grow(std::mem::size_of::<RowId>())?;
@@ -1651,11 +1602,7 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = crate::blobs::resolve_row_slots(
-                        row,
-                        ix.columns(),
-                        self.engine.blob_reader.as_ref(),
-                    )?;
+                    let resolved = self.resolve_row_slots(row, ix.columns())?;
                     let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
                         let start = committed.len();
@@ -1753,11 +1700,7 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = crate::blobs::resolve_row_slots(
-                        row,
-                        ix.columns(),
-                        self.engine.blob_reader.as_ref(),
-                    )?;
+                    let resolved = self.resolve_row_slots(row, ix.columns())?;
                     let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
                         let start = committed.len();
@@ -1830,11 +1773,7 @@ impl crate::Txn<'_> {
             let ix = OrderedIx::new(def, table_def);
             for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
                 if let Some(row) = fetched.get(id) {
-                    let resolved = crate::blobs::resolve_row_slots(
-                        row,
-                        ix.columns(),
-                        self.engine.blob_reader.as_ref(),
-                    )?;
+                    let resolved = self.resolve_row_slots(row, ix.columns())?;
                     if ix.entry(table_def, resolved.as_ref(), *id) != *key {
                         // A pin excluded since the entry read may have read reshaped data: the
                         // contract is `SnapshotTooOld` (batch C review, finding 3).
@@ -1852,16 +1791,13 @@ impl crate::Txn<'_> {
         for (_, id, own) in read {
             self.check_cancel()?;
             let resolved = match own {
-                Some(row) => self.resolve_row(row)?,
+                Some(row) => self.resolve_row_budgeted(row, &mut budget)?,
                 None => match fetched.get(&id) {
-                    Some(row) => self.resolve_row(row.clone())?,
+                    Some(row) => self.resolve_row_budgeted(row.clone(), &mut budget)?,
                     None => self.missing_index_row(id)?,
                 },
             };
-            budget.grow(
-                rizzdb_core::query_memory::row_entry_bytes(&resolved)
-                    .saturating_add(std::mem::size_of::<(RowId, Row)>()),
-            )?;
+            budget.grow(std::mem::size_of::<(RowId, Row)>())?;
             out.push((id, resolved));
         }
         Ok(out)
@@ -1907,11 +1843,7 @@ impl crate::Txn<'_> {
                 let _ = self.missing_index_row(*id)?;
                 continue;
             };
-            let resolved = crate::blobs::resolve_row_slots(
-                row,
-                ix.columns(),
-                self.engine.blob_reader.as_ref(),
-            )?;
+            let resolved = self.resolve_row_slots(row, ix.columns())?;
             if ix.entry(table_def, resolved.as_ref(), *id) != *key {
                 self.pin.check_live()?;
                 panic!(
@@ -1931,13 +1863,7 @@ fn decode_ordered_tie_prefix(
     key: &Key,
     tie: &std::ops::Range<usize>,
 ) -> rizzdb_core::Result<Vec<Value>> {
-    let Some((tuple, _)) = ix.decode(key) else {
-        return Err(rizzdb_core::Error::StorageCorrupted {
-            file: format!("index {index}"),
-            offset: 0,
-            reason: "an undecodable ordered-index entry".to_owned(),
-        });
-    };
+    let (tuple, _) = ix.decode_checked(index, key)?;
     tuple
         .get(tie.clone())
         .map(<[Value]>::to_vec)

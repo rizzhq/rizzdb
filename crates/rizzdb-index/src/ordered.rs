@@ -70,6 +70,21 @@ impl OrderedIx {
         key.decode_index(&self.cols)
     }
 
+    /// Decodes entry `key` for `index`, failing closed with [`rizzdb_core::Error::StorageCorrupted`]
+    /// if `key` is not a valid encoded entry of this index.
+    pub fn decode_checked(
+        &self,
+        index: IndexId,
+        key: &Key,
+    ) -> rizzdb_core::Result<(Vec<Value>, RowId)> {
+        self.decode(key)
+            .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
+                file: format!("index {index}"),
+                offset: 0,
+                reason: "an undecodable ordered-index entry".to_owned(),
+            })
+    }
+
     /// The table's columns the index is over, in the tuple's order.
     pub fn columns(&self) -> &[ColumnId] {
         &self.columns
@@ -679,4 +694,64 @@ pub enum IndexKeep {
         /// The index columns the ties compare.
         tie: std::ops::Range<usize>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::{
+        ColumnDef, DataType, Evolution, IndexKind, TableConstraints, TableId, TableStorage,
+    };
+
+    #[test]
+    fn decode_checked_fails_closed_on_corrupt_key() {
+        let def = TableDef {
+            id: TableId::new(1),
+            name: "t".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: TableStorage::default(),
+            evolution: Evolution::default(),
+            constraints: TableConstraints::default(),
+        };
+        let idx_id = IndexId::new(7);
+        let idx_def = IndexDef {
+            id: idx_id,
+            table: def.id,
+            name: "t_k_uniq".to_owned(),
+            kind: IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                unique: true,
+                desc: vec![false],
+            },
+        };
+        let ix = OrderedIx::new(&idx_def, &def);
+
+        // Valid entry round-trips cleanly.
+        let valid = ix.entry_of(&[Value::text("alpha")], RowId::new(42));
+        let (tuple, rid) = ix
+            .decode_checked(idx_id, &valid)
+            .expect("valid key decodes");
+        assert_eq!(tuple, vec![Value::text("alpha")]);
+        assert_eq!(rid, RowId::new(42));
+
+        // Corrupt / truncated key fails closed with StorageCorrupted (never silently None).
+        let corrupt = Key::from_bytes(&[0xff, 0xfe]);
+        assert!(matches!(
+            ix.decode_checked(idx_id, &corrupt),
+            Err(rizzdb_core::Error::StorageCorrupted { .. })
+        ));
+    }
 }

@@ -1510,3 +1510,395 @@ fn scrub_step_aborts_cooperatively_on_engine_close() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // deterministic multi-thread online verify vs Engine::close()
+fn verify_online_cross_structure_aborts_cooperatively_on_engine_close() {
+    use rizzdb_core::Error;
+    use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct PauseBlobVfs {
+        inner: SimVfs,
+        armed: AtomicBool,
+        blob_opens: AtomicUsize,
+        paused: AtomicBool,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Vfs for PauseBlobVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsReadFile>> {
+            if name.ends_with(".blb") && self.armed.load(Ordering::Acquire) {
+                // First `.blb` open during online verify is file-level (`verify_blob_file_on_vfs`);
+                // subsequent `.blb` open is cross-structure row resolution (`ro.resolve_row`).
+                let n = self.blob_opens.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 && !self.paused.swap(true, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+            self.inner.open_read(name)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    for (label, column_primary) in [("row", false), ("column", true)] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let vfs = Arc::new(PauseBlobVfs {
+            inner: SimVfs::new(0x50B0_8001 + u64::from(column_primary)),
+            armed: AtomicBool::new(false),
+            blob_opens: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let mut cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            inline_value_threshold: 64,
+            maintenance: Maintenance::Manual,
+            lsm: LsmConfig {
+                run_target_bytes: 4096,
+                l0_trigger: 2,
+                ..LsmConfig::standard()
+            }
+            .with_memtable_bytes(2048),
+            ..EngineConfig::default()
+        };
+        if column_primary {
+            cfg.column_primary_tables = vec!["docs".to_owned()];
+        }
+        let engine = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        let (ord_id, _) = engine
+            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (bmp_id, _) = engine
+            .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+            .unwrap();
+        let (json_id, _) = engine
+            .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+            .unwrap();
+        let (fts_id, _) = engine
+            .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
+            .unwrap();
+
+        for i in 0..96i64 {
+            let mut tx = engine.begin();
+            let body = format!(
+                "cross-structure close test doc {i} {}",
+                "blobdata ".repeat(20)
+            );
+            let meta = Json::parse(&format!(r#"{{"tier":"t{}","n":{i}}}"#, i % 4)).unwrap();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("c{}", i % 4)),
+                    Value::text(&body),
+                    Value::Json(meta),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..64 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        engine.checkpoint_flushing().unwrap();
+        let ts = engine.visible_ts();
+        let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
+        let _ = engine.wait_for_index(bmp_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(json_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(fts_id, ts, Duration::from_secs(2));
+
+        // Arm the hook right before starting online `verify()`.
+        vfs.armed.store(true, Ordering::Release);
+        let verify_engine = Arc::clone(&engine);
+        let verify_handle =
+            std::thread::spawn(move || verify_engine.verify(VerifyOptions::default()));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("online verify should enter cross-structure .blb resolution");
+
+        let close_engine = Arc::clone(&engine);
+        let close_handle = std::thread::spawn(move || close_engine.close_shared());
+        while !matches!(engine.verify(VerifyOptions::default()), Err(Error::Closed)) {
+            std::thread::yield_now();
+        }
+
+        release_tx.send(()).unwrap();
+        let verify_res = verify_handle.join().unwrap();
+        let close_res = close_handle.join().unwrap();
+        assert!(
+            matches!(verify_res, Err(Error::Closed)),
+            "[{label}] online verify cross-structure check must abort cooperatively with Error::Closed, got {verify_res:?}"
+        );
+        assert!(
+            close_res.is_ok(),
+            "[{label}] expected clean close_shared() after cross-structure abort, got {close_res:?}"
+        );
+    }
+}
+
+#[test]
+fn seg_orch_pre_io_blob_budget_rejects_before_vfs_read() {
+    use rizzdb_core::ctx::{Resources, SharedResources};
+    use rizzdb_core::{Error, KeyRange};
+    use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBlobVfs {
+        inner: SimVfs,
+        blob_opens: AtomicUsize,
+    }
+
+    impl Vfs for CountingBlobVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsReadFile>> {
+            if name.ends_with(".blb") {
+                self.blob_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.open_read(name)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    struct TightResources {
+        limit: usize,
+        used: AtomicUsize,
+    }
+
+    impl Resources for TightResources {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev + bytes > self.limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev + bytes,
+                    budget: self.limit,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+        fn remaining_bytes(&self) -> Option<usize> {
+            Some(self.limit.saturating_sub(self.used.load(Ordering::SeqCst)))
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    for (label, column_primary) in [("row", false), ("column", true)] {
+        let vfs = Arc::new(CountingBlobVfs {
+            inner: SimVfs::new(0x50B0_8101 + u64::from(column_primary)),
+            blob_opens: AtomicUsize::new(0),
+        });
+        let mut cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            inline_value_threshold: 64,
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        if column_primary {
+            cfg.column_primary_tables = vec!["docs".to_owned()];
+        }
+        let engine = Engine::create(vfs.clone(), cfg).unwrap();
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        let (ord_id, _) = engine
+            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (bmp_id, _) = engine
+            .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+            .unwrap();
+        let (json_id, _) = engine
+            .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+            .unwrap();
+        let (fts_id, _) = engine
+            .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
+            .unwrap();
+
+        // Commit a small baseline row and make all indexes ready.
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::text("base"),
+                    Value::text("seed"),
+                    Value::Json(Json::parse(r#"{"k":"v"}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..32 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        let ts = engine.visible_ts();
+        let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
+        let _ = engine.wait_for_index(bmp_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(json_id, ts, Duration::from_secs(2));
+        let _ = engine.wait_for_index(fts_id, ts, Duration::from_secs(2));
+
+        // Open a fresh txn that inserts an uncommitted row with >1 KiB out-of-row `.blb` values
+        // in `cat`, `body`, and `meta`.
+        let mut tx = engine.begin();
+        let big_cat = "c".repeat(2048);
+        let big_body = format!("needle {}", "w".repeat(4096));
+        let big_json = Json::parse(&format!(r#"{{"k":"{}"}}"#, "j".repeat(4096))).unwrap();
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(2),
+                Value::text(&big_cat),
+                Value::text(&big_body),
+                Value::Json(big_json),
+            ]),
+        )
+        .unwrap();
+
+        // Reset VFS `.blb` open counter and enter a tight 1 KiB budget (< 2 KiB BlobRef.len).
+        vfs.blob_opens.store(0, Ordering::SeqCst);
+        let tight = Arc::new(TightResources {
+            limit: 1024,
+            used: AtomicUsize::new(0),
+        });
+        let _stmt = tx.enter_statement(SharedResources::new(tight.clone()));
+
+        assert!(
+            matches!(
+                tx.index_range(ord_id, &KeyRange::all(), None),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] index_range must reject oversized uncommitted BlobRef before VFS read"
+        );
+        assert!(
+            matches!(
+                tx.index_scan(bmp_id, &Value::text("base"), &[ColumnId::new(2)]),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] index_scan must reject oversized uncommitted BlobRef before VFS read"
+        );
+        assert!(
+            matches!(
+                tx.index_lookup(bmp_id, &Value::text("base")),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] index_lookup must reject oversized uncommitted BlobRef before VFS read"
+        );
+        assert!(
+            matches!(
+                tx.json_bitmap_eval(json_id, &[]),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] json_bitmap_eval must reject oversized uncommitted BlobRef before VFS read"
+        );
+        assert!(
+            matches!(
+                tx.fts_search("docs_body_fts", "needle", None, 10),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] fts_search must reject oversized uncommitted BlobRef before VFS read"
+        );
+        assert_eq!(
+            vfs.blob_opens.load(Ordering::SeqCst),
+            0,
+            "[{label}] pre-I/O ReadBudget check must perform 0 .blb VFS opens when bref.len > budget"
+        );
+        assert_eq!(
+            tight.used.load(Ordering::SeqCst),
+            0,
+            "[{label}] tight budget must have zero leaked reservations"
+        );
+
+        drop(_stmt);
+        drop(tx);
+        engine.close().unwrap();
+    }
+}

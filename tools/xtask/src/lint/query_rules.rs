@@ -221,6 +221,45 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
+const UNBUDGETED_BLOB_FNS: [&str; 3] =
+    ["resolve_slot_cow", "resolve_row_slots", "resolve_row_owned"];
+
+/// ADR-0089: query and index read modules in `rizzdb-txn` must resolve out-of-row `.blb` values
+/// through pre-I/O `ReadBudget` helpers (`resolve_*_budgeted` or `Txn::resolve_*`), never raw
+/// `.read_blob(` or unbudgeted `blobs::resolve_slot_cow` / `resolve_row_slots` /
+/// `resolve_row_owned`.
+pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut hits = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if i + 2 < t.len()
+                && t[i].is_punct('.')
+                && t[i + 1].is_ident("read_blob")
+                && t[i + 2].opens('(').is_some()
+            {
+                hits.insert(t[i + 1].line);
+            }
+            if i + 1 < t.len()
+                && t[i]
+                    .ident()
+                    .is_some_and(|id| UNBUDGETED_BLOB_FNS.contains(&id))
+                && t[i + 1].opens('(').is_some()
+            {
+                let is_method_or_def = i > 0 && (t[i - 1].is_punct('.') || t[i - 1].is_ident("fn"));
+                if !is_method_or_def {
+                    hits.insert(t[i].line);
+                }
+            }
+        }
+        Some(())
+    });
+    hits
+}
+
 /// ADR-0080 (explicit query context): no thread-local carries per-statement state; outside
 /// test and `testing` code, a `thread_local!` needs a
 /// `// thread-local: <why it holds no per-statement state>` marker.

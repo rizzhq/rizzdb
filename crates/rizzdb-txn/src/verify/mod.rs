@@ -271,14 +271,64 @@ pub(super) enum VerifiedBlob {
     IoError,
 }
 
+/// Single-authority cooperative cancellation and engine-close check threaded through every
+/// verification phase (`ADR-0101`, `ADR-0110`).
+#[derive(Clone, Copy)]
+pub(super) struct VerifyCtx<'a> {
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    close: Option<&'a crate::close::CloseState>,
+}
+
+impl<'a> VerifyCtx<'a> {
+    pub(super) fn online(
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        close: &'a crate::close::CloseState,
+    ) -> Self {
+        Self {
+            cancel,
+            close: Some(close),
+        }
+    }
+
+    pub(super) const fn offline() -> Self {
+        Self {
+            cancel: None,
+            close: None,
+        }
+    }
+
+    pub(super) fn check(self) -> Result<()> {
+        if let Some(close) = self.close {
+            close.check()?;
+        }
+        if self
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(Error::QueryCancelled {
+                reason: "verify cancelled".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 struct VerifyResources {
     memory: std::sync::Arc<rizzdb_core::MemoryManager>,
     guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
 }
 
 impl rizzdb_core::ctx::Resources for VerifyResources {
     fn check_cancel(&self) -> Result<()> {
+        if self
+            .closed
+            .as_ref()
+            .is_some_and(|c| c.load(rizzdb_sync::sync::Ordering::Acquire))
+        {
+            return Err(Error::Closed);
+        }
         if self
             .cancel
             .as_ref()
@@ -331,6 +381,7 @@ pub(super) fn enter_verify_statement(
     txn: &crate::Txn<'_>,
     memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
 ) -> crate::StatementGuard {
     let mem = std::sync::Arc::clone(memory);
     let guard = rizzdb_core::MemoryGuard::empty(
@@ -343,6 +394,7 @@ pub(super) fn enter_verify_statement(
             // lock: leaf mutex protecting only this verification's local MemoryGuard
             guard: std::sync::Mutex::new(guard),
             cancel,
+            closed,
         },
     )))
 }
@@ -394,19 +446,12 @@ impl EngineInner {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
-        let check_cancel = || -> Result<()> {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                return Err(Error::QueryCancelled {
-                    reason: "verify cancelled".to_owned(),
-                });
-            }
-            self.close.check()
-        };
+        let ctx = VerifyCtx::online(cancel, &self.close);
         let _gate = self.close.enter()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
         }
-        check_cancel()?;
+        ctx.check()?;
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let (hold, transient_ids) = {
@@ -422,9 +467,14 @@ impl EngineInner {
         let ro = options
             .check_cross_structures
             .then(|| self.begin_read_only());
-        let _ro_stmt_guard = ro
-            .as_ref()
-            .map(|txn| enter_verify_statement(txn, &self.lsm_env.memory, cancel_arc));
+        let _ro_stmt_guard = ro.as_ref().map(|txn| {
+            enter_verify_statement(
+                txn,
+                &self.lsm_env.memory,
+                cancel_arc,
+                Some(self.close.closed_flag()),
+            )
+        });
         let mut report = VerifyReport {
             manifest_n: held.n,
             ..VerifyReport::default()
@@ -432,7 +482,7 @@ impl EngineInner {
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
         verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report)?;
-        check_cancel()?;
+        ctx.check()?;
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
         let cat_snap = self.catalog_snapshot();
@@ -450,7 +500,7 @@ impl EngineInner {
 
         // 2b. Table files (.tbl full-state or LSM .run files).
         for (&tid, comp) in &held.tables {
-            check_cancel()?;
+            ctx.check()?;
             match comp {
                 TableComponent::FullState(fs) => {
                     if let Some(fref) = fs.file {
@@ -468,7 +518,7 @@ impl EngineInner {
                         .map(crate::lsm::block_format)
                         .unwrap_or(BlockFormat::Entries);
                     for run in lsm.rows.levels.iter().flatten() {
-                        check_cancel()?;
+                        ctx.check()?;
                         known_ids.insert(run.file.id);
                         verify_run_file_on_vfs(
                             self.vfs.as_ref(),
@@ -481,7 +531,7 @@ impl EngineInner {
                     }
                     for ix_entry in &lsm.indexes {
                         for run in ix_entry.tree.levels.iter().flatten() {
-                            check_cancel()?;
+                            ctx.check()?;
                             known_ids.insert(run.file.id);
                             verify_run_file_on_vfs(
                                 self.vfs.as_ref(),
@@ -499,21 +549,22 @@ impl EngineInner {
 
         // 2c. Legacy persisted derived (.idx).
         for (_, d) in held.persisted_derived() {
-            check_cancel()?;
+            ctx.check()?;
             known_ids.insert(d.file.id);
             verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report)?;
         }
 
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
+        let check_ctx = || ctx.check();
         for (&idx_id, entry) in &held.index_segments {
-            check_cancel()?;
+            ctx.check()?;
             let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
             let tdef = idx_def
                 .as_ref()
                 .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                 .cloned();
             for seg in entry.segments() {
-                check_cancel()?;
+                ctx.check()?;
                 known_ids.insert(seg.file.id);
                 verify_index_segment_on_vfs(
                     self.vfs.as_ref(),
@@ -523,7 +574,7 @@ impl EngineInner {
                     tdef.as_ref(),
                     &self.lsm_env.memory,
                     Some(self.lsm_env.files.pool()),
-                    &check_cancel,
+                    &check_ctx,
                     &mut report,
                 )?;
             }
@@ -536,7 +587,7 @@ impl EngineInner {
             all_blobs.entry(e.file.id).or_insert(e.file);
         }
         for (fid, fref) in all_blobs {
-            check_cancel()?;
+            ctx.check()?;
             known_ids.insert(fid);
             verify_blob_file_on_vfs(
                 self.vfs.as_ref(),
@@ -547,7 +598,7 @@ impl EngineInner {
             )?;
         }
 
-        check_cancel()?;
+        ctx.check()?;
         // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
         //    active tail segment during online verification (`ADR-0101`). Replay checks start at
         //    `hold.min_replay_from()` (commits at or below it are already durable in the manifest
@@ -559,10 +610,11 @@ impl EngineInner {
             hold.wal_min_replay_from(),
             false,
             false,
+            ctx,
             &mut report,
         )?;
 
-        check_cancel()?;
+        ctx.check()?;
         // 4. Orphan file check on disk.
         if options.check_orphans {
             self.verify_no_orphans(&known_ids, &transient_ids, &mut report);
@@ -571,14 +623,14 @@ impl EngineInner {
         drop(hold);
         drop(_blob_gc_hold);
 
-        check_cancel()?;
+        ctx.check()?;
         // 5. Cross-structure invariants in bounded memory on the unified snapshot.
         if let Some(ro) = ro {
             self.verify_cross_structures_with_vfs(
                 &ro,
                 self.vfs.as_ref(),
                 &verified_blobs,
-                cancel,
+                ctx,
                 &mut report,
             )?;
         }

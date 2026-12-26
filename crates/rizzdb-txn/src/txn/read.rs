@@ -906,7 +906,6 @@ impl<'e> Txn<'e> {
         if found.is_some() || !self.has_any_writes() {
             return Ok(found);
         }
-        let reader = self.engine.blob_reader.as_ref();
         let mut iter = self.state.overlay.table_iter(t)?;
         let mut seen = 0usize;
         while let Some((rid, op)) = iter.next_entry()? {
@@ -918,7 +917,7 @@ impl<'e> Txn<'e> {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
                 WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
-            let resolved = crate::blobs::resolve_row_slots(row, cols, reader)?;
+            let resolved = self.resolve_row_slots(row, cols)?;
             let (cand_prefix, cand_null) = ix.prefix(def, resolved.as_ref());
             if !cand_null && cand_prefix == *prefix {
                 return Ok(Some(rid));
@@ -1621,11 +1620,7 @@ impl<'e> Txn<'e> {
                     for entry in entries {
                         let keep = match &entry.2 {
                             Some(row) => {
-                                let resolved = crate::blobs::resolve_row_slots(
-                                    row,
-                                    predicate_columns,
-                                    self.engine.blob_reader.as_ref(),
-                                )?;
+                                let resolved = self.resolve_row_slots(row, predicate_columns)?;
                                 predicate(&resolved)
                             }
                             None => pass.contains(&entry.1),

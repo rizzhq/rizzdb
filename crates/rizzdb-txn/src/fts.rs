@@ -1389,11 +1389,7 @@ impl crate::Txn<'_> {
                 self.check_cancel()?;
             }
             if let Some(row) = opt_row {
-                let resolved = crate::blobs::resolve_row_slots(
-                    row,
-                    columns,
-                    self.engine.blob_reader.as_ref(),
-                )?;
+                let resolved = self.resolve_row_slots(row, columns)?;
                 extract_title_body_into(&resolved, table_def, columns, &mut title, &mut body);
                 let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
                 overlay.insert_overlay_doc(doc_id, &doc);
@@ -1613,18 +1609,12 @@ impl crate::Txn<'_> {
                 }
                 if let Some(opt_row) = own_map.get(&id.sequence) {
                     if let Some(row) = opt_row {
-                        let resolved = self.resolve_row(row.clone())?;
-                        fetch_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                        let resolved = self.resolve_row_budgeted(row.clone(), &mut fetch_budget)?;
                         hits.rows.push((score, resolved));
                         hits.ids.push(id);
                     }
                 } else if let Some(row) = by_id.remove(&id) {
-                    let before = rizzdb_core::query_memory::row_entry_bytes(&row);
-                    let resolved = self.resolve_row(row)?;
-                    let after = rizzdb_core::query_memory::row_entry_bytes(&resolved);
-                    if after > before {
-                        fetch_budget.grow(after - before)?;
-                    }
+                    let resolved = self.resolve_row_blobs_budgeted(row, &mut fetch_budget)?;
                     hits.rows.push((score, resolved));
                     hits.ids.push(id);
                 }

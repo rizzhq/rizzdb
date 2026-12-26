@@ -521,13 +521,45 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Resolves all out-of-row blobs in `row` before returning it across a public `Txn` boundary.
+    /// Resolves all out-of-row blobs in `row` before returning it across a public `Txn` boundary,
+    /// reserving `sum(bref.len)` against the active statement's `ReadBudget` prior to VFS I/O.
     #[inline]
     pub(crate) fn resolve_row(&self, row: Row) -> Result<Row> {
-        crate::blobs::resolve_row_owned(row, self.engine.blob_reader.as_ref())
+        if !row.has_blobs() {
+            return Ok(row);
+        }
+        let mut transient = rizzdb_core::ReadBudget::new(self.statement());
+        crate::blobs::resolve_row_blobs_budgeted(
+            row,
+            self.engine.blob_reader.as_ref(),
+            &mut transient,
+        )
     }
 
-    /// Resolves slot `c` of `row` under `def` using the engine's shared blob reader.
+    /// Resolves all out-of-row blobs in `row`, reserving `row_entry_bytes(&row) + sum(bref.len)`
+    /// against `budget` prior to VFS I/O.
+    #[inline]
+    pub(crate) fn resolve_row_budgeted(
+        &self,
+        row: Row,
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<Row> {
+        crate::blobs::resolve_row_owned_budgeted(row, self.engine.blob_reader.as_ref(), budget)
+    }
+
+    /// Resolves all out-of-row blobs in `row`, reserving `sum(bref.len)` against `budget` prior
+    /// to VFS I/O (for rows whose inline `row_entry_bytes` is already charged in `budget`).
+    #[inline]
+    pub(crate) fn resolve_row_blobs_budgeted(
+        &self,
+        row: Row,
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<Row> {
+        crate::blobs::resolve_row_blobs_budgeted(row, self.engine.blob_reader.as_ref(), budget)
+    }
+
+    /// Resolves slot `c` of `row` under `def` using the engine's shared blob reader, reserving
+    /// `bref.len` against a transient statement `ReadBudget` prior to VFS I/O.
     #[inline]
     pub(crate) fn resolve_slot<'a>(
         &self,
@@ -535,7 +567,54 @@ impl<'e> Txn<'e> {
         def: &'a rizzdb_core::TableDef,
         c: ColumnId,
     ) -> Result<std::borrow::Cow<'a, Value>> {
-        crate::blobs::resolve_slot_cow(row, def, c, self.engine.blob_reader.as_ref())
+        if !row.has_blobs() {
+            return Ok(std::borrow::Cow::Borrowed(row.slot(def, c)));
+        }
+        let mut transient = rizzdb_core::ReadBudget::new(self.statement());
+        crate::blobs::resolve_slot_cow_budgeted(
+            row,
+            def,
+            c,
+            self.engine.blob_reader.as_ref(),
+            &mut transient,
+        )
+    }
+
+    /// Resolves slot `c` of `row` under `def`, charging `budget` prior to VFS I/O.
+    #[inline]
+    pub(crate) fn resolve_slot_budgeted<'a>(
+        &self,
+        row: &'a Row,
+        def: &'a rizzdb_core::TableDef,
+        c: ColumnId,
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<std::borrow::Cow<'a, Value>> {
+        crate::blobs::resolve_slot_cow_budgeted(
+            row,
+            def,
+            c,
+            self.engine.blob_reader.as_ref(),
+            budget,
+        )
+    }
+
+    /// Resolves only `slots` of `row` using a transient statement `ReadBudget` prior to VFS I/O.
+    #[inline]
+    pub(crate) fn resolve_row_slots<'a>(
+        &self,
+        row: &'a Row,
+        slots: &[ColumnId],
+    ) -> Result<std::borrow::Cow<'a, Row>> {
+        if !row.has_blobs() {
+            return Ok(std::borrow::Cow::Borrowed(row));
+        }
+        let mut transient = rizzdb_core::ReadBudget::new(self.statement());
+        crate::blobs::resolve_row_slots_budgeted(
+            row,
+            slots,
+            self.engine.blob_reader.as_ref(),
+            &mut transient,
+        )
     }
 
     /// Sets the `lock_timeout` used by subsequent row-lock waits in this transaction (`ADR-0082`).

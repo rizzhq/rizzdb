@@ -813,7 +813,7 @@ impl crate::Txn<'_> {
     ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        let blob_reader = self.engine.blob_reader.as_ref();
+        let table_def = self.table_def_unguarded(table)?;
         let mut iter = self.state.overlay.table_iter(table)?;
         let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {
@@ -824,23 +824,14 @@ impl crate::Txn<'_> {
             bm.insert(id.sequence);
             let val = match op.as_ref() {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    let v = if let Some((kind, bref)) = row.blob_at(column.index()) {
-                        blob_reader.read_blob(kind, bref)?
-                    } else {
-                        row.values()
-                            .get(column.index())
-                            .cloned()
-                            .unwrap_or(Value::Null)
-                    };
+                    let v = self
+                        .resolve_slot_budgeted(row, &table_def, column, budget)?
+                        .into_owned();
                     Some(v)
                 }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
-            let entry_bytes = 32usize.saturating_add(
-                val.as_ref()
-                    .map_or(0, rizzdb_core::query_memory::value_bytes),
-            );
-            budget.grow(entry_bytes)?;
+            budget.grow(32)?;
             map.insert(id.sequence, val);
         }
         Ok((bm, map))
