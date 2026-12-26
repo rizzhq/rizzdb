@@ -362,6 +362,29 @@ fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
     })
 }
 
+fn replace_sub_expr(e: &mut TypedExpr, sub: &Sub, val: Value, set: Vec<Value>) {
+    let replacement = match sub.kind {
+        Kind::Scalar(ty) => TypedExpr::Literal(val, ty),
+        Kind::Exists(_) => TypedExpr::Literal(val, ExprType::Known(DataType::Bool)),
+        Kind::Array => {
+            let elem = rizzdb_core::ArrayElemType::from_data_type(sub.column)
+                .unwrap_or(rizzdb_core::ArrayElemType::Text);
+            TypedExpr::Literal(val, ExprType::Known(DataType::Array(elem)))
+        }
+        Kind::In(negated) => {
+            let TypedExpr::InSubquery { expr, .. } = e else {
+                unreachable!("Kind::In came from InSubquery");
+            };
+            let lhs = std::mem::replace(
+                expr.as_mut(),
+                TypedExpr::Literal(Value::Null, ExprType::Null),
+            );
+            TypedExpr::in_values(lhs, set, sub.column, negated)
+        }
+    };
+    *e = replacement;
+}
+
 fn substitute(
     select: &BoundSelect,
     subs: &[Sub],
@@ -371,29 +394,9 @@ fn substitute(
     let mut out = select.clone();
     let mut k = 0;
     for_each_uncorrelated(&mut out, &mut |e| {
-        let sub = &subs[k];
         let val = std::mem::replace(&mut values[k], Value::Null);
-        let replacement = match sub.kind {
-            Kind::Scalar(ty) => TypedExpr::Literal(val, ty),
-            Kind::Exists(_) => TypedExpr::Literal(val, ExprType::Known(DataType::Bool)),
-            Kind::Array => {
-                let elem = rizzdb_core::ArrayElemType::from_data_type(sub.column)
-                    .unwrap_or(rizzdb_core::ArrayElemType::Text);
-                TypedExpr::Literal(val, ExprType::Known(DataType::Array(elem)))
-            }
-            Kind::In(negated) => {
-                let TypedExpr::InSubquery { expr, .. } = e else {
-                    unreachable!("Kind::In came from InSubquery");
-                };
-                let lhs = std::mem::replace(
-                    expr.as_mut(),
-                    TypedExpr::Literal(Value::Null, ExprType::Null),
-                );
-                let set = sets.get_mut(k).map(std::mem::take).unwrap_or_default();
-                TypedExpr::in_values(lhs, set, sub.column, negated)
-            }
-        };
-        *e = replacement;
+        let set = sets.get_mut(k).map(std::mem::take).unwrap_or_default();
+        replace_sub_expr(e, &subs[k], val, set);
         k += 1;
         Ok(())
     })?;
@@ -798,11 +801,27 @@ impl Statement {
     }
 }
 
-/// Returns `true` iff `select`'s `FROM` + `JOIN`s (plus pure non-subquery `WHERE` conjuncts when
-/// `keep_filter` is true) produce 0 rows.
+fn keep_pure_conjuncts(expr: TypedExpr) -> Option<TypedExpr> {
+    let mut parts = Vec::new();
+    crate::decorrelate::conjuncts(expr, &mut parts);
+    let pure: Vec<TypedExpr> = parts
+        .into_iter()
+        .filter(|c| !crate::decorrelate::has_subquery(c) && !c.is_volatile())
+        .collect();
+    rizzdb_sql::combine_typed_conjuncts(pure)
+}
+
+/// Returns `true` iff `select`'s `FROM` + `JOIN`s (plus pure and already-evaluated `WHERE`
+/// conjuncts when `keep_filter` is true) produce 0 rows.
+///
+/// Plans the probe directly via [`select::plan`] after ensuring the top-level probe has no
+/// remaining subqueries so probing can never recurse back into [`resolve`].
 fn probe_is_empty(
     select: &BoundSelect,
     keep_filter: bool,
+    subs: &[Sub],
+    values: &[Value],
+    sets: &[Vec<Value>],
     env: Env<'_>,
     storage: &dyn Storage,
 ) -> Result<bool> {
@@ -810,16 +829,29 @@ fn probe_is_empty(
         return Ok(false);
     }
     let mut probe = select.clone();
+    if !values.is_empty() {
+        let mut k = 0;
+        let _ = for_each_uncorrelated_with_scope(&mut probe, &mut |e, _| {
+            if k < values.len() {
+                let set = sets.get(k).cloned().unwrap_or_default();
+                replace_sub_expr(e, &subs[k], values[k].clone(), set);
+            }
+            k += 1;
+            Ok(())
+        });
+    }
+    for j in &mut probe.joins {
+        if let Some(on) = j.on.take() {
+            j.on = keep_pure_conjuncts(on).or_else(|| {
+                (j.kind != rizzdb_sql::JoinKind::Inner).then_some(TypedExpr::Literal(
+                    Value::Bool(true),
+                    ExprType::Known(DataType::Bool),
+                ))
+            });
+        }
+    }
     probe.filter = if keep_filter {
-        probe.filter.take().and_then(|f| {
-            let mut parts = Vec::new();
-            crate::decorrelate::conjuncts(f, &mut parts);
-            let pure: Vec<TypedExpr> = parts
-                .into_iter()
-                .filter(|c| !crate::decorrelate::has_subquery(c) && !c.is_volatile())
-                .collect();
-            rizzdb_sql::combine_typed_conjuncts(pure)
-        })
+        probe.filter.take().and_then(keep_pure_conjuncts)
     } else {
         None
     };
@@ -839,9 +871,17 @@ fn probe_is_empty(
         data_type: DataType::Int64,
     }];
     probe.output_schema = vec![("one".into(), DataType::Int64)];
-    let Some(stmt) = plan(&probe, &probe.output_schema) else {
+    let mut probe_has_top_subquery = false;
+    for_each_expr(&probe, &mut |e| {
+        probe_has_top_subquery |= crate::decorrelate::has_subquery(e);
+    });
+    if probe_has_top_subquery {
+        return Ok(false);
+    }
+    let Some(plan) = select::plan(&probe, &probe.output_schema) else {
         return Ok(false);
     };
+    let stmt = Statement::Plan(Box::new(plan));
     let mut any = false;
     stmt.for_each(env, storage, &mut |b| {
         if !b.is_empty() {
@@ -976,7 +1016,8 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFrom => match empty_from_cache {
                         Some(v) => v,
                         None => {
-                            let v = probe_is_empty(select, false, env, storage)?;
+                            let v =
+                                probe_is_empty(select, false, subs, &values, &sets, env, storage)?;
                             empty_from_cache = Some(v);
                             v
                         }
@@ -984,7 +1025,8 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFiltered => match empty_filtered_cache {
                         Some(v) => v,
                         None => {
-                            let v = probe_is_empty(select, true, env, storage)?;
+                            let v =
+                                probe_is_empty(select, true, subs, &values, &sets, env, storage)?;
                             empty_filtered_cache = Some(v);
                             v
                         }

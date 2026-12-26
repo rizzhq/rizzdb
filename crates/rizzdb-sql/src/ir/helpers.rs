@@ -332,6 +332,79 @@ pub(super) fn check_comparable_pair(lhs: &TypedExpr, rhs: &TypedExpr, op: &str) 
     Ok(())
 }
 
+/// Rejects ordered comparison operators (`<`, `<=`, `>`, `>=`) on `Json` operands at bind time.
+pub(super) fn check_ordered_json_cmp(
+    lhs: &TypedExpr,
+    rhs: &TypedExpr,
+    ordered: bool,
+) -> Result<()> {
+    if ordered
+        && (lhs.data_type() == Some(DataType::Json) || rhs.data_type() == Some(DataType::Json))
+    {
+        return Err(invalid("Json supports only = and <>"));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn finish_neg(mode: BindMode, bound: TypedExpr) -> Result<TypedExpr> {
+    let ty = bound.expr_type();
+    if mode == BindMode::Strict
+        && let ExprType::Known(dt) = ty
+        && !dt.is_numeric()
+    {
+        return Err(invalid(format!(
+            "operator does not exist: - {}",
+            dt.pg_type_name()
+        )));
+    }
+    Ok(TypedExpr::Neg {
+        expr: Box::new(bound),
+        ty,
+    })
+}
+
+#[inline(never)]
+pub(super) fn finish_binop(
+    mode: BindMode,
+    op: SqlArithOp,
+    mut lhs: TypedExpr,
+    mut rhs: TypedExpr,
+    params: &mut [Option<DataType>],
+) -> Result<TypedExpr> {
+    propagate_binary_param_types(&mut lhs, &mut rhs, params);
+    let lty = lhs.expr_type();
+    let rty = rhs.expr_type();
+    if mode == BindMode::Strict {
+        for operand in [lty, rty] {
+            if let ExprType::Known(dt) = operand
+                && !dt.is_numeric()
+            {
+                return Err(invalid(format!(
+                    "operator does not exist: arithmetic {op:?} requires numeric operands, found {}",
+                    dt.pg_type_name()
+                )));
+            }
+        }
+        if let (ExprType::Known(a), ExprType::Known(b)) = (lty, rty)
+            && a.arith_result(b, op.numeric_op()).is_none()
+        {
+            return Err(invalid(format!(
+                "operator does not exist: {} {op:?} {}",
+                a.pg_type_name(),
+                b.pg_type_name()
+            )));
+        }
+    }
+    let ty = TypedExpr::infer_binop_type(op, lty, rty);
+    Ok(TypedExpr::BinOp {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        ty,
+    })
+}
+
 #[inline(never)]
 pub(super) fn finish_bool_binop(
     mode: BindMode,

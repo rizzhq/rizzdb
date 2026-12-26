@@ -21,12 +21,13 @@ pub struct PreparedDescription {
 
 use crate::BindScope;
 
-/// The namespace of table `name`'s live columns, qualified by `qualifier`.
-fn table_scope(reader: &impl CatalogLookup, name: &str, qualifier: String) -> Result<BindScope> {
+/// The namespace of table `name`'s live columns, qualified by its catalog table name (stripping
+/// any schema prefix so `t.col` resolves inside `UPDATE public.t ...`, matching `row_bind`).
+fn table_scope(reader: &impl CatalogLookup, name: &str) -> Result<BindScope> {
     let tid = reader.table_id(name)?;
     let def = reader.table_def(tid)?;
     let mut scope = BindScope::new(crate::ScopeId(0));
-    scope.push_item(Some(qualifier), table_cols(&def))?;
+    scope.push_item(Some(def.name.clone()), table_cols(&def))?;
     Ok(scope)
 }
 
@@ -42,6 +43,33 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
         && slot.is_none()
     {
         *slot = Some(ty);
+    }
+}
+
+fn hint_bool_filter_param(filter: &SqlExpr, param_types: &mut [Option<DataType>]) {
+    if let SqlExpr::Param(idx) = filter {
+        set_param(param_types, *idx, DataType::Bool);
+    }
+}
+
+/// Hints bare `$n` projections of an `INSERT INTO ... SELECT` AST from target column types before
+/// strict binding so `describe` and `bind` infer identical parameter types.
+pub(crate) fn hint_select_ast_params(
+    sel: &SelectStmt,
+    col_types: &[DataType],
+    param_types: &mut [Option<DataType>],
+) {
+    for (item, &target_ty) in sel.items.iter().zip(col_types.iter()) {
+        if let SelectItem::Expr {
+            expr: SqlExpr::Param(idx),
+            ..
+        } = item
+        {
+            set_param(param_types, *idx, target_ty);
+        }
+    }
+    for (_, _, arm) in &sel.unions {
+        hint_select_ast_params(arm, col_types, param_types);
     }
 }
 
@@ -215,27 +243,6 @@ fn describe_typed(
                     }
                 }
                 InsertSource::Select(sel) => {
-                    fn hint_select_ast_params(
-                        sel: &SelectStmt,
-                        col_types: &[DataType],
-                        param_types: &mut [Option<DataType>],
-                    ) {
-                        for (item, &target_ty) in sel.items.iter().zip(col_types.iter()) {
-                            if let SelectItem::Expr {
-                                expr: SqlExpr::Param(idx),
-                                ..
-                            } = item
-                                && *idx > 0
-                                && let Some(slot) = param_types.get_mut(*idx - 1)
-                                && slot.is_none()
-                            {
-                                *slot = Some(target_ty);
-                            }
-                        }
-                        for (_, _, arm) in &sel.unions {
-                            hint_select_ast_params(arm, col_types, param_types);
-                        }
-                    }
                     hint_select_ast_params(sel, &target_types, &mut param_types);
                     let _ = describe_select(reader, sel, &mut param_types)?;
                 }
@@ -249,7 +256,7 @@ fn describe_typed(
                 ..
             }) = on_conflict
             {
-                let mut scope = table_scope(reader, table, table.clone())?;
+                let mut scope = table_scope(reader, table)?;
                 scope.push_join(Some("excluded".to_owned()), table_cols(&def), true)?;
                 for (col_name, expr) in assignments {
                     let cid =
@@ -260,13 +267,7 @@ fn describe_typed(
                     infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
                 }
                 if let Some(f) = filter {
-                    if let SqlExpr::Param(idx) = f
-                        && *idx > 0
-                        && let Some(slot) = param_types.get_mut(*idx - 1)
-                        && slot.is_none()
-                    {
-                        *slot = Some(DataType::Bool);
-                    }
+                    hint_bool_filter_param(f, &mut param_types);
                     bind_expr_type(Some(reader), f, &scope, &mut param_types);
                 }
             }
@@ -287,7 +288,7 @@ fn describe_typed(
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
-            let scope = table_scope(reader, table, table.clone())?;
+            let scope = table_scope(reader, table)?;
             for (col_name, expr) in assignments {
                 let cid = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
                     name: col_name.clone(),
@@ -296,6 +297,7 @@ fn describe_typed(
                 infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
             }
             if let Some(f) = filter {
+                hint_bool_filter_param(f, &mut param_types);
                 bind_expr_type(Some(reader), f, &scope, &mut param_types);
             }
             let out_cols = returning
@@ -314,8 +316,9 @@ fn describe_typed(
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
-            let scope = table_scope(reader, table, table.clone())?;
+            let scope = table_scope(reader, table)?;
             if let Some(f) = filter {
+                hint_bool_filter_param(f, &mut param_types);
                 bind_expr_type(Some(reader), f, &scope, &mut param_types);
             }
             let out_cols = returning

@@ -1416,3 +1416,144 @@ fn cross_type_array_comparison_hashing_and_join_semantics() {
         4
     );
 }
+
+#[test]
+fn sql_binder_r7_cte_depth_arith_json_natural_join_and_describe_parity_oracle() {
+    use rizzdb_core::DataType;
+    use rizzdb_query::prepare_sql;
+
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5017)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_upd (id INT PRIMARY KEY, v INT, d DATE, j JSON)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t_upd VALUES (1, 10, DATE '2026-01-01', '{\"a\":1}'::json), (2, 20, DATE '2026-01-02', '{\"a\":2}'::json)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_empty (id INT PRIMARY KEY, v INT, s TEXT, j JSON)",
+    )
+    .unwrap();
+
+    // 1. Correlated CTE inside DML subquery (`row_bind` CTE depth + 1): must not OOB-panic.
+    execute_sql(
+        &engine,
+        "UPDATE t_upd SET v = (WITH c AS (SELECT t_upd.v + 5 AS x) SELECT x FROM c)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, v FROM t_upd ORDER BY id"),
+        vec![
+            vec![Value::Int32(1), Value::Int32(15)],
+            vec![Value::Int32(2), Value::Int32(25)],
+        ]
+    );
+
+    // 2. Strict bind-time rejection of non-numeric unary `-` and binary arithmetic (even on empty).
+    for bad in [
+        "SELECT -true",
+        "SELECT -'abc'",
+        "SELECT 1 + 'a'",
+        "SELECT 'a' + 1",
+        "SELECT NULL + 'a'",
+        "SELECT id FROM t_empty WHERE 1 + 'a'",
+        "SELECT id FROM t_empty WHERE -true",
+        "SELECT id FROM t_empty WHERE v + s > 0",
+        // Ordered comparisons on Json must fail at bind time even on empty tables.
+        "SELECT id FROM t_empty WHERE j < j",
+        "SELECT id FROM t_empty WHERE j <= j",
+        "SELECT id FROM t_empty WHERE j > j",
+        "SELECT id FROM t_empty WHERE j >= j",
+        "SELECT id FROM t_empty WHERE j BETWEEN j AND j",
+        // NULLIF and ANY/ALL list/array comparability checks at bind time.
+        "SELECT NULLIF(1, 'a') FROM t_empty",
+        "SELECT id FROM t_empty WHERE 1 = ANY(ARRAY['a'])",
+        "SELECT id FROM t_empty WHERE (v + 0) = ANY(ARRAY['a', 'b'])",
+    ] {
+        assert_err(&engine, bad);
+    }
+
+    // 3. NATURAL [FULL] JOIN uses single-authority BinaryTypeCoercer::comparison_type:
+    // rejects INT[] vs TEXT[] while allowing INT[] vs BIGINT[].
+    execute_sql(&engine, "CREATE TABLE nj_i32 (id INT PRIMARY KEY, a INT[])").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nj_i64 (id INT PRIMARY KEY, a BIGINT[])",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nj_txt (id INT PRIMARY KEY, a TEXT[])",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO nj_i32 VALUES (1, ARRAY[1, 2])").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO nj_i64 VALUES (1, ARRAY[1::bigint, 2::bigint])",
+    )
+    .unwrap();
+    assert_err(&engine, "SELECT * FROM nj_i32 NATURAL JOIN nj_txt");
+    assert_err(&engine, "SELECT * FROM nj_i32 NATURAL FULL JOIN nj_txt");
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM nj_i32 NATURAL JOIN nj_i64"),
+        vec![vec![Value::Int32(1)]]
+    );
+
+    // 4. `describe` vs `bind` parity on UPDATE/DELETE `WHERE $1`, schema-qualified `public.t`,
+    // and `INSERT ... SELECT $1, $2`.
+    let ro = engine.begin_read_only();
+    let d_upd_where = prepare_sql("UPDATE t_upd SET v = 1 WHERE $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_upd_where.param_types, vec![Some(DataType::Bool)]);
+
+    let d_del_where = prepare_sql("DELETE FROM t_upd WHERE $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_del_where.param_types, vec![Some(DataType::Bool)]);
+
+    let d_pub_upd = prepare_sql("UPDATE public.t_upd SET v = $1 WHERE t_upd.id = $2")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(
+        d_pub_upd.param_types,
+        vec![Some(DataType::Int32), Some(DataType::Int32)]
+    );
+
+    let d_ins_sel = prepare_sql("INSERT INTO t_upd (id, v, d) SELECT $1, $2, $3")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(
+        d_ins_sel.param_types,
+        vec![
+            Some(DataType::Int32),
+            Some(DataType::Int32),
+            Some(DataType::Date),
+        ]
+    );
+    drop(ro);
+
+    // Execute the prepared `INSERT ... SELECT` with params matching `describe` (including Date).
+    let prep = prepare_sql("INSERT INTO t_upd (id, v, d) SELECT $1, $2, $3").unwrap();
+    prep.execute(
+        &engine,
+        &[
+            Value::Int32(3),
+            Value::Int32(30),
+            eval_scalar(&engine, "DATE '2026-03-04'"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, v FROM t_upd WHERE id = 3"),
+        vec![vec![Value::Int32(3), Value::Int32(30)]]
+    );
+}

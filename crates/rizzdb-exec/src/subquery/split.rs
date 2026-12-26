@@ -136,6 +136,27 @@ pub(crate) fn needs_apply_eval(e: &TypedExpr) -> bool {
     has_correlated(e) || expr_has_lazy_uncorrelated(e, false)
 }
 
+/// Splits an `AND` predicate into `(leading_inner, outer_apply_chain)`:
+/// - If `expr` contains any lazy/guarded uncorrelated subquery (`expr_has_lazy_uncorrelated`),
+///   keeps the whole expression together as `outer_apply_chain` so every guard stays paired with
+///   its guarded uncorrelated subquery.
+/// - Otherwise keeps only leading non-apply conjuncts in `leading_inner` and combines the first
+///   apply conjunct plus every subsequent conjunct into one `AND` chain so left-to-right
+///   short-circuiting holds across correlated and fallible clauses.
+fn split_apply_conjuncts(expr: TypedExpr) -> (Vec<TypedExpr>, Option<TypedExpr>) {
+    if expr_has_lazy_uncorrelated(&expr, false) {
+        return (Vec::new(), Some(expr));
+    }
+    let mut parts = Vec::new();
+    crate::decorrelate::conjuncts(expr, &mut parts);
+    let first = parts
+        .iter()
+        .position(needs_apply_eval)
+        .unwrap_or(parts.len());
+    let tail = parts.split_off(first);
+    (parts, rizzdb_sql::combine_typed_conjuncts(tail))
+}
+
 /// Isolates the join prefix up to (or just before) a `LEFT JOIN` whose `ON` clause requires
 /// `Apply`/`CorrelatedLeftJoin` evaluation into a derived `\0ljoin` table.
 fn split_left_join_prefix(
@@ -245,42 +266,22 @@ pub(crate) fn split_correlated(
     for j in &mut s0.joins {
         if j.kind == JoinKind::Inner
             && j.on.as_ref().is_some_and(needs_apply_eval)
-            && let Some(mut on_expr) = j.on.take()
+            && let Some(on_expr) = j.on.take()
         {
-            if expr_has_lazy_uncorrelated(&on_expr, false) {
-                pull(&mut on_expr, &mut ok);
-                outer.push(on_expr);
-            } else {
-                let mut parts = Vec::new();
-                crate::decorrelate::conjuncts(on_expr, &mut parts);
-                let mut plain_on = Vec::new();
-                for mut c in parts {
-                    if needs_apply_eval(&c) {
-                        pull(&mut c, &mut ok);
-                        outer.push(c);
-                    } else {
-                        plain_on.push(c);
-                    }
-                }
-                j.on = rizzdb_sql::combine_typed_conjuncts(plain_on);
+            let (plain_on, rem) = split_apply_conjuncts(on_expr);
+            j.on = rizzdb_sql::combine_typed_conjuncts(plain_on);
+            if let Some(mut rem) = rem {
+                pull(&mut rem, &mut ok);
+                outer.push(rem);
             }
         }
     }
-    if let Some(mut f) = s1.filter.take() {
-        if expr_has_lazy_uncorrelated(&f, false) {
-            pull(&mut f, &mut ok);
-            outer.push(f);
-        } else {
-            let mut parts = Vec::new();
-            crate::decorrelate::conjuncts(f, &mut parts);
-            for mut c in parts {
-                if needs_apply_eval(&c) {
-                    pull(&mut c, &mut ok);
-                    outer.push(c);
-                } else {
-                    inner.push(c);
-                }
-            }
+    if let Some(f) = s1.filter.take() {
+        let (leading, rem) = split_apply_conjuncts(f);
+        inner.extend(leading);
+        if let Some(mut rem) = rem {
+            pull(&mut rem, &mut ok);
+            outer.push(rem);
         }
     }
     let pulled_row_filter = !outer.is_empty();
@@ -531,50 +532,44 @@ fn split_aggregate(
         Some(e)
     };
     let has_any = |e: &TypedExpr| has_correlated(e) || expr_has_lazy_uncorrelated(e, false);
-    let rebind_expr =
-        |agg: &mut BoundSelect, carried: &mut Vec<(usize, usize)>, e: &mut TypedExpr| -> bool {
-            let mut ok = true;
-            rebind_group_expr(
-                e,
-                agg,
-                carried,
-                &|agg, carried, sub| rebind_subquery(agg, carried, sub),
-                false,
-                &mut ok,
-            );
-            ok
-        };
-    // `HAVING` conjuncts with a correlated or lazy uncorrelated subquery filter the aggregation's
-    // rows.
+    let rebind_expr = |agg: &mut BoundSelect,
+                       carried: &mut Vec<(usize, usize)>,
+                       e: &mut TypedExpr,
+                       defer_post_agg: bool|
+     -> bool {
+        let mut ok = true;
+        rebind_group_expr(
+            e,
+            agg,
+            carried,
+            &|agg, carried, sub| rebind_subquery(agg, carried, sub),
+            false,
+            defer_post_agg,
+            &mut ok,
+        );
+        ok
+    };
+    // `HAVING` conjuncts from the first correlated/lazy subquery onward filter the aggregation's
+    // rows on `s2` as one `AND` chain so left-to-right short-circuiting is preserved.
     let mut having = Vec::new();
     let mut after = Vec::new();
-    if let Some(mut h) = agg.having.take() {
-        if expr_has_lazy_uncorrelated(&h, false) {
-            if !rebind_expr(&mut agg, &mut carried, &mut h) {
+    if let Some(h) = agg.having.take() {
+        let (leading, rem) = split_apply_conjuncts(h);
+        having.extend(leading);
+        if let Some(mut rem) = rem {
+            if !rebind_expr(&mut agg, &mut carried, &mut rem, true) {
                 return None;
             }
-            after.push(h);
-        } else {
-            let mut parts = Vec::new();
-            crate::decorrelate::conjuncts(h, &mut parts);
-            for mut c in parts {
-                if !has_any(&c) {
-                    having.push(c);
-                    continue;
-                }
-                if !rebind_expr(&mut agg, &mut carried, &mut c) {
-                    return None;
-                }
-                after.push(c);
-            }
+            after.push(rem);
         }
     }
     agg.having = rizzdb_sql::combine_typed_conjuncts(having);
+    let defer_post_having = !after.is_empty();
     let mut projections = Vec::with_capacity(s.projections.len());
     for p in &s.projections {
-        let expr = if has_any(&p.expr) {
+        let expr = if has_any(&p.expr) || defer_post_having {
             let mut e = p.expr.clone();
-            if !rebind_expr(&mut agg, &mut carried, &mut e) {
+            if !rebind_expr(&mut agg, &mut carried, &mut e, defer_post_having) {
                 return None;
             }
             e
@@ -603,9 +598,9 @@ fn split_aggregate(
     for o in &s.order_by {
         let target = match &o.target {
             BoundOrderTarget::OutputSlot(k) => BoundOrderTarget::OutputSlot(*k),
-            BoundOrderTarget::Expr(e) if has_any(e) => {
+            BoundOrderTarget::Expr(e) if has_any(e) || defer_post_having => {
                 let mut e = e.clone();
-                if !rebind_expr(&mut agg, &mut carried, &mut e) {
+                if !rebind_expr(&mut agg, &mut carried, &mut e, defer_post_having) {
                     return None;
                 }
                 BoundOrderTarget::Expr(e)
@@ -656,12 +651,16 @@ fn reads_group_state(e: &TypedExpr) -> bool {
 /// Rewrites `e` to run over the output of `agg`: correlated subqueries are rebound to `agg`'s
 /// carried group columns, lazy uncorrelated subqueries remain in the outer query, and
 /// non-subquery subexpressions reading `depth == 0` columns or aggregates are carried out of `agg`.
+/// When `defer_post_agg` is true, compound expressions (division, volatile calls, uncorrelated
+/// subqueries) stay on the post-`HAVING` outer `SELECT` and only atomic group keys / aggregates
+/// are pushed into `agg.projections`.
 fn rebind_group_expr<F>(
     e: &mut TypedExpr,
     agg: &mut BoundSelect,
     carried: &mut Vec<(usize, usize)>,
     rebind_sub: &F,
     in_guard: bool,
+    defer_post_agg: bool,
     ok: &mut bool,
 ) where
     F: Fn(&mut BoundSelect, &mut Vec<(usize, usize)>, &TypedExpr) -> Option<TypedExpr>,
@@ -671,7 +670,7 @@ fn rebind_group_expr<F>(
     }
     if is_correlated(e) {
         if let TypedExpr::InSubquery { expr, .. } = e {
-            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, ok);
+            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
             if !*ok {
                 return;
             }
@@ -684,7 +683,7 @@ fn rebind_group_expr<F>(
     }
     if subquery_of(e).is_some() {
         if let TypedExpr::InSubquery { expr, .. } = e {
-            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, ok);
+            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
         }
         return;
     }
@@ -720,23 +719,27 @@ fn rebind_group_expr<F>(
             });
             return;
         }
-        let Some(dt) = e.data_type() else {
-            *ok = false;
+        let is_agg_leaf = matches!(e, TypedExpr::Agg { .. })
+            || matches!(e, TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name));
+        if !defer_post_agg || is_agg_leaf || agg.group_by.contains(e) {
+            let Some(dt) = e.data_type() else {
+                *ok = false;
+                return;
+            };
+            let at = agg.projections.len();
+            agg.projections.push(BoundProjection {
+                name: format!("c{at}"),
+                expr: e.clone(),
+                data_type: dt,
+            });
+            *e = TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(at),
+                depth: 0,
+                data_type: dt,
+            });
             return;
-        };
-        let at = agg.projections.len();
-        agg.projections.push(BoundProjection {
-            name: format!("c{at}"),
-            expr: e.clone(),
-            data_type: dt,
-        });
-        *e = TypedExpr::Column(ColumnBinding {
-            scope: ScopeId(0),
-            slot: SlotId(at),
-            depth: 0,
-            data_type: dt,
-        });
-        return;
+        }
     }
     if matches!(e, TypedExpr::Agg { .. } | TypedExpr::Window { .. })
         || matches!(e, TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name))
@@ -745,7 +748,7 @@ fn rebind_group_expr<F>(
         return;
     }
     for_each_short_circuit_child_mut(e, in_guard, &mut |c, g| {
-        rebind_group_expr(c, agg, carried, rebind_sub, g, ok);
+        rebind_group_expr(c, agg, carried, rebind_sub, g, defer_post_agg, ok);
     });
 }
 
@@ -907,7 +910,7 @@ impl PullMode {
         }
         if (self.pull_all && subquery_of(e).is_some()) || is_apply_subquery(e, in_guard) {
             if let TypedExpr::InSubquery { expr, .. } = e {
-                self.pull(expr, pulled, guard, ok);
+                self.with_pull_all().pull(expr, pulled, guard, ok);
                 if !*ok {
                     return;
                 }

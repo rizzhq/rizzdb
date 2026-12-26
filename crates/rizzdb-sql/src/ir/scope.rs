@@ -344,8 +344,8 @@ impl BindScope {
                         "NATURAL JOIN column {name:?} is ambiguous on right side"
                     )));
                 }
-                if !DataType::comparable(l.binding.data_type, *dt)
-                    && !DataType::is_mixed_comparable(l.binding.data_type, *dt)
+                if rizzdb_core::BinaryTypeCoercer::comparison_type(l.binding.data_type, *dt)
+                    .is_none()
                 {
                     return Err(invalid(format!(
                         "NATURAL JOIN column {name:?} has incompatible types {:?} and {dt:?}",
