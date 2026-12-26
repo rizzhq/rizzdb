@@ -3,7 +3,7 @@ id: ADR-0111
 title: "Pre-derived SCRAM-SHA-256-PLUS verifiers, anti-enumeration mock salts, and metered Bind/Parse"
 status: accepted
 created: 2026-12-23
-issues: [IS-ngyx]
+issues: [IS-ngyx, IS-2y3b]
 ---
 
 # ADR-0111 — Pre-derived SCRAM-SHA-256-PLUS verifiers, anti-enumeration mock salts, and metered Bind/Parse
@@ -51,3 +51,18 @@ and GS2 downgrade protection, did not meter `Bind` parameter allocations against
 
 - Login verification is O(1) HMAC/SHA-256 work, TLS clients negotiate `SCRAM-SHA-256-PLUS`
   automatically, and `Bind`/`Parse`/`Describe` obey the shared memory and timeout budgets.
+
+## Amendments
+
+### 2026-12-26, IS-2y3b
+
+- Replaced `Option<AuthConfig>` on `ServerRuntime` with `Option<RuntimeAuth>`
+  (`ScramSha256 { user, verifier } | Cleartext { user, password }`) so SCRAM runtime drops the
+  plaintext password immediately after deriving `ScramVerifier` at startup.
+- Removed `#[cfg(any(feature = "tls", test))]` from the RFC 5929 X.509 DER signature-algorithm
+  parser (`der_read_tlv`, `x509_signature_algorithm_oid`, `tls_server_end_point_hash` in
+  `crates/rizzdb-server/src/scram.rs`) so `pgwire_protocol` fuzzing always exercises X.509 DER
+  parsing alongside `COPY` framing.
+- Switched `handle_copy_to_stdout` (`crates/rizzdb-server/src/copy.rs`) to metered `TrackedBuf`
+  buffers and eliminated the unmetered full-frame heap copy in `wire.rs::write_msg` for payloads
+  `> 512` bytes (`ADR-0100`).

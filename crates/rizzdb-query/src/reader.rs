@@ -1428,6 +1428,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
         self.0.view_def(name)
     }
 
+    fn check_cancel(&self) -> Result<()> {
+        self.0.statement().check_cancel()
+    }
+
     fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
         self.0.resolve_relation(name)
     }

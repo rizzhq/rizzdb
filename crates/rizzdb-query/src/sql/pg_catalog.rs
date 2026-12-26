@@ -28,36 +28,47 @@ const OID_TS_DEFAULT: i64 = 1663;
 const OID_TS_GLOBAL: i64 = 1664;
 const OID_COLLATION_DEFAULT: i64 = 100;
 
+const OID_TAG_TABLE: i64 = 1 << 48;
+const OID_TAG_VIEW: i64 = 2 << 48;
+const OID_TAG_INDEX: i64 = 3 << 48;
+const OID_TAG_PK_CON: i64 = 4 << 48;
+const OID_TAG_UNIQ_CON: i64 = 5 << 48;
+const OID_TAG_CHECK_CON: i64 = 6 << 48;
+const OID_TAG_FK_CON: i64 = 7 << 48;
+const OID_TAG_ATTRDEF: i64 = 8 << 48;
+const OID_TAG_SEQUENCE: i64 = 9 << 48;
+const OID_TAG_NAMESPACE: i64 = 10 << 48;
+
 pub(super) fn table_oid(id: TableId) -> i64 {
-    100_000 + i64::from(id.get())
+    OID_TAG_TABLE | i64::from(id.get())
 }
 
 fn view_oid(idx: usize) -> i64 {
-    200_000 + (idx as i64) + 1
+    OID_TAG_VIEW | ((idx as i64) + 1)
 }
 
 pub(super) fn sec_index_oid(id: IndexId) -> i64 {
-    300_000 + i64::from(id.get())
+    OID_TAG_INDEX | i64::from(id.get())
 }
 
 fn pk_con_oid(id: TableId) -> i64 {
-    400_000 + i64::from(id.get())
+    OID_TAG_PK_CON | i64::from(id.get())
 }
 
 fn uniq_con_oid(id: IndexId) -> i64 {
-    500_000 + i64::from(id.get())
+    OID_TAG_UNIQ_CON | i64::from(id.get())
 }
 
 fn check_con_oid(id: TableId, idx: usize) -> i64 {
-    600_000 + i64::from(id.get()) * 1000 + idx as i64
+    OID_TAG_CHECK_CON | (i64::from(id.get()) << 16) | (idx as i64 & 0xFFFF)
 }
 
 fn fk_con_oid(id: TableId, idx: usize) -> i64 {
-    700_000 + i64::from(id.get()) * 1000 + idx as i64
+    OID_TAG_FK_CON | (i64::from(id.get()) << 16) | (idx as i64 & 0xFFFF)
 }
 
 fn attrdef_oid(id: TableId, attnum: i64) -> i64 {
-    800_000 + i64::from(id.get()) * 1000 + attnum
+    OID_TAG_ATTRDEF | (i64::from(id.get()) << 16) | (attnum & 0xFFFF)
 }
 
 fn fnv1a_32(s: &str) -> u32 {
@@ -75,13 +86,13 @@ pub(super) fn namespace_oid(name: &str) -> i64 {
         "pg_catalog" => OID_NS_PG_CATALOG,
         "public" => OID_NS_PUBLIC,
         "information_schema" => OID_NS_INFO_SCHEMA,
-        other => 20_000 + i64::from(fnv1a_32(other) % 79_999),
+        other => OID_TAG_NAMESPACE | i64::from(fnv1a_32(other)),
     }
 }
 
 /// Deterministic relation OID for a persisted sequence (`relkind = 'S'`).
 pub(super) fn sequence_oid(canonical_key: &str) -> i64 {
-    900_000 + i64::from(fnv1a_32(canonical_key) % 99_999)
+    OID_TAG_SEQUENCE | i64::from(fnv1a_32(canonical_key))
 }
 
 fn fk_action_code(action: ForeignKeyAction) -> &'static str {
@@ -789,15 +800,17 @@ fn int64_vector_val(nums: &[i64]) -> Value {
 
 fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
     let unique = if ix.is_unique() { "UNIQUE " } else { "" };
+    let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
     let cols = ix
         .columns()
         .iter()
-        .map(|cid| def.columns[cid.index()].name.as_str())
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "CREATE {unique}INDEX {} ON public.{} USING btree ({cols})",
-        ix.name, def.name
+        "CREATE {unique}INDEX {} ON {} USING btree ({cols})",
+        rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+        rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
     )
 }
 
@@ -805,7 +818,7 @@ fn format_pk_constraintdef(def: &TableDef) -> String {
     let cols = def
         .primary_key
         .iter()
-        .map(|cid| def.columns[cid.index()].name.as_str())
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
         .collect::<Vec<_>>()
         .join(", ");
     format!("PRIMARY KEY ({cols})")
@@ -815,7 +828,7 @@ fn format_unique_constraintdef(def: &TableDef, ix: &IndexDef) -> String {
     let cols = ix
         .columns()
         .iter()
-        .map(|cid| def.columns[cid.index()].name.as_str())
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
         .collect::<Vec<_>>()
         .join(", ");
     format!("UNIQUE ({cols})")
@@ -829,19 +842,29 @@ fn format_fk_constraintdef(
     let ccols = fk
         .columns
         .iter()
-        .map(|cid| child_def.columns[cid.index()].name.as_str())
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&child_def.columns[cid.index()].name))
         .collect::<Vec<_>>()
         .join(", ");
     let (pname, pcols) = match parent_def {
-        Some(pdef) => (
-            pdef.name.as_str(),
-            fk.parent_columns
-                .iter()
-                .map(|cid| pdef.columns[cid.index()].name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-        None => ("unknown", String::new()),
+        Some(pdef) => {
+            let (pschema, pbare) = rizzdb_core::split_schema_name(&pdef.name);
+            let target = if pschema.eq_ignore_ascii_case("public") {
+                rizzdb_sql::quote_sql_ident_if_needed(pbare)
+            } else {
+                rizzdb_sql::quote_qualified_ident_if_needed(pschema, pbare)
+            };
+            (
+                target,
+                fk.parent_columns
+                    .iter()
+                    .map(|cid| {
+                        rizzdb_sql::quote_sql_ident_if_needed(&pdef.columns[cid.index()].name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        None => ("unknown".to_owned(), String::new()),
     };
     let mut s = format!("FOREIGN KEY ({ccols}) REFERENCES {pname}({pcols})");
     if fk.on_update != ForeignKeyAction::NoAction {
@@ -1239,12 +1262,14 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
         format!("{}_pkey", def.name)
     }
 
-    fn materialize_rows(&self, view: CatalogView) -> Vec<Vec<Value>> {
+    fn materialize_rows(&self, view: CatalogView) -> Result<Vec<Vec<Value>>> {
+        let stmt = self.inner.statement();
+        stmt.check_cancel()?;
         let tables = self.inner.live_tables();
         let views = self.inner.live_views();
         let schemas = self.inner.live_schemas();
         let sequences = self.inner.live_sequences();
-        match view {
+        Ok(match view {
             CatalogView::PgNamespace => {
                 let mut rows = vec![
                     vec![
@@ -1330,6 +1355,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgClass => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     let ns_oid = namespace_oid(sch);
                     let natts = def.live_columns().count() as i64;
@@ -1461,6 +1487,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgAttribute => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let relid = table_oid(def.id);
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let attnum = (pos as i64) + 1;
@@ -1542,6 +1569,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgIndex => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let relid = table_oid(def.id);
                     for ix in self.inner.indexes_of(def.id) {
                         let attnums: Vec<i64> =
@@ -1561,6 +1589,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let relid = table_oid(def.id);
                     let ns_oid = namespace_oid(rizzdb_core::split_schema_name(&def.name).0);
                     if def.has_primary_key() {
@@ -1725,6 +1754,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgAttrdef => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let relid = table_oid(def.id);
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let is_identity = sequences.iter().any(|seq| {
@@ -1771,6 +1801,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgIndexes => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(vec![
@@ -1893,6 +1924,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoColumns => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let is_identity = sequences.iter().any(|seq| {
@@ -1979,6 +2011,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoTableConstraints => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     if def.has_primary_key() {
                         let pk_name = self.pk_constraint_name(def);
@@ -2050,6 +2083,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoKeyColumnUsage => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     let pk_name = self.pk_constraint_name(def);
                     for (pos, &cid) in def.primary_key.iter().enumerate() {
@@ -2106,6 +2140,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, _) = rizzdb_core::split_schema_name(&def.name);
                     for fk in &def.constraints.foreign_keys {
                         let mut target_sorted = fk.parent_columns.clone();
@@ -2159,6 +2194,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoCheckConstraints => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    stmt.check_cancel()?;
                     let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for (k, chk) in def.constraints.checks.iter().enumerate() {
                         let cname = chk
@@ -2249,26 +2285,34 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             | CatalogView::PgPublicationRel
             | CatalogView::PgPublicationNamespace
             | CatalogView::PgOpclass => Vec::new(),
-        }
+        })
     }
 
-    pub(super) fn materialize_batch(&self, view: CatalogView, columns: &[ColumnId]) -> Batch {
+    pub(super) fn materialize_batch(
+        &self,
+        view: CatalogView,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        let stmt = self.inner.statement();
         let schema = view.schema_cols();
-        let rows = self.materialize_rows(view);
+        let rows = self.materialize_rows(view)?;
         let row_ids: Vec<RowId> = (0..rows.len() as u64).map(RowId::new).collect();
         let mut cols: Vec<Column> = columns
             .iter()
             .map(|c| Column::with_capacity(schema[c.index()].1, rows.len()))
             .collect();
-        for row in &rows {
+        for (idx, row) in rows.iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                stmt.check_cancel()?;
+            }
             for (dst, &cid) in cols.iter_mut().zip(columns) {
                 dst.push(&row[cid.index()]);
             }
         }
-        Batch {
+        Ok(Batch {
             row_ids,
             columns: cols,
-        }
+        })
     }
 }
 
@@ -2650,7 +2694,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         if let Some(view) = CatalogView::from_table_id(t) {
             let rows = self
-                .materialize_rows(view)
+                .materialize_rows(view)?
                 .into_iter()
                 .enumerate()
                 .map(|(i, vals)| (RowId::new(i as u64), Row::new(vals)))
@@ -2945,7 +2989,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
         if let Some(view) = CatalogView::from_table_id(t) {
-            let full = self.materialize_batch(view, columns);
+            let full = self.materialize_batch(view, columns)?;
             let set: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
             let keep: Vec<usize> = full
                 .row_ids
@@ -2964,7 +3008,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
         if let Some(view) = CatalogView::from_table_id(t) {
-            let batch = self.materialize_batch(view, columns);
+            let batch = self.materialize_batch(view, columns)?;
             return if batch.is_empty() {
                 Ok(Box::new(std::iter::empty()))
             } else {

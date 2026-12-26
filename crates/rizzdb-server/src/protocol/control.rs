@@ -6,12 +6,13 @@ use std::sync::Arc;
 use rizzdb_core::{DataType, Error, Result, Value};
 use rizzdb_log::{StdVfs, Vfs};
 use rizzdb_query::{
-    BeginOutcome, CommitOutcome, GucAction, ResultSet, SessionGucs, peek_leading_sql_keyword,
+    BeginOutcome, CommitOutcome, DiscardKind, GucAction, GucSqlCommand, ResultSet,
+    check_maintenance_allowed, parse_guc_sql_command, peek_leading_sql_keyword,
     strip_leading_sql_comments, strip_sql_comments,
 };
 use rizzdb_txn::{BackupOptions, VerifyOptions};
 
-use super::session::{ControlCommand, DiscardKind, PortalResult, SessionState};
+use super::session::{ControlCommand, PortalResult, SessionState};
 use super::simple::{check_not_aborted, resolve_result_formats};
 use crate::ServerRuntime;
 
@@ -128,6 +129,23 @@ pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>
             message: format!("control command exceeds maximum length ({max_len} bytes)"),
         });
     }
+    if let Some(guc_cmd) = parse_guc_sql_command(trimmed)? {
+        return Ok(Some(match guc_cmd {
+            GucSqlCommand::Set {
+                param,
+                value,
+                local,
+            } => ControlCommand::Set {
+                param,
+                value,
+                local,
+            },
+            GucSqlCommand::Reset(p) => ControlCommand::Reset(p),
+            GucSqlCommand::Show(w) => ControlCommand::Show(w),
+            GucSqlCommand::ShowAll => ControlCommand::ShowAll,
+            GucSqlCommand::Discard(kind) => ControlCommand::Discard(kind),
+        }));
+    }
     let clean_owned = strip_sql_comments(trimmed)?;
     let clean = clean_owned.trim().trim_end_matches(';').trim();
     let upper = clean.to_ascii_uppercase();
@@ -142,11 +160,7 @@ pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>
         "LISTEN" | "UNLISTEN" | "NOTIFY" => Err(Error::Unsupported {
             message: "LISTEN/UNLISTEN/NOTIFY is not supported in RizzDB".to_owned(),
         }),
-        "SET" => parse_set_command(&words, clean).map(Some),
-        "RESET" => parse_reset_command(&words, clean).map(Some),
-        "SHOW" => parse_show_command(&words, clean).map(Some),
         "DEALLOCATE" => parse_deallocate_command(clean).map(Some),
-        "DISCARD" => parse_discard_command(&words).map(Some),
         "CLOSE" => parse_close_command(&words, clean).map(Some),
         "COPY" => crate::copy::parse_copy_command(clean)
             .map(ControlCommand::Copy)
@@ -353,224 +367,6 @@ fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
         Some(rest.trim_start())
     } else {
         None
-    }
-}
-
-fn is_single_quoted_literal(v: &str, quote: u8) -> bool {
-    let bytes = v.as_bytes();
-    if bytes.len() < 2 || bytes[0] != quote || bytes[bytes.len() - 1] != quote {
-        return false;
-    }
-    let mut i = 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
-            if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                i += 2;
-                continue;
-            }
-            return i == bytes.len() - 1;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn unquote_guc_value(raw: &str) -> Option<String> {
-    let v = raw.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("DEFAULT") {
-        return None;
-    }
-    if is_single_quoted_literal(v, b'\'') {
-        return Some(v[1..v.len() - 1].replace("''", "'"));
-    }
-    if is_single_quoted_literal(v, b'"') {
-        return Some(v[1..v.len() - 1].replace("\"\"", "\""));
-    }
-    // PostgreSQL `SET param = val1, val2, ...`: split on unquoted commas and unquote single-quoted
-    // string elements while preserving double-quoted identifiers (e.g. `"$user", public`).
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = v.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
-                if chars.peek() == Some(&q) {
-                    cur.push(chars.next().expect("peeked"));
-                } else {
-                    quote = None;
-                }
-            }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            cur.push(ch);
-        } else if ch == ',' {
-            parts.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
-        }
-    }
-    parts.push(cur);
-    if parts.len() <= 1 {
-        return Some(v.to_owned());
-    }
-    let normalized: Vec<String> = parts
-        .into_iter()
-        .map(|p| {
-            let t = p.trim();
-            if is_single_quoted_literal(t, b'\'') {
-                t[1..t.len() - 1].replace("''", "'")
-            } else {
-                t.to_owned()
-            }
-        })
-        .collect();
-    Some(normalized.join(", "))
-}
-
-fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
-    let target = words.get(1).copied().unwrap_or("");
-    if target == "TRANSACTION" {
-        let rest = strip_leading_keyword(raw, "SET")
-            .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
-            .unwrap_or("");
-        rizzdb_query::validate_transaction_modes(rest)?;
-        return Ok(ControlCommand::Set {
-            param: "transaction_isolation".to_owned(),
-            value: Some("repeatable read".to_owned()),
-            local: true,
-        });
-    }
-    if target == "SESSION" && words.get(2).copied() == Some("CHARACTERISTICS") {
-        let rest = strip_leading_keyword(raw, "SET")
-            .and_then(|s| strip_leading_keyword(s, "SESSION"))
-            .and_then(|s| strip_leading_keyword(s, "CHARACTERISTICS"))
-            .and_then(|s| strip_leading_keyword(s, "AS"))
-            .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
-            .ok_or_else(|| Error::InvalidQuery {
-                message: format!("invalid SET SESSION CHARACTERISTICS statement: {raw}"),
-            })?;
-        rizzdb_query::validate_transaction_modes(rest)?;
-        return Ok(ControlCommand::Set {
-            param: "default_transaction_isolation".to_owned(),
-            value: Some("repeatable read".to_owned()),
-            local: false,
-        });
-    }
-    let mut rest = strip_leading_keyword(raw, "SET").unwrap_or("");
-    let local = if let Some(after_local) = strip_leading_keyword(rest, "LOCAL") {
-        rest = after_local;
-        true
-    } else {
-        if let Some(after_session) = strip_leading_keyword(rest, "SESSION") {
-            rest = after_session;
-        }
-        false
-    };
-
-    let (param, val_raw) = if let Some(after_tz) =
-        strip_leading_keyword(rest, "TIME").and_then(|s| strip_leading_keyword(s, "ZONE"))
-    {
-        let after_op = after_tz
-            .strip_prefix('=')
-            .or_else(|| strip_leading_keyword(after_tz, "TO"))
-            .unwrap_or(after_tz);
-        ("timezone".to_owned(), after_op.trim())
-    } else if let Some(after_names) = strip_leading_keyword(rest, "NAMES") {
-        ("client_encoding".to_owned(), after_names.trim())
-    } else {
-        let eq_pos = rest.find('=');
-        let ws_pos = rest.find(char::is_whitespace);
-        let (p_raw, tail) = match (eq_pos, ws_pos) {
-            (Some(e), Some(w)) if e < w => (&rest[..e], rest[e + 1..].trim()),
-            (Some(e), None) => (&rest[..e], rest[e + 1..].trim()),
-            (_, Some(w)) => {
-                let p = &rest[..w];
-                let after_p = rest[w..].trim_start();
-                let tail = if let Some(s) = after_p.strip_prefix('=') {
-                    s.trim()
-                } else if let Some(s) = strip_leading_keyword(after_p, "TO") {
-                    s.trim()
-                } else {
-                    return Err(Error::InvalidQuery {
-                        message: format!("expected '=' or 'TO' in SET statement: {raw}"),
-                    });
-                };
-                (p, tail)
-            }
-            (None, None) => {
-                return Err(Error::InvalidQuery {
-                    message: format!("incomplete SET statement: {raw}"),
-                });
-            }
-        };
-        (p_raw.trim().trim_matches('"').to_owned(), tail)
-    };
-
-    let value = unquote_guc_value(val_raw);
-    // Validate parameter and value eagerly so unsupported SET fails cleanly at Parse or Simple Query.
-    let mut probe = SessionGucs::default();
-    probe.set_param(&param, value.as_deref())?;
-    Ok(ControlCommand::Set {
-        param,
-        value,
-        local,
-    })
-}
-
-fn parse_reset_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
-    match words.get(1..) {
-        Some(["ALL"]) => Ok(ControlCommand::Reset(None)),
-        Some(["TIME", "ZONE"]) => Ok(ControlCommand::Reset(Some("timezone".to_owned()))),
-        Some([param]) => {
-            let name = raw
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or(param)
-                .trim_matches('"')
-                .to_owned();
-            let mut probe = SessionGucs::default();
-            probe.set_param(&name, None)?;
-            Ok(ControlCommand::Reset(Some(name)))
-        }
-        _ => Err(Error::InvalidQuery {
-            message: format!("invalid RESET statement: {raw}"),
-        }),
-    }
-}
-
-fn parse_show_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
-    match words.get(1..) {
-        Some(["ALL"]) => Ok(ControlCommand::ShowAll),
-        Some(["TIME", "ZONE"]) => Ok(ControlCommand::Show("TimeZone".to_owned())),
-        Some(["TRANSACTION", "ISOLATION", "LEVEL"]) => {
-            Ok(ControlCommand::Show("transaction_isolation".to_owned()))
-        }
-        Some([_]) => {
-            let what = raw
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("server_version")
-                .trim_matches('"')
-                .trim_end_matches(';');
-            Ok(ControlCommand::Show(what.to_owned()))
-        }
-        _ => Err(Error::InvalidQuery {
-            message: format!("invalid SHOW statement: {raw}"),
-        }),
-    }
-}
-
-fn parse_discard_command(words: &[&str]) -> Result<ControlCommand> {
-    match words.get(1..) {
-        Some(["ALL"]) => Ok(ControlCommand::Discard(DiscardKind::All)),
-        Some(["PLANS"]) => Ok(ControlCommand::Discard(DiscardKind::Plans)),
-        Some(["SEQUENCES"]) => Ok(ControlCommand::Discard(DiscardKind::Sequences)),
-        Some(["TEMP" | "TEMPORARY"]) => Ok(ControlCommand::Discard(DiscardKind::Temp)),
-        _ => Err(Error::InvalidQuery {
-            message: format!("invalid DISCARD statement: {}", words.join(" ")),
-        }),
     }
 }
 
@@ -789,7 +585,7 @@ pub(super) fn execute_control(
             })
         }
         ControlCommand::Show(what) => {
-            let val = state.sql.gucs().show_param(what, state.statement_timeout)?;
+            let val = state.sql.gucs().show_param(what)?;
             let cols = vec![(what.to_ascii_lowercase(), DataType::Text)];
             let fmts = resolve_result_formats(&cols, result_formats);
             let rs = ResultSet::from_rows(cols, vec![vec![Value::text(&val)]]);
@@ -811,7 +607,7 @@ pub(super) fn execute_control(
             let rows = state
                 .sql
                 .gucs()
-                .show_all(state.statement_timeout)
+                .show_all()
                 .into_iter()
                 .map(|(k, v, desc)| vec![Value::text(k), Value::text(&v), Value::text(desc)])
                 .collect();
@@ -918,11 +714,7 @@ pub(super) fn execute_control(
             })
         }
         ControlCommand::Verify => {
-            if !state.allow_maintenance {
-                return Err(Error::Unsupported {
-                    message: "maintenance statements (CHECKPOINT, COMPACT, VERIFY) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
-                });
-            }
+            check_maintenance_allowed(state.allow_maintenance)?;
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
                     message: "VERIFY cannot run inside a transaction block".to_owned(),

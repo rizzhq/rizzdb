@@ -100,7 +100,7 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
                         })
                 })
                 .collect();
-            let batch = self.views.materialize_batch(view, &fetch);
+            let batch = self.views.materialize_batch(view, &fetch)?;
             let batch =
                 rizzdb_exec::storage::project_json(batch, columns.len(), &filters.projs, &sources);
             return Ok(Box::new(std::iter::once(Ok(batch))));

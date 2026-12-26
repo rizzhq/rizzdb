@@ -49,6 +49,8 @@ pub struct GucValues {
     pub bytea_output: String,
     /// Effective per-statement lock wait timeout (`None` disables the limit).
     pub lock_timeout: Option<Duration>,
+    /// Effective per-statement execution timeout (`None` disables the limit).
+    pub statement_timeout: Option<Duration>,
 }
 
 impl Default for GucValues {
@@ -64,6 +66,7 @@ impl Default for GucValues {
             client_min_messages: "notice".to_owned(),
             bytea_output: "hex".to_owned(),
             lock_timeout: None,
+            statement_timeout: None,
         }
     }
 }
@@ -91,10 +94,11 @@ enum GucKey {
     ClientMinMessages,
     ByteaOutput,
     LockTimeout,
+    StatementTimeout,
 }
 
 impl GucKey {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::ApplicationName,
         Self::ClientEncoding,
         Self::DateStyle,
@@ -105,6 +109,7 @@ impl GucKey {
         Self::ClientMinMessages,
         Self::ByteaOutput,
         Self::LockTimeout,
+        Self::StatementTimeout,
     ];
 
     fn report_name(self) -> Option<&'static str> {
@@ -118,7 +123,8 @@ impl GucKey {
             | Self::ExtraFloatDigits
             | Self::ClientMinMessages
             | Self::ByteaOutput
-            | Self::LockTimeout => None,
+            | Self::LockTimeout
+            | Self::StatementTimeout => None,
         }
     }
 }
@@ -177,7 +183,16 @@ impl SessionGucs {
     /// (directly or via `options=-c ...`), and failing with [`Error::InvalidEncoding`] if any
     /// parameter contains an embedded NUL byte.
     pub fn try_from_startup(params: &[(String, String)]) -> Result<Self> {
-        let mut gucs = Self::default();
+        Self::try_from_startup_with_timeout(params, None)
+    }
+
+    /// Like [`Self::try_from_startup`], pre-seeding `statement_timeout` with `default_timeout`
+    /// before applying client startup parameters and `options=-c ...` overrides.
+    pub fn try_from_startup_with_timeout(
+        params: &[(String, String)],
+        default_timeout: Option<Duration>,
+    ) -> Result<Self> {
+        let mut gucs = Self::default().with_default_statement_timeout(default_timeout);
         for (k, v) in params {
             if k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
                 return Err(Error::InvalidEncoding {
@@ -272,10 +287,25 @@ impl SessionGucs {
         &self.cur
     }
 
+    /// Configures the initial and reset default for `statement_timeout` (e.g., from
+    /// `DatabaseConfig::statement_timeout` or `ServerConfig::statement_timeout`).
+    #[must_use]
+    pub fn with_default_statement_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.cur.statement_timeout = timeout;
+        self.defaults.statement_timeout = timeout;
+        self
+    }
+
     /// Effective `lock_timeout` GUC.
     #[must_use]
     pub fn lock_timeout(&self) -> Option<Duration> {
         self.cur.lock_timeout
+    }
+
+    /// Effective `statement_timeout` GUC.
+    #[must_use]
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.cur.statement_timeout
     }
 
     /// Effective raw `search_path` GUC string.
@@ -297,6 +327,7 @@ impl SessionGucs {
             GucKey::ClientMinMessages => GucValue::Str(self.cur.client_min_messages.clone()),
             GucKey::ByteaOutput => GucValue::Str(self.cur.bytea_output.clone()),
             GucKey::LockTimeout => GucValue::Timeout(self.cur.lock_timeout),
+            GucKey::StatementTimeout => GucValue::Timeout(self.cur.statement_timeout),
         }
     }
 
@@ -312,6 +343,7 @@ impl SessionGucs {
             GucKey::ClientMinMessages => GucValue::Str(self.defaults.client_min_messages.clone()),
             GucKey::ByteaOutput => GucValue::Str(self.defaults.bytea_output.clone()),
             GucKey::LockTimeout => GucValue::Timeout(self.defaults.lock_timeout),
+            GucKey::StatementTimeout => GucValue::Timeout(self.defaults.statement_timeout),
         }
     }
 
@@ -330,6 +362,7 @@ impl SessionGucs {
             (GucKey::ClientMinMessages, GucValue::Str(s)) => self.cur.client_min_messages = s,
             (GucKey::ByteaOutput, GucValue::Str(s)) => self.cur.bytea_output = s,
             (GucKey::LockTimeout, GucValue::Timeout(t)) => self.cur.lock_timeout = t,
+            (GucKey::StatementTimeout, GucValue::Timeout(t)) => self.cur.statement_timeout = t,
             _ => unreachable!("GucKey/GucValue type mismatch"),
         }
         if changed
@@ -611,9 +644,16 @@ impl SessionGucs {
             "lock_timeout" => {
                 let next = match value {
                     None => self.defaults.lock_timeout,
-                    Some(v) => Self::parse_timeout(v)?,
+                    Some(v) => Self::parse_timeout("lock_timeout", v)?,
                 };
                 (GucKey::LockTimeout, GucValue::Timeout(next), false)
+            }
+            "statement_timeout" => {
+                let next = match value {
+                    None => self.defaults.statement_timeout,
+                    Some(v) => Self::parse_timeout("statement_timeout", v)?,
+                };
+                (GucKey::StatementTimeout, GucValue::Timeout(next), false)
             }
             "default_transaction_isolation" | "transaction_isolation" => {
                 if let Some(v) = value {
@@ -674,7 +714,7 @@ impl SessionGucs {
         Ok(report_str)
     }
 
-    fn parse_timeout(raw: &str) -> Result<Option<Duration>> {
+    fn parse_timeout(param: &str, raw: &str) -> Result<Option<Duration>> {
         let s = raw.trim();
         let lower = s.to_ascii_lowercase();
         let (num_str, mult_ms): (&str, u64) = if let Some(p) = lower.strip_suffix("ms") {
@@ -689,7 +729,7 @@ impl SessionGucs {
             (lower.as_str(), 1)
         };
         let n: u64 = num_str.parse().map_err(|_| Error::InvalidParameterValue {
-            message: format!("invalid value for parameter \"lock_timeout\": {raw:?}"),
+            message: format!("invalid value for parameter \"{param}\": {raw:?}"),
         })?;
         if n == 0 {
             Ok(None)
@@ -729,7 +769,7 @@ impl SessionGucs {
     }
 
     /// Returns the formatted string value for `SHOW <what>`.
-    pub fn show_param(&self, what: &str, statement_timeout: Option<Duration>) -> Result<String> {
+    pub fn show_param(&self, what: &str) -> Result<String> {
         let key = what.to_ascii_lowercase();
         let val = match key.as_str() {
             "server_version" => "19.0 (RizzDB)".to_owned(),
@@ -749,7 +789,7 @@ impl SessionGucs {
             "extra_float_digits" => self.cur.extra_float_digits.clone(),
             "client_min_messages" => self.cur.client_min_messages.clone(),
             "bytea_output" => self.cur.bytea_output.clone(),
-            "statement_timeout" => Self::format_timeout(statement_timeout),
+            "statement_timeout" => Self::format_timeout(self.cur.statement_timeout),
             "lock_timeout" => Self::format_timeout(self.cur.lock_timeout),
             "max_identifier_length" => "63".to_owned(),
             "is_superuser" => "on".to_owned(),
@@ -765,10 +805,7 @@ impl SessionGucs {
 
     /// Returns all `(name, setting, description)` entries for `SHOW ALL`.
     #[must_use]
-    pub fn show_all(
-        &self,
-        statement_timeout: Option<Duration>,
-    ) -> Vec<(&'static str, String, &'static str)> {
+    pub fn show_all(&self) -> Vec<(&'static str, String, &'static str)> {
         vec![
             (
                 "application_name",
@@ -862,7 +899,7 @@ impl SessionGucs {
             ),
             (
                 "statement_timeout",
-                Self::format_timeout(statement_timeout),
+                Self::format_timeout(self.cur.statement_timeout),
                 "Sets the maximum allowed duration of any statement.",
             ),
             (
@@ -889,98 +926,7 @@ impl SessionGucs {
     }
 }
 
-/// Parses PostgreSQL startup `options` strings (`-c name=value`, `-cname=value`, `--name=value`)
-/// into `(name, value)` pairs, respecting backslash escapes (matching `pg_split_opts`).
-fn parse_pg_startup_options(raw: &str) -> Vec<(String, String)> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                cur.push(next);
-                in_token = true;
-            }
-        } else if c.is_ascii_whitespace() {
-            if in_token {
-                tokens.push(std::mem::take(&mut cur));
-                in_token = false;
-            }
-        } else {
-            cur.push(c);
-            in_token = true;
-        }
-    }
-    if in_token {
-        tokens.push(cur);
-    }
-
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        if tok == "-c" {
-            if let Some(next) = tokens.get(i + 1)
-                && let Some((k, v)) = next.split_once('=')
-            {
-                out.push((k.trim().to_owned(), v.trim().to_owned()));
-            }
-            i += 2;
-        } else if let Some(rest) = tok.strip_prefix("-c") {
-            if let Some((k, v)) = rest.split_once('=') {
-                out.push((k.trim().to_owned(), v.trim().to_owned()));
-            }
-            i += 1;
-        } else if let Some(rest) = tok.strip_prefix("--") {
-            if let Some((k, v)) = rest.split_once('=') {
-                out.push((k.trim().to_owned(), v.trim().to_owned()));
-            }
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Validates a comma-separated list of PostgreSQL transaction modes (from `SET TRANSACTION ...` or
-/// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), accepting `ISOLATION LEVEL REPEATABLE READ`,
-/// `READ WRITE`, and `NOT DEFERRABLE`, and rejecting all other isolation levels or `READ ONLY`
-/// with [`Error::Unsupported`] (`0A000`).
-pub fn validate_transaction_modes(raw: &str) -> Result<()> {
-    let trimmed = raw.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
-        return Err(Error::InvalidQuery {
-            message: "expected transaction mode after TRANSACTION".to_owned(),
-        });
-    }
-    for part in trimmed.split(',') {
-        let words: Vec<String> = part
-            .split_whitespace()
-            .map(str::to_ascii_uppercase)
-            .collect();
-        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-        match refs.as_slice() {
-            ["ISOLATION", "LEVEL", "REPEATABLE", "READ"]
-            | ["READ", "WRITE"]
-            | ["NOT", "DEFERRABLE"] => {}
-            ["ISOLATION", "LEVEL", ..] | ["READ", "ONLY"] | ["DEFERRABLE"] => {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "unsupported transaction mode {part:?} (only REPEATABLE READ / READ WRITE is supported)"
-                    ),
-                });
-            }
-            _ => {
-                return Err(Error::InvalidQuery {
-                    message: format!("invalid transaction mode: {part:?}"),
-                });
-            }
-        }
-    }
-    Ok(())
-}
+use crate::guc_sql::parse_pg_startup_options;
 
 /// PostgreSQL-style transaction block state (`TBlockState` in `xact.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

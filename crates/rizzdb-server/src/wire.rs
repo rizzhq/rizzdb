@@ -1417,11 +1417,14 @@ pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io:
         stack[5..total].copy_from_slice(payload);
         stream.write_all(&stack[..total])
     } else {
-        let mut frame = Vec::with_capacity(total);
-        frame.push(tag);
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(payload);
-        stream.write_all(&frame)
+        // Write the 5-byte header and payload directly without allocating an unmetered copy.
+        // `ClientStream` poisons itself on any failed write (`ADR-0100`), so a partial frame
+        // cannot be followed by further messages on the connection.
+        let mut hdr = [0u8; 5];
+        hdr[0] = tag;
+        hdr[1..5].copy_from_slice(&len.to_be_bytes());
+        stream.write_all(&hdr)?;
+        stream.write_all(payload)
     }
 }
 

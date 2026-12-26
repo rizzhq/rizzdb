@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rizzdb_core::{CatalogVersion, DataType, Result, Value};
-use rizzdb_query::{MemoryReservation, PreparedSql, QueryMemoryPool, ResultSet, SqlSession};
+use rizzdb_query::{
+    DiscardKind, MemoryReservation, PreparedSql, QueryMemoryPool, ResultSet, SqlSession,
+};
 use rizzdb_txn::{Engine, Session};
 
 pub(super) const MAX_STATEMENTS_PER_CONN: usize = 256;
@@ -19,14 +21,6 @@ pub(super) const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
 /// Maximum total suspended portal result bytes retained on a single connection.
 pub(super) const MAX_PORTAL_RESULT_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
 pub(super) const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiscardKind {
-    All,
-    Plans,
-    Sequences,
-    Temp,
-}
 
 #[derive(Clone, Debug)]
 pub(super) enum ControlCommand {
@@ -205,17 +199,31 @@ pub(super) struct SessionState {
     pub(super) cancel_flag: Arc<AtomicBool>,
     /// Server shutdown flag.
     pub(super) shutdown: Arc<AtomicBool>,
-    /// Cooperative per-statement timeout.
-    pub(super) statement_timeout: Option<Duration>,
+    /// Server-enforced cooperative statement timeout ceiling (`ServerConfig::statement_timeout`).
+    pub(super) max_statement_timeout: Option<Duration>,
     /// Per-frame socket read timeout used by COPY-IN streaming.
     pub(super) frame_timeout: Duration,
-    /// Whether SQL `CHECKPOINT` / `COMPACT` are permitted over this wire session (ADR-0054).
+    /// Whether SQL `CHECKPOINT` / `COMPACT` / `VERIFY` are permitted over this wire session (ADR-0054).
     pub(super) allow_maintenance: bool,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
     pub(super) disconnect_tcp: Option<Arc<TcpStream>>,
 }
 
 impl SessionState {
+    /// Effective per-statement timeout combining the session's transactional `statement_timeout`
+    /// GUC with the server-enforced `max_statement_timeout` ceiling (`min`, `ADR-0105`).
+    pub(super) fn effective_statement_timeout(&self) -> Option<Duration> {
+        match (
+            self.sql.gucs().statement_timeout(),
+            self.max_statement_timeout,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub(super) fn insert_statement(&mut self, name: String, stmt: StoredStatement) {
         let added = stmt.approx_bytes;
         if let Some(prev) = self.statements.insert(name, stmt) {

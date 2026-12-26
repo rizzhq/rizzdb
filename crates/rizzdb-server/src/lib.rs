@@ -379,6 +379,40 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+/// Runtime authentication state held by [`ServerRuntime`].
+///
+/// For `SCRAM-SHA-256`, the plaintext password from [`AuthConfig`] is dropped immediately once
+/// [`scram::ScramVerifier`] is derived so it is never retained in long-lived server memory
+/// (`ADR-0111`).
+pub(crate) enum RuntimeAuth {
+    ScramSha256 {
+        user: Option<String>,
+        verifier: Arc<scram::ScramVerifier>,
+    },
+    Cleartext {
+        user: Option<String>,
+        password: String,
+    },
+}
+
+impl RuntimeAuth {
+    pub(crate) fn from_config(config: AuthConfig) -> Self {
+        let AuthConfig {
+            user,
+            password,
+            method,
+        } = config;
+        match method {
+            AuthMethod::ScramSha256 => {
+                let verifier = Arc::new(scram::ScramVerifier::from_password(&password));
+                drop(password);
+                Self::ScramSha256 { user, verifier }
+            }
+            AuthMethod::Cleartext => Self::Cleartext { user, password },
+        }
+    }
+}
+
 // mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct ServerRuntime {
     pub(crate) engine: Arc<Engine>,
@@ -389,8 +423,7 @@ pub(crate) struct ServerRuntime {
     pub(crate) shutdown_wake: Arc<WakeLatch>,
     pub(crate) active_zero_mu: Mutex<()>,
     pub(crate) active_zero_cv: Condvar,
-    pub(crate) auth: Option<AuthConfig>,
-    pub(crate) scram_verifier: Option<Arc<scram::ScramVerifier>>,
+    pub(crate) auth: Option<RuntimeAuth>,
     #[cfg(feature = "tls")]
     pub(crate) tls_config: Option<Arc<RustlsServerConfig>>,
     pub(crate) tls_cert_hash: Option<[u8; 32]>,
@@ -636,10 +669,6 @@ impl Server {
                 message: "TLS support requires the `tls` crate feature".to_owned(),
             });
         }
-        let scram_verifier = config.auth.as_ref().and_then(|auth| {
-            (auth.method == AuthMethod::ScramSha256)
-                .then(|| Arc::new(scram::ScramVerifier::from_password(&auth.password)))
-        });
         let require_tls = config.tls.as_ref().is_some_and(|t| t.require_tls);
         if let Some(auth) = &config.auth
             && auth.method == AuthMethod::Cleartext
@@ -649,11 +678,12 @@ impl Server {
                 "rizzdb-server event=auth_warning detail=\"cleartext auth enabled without require_tls\""
             );
         }
+        let runtime_auth = config.auth.map(RuntimeAuth::from_config);
 
         let listener = TcpListener::bind(&config.listen_addr).map_err(|e| io_err("tcp_bind", e))?;
         let local_addr = listener.local_addr().map_err(|e| io_err("tcp_addr", e))?;
 
-        if !local_addr.ip().is_loopback() && config.auth.is_none() {
+        if !local_addr.ip().is_loopback() && runtime_auth.is_none() {
             eprintln!(
                 "rizzdb-server event=auth_warning listen={local_addr} detail=\"bound to non-loopback address without authentication; configure AuthConfig / RIZZDB_PASSWORD and TLS\""
             );
@@ -722,8 +752,7 @@ impl Server {
             shutdown_wake,
             active_zero_mu: Mutex::new(()),
             active_zero_cv: Condvar::new(),
-            auth: config.auth,
-            scram_verifier,
+            auth: runtime_auth,
             #[cfg(feature = "tls")]
             tls_config,
             tls_cert_hash,
@@ -1039,10 +1068,7 @@ pub fn fuzz_pgwire_bytes(
     let Ok(shutdown_wake) = WakeLatch::new() else {
         return Vec::new();
     };
-    let scram_verifier = auth.as_ref().and_then(|a| {
-        (a.method == AuthMethod::ScramSha256)
-            .then(|| Arc::new(scram::ScramVerifier::from_password(&a.password)))
-    });
+    let runtime_auth = auth.map(RuntimeAuth::from_config);
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,
@@ -1052,8 +1078,7 @@ pub fn fuzz_pgwire_bytes(
         shutdown_wake: Arc::new(shutdown_wake),
         active_zero_mu: Mutex::new(()),
         active_zero_cv: Condvar::new(),
-        auth,
-        scram_verifier,
+        auth: runtime_auth,
         #[cfg(feature = "tls")]
         tls_config: None,
         tls_cert_hash: None,
@@ -1077,8 +1102,9 @@ pub fn fuzz_pgwire_bytes(
 /// Self-contained `pgwire` fuzz entrypoint that creates an isolated in-memory `SimVfs` [`Database`]
 /// with a bounded `4 MiB` [`QueryMemoryPool`], seeds a representative table, and runs
 /// [`fuzz_pgwire_bytes`] (selecting open vs. password-authenticated and maintenance-gated modes
-/// from a 1-byte mode header when prefixed with `0xFE`, or open mode directly on raw wire bytes).
-/// Each statement times out after 50 ms (wall clock), which keeps fuzz executions short.
+/// from a 1-byte mode header when prefixed with `0xFE`, exercising the X.509 DER
+/// `tls-server-end-point` parser directly when prefixed with `0xFD`, or open mode directly on raw
+/// wire bytes). Each statement times out after 50 ms (wall clock), which keeps fuzz executions short.
 #[doc(hidden)]
 pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
     fuzz_pgwire_standalone_with_timeout(data, Duration::from_millis(50))
@@ -1091,6 +1117,11 @@ pub fn fuzz_pgwire_standalone_with_timeout(data: &[u8], statement_timeout: Durat
     const MAX_FUZZ_WIRE_BYTES: usize = 256 * 1024;
     if data.is_empty() || data.len() > MAX_FUZZ_WIRE_BYTES {
         return Vec::new();
+    }
+    if data[0] == 0xFD {
+        return scram::tls_server_end_point_hash(&data[1..])
+            .map(|h| h.to_vec())
+            .unwrap_or_default();
     }
     let (auth, allow_maintenance, wire_bytes) = if data[0] == 0xFE && data.len() >= 2 {
         let flags = data[1];
@@ -1301,6 +1332,54 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
     hostile.extend_from_slice(&pg_msg(b'S', &[]));
     hostile.extend_from_slice(&pg_msg(b'X', &[]));
 
+    // 7. COPY FROM STDIN (CopyData + CopyDone + CopyFail) and COPY TO STDOUT (text + CSV).
+    let mut copy_flow = pg_startup(&[("user", "rizz")]);
+    copy_flow.extend_from_slice(&pg_msg(
+        b'Q',
+        b"COPY items (id, name, qty, price) FROM STDIN (FORMAT csv)\0",
+    ));
+    copy_flow.extend_from_slice(&pg_msg(b'd', b"3,\"gamma, \"\"quoted\"\"\",30,45.67\n"));
+    copy_flow.extend_from_slice(&pg_msg(b'c', &[]));
+    copy_flow.extend_from_slice(&pg_msg(
+        b'Q',
+        b"COPY items TO STDOUT (FORMAT csv, HEADER true)\0",
+    ));
+    copy_flow.extend_from_slice(&pg_msg(b'Q', b"COPY items TO STDOUT\0"));
+    copy_flow.extend_from_slice(&pg_msg(b'Q', b"COPY items FROM STDIN\0"));
+    copy_flow.extend_from_slice(&pg_msg(b'f', b"client abort\0"));
+    copy_flow.extend_from_slice(&pg_msg(b'X', &[]));
+
+    // 8. X.509 DER certificate seeds (`0xFD` mode prefix -> scram::tls_server_end_point_hash).
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else {
+            let len_bytes = (body.len() as u16).to_be_bytes();
+            out.push(0x82);
+            out.extend_from_slice(&len_bytes);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    let build_der_seed = |oid: &[u8], tbs_len: usize| -> Vec<u8> {
+        let tbs = der_tlv(0x30, &vec![0xA5u8; tbs_len]);
+        let oid_tlv = der_tlv(0x06, oid);
+        let alg_seq = der_tlv(0x30, &oid_tlv);
+        let sig = der_tlv(0x03, &[0x00, 0x01, 0x02]);
+        let mut body = Vec::new();
+        body.extend_from_slice(&tbs);
+        body.extend_from_slice(&alg_seq);
+        body.extend_from_slice(&sig);
+        let mut seed = vec![0xFD];
+        seed.extend_from_slice(&der_tlv(0x30, &body));
+        seed
+    };
+    // sha256WithRSAEncryption (1.2.840.113549.1.1.11)
+    let x509_rsa = build_der_seed(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b], 16);
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2) with long-form DER length (> 127 bytes).
+    let x509_ecdsa = build_der_seed(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02], 140);
+
     vec![
         ("pgwire_simple_ssl", simple),
         ("pgwire_extended_portal", ext),
@@ -1308,6 +1387,9 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
         ("pgwire_scram_sha256", scram),
         ("pgwire_cancel_request", cancel),
         ("pgwire_hostile_codecs", hostile),
+        ("pgwire_copy_in_out", copy_flow),
+        ("pgwire_x509_der_sha256", x509_rsa),
+        ("pgwire_x509_der_ecdsa", x509_ecdsa),
     ]
 }
 

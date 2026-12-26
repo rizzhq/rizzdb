@@ -471,7 +471,7 @@ fn pgwire_rejects_unsupported_txn_and_set_with_0a000() {
         "BEGIN ISOLATION LEVEL READ COMMITTED",
         "START TRANSACTION READ ONLY",
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-        "SET statement_timeout = '1s'",
+        "SET work_mem = '64MB'",
         "SET default_transaction_read_only = on",
     ] {
         let r = c.query(sql);
@@ -4916,9 +4916,15 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
         .unwrap();
         let mut c = PgClient::connect(handle.local_addr(), false);
         let denied = c.query("VERIFY DATABASE");
-        assert!(
-            !denied.errors.is_empty(),
+        assert_eq!(
+            denied.errors.len(),
+            1,
             "expected VERIFY to be rejected when allow_maintenance=false: {denied:?}"
+        );
+        assert_eq!(
+            denied.errors[0].0, "42501",
+            "expected SQLSTATE 42501 (insufficient_privilege) for VERIFY, got {:?}",
+            denied.errors
         );
         c.terminate();
         handle.shutdown().unwrap();
@@ -5472,4 +5478,172 @@ fn pgwire_transactional_gucs_view_qualification_and_copy_public() {
 
     c.terminate();
     handle.shutdown().unwrap();
+}
+
+#[test]
+fn embedded_and_pgwire_guc_transactions_and_catalog_quoting_parity() {
+    let db_emb = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    })
+    .unwrap();
+    let db_srv = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        statement_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db_srv,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            statement_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut emb = db_emb.connect();
+    let mut pg = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Run identical transactional GUC script (SET / SET LOCAL / SAVEPOINT / ROLLBACK TO /
+    //    RELEASE / COMMIT / ROLLBACK / RESET) on embedded Connection and live pgwire server.
+    let script = [
+        "SET application_name = 'app_base'",
+        "SET statement_timeout = '2500ms'",
+        "SET lock_timeout = '400ms'",
+        "BEGIN",
+        "SET statement_timeout = '1200ms'",
+        "SET LOCAL statement_timeout = '150ms'",
+        "SET LOCAL lock_timeout = '80ms'",
+        "SET LOCAL application_name = 'app_local'",
+        "SHOW statement_timeout",
+        "SHOW lock_timeout",
+        "SHOW application_name",
+        "COMMIT",
+        "SHOW statement_timeout",
+        "SHOW lock_timeout",
+        "SHOW application_name",
+        "BEGIN",
+        "SAVEPOINT sp1",
+        "SET statement_timeout = '300ms'",
+        "SET search_path = 'alt, public'",
+        "SHOW statement_timeout",
+        "SHOW search_path",
+        "ROLLBACK TO SAVEPOINT sp1",
+        "SHOW statement_timeout",
+        "SHOW search_path",
+        "SET LOCAL statement_timeout = '90ms'",
+        "RELEASE SAVEPOINT sp1",
+        "SHOW statement_timeout",
+        "ROLLBACK",
+        "SHOW statement_timeout",
+        "RESET statement_timeout",
+        "SHOW statement_timeout",
+    ];
+
+    for sql in script {
+        let pg_res = pg.query(sql);
+        assert!(
+            pg_res.errors.is_empty(),
+            "pgwire failed on {sql:?}: {:?}",
+            pg_res.errors
+        );
+        let emb_res = emb.execute(sql).unwrap_or_else(|e| {
+            panic!("embedded Connection failed on {sql:?}: {e:?}");
+        });
+        if sql.starts_with("SHOW ") {
+            let rizzdb::SqlResult::Query(rs) = emb_res else {
+                panic!("expected query result for embedded {sql:?}");
+            };
+            let emb_val = match &rs.to_rows()[0][0] {
+                rizzdb::Value::Text(s) => s.to_string(),
+                other => panic!("expected text from embedded SHOW {sql:?}, got {other:?}"),
+            };
+            let pg_val = pg_res.rows[0][0].clone().expect("non-null pgwire SHOW");
+            assert_eq!(
+                emb_val, pg_val,
+                "embedded vs pgwire GUC divergence on {sql:?}"
+            );
+        }
+    }
+
+    // 2. Non-public schema + quoted/reserved identifiers in pg_get_indexdef & pg_get_constraintdef.
+    assert!(pg.query(r#"CREATE SCHEMA "My Schema""#).errors.is_empty());
+    assert!(
+        pg.query(
+            r#"CREATE TABLE "My Schema"."Order Parent" ("select" INT PRIMARY KEY, "col""1" INT)"#
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        pg.query(
+            r#"CREATE TABLE "My Schema"."Order Child" (
+                id INT PRIMARY KEY,
+                "parent ref" INT REFERENCES "My Schema"."Order Parent"("select"),
+                "tag name" TEXT
+            )"#
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        pg.query(r#"CREATE INDEX "idx order" ON "My Schema"."Order Child" ("tag name")"#)
+            .errors
+            .is_empty()
+    );
+    let idx_def = pg.query(
+        "SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+         WHERE c.relname = 'idx order'",
+    );
+    assert!(idx_def.errors.is_empty(), "{idx_def:?}");
+    assert_eq!(
+        idx_def.rows,
+        vec![vec![Some(
+            r#"CREATE INDEX "idx order" ON "my schema"."Order Child" USING btree ("tag name")"#
+                .to_owned()
+        )]]
+    );
+    let fk_def = pg.query(
+        "SELECT pg_catalog.pg_get_constraintdef(con.oid, true) \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+         WHERE c.relname = 'Order Child' AND con.contype = 'f'",
+    );
+    assert!(fk_def.errors.is_empty(), "{fk_def:?}");
+    assert_eq!(
+        fk_def.rows,
+        vec![vec![Some(
+            r#"FOREIGN KEY ("parent ref") REFERENCES "my schema"."Order Parent"("select")"#
+                .to_owned()
+        )]]
+    );
+
+    // 3. Synthetic pg_catalog OIDs remain globally unique past TableId > 100 (no * 1000 collision).
+    for i in 0..105u32 {
+        let r = pg.query(&format!(
+            "CREATE TABLE t_oid_{i} (id INT PRIMARY KEY, v INT DEFAULT {i} CHECK (v >= 0))"
+        ));
+        assert!(r.errors.is_empty(), "create t_oid_{i}: {:?}", r.errors);
+    }
+    let dup_check = pg.query(
+        "SELECT count(*), count(DISTINCT oid) FROM ( \
+            SELECT oid FROM pg_catalog.pg_class \
+            UNION ALL SELECT oid FROM pg_catalog.pg_constraint \
+            UNION ALL SELECT oid FROM pg_catalog.pg_attrdef \
+         ) all_oids",
+    );
+    assert!(dup_check.errors.is_empty(), "{dup_check:?}");
+    assert_eq!(
+        dup_check.rows[0][0], dup_check.rows[0][1],
+        "pg_catalog OID collision detected past 100 tables: {:?}",
+        dup_check.rows
+    );
+
+    pg.terminate();
+    handle.shutdown().unwrap();
+    db_emb.close().unwrap();
 }

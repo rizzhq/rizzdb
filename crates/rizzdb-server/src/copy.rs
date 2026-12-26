@@ -836,47 +836,35 @@ pub(crate) fn handle_copy_from_stdin(
 
 /// Chunk flush threshold for streaming `CopyData` frames in `COPY ... TO STDOUT`.
 const COPY_OUT_CHUNK_BYTES: usize = 64 * 1024;
+/// Upper bound above which `handle_copy_to_stdout` shrinks its reusable chunk buffer after flush.
+const COPY_OUT_SHRINK_THRESHOLD: usize = 256 * 1024;
 
-fn quote_sql_ident(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len() + 2);
-    out.push('"');
-    for ch in ident.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-fn quote_sql_table_ref(raw: &str) -> String {
-    if let Some((schema, table)) = raw.split_once('.') {
-        format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(table))
-    } else {
-        quote_sql_ident(raw)
-    }
-}
-
-fn write_copy_text_field(raw: &[u8], delimiter: u8, out: &mut Vec<u8>) {
+fn write_copy_text_field(
+    raw: &[u8],
+    delimiter: u8,
+    out: &mut rizzdb_core::TrackedBuf,
+) -> Result<()> {
+    out.try_reserve(raw.len())?;
     for &b in raw {
         match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            0x0b => out.extend_from_slice(b"\\v"),
+            b'\\' => out.try_extend_from_slice(b"\\\\")?,
+            b'\n' => out.try_extend_from_slice(b"\\n")?,
+            b'\r' => out.try_extend_from_slice(b"\\r")?,
+            b'\t' => out.try_extend_from_slice(b"\\t")?,
+            0x08 => out.try_extend_from_slice(b"\\b")?,
+            0x0c => out.try_extend_from_slice(b"\\f")?,
+            0x0b => out.try_extend_from_slice(b"\\v")?,
             other if other == delimiter => {
-                out.push(b'\\');
-                out.push(other);
+                out.try_push(b'\\')?;
+                out.try_push(other)?;
             }
-            other => out.push(other),
+            other => out.try_push(other)?,
         }
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_copy_csv_field(
     raw: &[u8],
     delimiter: u8,
@@ -884,25 +872,36 @@ fn write_copy_csv_field(
     escape: u8,
     null_str: &str,
     force_quote: bool,
-    out: &mut Vec<u8>,
-) {
+    out: &mut rizzdb_core::TrackedBuf,
+) -> Result<()> {
     let needs_quote = force_quote
         || raw == null_str.as_bytes()
         || raw
             .iter()
             .any(|&b| b == delimiter || b == quote || b == b'\n' || b == b'\r');
     if !needs_quote {
-        out.extend_from_slice(raw);
-        return;
+        return out.try_extend_from_slice(raw);
     }
-    out.push(quote);
+    out.try_reserve(raw.len() + 2)?;
+    out.try_push(quote)?;
     for &b in raw {
         if b == quote || b == escape {
-            out.push(escape);
+            out.try_push(escape)?;
         }
-        out.push(b);
+        out.try_push(b)?;
     }
-    out.push(quote);
+    out.try_push(quote)
+}
+
+fn write_copy_bytes_hex(bytes: &[u8], out: &mut rizzdb_core::TrackedBuf) -> Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.try_reserve(2 + bytes.len().saturating_mul(2))?;
+    out.try_extend_from_slice(b"\\x")?;
+    for &b in bytes {
+        out.try_push(HEX[(b >> 4) as usize])?;
+        out.try_push(HEX[(b & 0x0f) as usize])?;
+    }
+    Ok(())
 }
 
 /// Executes a validated `COPY ... TO STDOUT` over `stream`, streaming `CopyData` chunks in
@@ -954,12 +953,12 @@ pub(crate) fn handle_copy_to_stdout(
             };
             let projection = col_names
                 .iter()
-                .map(|c| quote_sql_ident(c))
+                .map(|c| rizzdb_query::quote_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
                 "SELECT {projection} FROM {}",
-                quote_sql_table_ref(&def.name)
+                rizzdb_query::quote_sql_table_ref(&def.name)
             )
         }
     };
@@ -971,10 +970,15 @@ pub(crate) fn handle_copy_to_stdout(
         });
     }
 
+    let tracked_res = rizzdb_core::ctx::SharedResources::new(
+        Arc::clone(statement) as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>
+    );
     let mut col_types: Vec<DataType> = Vec::new();
     let mut force_quote_mask: Vec<bool> = Vec::new();
-    let mut out_buf: Vec<u8> = Vec::with_capacity(COPY_OUT_CHUNK_BYTES);
-    let mut cell_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut out_buf = rizzdb_core::TrackedBuf::new_query(tracked_res.clone());
+    let mut cell_buf = rizzdb_core::TrackedBuf::new_query(tracked_res);
+    let mut scalar_scratch: Vec<u8> = Vec::new();
+    let mut scalar_res = rizzdb_core::ctx::Reservation::new(statement.as_ref());
 
     let run_res = {
         let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
@@ -1003,7 +1007,7 @@ pub(crate) fn handle_copy_to_stdout(
                     if spec.header {
                         for (idx, (name, _)) in cols.iter().enumerate() {
                             if idx > 0 {
-                                out_buf.push(spec.delimiter);
+                                out_buf.try_push(spec.delimiter)?;
                             }
                             match spec.format {
                                 CopyFormat::Text => {
@@ -1011,7 +1015,7 @@ pub(crate) fn handle_copy_to_stdout(
                                         name.as_bytes(),
                                         spec.delimiter,
                                         &mut out_buf,
-                                    );
+                                    )?;
                                 }
                                 CopyFormat::Csv => {
                                     write_copy_csv_field(
@@ -1022,11 +1026,11 @@ pub(crate) fn handle_copy_to_stdout(
                                         &spec.null_str,
                                         false,
                                         &mut out_buf,
-                                    );
+                                    )?;
                                 }
                             }
                         }
-                        out_buf.push(b'\n');
+                        out_buf.try_push(b'\n')?;
                     }
                 }
                 rizzdb_query::StreamItem::Batch(batch) => {
@@ -1036,43 +1040,78 @@ pub(crate) fn handle_copy_to_stdout(
                         }
                         for col_idx in 0..row.len() {
                             if col_idx > 0 {
-                                out_buf.push(spec.delimiter);
+                                out_buf.try_push(spec.delimiter)?;
                             }
                             let val = row.get(col_idx);
                             if val == Value::Null {
-                                out_buf.extend_from_slice(spec.null_str.as_bytes());
+                                out_buf.try_extend_from_slice(spec.null_str.as_bytes())?;
                                 continue;
                             }
-                            cell_buf.clear();
-                            let dt = col_types
-                                .get(col_idx)
-                                .copied()
-                                .unwrap_or_else(|| row.column_type(col_idx));
-                            dt.write_pg_text_value(&val, &mut cell_buf);
+                            let field_bytes: &[u8] = match &val {
+                                Value::Text(s) => s.as_bytes(),
+                                Value::Json(j) => j.as_str().as_bytes(),
+                                Value::Bytes(b) => {
+                                    cell_buf.clear();
+                                    write_copy_bytes_hex(b, &mut cell_buf)?;
+                                    cell_buf.as_slice()
+                                }
+                                _ => {
+                                    let est = val.heap_bytes().saturating_mul(2).max(64);
+                                    if est > scalar_res.bytes() {
+                                        scalar_res.grow(est - scalar_res.bytes())?;
+                                    }
+                                    scalar_scratch.clear();
+                                    let dt = col_types
+                                        .get(col_idx)
+                                        .copied()
+                                        .unwrap_or_else(|| row.column_type(col_idx));
+                                    dt.write_pg_text_value(&val, &mut scalar_scratch);
+                                    let cap = scalar_scratch.capacity();
+                                    if cap > scalar_res.bytes() {
+                                        scalar_res.grow(cap - scalar_res.bytes())?;
+                                    }
+                                    &scalar_scratch
+                                }
+                            };
                             match spec.format {
                                 CopyFormat::Text => {
-                                    write_copy_text_field(&cell_buf, spec.delimiter, &mut out_buf);
+                                    write_copy_text_field(
+                                        field_bytes,
+                                        spec.delimiter,
+                                        &mut out_buf,
+                                    )?;
                                 }
                                 CopyFormat::Csv => {
                                     let fq =
                                         force_quote_mask.get(col_idx).copied().unwrap_or(false);
                                     write_copy_csv_field(
-                                        &cell_buf,
+                                        field_bytes,
                                         spec.delimiter,
                                         spec.quote,
                                         spec.escape,
                                         &spec.null_str,
                                         fq,
                                         &mut out_buf,
-                                    );
+                                    )?;
                                 }
                             }
+                            if cell_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
+                                cell_buf.clear();
+                                cell_buf.shrink_to(4 * 1024);
+                            }
+                            if scalar_scratch.capacity() > COPY_OUT_SHRINK_THRESHOLD {
+                                scalar_scratch = Vec::new();
+                                scalar_res.clear();
+                            }
                         }
-                        out_buf.push(b'\n');
+                        out_buf.try_push(b'\n')?;
                         if out_buf.len() >= COPY_OUT_CHUNK_BYTES {
-                            write_copy_data(stream, &out_buf)
+                            write_copy_data(stream, out_buf.as_slice())
                                 .map_err(|e| crate::io_err("copy_out_data", e))?;
                             out_buf.clear();
+                            if out_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
+                                out_buf.shrink_to(COPY_OUT_CHUNK_BYTES);
+                            }
                         }
                     }
                 }
@@ -1088,7 +1127,8 @@ pub(crate) fn handle_copy_to_stdout(
     };
     let row_count = run_res?;
     if !out_buf.is_empty() {
-        write_copy_data(stream, &out_buf).map_err(|e| crate::io_err("copy_out_data", e))?;
+        write_copy_data(stream, out_buf.as_slice())
+            .map_err(|e| crate::io_err("copy_out_data", e))?;
     }
     write_copy_done(stream).map_err(|e| crate::io_err("copy_out_done", e))?;
     write_command_complete(stream, &format!("COPY {row_count}"))

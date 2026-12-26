@@ -1809,16 +1809,25 @@ pub enum BindMode {
 
 type BoundTableRef = (BoundFrom, Vec<(String, DataType)>, String);
 
+/// Maximum total view expansions permitted while binding a single statement (bounds exponential
+/// view-DAG fanout even below the 16-level nesting depth cap).
+const MAX_VIEW_EXPANSIONS: usize = 64;
+/// Maximum total bound select/expression nodes visited while binding a single statement.
+const MAX_BOUND_NODES: usize = 32_768;
+
 /// Unified SQL binder translating the parsed statement into [`BoundSelect`] and
 /// [`TypedExpr`] with integer [`ColumnBinding`] / [`SlotId`] coordinates (`ADR-0062`).
 pub struct SqlBinder<'a, C: CatalogLookup> {
     catalog: &'a C,
     mode: BindMode,
+    resources: Option<&'a dyn rizzdb_core::ctx::Resources>,
     next_scope_id: u32,
     scope_stack: Vec<BindScope>,
     cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
     view_stack: Vec<String>,
+    view_expansions: usize,
+    bound_nodes: usize,
     window_defs: HashMap<String, SqlWindowSpec>,
     in_window: bool,
     /// When enabled for `CREATE VIEW` (`ADR-0099`), collects direct catalog dependencies of the
@@ -1836,16 +1845,40 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Self {
             catalog,
             mode,
+            resources: None,
             next_scope_id: 0,
             scope_stack: Vec::new(),
             cte_schemas: HashMap::new(),
             outer_ref_stack: Vec::new(),
             view_stack: Vec::new(),
+            view_expansions: 0,
+            bound_nodes: 0,
             window_defs: HashMap::new(),
             in_window: false,
             dep_sink: None,
             star_expansions: None,
         }
+    }
+
+    /// Attaches a cooperative cancellation [`rizzdb_core::ctx::Resources`] hook to this binder.
+    #[must_use]
+    pub fn with_resources(mut self, resources: &'a dyn rizzdb_core::ctx::Resources) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    fn check_bind_budget(&mut self) -> Result<()> {
+        self.bound_nodes += 1;
+        if self.bound_nodes > MAX_BOUND_NODES {
+            return Err(invalid("query binder node limit exceeded"));
+        }
+        if self.bound_nodes == 1 || self.bound_nodes.is_multiple_of(64) {
+            if let Some(res) = self.resources {
+                res.check_cancel()?;
+            }
+            self.catalog.check_cancel()?;
+        }
+        Ok(())
     }
 
     /// Enables capturing direct [`ViewDep`]s and wildcard expansions for `CREATE VIEW`
@@ -2117,6 +2150,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         select: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<Box<BoundSelect>> {
+        self.check_bind_budget()?;
         let saved_ctes = self.cte_schemas.clone();
         let scope_id = self.alloc_scope_id();
 
@@ -3100,8 +3134,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 });
                 if !tr.name.contains('.') {
                     let (_, bare) = rizzdb_core::split_schema_name(&def.name);
-                    let qualified =
-                        format!("{}.{}", quote_sql_ident(&schema), quote_sql_ident(bare));
+                    let qualified = crate::quote_qualified_ident(&schema, bare);
                     self.record_star_expansion(tr.name_span, qualified);
                 }
                 let mut cols: Vec<(String, DataType)> = def
@@ -3120,6 +3153,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 ))
             }
             Ok(crate::ResolvedRelation::View { def: view, schema }) => {
+                self.check_bind_budget()?;
                 let key = view.name.to_ascii_lowercase();
                 if self.view_stack.contains(&key) {
                     return Err(invalid(format!(
@@ -3130,13 +3164,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if self.view_stack.len() >= 16 {
                     return Err(invalid("view nesting depth limit exceeded"));
                 }
+                self.view_expansions += 1;
+                if self.view_expansions > MAX_VIEW_EXPANSIONS {
+                    return Err(invalid("view expansion limit exceeded"));
+                }
                 self.record_dep(ViewDep::View {
                     name: view.name.clone(),
                 });
                 if !tr.name.contains('.') {
                     let (_, bare) = rizzdb_core::split_schema_name(&view.name);
-                    let qualified =
-                        format!("{}.{}", quote_sql_ident(&schema), quote_sql_ident(bare));
+                    let qualified = crate::quote_qualified_ident(&schema, bare);
                     self.record_star_expansion(tr.name_span, qualified);
                 }
                 let view_stmt = crate::parser::parse_select_only(&view.sql)?;
@@ -3218,6 +3255,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         expr: &SqlExpr,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
+        self.check_bind_budget()?;
         Ok(match expr {
             SqlExpr::Column(col) => self.bind_column(col, params)?,
             SqlExpr::Literal(v) => TypedExpr::Literal(v.clone(), ExprType::of_value(v)),
@@ -5001,10 +5039,6 @@ fn extract_sequence_arg_name(arg: Option<&TypedExpr>) -> Option<String> {
     }
 }
 
-fn quote_sql_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 fn is_synthetic_qualifier(q: &str) -> bool {
     q.is_empty() || q.starts_with("__derived_") || q.starts_with("__set_branch")
 }
@@ -5015,8 +5049,8 @@ fn format_qualified_entry(entry: &ScopeEntry) -> String {
         .as_deref()
         .filter(|q| !is_synthetic_qualifier(q))
     {
-        Some(q) => format!("{}.{}", quote_sql_ident(q), quote_sql_ident(&entry.name)),
-        None => quote_sql_ident(&entry.name),
+        Some(q) => crate::quote_qualified_ident(q, &entry.name),
+        None => crate::quote_sql_ident(&entry.name),
     }
 }
 
@@ -5075,6 +5109,6 @@ fn format_expanded_entry(scope: &BindScope, entry: &ScopeEntry) -> Option<String
     Some(format!(
         "COALESCE({}) AS {}",
         parts.join(", "),
-        quote_sql_ident(&entry.name)
+        crate::quote_sql_ident(&entry.name)
     ))
 }

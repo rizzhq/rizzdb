@@ -170,6 +170,23 @@ fn fuzz_corpus_pgwire_protocol_replay_and_mutations() {
         "missing CloseComplete: {ext_dbg}"
     );
 
+    let copy_out = baseline("pgwire_copy_in_out");
+    let copy_dbg = String::from_utf8_lossy(&copy_out);
+    assert!(
+        copy_out.windows(6).any(|w| w == b"COPY 1") && copy_out.windows(6).any(|w| w == b"COPY 3"),
+        "expected COPY 1 (IN) and COPY 3 (OUT) in pgwire_copy_in_out: {copy_dbg}"
+    );
+    assert_eq!(
+        baseline("pgwire_x509_der_sha256").len(),
+        32,
+        "expected 32-byte SHA-256 tls-server-end-point hash for RSA-SHA256 DER seed"
+    );
+    assert_eq!(
+        baseline("pgwire_x509_der_ecdsa").len(),
+        32,
+        "expected 32-byte SHA-256 tls-server-end-point hash for ECDSA-SHA256 DER seed"
+    );
+
     let auth_out = baseline("pgwire_auth_maintenance");
     let auth_dbg = String::from_utf8_lossy(&auth_out);
     assert!(

@@ -29,7 +29,9 @@ use crate::wire::{
 
 #[allow(clippy::disallowed_methods)] // Wall-clock statement_timeout at network boundary (ADR-0011)
 pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let deadline = state
+        .effective_statement_timeout()
+        .map(|d| Instant::now() + d);
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let mut off = 0;
     let stmt_name = read_cstr(body, &mut off)?;
@@ -199,7 +201,9 @@ fn describe_bound_statement(
                 })
                 .collect();
             #[allow(clippy::disallowed_methods)]
-            let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+            let deadline = state
+                .effective_statement_timeout()
+                .map(|d| Instant::now() + d);
             let stmt_ctx = session_statement(state, deadline);
             let desc = if let Some(tx) = state.sql.txn() {
                 stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
@@ -311,7 +315,9 @@ fn describe_statement_with_params(
         .collect();
     #[allow(clippy::disallowed_methods)]
     // Wall-clock statement_timeout at network boundary (ADR-0011)
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let deadline = state
+        .effective_statement_timeout()
+        .map(|d| Instant::now() + d);
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let stmt_ctx = session_statement(state, deadline);
     let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
@@ -854,7 +860,9 @@ pub(super) fn handle_execute(
     })?;
 
     #[allow(clippy::disallowed_methods)]
-    let stmt_deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let stmt_deadline = state
+        .effective_statement_timeout()
+        .map(|d| Instant::now() + d);
     if portal.executed.is_none() {
         // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
         // batches directly to the wire without materializing the full result set in RAM.

@@ -145,12 +145,16 @@ fn execute_simple_statement(
             check_not_aborted(state, false)?;
             state.sql.ensure_implicit(is_multi)?;
             #[allow(clippy::disallowed_methods)]
-            let stmt_deadline = state.statement_timeout.map(|d| Instant::now() + d);
+            let stmt_deadline = state
+                .effective_statement_timeout()
+                .map(|d| Instant::now() + d);
             return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
         let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
         #[allow(clippy::disallowed_methods)]
-        let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+        let deadline = state
+            .effective_statement_timeout()
+            .map(|d| Instant::now() + d);
         return emit_portal_result_all(
             stream,
             &mut state.row_scratch,
@@ -166,7 +170,9 @@ fn execute_simple_statement(
         _ => None,
     };
     #[allow(clippy::disallowed_methods)]
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let deadline = state
+        .effective_statement_timeout()
+        .map(|d| Instant::now() + d);
     let prepared = rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
     let ast_extra_bytes = prepared
         .estimated_ast_bytes()
@@ -267,7 +273,9 @@ pub(super) fn stream_prepared_select(
     // Mark the snapshot used BEFORE streaming row 0 so a subsequent lock-wait conflict in the same
     // transaction can never advance the snapshot past rows already sent to the client (ADR-0082).
     state.sql.mark_snapshot_used();
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let deadline = state
+        .effective_statement_timeout()
+        .map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let statement = session_statement(state, deadline);
 
@@ -330,7 +338,7 @@ pub(super) fn run_copy_from_stdin(
     let statement = session_statement(state, deadline);
     let shutdown = Arc::clone(&state.shutdown);
     let frame_timeout = state.frame_timeout;
-    let statement_timeout = state.statement_timeout;
+    let statement_timeout = state.effective_statement_timeout();
     let SessionState {
         engine,
         session,
@@ -420,10 +428,8 @@ pub(super) fn execute_prepared_sql(
     deadline: Option<Instant>,
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
-    if prepared.is_maintenance() && !state.allow_maintenance {
-        return Err(Error::PermissionDenied {
-            message: "maintenance statements (CHECKPOINT, COMPACT) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
-        });
+    if prepared.is_maintenance() {
+        rizzdb_query::check_maintenance_allowed(state.allow_maintenance)?;
     }
     if prepared.is_maintenance() && (state.in_transaction() || in_multi_simple) {
         return Err(Error::InvalidQuery {
