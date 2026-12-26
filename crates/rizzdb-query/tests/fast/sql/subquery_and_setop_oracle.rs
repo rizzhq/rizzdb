@@ -612,3 +612,155 @@ fn exec_subq_r6_correlated_filter_guards_apply_order_empty_where_and_spilled_win
         Err(Error::InvalidQuery { .. })
     ));
 }
+
+#[test]
+fn exec_subq_r7_probe_having_defer_short_circuit_and_in_lhs_oracle() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x50B7)), EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE empty_t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE empty_u (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT, flag BOOL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t VALUES (1, 0, 0), (2, 2, 1), (3, 4, 0)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO u VALUES (1, 2, false), (2, 2, true), (3, 4, false)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE SEQUENCE s_hav_r7").unwrap();
+
+    // 1. P0-1: `probe_is_empty` strips `JOIN ON` subqueries and plans directly via `select::plan`
+    // (no stack overflow / infinite mutual recursion on `JOIN ON (SELECT 1 / 0)`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT empty_t.id FROM empty_t JOIN u ON u.id = (SELECT 1 / 0)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT empty_t.id FROM empty_t LEFT JOIN u ON u.id = (SELECT 1 / 0)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT t.id FROM t JOIN u ON u.id = (SELECT 1 / 0)"
+        ),
+        Err(Error::DivisionByZero)
+    ));
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT t.id FROM t LEFT JOIN u ON u.id = (SELECT 1 / 0)"
+        ),
+        Err(Error::DivisionByZero)
+    ));
+
+    // 2. P1-1: `probe_is_empty` substitutes already-evaluated `WHERE` subqueries so
+    // `WHERE id IN (SELECT id FROM empty_u)` short-circuits `SELECT (SELECT 1 / 0)`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT 1 / 0) FROM t WHERE id IN (SELECT id FROM empty_u)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT (SELECT 1 / 0) FROM t WHERE id IN (SELECT id FROM u)"
+        ),
+        Err(Error::DivisionByZero)
+    ));
+
+    // 3. P0-2: `split_aggregate` defers post-`HAVING` `SELECT`/`ORDER BY` expressions above
+    // `HAVING` (`1 / g`, `nextval`, `(SELECT 1 / 0)`).
+    // Group `g = 0` is rejected by `HAVING` (`u.g` only has 2 and 4), so `1 / g` and `ORDER BY 1 / g`
+    // must NOT fail with DivisionByZero.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, 10 / g FROM t GROUP BY g \
+             HAVING EXISTS (SELECT 1 FROM u WHERE u.g = t.g) \
+             ORDER BY 10 / g"
+        ),
+        vec![
+            vec![Value::Int32(4), Value::Int32(2)],
+            vec![Value::Int32(2), Value::Int32(5)],
+        ]
+    );
+    // Sequence `nextval` advances ONLY for the 2 groups surviving `HAVING` (not for `g = 0`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, nextval('s_hav_r7') FROM t GROUP BY g \
+             HAVING EXISTS (SELECT 1 FROM u WHERE u.g = t.g) \
+             ORDER BY g"
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('s_hav_r7')"),
+        vec![vec![Value::Int64(3)]]
+    );
+    // When NO group passes correlated `HAVING`, `SELECT (SELECT 1 / 0)` returns 0 rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, (SELECT 1 / 0) FROM t GROUP BY g \
+             HAVING EXISTS (SELECT 1 FROM u WHERE u.g = t.g + 100)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    // 4. P1-2: Left-to-right `AND` short-circuiting across correlated conjuncts in `WHERE`,
+    // `INNER JOIN ON`, and `HAVING` (rows with `u.flag = false` and `t.x = 0` must not divide by 0).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT t.id FROM t \
+             WHERE (SELECT u.flag FROM u WHERE u.id = t.id) \
+               AND (SELECT 1 / t.x FROM u WHERE u.id = t.id) = 1"
+        ),
+        vec![vec![Value::Int32(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT t.id FROM t INNER JOIN u ON u.id = t.id \
+               AND (SELECT u2.flag FROM u u2 WHERE u2.id = t.id) \
+               AND (SELECT 1 / t.x FROM u u2 WHERE u2.id = t.id) = 1"
+        ),
+        vec![vec![Value::Int32(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g FROM t GROUP BY g \
+             HAVING EXISTS (SELECT 1 FROM u WHERE u.g = t.g AND u.flag) \
+                AND (SELECT 10 / t.g FROM u WHERE u.g = t.g LIMIT 1) = 5"
+        ),
+        vec![vec![Value::Int32(2)]]
+    );
+
+    // 5. P1-3: Uncorrelated scalar subquery on LHS of correlated `IN` plans and executes cleanly.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT t.id FROM t WHERE (SELECT 2) IN (SELECT u.id FROM u WHERE u.id = t.id)"
+        ),
+        vec![vec![Value::Int32(2)]]
+    );
+}

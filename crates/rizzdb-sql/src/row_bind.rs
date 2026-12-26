@@ -478,9 +478,9 @@ fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
 
 fn collect_select_slots(s: &crate::ir::BoundSelect, target_depth: u16, out: &mut Vec<usize>) {
     for cte in &s.ctes {
-        collect_select_slots(&cte.query, target_depth, out);
+        collect_select_slots(&cte.query, target_depth + 1, out);
         if let Some(rec) = &cte.recursive_term {
-            collect_select_slots(rec, target_depth, out);
+            collect_select_slots(rec, target_depth + 1, out);
         }
     }
     if let Some(from) = &s.from {
@@ -562,9 +562,9 @@ fn remap_select_slots(s: &mut crate::ir::BoundSelect, target_depth: u16, used: &
         }
     }
     for cte in &mut s.ctes {
-        remap_select_slots(&mut cte.query, target_depth, used);
+        remap_select_slots(&mut cte.query, target_depth + 1, used);
         if let Some(rec) = &mut cte.recursive_term {
-            remap_select_slots(rec, target_depth, used);
+            remap_select_slots(rec, target_depth + 1, used);
         }
     }
     if let Some(from) = &mut s.from {

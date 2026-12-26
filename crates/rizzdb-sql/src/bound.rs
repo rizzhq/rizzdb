@@ -933,6 +933,11 @@ fn bind_insert(
                 BoundInsertSource::Values(out)
             }
             InsertSource::Select(sel) => {
+                let target_types: Vec<DataType> = slots
+                    .iter()
+                    .map(|cid| def.columns[cid.index()].data_type)
+                    .collect();
+                crate::describe::hint_select_ast_params(sel, &target_types, params);
                 let mut bound = bind_and_coerce_select(catalog, sel, BindMode::Strict, params)?;
                 let got_cols = bound.output_schema.len();
                 if got_cols > slots.len() {

@@ -51,23 +51,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             SqlExpr::Cast { expr, target } => self.bind_cast_expr(expr, target, params)?,
             SqlExpr::Neg(inner) => {
                 let bound = self.bind_expr_inner(inner, params)?;
-                let ty = bound.expr_type();
-                TypedExpr::Neg {
-                    expr: Box::new(bound),
-                    ty,
-                }
+                return finish_neg(self.mode, bound);
             }
             SqlExpr::BinOp(op, a, b) => {
-                let mut lhs = self.bind_expr_inner(a, params)?;
-                let mut rhs = self.bind_expr_inner(b, params)?;
-                propagate_binary_param_types(&mut lhs, &mut rhs, params);
-                let ty = TypedExpr::infer_binop_type(*op, lhs.expr_type(), rhs.expr_type());
-                TypedExpr::BinOp {
-                    op: *op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                    ty,
-                }
+                let lhs = self.bind_expr_inner(a, params)?;
+                let rhs = self.bind_expr_inner(b, params)?;
+                return finish_binop(self.mode, *op, lhs, rhs, params);
             }
             SqlExpr::Cmp(op, a, b) => {
                 let mut lhs = self.bind_expr_inner(a, params)?;
@@ -75,6 +64,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 propagate_binary_param_types(&mut lhs, &mut rhs, params);
                 coerce_untyped_cmp_pair(&mut lhs, &mut rhs)?;
                 check_comparable_pair(&lhs, &rhs, &format!("{op:?}"))?;
+                check_ordered_json_cmp(&lhs, &rhs, !matches!(op, CmpOp::Eq | CmpOp::Ne))?;
                 TypedExpr::Cmp {
                     op: *op,
                     lhs: Box::new(lhs),
@@ -285,12 +275,53 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
             check_branch_types(name, &bound_args)?;
         }
-        if matches!(name, "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM") && bound_args.len() == 2 {
+        if matches!(name, "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" | "NULLIF")
+            && bound_args.len() == 2
+        {
             check_comparable_pair(&bound_args[0], &bound_args[1], name)?;
         }
         if matches!(name, "PG_IN_LIST" | "PG_BETWEEN") && bound_args.len() >= 2 {
             for rhs in &bound_args[1..] {
                 check_comparable_pair(&bound_args[0], rhs, name)?;
+                if name == "PG_BETWEEN" {
+                    check_ordered_json_cmp(&bound_args[0], rhs, true)?;
+                }
+            }
+        }
+        if matches!(name, "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST") && bound_args.len() >= 3 {
+            let ordered = matches!(
+                &bound_args[0],
+                TypedExpr::Literal(Value::Text(op), _) if !matches!(&**op, "=" | "<>" | "!=")
+            );
+            for rhs in &bound_args[2..] {
+                check_comparable_pair(&bound_args[1], rhs, name)?;
+                check_ordered_json_cmp(&bound_args[1], rhs, ordered)?;
+            }
+        }
+        if matches!(name, "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY") && bound_args.len() == 3 {
+            let ordered = matches!(
+                &bound_args[0],
+                TypedExpr::Literal(Value::Text(op), _) if !matches!(&**op, "=" | "<>" | "!=")
+            );
+            if let Some(DataType::Array(elem)) = bound_args[2].data_type() {
+                let elem_dt = elem.to_data_type();
+                if let Some(lhs_dt) = bound_args[1].data_type()
+                    && !matches!(
+                        bound_args[1],
+                        TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
+                    )
+                {
+                    if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt).is_none() {
+                        return Err(invalid(format!(
+                            "operator does not exist: {} {name} {}[]",
+                            lhs_dt.pg_type_name(),
+                            elem_dt.pg_type_name()
+                        )));
+                    }
+                    if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
+                        return Err(invalid("Json supports only = and <>"));
+                    }
+                }
             }
         }
         if matches!(
