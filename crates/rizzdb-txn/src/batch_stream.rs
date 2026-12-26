@@ -307,6 +307,24 @@ impl<'t> BatchStream<'t> {
         self.batches
     }
 
+    /// Byte bound for splitting a columnar move-through batch: [`crate::chunked::CHUNK_BYTES`]
+    /// when unmetered or when `batch` already fits in the statement's remaining query memory
+    /// budget, otherwise half the remaining budget so oversized columnar chunks split cleanly
+    /// before batch charging trips `MemoryBudgetExceeded` ahead of downstream spilling operators
+    /// (`ADR-0067`, `ADR-0080`).
+    fn move_through_byte_limit(&self, batch: &Batch) -> usize {
+        let stmt = self.txn.statement();
+        if let Some(rem) = stmt
+            .is_some()
+            .then(|| stmt.get().remaining_bytes())
+            .flatten()
+            && rizzdb_core::query_memory::batch_bytes(batch) > rem
+        {
+            return crate::chunked::CHUNK_BYTES.min(rem / 2);
+        }
+        crate::chunked::CHUNK_BYTES
+    }
+
     /// Moves `current` to `ready` once it is full: `target` rows or about
     /// [`crate::chunked::CHUNK_BYTES`] of values.
     fn full_check(&mut self) {
@@ -427,7 +445,10 @@ impl<'t> BatchStream<'t> {
         );
         let n = batch.row_ids.len();
         self.stats.stream_rows_moved += n as u64;
-        let step = self.batch_rows.min(rows_within_bytes(&batch));
+        let step = self.batch_rows.min(rows_within_bytes(
+            &batch,
+            self.move_through_byte_limit(&batch),
+        ));
         if n <= step {
             self.ready.push_back(batch);
             return;
@@ -536,9 +557,9 @@ fn row_bytes(batch: &Batch) -> usize {
     (rizzdb_core::query_memory::batch_bytes(batch) / batch.row_ids.len().max(1)).max(1)
 }
 
-/// The rows of `batch` that fit in about [`crate::chunked::CHUNK_BYTES`] (at least 1).
-fn rows_within_bytes(batch: &Batch) -> usize {
-    (crate::chunked::CHUNK_BYTES / row_bytes(batch)).max(1)
+/// The rows of `batch` that fit in about `byte_limit` (at least 1).
+fn rows_within_bytes(batch: &Batch, byte_limit: usize) -> usize {
+    (byte_limit / row_bytes(batch)).max(1)
 }
 
 impl Drop for BatchStream<'_> {

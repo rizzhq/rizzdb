@@ -786,19 +786,33 @@ fn window_operator_respects_memory_budget_and_cancellation() {
     )
     .unwrap();
 
-    // Tight pool rejects excessive window buffering without leaking reservations.
-    let tight_pool = Arc::new(QueryMemoryPool::new(64 * 1024));
-    let st = Arc::new(Statement::new().metered(Some(&tight_pool)));
+    // 64 KiB tight pool spills cleanly across all 3,000 rows without leaking reservations.
+    let spill_pool = Arc::new(QueryMemoryPool::new(64 * 1024));
+    let (spilled_rows, spill_bytes, _) = stream_under_pool(
+        &engine,
+        &spill_pool,
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id), SUM(id) OVER (PARTITION BY grp) FROM win_mem",
+    );
+    assert_eq!(spilled_rows.len(), 3000);
+    assert!(
+        spill_bytes > 0,
+        "expected 3000-row window operator to spill under 64 KiB pool"
+    );
+    assert_eq!(spill_pool.used(), 0, "window operator leaked memory");
+
+    // Impossibly tight 256-byte pool rejects cleanly without leaking reservations.
+    let tiny_pool = Arc::new(QueryMemoryPool::new(256));
+    let st = Arc::new(Statement::new().metered(Some(&tiny_pool)));
     let ro = engine.begin_read_only();
     let err = st
         .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
-        .expect_err("window operator over 3000 wide rows should hit 64 KiB budget");
+        .expect_err("window operator under 256 B budget must fail with MemoryBudgetExceeded");
     drop(ro);
     assert!(
         matches!(err, Error::MemoryBudgetExceeded { .. }),
         "expected MemoryBudgetExceeded, got {err:?}"
     );
-    assert_eq!(tight_pool.used(), 0, "window operator leaked memory");
+    assert_eq!(tiny_pool.used(), 0, "window operator leaked memory");
 
     // Pre-cancelled statement aborts cooperatively.
     let cancel = Arc::new(AtomicBool::new(true));

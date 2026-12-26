@@ -292,3 +292,71 @@ fn stream_edges() {
         assert_eq!(stream.batches(), 2);
     }
 }
+
+#[test]
+fn column_move_through_splits_batches_within_query_memory_pool() {
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        column_primary_tables: vec!["wide".to_owned()],
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(9)), cfg).unwrap();
+    let (t, _) = e.create_table(items("wide")).unwrap();
+    let payload = "x".repeat(256);
+    let mut tx = e.begin();
+    for k in 0..800 {
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::text(&payload),
+                Value::Int64(k),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint().unwrap();
+
+    struct BudgetRes(usize);
+    impl rizzdb_core::ctx::Resources for BudgetRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, _bytes: usize) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {}
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+        fn remaining_bytes(&self) -> Option<usize> {
+            Some(self.0)
+        }
+    }
+
+    let cols = [ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)];
+    let ro = e.begin_read_only();
+    let _guard = ro.enter_statement(rizzdb_core::ctx::SharedResources::new(Arc::new(BudgetRes(
+        64 * 1024,
+    ))));
+    let mut total_rows = 0usize;
+    let mut batch_count = 0usize;
+    let mut max_batch_bytes = 0usize;
+    for batch in ro.table_columns(t, &cols, &[]).unwrap() {
+        let batch = batch.unwrap();
+        total_rows += batch.row_ids.len();
+        batch_count += 1;
+        max_batch_bytes = max_batch_bytes.max(rizzdb_core::query_memory::batch_bytes(&batch));
+    }
+    assert_eq!(total_rows, 800);
+    assert!(
+        batch_count > 1,
+        "expected columnar chunk (>200 KiB) to split under 64 KiB pool"
+    );
+    assert!(
+        max_batch_bytes <= 64 * 1024,
+        "expected every emitted columnar batch to fit within 64 KiB pool, got {max_batch_bytes} bytes"
+    );
+}

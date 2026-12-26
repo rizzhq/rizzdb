@@ -326,13 +326,14 @@ fn soft_memory_limit_evicts_block_cache_and_rejects_oversized_query_with_53200()
         "expected warmed BlockCache > 0 B before soft-limit test"
     );
 
-    // Arm a tight soft ceiling right at the current live allocated bytes so an oversized sort
-    // triggers real cache eviction (reclaim_for_soft_limit -> cache_target shrink) and then
-    // rejects cleanly with SQLSTATE 53200 without aborting.
+    // Arm a tight soft ceiling right at the current live allocated bytes so an unspillable
+    // oversized aggregation (~800 KiB single-string output) triggers real cache eviction
+    // (reclaim_for_soft_limit -> cache_target shrink) and then rejects cleanly with SQLSTATE 53200
+    // without aborting.
     let baseline_live = ALLOC.live() as u64;
     mem_mgr.set_soft_process_limit(baseline_live.saturating_add(16 * 1024));
 
-    let (_, errs) = run_simple_query(&mut conn, "SELECT id, body FROM big ORDER BY body DESC");
+    let (_, errs) = run_simple_query(&mut conn, "SELECT STRING_AGG(body, ',') FROM big");
     assert!(
         errs.iter().any(|c| c == "53200"),
         "expected SQLSTATE 53200 under soft memory ceiling, got {errs:?}"
