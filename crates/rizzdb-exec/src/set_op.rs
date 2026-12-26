@@ -86,6 +86,7 @@ enum UnionDistinctState<'a> {
         input: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
         seen: HashSet<Vec<SqlSetKey>>,
         held: Reservation<'a>,
+        max_batch_bytes: usize,
     },
     Spilled(Box<SpilledDistinctIter<'a>>),
     Done,
@@ -102,6 +103,7 @@ impl<'a> UnionDistinctIter<'a> {
                 input,
                 seen: HashSet::new(),
                 held: Reservation::new(rc),
+                max_batch_bytes: 0,
             },
             rc,
             storage,
@@ -127,7 +129,12 @@ impl Iterator for UnionDistinctIter<'_> {
                     }
                     return next;
                 }
-                UnionDistinctState::InMem { input, seen, held } => {
+                UnionDistinctState::InMem {
+                    input,
+                    seen,
+                    held,
+                    max_batch_bytes,
+                } => {
                     let batch = match input.next()? {
                         Ok(b) => b,
                         Err(e) => {
@@ -138,6 +145,9 @@ impl Iterator for UnionDistinctIter<'_> {
                     if batch.is_empty() {
                         continue;
                     }
+                    *max_batch_bytes = (*max_batch_bytes).max(
+                        rizzdb_core::query_memory::columns_bytes(batch.columns(), batch.len()),
+                    );
                     let mut keep = Vec::new();
                     let mut spill_from: Option<usize> = None;
                     for r in 0..batch.len() {
@@ -174,7 +184,17 @@ impl Iterator for UnionDistinctIter<'_> {
                         }
                     }
 
-                    if let Some(start_r) = spill_from {
+                    let proactive_spill = spill_from.is_none()
+                        && !seen.is_empty()
+                        && self.storage.create_spill_file().is_some()
+                        && self.rc.remaining_bytes().is_some_and(|rem| {
+                            rem < (*max_batch_bytes)
+                                .max(OUT_BATCH_BYTES)
+                                .max(self.rc.scan_batch_headroom())
+                                .saturating_add(8192)
+                        });
+
+                    if spill_from.is_some() || proactive_spill {
                         let types: Vec<DataType> =
                             batch.columns().iter().map(Column::data_type).collect();
                         let width = types.len();
@@ -189,16 +209,18 @@ impl Iterator for UnionDistinctIter<'_> {
                             mut input,
                             seen,
                             held,
+                            ..
                         } = std::mem::replace(&mut self.state, UnionDistinctState::Done)
                         else {
                             unreachable!();
                         };
                         drop(held);
+                        let buffered = spill_from.map(|start_r| (&batch, start_r));
                         match SpilledDistinctIter::new(
                             width,
                             types,
                             seen,
-                            Some((&batch, start_r)),
+                            buffered,
                             &mut *input,
                             self.rc,
                             self.storage,

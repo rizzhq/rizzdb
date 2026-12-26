@@ -517,73 +517,94 @@ impl JoinPlan {
             cur_probe_types.extend(leaves[j + 1].carried_types());
         }
         let orig_probe_keys0 = steps[0].probe_keys.clone();
-        let first_res = first_join(env, storage, &leaves, &mut steps[0], &mut held, can_spill)?;
         let mut spill_needed = false;
         let mut hashed = Vec::with_capacity(steps.len());
         let mut source = SourceRows::Empty;
         let empty = |kind: JoinKind, b: &Build| {
             b.len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi)
         };
-        if let Some((src, build0, swapped)) = first_res {
-            source = if empty(steps[0].kind, &build0) {
-                SourceRows::Empty
-            } else {
-                src
-            };
-            let h0 = if can_spill {
-                Hashed::try_new(build0, swapped, steps[0].kind, &mut held)?
-            } else {
-                Some(Hashed::new(build0, swapped, steps[0].kind, &mut held)?)
-            };
-            if let Some(h0) = h0 {
-                hashed.push(h0);
-                for (j, st) in steps.iter().enumerate().skip(1) {
-                    let bkeys: Vec<JoinKey> = st
-                        .build_keys
-                        .iter()
-                        .map(|k| k.to_join_key(leaves[j + 1]))
-                        .collect();
-                    let maybe = if can_spill {
-                        try_build_leaf(env, storage, leaves[j + 1], &bkeys, None, &mut held)?
+        {
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            let in_mem: Result<()> = (|| {
+                let first_res =
+                    first_join(env, storage, &leaves, &mut steps[0], &mut held, can_spill)?;
+                if let Some((src, build0, swapped)) = first_res {
+                    source = if empty(steps[0].kind, &build0) {
+                        SourceRows::Empty
                     } else {
-                        Some(build_leaf(
-                            env,
-                            storage,
-                            leaves[j + 1],
-                            &bkeys,
-                            None,
-                            &mut held,
-                        )?)
+                        src
                     };
-                    match maybe {
-                        Some(build) => {
-                            if empty(st.kind, &build) {
-                                source = SourceRows::Empty;
-                            }
-                            let h = if can_spill {
-                                Hashed::try_new(build, false, st.kind, &mut held)?
+                    let h0 = if can_spill {
+                        Hashed::try_new(build0, swapped, steps[0].kind, &mut held)?
+                    } else {
+                        Some(Hashed::new(build0, swapped, steps[0].kind, &mut held)?)
+                    };
+                    if let Some(h0) = h0 {
+                        hashed.push(h0);
+                        for (j, st) in steps.iter().enumerate().skip(1) {
+                            let bkeys: Vec<JoinKey> = st
+                                .build_keys
+                                .iter()
+                                .map(|k| k.to_join_key(leaves[j + 1]))
+                                .collect();
+                            let maybe = if can_spill {
+                                try_build_leaf(
+                                    env,
+                                    storage,
+                                    leaves[j + 1],
+                                    &bkeys,
+                                    None,
+                                    &mut held,
+                                )?
                             } else {
-                                Some(Hashed::new(build, false, st.kind, &mut held)?)
+                                Some(build_leaf(
+                                    env,
+                                    storage,
+                                    leaves[j + 1],
+                                    &bkeys,
+                                    None,
+                                    &mut held,
+                                )?)
                             };
-                            match h {
-                                Some(h) => hashed.push(h),
+                            match maybe {
+                                Some(build) => {
+                                    if empty(st.kind, &build) {
+                                        source = SourceRows::Empty;
+                                    }
+                                    let h = if can_spill {
+                                        Hashed::try_new(build, false, st.kind, &mut held)?
+                                    } else {
+                                        Some(Hashed::new(build, false, st.kind, &mut held)?)
+                                    };
+                                    match h {
+                                        Some(h) => hashed.push(h),
+                                        None => {
+                                            spill_needed = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 None => {
                                     spill_needed = true;
                                     break;
                                 }
                             }
                         }
-                        None => {
-                            spill_needed = true;
-                            break;
-                        }
+                    } else {
+                        spill_needed = true;
                     }
+                } else {
+                    spill_needed = true;
                 }
-            } else {
-                spill_needed = true;
+                Ok(())
+            })();
+            match in_mem {
+                Ok(()) => {}
+                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                    spill_needed = true;
+                }
+                Err(e) => return Err(e),
             }
-        } else {
-            spill_needed = true;
         }
         if !spill_needed
             && can_spill

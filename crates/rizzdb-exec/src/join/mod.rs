@@ -890,6 +890,7 @@ impl Build {
     ) -> Result<Option<Self>> {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
+        let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
         let (cols, table) = match Self::build_table(env, cols, len, keys) {
             Ok(v) => v,
             Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) => return Ok(None),

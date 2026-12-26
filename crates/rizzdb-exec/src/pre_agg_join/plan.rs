@@ -6,7 +6,7 @@ use rizzdb_core::ast::{AggFunc, CmpOp};
 use rizzdb_core::{CastTarget, ColumnId, DataType, TableDef, TableId};
 use rizzdb_sql::{
     AggregatePlan, BindScope, BoundFrom, BoundOrderTarget, BoundSelect, ColumnBinding, PlanAgg,
-    ScopeId, SlotId, SqlArithOp, TypedExpr,
+    ScopeId, SlotId, TypedExpr,
 };
 
 use crate::aggregate;
@@ -657,15 +657,6 @@ fn expr_is_stage1_infallible(e: &TypedExpr) -> bool {
                     ty.as_data_type(),
                     Some(DataType::Float32 | DataType::Float64)
                 )
-        }
-        TypedExpr::BinOp { op, lhs, rhs, ty } => {
-            matches!(op, SqlArithOp::Add | SqlArithOp::Sub | SqlArithOp::Mul)
-                && matches!(
-                    ty.as_data_type(),
-                    Some(DataType::Float32 | DataType::Float64)
-                )
-                && expr_is_stage1_infallible(lhs)
-                && expr_is_stage1_infallible(rhs)
         }
         TypedExpr::Func { name, args, .. }
             if name.eq_ignore_ascii_case("COALESCE") || name.eq_ignore_ascii_case("NULLIF") =>

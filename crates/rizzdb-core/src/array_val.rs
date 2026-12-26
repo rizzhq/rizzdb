@@ -484,6 +484,168 @@ impl Iterator for ArrayIter<'_> {
 
 impl ExactSizeIterator for ArrayIter<'_> {}
 
+impl ArrayVal {
+    /// Whether `self` and `other` have SQL-compatible element families (same tag, both numeric,
+    /// or both temporal; `ADR-0026`, `ADR-0104`).
+    #[inline]
+    #[must_use]
+    pub fn same_sql_family(&self, other: &Self) -> bool {
+        sql_set_family(self.0[0]) == sql_set_family(other.0[0])
+    }
+
+    /// Cross-type SQL array comparison (`ARRAY[1::int]` vs `ARRAY[1::bigint]`, mixed numeric or
+    /// temporal element types; `ADR-0026`, `ADR-0104`).
+    ///
+    /// Matches PostgreSQL `array_cmp`: row-major element comparison with inner `NULL` sorting
+    /// LAST (`NULL > non-NULL`), then `nitems`, `ndim`, `dims[i]`, `lbounds[i]`. Returns
+    /// [`Error::InvalidQuery`] when element types belong to incompatible SQL families.
+    pub fn cmp_mixed(&self, other: &Self) -> Result<Ordering> {
+        if !self.same_sql_family(other) {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "comparison of {:?} with {:?}",
+                    DataType::Array(self.elem_type()),
+                    DataType::Array(other.elem_type()),
+                ),
+            });
+        }
+        if self.0 == other.0 {
+            return Ok(Ordering::Equal);
+        }
+        if self.elem_tag() == other.elem_tag() {
+            return Ok(self.cmp(other));
+        }
+        let mut it1 = self.iter();
+        let mut it2 = other.iter();
+        loop {
+            match (it1.next(), it2.next()) {
+                (Some(a), Some(b)) => {
+                    let ord = match (&a, &b) {
+                        (Value::Null, Value::Null) => Ordering::Equal,
+                        (Value::Null, _) => Ordering::Greater,
+                        (_, Value::Null) => Ordering::Less,
+                        _ => a.sql_cmp_mixed(&b)?.unwrap_or(Ordering::Equal),
+                    };
+                    if ord != Ordering::Equal {
+                        return Ok(ord);
+                    }
+                }
+                (None, Some(_)) => return Ok(Ordering::Less),
+                (Some(_), None) => return Ok(Ordering::Greater),
+                (None, None) => break,
+            }
+        }
+        let ndim_ord = self.ndims().cmp(&other.ndims());
+        if ndim_ord != Ordering::Equal {
+            return Ok(ndim_ord);
+        }
+        let dims_ord = self.dims().cmp(&other.dims());
+        if dims_ord != Ordering::Equal {
+            return Ok(dims_ord);
+        }
+        Ok(self.lbounds().cmp(&other.lbounds()))
+    }
+
+    /// Cross-type total ordering for `ORDER BY` over arrays (`ADR-0026`, `ADR-0104`).
+    #[must_use]
+    pub fn order_cmp(&self, other: &Self) -> Ordering {
+        if self.0 == other.0 {
+            return Ordering::Equal;
+        }
+        let fam_ord = sql_set_family(self.elem_tag()).cmp(&sql_set_family(other.elem_tag()));
+        if fam_ord != Ordering::Equal {
+            return fam_ord;
+        }
+        if self.elem_tag() == other.elem_tag() {
+            return self.cmp(other);
+        }
+        let mut it1 = self.iter();
+        let mut it2 = other.iter();
+        loop {
+            match (it1.next(), it2.next()) {
+                (Some(a), Some(b)) => {
+                    let ord = match (&a, &b) {
+                        (Value::Null, Value::Null) => Ordering::Equal,
+                        (Value::Null, _) => Ordering::Greater,
+                        (_, Value::Null) => Ordering::Less,
+                        _ => a.sql_order_cmp(&b),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (None, None) => break,
+            }
+        }
+        let ndim_ord = self.ndims().cmp(&other.ndims());
+        if ndim_ord != Ordering::Equal {
+            return ndim_ord;
+        }
+        let dims_ord = self.dims().cmp(&other.dims());
+        if dims_ord != Ordering::Equal {
+            return dims_ord;
+        }
+        self.lbounds().cmp(&other.lbounds())
+    }
+
+    /// Cross-type SQL set equality (`DISTINCT`, `GROUP BY`, `UNION`, hash join) consistent with
+    /// [`Self::sql_set_hash`] (`ADR-0026`, `ADR-0104`).
+    #[must_use]
+    pub fn sql_set_eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        if !self.same_sql_family(other) {
+            return false;
+        }
+        if self.ndims() != other.ndims()
+            || self.cardinality() != other.cardinality()
+            || self.dims() != other.dims()
+            || self.lbounds() != other.lbounds()
+        {
+            return false;
+        }
+        self.iter().zip(other.iter()).all(|(a, b)| a.sql_set_eq(&b))
+    }
+
+    /// Cross-type SQL set hash consistent with [`Self::sql_set_eq`] (`ADR-0026`, `ADR-0104`).
+    pub fn sql_set_hash<H: Hasher>(&self, state: &mut H) {
+        0xE0_u8.hash(state);
+        sql_set_family(self.elem_tag()).hash(state);
+        self.cardinality().hash(state);
+        for v in self.iter() {
+            match v {
+                Value::Null => 0u8.hash(state),
+                other => {
+                    1u8.hash(state);
+                    other.sql_set_hash(state);
+                }
+            }
+        }
+        self.ndims().hash(state);
+        self.dims().hash(state);
+        self.lbounds().hash(state);
+    }
+}
+
+#[inline]
+const fn sql_set_family(tag: u8) -> u8 {
+    match tag {
+        ArrayElemType::TAG_INT16
+        | ArrayElemType::TAG_INT32
+        | ArrayElemType::TAG_INT64
+        | ArrayElemType::TAG_FLOAT32
+        | ArrayElemType::TAG_FLOAT64
+        | ArrayElemType::TAG_DECIMAL => 0xE1,
+        ArrayElemType::TAG_DATE | ArrayElemType::TAG_TIMESTAMP | ArrayElemType::TAG_TIMESTAMPTZ => {
+            0xE2
+        }
+        other => other,
+    }
+}
+
 impl PartialEq for ArrayVal {
     fn eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {
@@ -492,8 +654,12 @@ impl PartialEq for ArrayVal {
         if self.elem_tag() != other.elem_tag() {
             return false;
         }
-        // Only Decimal has multiple canonical byte representations for equal values (`1.0` vs `1.00`).
-        if self.elem_tag() == ArrayElemType::TAG_DECIMAL {
+        // Decimal (`1.0` vs `1.00`) and Float (`-0.0` vs `+0.0`, NaN payloads) have multiple
+        // canonical byte representations for equal values.
+        if matches!(
+            self.elem_tag(),
+            ArrayElemType::TAG_DECIMAL | ArrayElemType::TAG_FLOAT32 | ArrayElemType::TAG_FLOAT64
+        ) {
             self.cmp(other) == Ordering::Equal
         } else {
             false

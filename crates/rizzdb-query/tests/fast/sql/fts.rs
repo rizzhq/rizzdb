@@ -1757,44 +1757,49 @@ fn final_blind_audit_p0_regressions() {
         tx.commit().unwrap();
     }
     let tight_pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
-    let err_limit = {
+    // Unordered PK-lookup joins (with and without LIMIT) exceed 64 KiB during speculative
+    // DriveLeft PK batching, fall back cleanly via SpeculativeGuard to GraceJoinStep, and stay
+    // strictly within the 64 KiB pool.
+    for sql in [
+        "SELECT o.id, p.payload FROM pj_orders o \
+         INNER JOIN pj_products p ON o.prod_id = p.id \
+         WHERE p.flag = 1 LIMIT 1000",
+        "SELECT o.id, p.payload FROM pj_orders o \
+         INNER JOIN pj_products p ON o.prod_id = p.id \
+         WHERE p.flag = 1",
+    ] {
+        let st = tight_pool.statement();
+        let res = {
+            let tx = engine.begin();
+            st.run(&tx, || execute_sql_query(&tx, sql))
+        }
+        .unwrap_or_else(|e| {
+            panic!("64 KiB spillable PK-lookup join should fall back to Grace hash join: {e:?}")
+        });
+        assert_eq!(res.row_count(), 0);
+        assert!(st.peak_charged() <= 64 * 1024);
+        assert_eq!(tight_pool.used(), 0);
+    }
+    // Non-spilling ordered LIMIT PK-lookup join (`fill_window`) must still reject the 800 KiB
+    // lookup batch with MemoryBudgetExceeded even though `WHERE p.flag = 1` discards all rows.
+    let err_window = {
         let st = tight_pool.statement();
         let tx = engine.begin();
         st.run(&tx, || {
             execute_sql_query(
                 &tx,
                 "SELECT o.id, p.payload FROM pj_orders o \
-             INNER JOIN pj_products p ON o.prod_id = p.id \
-             WHERE p.flag = 1 LIMIT 1000",
+                 INNER JOIN pj_products p ON o.prod_id = p.id \
+                 WHERE p.flag = 1 ORDER BY o.id LIMIT 1000",
             )
         })
     };
     assert!(
         matches!(
-            err_limit,
+            err_window,
             Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
         ),
-        "LIMIT PK-lookup join must honor QueryMemoryPool, got {err_limit:?}"
-    );
-    assert_eq!(tight_pool.used(), 0);
-    let err_nolimit = {
-        let st = tight_pool.statement();
-        let tx = engine.begin();
-        st.run(&tx, || {
-            execute_sql_query(
-                &tx,
-                "SELECT o.id, p.payload FROM pj_orders o \
-             INNER JOIN pj_products p ON o.prod_id = p.id \
-             WHERE p.flag = 1",
-            )
-        })
-    };
-    assert!(
-        matches!(
-            err_nolimit,
-            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
-        ),
-        "non-LIMIT PK-lookup join must honor QueryMemoryPool, got {err_nolimit:?}"
+        "ordered LIMIT PK-lookup join must honor QueryMemoryPool, got {err_window:?}"
     );
     assert_eq!(tight_pool.used(), 0);
 

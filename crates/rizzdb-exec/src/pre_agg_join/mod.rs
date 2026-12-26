@@ -343,19 +343,23 @@ impl PreAggJoin {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
-        if let Some(tn) = &self.top_n {
-            debug_assert_eq!(self.dims.len(), 1);
-            return self.run_top_n(tn, env, storage).map(Some);
-        }
-
         let can_spill = storage.create_spill_file().is_some();
         // Single speculative fallback boundary: before any row is emitted, hold a
-        // `SpeculativeGuard` so any `MemoryBudgetExceeded` across `prescan_dim`, Stage-1
-        // `fold_keyed` (including storage `ReadBudget` charges), `match_dim_rows`, or Stage-2
-        // `run_reagg` drops all local reservations without latching `Statement::account.exceeded`
-        // and returns `Ok(None)` so the caller falls back to Grace hash join + spilled
-        // `HashAggregate`.
+        // `SpeculativeGuard` so any `MemoryBudgetExceeded` across `run_top_n`, `prescan_dim`,
+        // Stage-1 `fold_keyed` (including storage `ReadBudget` charges), `match_dim_rows`, or
+        // Stage-2 `run_reagg` drops all local reservations without latching
+        // `Statement::account.exceeded` and returns `Ok(None)` so the caller falls back to Grace
+        // hash join + spilled `HashAggregate`.
         let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+        if let Some(tn) = &self.top_n {
+            debug_assert_eq!(self.dims.len(), 1);
+            match self.run_top_n(tn, env, storage) {
+                Ok(Some(iter)) => return Ok(Some(iter)),
+                Ok(None) => {}
+                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
         match self.try_run_speculative(env, storage, can_spill) {
             Ok(iter) => Ok(iter),
             Err(Error::MemoryBudgetExceeded { .. }) if can_spill => Ok(None),
@@ -589,14 +593,22 @@ impl PreAggJoin {
     /// Stage 2 with Top-N early stop (single-dimension, PK-preserving): order compact Stage-1 rows
     /// by `ORDER BY`, probe `dim` via `pk_points` in small batches, and stop once `tn.keep`
     /// matching `dim` rows are collected.
+    ///
+    /// Returns `Ok(None)` if any Stage-1 group overflows a widened `SUM` narrow output type so the
+    /// caller falls back to full Stage-2 dimension join (dropping unmatched groups before narrowing
+    /// and surfacing `NumericOverflow` on matched groups even when beyond `LIMIT`/`HAVING`).
     fn run_top_n<'a>(
         &'a self,
         tn: &TopNPlan,
         env: Env<'a>,
         storage: &'a dyn Storage,
-    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+    ) -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
+        let has_widened = self.narrow_sums.iter().any(Option::is_some);
         if tn.keep == 0 {
-            return Ok(Box::new(std::iter::empty()));
+            if has_widened {
+                return Ok(None);
+            }
+            return Ok(Some(Box::new(std::iter::empty())));
         }
         let stage1_cols = self.fact_agg.types().len();
         let mut sort_specs: Vec<(usize, Order)> = Vec::with_capacity(tn.order_exprs.len());
@@ -632,6 +644,22 @@ impl PreAggJoin {
                 continue;
             }
             let _t = profile::timer(Phase::Aggregate);
+            if has_widened {
+                let fk_col = &batch.columns()[0];
+                for (j, target) in self.narrow_sums.iter().enumerate() {
+                    let Some(target) = *target else {
+                        continue;
+                    };
+                    let agg_col = &batch.columns()[1 + j];
+                    for r in 0..len {
+                        if fk_col.get(r) != Value::Null
+                            && target.finish_sum_value(agg_col.get(r)).is_err()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
             let prepared = if !needs_row_eval {
                 batch
             } else {
@@ -721,14 +749,14 @@ impl PreAggJoin {
                 storage,
                 TopNStage2Source::Spilled(sorted),
             );
-            return Ok(Box::new(iter));
+            return Ok(Some(Box::new(iter)));
         }
 
         // Fast in-memory columnar partial-selection path (zero per-row `Vec<Value>` allocations
         // and O(N) selection instead of O(N log N) full sort), streamed lazily one Stage-2 batch
         // at a time.
         if buffered.is_empty() {
-            return Ok(Box::new(std::iter::empty()));
+            return Ok(Some(Box::new(std::iter::empty())));
         }
         if buffered.len() == 1 {
             let batch = buffered.pop().expect("len == 1");
@@ -745,7 +773,7 @@ impl PreAggJoin {
                     storage,
                     TopNStage2Source::Spilled(s.finish()?),
                 );
-                return Ok(Box::new(iter));
+                return Ok(Some(Box::new(iter)));
             }
             let fk_valid = batch.columns()[0].validity();
             let indices: Vec<u32> = if fk_valid.iter().all(|&v| v) {
@@ -771,7 +799,7 @@ impl PreAggJoin {
                     sort_specs,
                 },
             );
-            return Ok(Box::new(iter));
+            return Ok(Some(Box::new(iter)));
         }
         let total: usize = buffered.iter().map(ResultBatch::len).sum();
         let idx_bytes = total.saturating_mul(std::mem::size_of::<(u32, u32)>());
@@ -789,7 +817,7 @@ impl PreAggJoin {
                 storage,
                 TopNStage2Source::Spilled(s.finish()?),
             );
-            return Ok(Box::new(iter));
+            return Ok(Some(Box::new(iter)));
         }
         let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total.min(1 << 16));
         for (bi, b) in buffered.iter().enumerate() {
@@ -813,7 +841,7 @@ impl PreAggJoin {
                 sort_specs,
             },
         );
-        Ok(Box::new(iter))
+        Ok(Some(Box::new(iter)))
     }
 
     /// Probes every dimension for `rows` (using pre-scanned in-memory maps when present, or

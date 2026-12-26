@@ -606,6 +606,20 @@ pub(super) fn dict_match_lut(d: &Dict, pred: impl Fn(&str) -> bool) -> Vec<bool>
     lut
 }
 
+pub(super) fn try_dict_match_lut(
+    d: &Dict,
+    mut pred: impl FnMut(&str) -> Result<bool>,
+) -> Result<Vec<bool>> {
+    let mut lut = Vec::with_capacity(d.code_count().min(1 << 16));
+    for s in d.dict.iter() {
+        lut.push(pred(s.as_ref())?);
+    }
+    for s in d.extra() {
+        lut.push(pred(s.as_ref())?);
+    }
+    Ok(lut)
+}
+
 #[inline]
 pub(super) fn dict_apply_lut(d: &Dict, validity: &[bool], lut: &[bool], out: &mut Vec<bool>) {
     if all_valid(validity) {

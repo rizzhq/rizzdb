@@ -723,6 +723,7 @@ impl Aggregate {
         can_spill: bool,
         keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<KernelOutcome<'a>> {
+        let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
         let mem = if can_spill {
             Meter::new_spillable(env.rc)
         } else {
@@ -734,8 +735,21 @@ impl Aggregate {
         // from the last one's.
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        for batch in self.open_input(env, storage, keys)? {
-            let batch = batch?;
+        let input = match self.open_input(env, storage, keys) {
+            Ok(it) => it,
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                return Ok(KernelOutcome::Spill);
+            }
+            Err(e) => return Err(e),
+        };
+        for batch in input {
+            let batch = match batch {
+                Ok(b) => b,
+                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                    return Ok(KernelOutcome::Spill);
+                }
+                Err(e) => return Err(e),
+            };
             let len = batch.len();
             max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), len));
             let _t = profile::timer(Phase::Aggregate);
@@ -763,11 +777,17 @@ impl Aggregate {
                 // Release Aggregator memory before spilling.
                 return Ok(KernelOutcome::Spill);
             }
-            mem.check()?;
+            match mem.check() {
+                Ok(()) => {}
+                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                    return Ok(KernelOutcome::Spill);
+                }
+                Err(e) => return Err(e),
+            }
         }
         let (out, _) = match agg.finish() {
             Ok(v) => v,
-            Err(Error::MemoryBudgetExceeded { .. }) if mem.budget_exceeded() => {
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill || mem.budget_exceeded() => {
                 return Ok(KernelOutcome::Spill);
             }
             Err(Error::NumericOverflow) => return Ok(KernelOutcome::Overflow),
@@ -840,13 +860,27 @@ impl Aggregate {
         can_spill: bool,
         keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<RowsOutcome<'a>> {
+        let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
         let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        for batch in self.open_input(env, storage, keys)? {
-            let batch = batch?;
+        let input = match self.open_input(env, storage, keys) {
+            Ok(it) => it,
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                return Ok(RowsOutcome::Spill);
+            }
+            Err(e) => return Err(e),
+        };
+        for batch in input {
+            let batch = match batch {
+                Ok(b) => b,
+                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                    return Ok(RowsOutcome::Spill);
+                }
+                Err(e) => return Err(e),
+            };
             max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, batch.len() as u64);
@@ -867,10 +901,7 @@ impl Aggregate {
                             let bytes = GROUP_BYTES + kb * 2 + self.aggs.len() * 64;
                             if can_spill {
                                 if !held.try_grow(bytes)? {
-                                    if !groups.is_empty() {
-                                        return Ok(RowsOutcome::Spill);
-                                    }
-                                    held.grow(bytes)?;
+                                    return Ok(RowsOutcome::Spill);
                                 }
                             } else {
                                 held.grow(bytes)?;
@@ -907,7 +938,7 @@ impl Aggregate {
                             ),
                         };
                         if let Err(e) = res {
-                            if soft.hit {
+                            if soft.hit || matches!(e, Error::MemoryBudgetExceeded { .. }) {
                                 return Ok(RowsOutcome::Spill);
                             }
                             return Err(e);
