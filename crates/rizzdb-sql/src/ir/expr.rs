@@ -569,6 +569,8 @@ impl TypedExpr {
             | "PG_IS_NOT_TRUE"
             | "PG_IS_FALSE"
             | "PG_IS_NOT_FALSE"
+            | "PG_IS_UNKNOWN"
+            | "PG_IS_NOT_UNKNOWN"
             | "PG_BETWEEN"
             | "PG_IN_LIST"
             | "PG_CMP_ANY_LIST"

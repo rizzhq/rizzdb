@@ -321,6 +321,8 @@ pub(crate) fn tokenize_spanned_with_limit(
             }
             b'$' => {
                 if let Some(tag_end) = crate::scanner::match_dollar_tag(bytes, i) {
+                    let tag_name_len = tag_end - i - 2;
+                    Limit::IdentBytes.check(tag_name_len, || "dollar-quote tag".into())?;
                     let tag = &bytes[i..tag_end];
                     let content_start = tag_end;
                     i = tag_end;

@@ -303,14 +303,14 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
                     clause,
                     params,
                 )?;
-                let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
+                let dt = e.expr.describe_data_type().unwrap_or(DataType::Text);
                 cols.push((alias.clone().unwrap_or_else(|| col.column.clone()), dt));
                 out.push(ReturningItem::Expr(e));
             }
             SelectItem::Agg { .. } => return Err(not_allowed("aggregate functions are", clause)),
             SelectItem::Expr { expr, alias } => {
                 let e = binder.bind_inferring_with_catalog(catalog, expr, clause, params)?;
-                let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
+                let dt = e.expr.describe_data_type().unwrap_or(DataType::Text);
                 let out_name = alias.clone().unwrap_or_else(|| {
                     if let SqlExpr::Func { name, args } = expr
                         && name == "JSON_TEXT"

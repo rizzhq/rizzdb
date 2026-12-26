@@ -205,7 +205,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     distinct
                 }))
             }
-            "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" => {
+            "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE"
+            | "PG_IS_UNKNOWN" | "PG_IS_NOT_UNKNOWN" => {
                 if args.len() != 1 {
                     return Err(invalid(format!("{name} requires 1 argument")));
                 }
@@ -215,12 +216,16 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         "PG_IS_TRUE" => b,
                         "PG_IS_NOT_TRUE" => !b,
                         "PG_IS_FALSE" => !b,
-                        _ => b,
+                        "PG_IS_NOT_FALSE" => b,
+                        "PG_IS_UNKNOWN" => false,
+                        _ => true,
                     },
-                    Value::Null => matches!(name, "PG_IS_NOT_TRUE" | "PG_IS_NOT_FALSE"),
+                    Value::Null => {
+                        matches!(name, "PG_IS_NOT_TRUE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN")
+                    }
                     other => {
                         return Err(invalid(format!(
-                            "IS TRUE/FALSE requires Bool operand, found {:?}",
+                            "IS TRUE/FALSE/UNKNOWN requires Bool operand, found {:?}",
                             value_data_type(&other)
                         )));
                     }

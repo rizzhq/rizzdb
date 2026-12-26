@@ -131,6 +131,8 @@ fn skip_double_quoted(bytes: &[u8], pos: usize) -> Result<usize> {
 /// Scans a `$tag$...$tag$` dollar-quoted string starting at `pos` (`tag_end` is the end of the
 /// opening delimiter). Returns the index immediately after the closing delimiter.
 fn skip_dollar_quoted(bytes: &[u8], pos: usize, tag_end: usize) -> Result<usize> {
+    let tag_name_len = tag_end - pos - 2;
+    crate::Limit::IdentBytes.check(tag_name_len, || "dollar-quote tag".into())?;
     let tag = &bytes[pos..tag_end];
     let mut i = tag_end;
     while i + tag.len() <= bytes.len() {

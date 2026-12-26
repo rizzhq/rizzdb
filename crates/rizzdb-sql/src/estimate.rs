@@ -51,15 +51,12 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
                         .fold(0usize, usize::saturating_add),
                 )
                 .saturating_add(w.filter.as_deref().map_or(0, estimate_expr_bytes));
-            if let crate::parser::SqlWindowOver::Inline(spec) = &w.over {
-                b = b.saturating_add(
-                    spec.partition_by
-                        .iter()
-                        .map(estimate_expr_bytes)
-                        .fold(0usize, usize::saturating_add),
-                );
-                for (e, _) in &spec.order_by {
-                    b = b.saturating_add(estimate_expr_bytes(e));
+            match &w.over {
+                crate::parser::SqlWindowOver::Named(name) => {
+                    b = b.saturating_add(estimate_str_bytes(name));
+                }
+                crate::parser::SqlWindowOver::Inline(spec) => {
+                    b = b.saturating_add(estimate_window_spec_bytes(spec));
                 }
             }
             b
@@ -100,6 +97,36 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
         | SqlExpr::ArraySubquery(subquery) => estimate_select_bytes(subquery),
     };
     base.saturating_add(extra)
+}
+
+fn estimate_window_spec_bytes(spec: &crate::parser::SqlWindowSpec) -> usize {
+    let mut b = spec
+        .base_window
+        .as_deref()
+        .map_or(0, estimate_str_bytes)
+        .saturating_add(
+            spec.partition_by
+                .iter()
+                .map(estimate_expr_bytes)
+                .fold(0usize, usize::saturating_add),
+        );
+    for (e, _) in &spec.order_by {
+        b = b.saturating_add(estimate_expr_bytes(e));
+    }
+    if let Some(frame) = &spec.frame {
+        for bound in [&frame.start, &frame.end] {
+            match bound {
+                crate::parser::SqlWindowFrameBound::Preceding(e)
+                | crate::parser::SqlWindowFrameBound::Following(e) => {
+                    b = b.saturating_add(estimate_expr_bytes(e));
+                }
+                crate::parser::SqlWindowFrameBound::UnboundedPreceding
+                | crate::parser::SqlWindowFrameBound::CurrentRow
+                | crate::parser::SqlWindowFrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+    b
 }
 
 fn estimate_select_item_bytes(item: &SelectItem) -> usize {
@@ -186,6 +213,12 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     if let Some(h) = &select.having {
         b = b.saturating_add(estimate_expr_bytes(h));
     }
+    for (name, spec) in &select.windows {
+        b = b
+            .saturating_add(std::mem::size_of::<(String, crate::parser::SqlWindowSpec)>())
+            .saturating_add(estimate_str_bytes(name))
+            .saturating_add(estimate_window_spec_bytes(spec));
+    }
     for o in &select.order_by {
         b = b.saturating_add(std::mem::size_of::<OrderItem>());
         match &o.target {
@@ -215,6 +248,14 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     }
     for (_, _, branch) in &select.unions {
         b = b.saturating_add(estimate_select_bytes(branch));
+    }
+    for lc in &select.locking {
+        b = b.saturating_add(std::mem::size_of::<crate::parser::LockClause>());
+        for t in &lc.of_tables {
+            b = b
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(estimate_str_bytes(t));
+        }
     }
     b
 }

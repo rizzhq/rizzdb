@@ -24,13 +24,26 @@ impl TypeCoercer {
     /// `WHERE`, `GROUP BY`, `HAVING`, `SELECT` projections, `ORDER BY`, and `UNION` branches) and
     /// recomputes [`BoundSelect::output_schema`].
     #[must_use]
-    pub fn coerce_select(mut select: BoundSelect) -> BoundSelect {
+    pub fn coerce_select(select: BoundSelect) -> BoundSelect {
+        Self::coerce_select_impl::<true>(select)
+    }
+
+    /// Runs type coercion on `select`'s own expressions and union/recursive-CTE alignments,
+    /// assuming child [`BoundSelect`] nodes were already coerced by [`SqlBinder::bind_select`].
+    #[must_use]
+    pub(crate) fn coerce_select_local(select: BoundSelect) -> BoundSelect {
+        Self::coerce_select_impl::<false>(select)
+    }
+
+    fn coerce_select_impl<const RECURSE: bool>(mut select: BoundSelect) -> BoundSelect {
         select.ctes = select
             .ctes
             .into_iter()
             .map(|mut cte| {
-                cte.query = Self::coerce_select(cte.query);
-                cte.recursive_term = cte.recursive_term.map(Self::coerce_select);
+                if RECURSE {
+                    cte.query = Self::coerce_select_impl::<true>(cte.query);
+                    cte.recursive_term = cte.recursive_term.map(Self::coerce_select_impl::<true>);
+                }
                 if cte.recursive
                     && let Some(rec) = &mut cte.recursive_term
                 {
@@ -51,52 +64,54 @@ impl TypeCoercer {
                 cte
             })
             .collect();
-        select.from = select.from.map(Self::coerce_from);
+        select.from = select.from.map(Self::coerce_from::<RECURSE>);
         select.joins = select
             .joins
             .into_iter()
             .map(|j| BoundJoin {
                 kind: j.kind,
                 natural: j.natural,
-                right: Self::coerce_from(j.right),
-                on: j.on.map(Self::coerce_expr),
+                right: Self::coerce_from::<RECURSE>(j.right),
+                on: j.on.map(Self::coerce_expr_impl::<RECURSE>),
             })
             .collect();
         if let Some(f) = &mut select.filter {
-            Self::coerce_in_place(f);
+            Self::coerce_in_place::<RECURSE>(f);
         }
         for g in &mut select.group_by {
-            Self::coerce_in_place(g);
+            Self::coerce_in_place::<RECURSE>(g);
         }
         if let Some(h) = &mut select.having {
-            Self::coerce_in_place(h);
+            Self::coerce_in_place::<RECURSE>(h);
         }
         for p in &mut select.projections {
-            Self::coerce_in_place(&mut p.expr);
+            Self::coerce_in_place::<RECURSE>(&mut p.expr);
             if let Some(dt) = p.expr.describe_data_type() {
                 p.data_type = dt;
             }
         }
         for item in &mut select.order_by {
             if let BoundOrderTarget::Expr(e) = &mut item.target {
-                Self::coerce_in_place(e);
+                Self::coerce_in_place::<RECURSE>(e);
             }
         }
         if let Some(le) = &mut select.limit_expr {
-            Self::coerce_in_place(le);
+            Self::coerce_in_place::<RECURSE>(le);
         }
         if let Some(oe) = &mut select.offset_expr {
-            Self::coerce_in_place(oe);
+            Self::coerce_in_place::<RECURSE>(oe);
         }
-        select.unions = select
-            .unions
-            .into_iter()
-            .map(|ub| BoundUnionBranch {
-                op: ub.op,
-                all: ub.all,
-                select: Self::coerce_select(ub.select),
-            })
-            .collect();
+        if RECURSE {
+            select.unions = select
+                .unions
+                .into_iter()
+                .map(|ub| BoundUnionBranch {
+                    op: ub.op,
+                    all: ub.all,
+                    select: Self::coerce_select_impl::<true>(ub.select),
+                })
+                .collect();
+        }
 
         // Unify output schema across UNION branches and insert explicit Casts on mismatched arms.
         let mut output_schema = std::mem::take(&mut select.output_schema);
@@ -135,14 +150,16 @@ impl TypeCoercer {
         select
     }
 
-    fn coerce_from(from: BoundFrom) -> BoundFrom {
+    fn coerce_from<const RECURSE: bool>(from: BoundFrom) -> BoundFrom {
         match from {
             BoundFrom::Subquery {
-                query,
+                mut query,
                 qualifier,
                 mut columns,
             } => {
-                let query = Box::new(Self::coerce_select(*query));
+                if RECURSE {
+                    query = Box::new(Self::coerce_select_impl::<true>(*query));
+                }
                 for (dst, src) in columns.iter_mut().zip(&query.output_schema) {
                     dst.1 = src.1;
                 }
@@ -160,7 +177,10 @@ impl TypeCoercer {
                 with_ordinality,
             } => BoundFrom::TableFunc {
                 name,
-                args: args.into_iter().map(Self::coerce_expr).collect(),
+                args: args
+                    .into_iter()
+                    .map(Self::coerce_expr_impl::<RECURSE>)
+                    .collect(),
                 qualifier,
                 columns,
                 with_ordinality,
@@ -170,14 +190,18 @@ impl TypeCoercer {
     }
 
     /// [`TypeCoercer::coerce_expr`] on `expr` where it stands.
-    fn coerce_in_place(expr: &mut TypedExpr) {
+    fn coerce_in_place<const RECURSE: bool>(expr: &mut TypedExpr) {
         let e = std::mem::replace(expr, TypedExpr::Literal(Value::Null, ExprType::Null));
-        *expr = Self::coerce_expr(e);
+        *expr = Self::coerce_expr_impl::<RECURSE>(e);
     }
 
     /// Runs type coercion bottom-up on a single [`TypedExpr`].
     #[must_use]
     pub fn coerce_expr(expr: TypedExpr) -> TypedExpr {
+        Self::coerce_expr_impl::<true>(expr)
+    }
+
+    fn coerce_expr_impl<const RECURSE: bool>(expr: TypedExpr) -> TypedExpr {
         match expr {
             TypedExpr::Column(_)
             | TypedExpr::UnresolvedColumn(_)
@@ -185,7 +209,7 @@ impl TypeCoercer {
             | TypedExpr::Param { .. } => expr,
             // Children are coerced where they stand: the nodes keep their allocations.
             TypedExpr::Cast { mut expr, target } => {
-                Self::coerce_in_place(&mut expr);
+                Self::coerce_in_place::<RECURSE>(&mut expr);
                 let target = match target {
                     CastTarget::UnboundedNumeric => unbounded_numeric_target(expr.expr_type()),
                     t => t,
@@ -193,7 +217,7 @@ impl TypeCoercer {
                 TypedExpr::Cast { expr, target }
             }
             TypedExpr::Neg { mut expr, .. } => {
-                Self::coerce_in_place(&mut expr);
+                Self::coerce_in_place::<RECURSE>(&mut expr);
                 let ty = expr.expr_type();
                 TypedExpr::Neg { expr, ty }
             }
@@ -203,8 +227,8 @@ impl TypeCoercer {
                 mut rhs,
                 ..
             } => {
-                Self::coerce_in_place(&mut lhs);
-                Self::coerce_in_place(&mut rhs);
+                Self::coerce_in_place::<RECURSE>(&mut lhs);
+                Self::coerce_in_place::<RECURSE>(&mut rhs);
                 let ty = TypedExpr::infer_binop_type(op, lhs.expr_type(), rhs.expr_type());
                 TypedExpr::BinOp { op, lhs, rhs, ty }
             }
@@ -213,8 +237,8 @@ impl TypeCoercer {
                 mut lhs,
                 mut rhs,
             } => {
-                Self::coerce_in_place(&mut lhs);
-                Self::coerce_in_place(&mut rhs);
+                Self::coerce_in_place::<RECURSE>(&mut lhs);
+                Self::coerce_in_place::<RECURSE>(&mut rhs);
                 // Coerce lossless comparison literals (e.g. `float_col > 0`, `dec_col = 10`,
                 // `int_col > 1.0`, `ts_col = DATE '2024-01-01'`) without ever introducing lossy
                 // `Int64 -> Float64` casts that would lose precision above 2^53.
@@ -222,21 +246,21 @@ impl TypeCoercer {
                 TypedExpr::Cmp { op, lhs, rhs }
             }
             TypedExpr::And(mut a, mut b) => {
-                Self::coerce_in_place(&mut a);
-                Self::coerce_in_place(&mut b);
+                Self::coerce_in_place::<RECURSE>(&mut a);
+                Self::coerce_in_place::<RECURSE>(&mut b);
                 TypedExpr::And(a, b)
             }
             TypedExpr::Or(mut a, mut b) => {
-                Self::coerce_in_place(&mut a);
-                Self::coerce_in_place(&mut b);
+                Self::coerce_in_place::<RECURSE>(&mut a);
+                Self::coerce_in_place::<RECURSE>(&mut b);
                 TypedExpr::Or(a, b)
             }
             TypedExpr::Not(mut a) => {
-                Self::coerce_in_place(&mut a);
+                Self::coerce_in_place::<RECURSE>(&mut a);
                 TypedExpr::Not(a)
             }
             TypedExpr::IsNull(mut a) => {
-                Self::coerce_in_place(&mut a);
+                Self::coerce_in_place::<RECURSE>(&mut a);
                 TypedExpr::IsNull(a)
             }
             TypedExpr::Like {
@@ -244,8 +268,8 @@ impl TypeCoercer {
                 mut pattern,
                 negated,
             } => {
-                Self::coerce_in_place(&mut expr);
-                Self::coerce_in_place(&mut pattern);
+                Self::coerce_in_place::<RECURSE>(&mut expr);
+                Self::coerce_in_place::<RECURSE>(&mut pattern);
                 TypedExpr::Like {
                     expr,
                     pattern,
@@ -257,7 +281,7 @@ impl TypeCoercer {
                 mut values,
                 negated,
             } => {
-                Self::coerce_in_place(&mut expr);
+                Self::coerce_in_place::<RECURSE>(&mut expr);
                 if let Some(lhs_dt) = expr.data_type()
                     && let Some(coerced) = values.try_coerce_lossless(lhs_dt)
                 {
@@ -274,8 +298,8 @@ impl TypeCoercer {
                 branches,
                 else_expr,
                 ..
-            } => Self::coerce_case(operand, branches, else_expr),
-            TypedExpr::Func { name, args, .. } => Self::coerce_func(name, args),
+            } => Self::coerce_case::<RECURSE>(operand, branches, else_expr),
+            TypedExpr::Func { name, args, .. } => Self::coerce_func::<RECURSE>(name, args),
             TypedExpr::Agg {
                 func,
                 arg,
@@ -284,16 +308,12 @@ impl TypeCoercer {
                 order_by,
                 ..
             } => {
-                let arg = arg.map(|a| Box::new(Self::coerce_expr(*a)));
-                let delim = delim.map(|d| Box::new(Self::coerce_expr(*d)));
-                let filter = filter.map(|f| Box::new(Self::coerce_expr(*f)));
+                let arg = arg.map(|a| Box::new(Self::coerce_expr_impl::<RECURSE>(*a)));
+                let delim = delim.map(|d| Box::new(Self::coerce_expr_impl::<RECURSE>(*d)));
+                let filter = filter.map(|f| Box::new(Self::coerce_expr_impl::<RECURSE>(*f)));
                 let order_by = order_by.map(|mut obs| {
                     for o in obs.iter_mut() {
-                        let e = std::mem::replace(
-                            &mut o.expr,
-                            TypedExpr::Literal(Value::Null, ExprType::Null),
-                        );
-                        o.expr = Self::coerce_expr(e);
+                        Self::coerce_in_place::<RECURSE>(&mut o.expr);
                     }
                     obs
                 });
@@ -315,30 +335,25 @@ impl TypeCoercer {
                 mut over,
                 ..
             } => {
-                let mut args: Vec<TypedExpr> = args.into_iter().map(Self::coerce_expr).collect();
-                let filter = filter.map(|f| Box::new(Self::coerce_expr(*f)));
+                let mut args: Vec<TypedExpr> = args
+                    .into_iter()
+                    .map(Self::coerce_expr_impl::<RECURSE>)
+                    .collect();
+                let filter = filter.map(|f| Box::new(Self::coerce_expr_impl::<RECURSE>(*f)));
                 over.partition_by = over
                     .partition_by
                     .into_iter()
-                    .map(Self::coerce_expr)
+                    .map(Self::coerce_expr_impl::<RECURSE>)
                     .collect();
                 for o in &mut over.order_by {
-                    let e = std::mem::replace(
-                        &mut o.expr,
-                        TypedExpr::Literal(Value::Null, ExprType::Null),
-                    );
-                    o.expr = Self::coerce_expr(e);
+                    Self::coerce_in_place::<RECURSE>(&mut o.expr);
                 }
                 if let Some(frame) = &mut over.frame {
                     for b in [&mut frame.start, &mut frame.end] {
                         match b {
                             crate::ir::WindowFrameBound::Preceding(e)
                             | crate::ir::WindowFrameBound::Following(e) => {
-                                let inner = std::mem::replace(
-                                    e.as_mut(),
-                                    TypedExpr::Literal(Value::Null, ExprType::Null),
-                                );
-                                **e = Self::coerce_expr(inner);
+                                Self::coerce_in_place::<RECURSE>(e);
                             }
                             _ => {}
                         }
@@ -394,29 +409,40 @@ impl TypeCoercer {
                     ty,
                 }
             }
-            TypedExpr::Exists { subquery, negated } => Self::coerce_exists(subquery, negated),
+            TypedExpr::Exists { subquery, negated } => {
+                Self::coerce_exists::<RECURSE>(subquery, negated)
+            }
             TypedExpr::InSubquery {
                 expr,
                 subquery,
                 negated,
-            } => Self::coerce_in_subquery(expr, subquery, negated),
-            TypedExpr::ScalarSubquery { subquery, .. } => Self::coerce_scalar_subquery(subquery),
-            TypedExpr::ArraySubquery { subquery, .. } => Self::coerce_array_subquery(subquery),
+            } => Self::coerce_in_subquery::<RECURSE>(expr, subquery, negated),
+            TypedExpr::ScalarSubquery { subquery, .. } => {
+                Self::coerce_scalar_subquery::<RECURSE>(subquery)
+            }
+            TypedExpr::ArraySubquery { subquery, .. } => {
+                Self::coerce_array_subquery::<RECURSE>(subquery)
+            }
         }
     }
 
     #[inline(never)]
-    fn coerce_case(
+    fn coerce_case<const RECURSE: bool>(
         operand: Option<Box<TypedExpr>>,
         branches: Vec<(TypedExpr, TypedExpr)>,
         else_expr: Option<Box<TypedExpr>>,
     ) -> TypedExpr {
-        let operand = operand.map(|e| Box::new(Self::coerce_expr(*e)));
+        let operand = operand.map(|e| Box::new(Self::coerce_expr_impl::<RECURSE>(*e)));
         let mut branches: Vec<(TypedExpr, TypedExpr)> = branches
             .into_iter()
-            .map(|(w, t)| (Self::coerce_expr(w), Self::coerce_expr(t)))
+            .map(|(w, t)| {
+                (
+                    Self::coerce_expr_impl::<RECURSE>(w),
+                    Self::coerce_expr_impl::<RECURSE>(t),
+                )
+            })
             .collect();
-        let mut else_expr = else_expr.map(|e| Box::new(Self::coerce_expr(*e)));
+        let mut else_expr = else_expr.map(|e| Box::new(Self::coerce_expr_impl::<RECURSE>(*e)));
         let common =
             branches_common_type(branches.iter().map(|(_, t)| t).chain(else_expr.as_deref()));
         if let ExprType::Known(common_dt) = common {
@@ -445,8 +471,11 @@ impl TypeCoercer {
     }
 
     #[inline(never)]
-    fn coerce_func(name: String, args: Vec<TypedExpr>) -> TypedExpr {
-        let mut args: Vec<TypedExpr> = args.into_iter().map(Self::coerce_expr).collect();
+    fn coerce_func<const RECURSE: bool>(name: String, args: Vec<TypedExpr>) -> TypedExpr {
+        let mut args: Vec<TypedExpr> = args
+            .into_iter()
+            .map(Self::coerce_expr_impl::<RECURSE>)
+            .collect();
         if matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") {
             let common = branches_common_type(args.iter());
             if let ExprType::Known(common_dt) = common {
@@ -498,30 +527,41 @@ impl TypeCoercer {
     }
 
     #[inline(never)]
-    fn coerce_exists(subquery: Box<BoundSelect>, negated: bool) -> TypedExpr {
-        TypedExpr::Exists {
-            subquery: Box::new(Self::coerce_select(*subquery)),
-            negated,
-        }
+    fn coerce_exists<const RECURSE: bool>(subquery: Box<BoundSelect>, negated: bool) -> TypedExpr {
+        let subquery = if RECURSE {
+            Box::new(Self::coerce_select_impl::<true>(*subquery))
+        } else {
+            subquery
+        };
+        TypedExpr::Exists { subquery, negated }
     }
 
     #[inline(never)]
     #[allow(clippy::boxed_local)]
-    fn coerce_in_subquery(
+    fn coerce_in_subquery<const RECURSE: bool>(
         expr: Box<TypedExpr>,
         subquery: Box<BoundSelect>,
         negated: bool,
     ) -> TypedExpr {
+        let subquery = if RECURSE {
+            Box::new(Self::coerce_select_impl::<true>(*subquery))
+        } else {
+            subquery
+        };
         TypedExpr::InSubquery {
-            expr: Box::new(Self::coerce_expr(*expr)),
-            subquery: Box::new(Self::coerce_select(*subquery)),
+            expr: Box::new(Self::coerce_expr_impl::<RECURSE>(*expr)),
+            subquery,
             negated,
         }
     }
 
     #[inline(never)]
-    fn coerce_scalar_subquery(subquery: Box<BoundSelect>) -> TypedExpr {
-        let sub = Box::new(Self::coerce_select(*subquery));
+    fn coerce_scalar_subquery<const RECURSE: bool>(subquery: Box<BoundSelect>) -> TypedExpr {
+        let sub = if RECURSE {
+            Box::new(Self::coerce_select_impl::<true>(*subquery))
+        } else {
+            subquery
+        };
         let ty = sub
             .output_schema
             .first()
@@ -530,8 +570,12 @@ impl TypeCoercer {
     }
 
     #[inline(never)]
-    fn coerce_array_subquery(subquery: Box<BoundSelect>) -> TypedExpr {
-        let sub = Box::new(Self::coerce_select(*subquery));
+    fn coerce_array_subquery<const RECURSE: bool>(subquery: Box<BoundSelect>) -> TypedExpr {
+        let sub = if RECURSE {
+            Box::new(Self::coerce_select_impl::<true>(*subquery))
+        } else {
+            subquery
+        };
         let ty = sub
             .output_schema
             .first()
@@ -695,8 +739,7 @@ pub(crate) fn bind_and_coerce_select(
     params: &mut [Option<DataType>],
 ) -> rizzdb_core::Result<BoundSelect> {
     let mut binder = SqlBinder::new(catalog, mode);
-    let bound = binder.bind_select(select, params)?;
-    Ok(TypeCoercer::coerce_select(bound))
+    binder.bind_select(select, params)
 }
 
 #[cfg(test)]

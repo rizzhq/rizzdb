@@ -52,7 +52,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
 
-        result
+        result.map(|b| Box::new(crate::coercion::TypeCoercer::coerce_select_local(*b)))
     }
 
     #[inline(never)]
@@ -229,8 +229,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     rec_step.unions.extend(tail);
                 }
-                let mut bound_anchor =
-                    crate::coercion::TypeCoercer::coerce_select(self.bind_select(&anchor, params)?);
+                let mut bound_anchor = self.bind_select(&anchor, params)?;
                 let mut cols = bound_anchor.output_schema.clone();
                 if let Some(rename) = &cte.columns {
                     check_alias_count(&cte.name, cols.len(), rename.len())?;
@@ -240,9 +239,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 self.cte_schemas
                     .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                let mut bound_step = crate::coercion::TypeCoercer::coerce_select(
-                    self.bind_select(&rec_step, params)?,
-                );
+                let mut bound_step = self.bind_select(&rec_step, params)?;
                 if bound_step.output_schema.len() != cols.len() {
                     return Err(Error::InvalidQuery {
                         message: "each UNION query must have the same number of columns".into(),
@@ -278,9 +275,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if widened {
                     self.cte_schemas
                         .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                    bound_step = crate::coercion::TypeCoercer::coerce_select(
-                        self.bind_select(&rec_step, params)?,
-                    );
+                    bound_step = self.bind_select(&rec_step, params)?;
                     for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
                         propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
                     }
@@ -296,9 +291,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     recursive_term: Some(bound_step),
                 });
             } else {
-                let bound_cte = crate::coercion::TypeCoercer::coerce_select(
-                    self.bind_select(&cte.query, params)?,
-                );
+                let bound_cte = self.bind_select(&cte.query, params)?;
                 let mut cols = bound_cte.output_schema.clone();
                 if let Some(rename) = &cte.columns {
                     check_alias_count(&cte.name, cols.len(), rename.len())?;
@@ -521,7 +514,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         }
                         return Err(e);
                     }
-                    let arg_expr = match col
+                    let mut arg_expr = match col
                         .as_ref()
                         .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
                         .transpose()
@@ -534,6 +527,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             return Err(e);
                         }
                     };
+                    if let Err(e) = self.validate_agg_operand(*func, arg_expr.as_mut(), params) {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(e);
+                    }
                     let out_ty = agg_output_type(
                         *func,
                         arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
@@ -646,10 +645,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             }
                         }
                         OrderTarget::Agg { func, col } => {
-                            let arg_expr = col
+                            let mut arg_expr = col
                                 .as_ref()
                                 .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
                                 .transpose()?;
+                            self.validate_agg_operand(*func, arg_expr.as_mut(), params)?;
                             let out_ty = agg_output_type(
                                 *func,
                                 arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
@@ -1029,9 +1029,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<BoundTableRef> {
         let qualifier = tr.qualifier();
         if let Some(sub) = &tr.subquery {
-            let bound = Box::new(crate::coercion::TypeCoercer::coerce_select(
-                *self.bind_select_boxed(sub, params)?,
-            ));
+            let bound = self.bind_select_boxed(sub, params)?;
             let mut cols = bound.output_schema.clone();
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((

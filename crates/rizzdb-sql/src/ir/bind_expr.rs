@@ -3,20 +3,8 @@
 use super::*;
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
-    /// Binds `expr` against `scope` with optional parameter type inference.
-    pub(crate) fn bind_expr(
-        &mut self,
-        expr: &SqlExpr,
-        scope: &BindScope,
-        params: &mut [Option<DataType>],
-    ) -> Result<TypedExpr> {
-        self.scope_stack.push(scope.clone());
-        let res = self.bind_expr_inner(expr, params);
-        self.scope_stack.pop();
-        res
-    }
-
-    /// [`Self::bind_expr`] against a scope lent for the call instead of copied.
+    /// Binds `expr` against a scope lent for the call instead of copied, with optional parameter
+    /// type inference.
     pub(crate) fn bind_expr_lent(
         &mut self,
         expr: &SqlExpr,
@@ -338,14 +326,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
         if matches!(
             name,
-            "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE"
+            "PG_IS_TRUE"
+                | "PG_IS_NOT_TRUE"
+                | "PG_IS_FALSE"
+                | "PG_IS_NOT_FALSE"
+                | "PG_IS_UNKNOWN"
+                | "PG_IS_NOT_UNKNOWN"
         ) && bound_args.len() == 1
             && self.mode == BindMode::Strict
             && let ExprType::Known(dt) = bound_args[0].expr_type()
             && dt != DataType::Bool
         {
             return Err(invalid(format!(
-                "argument of IS TRUE/FALSE must be type boolean, not type {}",
+                "argument of IS TRUE/FALSE/UNKNOWN must be type boolean, not type {}",
                 dt.pg_type_name()
             )));
         }
@@ -520,6 +513,57 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Ok(bound)
     }
 
+    /// Single-authority bind-time operand validation for aggregate functions (regular aggregates,
+    /// `SELECT`/`ORDER BY` shorthand aggregates, and aggregate window functions).
+    pub(super) fn validate_agg_operand(
+        &self,
+        func: AggFunc,
+        arg: Option<&mut TypedExpr>,
+        params: &mut [Option<DataType>],
+    ) -> Result<()> {
+        let Some(a) = arg else {
+            return Ok(());
+        };
+        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr) {
+            param_as(a, DataType::Bool, params);
+        }
+        if self.mode != BindMode::Strict {
+            return Ok(());
+        }
+        let ExprType::Known(dt) = a.expr_type() else {
+            return Ok(());
+        };
+        match func {
+            AggFunc::BoolAnd | AggFunc::BoolOr if dt != DataType::Bool => Err(invalid(format!(
+                "{} requires boolean argument, found {dt:?}",
+                func.name()
+            ))),
+            AggFunc::Sum | AggFunc::SumDistinct if dt.sum_type().is_none() => {
+                Err(invalid(format!(
+                    "function {}({}) does not exist",
+                    func.name(),
+                    dt.pg_type_name()
+                )))
+            }
+            AggFunc::Avg | AggFunc::AvgDistinct if dt.avg_type().is_none() => {
+                Err(invalid(format!(
+                    "function {}({}) does not exist",
+                    func.name(),
+                    dt.pg_type_name()
+                )))
+            }
+            AggFunc::Min | AggFunc::Max
+                if matches!(
+                    dt,
+                    DataType::Json | DataType::Array(rizzdb_core::ArrayElemType::Json)
+                ) =>
+            {
+                Err(invalid("MIN/MAX is not supported on Json"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[inline(never)]
     pub(super) fn bind_agg_expr(
         &mut self,
@@ -531,20 +575,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let mut bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
-        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr)
-            && let Some(ref mut a) = bound_arg
-        {
-            param_as(a, DataType::Bool, params);
-            if self.mode == BindMode::Strict
-                && let ExprType::Known(dt) = a.expr_type()
-                && dt != DataType::Bool
-            {
-                return Err(invalid(format!(
-                    "{} requires boolean argument, found {dt:?}",
-                    func.name()
-                )));
-            }
-        }
+        self.validate_agg_operand(func, bound_arg.as_mut(), params)?;
         let bound_delim = delim
             .map(|d| {
                 let mut bd = self.bind_expr_inner(d, params)?;
@@ -694,6 +725,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let mut bound_args = Vec::with_capacity(args.len());
             for a in args {
                 bound_args.push(self.bind_expr_inner(a, params)?);
+            }
+            if let WindowFunc::Agg(f) = win_func {
+                self.validate_agg_operand(f, bound_args.first_mut(), params)?;
             }
             if matches!(win_func, WindowFunc::Ntile)
                 && let Some(a0) = bound_args.first_mut()
@@ -965,9 +999,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let mut lhs = self.bind_expr_inner(expr, params)?;
-        let mut bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
-            self.bind_select(subquery, params)?,
-        ));
+        let mut bound_sub = Box::new(self.bind_select(subquery, params)?);
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",
@@ -1016,9 +1048,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         subquery: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
-            self.bind_select(subquery, params)?,
-        ));
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",
@@ -1041,9 +1071,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         subquery: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
-            self.bind_select(subquery, params)?,
-        ));
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
         if bound_sub.output_schema.len() != 1 {
             return Err(invalid(format!(
                 "subquery must return only one column (returned {})",

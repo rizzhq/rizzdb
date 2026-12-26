@@ -422,7 +422,23 @@ pub fn bind(
         }
         _ => return Ok(BoundStatement::Other(parsed.kind())),
     };
-    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
+    Ok(BoundStatement::Query(Box::new(bind_select_query(
+        select,
+        parsed.param_count,
+        catalog,
+        param_hints,
+    )?)))
+}
+
+/// Binds, coerces, and finalizes a `SELECT` statement (shared by [`bind`] and `DESCRIBE` on
+/// `EXPLAIN`).
+pub(crate) fn bind_select_query(
+    select: &crate::parser::SelectStmt,
+    param_count: usize,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+) -> Result<BoundQuery> {
+    let mut params: Vec<Option<DataType>> = vec![None; param_count.max(param_hints.len())];
     params[..param_hints.len()].copy_from_slice(param_hints);
     let mut bound = bind_and_coerce_select(catalog, select, BindMode::Strict, &mut params)?;
     if !params.is_empty() {
@@ -439,11 +455,11 @@ pub fn bind(
         .into_iter()
         .map(|p| p.unwrap_or(DataType::Text))
         .collect();
-    Ok(BoundStatement::Query(Box::new(BoundQuery {
+    Ok(BoundQuery {
         columns: bound.output_schema.clone(),
         params,
         select: bound,
-    })))
+    })
 }
 
 /// Binds a view's `SELECT` SQL against `catalog`, expanding `*` and `qual.*` wildcards into
@@ -456,8 +472,7 @@ pub fn bind_view_definition(
     let stmt = crate::parser::parse_select_only(sql)?;
     let mut binder = crate::SqlBinder::new(catalog, BindMode::Strict);
     binder.enable_view_capture();
-    let bound = binder.bind_select(&stmt, &mut [])?;
-    let mut bound = crate::TypeCoercer::coerce_select(bound);
+    let mut bound = binder.bind_select(&stmt, &mut [])?;
     finalize_select(&mut bound);
     check_final_types(&bound)?;
     let (deps, mut raw_expansions) = binder.take_view_capture();
@@ -482,11 +497,8 @@ pub fn bind_view_definition(
                 && !seq_raw.contains('.')
                 && let Some((schema, bare)) = catalog.resolve_sequence(seq_raw)
             {
-                let qualified = format!(
-                    "'{}.{}'",
-                    schema.replace('\'', "''"),
-                    bare.replace('\'', "''")
-                );
+                let qualified_ident = crate::quote_qualified_ident_if_needed(&schema, &bare);
+                let qualified = format!("'{}'", qualified_ident.replace('\'', "''"));
                 raw_expansions.push((*start, *end, qualified));
             }
         }
@@ -1842,5 +1854,168 @@ mod tests {
                 .unwrap()
                 .is_locking_select()
         );
+    }
+
+    #[test]
+    fn describe_matches_bind_differential_oracle_and_coercion_idempotence() {
+        struct TableAndView {
+            base: OneTable,
+            view: Arc<rizzdb_core::ViewDef>,
+        }
+        impl CatalogLookup for TableAndView {
+            fn table_id(&self, name: &str) -> Result<TableId> {
+                self.base.table_id(name)
+            }
+            fn table_def(&self, table: TableId) -> Result<Arc<TableDef>> {
+                self.base.table_def(table)
+            }
+            fn resolve_relation(&self, name: &str) -> Result<crate::ResolvedRelation> {
+                if name == "v" {
+                    return Ok(crate::ResolvedRelation::View {
+                        def: self.view.clone(),
+                        schema: "public".to_owned(),
+                    });
+                }
+                self.base.resolve_relation(name)
+            }
+        }
+        let cat = TableAndView {
+            base: OneTable::new(),
+            view: Arc::new(rizzdb_core::ViewDef {
+                name: "v".to_owned(),
+                sql: "SELECT id, CASE WHEN id > 0 THEN 1 ELSE 1.5 END AS c, COALESCE(1, 2.5) AS d FROM t"
+                    .to_owned(),
+                columns: Vec::new(),
+                deps: Vec::new(),
+            }),
+        };
+
+        let cases: &[(&str, &[Option<DataType>])] = &[
+            // Valid queries, views, CTEs, subqueries, and DML.
+            ("SELECT id, price, tag FROM t WHERE id = $1", &[]),
+            ("SELECT * FROM v WHERE c > $1", &[]),
+            (
+                "WITH c AS (SELECT id, CASE WHEN id > 0 THEN 1 ELSE 1.5 END AS x FROM t) SELECT * FROM c",
+                &[],
+            ),
+            ("SELECT id FROM t WHERE id IN (SELECT id FROM v)", &[]),
+            (
+                "SELECT (SELECT c FROM v LIMIT 1) AS x, ARRAY(SELECT id FROM t) AS a",
+                &[],
+            ),
+            ("SELECT 1 UNION SELECT 1.5", &[]),
+            ("SELECT true IN (1 = 1, 2 = 3)", &[]),
+            (
+                "SELECT true IS UNKNOWN, NULL IS NOT UNKNOWN, $1 IS UNKNOWN",
+                &[],
+            ),
+            (
+                "SELECT 1 = ANY(ARRAY[]::int[]), 1 = ALL(ARRAY[]::int[])",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, price, tag) VALUES ($1, $2, $3) RETURNING id, NULL AS n",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, tag) SELECT $1, $2 FROM t RETURNING *",
+                &[],
+            ),
+            (
+                "INSERT INTO t (id, tag) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET tag = EXCLUDED.tag WHERE t.id = $3 RETURNING id, NULL",
+                &[],
+            ),
+            (
+                "UPDATE t SET tag = $1, price = $2 WHERE id = $3 RETURNING id, NULL AS empty_col",
+                &[],
+            ),
+            ("DELETE FROM t WHERE id = $1 RETURNING tag, NULL", &[]),
+            ("INSERT INTO t (id) VALUES ($1)", &[Some(DataType::Int64)]),
+            // Invalid queries and DML that both `describe` and `bind` must reject identically.
+            ("INSERT INTO v VALUES (1, 1.0, 'a')", &[]),
+            ("UPDATE v SET id = 2", &[]),
+            ("DELETE FROM v WHERE id = 1", &[]),
+            ("INSERT INTO t (id) VALUES (1, 2)", &[]),
+            ("INSERT INTO t (id, price) VALUES (1, 'not-a-number')", &[]),
+            (
+                "INSERT INTO t (id, tag) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET tag = missing_col",
+                &[],
+            ),
+            ("UPDATE t SET id = 1, id = 2", &[]),
+            ("UPDATE t SET id = 'not-an-int'", &[]),
+            ("UPDATE t SET tag = 'a' WHERE missing_col = 1", &[]),
+            ("UPDATE t SET tag = 'a' WHERE id", &[]),
+            ("DELETE FROM t WHERE missing_col = 1", &[]),
+            ("DELETE FROM t WHERE id", &[]),
+            ("SELECT SUM(tag) FROM t", &[]),
+            ("SELECT AVG(tag) FROM t", &[]),
+            ("SELECT SUM(tag) OVER () FROM t", &[]),
+            ("SELECT id FROM t GROUP BY id ORDER BY SUM(tag)", &[]),
+            ("SELECT 1 IS UNKNOWN", &[]),
+            ("SELECT id IS NOT UNKNOWN FROM t", &[]),
+            ("SELECT 1 = ANY(ARRAY[]::text[])", &[]),
+            ("SELECT 'a'::text = ALL(ARRAY[]::int[])", &[]),
+        ];
+
+        for &(sql, hints) in cases {
+            let parsed = parse(sql).unwrap_or_else(|e| panic!("parse failed for {sql}: {e}"));
+            let desc = crate::describe::describe(&cat, &parsed, hints);
+            let bound = bind(&parsed, &cat, hints);
+            assert_eq!(
+                desc.is_ok(),
+                bound.is_ok(),
+                "describe/bind ok mismatch for {sql}: desc={desc:?}, bound={bound:?}"
+            );
+            if let (Ok(d), Ok(b)) = (desc, bound) {
+                let (b_params, b_cols) = match b {
+                    BoundStatement::Query(q) => {
+                        // Prove `coerce_select_local` inside `bind_select` matches full recursive
+                        // `TypeCoercer::coerce_select` bit-for-bit.
+                        assert_eq!(
+                            crate::TypeCoercer::coerce_select(q.select.clone()),
+                            q.select,
+                            "bind_select left uncoerced IR for {sql}"
+                        );
+                        (q.params, Some(q.columns))
+                    }
+                    BoundStatement::Insert(ins) => (ins.params, ins.returning.map(|r| r.columns)),
+                    BoundStatement::Update(upd) => (upd.params, upd.returning.map(|r| r.columns)),
+                    BoundStatement::Delete(del) => (del.params, del.returning.map(|r| r.columns)),
+                    BoundStatement::Other(_) => (Vec::new(), None),
+                };
+                let expected_params: Vec<Option<DataType>> = b_params
+                    .into_iter()
+                    .take(parsed.param_count())
+                    .map(Some)
+                    .collect();
+                assert_eq!(
+                    d.param_types, expected_params,
+                    "param_types mismatch: {sql}"
+                );
+                assert_eq!(d.columns, b_cols, "columns mismatch: {sql}");
+            }
+        }
+
+        // Verify AST byte estimation accounts for WINDOW clauses, frame offsets, and FOR UPDATE OF.
+        let base_bytes = parse("SELECT id FROM t").unwrap().estimated_bytes();
+        let with_win = parse(
+            "SELECT SUM(id) OVER w FROM t WINDOW w AS (PARTITION BY tag ORDER BY id ROWS BETWEEN 10 PRECEDING AND 20 FOLLOWING) FOR UPDATE OF t",
+        )
+        .unwrap()
+        .estimated_bytes();
+        assert!(
+            with_win > base_bytes + 64,
+            "base={base_bytes} with_win={with_win}"
+        );
+
+        // Verify dollar-quote tag cap (`Limit::IdentBytes`) in both scanner and lexer.
+        let ok_tag = "a".repeat(Limit::IdentBytes.max());
+        let ok_sql = format!("SELECT ${ok_tag}$hi${ok_tag}$");
+        assert!(crate::scanner::split_sql_statements(&ok_sql, 8).is_ok());
+        assert!(parse(&ok_sql).is_ok());
+        let over_tag = "a".repeat(Limit::IdentBytes.max() + 1);
+        let over_sql = format!("SELECT ${over_tag}$hi${over_tag}$");
+        assert!(crate::scanner::split_sql_statements(&over_sql, 8).is_err());
+        assert!(parse(&over_sql).is_err());
     }
 }

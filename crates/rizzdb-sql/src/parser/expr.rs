@@ -164,12 +164,16 @@ impl<'a> Parser<'a> {
                 });
             }
             if self.eat_kw("UNKNOWN") {
-                self.check_height(lhs_h + 1 + usize::from(negated))?;
-                let is_null = SqlExpr::IsNull(Box::new(lhs));
-                return Ok(if negated {
-                    SqlExpr::Not(Box::new(is_null))
-                } else {
-                    is_null
+                self.bump_nodes(1)?;
+                self.check_height(lhs_h + 1)?;
+                return Ok(SqlExpr::Func {
+                    name: if negated {
+                        "PG_IS_NOT_UNKNOWN"
+                    } else {
+                        "PG_IS_UNKNOWN"
+                    }
+                    .to_owned(),
+                    args: vec![lhs],
                 });
             }
             if self.eat_kw("DISTINCT") {
@@ -451,6 +455,7 @@ impl<'a> Parser<'a> {
             // Apply optional `::type[]` cast(s) on the ARRAY literal to every element so
             // element coercion and validation match PostgreSQL (`1 = ANY(ARRAY[1.4, 2.6]::int[])`).
             let mut cast_chain = 0usize;
+            let mut last_elem_dt: Option<DataType> = None;
             while self.consume_if(&Token::DoubleColon) {
                 cast_chain += 1;
                 self.enter_chain_step(cast_chain)?;
@@ -473,6 +478,7 @@ impl<'a> Parser<'a> {
                         self.err("ANY/ALL array cast requires an array target type (`type[]`)")
                     );
                 }
+                last_elem_dt = Some(elem_dt);
                 max_h += 1;
                 self.check_height(max_h)?;
                 self.bump_nodes(elems.len())?;
@@ -490,6 +496,13 @@ impl<'a> Parser<'a> {
             if elems.is_empty() {
                 self.bump_nodes(2)?;
                 self.check_height(lhs_h + 1)?;
+                let arr_arg = match last_elem_dt.and_then(DataType::array_of) {
+                    Some(arr_dt) => SqlExpr::Cast {
+                        expr: Box::new(SqlExpr::Literal(Value::text("{}"))),
+                        target: rizzdb_core::CastTarget::scalar(arr_dt),
+                    },
+                    None => SqlExpr::Literal(Value::text("{}")),
+                };
                 return Ok(SqlExpr::Func {
                     name: if is_all {
                         "PG_CMP_ALL_ARRAY"
@@ -497,11 +510,7 @@ impl<'a> Parser<'a> {
                         "PG_CMP_ANY_ARRAY"
                     }
                     .to_owned(),
-                    args: vec![
-                        SqlExpr::Literal(Value::text(cmp_op_tag(op))),
-                        lhs,
-                        SqlExpr::Literal(Value::text("{}")),
-                    ],
+                    args: vec![SqlExpr::Literal(Value::text(cmp_op_tag(op))), lhs, arr_arg],
                 });
             }
             if is_leaf_expr(&lhs) {
@@ -606,7 +615,7 @@ impl<'a> Parser<'a> {
         let mut elems = Vec::new();
         let mut max_h = lhs_h;
         loop {
-            let item = self.parse_concat()?;
+            let item = self.parse_expr()?;
             max_h = max_h.max(self.last_height);
             self.bump_nodes(1)?;
             elems.push(item);

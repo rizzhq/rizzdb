@@ -430,6 +430,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let natural = self.eat_kw("NATURAL");
+                let mut is_cross = false;
                 let kind = if self.eat_kw("INNER") {
                     self.expect_kw("JOIN")?;
                     Some(JoinKind::Inner)
@@ -460,6 +461,7 @@ impl<'a> Parser<'a> {
                         return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
                     }
                     self.expect_kw("JOIN")?;
+                    is_cross = true;
                     Some(JoinKind::Inner)
                 } else {
                     if natural {
@@ -476,10 +478,13 @@ impl<'a> Parser<'a> {
                     if natural {
                         return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
                     }
+                    if is_cross {
+                        return Err(self.err("CROSS JOIN cannot specify an ON clause"));
+                    }
                     Some(self.parse_expr()?)
                 } else {
-                    if !natural && matches!(kind, JoinKind::Right | JoinKind::Full) {
-                        return Err(self.err("RIGHT/FULL OUTER JOIN requires an ON clause"));
+                    if !natural && !is_cross {
+                        return Err(self.err("JOIN requires an ON clause"));
                     }
                     None
                 };

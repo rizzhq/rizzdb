@@ -18,34 +18,6 @@ impl CatalogLookup for EmptyCatalog {
     }
 }
 
-/// Binds `expr` in [`BindMode::Permissive`] against a query's namespace `scope`, with
-/// `catalog` (if any) for the tables its subqueries read, so a scalar subquery takes the static
-/// type of its output column.
-#[must_use]
-pub(crate) fn bind_expr_in_scope_permissive<C: CatalogLookup>(
-    catalog: Option<&C>,
-    expr: &SqlExpr,
-    scope: &BindScope,
-    params: &mut [Option<DataType>],
-) -> TypedExpr {
-    match catalog {
-        Some(c) => bind_permissive(c, expr, scope, params),
-        None => bind_permissive(&EmptyCatalog, expr, scope, params),
-    }
-}
-
-pub(super) fn bind_permissive<C: CatalogLookup>(
-    catalog: &C,
-    expr: &SqlExpr,
-    scope: &BindScope,
-    params: &mut [Option<DataType>],
-) -> TypedExpr {
-    let mut binder = SqlBinder::new(catalog, BindMode::Permissive);
-    binder
-        .bind_expr(expr, scope, params)
-        .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
-}
-
 /// Renames the leading columns of a `FROM` item; as in PostgreSQL, the list may be shorter than
 /// the item's columns but not longer.
 pub(super) fn apply_col_aliases(
@@ -195,7 +167,8 @@ pub(super) fn infer_func_params(
             let (l, r) = args.split_at_mut(1);
             propagate_binary_param_types(&mut l[0], &mut r[0], params);
         }
-        "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" => {
+        "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN"
+        | "PG_IS_NOT_UNKNOWN" => {
             if let Some(a) = args.first_mut() {
                 param_as(a, DataType::Bool, params);
             }
@@ -810,6 +783,8 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
                 | "PG_IS_NOT_TRUE"
                 | "PG_IS_FALSE"
                 | "PG_IS_NOT_FALSE"
+                | "PG_IS_UNKNOWN"
+                | "PG_IS_NOT_UNKNOWN"
                 | "IS_DISTINCT_FROM"
                 | "IS_NOT_DISTINCT_FROM"
                 | "PG_LIKE_ESCAPE"

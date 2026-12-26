@@ -1588,3 +1588,194 @@ fn sql_binder_r7_cte_depth_arith_json_natural_join_and_describe_parity_oracle() 
         assert_err(&engine, bad);
     }
 }
+
+#[test]
+fn sql_r9_unification_and_validation_regressions() {
+    use rizzdb_core::DataType;
+
+    for (seed, suffix) in [(0x5019u64, ""), (0x501au64, " WITH (storage = 'column')")] {
+        let engine = Engine::create(Arc::new(SimVfs::new(seed)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE t (id INT PRIMARY KEY, name TEXT, j JSON){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE t2 (id INT PRIMARY KEY){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE empty_t (id INT PRIMARY KEY, name TEXT, j JSON){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t VALUES (1, 'a', '{\"k\":1}'), (2, 'b', '{\"k\":2}')",
+        )
+        .unwrap();
+
+        // 1. Persisted views run through the unified bind-and-coerce pipeline so CASE/COALESCE
+        // mixed numeric literals execute cleanly and report unified types via DESCRIBE/pg_typeof.
+        execute_sql(
+            &engine,
+            "CREATE VIEW v_coerced AS \
+             SELECT id, CASE WHEN id = 1 THEN 1 ELSE 1.5 END AS c, COALESCE(1, 2.5) AS d FROM t",
+        )
+        .unwrap();
+        let rows = query_rows(&engine, "SELECT id, c, d FROM v_coerced ORDER BY id");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0][1].format_text().as_deref(),
+            Some("1.0"),
+            "row0={rows:?}"
+        );
+        assert_eq!(
+            rows[1][1].format_text().as_deref(),
+            Some("1.5"),
+            "row1={rows:?}"
+        );
+        assert_eq!(rows[0][2].format_text().as_deref(), Some("1.0"));
+        let ro = engine.begin_read_only();
+        let v_desc = prepare_sql("SELECT id, c, d FROM v_coerced")
+            .unwrap()
+            .describe(&ro)
+            .unwrap();
+        assert!(v_desc.columns.as_ref().unwrap()[1].1.is_decimal());
+        assert!(v_desc.columns.as_ref().unwrap()[2].1.is_decimal());
+        drop(ro);
+
+        // 2. Persisted view referencing a mixed-case sequence quotes its regclass properly.
+        execute_sql(&engine, r#"CREATE SEQUENCE "MixedSeq" START 10"#).unwrap();
+        execute_sql(
+            &engine,
+            r#"CREATE VIEW v_seq AS SELECT nextval('"MixedSeq"') AS n"#,
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT n FROM v_seq"),
+            vec![vec![Value::Int64(10)]]
+        );
+
+        // 3. RETURNING NULL consistently describes as DataType::Text (matching SELECT NULL).
+        let ro = engine.begin_read_only();
+        for sql in [
+            "INSERT INTO t (id, name) VALUES (99, 'z') RETURNING id, NULL AS n",
+            "UPDATE t SET name = 'x' WHERE id = 1 RETURNING id, NULL AS n",
+            "DELETE FROM t WHERE id = 1 RETURNING id, NULL AS n",
+        ] {
+            let desc = prepare_sql(sql).unwrap().describe(&ro).unwrap();
+            let cols = desc.columns.unwrap();
+            assert_eq!(cols[1], ("n".to_owned(), DataType::Text), "{sql}");
+        }
+
+        // 4. Strict DML describe/bind parity: malformed DML fails at describe() as well as bind().
+        for bad_dml in [
+            "INSERT INTO v_coerced VALUES (1, 1.0, 1.0)",
+            "UPDATE v_coerced SET id = 2",
+            "DELETE FROM v_coerced WHERE id = 1",
+            "INSERT INTO t (id) VALUES (1, 2)",
+            "INSERT INTO t (id, name) VALUES ('bad_int', 'x')",
+            "INSERT INTO t (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET name = missing_col",
+            "UPDATE t SET id = 1, id = 2",
+            "UPDATE t SET id = 'bad_int'",
+            "UPDATE t SET name = 'x' WHERE missing_col = 1",
+            "UPDATE t SET name = 'x' WHERE id",
+            "DELETE FROM t WHERE missing_col = 1",
+            "DELETE FROM t WHERE id",
+        ] {
+            let prep = prepare_sql(bad_dml).unwrap();
+            assert!(
+                prep.describe(&ro).is_err(),
+                "describe() must reject malformed DML: {bad_dml}"
+            );
+            assert_err(&engine, bad_dml);
+        }
+        drop(ro);
+
+        // 5. IN (...) parses full expressions (boolean comparisons).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT true IN (1 = 1, 2 = 3), false IN (1 = 2, 3 > 4)"
+            ),
+            vec![vec![Value::Bool(true), Value::Bool(true)]]
+        );
+
+        // 6. IS [NOT] UNKNOWN enforces boolean operand at bind time while evaluating PG semantics.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT true IS UNKNOWN, false IS UNKNOWN, NULL::bool IS UNKNOWN, \
+                 NULL IS UNKNOWN, true IS NOT UNKNOWN, NULL IS NOT UNKNOWN"
+            ),
+            vec![vec![
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+            ]]
+        );
+        for bad in [
+            "SELECT 1 IS UNKNOWN",
+            "SELECT 'a'::text IS NOT UNKNOWN",
+            "SELECT id FROM empty_t WHERE id IS UNKNOWN",
+        ] {
+            assert_err(&engine, bad);
+        }
+
+        // 7. Empty ARRAY[]::type[] in ANY/ALL preserves element type for bind-time validation.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT 1 = ANY(ARRAY[]::int[]), 1 = ALL(ARRAY[]::int[])"
+            ),
+            vec![vec![Value::Bool(false), Value::Bool(true)]]
+        );
+        for bad in [
+            "SELECT 1 = ANY(ARRAY[]::text[])",
+            "SELECT 'a'::text = ALL(ARRAY[]::int[])",
+        ] {
+            assert_err(&engine, bad);
+        }
+
+        // 8. Bind-time aggregate operand validation rejects invalid types even on 0-row tables.
+        for bad in [
+            "SELECT SUM(name) FROM empty_t",
+            "SELECT AVG(name) FROM empty_t",
+            "SELECT MIN(j) FROM empty_t",
+            "SELECT MAX(j) FROM empty_t",
+            "SELECT SUM(name) OVER () FROM empty_t",
+            "SELECT MIN(j) OVER () FROM empty_t",
+            "SELECT id FROM empty_t GROUP BY id ORDER BY SUM(name)",
+        ] {
+            assert_err(&engine, bad);
+        }
+
+        // 9. JOIN without ON (non-CROSS, non-NATURAL) and CROSS JOIN with ON are rejected.
+        for bad in [
+            "SELECT * FROM t INNER JOIN t2",
+            "SELECT * FROM t JOIN t2",
+            "SELECT * FROM t LEFT JOIN t2",
+            "SELECT * FROM t LEFT OUTER JOIN t2",
+            "SELECT * FROM t RIGHT JOIN t2",
+            "SELECT * FROM t FULL JOIN t2",
+            "SELECT * FROM t CROSS JOIN t2 ON true",
+        ] {
+            assert_err(&engine, bad);
+        }
+        // Valid CROSS JOIN, NATURAL JOIN, and comma join still work.
+        assert_eq!(
+            query_rows(&engine, "SELECT * FROM t CROSS JOIN t2").len(),
+            0
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT * FROM t NATURAL JOIN t2").len(),
+            0
+        );
+        assert_eq!(query_rows(&engine, "SELECT * FROM t, t2").len(), 0);
+    }
+}

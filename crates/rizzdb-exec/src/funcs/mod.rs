@@ -39,7 +39,7 @@ pub(super) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 108] = [
+pub const SCALAR_FUNCTIONS: [&str; 110] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -119,7 +119,9 @@ pub const SCALAR_FUNCTIONS: [&str; 108] = [
     "PG_IS_FALSE",
     "PG_IS_NOT_FALSE",
     "PG_IS_NOT_TRUE",
+    "PG_IS_NOT_UNKNOWN",
     "PG_IS_TRUE",
+    "PG_IS_UNKNOWN",
     "PG_LIKE_ESCAPE",
     "PG_PARTITION_ROOT",
     "PG_REGEX_IMATCH",

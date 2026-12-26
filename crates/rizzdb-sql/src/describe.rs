@@ -2,13 +2,11 @@
 //! (`Describe`) and client drivers (`tokio-postgres`, `sqlx`, `psycopg`).
 
 use rizzdb_core::ast::AggFunc;
-use rizzdb_core::{DataType, Error, Result};
+use rizzdb_core::{DataType, Result};
 
 use crate::CatalogLookup;
-use crate::parser::{
-    ConflictAction, InsertSource, InsertValue, OnConflictClause, SelectItem, SelectStmt, SqlExpr,
-    SqlUpdateExpr, Statement,
-};
+use crate::bound::BoundStatement;
+use crate::parser::{SelectItem, SelectStmt, SqlExpr, Statement};
 
 /// Result of describing a prepared SQL statement against the current catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,37 +17,12 @@ pub struct PreparedDescription {
     pub columns: Option<Vec<(String, DataType)>>,
 }
 
-use crate::BindScope;
-
-/// The namespace of table `name`'s live columns, qualified by its catalog table name (stripping
-/// any schema prefix so `t.col` resolves inside `UPDATE public.t ...`, matching `row_bind`).
-fn table_scope(reader: &impl CatalogLookup, name: &str) -> Result<BindScope> {
-    let tid = reader.table_id(name)?;
-    let def = reader.table_def(tid)?;
-    let mut scope = BindScope::new(crate::ScopeId(0));
-    let qualifier = rizzdb_core::split_schema_name(&def.name).1.to_owned();
-    scope.push_item(Some(qualifier), table_cols(&def))?;
-    Ok(scope)
-}
-
-fn table_cols(def: &rizzdb_core::TableDef) -> Vec<(String, DataType)> {
-    def.live_columns()
-        .map(|(_, col)| (col.name.clone(), col.data_type))
-        .collect()
-}
-
 fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
     if idx > 0
         && let Some(slot) = params.get_mut(idx - 1)
         && slot.is_none()
     {
         *slot = Some(ty);
-    }
-}
-
-fn hint_bool_filter_param(filter: &SqlExpr, param_types: &mut [Option<DataType>]) {
-    if let SqlExpr::Param(idx) = filter {
-        set_param(param_types, *idx, DataType::Bool);
     }
 }
 
@@ -74,72 +47,22 @@ pub(crate) fn hint_select_ast_params(
     }
 }
 
-/// The output columns of `select` as its bound plan types them (`ADR-0068`): the one binder
-/// and coercion pass execution uses, so a description cannot drift from what runs.
-fn describe_select(
-    reader: &impl CatalogLookup,
-    select: &SelectStmt,
-    params: &mut [Option<DataType>],
-) -> Result<Vec<(String, DataType)>> {
-    let bound =
-        crate::coercion::bind_and_coerce_select(reader, select, crate::BindMode::Strict, params)?;
-    Ok(bound.output_schema)
-}
-
-/// Binds `expr` in `scope` (recording the parameter types it implies) and returns its type.
-fn bind_expr_type<C: CatalogLookup>(
-    reader: Option<&C>,
-    expr: &SqlExpr,
-    scope: &BindScope,
-    params: &mut [Option<DataType>],
-) -> Option<DataType> {
-    let bound = crate::ir::bind_expr_in_scope_permissive(reader, expr, scope, params);
-    crate::coercion::TypeCoercer::coerce_expr(bound).describe_data_type()
-}
-
-fn infer_update_expr_params(
-    reader: &impl CatalogLookup,
-    expr: &SqlUpdateExpr,
-    scope: &BindScope,
-    expected: DataType,
-    params: &mut [Option<DataType>],
-) {
-    match expr {
-        SqlUpdateExpr::Default | SqlUpdateExpr::DecimalLiteral(_) => {}
-        SqlUpdateExpr::Expr(e) => {
-            if let SqlExpr::Param(idx) = e {
-                set_param(params, *idx, expected);
-            } else {
-                bind_expr_type(Some(reader), e, scope, params);
-            }
-        }
-    }
-}
-
 /// Output [`DataType`] of an aggregate function `func` over an optional input column type.
 pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     crate::ir::agg_output_type(func, input)
 }
 
-/// Resolves a live column name on `def` using exact post-folding PostgreSQL identity.
-fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::ColumnId> {
-    def.live_column_named(name)
-}
-
-/// Describes the output column names and types for a DML `RETURNING <items>` clause against `def`,
-/// also inferring any positional parameter types referenced in `RETURNING` expressions.
-pub(crate) fn describe_returning_items(
-    reader: &impl CatalogLookup,
-    def: &rizzdb_core::TableDef,
-    items: &[SelectItem],
-    params: &mut [Option<DataType>],
-) -> Result<Vec<(String, DataType)>> {
-    Ok(crate::row_bind::bind_returning(reader, def, items, params)?.columns)
+fn format_param_types(params: Vec<DataType>, param_count: usize) -> Vec<Option<DataType>> {
+    params.into_iter().take(param_count).map(Some).collect()
 }
 
 /// Describes the parameter types and output columns of `parsed`, seeding unknown parameter
 /// slots with `param_hints` (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse`
 /// message).
+///
+/// Delegates queries and DML directly to [`crate::bound::bind`] (`ADR-0068`, `ADR-0079`) so
+/// `describe` and `bind` share a single strict analysis pipeline and cannot diverge on accepted
+/// queries, parameter types, or output column types.
 ///
 /// # Errors
 ///
@@ -149,197 +72,47 @@ pub fn describe(
     parsed: &crate::Parsed,
     param_hints: &[Option<DataType>],
 ) -> Result<PreparedDescription> {
-    describe_stmt_with_hints(reader, parsed.stmt(), parsed.param_count(), param_hints)
-}
-
-/// Like [`describe_stmt`], but seeds unknown parameter slots with caller-supplied type hints
-/// (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse` message).
-pub(crate) fn describe_stmt_with_hints(
-    reader: &impl CatalogLookup,
-    stmt: &Statement,
-    param_count: usize,
-    param_hints: &[Option<DataType>],
-) -> Result<PreparedDescription> {
-    let mut param_types = vec![None; param_count];
-    for (dst, &hint) in param_types.iter_mut().zip(param_hints) {
-        if hint.is_some() {
-            *dst = hint;
-        }
+    let param_count = parsed.param_count();
+    if let Statement::Explain { query, .. } = parsed.stmt() {
+        let bound = crate::bound::bind_select_query(query, param_count, reader, param_hints)?;
+        return Ok(PreparedDescription {
+            param_types: format_param_types(bound.params, param_count),
+            columns: Some(vec![("QUERY PLAN".to_owned(), DataType::Text)]),
+        });
     }
-    let initial_param_types = param_types.clone();
-    let first = describe_typed(reader, stmt, param_types)?;
-    if first.param_types == initial_param_types && first.param_types.iter().all(Option::is_some) {
-        return Ok(first);
-    }
-    // A `$n` whose type was inferred by a later occurrence (or defaulted to `text`, as in
-    // PostgreSQL) was bound untyped at its earlier occurrences: describe again with every
-    // parameter's resolved type so `RowDescription` matches what execution produces.
-    let resolved: Vec<Option<DataType>> = first
-        .param_types
-        .iter()
-        .map(|t| Some(t.unwrap_or(DataType::Text)))
-        .collect();
-    describe_typed(reader, stmt, resolved)
-}
-
-/// The description of `stmt` with the parameter types known so far in `param_types`.
-fn describe_typed(
-    reader: &impl CatalogLookup,
-    stmt: &Statement,
-    mut param_types: Vec<Option<DataType>>,
-) -> Result<PreparedDescription> {
-    match stmt {
-        Statement::Select(select) => {
-            let cols = describe_select(reader, select, &mut param_types)?;
-            Ok(PreparedDescription {
-                param_types,
-                columns: Some(cols),
-            })
-        }
-        Statement::Explain { query, .. } => {
-            let _ = describe_select(reader, query, &mut param_types)?;
-            Ok(PreparedDescription {
-                param_types,
-                columns: Some(vec![("QUERY PLAN".to_owned(), DataType::Text)]),
-            })
-        }
-        Statement::Insert {
-            table,
-            columns,
-            overriding: _,
-            source,
-            on_conflict,
-            returning,
-        } => {
-            let tid = reader.table_id(table)?;
-            let def = reader.table_def(tid)?;
-            let target_types: Vec<DataType> = match columns {
-                Some(names) => names
-                    .iter()
-                    .map(|n| {
-                        let cid = live_col_ci(&def, n)
-                            .ok_or_else(|| Error::UnknownColumnName { name: n.clone() })?;
-                        Ok(def.columns[cid.index()].data_type)
-                    })
-                    .collect::<Result<_>>()?,
-                None => def.live_columns().map(|(_, c)| c.data_type).collect(),
-            };
-            match source {
-                InsertSource::Values(rows) => {
-                    for row in rows {
-                        for (val, &ty) in row.iter().zip(target_types.iter()) {
-                            if let InsertValue::Expr(e) = val {
-                                if let SqlExpr::Param(idx) = e {
-                                    set_param(&mut param_types, *idx, ty);
-                                } else {
-                                    bind_expr_type(
-                                        Some(reader),
-                                        e,
-                                        &BindScope::new(crate::ScopeId(0)),
-                                        &mut param_types,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                InsertSource::Select(sel) => {
-                    hint_select_ast_params(sel, &target_types, &mut param_types);
-                    let _ = describe_select(reader, sel, &mut param_types)?;
-                }
-            }
-            if let Some(OnConflictClause {
-                action:
-                    ConflictAction::DoUpdate {
-                        assignments,
-                        filter,
-                    },
-                ..
-            }) = on_conflict
-            {
-                let mut scope = table_scope(reader, table)?;
-                scope.push_join(Some("excluded".to_owned()), table_cols(&def), true)?;
-                for (col_name, expr) in assignments {
-                    let cid =
-                        live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
-                            name: col_name.clone(),
-                        })?;
-                    let ty = def.columns[cid.index()].data_type;
-                    infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
-                }
-                if let Some(f) = filter {
-                    hint_bool_filter_param(f, &mut param_types);
-                    bind_expr_type(Some(reader), f, &scope, &mut param_types);
-                }
-            }
-            let out_cols = returning
-                .as_deref()
-                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
-                .transpose()?;
-            Ok(PreparedDescription {
-                param_types,
-                columns: out_cols,
-            })
-        }
-        Statement::Update {
-            table,
-            assignments,
-            filter,
-            returning,
-        } => {
-            let tid = reader.table_id(table)?;
-            let def = reader.table_def(tid)?;
-            let scope = table_scope(reader, table)?;
-            for (col_name, expr) in assignments {
-                let cid = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
-                    name: col_name.clone(),
-                })?;
-                let ty = def.columns[cid.index()].data_type;
-                infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
-            }
-            if let Some(f) = filter {
-                hint_bool_filter_param(f, &mut param_types);
-                bind_expr_type(Some(reader), f, &scope, &mut param_types);
-            }
-            let out_cols = returning
-                .as_deref()
-                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
-                .transpose()?;
-            Ok(PreparedDescription {
-                param_types,
-                columns: out_cols,
-            })
-        }
-        Statement::Delete {
-            table,
-            filter,
-            returning,
-        } => {
-            let tid = reader.table_id(table)?;
-            let def = reader.table_def(tid)?;
-            let scope = table_scope(reader, table)?;
-            if let Some(f) = filter {
-                hint_bool_filter_param(f, &mut param_types);
-                bind_expr_type(Some(reader), f, &scope, &mut param_types);
-            }
-            let out_cols = returning
-                .as_deref()
-                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
-                .transpose()?;
-            Ok(PreparedDescription {
-                param_types,
-                columns: out_cols,
-            })
-        }
-        Statement::Utility(_)
-        | Statement::Begin
-        | Statement::Commit
-        | Statement::Rollback
-        | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. }
-        | Statement::RollbackToSavepoint { .. } => Ok(PreparedDescription {
-            param_types,
-            columns: None,
+    match crate::bound::bind(parsed, reader, param_hints)? {
+        BoundStatement::Query(q) => Ok(PreparedDescription {
+            param_types: format_param_types(q.params, param_count),
+            columns: Some(q.columns),
         }),
+        BoundStatement::Insert(ins) => Ok(PreparedDescription {
+            param_types: format_param_types(ins.params, param_count),
+            columns: ins.returning.map(|r| r.columns),
+        }),
+        BoundStatement::Update(upd) => Ok(PreparedDescription {
+            param_types: format_param_types(upd.params, param_count),
+            columns: upd.returning.map(|r| r.columns),
+        }),
+        BoundStatement::Delete(del) => Ok(PreparedDescription {
+            param_types: format_param_types(del.params, param_count),
+            columns: del.returning.map(|r| r.columns),
+        }),
+        BoundStatement::Other(_) => {
+            let param_types = (0..param_count)
+                .map(|i| {
+                    Some(
+                        param_hints
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(DataType::Text),
+                    )
+                })
+                .collect();
+            Ok(PreparedDescription {
+                param_types,
+                columns: None,
+            })
+        }
     }
 }
