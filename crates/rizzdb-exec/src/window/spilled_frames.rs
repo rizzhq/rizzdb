@@ -84,24 +84,22 @@ impl RangeBound {
 }
 
 /// `(group_id, peer_start, peer_end_exclusive, order_key)` produced by [`PeerCursor`].
-type PeerGroup = (usize, usize, usize, Vec<Value>);
+type PeerGroup = (usize, usize, usize, Box<[Value]>);
 
 /// Sequential peer-group cursor over a sorted partition [`SpillFile`] ($O(1)$ RAM).
 struct PeerCursor {
     reader: SpillReader,
     base_width: usize,
     has_order: bool,
-    // mem-bounded: O(1) single lookahead spilled row
-    next_rec: Option<Vec<Value>>,
+    next_rec: Option<Box<[Value]>>,
     next_idx: usize,
-    // mem-bounded: O(1) single current peer-group ORDER BY key tuple
     cur: Option<PeerGroup>,
 }
 
 impl PeerCursor {
     fn new(part_file: &SpillFile, base_width: usize, has_order: bool) -> Result<Self> {
         let mut reader = part_file.reader()?;
-        let next_rec = reader.next_row()?;
+        let next_rec = reader.next_row()?.map(Vec::into_boxed_slice);
         Ok(Self {
             reader,
             base_width,
@@ -118,7 +116,7 @@ impl PeerCursor {
             return Ok(None);
         };
         let ps = self.next_idx;
-        let okey = first[self.base_width..].to_vec();
+        let okey: Box<[Value]> = first[self.base_width..].to_vec().into_boxed_slice();
         self.next_idx += 1;
         let mut pe = self.next_idx;
         while let Some(rec) = self.reader.next_row()? {
@@ -129,7 +127,7 @@ impl PeerCursor {
                 self.next_idx += 1;
                 pe = self.next_idx;
             } else {
-                self.next_rec = Some(rec);
+                self.next_rec = Some(rec.into_boxed_slice());
                 break;
             }
         }
@@ -555,8 +553,7 @@ fn scan_non_null_range(
 struct MonotonicRowReader {
     reader: SpillReader,
     next_idx: usize,
-    // mem-bounded: O(1) single cached spilled row
-    cached: Option<(usize, Vec<Value>)>,
+    cached: Option<(usize, Box<[Value]>)>,
 }
 
 impl MonotonicRowReader {
@@ -572,7 +569,7 @@ impl MonotonicRowReader {
         if let Some((idx, _)) = &self.cached
             && *idx == target
         {
-            return Ok(self.cached.as_ref().map(|(_, r)| r.as_slice()));
+            return Ok(self.cached.as_ref().map(|(_, r)| r.as_ref()));
         }
         while self.next_idx <= target {
             if self.next_idx.is_multiple_of(256) {
@@ -585,8 +582,8 @@ impl MonotonicRowReader {
             let idx = self.next_idx;
             self.next_idx += 1;
             if idx == target {
-                self.cached = Some((idx, rec));
-                return Ok(self.cached.as_ref().map(|(_, r)| r.as_slice()));
+                self.cached = Some((idx, rec.into_boxed_slice()));
+                return Ok(self.cached.as_ref().map(|(_, r)| r.as_ref()));
             }
         }
         Ok(None)
