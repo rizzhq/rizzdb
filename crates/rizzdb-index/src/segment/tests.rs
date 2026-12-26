@@ -618,8 +618,9 @@ proptest! {
                         }
                     }
                     // For a sampled value, `condition_candidates` must be a superset of past_truth matches.
+                    let unmetered = rizzdb_core::ctx::Unmetered { micros: 0 };
                     let target = if pos == 0 { Value::Int64(0) } else { Value::Text("b0".into()) };
-                    let cands = snap.condition_candidates(pos, std::slice::from_ref(&target), read_ts).unwrap();
+                    let cands = snap.condition_candidates(pos, std::slice::from_ref(&target), read_ts, &unmetered).unwrap();
                     for (&row, vals) in past_truth {
                         if vals[pos] == target {
                             prop_assert!(cands.contains(row));
@@ -634,6 +635,7 @@ proptest! {
                                 std::ops::Bound::Included(&lo),
                                 std::ops::Bound::Included(&hi),
                                 read_ts,
+                                &unmetered,
                             )
                             .unwrap();
                         for (&row, vals) in past_truth {
@@ -645,6 +647,7 @@ proptest! {
                 }
             }
             // Exact range parity at `upper`.
+            let unmetered = rizzdb_core::ctx::Unmetered { micros: 0 };
             let lo = Value::Int64(1);
             let hi = Value::Int64(3);
             let got_range: Vec<u64> = snap
@@ -653,6 +656,7 @@ proptest! {
                     std::ops::Bound::Included(&lo),
                     std::ops::Bound::Included(&hi),
                     snap.upper,
+                    &unmetered,
                 )
                 .unwrap()
                 .iter()
@@ -766,6 +770,7 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
     assert_eq!(reader.verify_all_blocks().unwrap(), seg_ref.file.len);
 
     // Sublinear read check on wide 50-key interior range [10..=59]: O(log N) nodes, far below 50!
+    let unmetered = rizzdb_core::ctx::Unmetered { micros: 0 };
     let mut got_wide = Candidates::new();
     let stats = reader
         .range_union_with_stats(
@@ -774,6 +779,7 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
             Bound::Included(&Value::Int64(10)),
             Bound::Included(&Value::Int64(59)),
             &mut got_wide,
+            &unmetered,
         )
         .unwrap();
     let total_reads = stats.level_nodes_read + stats.leaf_blocks_read;
@@ -816,7 +822,14 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
     for (lo, hi) in &test_ranges {
         let mut actual = Candidates::new();
         reader
-            .range_union(0, Polarity::Add, lo.as_ref(), hi.as_ref(), &mut actual)
+            .range_union(
+                0,
+                Polarity::Add,
+                lo.as_ref(),
+                hi.as_ref(),
+                &mut actual,
+                &unmetered,
+            )
             .unwrap();
         let mut expected = Candidates::new();
         for (v, bm) in &truth {
@@ -895,6 +908,7 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
             Bound::Included(&Value::Int64(10)),
             Bound::Included(&Value::Int64(59)),
             Timestamp::new(11),
+            &unmetered,
         )
         .unwrap();
     assert!(
@@ -917,6 +931,7 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
             Bound::Included(&Value::Int64(10)),
             Bound::Included(&Value::Int64(59)),
             Timestamp::new(10),
+            &unmetered,
         )
         .unwrap();
     assert!(

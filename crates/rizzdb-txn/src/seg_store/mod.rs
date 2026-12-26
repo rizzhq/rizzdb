@@ -91,6 +91,10 @@ impl SegmentCache for BlockCacheAdapter {
         self.cache.evict_file(file, keys.iter().copied());
     }
 
+    fn evict_all_of_file(&self, file: FileId) {
+        self.cache.evict_all_of_file(file);
+    }
+
     fn file_pool(&self) -> Option<Arc<rizzdb_log::FilePool>> {
         Some(Arc::clone(&self.file_pool))
     }

@@ -371,3 +371,147 @@ fn seg_create_index_enospc_parks_pending_retry_and_recovers() {
     assert!(vrep.is_ok(), "verify findings: {:?}", vrep.findings);
     engine.close().unwrap();
 }
+
+/// Systemic Step-5b `ENOSPC` nemesis oracle: creates a multi-chunk commit at timestamp `T`
+/// whose replayed derived deltas spill mid-commit (`max_ts == T`) under a tiny delta threshold,
+/// then sweeps tight disk headroom across every Step-5b write boundary on reopen.
+///
+/// Asserts across every injection point:
+/// - No silent data loss, no orphan `.seg` files, and no post-open flush bricking.
+/// - Once space is freed and maintenance/checkpoint runs, all 3 derived families (`Bitmap`,
+///   `JsonBitmap`, `Fulltext`) serve exact parity, accept follow-up commits cleanly, and pass
+///   full `Engine::verify` with zero findings.
+#[test]
+fn seg_enospc_step5b_chunked_commit_atomic_staging_nemesis() {
+    let mut cfg = test_cfg(Maintenance::Manual);
+    // Force multi-chunk WAL commits (`write_set_spill_bytes = 4 KiB`) and a 512 KiB
+    // `replay_spill_bytes` (`memory_budget = 1 MiB`) during recovery replay so a single chunked
+    // commit at timestamp `T` spills a derived `.seg` delta mid-commit (`max_ts == T`) while
+    // leaving trailing chunks at the same `T` in `seg.active`, and normal queries stay within
+    // the configured `MemoryManager` budget.
+    cfg.write_set_spill_bytes = 4 * 1024;
+    cfg.lsm.memory_budget = 1024 * 1024;
+
+    let vfs = SimVfs::new(0xE05C_5B01);
+    let engine = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = engine.create_table(multi_family_table("items")).unwrap();
+    let (bm, jbm, _fts) = create_all_three_indexes(&engine, t);
+
+    // Base checkpoint with 20 rows so all 3 families have on-disk base segments.
+    {
+        let mut tx = engine.begin();
+        for id in 0..20 {
+            tx.insert(t, sample_row(id)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint().unwrap();
+
+    // Large single chunked commit at timestamp `T` with enough unique tokens and JSON keys to
+    // trigger mid-commit derived delta spills during Step 5b recovery.
+    {
+        let mut tx = engine.begin();
+        for id in 20..180 {
+            let cat = if id % 2 == 0 { "even" } else { "odd" };
+            let doc = format!(
+                r#"{{"cat":"{cat}","bucket":{},"u_{id}":"val_{id}","pad":"{}"}}"#,
+                id % 3,
+                "p".repeat(120)
+            );
+            let mut body = format!("alpha_{cat} item_{id} commonterm");
+            for k in 0..48 {
+                use std::fmt::Write as _;
+                let _ = write!(body, " tok_{id}_{k}");
+            }
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::Json(Json::parse(&doc).unwrap()),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let crashed = vfs.crash(123);
+    drop(engine);
+
+    let base_used = vfs_used_bytes(&crashed);
+    // Sweep tight headroom levels from 2 KiB through 64 KiB so ENOSPC strikes before, between,
+    // and after spilled same-timestamp `.seg` writes and final `seg.active` flushes.
+    let headrooms: &[usize] = &[
+        2_048, 4_096, 8_192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536,
+    ];
+    for (trial_idx, &headroom) in headrooms.iter().enumerate() {
+        let trial_vfs = crashed.crash(1_000 + trial_idx as u64);
+        trial_vfs.set_max_bytes(Some(base_used + headroom));
+        match Engine::open(shared(&trial_vfs), cfg.clone()) {
+            Ok(reopened) => {
+                // Free disk space, let any `PendingRetry` indexes rebuild cleanly, verify zero
+                // orphans/corruption, then verify follow-up commits + reopen work cleanly.
+                trial_vfs.set_max_bytes(None);
+                for _ in 0..32 {
+                    if !reopened.maintain_storage() {
+                        break;
+                    }
+                }
+                assert_all_three_exact(&reopened, t, bm, jbm, 180);
+
+                // Commit follow-up rows at `T + 1` to prove flush/compaction is never bricked by
+                // duplicate or stale timestamps.
+                {
+                    let mut tx = reopened.begin();
+                    for id in 180..192 {
+                        tx.insert(t, sample_row(id)).unwrap();
+                    }
+                    tx.commit().unwrap();
+                }
+                reopened.checkpoint().unwrap();
+                assert_all_three_exact(&reopened, t, bm, jbm, 192);
+                let vrep = reopened.verify(VerifyOptions::default()).unwrap();
+                assert!(
+                    vrep.is_ok(),
+                    "headroom={headroom}: verify findings after Step-5b ENOSPC recovery: {:?}",
+                    vrep.findings
+                );
+                reopened.close().unwrap();
+
+                let reopened2 = Engine::open(shared(&trial_vfs), cfg.clone()).unwrap();
+                assert_all_three_exact(&reopened2, t, bm, jbm, 192);
+                let vrep2 = reopened2.verify(VerifyOptions::default()).unwrap();
+                assert!(
+                    vrep2.is_ok(),
+                    "headroom={headroom}: verify findings after second reopen: {:?}",
+                    vrep2.findings
+                );
+                reopened2.close().unwrap();
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, Error::Io { .. }),
+                    "headroom={headroom}: expected clean Error::Io under ENOSPC, got {e:?}"
+                );
+                // Reopen after freeing space must recover cleanly with exact 180 rows.
+                trial_vfs.set_max_bytes(None);
+                let recovered = Engine::open(shared(&trial_vfs), cfg.clone()).unwrap();
+                for _ in 0..32 {
+                    if !recovered.maintain_storage() {
+                        break;
+                    }
+                }
+                assert_all_three_exact(&recovered, t, bm, jbm, 180);
+                recovered.checkpoint().unwrap();
+                let vrep = recovered.verify(VerifyOptions::default()).unwrap();
+                assert!(
+                    vrep.is_ok(),
+                    "headroom={headroom}: verify findings after retry open: {:?}",
+                    vrep.findings
+                );
+                recovered.close().unwrap();
+            }
+        }
+    }
+}

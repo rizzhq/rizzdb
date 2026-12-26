@@ -461,29 +461,55 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                 acc.bytes_read = acc.bytes_read.saturating_add(seg.bytes_read);
                 let mut has_base = seg.base.is_some();
                 let mut has_deltas = !seg.deltas.is_empty();
-                for (seg_ref, seg_reader) in seg.spilled.drain(..) {
-                    acc.staged_seg_files.push(seg_ref.file.id);
-                    acc.bytes_written = acc.bytes_written.saturating_add(seg_ref.file.len);
-                    if seg_ref.is_base {
-                        seg.base = Some(seg_reader);
-                        has_base = true;
-                    } else {
-                        seg.deltas.push(seg_reader);
-                        has_deltas = true;
+                let spilled: Vec<(IndexSegmentRef, Arc<F::Reader>)> =
+                    std::mem::take(&mut seg.spilled);
+
+                let stage_spilled = |items: Vec<(IndexSegmentRef, Arc<F::Reader>)>,
+                                     seg: &mut RecoveredSeg<F>,
+                                     acc: &mut Step5bAcc| {
+                    for (seg_ref, seg_reader) in items {
+                        acc.staged_seg_files.push(seg_ref.file.id);
+                        acc.bytes_written = acc.bytes_written.saturating_add(seg_ref.file.len);
+                        if seg_ref.is_base {
+                            seg.base = Some(seg_reader);
+                        } else {
+                            seg.deltas.push(seg_reader);
+                        }
+                        acc.extra_ops.push(EditOp::IndexSegments {
+                            index: idx_id,
+                            edit: IndexSegmentsEdit::Flush {
+                                table: def.table,
+                                family: F::FAMILY,
+                                segment: seg_ref,
+                                replay_from: seg_ref.max_ts,
+                            },
+                        });
+                        seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
                     }
-                    acc.extra_ops.push(EditOp::IndexSegments {
-                        index: idx_id,
-                        edit: IndexSegmentsEdit::Flush {
-                            table: def.table,
-                            family: F::FAMILY,
-                            segment: seg_ref,
-                            replay_from: seg_ref.max_ts,
-                        },
-                    });
-                    seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
-                }
+                };
+                let discard_spilled = |items: Vec<(IndexSegmentRef, Arc<F::Reader>)>| {
+                    for (seg_ref, seg_reader) in items {
+                        drop(seg_reader);
+                        remove_seg_file(vfs, seg_ref.file.id);
+                    }
+                };
 
                 if !F::delta_is_empty(&seg.active) {
+                    let active_min_ts = F::delta_min_ts(&seg.active).unwrap_or(visible_ts);
+                    let mut safe_spilled = Vec::new();
+                    let mut same_ts_spilled = Vec::new();
+                    for item in spilled {
+                        if item.0.is_base {
+                            has_base = true;
+                        } else {
+                            has_deltas = true;
+                        }
+                        if item.0.max_ts < active_min_ts {
+                            safe_spilled.push(item);
+                        } else {
+                            same_ts_spilled.push(item);
+                        }
+                    }
                     let as_base =
                         !has_base && !has_deltas && F::delta_can_flush_as_base(&seg.active);
                     let flush_res: Result<(FileId, IndexSegmentRef, Arc<F::Reader>)> = (|| {
@@ -523,6 +549,8 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
 
                     match flush_res {
                         Ok((fid, seg_ref, reader)) => {
+                            stage_spilled(safe_spilled, &mut seg, acc);
+                            stage_spilled(same_ts_spilled, &mut seg, acc);
                             acc.staged_seg_files.push(fid);
                             acc.bytes_written = acc.bytes_written.saturating_add(seg_ref.file.len);
                             if seg_ref.is_base {
@@ -542,24 +570,54 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                                 },
                             });
                         }
+                        Err(Error::Io { .. }) if same_ts_spilled.is_empty() => {
+                            // Tight-disk fallback (`ADR-0107`): safe prefix spills have
+                            // `max_ts < active_min_ts`, so staging them keeps `seg.replay_from`
+                            // strictly below `seg.active`'s earliest commit while retaining
+                            // `seg.active` in RAM for a later flush.
+                            stage_spilled(safe_spilled, &mut seg, acc);
+                        }
                         Err(Error::Io { .. }) => {
-                            // Tight-disk fallback (`ADR-0107`): retain `seg.active` in RAM and
-                            // keep `seg.replay_from` unchanged so reopen succeeds and a later
-                            // flush persists the delta once disk space is available.
+                            // A chunked commit at `active_min_ts` spilled earlier chunks to disk
+                            // but its tail hit `ENOSPC` (`ADR-0107`). Never advance `replay_from`
+                            // past a partial chunked commit: discard unmanifested spilled `.seg`
+                            // files and transition to `PendingRetry` so reads fall back cleanly
+                            // and maintenance rebuilds a fresh base once disk space returns.
+                            discard_spilled(same_ts_spilled);
+                            discard_spilled(safe_spilled);
+                            acc.derived_loaded.push(key);
+                            let empty = F::empty_delta(&seg.spec);
+                            recovered.push(RecoveredSegLive {
+                                def: seg.def,
+                                spec: seg.spec,
+                                base: None,
+                                deltas: Vec::new(),
+                                active: empty,
+                                replay_from: seg.replay_from,
+                                lower: visible_ts,
+                                upper: visible_ts,
+                                pending_retry: true,
+                            });
+                            continue;
                         }
                         Err(e) => {
+                            discard_spilled(same_ts_spilled);
+                            discard_spilled(safe_spilled);
                             cleanup_file_ids(vfs, &acc.staged_seg_files);
                             return Err(e);
                         }
                     }
-                } else if seg.replay_from < visible_ts {
-                    seg.replay_from = visible_ts;
-                    acc.extra_ops.push(EditOp::IndexSegments {
-                        index: idx_id,
-                        edit: IndexSegmentsEdit::RaiseReplayFrom {
-                            replay_from: visible_ts,
-                        },
-                    });
+                } else {
+                    stage_spilled(spilled, &mut seg, acc);
+                    if seg.replay_from < visible_ts {
+                        seg.replay_from = visible_ts;
+                        acc.extra_ops.push(EditOp::IndexSegments {
+                            index: idx_id,
+                            edit: IndexSegmentsEdit::RaiseReplayFrom {
+                                replay_from: visible_ts,
+                            },
+                        });
+                    }
                 }
 
                 acc.derived_loaded.push(key);

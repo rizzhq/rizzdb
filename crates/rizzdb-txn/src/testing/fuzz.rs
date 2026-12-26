@@ -1112,6 +1112,7 @@ fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool 
                     std::ops::Bound::Unbounded,
                     std::ops::Bound::Unbounded,
                     meta.max_ts,
+                    &rizzdb_core::ctx::Unmetered { micros: 0 },
                 );
                 let _ = reader.verify_all_blocks();
                 return true;

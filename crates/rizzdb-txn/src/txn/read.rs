@@ -1857,14 +1857,21 @@ impl<'e> Txn<'e> {
                 .map(|(_, id, _)| *id)
                 .collect();
             ids.sort_unstable();
-            let committed =
-                self.fetch_from_store(&*authority.reader, &def, &ids, output_columns)?;
+            let mut merge_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let committed = self.fetch_from_store_budgeted(
+                &*authority.reader,
+                &def,
+                &ids,
+                output_columns,
+                &mut merge_budget,
+            )?;
             crate::index::merge_batch(
                 committed,
                 &own,
                 &def,
                 output_columns,
                 self.engine.blob_reader.as_ref(),
+                &mut merge_budget,
             )
         })
     }
