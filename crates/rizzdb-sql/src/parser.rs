@@ -1867,7 +1867,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let _lateral = self.eat_kw("LATERAL");
+        if self.eat_kw("LATERAL") {
+            return Err(Error::Unsupported {
+                message: "LATERAL is not supported".into(),
+            });
+        }
         if self.consume_if(&Token::LParen) {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;

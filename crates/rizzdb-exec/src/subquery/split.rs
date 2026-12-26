@@ -51,28 +51,26 @@ pub(crate) fn split_correlated(
     s: &BoundSelect,
     columns: &[(String, DataType)],
 ) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
+    let has_any = |e: &TypedExpr| has_correlated(e) || expr_has_lazy_uncorrelated(e, false);
     if !s.unions.is_empty()
-        || s.group_by.iter().any(has_correlated)
-        || s.limit_expr
-            .iter()
-            .chain(s.offset_expr.iter())
-            .any(has_correlated)
+        || s.group_by.iter().any(has_any)
+        || s.limit_expr.iter().chain(s.offset_expr.iter()).any(has_any)
         || s.joins.iter().any(|j| {
             matches!(
                 j.kind,
                 JoinKind::Semi | JoinKind::Anti | JoinKind::Right | JoinKind::Full
-            ) && j.on.as_ref().is_some_and(has_correlated)
+            ) && j.on.as_ref().is_some_and(has_any)
         })
     {
         return None;
     }
-    // If a `LEFT JOIN` carries a correlated subquery in its `ON` clause, isolate the prefix up to
-    // that join as a derived table (`CorrelatedLeftJoin`). If an earlier `INNER JOIN` also has a
-    // correlated `ON`, isolate the prefix before the `LEFT JOIN` first so it turns into `Apply`.
+    // If a `LEFT JOIN` carries a correlated/lazy subquery in its `ON` clause, isolate the prefix
+    // up to that join as a derived table (`CorrelatedLeftJoin`). If an earlier `INNER JOIN` also
+    // has one in `ON`, isolate the prefix before the `LEFT JOIN` first so it turns into `Apply`.
     if let Some(left_idx) = s
         .joins
         .iter()
-        .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(has_correlated))
+        .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(has_any))
     {
         // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
         if s.joins[left_idx + 1..].iter().any(|j| j.natural) {
@@ -80,7 +78,7 @@ pub(crate) fn split_correlated(
         }
         let split_len = if s.joins[..left_idx]
             .iter()
-            .any(|j| j.on.as_ref().is_some_and(has_correlated))
+            .any(|j| j.on.as_ref().is_some_and(has_any))
         {
             left_idx
         } else {
@@ -128,7 +126,11 @@ pub(crate) fn split_correlated(
         s1.joins = s.joins[split_len..].to_vec();
         return Some((s1, columns.to_vec()));
     }
-    let types = crate::decorrelate::slot_types(s)?;
+    let types = if s.from.is_none() && s.joins.is_empty() {
+        Vec::new()
+    } else {
+        crate::decorrelate::slot_types(s)?
+    };
     let width = types.len();
     let aggregates = crate::aggregate::aggregates(s);
     let mut s0 = s.clone();
@@ -138,46 +140,56 @@ pub(crate) fn split_correlated(
     let mut pull = |e: &mut TypedExpr, ok: &mut bool| pull_correlated(e, width, &mut pulled, ok);
     let mut inner = Vec::new();
     let mut outer = Vec::new();
-    // For INNER JOINs, correlated conjuncts in `ON` are equivalent to `WHERE` predicates.
+    // For INNER JOINs, correlated/lazy conjuncts in `ON` are equivalent to `WHERE` predicates.
     for j in &mut s0.joins {
         if j.kind == JoinKind::Inner
-            && j.on.as_ref().is_some_and(has_correlated)
-            && let Some(on_expr) = j.on.take()
+            && j.on.as_ref().is_some_and(has_any)
+            && let Some(mut on_expr) = j.on.take()
         {
+            if expr_has_lazy_uncorrelated(&on_expr, false) {
+                pull(&mut on_expr, &mut ok);
+                outer.push(on_expr);
+            } else {
+                let mut parts = Vec::new();
+                crate::decorrelate::conjuncts(on_expr, &mut parts);
+                let mut plain_on = Vec::new();
+                for mut c in parts {
+                    if has_any(&c) {
+                        pull(&mut c, &mut ok);
+                        outer.push(c);
+                    } else {
+                        plain_on.push(c);
+                    }
+                }
+                j.on = rizzdb_sql::combine_typed_conjuncts(plain_on);
+            }
+        }
+    }
+    if let Some(mut f) = s1.filter.take() {
+        if expr_has_lazy_uncorrelated(&f, false) {
+            pull(&mut f, &mut ok);
+            outer.push(f);
+        } else {
             let mut parts = Vec::new();
-            crate::decorrelate::conjuncts(on_expr, &mut parts);
-            let mut plain_on = Vec::new();
+            crate::decorrelate::conjuncts(f, &mut parts);
             for mut c in parts {
-                if has_correlated(&c) {
+                if has_any(&c) {
                     pull(&mut c, &mut ok);
                     outer.push(c);
                 } else {
-                    plain_on.push(c);
+                    inner.push(c);
                 }
-            }
-            j.on = rizzdb_sql::combine_typed_conjuncts(plain_on);
-        }
-    }
-    if let Some(f) = s1.filter.take() {
-        let mut parts = Vec::new();
-        crate::decorrelate::conjuncts(f, &mut parts);
-        for mut c in parts {
-            if has_correlated(&c) {
-                pull(&mut c, &mut ok);
-                outer.push(c);
-            } else {
-                inner.push(c);
             }
         }
     }
     let pulled_row_filter = !outer.is_empty();
     s1.filter = rizzdb_sql::combine_typed_conjuncts(outer);
-    let in_select = s1.projections.iter().any(|p| has_correlated(&p.expr))
+    let in_select = s1.projections.iter().any(|p| has_any(&p.expr))
         || s1.order_by.iter().any(|o| match &o.target {
-            BoundOrderTarget::Expr(e) => has_correlated(e),
+            BoundOrderTarget::Expr(e) => has_any(e),
             BoundOrderTarget::OutputSlot(_) => false,
         });
-    let in_having = s.having.as_ref().is_some_and(has_correlated);
+    let in_having = s.having.as_ref().is_some_and(has_any);
     // A correlated subquery inside an aggregate's argument reads the rows the statement
     // aggregates: it is pulled below the aggregation like any row's subquery. One outside an
     // aggregate reads the statement's groups.
@@ -612,8 +624,67 @@ fn move_slots(e: &mut TypedExpr, depth: u16, carried: &[(usize, usize)]) {
     e.for_each_child_mut(|c| move_slots(c, depth, carried));
 }
 
-/// Replaces each correlated subquery in `e` by a read of the column after the `FROM` columns
-/// and the ones pulled before it.
+/// Whether `s` holds any uncorrelated subquery inside a short-circuit branch (`CASE`, `AND` rhs,
+/// `OR` rhs, `COALESCE` arg `1..`) or any volatile uncorrelated subquery that must not be
+/// evaluated eagerly before the outer query.
+pub(crate) fn has_lazy_uncorrelated(s: &BoundSelect) -> bool {
+    let mut found = false;
+    for_each_expr(s, &mut |e| found |= expr_has_lazy_uncorrelated(e, false));
+    found
+}
+
+fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
+    if let Some(q) = subquery_of(e) {
+        if q.outer_refs.is_empty() && (in_guard || q.is_volatile()) {
+            return true;
+        }
+        // Check LHS of `InSubquery` even when the subquery itself isn't lazy.
+        if let TypedExpr::InSubquery { expr, .. } = e {
+            return expr_has_lazy_uncorrelated(expr, in_guard);
+        }
+        return false;
+    }
+    match e {
+        TypedExpr::And(a, b) | TypedExpr::Or(a, b) => {
+            expr_has_lazy_uncorrelated(a, in_guard) || expr_has_lazy_uncorrelated(b, true)
+        }
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_has_lazy_uncorrelated(o, in_guard))
+                || branches.iter().enumerate().any(|(i, (w, t))| {
+                    expr_has_lazy_uncorrelated(w, in_guard || i > 0 || operand.is_some())
+                        || expr_has_lazy_uncorrelated(t, true)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|el| expr_has_lazy_uncorrelated(el, true))
+        }
+        TypedExpr::Func { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => args
+            .iter()
+            .enumerate()
+            .any(|(i, a)| expr_has_lazy_uncorrelated(a, in_guard || i > 0)),
+        _ => {
+            let mut found = false;
+            e.for_each_child(|c| found |= expr_has_lazy_uncorrelated(c, in_guard));
+            found
+        }
+    }
+}
+
+/// Whether `e` is a correlated subquery OR a volatile/guarded subquery that must be evaluated
+/// lazily via `Apply`.
+pub(crate) fn is_apply_subquery(e: &TypedExpr, guarded: bool) -> bool {
+    subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty() || guarded || q.is_volatile())
+}
+
+/// Replaces each correlated (or guarded/volatile uncorrelated) subquery in `e` by a read of the
+/// column after the `FROM` columns and the ones pulled before it.
 pub(crate) fn pull_correlated(
     e: &mut TypedExpr,
     width: usize,
@@ -625,8 +696,8 @@ pub(crate) fn pull_correlated(
 
 /// `pull_correlated` under `guard`: the conditions, all true, under which `e` is evaluated
 /// (`None` when one of them holds a subquery itself and so cannot be a guard). A subquery under
-/// `CASE`, `AND` or `OR` runs only where its branch is taken, as the evaluator's short circuit
-/// runs it, so it is pulled as `CASE WHEN <guard> THEN <subquery> END`.
+/// `CASE`, `AND`, `OR`, or `COALESCE` runs only where its branch is taken, as the evaluator's
+/// short circuit runs it, so it is pulled as `CASE WHEN <guard> THEN <subquery> END`.
 fn pull_guarded(
     e: &mut TypedExpr,
     width: usize,
@@ -634,10 +705,11 @@ fn pull_guarded(
     guard: Option<&[TypedExpr]>,
     ok: &mut bool,
 ) {
-    if !*ok || !has_correlated(e) {
+    let in_guard = guard.is_some_and(|g| !g.is_empty());
+    if !*ok || (!has_correlated(e) && !expr_has_lazy_uncorrelated(e, in_guard)) {
         return;
     }
-    if is_correlated(e) {
+    if is_apply_subquery(e, in_guard) {
         let (Some(data_type), Some(guard)) = (correlated_type(e), guard) else {
             *ok = false;
             return;
@@ -721,6 +793,15 @@ fn pull_guarded(
             }
             if let Some(x) = else_expr {
                 pull_guarded(x, width, pulled, path.as_deref(), ok);
+            }
+        }
+        TypedExpr::Func { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+            // `COALESCE(a0, a1, ...)` evaluates `ai` only when every earlier argument is `NULL`.
+            let mut path = guard.map(<[TypedExpr]>::to_vec);
+            for arg in args.iter_mut() {
+                pull_guarded(arg, width, pulled, path.as_deref(), ok);
+                let is_null = guard_condition(arg).map(|x| TypedExpr::IsNull(Box::new(x)));
+                path = extend(path.as_deref(), is_null);
             }
         }
         _ => e.for_each_child_mut(|c| pull_guarded(c, width, pulled, guard, ok)),

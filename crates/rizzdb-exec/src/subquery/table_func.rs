@@ -97,9 +97,41 @@ impl TableFunc {
             .and_then(|a| a.describe_data_type())
             .and_then(DataType::array_elem)
             .unwrap_or(self.col_type);
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let items = match &values[0] {
-            Value::Array(a) => a.decode_values(),
-            Value::Text(raw) => rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?,
+            Value::Array(a) => {
+                let vals = a.decode_values();
+                if env.rc.metered() {
+                    let bytes: usize = vals
+                        .iter()
+                        .map(|v| {
+                            std::mem::size_of::<Value>()
+                                .saturating_add(rizzdb_core::query_memory::value_bytes(v))
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    held.grow(bytes)?;
+                }
+                vals
+            }
+            Value::Text(raw) => {
+                let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(env.rc, raw)?;
+                let mut vals = Vec::with_capacity(parsed.elems.len().min(TABLE_FUNC_BATCH));
+                for elem in parsed.elems {
+                    env.rc.check_cancel()?;
+                    let v = match elem {
+                        None => Value::Null,
+                        Some(s) => rizzdb_core::array::parse_pg_array_elem(elem_dt, &s)?,
+                    };
+                    if env.rc.metered() {
+                        held.grow(
+                            std::mem::size_of::<Value>()
+                                .saturating_add(rizzdb_core::query_memory::value_bytes(&v)),
+                        )?;
+                    }
+                    vals.push(v);
+                }
+                vals
+            }
             _ => return Ok(Box::new(std::iter::empty())),
         };
         Ok(stream_table_func_values(
@@ -107,6 +139,7 @@ impl TableFunc {
             self.col_type,
             self.with_ordinality,
             env,
+            held,
         ))
     }
 
@@ -131,9 +164,14 @@ impl TableFunc {
         let Ok(dim_i32) = i32::try_from(dim) else {
             return Ok(Box::new(std::iter::empty()));
         };
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let subs: Vec<Value> = match &values[0] {
             Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
                 (Some(lo), Some(hi)) => {
+                    let count = hi.saturating_sub(lo).saturating_add(1).max(0) as usize;
+                    if env.rc.metered() {
+                        held.grow(count.saturating_mul(std::mem::size_of::<Value>()))?;
+                    }
                     if reverse {
                         (lo..=hi).rev().map(Value::Int32).collect()
                     } else {
@@ -142,10 +180,23 @@ impl TableFunc {
                 }
                 _ => Vec::new(),
             },
-            Value::Text(raw) => rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?
-                .into_iter()
-                .map(Value::Int32)
-                .collect(),
+            Value::Text(raw) => {
+                let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(env.rc, raw)?;
+                match (parsed.dim_lower(dim_i32), parsed.dim_upper(dim_i32)) {
+                    (Some(lo), Some(hi)) => {
+                        let count = hi.saturating_sub(lo).saturating_add(1).max(0) as usize;
+                        if env.rc.metered() {
+                            held.grow(count.saturating_mul(std::mem::size_of::<Value>()))?;
+                        }
+                        if reverse {
+                            (lo..=hi).rev().map(Value::Int32).collect()
+                        } else {
+                            (lo..=hi).map(Value::Int32).collect()
+                        }
+                    }
+                    _ => Vec::new(),
+                }
+            }
             _ => return Ok(Box::new(std::iter::empty())),
         };
         Ok(stream_table_func_values(
@@ -153,6 +204,7 @@ impl TableFunc {
             DataType::Int32,
             self.with_ordinality,
             env,
+            held,
         ))
     }
 
@@ -310,9 +362,11 @@ fn stream_table_func_values<'a>(
     col_type: DataType,
     with_ordinality: bool,
     env: Env<'a>,
+    _held: rizzdb_core::ctx::Reservation<'a>,
 ) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
     let mut pos = 0usize;
     Box::new(std::iter::from_fn(move || {
+        let _keep_held = &_held;
         if pos >= items.len() {
             return None;
         }

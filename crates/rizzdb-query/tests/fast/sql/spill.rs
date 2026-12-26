@@ -1530,3 +1530,236 @@ fn exec_core_kernel_preagg_topn_and_dml_fk_are_metered() {
     assert_eq!(dml_pool.used(), 0);
     assert_no_query_spill_files(&vfs, "exec_core_kernel_preagg_topn_and_dml_fk_are_metered");
 }
+
+#[test]
+fn sql_recursive_cte_order_limit_and_binder_fixes() {
+    let vfs = Arc::new(SimVfs::new(4923));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // 1. P0: Recursive CTE with top-level ORDER BY / LIMIT / OFFSET must return Unsupported
+    // (matching PostgreSQL 0A000) instead of silently dropping those clauses.
+    for bad_sql in [
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 ORDER BY n DESC) SELECT * FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT * FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 OFFSET 1) SELECT * FROM r",
+    ] {
+        let err = execute_sql(&engine, bad_sql).expect_err(bad_sql);
+        assert!(
+            matches!(err, Error::Unsupported { .. }),
+            "expected Unsupported for `{bad_sql}`, got {err:?}"
+        );
+    }
+
+    // 2. NATURAL FULL JOIN + ORDER BY on unprojected common column must sort by COALESCE(l, r).
+    execute_sql(&engine, "CREATE TABLE nf1 (id INT, a TEXT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE nf2 (id INT, b TEXT)").unwrap();
+    execute_sql(&engine, "INSERT INTO nf1 VALUES (2, 'l2'), (4, 'l4')").unwrap();
+    execute_sql(&engine, "INSERT INTO nf2 VALUES (1, 'r1'), (3, 'r3')").unwrap();
+    let nf_rows = query_rows(
+        &engine,
+        "SELECT a, b FROM nf1 NATURAL FULL JOIN nf2 ORDER BY id ASC",
+    );
+    assert_eq!(
+        nf_rows,
+        vec![
+            vec![Value::Null, Value::text("r1")],
+            vec![Value::text("l2"), Value::Null],
+            vec![Value::Null, Value::text("r3")],
+            vec![Value::text("l4"), Value::Null],
+        ]
+    );
+
+    // 3. LIMIT/OFFSET expressions must go through TypeCoercer.
+    let lim_u = query_rows(
+        &engine,
+        "SELECT id FROM nf1 ORDER BY id LIMIT (SELECT 1::INT2 UNION SELECT 1::INT8)",
+    );
+    assert_eq!(lim_u, vec![vec![Value::Int32(2)]]);
+    let lim_dec = execute_sql(
+        &engine,
+        "SELECT id FROM nf1 ORDER BY id LIMIT (SELECT 1 UNION SELECT 1.0)",
+    )
+    .expect_err("Decimal LIMIT must be rejected at execution, not fail check_final_types");
+    assert!(
+        lim_dec
+            .to_string()
+            .contains("LIMIT expression must evaluate to integer"),
+        "expected clean runtime integer check after coercion, got {lim_dec:?}"
+    );
+    let lim_c = query_rows(
+        &engine,
+        "SELECT id FROM nf1 ORDER BY id LIMIT CASE WHEN false THEN 1 ELSE '1' END",
+    );
+    assert_eq!(lim_c, vec![vec![Value::Int32(2)]]);
+
+    // 4. Untyped NULL in window value functions and null-propagating scalar functions must bind.
+    let null_win = query_rows(
+        &engine,
+        "SELECT FIRST_VALUE(NULL) OVER (), LAG(NULL) OVER (), ABS(NULL) FROM nf1 LIMIT 1",
+    );
+    assert_eq!(null_win, vec![vec![Value::Null, Value::Null, Value::Null]]);
+
+    // 5. INSERT INTO t SELECT ... omitting trailing default columns must still coerce & validate.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ins_def (d DATE NOT NULL, x INT DEFAULT 7)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO ins_def SELECT '2024-01-15'").unwrap();
+    let ins_rows = query_rows(&engine, "SELECT x FROM ins_def");
+    assert_eq!(ins_rows, vec![vec![Value::Int32(7)]]);
+    let bad_ins = execute_sql(
+        &engine,
+        "INSERT INTO ins_def SELECT 'not-a-date' WHERE false",
+    );
+    assert!(
+        bad_ins.is_err(),
+        "expected bind-time error on bad date literal"
+    );
+
+    // 6. LATERAL must be rejected with Unsupported instead of silently ignored.
+    let lat_err = execute_sql(&engine, "SELECT * FROM nf1, LATERAL (SELECT nf1.id) s")
+        .expect_err("LATERAL must fail with Unsupported");
+    assert!(
+        matches!(lat_err, Error::Unsupported { .. }),
+        "expected Unsupported for LATERAL, got {lat_err:?}"
+    );
+}
+
+#[test]
+fn exec_subq_decimal_range_lazy_subqueries_decorrelate_and_spill_fixes() {
+    let vfs = Arc::new(SimVfs::new(4924));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. Exact Decimal RANGE frame bounds (0.40 - 0.30 == 0.10 must include 0.10, unlike f64).
+    execute_sql(&engine, "CREATE TABLE dec_win (d DECIMAL(10, 2) NOT NULL)").unwrap();
+    execute_sql(&engine, "INSERT INTO dec_win VALUES (0.10), (0.40)").unwrap();
+    let dec_rows = query_rows(
+        &engine,
+        "SELECT d, COUNT(*) OVER (ORDER BY d RANGE BETWEEN DECIMAL '0.30' PRECEDING AND CURRENT ROW) \
+         FROM dec_win ORDER BY d",
+    );
+    assert_eq!(dec_rows[0][1], Value::Int64(1));
+    assert_eq!(dec_rows[1][1], Value::Int64(2));
+
+    // 2. Lazy uncorrelated subqueries: CASE WHEN false & empty FROM must preserve short-circuiting.
+    execute_sql(&engine, "CREATE TABLE two_rows (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO two_rows VALUES (1), (2)").unwrap();
+    execute_sql(&engine, "CREATE TABLE empty_t (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE SEQUENCE lazy_seq START 1").unwrap();
+
+    let case_ok = query_rows(
+        &engine,
+        "SELECT CASE WHEN false THEN (SELECT id FROM two_rows) ELSE 1 END",
+    );
+    assert_eq!(case_ok, vec![vec![Value::Int32(1)]]);
+
+    let seq_case = query_rows(
+        &engine,
+        "SELECT CASE WHEN false THEN (SELECT nextval('lazy_seq')) ELSE 0 END",
+    );
+    assert_eq!(seq_case, vec![vec![Value::Int64(0)]]);
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('lazy_seq')"),
+        vec![vec![Value::Int64(1)]],
+        "untaken CASE branch must not advance lazy_seq"
+    );
+
+    let empty_res = query_rows(
+        &engine,
+        "SELECT * FROM empty_t WHERE id = (SELECT id FROM two_rows)",
+    );
+    assert!(empty_res.is_empty());
+
+    // 3. Decorrelate must NOT rewrite volatile EXISTS subqueries.
+    execute_sql(&engine, "CREATE SEQUENCE dec_seq START 1").unwrap();
+    let dec_vol = query_rows(
+        &engine,
+        "SELECT t.id FROM two_rows t WHERE EXISTS (SELECT 1 FROM two_rows u WHERE u.id = t.id AND nextval('dec_seq') > 0) ORDER BY t.id",
+    );
+    assert_eq!(dec_vol.len(), 2);
+    // Two outer rows × 1 matching inner probe each => nextval called twice (next value is 3).
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('dec_seq')"),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    // 4. COALESCE must guard correlated subqueries when an earlier argument is non-NULL.
+    execute_sql(
+        &engine,
+        "CREATE TABLE coal_t (k INT PRIMARY KEY, non_null INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO coal_t VALUES (1, 42)").unwrap();
+    let coal_rows = query_rows(
+        &engine,
+        "SELECT COALESCE(t.non_null, (SELECT u.id FROM two_rows u WHERE u.id >= t.k)) FROM coal_t t",
+    );
+    assert_eq!(coal_rows, vec![vec![Value::Int32(42)]]);
+
+    // 5. Window InMem -> Spilled fallback under mid-budget pool pressure.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_mid (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "p".repeat(64);
+    let w_vals: Vec<String> = (1..=6000_i64)
+        .map(|i| format!("({i}, '{pad}_{i:04}')"))
+        .collect();
+    insert_chunked(&engine, "win_mid", &w_vals);
+    let w_sql = "SELECT id, ROW_NUMBER() OVER (ORDER BY id), FIRST_VALUE(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM win_mid ORDER BY id";
+    let w_expected = query_rows(&engine, w_sql);
+    let w_pool = QueryMemoryPool::new(450 * 1024);
+    let (w_got, w_spill, _) = stream_under_pool(&engine, &w_pool, w_sql);
+    assert_eq!(w_got, w_expected);
+    assert!(
+        w_spill > 0,
+        "expected window partition to spill under 450 KiB pool"
+    );
+    assert_eq!(w_pool.used(), 0);
+
+    // 6. UNNEST on large text array must be metered against QueryMemoryPool.
+    let unnest_pool = QueryMemoryPool::new(256 * 1024);
+    let prep_u = prepare_sql("SELECT * FROM UNNEST(('{' || repeat('a,', 25000) || 'a}')::TEXT[])")
+        .expect("prepare unnest");
+    let st = Arc::new(Statement::new().metered(Some(&unnest_pool)));
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep_u.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("large UNNEST must fail under tight QueryMemoryPool");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert_eq!(unnest_pool.used(), 0);
+
+    // 7. Large uncorrelated `WHERE pad IN (SELECT ...)` spills via Semi-join under tight pool.
+    let in_pool = QueryMemoryPool::new(384 * 1024);
+    let in_sql = "SELECT id FROM win_mid WHERE pad IN (SELECT pad FROM win_mid) ORDER BY id";
+    let in_expected = query_rows(&engine, in_sql);
+    let (in_got, in_spill, _) = stream_under_pool(&engine, &in_pool, in_sql);
+    assert_eq!(in_got, in_expected);
+    assert!(
+        in_spill > 0,
+        "expected uncorrelated IN to spill via Semi-join"
+    );
+    assert_eq!(in_pool.used(), 0);
+
+    // 8. CorrelatedLeftJoin spills its right side under tight pool instead of OOMing.
+    let clj_sql = "SELECT a.id, b.id, b.pad FROM two_rows a LEFT JOIN win_mid b ON b.id = a.id AND EXISTS (SELECT 1 FROM two_rows c WHERE c.id = a.id AND c.id = b.id) ORDER BY a.id";
+    let clj_expected = query_rows(&engine, clj_sql);
+    let clj_pool = QueryMemoryPool::new(384 * 1024);
+    let (clj_got, clj_spill, _) = stream_under_pool(&engine, &clj_pool, clj_sql);
+    assert_eq!(clj_got, clj_expected);
+    assert!(
+        clj_spill > 0,
+        "expected CorrelatedLeftJoin right side to spill"
+    );
+    assert_eq!(clj_pool.used(), 0);
+    assert_no_query_spill_files(
+        &vfs,
+        "exec_subq_decimal_range_lazy_subqueries_decorrelate_and_spill_fixes",
+    );
+}

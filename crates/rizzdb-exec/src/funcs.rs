@@ -2636,7 +2636,7 @@ fn parse_pg_array<'a>(
 /// Parses a (possibly multi-dimensional) PostgreSQL array literal via
 /// [`rizzdb_core::array::parse_pg_array`], metering amplification against the active query budget
 /// and checking cancellation before allocating.
-fn parse_pg_array_metered<'a>(
+pub(crate) fn parse_pg_array_metered<'a>(
     rc: &'a dyn Resources,
     raw: &str,
 ) -> Result<(rizzdb_core::array::PgArray, Reservation<'a>)> {

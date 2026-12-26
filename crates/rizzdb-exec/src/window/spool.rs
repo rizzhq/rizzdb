@@ -18,8 +18,9 @@ use crate::spill::{OUT_BATCH_BYTES, RunSorter, SortedRowIter, row_bytes};
 use crate::storage::Storage;
 
 use super::WindowCall;
-use super::eval::{eval_partition_in_mem, eval_partition_spilled};
+use super::eval::eval_partition_in_mem;
 use super::frame::keys_equal;
+use super::spilled::eval_partition_spilled;
 
 /// Accumulates one contiguous partition from [`SortedRowIter`], spilling to a [`SpillFile`] when
 /// `Reservation::try_grow` refuses.
@@ -58,10 +59,12 @@ impl<'a> PartitionSpool<'a> {
             Self::InMem { rows, o_keys, held } => {
                 let bytes = row_bytes(&base_row).saturating_add(row_bytes(&o_key));
                 const SPOOL_HEADROOM: usize = 32 * 1024;
-                let has_headroom = held
-                    .resources()
-                    .remaining_bytes()
-                    .is_none_or(|rem| rem >= bytes.saturating_add(SPOOL_HEADROOM));
+                let has_headroom = held.resources().remaining_bytes().is_none_or(|rem| {
+                    rem >= held
+                        .bytes()
+                        .saturating_add(bytes)
+                        .saturating_add(SPOOL_HEADROOM)
+                });
                 if has_headroom && held.try_grow(bytes)? {
                     rows.push(base_row);
                     o_keys.push(o_key);
@@ -296,16 +299,58 @@ impl<'a> WindowSpecStream<'a> {
                 mut held,
             } => {
                 let mut win_cols = Vec::with_capacity(self.calls.len());
+                let mut hit_budget: Option<rizzdb_core::Error> = None;
                 for call in &self.calls {
-                    win_cols.push(eval_partition_in_mem(
-                        call, &rows, &o_keys, &self.env, &mut held,
-                    )?);
+                    match eval_partition_in_mem(call, &rows, &o_keys, &self.env, &mut held) {
+                        Ok(col) => win_cols.push(col),
+                        Err(e @ rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {
+                            hit_budget = Some(e);
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                PartitionOut::InMem {
-                    rows,
-                    win_cols,
-                    pos: 0,
-                    _held: held,
+                if let Some(budget_err) = hit_budget {
+                    drop(win_cols);
+                    drop(held);
+                    let Some(mut sf) = self.storage.create_spill_file() else {
+                        return Err(budget_err);
+                    };
+                    for (mut r, k) in rows.into_iter().zip(o_keys) {
+                        self.env.rc.check_cancel()?;
+                        r.extend(k);
+                        sf.append_row(&r)?;
+                    }
+                    sf.finish_write()?;
+                    let mut col_files = Vec::with_capacity(self.calls.len());
+                    for call in &self.calls {
+                        col_files.push(eval_partition_spilled(
+                            call,
+                            &sf,
+                            self.base_width,
+                            &self.env,
+                            self.storage,
+                        )?);
+                    }
+                    let base_reader = sf.reader()?;
+                    let mut col_readers = Vec::with_capacity(col_files.len());
+                    for cf in &col_files {
+                        col_readers.push(cf.reader()?);
+                    }
+                    PartitionOut::Spilled {
+                        _base_file: sf,
+                        base_reader,
+                        _col_files: col_files,
+                        col_readers,
+                        base_width: self.base_width,
+                    }
+                } else {
+                    PartitionOut::InMem {
+                        rows,
+                        win_cols,
+                        pos: 0,
+                        _held: held,
+                    }
                 }
             }
             PartitionSpool::Spilled { mut file } => {

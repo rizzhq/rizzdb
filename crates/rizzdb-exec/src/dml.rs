@@ -1258,19 +1258,17 @@ impl Insert {
                         }
                     }
                 }
-                if let Some(arity) = row_buf.first_arity()
-                    && arity != self.slots.len()
-                {
+                let arity = row_buf.first_arity().unwrap_or(self.slots.len());
+                if arity > self.slots.len() {
                     return Err(Error::InvalidQuery {
                         message: format!(
-                            "INSERT ... SELECT expected {} columns, got {}",
+                            "INSERT ... SELECT expected at most {} columns, got {}",
                             self.slots.len(),
                             arity
                         ),
                     });
                 }
-                let provided_slots: Vec<ColumnId> = self
-                    .slots
+                let provided_slots: Vec<ColumnId> = self.slots[..arity]
                     .iter()
                     .copied()
                     .filter(|id| !self.overridden_slots.contains(id))
@@ -1278,7 +1276,7 @@ impl Insert {
                 row_buf.for_each_row(|row| {
                     env.rc.check_cancel()?;
                     let mut values = self.defaults_row(&provided_slots, &env)?;
-                    for (id, v) in self.slots.iter().zip(row) {
+                    for (id, v) in self.slots[..arity].iter().zip(row) {
                         if !self.overridden_slots.contains(id) {
                             values[id.index()] =
                                 v.coerce_for_assignment(def.columns[id.index()].data_type)?;

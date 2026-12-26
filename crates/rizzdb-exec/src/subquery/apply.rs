@@ -15,16 +15,17 @@ use crate::storage::Storage;
 
 use super::cte::{for_each_expr_mut, subquery_mut, subquery_of};
 use super::split::{
-    correlated_type, guard_condition, has_correlated, is_correlated, pull_correlated,
+    correlated_type, guard_condition, has_correlated, is_apply_subquery, pull_correlated,
 };
 use super::{Kind, Statement, Sub, plan};
 
-/// Subqueries that read outer columns, run once per distinct outer value (unless volatile):
-/// their outer columns are parameters after the statement's own.
+/// Subqueries that read outer columns (or guarded/volatile uncorrelated subqueries), run once per
+/// distinct outer value (unless volatile): their outer columns are parameters after the
+/// statement's own.
 #[derive(Clone, Debug)]
 // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Apply {
-    pub(crate) input: Box<Statement>,
+    pub(crate) input: Option<Box<Statement>>,
     pub(crate) subs: Vec<Correlated>,
 }
 
@@ -53,8 +54,13 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
     {
         return false;
     }
-    let Some(width) = crate::decorrelate::slot_types(s).map(|t| t.len()) else {
-        return false;
+    let width = if s.from.is_none() && s.joins.is_empty() {
+        0
+    } else {
+        let Some(t) = crate::decorrelate::slot_types(s) else {
+            return false;
+        };
+        t.len()
     };
     s.projections.len() > width
         && s.projections
@@ -66,8 +72,8 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
             })
 }
 
-/// `s` as an apply when it is its `FROM` columns followed by correlated subqueries and nothing
-/// else.
+/// `s` as an apply when it is its `FROM` columns followed by correlated (or guarded/volatile)
+/// subqueries and nothing else.
 pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
     if s.filter.as_ref().is_some_and(has_correlated)
         || !s.group_by.is_empty()
@@ -82,8 +88,11 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
     {
         return None;
     }
-    let types = crate::decorrelate::slot_types(s)?;
-    let width = types.len();
+    let width = if s.from.is_none() && s.joins.is_empty() {
+        0
+    } else {
+        crate::decorrelate::slot_types(s)?.len()
+    };
     if s.projections.len() <= width {
         return None;
     }
@@ -100,21 +109,23 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
         c.guard = guard.cloned();
         subs.push(c);
     }
-    let mut base = s.clone();
-    base.projections.truncate(width);
-    base.output_schema.truncate(width);
-    let columns: Vec<(String, DataType)> = base
-        .projections
-        .iter()
-        .map(|p| (p.name.clone(), p.data_type))
-        .collect();
-    Some(Apply {
-        input: Box::new(plan(&base, &columns)?),
-        subs,
-    })
+    let input = if width == 0 && s.from.is_none() && s.joins.is_empty() && s.filter.is_none() {
+        None
+    } else {
+        let mut base = s.clone();
+        base.projections.truncate(width);
+        base.output_schema.truncate(width);
+        let columns: Vec<(String, DataType)> = base
+            .projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect();
+        Some(Box::new(plan(&base, &columns)?))
+    };
+    Some(Apply { input, subs })
 }
 
-/// A pulled subquery: `e` itself, or `CASE WHEN <guard> THEN <subquery> END`.
+/// A pulled subquery: `e` itself (correlated or volatile), or `CASE WHEN <guard> THEN <subquery> END`.
 fn guarded(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
     match e {
         TypedExpr::Case {
@@ -123,12 +134,12 @@ fn guarded(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
             else_expr: None,
             ..
         } if branches.len() == 1
-            && is_correlated(&branches[0].1)
+            && subquery_of(&branches[0].1).is_some()
             && !has_correlated(&branches[0].0) =>
         {
             Some((Some(&branches[0].0), &branches[0].1))
         }
-        e if is_correlated(e) => Some((None, e)),
+        e if is_apply_subquery(e, false) => Some((None, e)),
         _ => None,
     }
 }
@@ -289,26 +300,31 @@ pub(crate) enum Memo {
 
 impl Apply {
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
-        self.input.calls(names) || self.subs.iter().any(|c| c.sub.plan.calls(names))
+        self.input.as_deref().is_some_and(|i| i.calls(names))
+            || self.subs.iter().any(|c| c.sub.plan.calls(names))
     }
 
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
-        self.input.number_scans(next);
+        if let Some(input) = &mut self.input {
+            input.number_scans(next);
+        }
         for c in &mut self.subs {
             c.sub.plan.number_scans(next);
         }
     }
 
     pub(crate) fn limit_without_order(&self) -> bool {
-        self.input.limit_without_order()
+        self.input
+            .as_deref()
+            .is_some_and(Statement::limit_without_order)
     }
 
     pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
-        Box::new(
-            self.input
-                .tables()
-                .chain(self.subs.iter().flat_map(|c| c.sub.plan.tables())),
-        )
+        let input_tables: Box<dyn Iterator<Item = TableId> + '_> = match &self.input {
+            Some(input) => input.tables(),
+            None => Box::new(std::iter::empty()),
+        };
+        Box::new(input_tables.chain(self.subs.iter().flat_map(|c| c.sub.plan.tables())))
     }
 
     pub(crate) fn explain(
@@ -319,7 +335,9 @@ impl Apply {
     ) -> Result<()> {
         out.push(format!("CorrelatedApply subs={}", self.subs.len()));
         out.nest(|o| {
-            self.input.explain(env, storage, None, o)?;
+            if let Some(input) = &self.input {
+                input.explain(env, storage, None, o)?;
+            }
             for (i, c) in self.subs.iter().enumerate() {
                 o.push(format!("SubPlan #{i}"));
                 o.nest(|o| c.sub.plan.explain(env, storage, None, o))?;
@@ -333,9 +351,22 @@ impl Apply {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let input = self.input.run(env, storage)?;
         let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let Some(input) = &self.input else {
+            // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily.
+            let mut cols: Vec<Column> = Vec::with_capacity(self.subs.len());
+            for (c, memo) in self.subs.iter().zip(memo.iter_mut()) {
+                let row: Vec<Value> = cols.iter().map(|col| col.get(0)).collect();
+                let v = c.eval_row(memo, &row, env, storage, &mut held)?;
+                let mut out = Column::with_capacity(c.sub_type(), 1);
+                out.try_push(&v)
+                    .map_err(|message| Error::InvalidQuery { message })?;
+                cols.push(out);
+            }
+            return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
+        };
+        let input = input.run(env, storage)?;
         Ok(Box::new(input.map(move |b| {
             let b = b?;
             let n = b.len();
@@ -627,29 +658,26 @@ impl CorrelatedLeftJoin {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
-        let mut right_rows: Vec<Vec<Value>> = Vec::new();
+        let mut right_builder = super::cte_spool::CteSpoolBuilder::new(env.rc, storage);
         for b in self.right.run(env, storage)? {
-            let b = b?;
-            let cols = b.columns();
-            for i in 0..b.len() {
-                env.rc.check_cancel()?;
-                let row: Vec<Value> = cols.iter().map(|c| c.get(i)).collect();
-                let bytes: usize = row.iter().map(rizzdb_core::query_memory::value_bytes).sum();
-                held.grow(bytes + 32)?;
-                right_rows.push(row);
-            }
+            env.rc.check_cancel()?;
+            right_builder.push(&b?)?;
         }
+        let (right_spool, _right_held) = right_builder.finish_spool()?;
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut left_iter = self.left.run(env, storage)?;
         let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
         let mut done = false;
         let mut cur_batch: Option<ResultBatch> = None;
         let mut left_idx = 0usize;
+        let mut right_iter: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> = None;
+        let mut right_batch: Option<ResultBatch> = None;
         let mut right_idx = 0usize;
         let mut matched = false;
         let mut combined =
             Vec::with_capacity((self.left_width + self.right_width + self.subs.len()).min(4096));
         Ok(Box::new(std::iter::from_fn(move || {
+            let _keep_right = &_right_held;
             if done {
                 return None;
             }
@@ -672,6 +700,8 @@ impl CorrelatedLeftJoin {
                         Some(Ok(b)) => {
                             cur_batch = Some(b);
                             left_idx = 0;
+                            right_iter = None;
+                            right_batch = None;
                             right_idx = 0;
                             matched = false;
                             continue;
@@ -688,110 +718,143 @@ impl CorrelatedLeftJoin {
                 }
                 let batch = cur_batch.as_ref().expect("checked above");
                 let lcols = batch.columns();
-                if right_idx == 0
+                if right_iter.is_none() {
+                    if let Err(e) = env.rc.check_cancel() {
+                        done = true;
+                        return Some(Err(e));
+                    }
+                    match std::sync::Arc::clone(&right_spool).scan(env.rc) {
+                        Ok(it) => {
+                            right_iter = Some(it);
+                            right_batch = None;
+                            right_idx = 0;
+                        }
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                if right_batch.as_ref().is_none_or(|rb| right_idx >= rb.len()) {
+                    let next_rb = right_iter.as_mut().expect("opened").next();
+                    match next_rb {
+                        Some(Ok(rb)) => {
+                            if rb.is_empty() {
+                                continue;
+                            }
+                            right_batch = Some(rb);
+                            right_idx = 0;
+                        }
+                        Some(Err(e)) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                        None => {
+                            if !matched {
+                                let mut row_b = 0usize;
+                                for (idx, col) in out_cols.iter_mut().enumerate() {
+                                    let val = if idx < self.left_width {
+                                        lcols[idx].get(left_idx)
+                                    } else {
+                                        Value::Null
+                                    };
+                                    row_b = row_b.saturating_add(
+                                        rizzdb_core::query_memory::value_bytes(&val) + 8,
+                                    );
+                                    if let Err(message) = col.try_push(&val) {
+                                        done = true;
+                                        return Some(Err(Error::InvalidQuery { message }));
+                                    }
+                                }
+                                out_rows += 1;
+                                out_bytes = out_bytes.saturating_add(row_b);
+                            }
+                            left_idx += 1;
+                            right_iter = None;
+                            right_batch = None;
+                            right_idx = 0;
+                            matched = false;
+                            continue;
+                        }
+                    }
+                }
+                probes += 1;
+                if probes.is_multiple_of(64)
                     && let Err(e) = env.rc.check_cancel()
                 {
                     done = true;
                     return Some(Err(e));
                 }
-                if right_idx < right_rows.len() {
-                    probes += 1;
-                    if probes.is_multiple_of(64)
-                        && let Err(e) = env.rc.check_cancel()
+                let rbatch = right_batch.as_ref().expect("populated above");
+                let rcols = rbatch.columns();
+                combined.clear();
+                for lc in lcols {
+                    combined.push(lc.get(left_idx));
+                }
+                for rc in rcols {
+                    combined.push(rc.get(right_idx));
+                }
+                right_idx += 1;
+                let mut plain_ok = true;
+                for p in &self.plain_on {
+                    match crate::expr::eval_row(p, &combined, &[], &env)
+                        .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
                     {
-                        done = true;
-                        return Some(Err(e));
-                    }
-                    let rrow = &right_rows[right_idx];
-                    right_idx += 1;
-                    combined.clear();
-                    for lc in lcols {
-                        combined.push(lc.get(left_idx));
-                    }
-                    combined.extend(rrow.iter().cloned());
-                    let mut plain_ok = true;
-                    for p in &self.plain_on {
-                        match crate::expr::eval_row(p, &combined, &[], &env)
-                            .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                plain_ok = false;
-                                break;
-                            }
-                            Err(e) => {
-                                done = true;
-                                return Some(Err(e));
-                            }
+                        Ok(true) => {}
+                        Ok(false) => {
+                            plain_ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
                         }
                     }
-                    if !plain_ok {
-                        continue;
-                    }
-                    for (c, m) in self.subs.iter().zip(memo.iter_mut()) {
-                        match c.eval_row(m, &combined, env, storage, &mut held) {
-                            Ok(v) => combined.push(v),
-                            Err(e) => {
-                                done = true;
-                                return Some(Err(e));
-                            }
+                }
+                if !plain_ok {
+                    continue;
+                }
+                for (c, m) in self.subs.iter().zip(memo.iter_mut()) {
+                    match c.eval_row(m, &combined, env, storage, &mut held) {
+                        Ok(v) => combined.push(v),
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
                         }
                     }
-                    let mut corr_ok = true;
-                    for p in &self.corr_on {
-                        match crate::expr::eval_row(p, &combined, &[], &env)
-                            .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                corr_ok = false;
-                                break;
-                            }
-                            Err(e) => {
-                                done = true;
-                                return Some(Err(e));
-                            }
+                }
+                let mut corr_ok = true;
+                for p in &self.corr_on {
+                    match crate::expr::eval_row(p, &combined, &[], &env)
+                        .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            corr_ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
                         }
                     }
-                    if corr_ok {
-                        matched = true;
-                        let mut row_b = 0usize;
-                        for (col, val) in out_cols
-                            .iter_mut()
-                            .zip(&combined[..self.left_width + self.right_width])
-                        {
-                            row_b = row_b
-                                .saturating_add(rizzdb_core::query_memory::value_bytes(val) + 8);
-                            if let Err(message) = col.try_push(val) {
-                                done = true;
-                                return Some(Err(Error::InvalidQuery { message }));
-                            }
+                }
+                if corr_ok {
+                    matched = true;
+                    let mut row_b = 0usize;
+                    for (col, val) in out_cols
+                        .iter_mut()
+                        .zip(&combined[..self.left_width + self.right_width])
+                    {
+                        row_b =
+                            row_b.saturating_add(rizzdb_core::query_memory::value_bytes(val) + 8);
+                        if let Err(message) = col.try_push(val) {
+                            done = true;
+                            return Some(Err(Error::InvalidQuery { message }));
                         }
-                        out_rows += 1;
-                        out_bytes = out_bytes.saturating_add(row_b);
                     }
-                } else {
-                    if !matched {
-                        let mut row_b = 0usize;
-                        for (idx, col) in out_cols.iter_mut().enumerate() {
-                            let val = if idx < self.left_width {
-                                lcols[idx].get(left_idx)
-                            } else {
-                                Value::Null
-                            };
-                            row_b = row_b
-                                .saturating_add(rizzdb_core::query_memory::value_bytes(&val) + 8);
-                            if let Err(message) = col.try_push(&val) {
-                                done = true;
-                                return Some(Err(Error::InvalidQuery { message }));
-                            }
-                        }
-                        out_rows += 1;
-                        out_bytes = out_bytes.saturating_add(row_b);
-                    }
-                    left_idx += 1;
-                    right_idx = 0;
-                    matched = false;
+                    out_rows += 1;
+                    out_bytes = out_bytes.saturating_add(row_b);
                 }
             }
         })))

@@ -82,6 +82,12 @@ impl TypeCoercer {
                 Self::coerce_in_place(e);
             }
         }
+        if let Some(le) = &mut select.limit_expr {
+            Self::coerce_in_place(le);
+        }
+        if let Some(oe) = &mut select.offset_expr {
+            Self::coerce_in_place(oe);
+        }
         select.unions = select
             .unions
             .into_iter()

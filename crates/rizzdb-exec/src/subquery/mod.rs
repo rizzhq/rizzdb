@@ -31,7 +31,7 @@ pub(crate) use table_func::{TableFunc, table_func};
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
 use cte::{arms_derived, for_each_expr, subquery_of};
 use cte_spool::{CteSpoolBuilder, eval_ctes};
-use split::{correlated_in, split_correlated};
+use split::{correlated_in, has_lazy_uncorrelated, split_correlated};
 
 /// Whether `s` has no `WITH` items, derived tables, `UNION` arms or subqueries: a statement
 /// the select planner takes as it is.
@@ -224,23 +224,31 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
             body: Box::new(body),
         });
     }
-    if plain(s) && !correlated_in(s) {
+    if plain(s) && !correlated_in(s) && !has_lazy_uncorrelated(s) {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
     if !s.unions.is_empty()
-        && (correlated_in(s) || s.unions.iter().any(|u| correlated_in(&u.select)))
+        && (correlated_in(s)
+            || has_lazy_uncorrelated(s)
+            || s.unions
+                .iter()
+                .any(|u| correlated_in(&u.select) || has_lazy_uncorrelated(&u.select)))
     {
         return plan(&arms_derived(s), columns);
     }
-    if correlated_in(s) {
+    if correlated_in(s) || has_lazy_uncorrelated(s) {
         if apply_shaped(s) {
             return apply_of(s).map(|a| Statement::Apply(Box::new(a)));
         }
         if left_join_apply_shaped(s) {
             return left_join_apply_of(s).map(|j| Statement::CorrelatedLeftJoin(Box::new(j)));
         }
-        let (s1, columns1) = split_correlated(s, columns)?;
-        return plan(&s1, &columns1);
+        if let Some((s1, columns1)) = split_correlated(s, columns) {
+            return plan(&s1, &columns1);
+        }
+        if correlated_in(s) {
+            return None;
+        }
     }
     let mut select = s.clone();
     let mut subs = Vec::new();
@@ -333,12 +341,32 @@ fn substitute(
     Ok(out)
 }
 
+enum SubEval<'a> {
+    Done(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>),
+    SpillIn(rizzdb_core::ctx::Reservation<'a>, usize),
+}
+
 impl Sub {
     pub(crate) fn value<'a>(
         &self,
         env: Env<'a>,
         storage: &dyn Storage,
     ) -> Result<(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>)> {
+        match self.value_inner(env, storage, false)? {
+            SubEval::Done(v, vals, held) => Ok((v, vals, held)),
+            SubEval::SpillIn(mut held, needed) => {
+                held.grow(needed)?;
+                unreachable!("soft_in=false never returns SpillIn")
+            }
+        }
+    }
+
+    fn value_inner<'a>(
+        &self,
+        env: Env<'a>,
+        storage: &dyn Storage,
+        soft_in: bool,
+    ) -> Result<SubEval<'a>> {
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         match self.kind {
             Kind::Exists(negated) => {
@@ -350,7 +378,7 @@ impl Sub {
                     }
                     Ok(true)
                 })?;
-                Ok((
+                Ok(SubEval::Done(
                     Value::Bool(if negated { !found } else { found }),
                     Vec::new(),
                     held,
@@ -377,21 +405,68 @@ impl Sub {
                 if bytes > 0 {
                     held.grow(bytes)?;
                 }
-                Ok((v, Vec::new(), held))
+                Ok(SubEval::Done(v, Vec::new(), held))
             }
             Kind::In(_) => {
                 let mut vals = Vec::new();
+                let mut seen: std::collections::HashSet<rizzdb_core::SqlSetKey> =
+                    std::collections::HashSet::new();
+                let mut has_null = false;
+                let mut spill_needed: Option<usize> = None;
+                let mut max_batch_bytes = 0usize;
                 self.plan.for_each(env, storage, &mut |b| {
                     env.rc.check_cancel()?;
+                    let b_bytes = rizzdb_core::query_memory::columns_bytes(b.columns(), b.len());
+                    max_batch_bytes = max_batch_bytes.max(b_bytes);
                     let col = &b.columns()[0];
                     for r in 0..b.len() {
                         let v = col.get(r);
-                        held.grow(rizzdb_core::query_memory::value_bytes(&v) + 16)?;
-                        vals.push(v);
+                        if matches!(v, Value::Null) {
+                            if !has_null {
+                                has_null = true;
+                                if soft_in {
+                                    if !held.try_grow(32)? {
+                                        spill_needed = Some(32);
+                                        return Ok(false);
+                                    }
+                                } else {
+                                    held.grow(32)?;
+                                }
+                                vals.push(Value::Null);
+                            }
+                            continue;
+                        }
+                        if seen.insert(rizzdb_core::SqlSetKey(v.clone())) {
+                            // Charge both `Vec<Value>` storage and downstream `InValueSet`
+                            // `HashSet` entry overhead.
+                            let delta = rizzdb_core::query_memory::value_bytes(&v) + 64;
+                            if soft_in {
+                                if !held.try_grow(delta)? {
+                                    spill_needed = Some(delta);
+                                    return Ok(false);
+                                }
+                            } else {
+                                held.grow(delta)?;
+                            }
+                            vals.push(v);
+                        }
+                    }
+                    if soft_in
+                        && env.rc.remaining_bytes().is_some_and(|rem| {
+                            rem < max_batch_bytes
+                                .max(env.rc.scan_batch_headroom())
+                                .saturating_add(8192)
+                        })
+                    {
+                        spill_needed = Some(0);
+                        return Ok(false);
                     }
                     Ok(true)
                 })?;
-                Ok((Value::Null, vals, held))
+                if let Some(needed) = spill_needed {
+                    return Ok(SubEval::SpillIn(held, needed));
+                }
+                Ok(SubEval::Done(Value::Null, vals, held))
             }
             Kind::Array => {
                 let mut vals = Vec::new();
@@ -416,7 +491,7 @@ impl Sub {
                 } else {
                     held.shrink(held_now - arr_bytes);
                 }
-                Ok((val, Vec::new(), held))
+                Ok(SubEval::Done(val, Vec::new(), held))
             }
         }
     }
@@ -537,26 +612,8 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let mut values = Vec::new();
-                let mut sets = Vec::new();
-                let mut _sub_held = Vec::new();
-                for sub in subs {
-                    env.rc.check_cancel()?;
-                    let (v, set, res) = sub.value(env, storage)?;
-                    values.push(v);
-                    sets.push(set);
-                    _sub_held.push(res);
-                }
-                let bound = substitute(select, subs, &mut values, &mut sets)?;
-                let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
-                    message: "a statement with its subqueries' values did not plan".into(),
-                })?;
-                for b in plan.run(env, storage)? {
-                    if !emit(b?)? {
-                        break;
-                    }
-                }
-                Ok(())
+                let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
+                stmt.for_each(env, storage, emit)
             }
             _ => {
                 for b in self.run(env, storage)? {
@@ -667,27 +724,174 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let mut values = Vec::new();
-                let mut sets = Vec::new();
-                let mut _sub_held = Vec::new();
-                for sub in subs {
-                    env.rc.check_cancel()?;
-                    let (v, set, res) = sub.value(env, storage)?;
-                    values.push(v);
-                    sets.push(set);
-                    _sub_held.push(res);
-                }
-                let bound = substitute(select, subs, &mut values, &mut sets)?;
-                let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
-                    message: "a statement with its subqueries' values did not plan".into(),
-                })?;
+                let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
                 let mut builder = CteSpoolBuilder::new(env.rc, storage);
-                for b in plan.run(env, storage)? {
+                stmt.for_each(env, storage, &mut |b| {
                     env.rc.check_cancel()?;
-                    builder.push(&b?)?;
-                }
+                    builder.push(&b)?;
+                    Ok(true)
+                })?;
                 Ok(Box::new(builder.finish_iter(env.rc)?))
             }
         }
     }
+}
+
+/// Returns `true` iff `select`'s `FROM` + `JOIN`s (without outer `WHERE`/subqueries) produce 0 rows.
+fn from_is_empty(select: &BoundSelect, env: Env<'_>, storage: &dyn Storage) -> Result<bool> {
+    if select.from.is_none() {
+        return Ok(false);
+    }
+    let mut probe = select.clone();
+    probe.filter = None;
+    probe.group_by.clear();
+    probe.having = None;
+    probe.order_by.clear();
+    probe.distinct = false;
+    probe.wildcard = false;
+    probe.unions.clear();
+    probe.limit = Some(1);
+    probe.offset = None;
+    probe.limit_expr = None;
+    probe.offset_expr = None;
+    probe.projections = vec![rizzdb_sql::BoundProjection {
+        name: "one".into(),
+        expr: TypedExpr::Literal(Value::Int64(1), ExprType::Known(DataType::Int64)),
+        data_type: DataType::Int64,
+    }];
+    probe.output_schema = vec![("one".into(), DataType::Int64)];
+    let Some(stmt) = plan(&probe, &probe.output_schema) else {
+        return Ok(false);
+    };
+    let mut any = false;
+    stmt.for_each(env, storage, &mut |b| {
+        if !b.is_empty() {
+            any = true;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(!any)
+}
+
+/// Rewrites top-level uncorrelated `WHERE expr IN (SELECT ...)` conjuncts into spillable
+/// `JoinKind::Semi` joins when `InValueSet` materialization exceeds `QueryMemoryPool`.
+fn try_rewrite_uncorrelated_in_to_semi(
+    select: &BoundSelect,
+    columns: &[(String, DataType)],
+) -> Option<Statement> {
+    let filter = select.filter.as_ref()?;
+    let mut next_slot = crate::decorrelate::slot_types(select)?.len();
+    let mut parts = Vec::new();
+    crate::decorrelate::conjuncts(filter.clone(), &mut parts);
+    let mut out = select.clone();
+    let mut kept = Vec::new();
+    let mut rewrote = false;
+    for (idx, part) in parts.into_iter().enumerate() {
+        if let TypedExpr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } = &part
+            && subquery.outer_refs.is_empty()
+            && !subquery.is_volatile()
+            && subquery.locking.is_empty()
+            && subquery.output_schema.len() == 1
+        {
+            let col_dt = subquery.output_schema[0].1;
+            let rhs_col = TypedExpr::Column(rizzdb_sql::ColumnBinding {
+                scope: rizzdb_sql::ScopeId(0),
+                slot: rizzdb_sql::SlotId(next_slot),
+                depth: 0,
+                data_type: col_dt,
+            });
+            next_slot += 1;
+            let on = TypedExpr::Cmp {
+                op: rizzdb_core::ast::CmpOp::Eq,
+                lhs: expr.clone(),
+                rhs: Box::new(rhs_col),
+            };
+            out.joins.push(rizzdb_sql::BoundJoin {
+                kind: rizzdb_sql::JoinKind::Semi,
+                natural: false,
+                right: BoundFrom::Subquery {
+                    query: subquery.clone(),
+                    qualifier: format!("\u{0}insemi{idx}"),
+                    columns: subquery.output_schema.clone(),
+                },
+                on: Some(on),
+            });
+            rewrote = true;
+        } else {
+            kept.push(part);
+        }
+    }
+    if !rewrote {
+        return None;
+    }
+    out.filter = rizzdb_sql::combine_typed_conjuncts(kept);
+    plan(&out, columns)
+}
+
+fn eval_with_subqueries<'a>(
+    select: &BoundSelect,
+    columns: &[(String, DataType)],
+    subs: &[Sub],
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+) -> Result<(Statement, Vec<rizzdb_core::ctx::Reservation<'a>>)> {
+    let mut values = Vec::with_capacity(subs.len());
+    let mut sets = Vec::with_capacity(subs.len());
+    let mut sub_held = Vec::with_capacity(subs.len());
+    let mut empty_from_cache: Option<bool> = None;
+    for sub in subs {
+        env.rc.check_cancel()?;
+        let soft_in = matches!(sub.kind, Kind::In(false)) && select.from.is_some();
+        match sub.value_inner(env, storage, soft_in) {
+            Ok(SubEval::Done(v, set, res)) => {
+                values.push(v);
+                sets.push(set);
+                sub_held.push(res);
+            }
+            Ok(SubEval::SpillIn(mut held, needed)) => {
+                if let Some(semi_stmt) = try_rewrite_uncorrelated_in_to_semi(select, columns) {
+                    drop(held);
+                    drop(sub_held);
+                    return Ok((semi_stmt, Vec::new()));
+                }
+                if needed > 0 {
+                    held.grow(needed)?;
+                    unreachable!("try_grow failed so grow must fail")
+                }
+                drop(held);
+                let (v, set, res) = sub.value(env, storage)?;
+                values.push(v);
+                sets.push(set);
+                sub_held.push(res);
+            }
+            Err(e @ Error::CardinalityViolation { .. }) if select.from.is_some() => {
+                let empty = match empty_from_cache {
+                    Some(v) => v,
+                    None => {
+                        let v = from_is_empty(select, env, storage)?;
+                        empty_from_cache = Some(v);
+                        v
+                    }
+                };
+                if empty {
+                    values.push(Value::Null);
+                    sets.push(Vec::new());
+                    sub_held.push(rizzdb_core::ctx::Reservation::new(env.rc));
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let bound = substitute(select, subs, &mut values, &mut sets)?;
+    let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
+        message: "a statement with its subqueries' values did not plan".into(),
+    })?;
+    Ok((Statement::Plan(Box::new(plan)), sub_held))
 }
