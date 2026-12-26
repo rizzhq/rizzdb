@@ -119,6 +119,8 @@ impl Engine {
             verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::Index, d.file, &mut report);
         }
 
+        let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
+
         for (&idx_id, entry) in &held.index_segments {
             let idx_def = plan_meta.indexes.get(&idx_id).map(|(d, _)| d);
             let tdef = idx_def.and_then(|d| plan_meta.tables.get(&d.table).map(|m| &m.def));
@@ -131,6 +133,7 @@ impl Engine {
                         seg,
                         idx_def,
                         tdef,
+                        &overlay_memory,
                         &mut report,
                     );
                 } else {
@@ -164,7 +167,6 @@ impl Engine {
         // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
         config.maintenance = Maintenance::Manual;
         config.scrub.enabled = false;
-        let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
         let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::new(
             Arc::clone(&ro_vfs),
             Arc::clone(&overlay_memory),
@@ -205,6 +207,7 @@ impl Engine {
                         &seg,
                         idx_def.as_ref(),
                         tdef.as_ref(),
+                        &overlay_memory,
                         &mut report,
                     );
                 }
@@ -294,6 +297,7 @@ impl Engine {
                         &seg,
                         None,
                         None,
+                        &overlay_memory,
                         &mut report,
                     );
                 }
@@ -525,6 +529,7 @@ pub(super) fn verify_index_segment_on_vfs(
     seg: &rizzdb_log::manifest::IndexSegmentRef,
     idx_def: Option<&IndexDef>,
     tdef: Option<&TableDef>,
+    memory: &Arc<rizzdb_core::MemoryManager>,
     report: &mut VerifyReport,
 ) {
     let name = file_name(seg.file.id, FileKind::IndexSegment);
@@ -545,7 +550,7 @@ pub(super) fn verify_index_segment_on_vfs(
                     def: def.clone(),
                     positions,
                 };
-                BitmapSegmentReader::open_uncached(vfs, seg, &expect)
+                BitmapSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
                     .and_then(|r| r.verify_all_blocks())
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)
@@ -559,7 +564,7 @@ pub(super) fn verify_index_segment_on_vfs(
                     column,
                     is_base: seg.is_base,
                 };
-                JsonBitmapSegmentReader::open_uncached(vfs, seg, &expect)
+                JsonBitmapSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
                     .and_then(|r| r.verify_all_blocks())
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)
@@ -573,7 +578,7 @@ pub(super) fn verify_index_segment_on_vfs(
                     columns: columns.clone(),
                     is_base: seg.is_base,
                 };
-                FtsSegmentReader::open_uncached(vfs, seg, &expect)
+                FtsSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
                     .and_then(|r| r.verify_all_blocks())
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)

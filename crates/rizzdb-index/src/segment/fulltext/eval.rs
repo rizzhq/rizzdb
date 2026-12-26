@@ -2812,7 +2812,8 @@ mod tests {
         let idx = IndexId::new(1);
         let tbl = TableId::new(1);
         let cols = vec![ColumnId::new(1), ColumnId::new(2)];
-        let cache: Arc<dyn crate::segment::cache::SegmentCache> = Arc::new(NoopSegmentCache);
+        let cache: Arc<dyn crate::segment::cache::SegmentCache> =
+            Arc::new(NoopSegmentCache::unlimited());
         let res = Unmetered { micros: 0 };
 
         // 1. Build a corpus in BOTH an in-memory `FtsDelta` and `FtsBulkBuilder64` -> base `.seg`.

@@ -53,14 +53,20 @@ pub(crate) const MIN_MAX_DELTA_BYTES: u64 = 64 * 1024;
 pub(crate) struct BlockCacheAdapter {
     cache: Arc<rizzdb_lsm::BlockCache>,
     file_pool: Arc<rizzdb_log::FilePool>,
+    memory: Arc<rizzdb_core::MemoryManager>,
 }
 
 impl BlockCacheAdapter {
     pub(crate) fn new(
         cache: Arc<rizzdb_lsm::BlockCache>,
         file_pool: Arc<rizzdb_log::FilePool>,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
-        Self { cache, file_pool }
+        Self {
+            cache,
+            file_pool,
+            memory,
+        }
     }
 }
 
@@ -87,6 +93,10 @@ impl SegmentCache for BlockCacheAdapter {
 
     fn file_pool(&self) -> Option<Arc<rizzdb_log::FilePool>> {
         Some(Arc::clone(&self.file_pool))
+    }
+
+    fn memory(&self) -> Arc<rizzdb_core::MemoryManager> {
+        Arc::clone(&self.memory)
     }
 }
 
@@ -167,6 +177,7 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
         def: &IndexDef,
         spec: &Self::Spec,
         seg_ref: &IndexSegmentRef,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Result<Self::Reader>;
 
     #[allow(clippy::too_many_arguments)]

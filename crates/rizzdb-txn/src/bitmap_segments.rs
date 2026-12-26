@@ -60,13 +60,14 @@ impl BitmapSegmentStore {
     pub(crate) fn new_with_block_cache(
         cache: Arc<rizzdb_lsm::BlockCache>,
         file_pool: Arc<rizzdb_log::FilePool>,
+        memory: Arc<rizzdb_core::MemoryManager>,
         memtable_bytes: u64,
         memory_slot: rizzdb_core::MemorySlot,
     ) -> Self {
         let max_delta_bytes =
             (memtable_bytes / 2).clamp(MIN_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES);
         SegmentedIndexStore::new(
-            Arc::new(BlockCacheAdapter::new(cache, file_pool)),
+            Arc::new(BlockCacheAdapter::new(cache, file_pool, memory)),
             max_delta_bytes,
             memory_slot,
         )
@@ -261,12 +262,13 @@ impl SegmentFamily for BitmapFamily {
         def: &IndexDef,
         spec: &Self::Spec,
         seg_ref: &IndexSegmentRef,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Result<Self::Reader> {
         let expect = BitmapSegmentExpect {
             def: def.clone(),
             positions: spec.clone(),
         };
-        BitmapSegmentReader::open_uncached(vfs, seg_ref, &expect)
+        BitmapSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
     }
 
     fn flush_delta(
@@ -416,7 +418,8 @@ impl SegmentFamily for BitmapFamily {
         let positions = def.bitmap_positions();
         let proj_cols: Vec<ColumnId> = positions.iter().map(|p| p.column).collect();
         let proj_slots: Vec<usize> = proj_cols.iter().map(|c| c.index()).collect();
-        let mut spill = TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts);
+        let mut spill =
+            TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts, ctx.cache.memory());
         let mut acc = BitmapBulkBuilder::new(spec.len());
         let spill_cap = ctx.max_delta_bytes;
 
@@ -436,7 +439,13 @@ impl SegmentFamily for BitmapFamily {
                         return Err(e);
                     }
                 };
-                let r = match Self::open_reader_uncached(ctx.vfs, def, spec, &seg_ref) {
+                let r = match Self::open_reader_uncached(
+                    ctx.vfs,
+                    def,
+                    spec,
+                    &seg_ref,
+                    ctx.cache.memory(),
+                ) {
                     Ok(r) => Arc::new(r),
                     Err(e) => {
                         remove_seg_file(ctx.vfs, fid);

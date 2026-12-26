@@ -100,6 +100,10 @@ impl SegmentCache for CountingCache {
             }
         }
     }
+
+    fn memory(&self) -> Arc<rizzdb_core::MemoryManager> {
+        rizzdb_core::MemoryManager::unlimited()
+    }
 }
 
 #[test]
@@ -294,7 +298,12 @@ fn segment_cache_eviction_and_corruption_rejection() {
         f.sync().unwrap();
         let mut bad_ref = seg_ref;
         bad_ref.file.id = FileId(99);
-        let res = BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::new(NoopSegmentCache));
+        let res = BitmapSegmentReader::open(
+            &vfs,
+            &bad_ref,
+            &expect,
+            Arc::new(NoopSegmentCache::unlimited()),
+        );
         if label == "data_block" {
             // Open succeeds (footer+meta intact), reading the corrupted data block fails!
             let r = res.unwrap();
@@ -918,8 +927,13 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
     bad_f.sync().unwrap();
     let mut bad_ref = seg_ref;
     bad_ref.file.id = bad_fid;
-    let bad_reader =
-        BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::new(NoopSegmentCache)).unwrap();
+    let bad_reader = BitmapSegmentReader::open(
+        &vfs,
+        &bad_ref,
+        &expect,
+        Arc::new(NoopSegmentCache::unlimited()),
+    )
+    .unwrap();
     let err = bad_reader.read_level_node(&first_node).unwrap_err();
     assert!(
         matches!(err, rizzdb_core::Error::CheckpointCorrupted { .. }),

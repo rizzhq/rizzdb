@@ -11,6 +11,7 @@
 
 pub mod bitmap;
 pub mod cache;
+pub(crate) mod container;
 pub mod delta;
 pub mod eval;
 pub mod fulltext;

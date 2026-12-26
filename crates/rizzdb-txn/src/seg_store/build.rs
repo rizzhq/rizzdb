@@ -86,6 +86,7 @@ pub(crate) struct TempSegSpill<'a, F: SegmentFamily> {
     def: &'a IndexDef,
     spec: &'a F::Spec,
     at_ts: Timestamp,
+    memory: Arc<rizzdb_core::MemoryManager>,
     segs: Vec<(IndexSegmentRef, Arc<F::Reader>)>,
 }
 
@@ -96,6 +97,7 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         def: &'a IndexDef,
         spec: &'a F::Spec,
         at_ts: Timestamp,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
         Self {
             vfs,
@@ -103,6 +105,7 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             def,
             spec,
             at_ts,
+            memory,
             segs: Vec::new(),
         }
     }
@@ -136,7 +139,13 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
                 return Err(e);
             }
         };
-        let reader = match F::open_reader_uncached(self.vfs, self.def, self.spec, &seg_ref) {
+        let reader = match F::open_reader_uncached(
+            self.vfs,
+            self.def,
+            self.spec,
+            &seg_ref,
+            Arc::clone(&self.memory),
+        ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 remove_seg_file(self.vfs, fid);
@@ -166,14 +175,19 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
                 return Err(e);
             }
         };
-        let merged_reader =
-            match F::open_reader_uncached(self.vfs, self.def, self.spec, &merged_ref) {
-                Ok(r) => Arc::new(r),
-                Err(e) => {
-                    remove_seg_file(self.vfs, fid);
-                    return Err(e);
-                }
-            };
+        let merged_reader = match F::open_reader_uncached(
+            self.vfs,
+            self.def,
+            self.spec,
+            &merged_ref,
+            Arc::clone(&self.memory),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                remove_seg_file(self.vfs, fid);
+                return Err(e);
+            }
+        };
         drop(readers);
         let mut drained: Vec<_> = self.segs.drain(..count).collect();
         cleanup_temp_segs::<F>(self.vfs, &mut drained);

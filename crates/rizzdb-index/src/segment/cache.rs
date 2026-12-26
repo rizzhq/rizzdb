@@ -9,7 +9,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use rizzdb_core::Result;
+use rizzdb_core::{MemoryManager, Result};
 use rizzdb_log::files::{FileId, FileKind};
 use rizzdb_log::{FilePool, VfsReadFile};
 
@@ -30,6 +30,9 @@ pub trait SegmentCache: Send + Sync + fmt::Debug {
 
     /// Evicts all listed `(offset, part)` keys of `file` when a retired segment is dropped.
     fn evict_file(&self, file: FileId, keys: &[(u64, u32)]);
+
+    /// Engine [`MemoryManager`] governing metered Roaring bitmap deserialization (`ADR-0113`).
+    fn memory(&self) -> Arc<MemoryManager>;
 
     /// Optional shared [`FilePool`] bounding open `.run` and `.seg` OS file handles (`ADR-0106`).
     fn file_pool(&self) -> Option<Arc<FilePool>> {
@@ -120,9 +123,29 @@ pub fn insert_cached<T: Send + Sync + 'static>(
     cache.insert_any(file, offset, part, value, charge);
 }
 
-/// A cache that never stores anything (used by uncached compaction/merge streams and unit tests).
-#[derive(Debug, Default)]
-pub struct NoopSegmentCache;
+/// A cache that never stores anything (used by uncached compaction/merge streams and unit tests),
+/// while still metering decoded Roaring bitmaps against `memory` (`ADR-0113`).
+#[derive(Debug)]
+pub struct NoopSegmentCache {
+    memory: Arc<MemoryManager>,
+}
+
+impl NoopSegmentCache {
+    /// Creates an uncached segment adapter governed by `memory`.
+    #[must_use]
+    pub fn new(memory: Arc<MemoryManager>) -> Self {
+        Self { memory }
+    }
+
+    /// Creates an unbounded uncached adapter for standalone unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            memory: MemoryManager::unlimited(),
+        }
+    }
+}
 
 impl SegmentCache for NoopSegmentCache {
     fn get_any(
@@ -145,4 +168,8 @@ impl SegmentCache for NoopSegmentCache {
     }
 
     fn evict_file(&self, _file: FileId, _keys: &[(u64, u32)]) {}
+
+    fn memory(&self) -> Arc<MemoryManager> {
+        Arc::clone(&self.memory)
+    }
 }

@@ -228,45 +228,47 @@ impl PBitmap {
         out
     }
 
-    /// Materializes `self ∪ other`.
-    pub fn or(&self, other: &PBitmap) -> PBitmap {
+    /// Shared two-pointer merge for symmetric operations (`or`, `xor`) where chunks present
+    /// in only one side are cloned directly and matching chunks are combined by `on_equal`.
+    fn merge_symmetric(
+        &self,
+        other: &PBitmap,
+        mut on_equal: impl FnMut(&Arc<RoaringBitmap>, &Arc<RoaringBitmap>) -> Option<Arc<RoaringBitmap>>,
+    ) -> PBitmap {
         let mut out = PBitmap::new();
         let mut ia = self.chunks.iter().peekable();
         let mut ib = other.chunks.iter().peekable();
+        let mut push = |hi: u64, chunk: Arc<RoaringBitmap>| {
+            if !chunk.is_empty() {
+                out.len += chunk.len();
+                out.chunks.insert(hi, chunk);
+            }
+        };
         loop {
             match (ia.peek(), ib.peek()) {
                 (Some(&(ha, a)), Some(&(hb, b))) => match ha.cmp(hb) {
                     std::cmp::Ordering::Less => {
-                        out.len += a.len();
-                        out.chunks.insert(*ha, Arc::clone(a));
+                        push(*ha, Arc::clone(a));
                         ia.next();
                     }
                     std::cmp::Ordering::Greater => {
-                        out.len += b.len();
-                        out.chunks.insert(*hb, Arc::clone(b));
+                        push(*hb, Arc::clone(b));
                         ib.next();
                     }
                     std::cmp::Ordering::Equal => {
-                        if Arc::ptr_eq(a, b) {
-                            out.len += a.len();
-                            out.chunks.insert(*ha, Arc::clone(a));
-                        } else {
-                            let c = &**a | &**b;
-                            out.len += c.len();
-                            out.chunks.insert(*ha, Arc::new(c));
+                        if let Some(c) = on_equal(a, b) {
+                            push(*ha, c);
                         }
                         ia.next();
                         ib.next();
                     }
                 },
                 (Some(&(ha, a)), None) => {
-                    out.len += a.len();
-                    out.chunks.insert(*ha, Arc::clone(a));
+                    push(*ha, Arc::clone(a));
                     ia.next();
                 }
                 (None, Some(&(hb, b))) => {
-                    out.len += b.len();
-                    out.chunks.insert(*hb, Arc::clone(b));
+                    push(*hb, Arc::clone(b));
                     ib.next();
                 }
                 (None, None) => break,
@@ -275,50 +277,27 @@ impl PBitmap {
         out
     }
 
+    /// Materializes `self ∪ other`.
+    pub fn or(&self, other: &PBitmap) -> PBitmap {
+        self.merge_symmetric(other, |a, b| {
+            if Arc::ptr_eq(a, b) {
+                Some(Arc::clone(a))
+            } else {
+                Some(Arc::new(&**a | &**b))
+            }
+        })
+    }
+
     /// Materializes `self △ other` (symmetric difference).
     pub fn xor(&self, other: &PBitmap) -> PBitmap {
-        let mut out = PBitmap::new();
-        let mut ia = self.chunks.iter().peekable();
-        let mut ib = other.chunks.iter().peekable();
-        loop {
-            match (ia.peek(), ib.peek()) {
-                (Some(&(ha, a)), Some(&(hb, b))) => match ha.cmp(hb) {
-                    std::cmp::Ordering::Less => {
-                        out.len += a.len();
-                        out.chunks.insert(*ha, Arc::clone(a));
-                        ia.next();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        out.len += b.len();
-                        out.chunks.insert(*hb, Arc::clone(b));
-                        ib.next();
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if !Arc::ptr_eq(a, b) {
-                            let c = &**a ^ &**b;
-                            if !c.is_empty() {
-                                out.len += c.len();
-                                out.chunks.insert(*ha, Arc::new(c));
-                            }
-                        }
-                        ia.next();
-                        ib.next();
-                    }
-                },
-                (Some(&(ha, a)), None) => {
-                    out.len += a.len();
-                    out.chunks.insert(*ha, Arc::clone(a));
-                    ia.next();
-                }
-                (None, Some(&(hb, b))) => {
-                    out.len += b.len();
-                    out.chunks.insert(*hb, Arc::clone(b));
-                    ib.next();
-                }
-                (None, None) => break,
+        self.merge_symmetric(other, |a, b| {
+            if Arc::ptr_eq(a, b) {
+                None
+            } else {
+                let c = &**a ^ &**b;
+                (!c.is_empty()).then(|| Arc::new(c))
             }
-        }
-        out
+        })
     }
 
     /// Materializes `self \ other` (`self AND NOT other`).
@@ -357,31 +336,6 @@ impl PBitmap {
         c.serialize_into(&mut buf)
             .expect("Vec<u8> write cannot fail");
         Some((c.len(), buf))
-    }
-
-    /// Inserts or replaces chunk `hi` from roaring portable bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string if `bytes` is not a valid roaring container with values `< 2^16`.
-    pub fn set_chunk_bytes(&mut self, hi: u64, bytes: &[u8]) -> std::result::Result<(), String> {
-        let chunk = crate::validate_and_deserialize_roaring(bytes)
-            .map_err(|reason| format!("invalid roaring chunk {hi}: {reason}"))?;
-        if chunk.is_empty() {
-            if let Some(old) = self.chunks.remove(&hi) {
-                self.len -= old.len();
-            }
-            return Ok(());
-        }
-        if chunk.max().is_some_and(|m| m >= 1 << 16) {
-            return Err(format!("roaring chunk {hi} has value >= 2^16"));
-        }
-        let new_len = chunk.len();
-        if let Some(old) = self.chunks.insert(hi, Arc::new(chunk)) {
-            self.len -= old.len();
-        }
-        self.len += new_len;
-        Ok(())
     }
 
     /// The number of chunks.
