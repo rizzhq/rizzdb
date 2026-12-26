@@ -1234,21 +1234,43 @@ fn window_empty_frames_decorrelate_metering_and_correlated_left_join_bounds() {
     );
     assert_eq!(dec, vec![vec![Value::Int32(1)], vec![Value::Int32(2)]]);
 
-    // 4. In-memory window evaluation must meter `vals` + `out` incrementally before allocating.
+    // 4. Lazy FIRST_VALUE with 40 KiB values spills cleanly under 128 KiB (streaming 1 row at a
+    //    time), while a 200 KiB single value still rejects with MemoryBudgetExceeded.
     let tiny_pool = QueryMemoryPool::new(128 * 1024);
-    let prep_big =
+    let prep_spill =
         prepare_sql("SELECT FIRST_VALUE(repeat('x', 40000)) OVER () FROM win_nav WHERE id < 20")
+            .unwrap();
+    let st_ok = Arc::new(Statement::new().metered(Some(&tiny_pool)));
+    let ro_ok = engine.begin_read_only();
+    let mut rows_ok = 0usize;
+    st_ok
+        .run(&ro_ok, || {
+            prep_spill.stream_query(&ro_ok, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    rows_ok += b.len();
+                }
+                Ok(())
+            })
+        })
+        .expect("lazy 40 KiB FIRST_VALUE should spill cleanly under 128 KiB");
+    drop(ro_ok);
+    assert_eq!(rows_ok, 20);
+    assert_eq!(tiny_pool.used(), 0);
+
+    let prep_big =
+        prepare_sql("SELECT FIRST_VALUE(repeat('x', 200000)) OVER () FROM win_nav WHERE id < 20")
             .unwrap();
     let st = Arc::new(Statement::new().metered(Some(&tiny_pool)));
     let ro = engine.begin_read_only();
     let err = st
         .run(&ro, || prep_big.stream_query(&ro, &[], |_| Ok(())))
-        .expect_err("oversized window args must reject under tight pool");
+        .expect_err("oversized 200 KiB window arg must reject under 128 KiB pool");
     drop(ro);
     assert!(
         matches!(err, Error::MemoryBudgetExceeded { .. }),
         "expected MemoryBudgetExceeded, got {err:?}"
     );
+    assert_eq!(tiny_pool.used(), 0);
 
     // 5. Invalid interval literals (`NaN`, `inf`, overflow HMS) must fail cleanly without panic.
     execute_sql(

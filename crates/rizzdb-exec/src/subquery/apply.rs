@@ -737,6 +737,7 @@ pub(crate) fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> 
     }
     let mut left_select = s.clone();
     let last = left_select.joins.pop()?;
+    left_select.rebuild_input_scope_from_relations();
     let left_types = crate::decorrelate::slot_types(&left_select)?;
     let left_width = left_types.len();
     let (left_proj, left_cols) = identity_projections(&left_types);
@@ -747,6 +748,7 @@ pub(crate) fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> 
     let mut right_select = left_select.clone();
     right_select.from = Some(last.right);
     right_select.joins.clear();
+    right_select.rebuild_input_scope_from_relations();
     right_select.locking.clear();
     right_select.outer_refs.clear();
     let right_types = crate::decorrelate::slot_types(&right_select)?;

@@ -26,6 +26,7 @@ pub(crate) use apply::{Apply, CorrelatedLeftJoin};
 pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};
+pub(crate) use split::expr_is_pure_infallible;
 pub(crate) use table_func::{TableFunc, table_func};
 
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
@@ -255,6 +256,19 @@ pub(crate) fn check_grouping(s: &BoundSelect) -> Result<()> {
 
 /// Plans `s` (after [`inline_ctes`]), or `None` when a shape is not covered.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Statement> {
+    debug_assert!(
+        if apply_shaped(s) {
+            s.verify_invariants_apply().is_ok()
+        } else {
+            s.verify_invariants().is_ok()
+        },
+        "subquery::plan received invalid BoundSelect: {:?}",
+        if apply_shaped(s) {
+            s.verify_invariants_apply()
+        } else {
+            s.verify_invariants()
+        }
+    );
     if !s.ctes.is_empty() {
         let mut planned_ctes = Vec::with_capacity(s.ctes.len());
         for cte in &s.ctes {

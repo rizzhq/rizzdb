@@ -335,6 +335,7 @@ impl Leaf {
         let mut q = s.clone();
         q.from = Some(self.from.clone());
         q.joins.clear();
+        q.rebuild_input_scope_from_relations();
         q.filter = rizzdb_sql::combine_typed_conjuncts(self.pushed.clone());
         q.group_by.clear();
         q.having = None;

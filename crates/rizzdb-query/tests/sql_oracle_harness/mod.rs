@@ -956,7 +956,7 @@ fn gen_portable_predicate(
 /// Generates a portable relational SQL query `(sql, ordered)` supported identically by RizzDB and
 /// SQLite 3.
 fn gen_portable_query(rng: &mut ChaCha8Rng, state: SchemaState) -> (String, bool) {
-    match rng.random_range(0..10) {
+    match rng.random_range(0..12) {
         // 0: Single-table `orders` projection with CASE / COALESCE / NULLIF / arithmetic / LIMIT / OFFSET
         0 => {
             let pred = if rng.random_range(0..10) == 0 {
@@ -1132,12 +1132,53 @@ fn gen_portable_query(rng: &mut ChaCha8Rng, state: SchemaState) -> (String, bool
             (sql, true)
         }
         // 9: Derived-table subquery + `SELECT DISTINCT`
-        _ => {
+        9 => {
             let pred = gen_portable_predicate(rng, "", false, state, 1);
             let sql = format!(
                 "SELECT DISTINCT sub.reg, sub.act FROM ( \
                      SELECT COALESCE(region, 'none') AS reg, active AS act FROM customers WHERE {pred} \
                  ) AS sub ORDER BY sub.reg ASC, sub.act ASC"
+            );
+            (sql, true)
+        }
+        // 10: Correlated subqueries combined with window functions (exercises `split_correlated` /
+        //     `split_aggregate` `input_scope` + `window::plan` slot alignment).
+        10 => {
+            let st = STATUSES[rng.random_range(0..STATUSES.len())];
+            let dir = if rng.random_bool(0.5) { "ASC" } else { "DESC" };
+            let sql = if rng.random_bool(0.5) {
+                format!(
+                    "SELECT c.id, ROW_NUMBER() OVER (ORDER BY c.id {dir}) AS rn, \
+                            (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id) AS ord_cnt, \
+                            (SELECT MAX(o.unit_cents) FROM orders o WHERE o.cust_id = c.id AND o.status = '{st}') AS max_c \
+                     FROM customers c ORDER BY c.id ASC"
+                )
+            } else {
+                format!(
+                    "SELECT o.status, COUNT(*) AS cnt, \
+                            RANK() OVER (ORDER BY COUNT(*) {dir}, o.status ASC) AS rk, \
+                            (SELECT MAX(o2.unit_cents) FROM orders o2 WHERE o2.status = o.status) AS max_u \
+                     FROM orders o WHERE o.status IS NOT NULL GROUP BY o.status ORDER BY o.status ASC"
+                )
+            };
+            (sql, true)
+        }
+        // 11: Correlated `INNER JOIN ON` followed by `RIGHT` or `FULL` join (verifies outer-join
+        //     barrier against hoisting `INNER JOIN ON` into outer `WHERE`).
+        _ => {
+            let st = STATUSES[rng.random_range(0..STATUSES.len())];
+            let outer_kind = if rng.random_bool(0.5) {
+                "RIGHT"
+            } else {
+                "FULL"
+            };
+            let sql = format!(
+                "SELECT c.id AS cid, o.id AS oid, o2.id AS o2id \
+                 FROM customers c \
+                 INNER JOIN orders o ON c.id = o.cust_id \
+                    AND EXISTS (SELECT 1 FROM customers c2 WHERE c2.id = c.id AND c2.active = true) \
+                 {outer_kind} JOIN orders o2 ON o.id = o2.id AND o2.status = '{st}' \
+                 ORDER BY COALESCE(o2.id, o.id, c.id) ASC, c.id ASC, o.id ASC, o2.id ASC LIMIT 20"
             );
             (sql, true)
         }

@@ -157,27 +157,20 @@ fn split_apply_conjuncts(expr: TypedExpr) -> (Vec<TypedExpr>, Option<TypedExpr>)
     (parts, rizzdb_sql::combine_typed_conjuncts(tail))
 }
 
-/// Isolates the join prefix up to (or just before) a `LEFT JOIN` whose `ON` clause requires
-/// `Apply`/`CorrelatedLeftJoin` evaluation into a derived `\0ljoin` table.
-fn split_left_join_prefix(
+/// Isolates the join prefix `0..split_len` into a derived `\0ljoin` table while preserving
+/// trailing joins and rebuilding `input_scope` on both inner and outer selects.
+fn split_join_prefix(
     s: &BoundSelect,
     columns: &[(String, DataType)],
-    left_idx: usize,
+    split_len: usize,
 ) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
     // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
-    if s.joins[left_idx + 1..].iter().any(|j| j.natural) {
+    if s.joins[split_len..].iter().any(|j| j.natural) {
         return None;
     }
-    let split_len = if s.joins[..left_idx]
-        .iter()
-        .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
-    {
-        left_idx
-    } else {
-        left_idx + 1
-    };
     let mut s0 = s.clone();
     s0.joins.truncate(split_len);
+    s0.rebuild_input_scope_from_relations();
     s0.filter = None;
     s0.group_by.clear();
     s0.having = None;
@@ -210,12 +203,17 @@ fn split_left_join_prefix(
     s0.projections = projections;
     s0.output_schema = derived_columns.clone();
     let mut s1 = s.clone();
-    s1.from = Some(BoundFrom::Subquery {
-        query: Box::new(s0),
-        qualifier: "\u{0}ljoin".into(),
-        columns: derived_columns,
-    });
-    s1.joins = s.joins[split_len..].to_vec();
+    s1.replace_from_prefix(
+        s0,
+        "\u{0}ljoin",
+        derived_columns,
+        s.joins[split_len..].to_vec(),
+    );
+    debug_assert!(
+        s1.verify_invariants().is_ok(),
+        "split_join_prefix violated BoundSelect invariants: {:?}",
+        s1.verify_invariants()
+    );
     Some((s1, columns.to_vec()))
 }
 
@@ -246,7 +244,26 @@ pub(crate) fn split_correlated(
         .iter()
         .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(needs_apply_eval))
     {
-        return split_left_join_prefix(s, columns, left_idx);
+        let split_len = if s.joins[..left_idx]
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
+        {
+            left_idx
+        } else {
+            left_idx + 1
+        };
+        return split_join_prefix(s, columns, split_len);
+    }
+    // Never hoist an `INNER JOIN`'s correlated/lazy `ON` predicate into outer `WHERE` past a
+    // subsequent `RIGHT` or `FULL` join (which NULL-pads the left side). Isolate the prefix
+    // before the earliest such `RIGHT`/`FULL` join into a derived subquery instead.
+    if let Some(rf_idx) = s.joins.iter().enumerate().position(|(idx, j)| {
+        matches!(j.kind, JoinKind::Right | JoinKind::Full)
+            && s.joins[..idx]
+                .iter()
+                .any(|p| p.kind == JoinKind::Inner && p.on.as_ref().is_some_and(needs_apply_eval))
+    }) {
+        return split_join_prefix(s, columns, rf_idx);
     }
     let types = if s.from.is_none() && s.joins.is_empty() {
         Vec::new()
@@ -262,7 +279,8 @@ pub(crate) fn split_correlated(
     let mut pull = |e: &mut TypedExpr, ok: &mut bool| pull_correlated(e, width, &mut pulled, ok);
     let mut inner = Vec::new();
     let mut outer = Vec::new();
-    // For INNER JOINs, correlated/lazy conjuncts in `ON` are equivalent to `WHERE` predicates.
+    // Safe to hoist `INNER JOIN` correlated/lazy `ON` conjuncts to `WHERE` because no subsequent
+    // `RIGHT` or `FULL` join follows any such `INNER JOIN` (isolated above).
     for j in &mut s0.joins {
         if j.kind == JoinKind::Inner
             && j.on.as_ref().is_some_and(needs_apply_eval)
@@ -370,22 +388,17 @@ pub(crate) fn split_correlated(
         s0.output_schema = s0_columns.clone();
 
         let mut s_mid = s0.clone();
-        s_mid.from = Some(BoundFrom::Subquery {
-            query: Box::new(s0),
-            qualifier: "\u{0}apply".into(),
-            columns: s0_columns,
-        });
-        s_mid.joins.clear();
+        s_mid.set_derived_from(s0, "\u{0}apply", s0_columns);
         s_mid.filter = s1.filter.take();
         s_mid.projections = base_projections;
         s_mid.output_schema = base_columns.clone();
 
-        s1.from = Some(BoundFrom::Subquery {
-            query: Box::new(s_mid),
-            qualifier: "\u{0}wfilt".into(),
-            columns: base_columns,
-        });
-        s1.joins.clear();
+        s1.set_derived_from(s_mid, "\u{0}wfilt", base_columns);
+        debug_assert!(
+            s1.verify_invariants().is_ok(),
+            "split_correlated(wfilt) violated BoundSelect invariants: {:?}",
+            s1.verify_invariants()
+        );
         return Some((s1, columns.to_vec()));
     }
     if (in_select || in_having) && aggregates && per_group {
@@ -442,12 +455,12 @@ pub(crate) fn split_correlated(
     s0.distinct = false;
     s0.wildcard = false;
     s0.output_schema = derived_columns.clone();
-    s1.from = Some(BoundFrom::Subquery {
-        query: Box::new(s0),
-        qualifier: "\u{0}apply".into(),
-        columns: derived_columns,
-    });
-    s1.joins.clear();
+    s1.set_derived_from(s0, "\u{0}apply", derived_columns);
+    debug_assert!(
+        s1.verify_invariants().is_ok(),
+        "split_correlated violated BoundSelect invariants: {:?}",
+        s1.verify_invariants()
+    );
     Some((s1, columns.to_vec()))
 }
 
@@ -622,17 +635,17 @@ fn split_aggregate(
         .collect();
     agg.output_schema = derived_columns.clone();
     let mut s2 = s.clone();
-    s2.from = Some(BoundFrom::Subquery {
-        query: Box::new(agg),
-        qualifier: "\u{0}group".into(),
-        columns: derived_columns,
-    });
-    s2.joins.clear();
+    s2.set_derived_from(agg, "\u{0}group", derived_columns);
     s2.filter = rizzdb_sql::combine_typed_conjuncts(after);
     s2.group_by.clear();
     s2.having = None;
     s2.projections = projections;
     s2.order_by = order_by;
+    debug_assert!(
+        s2.verify_invariants().is_ok(),
+        "split_aggregate violated BoundSelect invariants: {:?}",
+        s2.verify_invariants()
+    );
     Some((s2, columns.to_vec()))
 }
 
@@ -772,7 +785,7 @@ pub(crate) fn has_lazy_uncorrelated(s: &BoundSelect) -> bool {
     found
 }
 
-fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
+pub(crate) fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
     match e {
         TypedExpr::Column(_) | TypedExpr::Literal(_, _) | TypedExpr::Param { .. } => true,
         TypedExpr::IsNull(x) | TypedExpr::Not(x) | TypedExpr::InSet { expr: x, .. } => {
@@ -786,6 +799,20 @@ fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
             pattern: b,
             ..
         } => expr_is_pure_infallible(a) && expr_is_pure_infallible(b),
+        TypedExpr::Func { name, args, .. }
+            if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "LENGTH"
+                    | "CHAR_LENGTH"
+                    | "CHARACTER_LENGTH"
+                    | "OCTET_LENGTH"
+                    | "BIT_LENGTH"
+                    | "COALESCE"
+                    | "NULLIF"
+            ) =>
+        {
+            args.iter().all(expr_is_pure_infallible)
+        }
         _ => false,
     }
 }

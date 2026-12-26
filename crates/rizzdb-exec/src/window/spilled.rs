@@ -340,12 +340,26 @@ fn eval_spilled_value_nav(
             _ => None,
         };
         if let Some(empty_prefix) = empty_prefix {
-            let first = match reader.next_row()? {
-                Some(rec) => expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?,
-                None => return Ok(()),
-            };
+            let emit_n = m.saturating_sub(empty_prefix);
             emit_repeated_value(&Value::Null, empty_prefix, env, out)?;
-            return emit_repeated_value(&first, m.saturating_sub(empty_prefix), env, out);
+            if emit_n == 0 {
+                return Ok(());
+            }
+            let Some(rec) = reader.next_row()? else {
+                return Ok(());
+            };
+            if call.args[0].is_volatile() {
+                for j in 0..emit_n {
+                    if j.is_multiple_of(256) {
+                        env.rc.check_cancel()?;
+                    }
+                    let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                    out.append_row(&[v])?;
+                }
+                return Ok(());
+            }
+            let first = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+            return emit_repeated_value(&first, emit_n, env, out);
         }
     }
     if call.func == WindowFunc::LastValue
@@ -362,16 +376,33 @@ fn eval_spilled_value_nav(
             _ => None,
         };
         if let Some(empty_suffix) = empty_suffix {
-            let mut last = Value::Null;
+            let emit_n = m.saturating_sub(empty_suffix);
+            if emit_n == 0 {
+                return emit_repeated_value(&Value::Null, empty_suffix, env, out);
+            }
+            let mut last_rec: Option<Vec<Value>> = None;
             let mut i = 0usize;
             while let Some(rec) = reader.next_row()? {
                 if i.is_multiple_of(256) {
                     env.rc.check_cancel()?;
                 }
-                last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                last_rec = Some(rec);
                 i += 1;
             }
-            emit_repeated_value(&last, m.saturating_sub(empty_suffix), env, out)?;
+            if let Some(rec) = last_rec {
+                if call.args[0].is_volatile() {
+                    for j in 0..emit_n {
+                        if j.is_multiple_of(256) {
+                            env.rc.check_cancel()?;
+                        }
+                        let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                        out.append_row(&[v])?;
+                    }
+                } else {
+                    let last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                    emit_repeated_value(&last, emit_n, env, out)?;
+                }
+            }
             return emit_repeated_value(&Value::Null, empty_suffix, env, out);
         }
     }

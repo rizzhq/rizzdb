@@ -280,15 +280,19 @@ fn eval_value_nav(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let m = rows.len();
-    let mut vals_held = Reservation::new(env.rc);
-    let mut vals = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if i.is_multiple_of(256) {
-            env.rc.check_cancel()?;
+    let volatile = call.args[0].is_volatile();
+    let mut cache_held = Reservation::new(env.rc);
+    let mut cache: Vec<Option<Value>> = if !volatile && m > 0 {
+        if env.rc.metered() {
+            soft_grow(
+                &mut cache_held,
+                m.saturating_mul(std::mem::size_of::<Option<Value>>()),
+            )?;
         }
-        let v = expr::eval_row(&call.args[0], row, &[], env)?;
-        push_metered_value(&mut vals, v, &mut vals_held)?;
-    }
+        vec![None; m]
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
     for i in 0..m {
         if i.is_multiple_of(256) {
@@ -309,28 +313,43 @@ fn eval_value_nav(
             push_metered_value(&mut out, Value::Null, held)?;
             continue;
         };
-        let v = match call.func {
-            WindowFunc::FirstValue => vals[fs].clone(),
-            WindowFunc::LastValue => vals[fe].clone(),
-            WindowFunc::NthValue => eval_nth_value(&call.args[1], &rows[i], &vals, fs, fe, env)?,
+        let target = match call.func {
+            WindowFunc::FirstValue => Some(fs),
+            WindowFunc::LastValue => Some(fe),
+            WindowFunc::NthValue => eval_nth_target(&call.args[1], &rows[i], fs, fe, env)?,
             _ => unreachable!(),
+        };
+        let v = match target {
+            None => Value::Null,
+            Some(idx) if volatile => expr::eval_row(&call.args[0], &rows[idx], &[], env)?,
+            Some(idx) => {
+                if let Some(cached) = &cache[idx] {
+                    cached.clone()
+                } else {
+                    let val = expr::eval_row(&call.args[0], &rows[idx], &[], env)?;
+                    if env.rc.metered() {
+                        soft_grow(&mut cache_held, value_bytes(&val))?;
+                    }
+                    cache[idx] = Some(val.clone());
+                    val
+                }
+            }
         };
         push_metered_value(&mut out, v, held)?;
     }
     Ok(out)
 }
 
-fn eval_nth_value(
+fn eval_nth_target(
     arg: &TypedExpr,
     row: &[Value],
-    vals: &[Value],
     fs: usize,
     fe: usize,
     env: &Env<'_>,
-) -> Result<Value> {
+) -> Result<Option<usize>> {
     let nv = expr::eval_row(arg, row, &[], env)?;
     if nv == Value::Null {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let nth = nv.as_i64().ok_or_else(|| Error::InvalidQuery {
         message: "NTH_VALUE argument must be an integer".to_owned(),
@@ -341,11 +360,7 @@ fn eval_nth_value(
         });
     }
     let idx = fs.saturating_add((nth as usize) - 1);
-    Ok(if idx <= fe {
-        vals[idx].clone()
-    } else {
-        Value::Null
-    })
+    Ok((idx <= fe).then_some(idx))
 }
 
 pub(super) fn eval_agg_arg(

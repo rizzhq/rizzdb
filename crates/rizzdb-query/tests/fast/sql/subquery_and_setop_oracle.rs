@@ -794,3 +794,268 @@ fn exec_subq_r7_probe_having_defer_short_circuit_and_in_lhs_oracle() {
         ]
     );
 }
+
+#[test]
+fn exec_subq_r9_invariants_window_outer_join_decorrelate_and_lazy_nav_oracle() {
+    use rizzdb_query::{QueryMemoryPool, Statement, StreamItem, prepare_sql};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(0x9a09)), EngineConfig::default()).unwrap();
+
+    // 1. P0 #1: Correlated subqueries combined with window functions (single, multiple, grouped,
+    //    and with correlated WHERE `wfilt`) must keep `input_scope` in sync with `BoundFrom`.
+    execute_sql(
+        &engine,
+        "CREATE TABLE cw_t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE cw_u (id INT PRIMARY KEY, x INT NOT NULL, y INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO cw_t VALUES (1, 10, 5), (2, 10, 15), (3, 20, 30)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO cw_u VALUES (1, 1, 100), (2, 1, 200), (3, 3, 300), (4, 10, 50), (5, 20, 75)",
+    )
+    .unwrap();
+
+    // 1a. 1 correlated subquery + 1 window function (previously returned `rn` for `cnt`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, \
+                    (SELECT COUNT(*) FROM cw_u WHERE cw_u.x = cw_t.id) AS cnt \
+             FROM cw_t ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int32(1), Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int32(2), Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int32(3), Value::Int64(3), Value::Int64(1)],
+        ]
+    );
+    // 1b. 2 correlated subqueries + 1 window function (previously panicked out of bounds).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, \
+                    (SELECT COUNT(*) FROM cw_u WHERE cw_u.x = cw_t.id) AS cnt, \
+                    (SELECT MAX(y) FROM cw_u WHERE cw_u.x = cw_t.id) AS mx \
+             FROM cw_t ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int32(1),
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Int32(200),
+            ],
+            vec![
+                Value::Int32(2),
+                Value::Int64(2),
+                Value::Int64(0),
+                Value::Null,
+            ],
+            vec![
+                Value::Int32(3),
+                Value::Int64(3),
+                Value::Int64(1),
+                Value::Int32(300),
+            ],
+        ]
+    );
+    // 1c. Correlated WHERE + correlated SELECT + window function (`wfilt` + `apply` + `window`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn, \
+                    (SELECT MAX(y) FROM cw_u WHERE cw_u.x = cw_t.id) AS mx \
+             FROM cw_t \
+             WHERE EXISTS (SELECT 1 FROM cw_u WHERE cw_u.x = cw_t.id) \
+             ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int32(1), Value::Int64(2), Value::Int32(200)],
+            vec![Value::Int32(3), Value::Int64(1), Value::Int32(300)],
+        ]
+    );
+    // 1d. Grouped `split_aggregate` + window function + correlated subquery.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, SUM(v) AS s, \
+                    RANK() OVER (ORDER BY SUM(v) DESC) AS rk, \
+                    (SELECT MAX(y) FROM cw_u WHERE cw_u.x = cw_t.g) AS mx \
+             FROM cw_t GROUP BY g ORDER BY g"
+        ),
+        vec![
+            vec![
+                Value::Int32(10),
+                Value::Int64(20),
+                Value::Int64(2),
+                Value::Int32(50),
+            ],
+            vec![
+                Value::Int32(20),
+                Value::Int64(30),
+                Value::Int64(1),
+                Value::Int32(75),
+            ],
+        ]
+    );
+
+    // 2. P0 #2: Correlated `INNER JOIN ON` before `RIGHT JOIN` / `FULL JOIN` must NOT be hoisted
+    //    past the outer join (preserving NULL-padded outer rows).
+    execute_sql(&engine, "CREATE TABLE oj_a (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE oj_b (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE oj_c (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE oj_d (x INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_a VALUES (1), (2)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_b VALUES (1), (2)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_c VALUES (1), (2), (3)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_d VALUES (2)").unwrap();
+
+    // Only id=2 passes `INNER JOIN oj_b ON ... AND EXISTS(oj_d)`; id=1 and id=3 must survive
+    // RIGHT JOIN oj_c with NULL left columns!
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a.id, b.id, c.id \
+             FROM oj_a a \
+             INNER JOIN oj_b b ON a.id = b.id AND EXISTS (SELECT 1 FROM oj_d d WHERE d.x = a.id) \
+             RIGHT JOIN oj_c c ON b.id = c.id \
+             ORDER BY c.id"
+        ),
+        vec![
+            vec![Value::Null, Value::Null, Value::Int32(1)],
+            vec![Value::Int32(2), Value::Int32(2), Value::Int32(2)],
+            vec![Value::Null, Value::Null, Value::Int32(3)],
+        ]
+    );
+    // Same with FULL JOIN (plus an extra surviving left row id=4 not in oj_c).
+    execute_sql(&engine, "INSERT INTO oj_a VALUES (4)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_b VALUES (4)").unwrap();
+    execute_sql(&engine, "INSERT INTO oj_d VALUES (4)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a.id, b.id, c.id \
+             FROM oj_a a \
+             INNER JOIN oj_b b ON a.id = b.id AND EXISTS (SELECT 1 FROM oj_d d WHERE d.x = a.id) \
+             FULL JOIN oj_c c ON b.id = c.id \
+             ORDER BY COALESCE(c.id, a.id)"
+        ),
+        vec![
+            vec![Value::Null, Value::Null, Value::Int32(1)],
+            vec![Value::Int32(2), Value::Int32(2), Value::Int32(2)],
+            vec![Value::Null, Value::Null, Value::Int32(3)],
+            vec![Value::Int32(4), Value::Int32(4), Value::Null],
+        ]
+    );
+
+    // 3. P1 #1: `decorrelate::semi_join` must not evaluate fallible IN output expressions,
+    //    post-correlated fallible inner conjuncts, or guarded LHS expressions before correlation.
+    execute_sql(&engine, "CREATE TABLE dc_outer (a INT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE dc_inner (x INT PRIMARY KEY, y INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO dc_outer VALUES (0), (1)").unwrap();
+    execute_sql(&engine, "INSERT INTO dc_inner VALUES (2, 0), (10, 1)").unwrap();
+
+    // 3a. Fallible `IN` projection (`10 / inner.y`) on non-matching row (x=2, y=0).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a FROM dc_outer WHERE a IN (SELECT 10 / y FROM dc_inner WHERE x = dc_outer.a)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // 3b. Fallible inner conjunct after correlated conjunct (`x = dc_outer.a AND 10 / y = 5`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a FROM dc_outer WHERE EXISTS (SELECT 1 FROM dc_inner WHERE x = dc_outer.a AND 10 / y = 5)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // 3c. Guarded fallible LHS (`a <> 0 AND (10 / a) IN (...)`) must not reorder ahead of `a <> 0`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a FROM dc_outer WHERE a <> 0 AND (10 / a) IN (SELECT x FROM dc_inner WHERE y = dc_outer.a)"
+        ),
+        vec![vec![Value::Int32(1)]]
+    );
+
+    // 4. P1 #2: In-memory vs spilled lazy `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` parity on
+    //    fallible expressions (`100 / x`), plus volatile `WindowCall` dedup guard.
+    execute_sql(
+        &engine,
+        "CREATE TABLE wf_lazy (id INT PRIMARY KEY, x INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "p".repeat(1_024);
+    for i in 1..=120_i64 {
+        let x = if i == 1 {
+            1
+        } else if i == 120 {
+            2
+        } else {
+            0
+        };
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO wf_lazy VALUES ({i}, {x}, '{pad}-{i:03}')"),
+        )
+        .unwrap();
+    }
+    for sql in [
+        "SELECT id, FIRST_VALUE(100 / x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM wf_lazy ORDER BY id",
+        "SELECT id, LAST_VALUE(100 / x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wf_lazy ORDER BY id",
+        "SELECT id, NTH_VALUE(100 / x, 1) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM wf_lazy ORDER BY id",
+    ] {
+        let in_mem = query_rows(&engine, sql);
+        assert_eq!(in_mem.len(), 120);
+        // Force spilled partition evaluation under a tight 64 KiB pool and assert exact parity.
+        let tight = Arc::new(QueryMemoryPool::new(64 * 1024));
+        let st = Arc::new(Statement::new().metered(Some(&tight)));
+        let prep = prepare_sql(sql).unwrap();
+        let ro = engine.begin_read_only();
+        let mut spilled: Vec<Vec<Value>> = Vec::new();
+        st.run(&ro, || {
+            prep.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for r in 0..b.len() {
+                        spilled.push(b.columns().iter().map(|c| c.get(r)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap_or_else(|e| panic!("spilled lazy nav failed for `{sql}`: {e:?}"));
+        drop(ro);
+        assert_eq!(
+            spilled, in_mem,
+            "in-mem vs spilled parity mismatch for `{sql}`"
+        );
+        assert_eq!(tight.used(), 0);
+    }
+
+    // 4b. Identical volatile `WindowCall`s must not be deduplicated.
+    execute_sql(&engine, "CREATE SEQUENCE w_vol_seq START 1").unwrap();
+    execute_sql(&engine, "CREATE TABLE w_vol_t (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO w_vol_t VALUES (1)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT SUM(nextval('w_vol_seq')) OVER (), SUM(nextval('w_vol_seq')) OVER () FROM w_vol_t"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(2)]]
+    );
+}

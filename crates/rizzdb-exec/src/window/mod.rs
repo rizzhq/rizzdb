@@ -146,11 +146,25 @@ fn extract_windows(
             over: (**over).clone(),
             out_type,
         };
-        let idx = match calls.iter().position(|c| *c == call) {
-            Some(p) => p,
-            None => {
-                calls.push(call);
-                calls.len() - 1
+        let volatile = call.args.iter().any(TypedExpr::is_volatile)
+            || call.filter.as_ref().is_some_and(TypedExpr::is_volatile)
+            || call.over.partition_by.iter().any(TypedExpr::is_volatile)
+            || call.over.order_by.iter().any(|o| o.expr.is_volatile())
+            || call
+                .over
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.start.is_volatile() || f.end.is_volatile());
+        let idx = if volatile {
+            calls.push(call);
+            calls.len() - 1
+        } else {
+            match calls.iter().position(|c| *c == call) {
+                Some(p) => p,
+                None => {
+                    calls.push(call);
+                    calls.len() - 1
+                }
             }
         };
         *expr = TypedExpr::Column(ColumnBinding {

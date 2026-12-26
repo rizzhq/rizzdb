@@ -252,6 +252,35 @@ impl BoundFrom {
             }
         }
     }
+
+    /// Returns the effective qualifier string of this relation source.
+    #[must_use]
+    pub fn qualifier(&self) -> &str {
+        match self {
+            Self::Table { qualifier, .. }
+            | Self::Subquery { qualifier, .. }
+            | Self::CteRef { qualifier, .. }
+            | Self::TableFunc { qualifier, .. }
+            | Self::Virtual { qualifier, .. } => qualifier,
+        }
+    }
+
+    /// Returns the positional `(name, DataType)` columns exposed by this relation, or `None` for
+    /// opaque virtual relations.
+    #[must_use]
+    pub fn output_columns(&self) -> Option<Vec<(String, DataType)>> {
+        match self {
+            Self::Table { def, .. } => Some(
+                def.live_columns()
+                    .map(|(_, c)| (c.name.clone(), c.data_type))
+                    .collect(),
+            ),
+            Self::Subquery { columns, .. }
+            | Self::CteRef { columns, .. }
+            | Self::TableFunc { columns, .. } => Some(columns.clone()),
+            Self::Virtual { .. } => None,
+        }
+    }
 }
 
 impl BoundCte {
@@ -292,6 +321,319 @@ impl BoundSelect {
                 .as_ref()
                 .is_some_and(TypedExpr::is_volatile)
             || self.unions.iter().any(|u| u.select.is_volatile())
+    }
+
+    /// Rebuilds [`Self::input_scope`] to match the exact positional columns exposed by
+    /// [`Self::from`] and non-`Semi`/non-`Anti` [`Self::joins`]. No-op when an opaque
+    /// [`BoundFrom::Virtual`] relation is present.
+    pub fn rebuild_input_scope_from_relations(&mut self) {
+        let mut cols = Vec::new();
+        let mut quals = Vec::new();
+        if let Some(from) = &self.from {
+            let Some(fc) = from.output_columns() else {
+                return;
+            };
+            let q = from.qualifier().to_owned();
+            quals.resize(quals.len() + fc.len(), q);
+            cols.extend(fc);
+        }
+        for j in &self.joins {
+            if matches!(j.kind, JoinKind::Semi | JoinKind::Anti) {
+                continue;
+            }
+            let Some(jc) = j.right.output_columns() else {
+                return;
+            };
+            let q = j.right.qualifier().to_owned();
+            quals.resize(quals.len() + jc.len(), q);
+            cols.extend(jc);
+        }
+        self.input_scope = BindScope::from_meta(self.input_scope.scope_id, &cols, &quals);
+    }
+
+    /// Replaces `from` and clears `joins` with a single derived subquery, unconditionally
+    /// rebuilding [`Self::input_scope`] so downstream planners (e.g. window/SRF extraction)
+    /// cannot observe stale slot counts or collide on `SlotId`s.
+    pub fn set_derived_from(
+        &mut self,
+        query: BoundSelect,
+        qualifier: impl Into<String>,
+        columns: Vec<(String, DataType)>,
+    ) {
+        self.from = Some(BoundFrom::Subquery {
+            query: Box::new(query),
+            qualifier: qualifier.into(),
+            columns,
+        });
+        self.joins.clear();
+        self.rebuild_input_scope_from_relations();
+    }
+
+    /// Replaces a leading `FROM`/`JOIN` prefix with a derived subquery while keeping
+    /// `remaining_joins`, and rebuilds [`Self::input_scope`] to match.
+    pub fn replace_from_prefix(
+        &mut self,
+        query: BoundSelect,
+        qualifier: impl Into<String>,
+        columns: Vec<(String, DataType)>,
+        remaining_joins: Vec<BoundJoin>,
+    ) {
+        self.from = Some(BoundFrom::Subquery {
+            query: Box::new(query),
+            qualifier: qualifier.into(),
+            columns,
+        });
+        self.joins = remaining_joins;
+        self.rebuild_input_scope_from_relations();
+    }
+
+    /// Verifies structural IR invariants recursively across this `BoundSelect` and all nested
+    /// CTEs, derived subqueries, `UNION` branches, and expression subqueries:
+    /// - `input_scope.entries` matches the exact width, slot indices, and column types of
+    ///   `from` + non-`Semi`/non-`Anti` `joins` (skipped when opaque `Virtual` sources exist),
+    /// - every `BoundFrom::Subquery` exposes `query.projections.len() == columns.len()`,
+    /// - every local `ColumnBinding` (`depth == 0`) in `filter`, `group_by`, `having`,
+    ///   `projections`, and `order_by` (and `depth == d` in nested subqueries) is in bounds of
+    ///   `input_scope`,
+    /// - every join `ON` predicate only reads slots within `prefix_width + right_width`, and
+    /// - every `BoundOrderTarget::OutputSlot` is in bounds of `projections`.
+    pub fn verify_invariants(&self) -> Result<()> {
+        self.verify_invariants_with_outer(&[], false)
+    }
+
+    /// Variant of [`Self::verify_invariants`] for `Apply`-shaped queries whose trailing
+    /// projections execute sequentially (each step `p_idx` may read prior steps `0..p_idx`).
+    pub fn verify_invariants_apply(&self) -> Result<()> {
+        self.verify_invariants_with_outer(&[], true)
+    }
+
+    fn verify_invariants_with_outer(
+        &self,
+        outer_widths: &[usize],
+        sequential_projections: bool,
+    ) -> Result<()> {
+        for cte in &self.ctes {
+            cte.query
+                .verify_invariants_with_outer(outer_widths, false)?;
+            if let Some(rec) = &cte.recursive_term {
+                rec.verify_invariants_with_outer(outer_widths, false)?;
+            }
+        }
+        for u in &self.unions {
+            u.select.verify_invariants_with_outer(outer_widths, false)?;
+        }
+
+        let mut has_virtual = false;
+        let mut expected_types: Vec<DataType> = Vec::new();
+        if let Some(from) = &self.from {
+            verify_from_invariants(from, outer_widths)?;
+            match from.output_columns() {
+                Some(cols) => expected_types.extend(cols.into_iter().map(|(_, dt)| dt)),
+                None => has_virtual = true,
+            }
+        }
+        let mut running_width = expected_types.len();
+        for j in &self.joins {
+            verify_from_invariants(&j.right, outer_widths)?;
+            let right_cols = j.right.output_columns();
+            let right_width = match &right_cols {
+                Some(cols) => cols.len(),
+                None => {
+                    has_virtual = true;
+                    0
+                }
+            };
+            if let Some(on) = &j.on {
+                let on_width = if has_virtual {
+                    None
+                } else {
+                    Some(running_width + right_width)
+                };
+                verify_expr_invariants(on, on_width, outer_widths)?;
+            }
+            if !matches!(j.kind, JoinKind::Semi | JoinKind::Anti)
+                && let Some(cols) = right_cols
+            {
+                running_width += cols.len();
+                expected_types.extend(cols.into_iter().map(|(_, dt)| dt));
+            }
+        }
+
+        let scope_width = if has_virtual {
+            None
+        } else {
+            if self.input_scope.entries.len() != expected_types.len() {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "BoundSelect invariant violation: input_scope has {} entries, relations expose {}",
+                        self.input_scope.entries.len(),
+                        expected_types.len()
+                    ),
+                });
+            }
+            for (i, (entry, &expected_dt)) in self
+                .input_scope
+                .entries
+                .iter()
+                .zip(expected_types.iter())
+                .enumerate()
+            {
+                if entry.binding.slot != SlotId(i) {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "BoundSelect invariant violation: input_scope[{i}] has slot {:?}, expected SlotId({i})",
+                            entry.binding.slot
+                        ),
+                    });
+                }
+                if entry.binding.data_type != expected_dt {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "BoundSelect invariant violation: input_scope[{i}] has type {:?}, relation exposes {expected_dt:?}",
+                            entry.binding.data_type
+                        ),
+                    });
+                }
+            }
+            Some(expected_types.len())
+        };
+
+        if let Some(f) = &self.filter {
+            verify_expr_invariants(f, scope_width, outer_widths)?;
+        }
+        for g in &self.group_by {
+            verify_expr_invariants(g, scope_width, outer_widths)?;
+        }
+        if let Some(h) = &self.having {
+            verify_expr_invariants(h, scope_width, outer_widths)?;
+        }
+        for (p_idx, p) in self.projections.iter().enumerate() {
+            // `\0apply` derived queries execute steps sequentially in `projections[width..]`,
+            // appending each step's result so step `p_idx` may read prior steps `0..p_idx`.
+            let proj_width = if sequential_projections {
+                scope_width.map(|w| w.max(p_idx))
+            } else {
+                scope_width
+            };
+            verify_expr_invariants(&p.expr, proj_width, outer_widths)?;
+        }
+        for o in &self.order_by {
+            match &o.target {
+                BoundOrderTarget::OutputSlot(slot) => {
+                    if slot.0 >= self.projections.len() {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "BoundSelect invariant violation: ORDER BY OutputSlot({}) out of bounds (projections={})",
+                                slot.0,
+                                self.projections.len()
+                            ),
+                        });
+                    }
+                }
+                BoundOrderTarget::Expr(e) => {
+                    verify_expr_invariants(e, scope_width, outer_widths)?;
+                }
+            }
+        }
+        if let Some(e) = &self.limit_expr {
+            verify_expr_invariants(e, scope_width, outer_widths)?;
+        }
+        if let Some(e) = &self.offset_expr {
+            verify_expr_invariants(e, scope_width, outer_widths)?;
+        }
+        Ok(())
+    }
+}
+
+fn verify_from_invariants(from: &BoundFrom, outer_widths: &[usize]) -> Result<()> {
+    match from {
+        BoundFrom::Subquery {
+            query,
+            qualifier,
+            columns,
+        } => {
+            if !columns.is_empty() && query.projections.len() != columns.len() {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "BoundSelect invariant violation: derived subquery has {} projections, columns has {}",
+                        query.projections.len(),
+                        columns.len()
+                    ),
+                });
+            }
+            query.verify_invariants_with_outer(outer_widths, qualifier == "\u{0}apply")
+        }
+        BoundFrom::TableFunc { args, .. } => {
+            for a in args {
+                verify_expr_invariants(a, None, outer_widths)?;
+            }
+            Ok(())
+        }
+        BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => Ok(()),
+    }
+}
+
+fn verify_expr_invariants(
+    expr: &TypedExpr,
+    local_width: Option<usize>,
+    outer_widths: &[usize],
+) -> Result<()> {
+    match expr {
+        TypedExpr::Column(b) => {
+            if b.depth == 0 {
+                if let Some(w) = local_width
+                    && b.slot.0 >= w
+                {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "BoundSelect invariant violation: depth-0 slot {} out of bounds (width={w})",
+                            b.slot.0
+                        ),
+                    });
+                }
+            } else {
+                let d = b.depth as usize;
+                if let Some(idx) = outer_widths.len().checked_sub(d)
+                    && b.slot.0 >= outer_widths[idx]
+                {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "BoundSelect invariant violation: depth-{} slot {} out of bounds (outer width={})",
+                            b.depth, b.slot.0, outer_widths[idx]
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery, .. } => {
+            let mut next_outer = outer_widths.to_vec();
+            if let Some(w) = local_width {
+                next_outer.push(w);
+            }
+            subquery.verify_invariants_with_outer(&next_outer, false)
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            verify_expr_invariants(expr, local_width, outer_widths)?;
+            let mut next_outer = outer_widths.to_vec();
+            if let Some(w) = local_width {
+                next_outer.push(w);
+            }
+            subquery.verify_invariants_with_outer(&next_outer, false)
+        }
+        _ => {
+            let mut err: Option<Error> = None;
+            expr.for_each_child(|c| {
+                if err.is_none()
+                    && let Err(e) = verify_expr_invariants(c, local_width, outer_widths)
+                {
+                    err = Some(e);
+                }
+            });
+            err.map_or(Ok(()), Err)
+        }
     }
 }
 
@@ -350,4 +692,82 @@ pub struct BoundSelect {
     pub outer_refs: Vec<ColumnBinding>,
     /// The select list holds `*` or `t.*`.
     pub wildcard: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_select(scope_id: ScopeId) -> BoundSelect {
+        BoundSelect {
+            input_scope: BindScope::new(scope_id),
+            ctes: Vec::new(),
+            distinct: false,
+            from: None,
+            joins: Vec::new(),
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            projections: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_expr: None,
+            offset_expr: None,
+            unions: Vec::new(),
+            locking: Vec::new(),
+            output_schema: Vec::new(),
+            outer_refs: Vec::new(),
+            wildcard: false,
+        }
+    }
+
+    #[test]
+    fn verify_invariants_rejects_stale_input_scope_and_set_derived_from_fixes_it() {
+        let mut inner = empty_select(ScopeId(0));
+        inner.projections.push(BoundProjection {
+            name: "c0".to_owned(),
+            expr: TypedExpr::Literal(Value::Int64(1), ExprType::Known(DataType::Int64)),
+            data_type: DataType::Int64,
+        });
+        inner.projections.push(BoundProjection {
+            name: "c1".to_owned(),
+            expr: TypedExpr::Literal(Value::Int64(2), ExprType::Known(DataType::Int64)),
+            data_type: DataType::Int64,
+        });
+        let cols = vec![
+            ("c0".to_owned(), DataType::Int64),
+            ("c1".to_owned(), DataType::Int64),
+        ];
+        inner.output_schema = cols.clone();
+
+        // Manually setting `from` without updating `input_scope` must fail `verify_invariants`.
+        let mut stale = empty_select(ScopeId(1));
+        stale.from = Some(BoundFrom::Subquery {
+            query: Box::new(inner.clone()),
+            qualifier: "\u{0}apply".to_owned(),
+            columns: cols.clone(),
+        });
+        assert!(
+            stale.verify_invariants().is_err(),
+            "stale input_scope must fail verify_invariants"
+        );
+
+        // Using `set_derived_from` unconditionally rebuilds `input_scope` and passes.
+        let mut clean = empty_select(ScopeId(1));
+        clean.set_derived_from(inner, "\u{0}apply", cols);
+        clean.projections.push(BoundProjection {
+            name: "c1".to_owned(),
+            expr: TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(1),
+                slot: SlotId(1),
+                depth: 0,
+                data_type: DataType::Int64,
+            }),
+            data_type: DataType::Int64,
+        });
+        clean
+            .verify_invariants()
+            .expect("set_derived_from must satisfy invariants");
+    }
 }

@@ -40,14 +40,24 @@ fn rewrite(s: &mut BoundSelect, next: &mut usize) {
     conjuncts(filter, &mut parts);
     for c in parts {
         match semi_join(s, &c, *next) {
-            Some(j) => {
+            Some(j)
+                if kept.is_empty()
+                    || j.on
+                        .as_ref()
+                        .is_none_or(crate::subquery::expr_is_pure_infallible) =>
+            {
                 *next += 1;
                 s.joins.push(j);
             }
-            None => kept.push(c),
+            _ => kept.push(c),
         }
     }
     s.filter = rizzdb_sql::combine_typed_conjuncts(kept);
+    debug_assert!(
+        s.verify_invariants().is_ok(),
+        "decorrelate::rewrite violated BoundSelect invariants: {:?}",
+        s.verify_invariants()
+    );
 }
 
 fn nested(e: &mut TypedExpr, next: &mut usize) {
@@ -166,10 +176,18 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
     if let Some(f) = &sub.filter {
         let mut parts = Vec::new();
         conjuncts(f.clone(), &mut parts);
+        let mut saw_correlated = false;
         for p in parts {
             if !escapes(&p, 0) {
+                if saw_correlated && !crate::subquery::expr_is_pure_infallible(&p) {
+                    // Preserve left-to-right short-circuit order: fall back to `Apply` so join
+                    // predicate pushdown cannot evaluate a fallible inner conjunct before an
+                    // earlier correlated predicate.
+                    return None;
+                }
                 inner.push(p);
             } else {
+                saw_correlated = true;
                 on.push(lift(&p)?);
             }
         }
@@ -192,7 +210,13 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         let [out] = sub.projections.as_slice() else {
             return None;
         };
-        if lhs.is_volatile() || has_subquery(lhs) || escapes(&out.expr, 0) || escapes(lhs, 0) {
+        if lhs.is_volatile()
+            || out.expr.is_volatile()
+            || !crate::subquery::expr_is_pure_infallible(&out.expr)
+            || has_subquery(lhs)
+            || escapes(&out.expr, 0)
+            || escapes(lhs, 0)
+        {
             return None;
         }
         let at = projections.len();
