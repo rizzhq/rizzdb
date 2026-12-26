@@ -30,6 +30,12 @@ below v1 readiness, excluding `experimental/`):
    `musl` builds paired with a production multithreaded global allocator (`mimalloc` with purge
    tuning, `jemalloc`, or alternatives) against the portable `glibc` baseline (`ADR-0045`), and
    deliver zero-dependency Linux release binaries and `FROM scratch` server images.
+2. **[MS-0050 — Hardened core runtime, formal verification, and physical slab memory](../records/milestones/0050-hardened-core-runtime-formal-verification-and.md):**
+   Two-wave production adoption of the validated `experimental/rizzlang` findings: (Wave A)
+   panic-free `zerocopy` trust boundaries, deterministic `HashMap` / `DepthBudget` / `must_use`
+   guardrails, allocator-backed `TrackedString`/`TrackedHashMap`/slab-backed collections, and
+   offline `cargo-kani` proofs in nightly CI; (Wave B) dynamic lock-free `MemoryArbitrator`,
+   `SizeClassSlabCache`, and closure-scoped `io_uring` `IoBatch` reads.
 3. **[MS-0010 — Single-node analytical scaling](../records/milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
    multi-way join reordering, SIMD `LIKE`, zero-copy high-cardinality text `GROUP BY`, flat join
