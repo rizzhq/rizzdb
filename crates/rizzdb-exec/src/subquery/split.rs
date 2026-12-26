@@ -128,6 +128,76 @@ pub(crate) fn is_correlated(e: &TypedExpr) -> bool {
     subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty())
 }
 
+/// Single-authority predicate for expressions requiring `Apply` or `CorrelatedLeftJoin`
+/// evaluation (correlated subqueries, volatile uncorrelated subqueries, or uncorrelated subqueries
+/// nested inside short-circuit operators `CASE`/`AND`/`OR`/`COALESCE`). Shared by `split.rs` and
+/// `apply.rs` so planner routing and join splitting can never diverge.
+pub(crate) fn needs_apply_eval(e: &TypedExpr) -> bool {
+    has_correlated(e) || expr_has_lazy_uncorrelated(e, false)
+}
+
+/// Isolates the join prefix up to (or just before) a `LEFT JOIN` whose `ON` clause requires
+/// `Apply`/`CorrelatedLeftJoin` evaluation into a derived `\0ljoin` table.
+fn split_left_join_prefix(
+    s: &BoundSelect,
+    columns: &[(String, DataType)],
+    left_idx: usize,
+) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
+    // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
+    if s.joins[left_idx + 1..].iter().any(|j| j.natural) {
+        return None;
+    }
+    let split_len = if s.joins[..left_idx]
+        .iter()
+        .any(|j| j.on.as_ref().is_some_and(needs_apply_eval))
+    {
+        left_idx
+    } else {
+        left_idx + 1
+    };
+    let mut s0 = s.clone();
+    s0.joins.truncate(split_len);
+    s0.filter = None;
+    s0.group_by.clear();
+    s0.having = None;
+    s0.order_by.clear();
+    s0.limit = None;
+    s0.offset = None;
+    s0.limit_expr = None;
+    s0.offset_expr = None;
+    s0.distinct = false;
+    s0.wildcard = false;
+    let prefix_types = crate::decorrelate::slot_types(&s0)?;
+    let projections: Vec<BoundProjection> = prefix_types
+        .iter()
+        .enumerate()
+        .map(|(i, &data_type)| BoundProjection {
+            name: format!("c{i}"),
+            expr: TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(i),
+                depth: 0,
+                data_type,
+            }),
+            data_type,
+        })
+        .collect();
+    let derived_columns: Vec<(String, DataType)> = projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    s0.projections = projections;
+    s0.output_schema = derived_columns.clone();
+    let mut s1 = s.clone();
+    s1.from = Some(BoundFrom::Subquery {
+        query: Box::new(s0),
+        qualifier: "\u{0}ljoin".into(),
+        columns: derived_columns,
+    });
+    s1.joins = s.joins[split_len..].to_vec();
+    Some((s1, columns.to_vec()))
+}
+
 /// `s` as the derived table of its `FROM` columns through its `WHERE` conjuncts without a
 /// correlated subquery, followed by a column per correlated subquery, read by `s`'s clauses in
 /// their place.
@@ -135,80 +205,27 @@ pub(crate) fn split_correlated(
     s: &BoundSelect,
     columns: &[(String, DataType)],
 ) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
-    let has_any = |e: &TypedExpr| has_correlated(e) || expr_has_lazy_uncorrelated(e, false);
     if !s.unions.is_empty()
-        || s.group_by.iter().any(has_any)
-        || s.limit_expr.iter().chain(s.offset_expr.iter()).any(has_any)
+        || s.group_by.iter().any(needs_apply_eval)
+        || s.limit_expr
+            .iter()
+            .chain(s.offset_expr.iter())
+            .any(needs_apply_eval)
         || s.joins.iter().any(|j| {
             matches!(
                 j.kind,
                 JoinKind::Semi | JoinKind::Anti | JoinKind::Right | JoinKind::Full
-            ) && j.on.as_ref().is_some_and(has_any)
+            ) && j.on.as_ref().is_some_and(needs_apply_eval)
         })
     {
         return None;
     }
-    // If a `LEFT JOIN` carries a correlated/lazy subquery in its `ON` clause, isolate the prefix
-    // up to that join as a derived table (`CorrelatedLeftJoin`). If an earlier `INNER JOIN` also
-    // has one in `ON`, isolate the prefix before the `LEFT JOIN` first so it turns into `Apply`.
     if let Some(left_idx) = s
         .joins
         .iter()
-        .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(has_any))
+        .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(needs_apply_eval))
     {
-        // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
-        if s.joins[left_idx + 1..].iter().any(|j| j.natural) {
-            return None;
-        }
-        let split_len = if s.joins[..left_idx]
-            .iter()
-            .any(|j| j.on.as_ref().is_some_and(has_any))
-        {
-            left_idx
-        } else {
-            left_idx + 1
-        };
-        let mut s0 = s.clone();
-        s0.joins.truncate(split_len);
-        s0.filter = None;
-        s0.group_by.clear();
-        s0.having = None;
-        s0.order_by.clear();
-        s0.limit = None;
-        s0.offset = None;
-        s0.limit_expr = None;
-        s0.offset_expr = None;
-        s0.distinct = false;
-        s0.wildcard = false;
-        let prefix_types = crate::decorrelate::slot_types(&s0)?;
-        let projections: Vec<BoundProjection> = prefix_types
-            .iter()
-            .enumerate()
-            .map(|(i, &data_type)| BoundProjection {
-                name: format!("c{i}"),
-                expr: TypedExpr::Column(ColumnBinding {
-                    scope: ScopeId(0),
-                    slot: SlotId(i),
-                    depth: 0,
-                    data_type,
-                }),
-                data_type,
-            })
-            .collect();
-        let derived_columns: Vec<(String, DataType)> = projections
-            .iter()
-            .map(|p| (p.name.clone(), p.data_type))
-            .collect();
-        s0.projections = projections;
-        s0.output_schema = derived_columns.clone();
-        let mut s1 = s.clone();
-        s1.from = Some(BoundFrom::Subquery {
-            query: Box::new(s0),
-            qualifier: "\u{0}ljoin".into(),
-            columns: derived_columns,
-        });
-        s1.joins = s.joins[split_len..].to_vec();
-        return Some((s1, columns.to_vec()));
+        return split_left_join_prefix(s, columns, left_idx);
     }
     let types = if s.from.is_none() && s.joins.is_empty() {
         Vec::new()
@@ -227,7 +244,7 @@ pub(crate) fn split_correlated(
     // For INNER JOINs, correlated/lazy conjuncts in `ON` are equivalent to `WHERE` predicates.
     for j in &mut s0.joins {
         if j.kind == JoinKind::Inner
-            && j.on.as_ref().is_some_and(has_any)
+            && j.on.as_ref().is_some_and(needs_apply_eval)
             && let Some(mut on_expr) = j.on.take()
         {
             if expr_has_lazy_uncorrelated(&on_expr, false) {
@@ -238,7 +255,7 @@ pub(crate) fn split_correlated(
                 crate::decorrelate::conjuncts(on_expr, &mut parts);
                 let mut plain_on = Vec::new();
                 for mut c in parts {
-                    if has_any(&c) {
+                    if needs_apply_eval(&c) {
                         pull(&mut c, &mut ok);
                         outer.push(c);
                     } else {
@@ -257,7 +274,7 @@ pub(crate) fn split_correlated(
             let mut parts = Vec::new();
             crate::decorrelate::conjuncts(f, &mut parts);
             for mut c in parts {
-                if has_any(&c) {
+                if needs_apply_eval(&c) {
                     pull(&mut c, &mut ok);
                     outer.push(c);
                 } else {
@@ -268,12 +285,12 @@ pub(crate) fn split_correlated(
     }
     let pulled_row_filter = !outer.is_empty();
     s1.filter = rizzdb_sql::combine_typed_conjuncts(outer);
-    let in_select = s1.projections.iter().any(|p| has_any(&p.expr))
+    let in_select = s1.projections.iter().any(|p| needs_apply_eval(&p.expr))
         || s1.order_by.iter().any(|o| match &o.target {
-            BoundOrderTarget::Expr(e) => has_any(e),
+            BoundOrderTarget::Expr(e) => needs_apply_eval(e),
             BoundOrderTarget::OutputSlot(_) => false,
         });
-    let in_having = s.having.as_ref().is_some_and(has_any);
+    let in_having = s.having.as_ref().is_some_and(needs_apply_eval);
     // A correlated subquery inside an aggregate's argument reads the rows the statement
     // aggregates: it is pulled below the aggregation like any row's subquery. One outside an
     // aggregate reads the statement's groups.
@@ -761,6 +778,187 @@ pub(crate) fn is_apply_subquery(e: &TypedExpr, guarded: bool) -> bool {
     subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty() || guarded || q.is_volatile())
 }
 
+/// Configuration for guarded subquery extraction (`pull_correlated`, `pull_correlated_guarded`,
+/// and DML `pull_all_guarded`).
+#[derive(Clone, Copy)]
+struct PullMode {
+    width: usize,
+    implicit_guard: bool,
+    pull_all: bool,
+}
+
+impl PullMode {
+    fn has_target(self, expr: &TypedExpr, guarded: bool) -> bool {
+        if self.pull_all {
+            crate::decorrelate::has_subquery(expr)
+        } else {
+            has_correlated(expr) || expr_has_lazy_uncorrelated(expr, guarded)
+        }
+    }
+
+    fn branches_have(self, bs: &[(TypedExpr, TypedExpr)], else_has: bool) -> bool {
+        else_has
+            || bs
+                .iter()
+                .any(|(w, t)| self.has_target(w, true) || self.has_target(t, true))
+    }
+
+    fn pull(
+        self,
+        e: &mut TypedExpr,
+        pulled: &mut Vec<(TypedExpr, DataType)>,
+        guard: Option<&[TypedExpr]>,
+        ok: &mut bool,
+    ) {
+        let in_guard = self.implicit_guard || guard.is_some_and(|g| !g.is_empty());
+        if !*ok || !self.has_target(e, in_guard) {
+            return;
+        }
+        if (self.pull_all && subquery_of(e).is_some()) || is_apply_subquery(e, in_guard) {
+            if let TypedExpr::InSubquery { expr, .. } = e {
+                self.pull(expr, pulled, guard, ok);
+                if !*ok {
+                    return;
+                }
+            }
+            let (Some(data_type), Some(guard)) = (correlated_type(e), guard) else {
+                *ok = false;
+                return;
+            };
+            let slot = self.width + pulled.len();
+            let column = TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(slot),
+                depth: 0,
+                data_type,
+            });
+            let sub = std::mem::replace(e, column);
+            let value = match guard
+                .iter()
+                .cloned()
+                .reduce(|x, y| TypedExpr::And(Box::new(x), Box::new(y)))
+            {
+                None => sub,
+                Some(g) => TypedExpr::Case {
+                    operand: None,
+                    branches: vec![(g, sub)],
+                    else_expr: None,
+                    ty: ExprType::Known(data_type),
+                },
+            };
+            pulled.push((value, data_type));
+            return;
+        }
+        match e {
+            TypedExpr::And(a, b) => {
+                self.pull(a, pulled, guard, ok);
+                let later = self.has_target(b, true);
+                pull_volatile_guard(a, later, self.width, pulled, guard, ok);
+                let inner = extend(guard, taken_unless(a, false));
+                self.pull(b, pulled, inner.as_deref(), ok);
+            }
+            TypedExpr::Or(a, b) => {
+                self.pull(a, pulled, guard, ok);
+                let later = self.has_target(b, true);
+                pull_volatile_guard(a, later, self.width, pulled, guard, ok);
+                let inner = extend(guard, taken_unless(a, true));
+                self.pull(b, pulled, inner.as_deref(), ok);
+            }
+            TypedExpr::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => self.pull_case(
+                operand.as_deref_mut(),
+                branches,
+                else_expr.as_deref_mut(),
+                pulled,
+                guard,
+                ok,
+            ),
+            TypedExpr::Func { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+                let mut path = guard.map(<[TypedExpr]>::to_vec);
+                for idx in 0..args.len() {
+                    self.pull(&mut args[idx], pulled, path.as_deref(), ok);
+                    let later = args[idx + 1..].iter().any(|x| self.has_target(x, true));
+                    pull_volatile_guard(
+                        &mut args[idx],
+                        later,
+                        self.width,
+                        pulled,
+                        path.as_deref(),
+                        ok,
+                    );
+                    let is_null =
+                        guard_condition(&args[idx]).map(|x| TypedExpr::IsNull(Box::new(x)));
+                    path = extend(path.as_deref(), is_null);
+                }
+            }
+            _ => e.for_each_child_mut(|c| self.pull(c, pulled, guard, ok)),
+        }
+    }
+
+    fn pull_case(
+        self,
+        operand: Option<&mut TypedExpr>,
+        branches: &mut [(TypedExpr, TypedExpr)],
+        else_expr: Option<&mut TypedExpr>,
+        pulled: &mut Vec<(TypedExpr, DataType)>,
+        guard: Option<&[TypedExpr]>,
+        ok: &mut bool,
+    ) {
+        let else_has = else_expr
+            .as_deref()
+            .is_some_and(|x| self.has_target(x, true));
+        let mut path = guard.map(<[TypedExpr]>::to_vec);
+        let not_null = if let Some(op) = operand {
+            self.pull(op, pulled, guard, ok);
+            let any_branch = self.branches_have(branches, else_has);
+            pull_volatile_guard(op, any_branch, self.width, pulled, guard, ok);
+            let nn = guard_condition(op)
+                .map(|x| TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(x)))));
+            Some((op.clone(), nn))
+        } else {
+            None
+        };
+        for idx in 0..branches.len() {
+            let later = self.has_target(&branches[idx].1, true)
+                || self.branches_have(&branches[idx + 1..], else_has);
+            let compared = not_null
+                .as_ref()
+                .map(|(_, nn)| extend(path.as_deref(), nn.clone()));
+            let when_guard = match &compared {
+                Some(c) => c.as_deref(),
+                None => path.as_deref(),
+            };
+            self.pull(&mut branches[idx].0, pulled, when_guard, ok);
+            pull_volatile_guard(
+                &mut branches[idx].0,
+                later,
+                self.width,
+                pulled,
+                when_guard,
+                ok,
+            );
+            let cond = match &not_null {
+                Some((op, _)) => TypedExpr::Cmp {
+                    op: rizzdb_core::ast::CmpOp::Eq,
+                    lhs: Box::new(op.clone()),
+                    rhs: Box::new(branches[idx].0.clone()),
+                },
+                None => branches[idx].0.clone(),
+            };
+            let then = extend(path.as_deref(), guard_condition(&cond));
+            self.pull(&mut branches[idx].1, pulled, then.as_deref(), ok);
+            path = extend(path.as_deref(), taken_unless(&cond, true));
+        }
+        if let Some(x) = else_expr {
+            self.pull(x, pulled, path.as_deref(), ok);
+        }
+    }
+}
+
 /// Replaces each correlated (or guarded/volatile uncorrelated) subquery in `e` by a read of the
 /// column after the `FROM` columns and the ones pulled before it.
 pub(crate) fn pull_correlated(
@@ -769,171 +967,47 @@ pub(crate) fn pull_correlated(
     pulled: &mut Vec<(TypedExpr, DataType)>,
     ok: &mut bool,
 ) {
-    pull_guarded(e, width, pulled, Some(&[]), ok);
+    PullMode {
+        width,
+        implicit_guard: false,
+        pull_all: false,
+    }
+    .pull(e, pulled, Some(&[]), ok);
 }
 
-/// `pull_correlated` under `guard`: the conditions, all true, under which `e` is evaluated
-/// (`None` when one of them holds a subquery itself and so cannot be a guard). A subquery under
-/// `CASE`, `AND`, `OR`, or `COALESCE` runs only where its branch is taken, as the evaluator's
-/// short circuit runs it, so it is pulled as `CASE WHEN <guard> THEN <subquery> END`.
-fn pull_guarded(
+/// Like [`pull_correlated`], when an outer filter (`plain_on` in `CorrelatedLeftJoin`) already
+/// short-circuits evaluation of `e`, so any top-level uncorrelated subquery inside `e` is also
+/// pulled as a lazy `ApplyStep`.
+pub(crate) fn pull_correlated_guarded(
     e: &mut TypedExpr,
     width: usize,
     pulled: &mut Vec<(TypedExpr, DataType)>,
-    guard: Option<&[TypedExpr]>,
+    implicit_guard: bool,
     ok: &mut bool,
 ) {
-    let in_guard = guard.is_some_and(|g| !g.is_empty());
-    if !*ok || (!has_correlated(e) && !expr_has_lazy_uncorrelated(e, in_guard)) {
-        return;
+    PullMode {
+        width,
+        implicit_guard,
+        pull_all: false,
     }
-    if is_apply_subquery(e, in_guard) {
-        if let TypedExpr::InSubquery { expr, .. } = e {
-            pull_guarded(expr, width, pulled, guard, ok);
-            if !*ok {
-                return;
-            }
-        }
-        let (Some(data_type), Some(guard)) = (correlated_type(e), guard) else {
-            *ok = false;
-            return;
-        };
-        let slot = width + pulled.len();
-        let column = TypedExpr::Column(ColumnBinding {
-            scope: ScopeId(0),
-            slot: SlotId(slot),
-            depth: 0,
-            data_type,
-        });
-        let sub = std::mem::replace(e, column);
-        let value = match guard
-            .iter()
-            .cloned()
-            .reduce(|x, y| TypedExpr::And(Box::new(x), Box::new(y)))
-        {
-            None => sub,
-            Some(g) => TypedExpr::Case {
-                operand: None,
-                branches: vec![(g, sub)],
-                else_expr: None,
-                ty: ExprType::Known(data_type),
-            },
-        };
-        pulled.push((value, data_type));
-        return;
-    }
-    match e {
-        TypedExpr::And(a, b) => {
-            pull_guarded(a, width, pulled, guard, ok);
-            pull_volatile_guard(a, has_pullable(b), width, pulled, guard, ok);
-            let inner = extend(guard, taken_unless(a, false));
-            pull_guarded(b, width, pulled, inner.as_deref(), ok);
-        }
-        TypedExpr::Or(a, b) => {
-            pull_guarded(a, width, pulled, guard, ok);
-            pull_volatile_guard(a, has_pullable(b), width, pulled, guard, ok);
-            let inner = extend(guard, taken_unless(a, true));
-            pull_guarded(b, width, pulled, inner.as_deref(), ok);
-        }
-        TypedExpr::Case {
-            operand,
-            branches,
-            else_expr,
-            ..
-        } => pull_case_guarded(
-            operand.as_deref_mut(),
-            branches,
-            else_expr.as_deref_mut(),
-            width,
-            pulled,
-            guard,
-            ok,
-        ),
-        TypedExpr::Func { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
-            // `COALESCE(a0, a1, ...)` evaluates `ai` only when every earlier argument is `NULL`.
-            let mut path = guard.map(<[TypedExpr]>::to_vec);
-            for idx in 0..args.len() {
-                pull_guarded(&mut args[idx], width, pulled, path.as_deref(), ok);
-                let later = args[idx + 1..].iter().any(has_pullable);
-                pull_volatile_guard(&mut args[idx], later, width, pulled, path.as_deref(), ok);
-                let is_null = guard_condition(&args[idx]).map(|x| TypedExpr::IsNull(Box::new(x)));
-                path = extend(path.as_deref(), is_null);
-            }
-        }
-        _ => e.for_each_child_mut(|c| pull_guarded(c, width, pulled, guard, ok)),
-    }
+    .pull(e, pulled, Some(&[]), ok);
 }
 
-fn pull_case_guarded(
-    operand: Option<&mut TypedExpr>,
-    branches: &mut [(TypedExpr, TypedExpr)],
-    else_expr: Option<&mut TypedExpr>,
+/// Replaces every subquery in a DML row expression (`RowExprPlan`) with a synthetic slot while
+/// preserving exact short-circuit guards (`CASE`/`AND`/`OR`/`COALESCE`) and hoisting volatile
+/// guard expressions via the same single-authority extraction engine used by `SELECT`.
+pub(crate) fn pull_all_guarded(
+    e: &mut TypedExpr,
     width: usize,
     pulled: &mut Vec<(TypedExpr, DataType)>,
-    guard: Option<&[TypedExpr]>,
     ok: &mut bool,
 ) {
-    let else_has = else_expr.as_deref().is_some_and(has_pullable);
-    let mut path = guard.map(<[TypedExpr]>::to_vec);
-    let not_null = if let Some(op) = operand {
-        pull_guarded(op, width, pulled, guard, ok);
-        let any_branch = branches_have_pullable(branches, else_has);
-        pull_volatile_guard(op, any_branch, width, pulled, guard, ok);
-        let nn =
-            guard_condition(op).map(|x| TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(x)))));
-        Some((op.clone(), nn))
-    } else {
-        None
-    };
-    for idx in 0..branches.len() {
-        let later = has_pullable(&branches[idx].1)
-            || branches_have_pullable(&branches[idx + 1..], else_has);
-        let cond = if let Some((ref op, ref nn)) = not_null {
-            let compared = extend(path.as_deref(), nn.clone());
-            pull_guarded(&mut branches[idx].0, width, pulled, compared.as_deref(), ok);
-            pull_volatile_guard(
-                &mut branches[idx].0,
-                later,
-                width,
-                pulled,
-                compared.as_deref(),
-                ok,
-            );
-            TypedExpr::Cmp {
-                op: rizzdb_core::ast::CmpOp::Eq,
-                lhs: Box::new(op.clone()),
-                rhs: Box::new(branches[idx].0.clone()),
-            }
-        } else {
-            pull_guarded(&mut branches[idx].0, width, pulled, path.as_deref(), ok);
-            pull_volatile_guard(
-                &mut branches[idx].0,
-                later,
-                width,
-                pulled,
-                path.as_deref(),
-                ok,
-            );
-            branches[idx].0.clone()
-        };
-        let then = extend(path.as_deref(), guard_condition(&cond));
-        pull_guarded(&mut branches[idx].1, width, pulled, then.as_deref(), ok);
-        path = extend(path.as_deref(), taken_unless(&cond, true));
+    PullMode {
+        width,
+        implicit_guard: false,
+        pull_all: true,
     }
-    if let Some(x) = else_expr {
-        pull_guarded(x, width, pulled, path.as_deref(), ok);
-    }
-}
-
-fn has_pullable(e: &TypedExpr) -> bool {
-    has_correlated(e) || expr_has_lazy_uncorrelated(e, true)
-}
-
-fn branches_have_pullable(branches: &[(TypedExpr, TypedExpr)], else_has: bool) -> bool {
-    else_has
-        || branches
-            .iter()
-            .any(|(w, t)| has_pullable(w) || has_pullable(t))
+    .pull(e, pulled, Some(&[]), ok);
 }
 
 /// If `e` is volatile and reused in a downstream `Apply` guard (`needed`), pulls `e` once into

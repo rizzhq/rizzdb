@@ -2711,133 +2711,105 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
 
-        // Bind ORDER BY items (checking output aliases/ordinals cleanly).
+        // Bind non-set-op ORDER BY against projections + FROM scope; set-operation ORDER BY is
+        // bound after `unions` strictly against the unified `output_schema`.
         let mut order_by = Vec::with_capacity(select.order_by.len());
-        for OrderItem { target, order } in &select.order_by {
-            let bound_target = match target {
-                OrderTarget::Ordinal(ord) => {
-                    if *ord == 0 || *ord > projections.len() {
-                        if self.mode == BindMode::Strict {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(invalid(format!(
-                                "ORDER BY position {ord} is out of range (1..={})",
-                                projections.len()
-                            )));
-                        }
-                        BoundOrderTarget::OutputSlot(SlotId(0))
-                    } else {
-                        BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
-                    }
-                }
-                OrderTarget::Col(col) => {
-                    {
-                        let alias_hits =
-                            order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
-                        if let [pos, rest @ ..] = alias_hits.as_slice() {
-                            if self.mode == BindMode::Strict
-                                && rest
-                                    .iter()
-                                    .any(|&i| projections[i].expr != projections[*pos].expr)
-                            {
-                                if let Some(prev) = saved_windows {
-                                    self.window_defs = prev;
+        if select.unions.is_empty() {
+            let bind_order_res: Result<()> = (|| {
+                for OrderItem { target, order } in &select.order_by {
+                    let bound_target = match target {
+                        OrderTarget::Ordinal(ord) => {
+                            if *ord == 0 || *ord > projections.len() {
+                                if self.mode == BindMode::Strict {
+                                    return Err(invalid(format!(
+                                        "ORDER BY position {ord} is out of range (1..={})",
+                                        projections.len()
+                                    )));
                                 }
-                                return Err(invalid(format!(
-                                    "ambiguous ORDER BY column {:?}",
-                                    col.column
-                                )));
-                            }
-                            order_by.push(BoundOrderItem {
-                                target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
-                                order: *order,
-                            });
-                            continue;
-                        }
-                    }
-                    match self.resolve_col_expr(col) {
-                        Ok(Some(e)) => BoundOrderTarget::Expr(e),
-                        Ok(None) | Err(Error::UnknownColumnName { .. })
-                            if let Some(call) = self.json_dot_path(col)? =>
-                        {
-                            match self.bind_expr_inner(&call, params) {
-                                Ok(e) => BoundOrderTarget::Expr(e),
-                                Err(e) => {
-                                    if let Some(prev) = saved_windows {
-                                        self.window_defs = prev;
-                                    }
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        Ok(None) | Err(Error::UnknownColumnName { .. }) => {
-                            if self.mode == BindMode::Permissive {
-                                BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
+                                BoundOrderTarget::OutputSlot(SlotId(0))
                             } else {
-                                if let Some(prev) = saved_windows {
-                                    self.window_defs = prev;
+                                BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
+                            }
+                        }
+                        OrderTarget::Col(col) => {
+                            let alias_hits =
+                                order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
+                            if let [pos, rest @ ..] = alias_hits.as_slice() {
+                                if self.mode == BindMode::Strict
+                                    && rest
+                                        .iter()
+                                        .any(|&i| projections[i].expr != projections[*pos].expr)
+                                {
+                                    return Err(invalid(format!(
+                                        "ambiguous ORDER BY column {:?}",
+                                        col.column
+                                    )));
                                 }
-                                return Err(Error::UnknownColumnName {
-                                    name: col.column.clone(),
+                                order_by.push(BoundOrderItem {
+                                    target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
+                                    order: *order,
                                 });
+                                continue;
+                            }
+                            match self.resolve_col_expr(col) {
+                                Ok(Some(e)) => BoundOrderTarget::Expr(e),
+                                Ok(None) | Err(Error::UnknownColumnName { .. })
+                                    if let Some(call) = self.json_dot_path(col)? =>
+                                {
+                                    BoundOrderTarget::Expr(self.bind_expr_inner(&call, params)?)
+                                }
+                                Ok(None) | Err(Error::UnknownColumnName { .. }) => {
+                                    if self.mode == BindMode::Permissive {
+                                        BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
+                                            col.clone(),
+                                        ))
+                                    } else {
+                                        return Err(Error::UnknownColumnName {
+                                            name: col.column.clone(),
+                                        });
+                                    }
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
-                        Err(e) => {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(e);
+                        OrderTarget::Agg { func, col } => {
+                            let arg_expr = col
+                                .as_ref()
+                                .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                                .transpose()?;
+                            let out_ty = agg_output_type(
+                                *func,
+                                arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                            );
+                            BoundOrderTarget::Expr(TypedExpr::Agg {
+                                func: *func,
+                                arg: arg_expr.map(Box::new),
+                                delim: None,
+                                filter: None,
+                                order_by: None,
+                                ty: out_ty,
+                            })
                         }
-                    }
-                }
-                OrderTarget::Agg { func, col } => {
-                    let arg_expr = match col
-                        .as_ref()
-                        .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
-                        .transpose()
-                    {
-                        Ok(e) => e,
-                        Err(e) => {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(e);
+                        OrderTarget::Expr(e) => {
+                            BoundOrderTarget::Expr(self.bind_expr_inner(e, params)?)
                         }
                     };
-                    let out_ty = agg_output_type(
-                        *func,
-                        arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
-                    );
-                    BoundOrderTarget::Expr(TypedExpr::Agg {
-                        func: *func,
-                        arg: arg_expr.map(Box::new),
-                        delim: None,
-                        filter: None,
-                        order_by: None,
-                        ty: out_ty,
-                    })
+                    order_by.push(BoundOrderItem {
+                        target: bound_target,
+                        order: *order,
+                    });
                 }
-                OrderTarget::Expr(e) => match self.bind_expr_inner(e, params) {
-                    Ok(be) => BoundOrderTarget::Expr(be),
-                    Err(err) => {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(err);
-                    }
-                },
-            };
-            order_by.push(BoundOrderItem {
-                target: bound_target,
-                order: *order,
-            });
-        }
-        if let Some(prev) = saved_windows {
+                Ok(())
+            })();
+            if let Some(prev) = saved_windows {
+                self.window_defs = prev;
+            }
+            bind_order_res?;
+        } else if let Some(prev) = saved_windows {
             self.window_defs = prev;
         }
 
-        if self.mode == BindMode::Strict {
+        if select.unions.is_empty() && self.mode == BindMode::Strict {
             for item in &order_by {
                 let dt = match &item.target {
                     BoundOrderTarget::OutputSlot(s) => projections.get(s.0).map(|p| p.data_type),
@@ -2849,7 +2821,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
         // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
-        if select.distinct && self.mode == BindMode::Strict {
+        if select.unions.is_empty() && select.distinct && self.mode == BindMode::Strict {
             for item in &order_by {
                 if let BoundOrderTarget::Expr(e) = &item.target
                     && !matches!(e, TypedExpr::Literal(..))
@@ -2974,6 +2946,87 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         propagate_union_col_type(&mut ub.select, col_idx, common, params)?;
                     }
                 }
+            }
+
+            // PostgreSQL rule (`transformSetOperationStmt`): trailing set-operation `ORDER BY`
+            // resolves strictly against the unified output schema (unqualified result column names
+            // or ordinals only — never the first arm's `FROM` scope, qualified names, or arbitrary
+            // expressions).
+            for OrderItem { target, order } in &select.order_by {
+                let bound_target = match target {
+                    OrderTarget::Ordinal(ord) => {
+                        if *ord == 0 || *ord > output_schema.len() {
+                            if self.mode == BindMode::Strict {
+                                return Err(invalid(format!(
+                                    "ORDER BY position {ord} is out of range (1..={})",
+                                    output_schema.len()
+                                )));
+                            }
+                            BoundOrderTarget::OutputSlot(SlotId(0))
+                        } else {
+                            BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
+                        }
+                    }
+                    OrderTarget::Col(col) => {
+                        if col.table.is_some() {
+                            if self.mode == BindMode::Permissive {
+                                BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
+                            } else {
+                                return Err(invalid(
+                                    "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
+                                ));
+                            }
+                        } else {
+                            let alias_hits = order_output_hits(
+                                col,
+                                output_schema.iter().map(|(name, _)| name.as_str()),
+                            );
+                            match alias_hits.as_slice() {
+                                [pos] => BoundOrderTarget::OutputSlot(SlotId(*pos)),
+                                [pos, ..] => {
+                                    if self.mode == BindMode::Strict {
+                                        return Err(invalid(format!(
+                                            "ambiguous ORDER BY column {:?}",
+                                            col.column
+                                        )));
+                                    }
+                                    BoundOrderTarget::OutputSlot(SlotId(*pos))
+                                }
+                                [] => {
+                                    if self.mode == BindMode::Permissive {
+                                        BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
+                                            col.clone(),
+                                        ))
+                                    } else {
+                                        return Err(Error::UnknownColumnName {
+                                            name: col.column.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OrderTarget::Agg { .. } | OrderTarget::Expr(_) => {
+                        if self.mode == BindMode::Strict {
+                            return Err(invalid(
+                                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
+                            ));
+                        }
+                        BoundOrderTarget::OutputSlot(SlotId(0))
+                    }
+                };
+                if self.mode == BindMode::Strict
+                    && let BoundOrderTarget::OutputSlot(slot) = &bound_target
+                    && output_schema
+                        .get(slot.0)
+                        .is_some_and(|(_, dt)| !dt.is_orderable())
+                {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+                order_by.push(BoundOrderItem {
+                    target: bound_target,
+                    order: *order,
+                });
             }
         }
 
