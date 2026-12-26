@@ -791,32 +791,33 @@ pub(crate) fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
         TypedExpr::IsNull(x) | TypedExpr::Not(x) | TypedExpr::InSet { expr: x, .. } => {
             expr_is_pure_infallible(x)
         }
-        TypedExpr::And(a, b)
-        | TypedExpr::Or(a, b)
-        | TypedExpr::Cmp { lhs: a, rhs: b, .. }
-        | TypedExpr::Like {
+        TypedExpr::And(a, b) | TypedExpr::Or(a, b) => {
+            expr_is_pure_infallible(a) && expr_is_pure_infallible(b)
+        }
+        TypedExpr::Cmp { lhs: a, rhs: b, .. } => {
+            matches!(
+                (a.expr_type().as_data_type(), b.expr_type().as_data_type()),
+                (Some(ta), Some(tb))
+                    if ta == tb && !matches!(ta, DataType::Json | DataType::Array(_))
+            ) && expr_is_pure_infallible(a)
+                && expr_is_pure_infallible(b)
+        }
+        TypedExpr::Like {
             expr: a,
             pattern: b,
             ..
-        } => expr_is_pure_infallible(a) && expr_is_pure_infallible(b),
-        TypedExpr::Func { name, args, .. } => match name.to_ascii_uppercase().as_str() {
-            "COALESCE" => !args.is_empty() && args.iter().all(expr_is_pure_infallible),
-            "NULLIF" => args.len() == 2 && args.iter().all(expr_is_pure_infallible),
-            "LENGTH" | "OCTET_LENGTH" => {
-                args.len() == 1
-                    && matches!(
-                        args[0].expr_type().as_data_type(),
-                        Some(DataType::Text | DataType::Bytes)
-                    )
-                    && expr_is_pure_infallible(&args[0])
-            }
-            "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
-                args.len() == 1
-                    && matches!(args[0].expr_type().as_data_type(), Some(DataType::Text))
-                    && expr_is_pure_infallible(&args[0])
-            }
-            _ => false,
-        },
+        } => {
+            a.expr_type().as_data_type() == Some(DataType::Text)
+                && b.expr_type().as_data_type() == Some(DataType::Text)
+                && expr_is_pure_infallible(a)
+                && expr_is_pure_infallible(b)
+        }
+        TypedExpr::Func { name, args, .. } => {
+            let arg_types: Vec<Option<DataType>> =
+                args.iter().map(|a| a.expr_type().as_data_type()).collect();
+            crate::funcs::is_pure_infallible_call(name, &arg_types)
+                && args.iter().all(expr_is_pure_infallible)
+        }
         _ => false,
     }
 }

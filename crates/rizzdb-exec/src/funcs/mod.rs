@@ -158,6 +158,58 @@ pub fn is_scalar(name: &str) -> bool {
     SCALAR_FUNCTIONS.binary_search(&name).is_ok()
 }
 
+/// Scalar functions that are pure (deterministic, side-effect free) and infallible under the
+/// exact arity/type preconditions enforced by [`is_pure_infallible_call`].
+///
+/// Maintained directly beside [`SCALAR_FUNCTIONS`] so query rewrites (short-circuit guards and
+/// uncorrelated `IN`-to-semi rewrites) share a single authority rather than maintaining separate
+/// whitelists that can drift from [`eval_scalar`].
+pub const PURE_INFALLIBLE_SCALARS: [&str; 14] = [
+    "CHARACTER_LENGTH",
+    "CHAR_LENGTH",
+    "COALESCE",
+    "IS_DISTINCT_FROM",
+    "IS_NOT_DISTINCT_FROM",
+    "LENGTH",
+    "NULLIF",
+    "OCTET_LENGTH",
+    "PG_IS_FALSE",
+    "PG_IS_NOT_FALSE",
+    "PG_IS_NOT_TRUE",
+    "PG_IS_NOT_UNKNOWN",
+    "PG_IS_TRUE",
+    "PG_IS_UNKNOWN",
+];
+
+/// Returns `true` iff scalar function `name` with statically known argument types `arg_types`
+/// is guaranteed pure and infallible (assuming all argument subexpressions are themselves pure
+/// and infallible).
+#[must_use]
+pub fn is_pure_infallible_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "COALESCE" => !arg_types.is_empty(),
+        "NULLIF" | "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" => {
+            matches!(
+                arg_types,
+                [Some(a), Some(b)]
+                    if a == b && !matches!(a, DataType::Json | DataType::Array(_))
+            )
+        }
+        "LENGTH" | "OCTET_LENGTH" => {
+            matches!(arg_types, [Some(DataType::Text | DataType::Bytes)])
+        }
+        "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
+            matches!(arg_types, [Some(DataType::Text)])
+        }
+        "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN"
+        | "PG_IS_NOT_UNKNOWN" => {
+            matches!(arg_types, [Some(DataType::Bool)])
+        }
+        _ => false,
+    }
+}
+
 /// The functions that read the system catalog: the old engine evaluates them itself, and the
 /// new engine leaves a statement calling one uncovered until system tables are its scan
 /// sources.

@@ -137,3 +137,93 @@ fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
         Err(Error::QueryCancelled { .. })
     ));
 }
+
+#[test]
+fn pure_infallible_scalars_match_registry_and_never_error_on_typed_inputs() {
+    let rc = Unmetered { micros: 0 };
+    assert!(
+        PURE_INFALLIBLE_SCALARS.windows(2).all(|w| w[0] < w[1]),
+        "PURE_INFALLIBLE_SCALARS must stay sorted"
+    );
+    for &name in &PURE_INFALLIBLE_SCALARS {
+        assert!(
+            name == "COALESCE" || is_scalar(name),
+            "{name} in PURE_INFALLIBLE_SCALARS is missing from SCALAR_FUNCTIONS"
+        );
+    }
+
+    // Verify each classified signature returns Ok on edge-case typed values (including NULL),
+    // and rejects mismatched/unknown argument types.
+    for &name in &["LENGTH", "OCTET_LENGTH"] {
+        assert!(is_pure_infallible_call(name, &[Some(DataType::Text)]));
+        assert!(is_pure_infallible_call(name, &[Some(DataType::Bytes)]));
+        assert!(!is_pure_infallible_call(name, &[Some(DataType::Int64)]));
+        assert!(!is_pure_infallible_call(name, &[]));
+        for v in [
+            Value::Null,
+            Value::text(""),
+            Value::text("héllo🌍"),
+            Value::Bytes(vec![].into()),
+            Value::Bytes(vec![1, 2, 3].into()),
+        ] {
+            eval_scalar(name, &[v], &rc).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        }
+    }
+    for &name in &["CHAR_LENGTH", "CHARACTER_LENGTH"] {
+        assert!(is_pure_infallible_call(name, &[Some(DataType::Text)]));
+        assert!(!is_pure_infallible_call(name, &[Some(DataType::Bytes)]));
+        for v in [Value::Null, Value::text(""), Value::text("héllo🌍")] {
+            eval_scalar(name, &[v], &rc).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        }
+    }
+    for &name in &["NULLIF", "IS_DISTINCT_FROM", "IS_NOT_DISTINCT_FROM"] {
+        assert!(is_pure_infallible_call(
+            name,
+            &[Some(DataType::Int64), Some(DataType::Int64)]
+        ));
+        assert!(!is_pure_infallible_call(
+            name,
+            &[Some(DataType::Int64), Some(DataType::Text)]
+        ));
+        assert!(!is_pure_infallible_call(
+            name,
+            &[Some(DataType::Json), Some(DataType::Json)]
+        ));
+        for (a, b) in [
+            (Value::Null, Value::Null),
+            (Value::Null, Value::Int64(1)),
+            (Value::Int64(i64::MIN), Value::Int64(i64::MAX)),
+            (Value::text("a"), Value::text("a")),
+        ] {
+            eval_scalar(name, &[a, b], &rc).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        }
+    }
+    for &name in &[
+        "PG_IS_TRUE",
+        "PG_IS_NOT_TRUE",
+        "PG_IS_FALSE",
+        "PG_IS_NOT_FALSE",
+        "PG_IS_UNKNOWN",
+        "PG_IS_NOT_UNKNOWN",
+    ] {
+        assert!(is_pure_infallible_call(name, &[Some(DataType::Bool)]));
+        assert!(!is_pure_infallible_call(name, &[Some(DataType::Int64)]));
+        for v in [Value::Null, Value::Bool(true), Value::Bool(false)] {
+            eval_scalar(name, &[v], &rc).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        }
+    }
+    assert!(is_pure_infallible_call(
+        "COALESCE",
+        &[Some(DataType::Int64)]
+    ));
+    assert!(!is_pure_infallible_call("COALESCE", &[]));
+    assert!(!is_pure_infallible_call(
+        "PG_LIKE_ESCAPE",
+        &[
+            Some(DataType::Text),
+            Some(DataType::Text),
+            Some(DataType::Text)
+        ]
+    ));
+    assert!(!is_pure_infallible_call("SQRT", &[Some(DataType::Float64)]));
+}

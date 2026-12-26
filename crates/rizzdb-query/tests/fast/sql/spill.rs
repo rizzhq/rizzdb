@@ -3001,3 +3001,166 @@ fn exec_core_r10_project_set_and_grace_headroom_oracle() {
         assert_no_query_spill_files(&vfs, "exec_core_r10_oracle");
     }
 }
+
+#[test]
+fn combinatorial_window_spill_differential_oracle() {
+    for (label, suffix) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+        let vfs = Arc::new(SimVfs::new(9601 + u64::from(!suffix.is_empty())));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        let big_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+        let tight_pool = Arc::new(QueryMemoryPool::new(48 * 1024));
+
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE win_comb (\
+                 id INT PRIMARY KEY, \
+                 p INT NOT NULL, \
+                 o INT NOT NULL, \
+                 v INT, \
+                 grp INT, \
+                 denom INT NOT NULL, \
+                 pad TEXT NOT NULL\
+                 ){suffix}"
+            ),
+        )
+        .unwrap();
+        // 3 partitions × 24 rows = 72 rows with peers (`o = (idx / 3) * 10`), NULLs in `v`/`grp`,
+        // wide `pad` (1 KiB -> ~72 KiB > 48 KiB tight pool so EVERY query spills!), and `denom = 0`
+        // strictly on interior rows (never the first/last/nth target of tested frames).
+        let pad = "w".repeat(1024);
+        let mut rows = Vec::with_capacity(72);
+        let mut id = 1_i64;
+        for p in 1..=3_i64 {
+            for pos in 0..24_i64 {
+                let o = (pos / 3) * 10;
+                let v = if pos % 7 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    format!("{}", (p * 100) + pos * 3)
+                };
+                let grp = if pos % 5 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    format!("{}", (pos % 4) + 1)
+                };
+                // `denom = 0` on middle peer rows (pos % 3 == 1), non-zero on peer boundaries
+                // (pos % 3 == 0 or 2), plus non-zero on positions 0, 1, 22, 23.
+                let denom = if (3..=20).contains(&pos) && pos % 3 == 1 {
+                    0
+                } else {
+                    (pos % 5) + 1
+                };
+                rows.push(format!(
+                    "({id}, {p}, {o}, {v}, {grp}, {denom}, '{pad}-{id:03}')"
+                ));
+                id += 1;
+            }
+        }
+        insert_chunked(&engine, "win_comb", &rows);
+
+        // 1. Ranking + navigation functions (in-memory vs spilled exact parity).
+        let nav_sql = "\
+            SELECT id, \
+                   ROW_NUMBER() OVER w, \
+                   RANK() OVER w, \
+                   DENSE_RANK() OVER w, \
+                   PERCENT_RANK() OVER w, \
+                   CUME_DIST() OVER w, \
+                   NTILE(4) OVER w, \
+                   LAG(v, 2, -9) OVER w, \
+                   LEAD(v, 2, -9) OVER w \
+            FROM win_comb \
+            WINDOW w AS (PARTITION BY p ORDER BY o, id) \
+            ORDER BY id";
+        let (want, _, _) = stream_under_pool(&engine, &big_pool, nav_sql);
+        let (got, sb, sf) = stream_under_pool(&engine, &tight_pool, nav_sql);
+        assert_eq!(got, want, "[{label}] ranking/navigation spill mismatch");
+        assert!(sb > 0 && sf > 0, "[{label}] expected nav query to spill");
+        assert_eq!(tight_pool.used(), 0);
+
+        // 2. Sweep aggregates (including DISTINCT) + FIRST_VALUE/LAST_VALUE/NTH_VALUE across all
+        //    3 frame units (`ROWS`, `RANGE`, `GROUPS`) and 4 frame-bound patterns.
+        let frames = [
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            "GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+            "GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        ];
+        for frame in frames {
+            let agg_sql = format!(
+                "SELECT id, \
+                        COUNT(*) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        COUNT(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        SUM(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        AVG(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        MIN(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        MAX(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        COUNT(DISTINCT grp) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        SUM(DISTINCT grp) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        AVG(DISTINCT grp) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        FIRST_VALUE(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        LAST_VALUE(v) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        NTH_VALUE(v, 2) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        LENGTH(pad) \
+                 FROM win_comb \
+                 ORDER BY id"
+            );
+            let (want, _, _) = stream_under_pool(&engine, &big_pool, &agg_sql);
+            let (got, sb, sf) = stream_under_pool(&engine, &tight_pool, &agg_sql);
+            assert_eq!(
+                got, want,
+                "[{label}] window spill parity mismatch on {frame}"
+            );
+            assert!(
+                sb > 0 && sf > 0,
+                "[{label}] expected window query to spill on {frame} (bytes={sb}, files={sf})"
+            );
+            assert_eq!(tight_pool.used(), 0, "[{label}] leaked pool on {frame}");
+        }
+
+        // 3. Non-target-row error trap (`10 / denom`) + volatile `nextval` parity across
+        //    `ROWS`, `RANGE`, and `GROUPS` frames for FIRST_VALUE / LAST_VALUE / NTH_VALUE.
+        execute_sql(&engine, "CREATE SEQUENCE win_comb_seq START 1").unwrap();
+        let target_frames = [
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        ];
+        for frame in target_frames {
+            // `denom` is non-zero at pos 0, 1, and every peer-group last row (`pos % 3 == 2`),
+            // and 0 at interior `pos % 3 == 1` rows — so `FIRST_VALUE`, `LAST_VALUE`, and
+            // `NTH_VALUE(..., 2)` must never evaluate `10 / denom` on the interior `denom = 0`
+            // rows, AND must invoke volatile `nextval` identically in-memory vs spilled.
+            let trap_sql = format!(
+                "SELECT id, \
+                        FIRST_VALUE(10 / denom) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        LAST_VALUE(10 / denom) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        NTH_VALUE(10 / denom, 2) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        FIRST_VALUE(nextval('win_comb_seq')) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        LAST_VALUE(nextval('win_comb_seq')) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        NTH_VALUE(nextval('win_comb_seq'), 2) OVER (PARTITION BY p ORDER BY o {frame}), \
+                        LENGTH(pad) \
+                 FROM win_comb \
+                 ORDER BY id"
+            );
+            execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").unwrap();
+            let (want, _, _) = stream_under_pool(&engine, &big_pool, &trap_sql);
+            execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").unwrap();
+            let (got, sb, sf) = stream_under_pool(&engine, &tight_pool, &trap_sql);
+            assert_eq!(
+                got, want,
+                "[{label}] target-row trap / volatile nextval spill parity mismatch on {frame}"
+            );
+            assert!(
+                sb > 0 && sf > 0,
+                "[{label}] expected volatile/trap window query to spill on {frame}"
+            );
+            assert_eq!(tight_pool.used(), 0, "[{label}] leaked pool on {frame}");
+        }
+
+        assert_no_query_spill_files(&vfs, "combinatorial_window_spill_differential_oracle");
+    }
+}
