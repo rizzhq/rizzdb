@@ -455,20 +455,40 @@ fn parse_pg_interval_micros(s: &str) -> Result<i128> {
     while i < parts.len() {
         let tok = parts[i];
         if tok.contains(':') {
-            total += parse_hms_micros(tok, US_PER_HOUR, US_PER_MIN)?;
+            let hms_us = parse_hms_micros(tok, US_PER_HOUR, US_PER_MIN)?;
+            total = total
+                .checked_add(hms_us)
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: format!("interval literal out of range: {s:?}"),
+                })?;
             i += 1;
             continue;
         }
         let val: f64 = tok.parse().map_err(|_| Error::InvalidQuery {
             message: format!("invalid interval literal {s:?}"),
         })?;
+        if !val.is_finite() {
+            return Err(Error::InvalidQuery {
+                message: format!("invalid interval literal {s:?}"),
+            });
+        }
         let unit = parts
             .get(i + 1)
             .copied()
             .unwrap_or("days")
             .to_ascii_lowercase();
         let mult = interval_unit_micros(&unit, s, US_PER_SEC, US_PER_MIN, US_PER_HOUR, US_PER_DAY)?;
-        total += (val * mult).round() as i128;
+        let prod = val * mult;
+        if !prod.is_finite() || prod.abs() >= (i128::MAX as f64) / 2.0 {
+            return Err(Error::InvalidQuery {
+                message: format!("interval literal out of range: {s:?}"),
+            });
+        }
+        total = total
+            .checked_add(prod.round() as i128)
+            .ok_or_else(|| Error::InvalidQuery {
+                message: format!("interval literal out of range: {s:?}"),
+            })?;
         i += if parts.get(i + 1).is_some() { 2 } else { 1 };
     }
     Ok(total)
@@ -495,12 +515,38 @@ fn parse_hms_micros(tok: &str, us_per_hour: i128, us_per_min: i128) -> Result<i1
         let sf: f64 = hms[2].parse().map_err(|_| Error::InvalidQuery {
             message: format!("invalid interval seconds in {tok:?}"),
         })?;
+        if !sf.is_finite() || sf.abs() >= (i128::MAX as f64) / 4_000_000.0 {
+            return Err(Error::InvalidQuery {
+                message: format!("invalid interval seconds in {tok:?}"),
+            });
+        }
         (sf * 1_000_000.0).round() as i128
     } else {
         0
     };
-    let mag = h * us_per_hour + m * us_per_min + sec_us;
-    Ok(if neg { -mag } else { mag })
+    let h_us = h
+        .checked_mul(us_per_hour)
+        .ok_or_else(|| Error::InvalidQuery {
+            message: format!("interval time component out of range: {tok:?}"),
+        })?;
+    let m_us = m
+        .checked_mul(us_per_min)
+        .ok_or_else(|| Error::InvalidQuery {
+            message: format!("interval time component out of range: {tok:?}"),
+        })?;
+    let mag = h_us
+        .checked_add(m_us)
+        .and_then(|v| v.checked_add(sec_us))
+        .ok_or_else(|| Error::InvalidQuery {
+            message: format!("interval time component out of range: {tok:?}"),
+        })?;
+    if neg {
+        mag.checked_neg().ok_or_else(|| Error::InvalidQuery {
+            message: format!("interval time component out of range: {tok:?}"),
+        })
+    } else {
+        Ok(mag)
+    }
 }
 
 fn interval_unit_micros(

@@ -131,12 +131,27 @@ pub fn quote_sql_ident(ident: &str) -> String {
 #[must_use]
 pub fn quote_sql_ident_if_needed(ident: &str) -> String {
     let bytes = ident.as_bytes();
+    let is_niladic_keyword = matches!(
+        ident,
+        "current_timestamp"
+            | "current_date"
+            | "current_time"
+            | "current_user"
+            | "session_user"
+            | "current_schema"
+            | "current_catalog"
+            | "current_role"
+            | "localtime"
+            | "localtimestamp"
+            | "user"
+    );
     let simple = bytes
         .first()
         .is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
         && bytes[1..]
             .iter()
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !is_niladic_keyword
         && !parser::is_reserved_table_alias(ident);
     if simple {
         ident.to_owned()
@@ -523,6 +538,26 @@ mod tests {
         assert_eq!(quote_sql_ident_if_needed("user_id_1"), "user_id_1");
         assert_eq!(quote_sql_ident_if_needed("MixedCase"), "\"MixedCase\"");
         assert_eq!(quote_sql_ident_if_needed("select"), "\"select\"");
+        assert_eq!(
+            quote_sql_ident_if_needed("current_timestamp"),
+            "\"current_timestamp\""
+        );
+        assert_eq!(
+            quote_sql_ident_if_needed("current_date"),
+            "\"current_date\""
+        );
+        assert_eq!(
+            quote_sql_ident_if_needed("current_user"),
+            "\"current_user\""
+        );
+        assert_eq!(
+            quote_sql_ident_if_needed("session_user"),
+            "\"session_user\""
+        );
+        assert_eq!(
+            quote_sql_ident_if_needed("current_schema"),
+            "\"current_schema\""
+        );
         assert_eq!(quote_sql_ident_if_needed("has space"), "\"has space\"");
         assert_eq!(quote_sql_ident_if_needed("a\"b"), "\"a\"\"b\"");
         assert_eq!(
@@ -610,6 +645,21 @@ mod tests {
             matches!(err, Error::InvalidQuery { ref message } if message.contains("view expansion limit")),
             "expected view expansion limit error, got {err:?}"
         );
+
+        // Nested subquery inside a window argument must reset `in_window` so inner window calls bind.
+        let nested_win =
+            parse("SELECT SUM((SELECT ROW_NUMBER() OVER () FROM base LIMIT 1)) OVER () FROM base")
+                .expect("parse nested window subquery");
+        bind(&nested_win, &cat, &[]).expect("nested subquery window inside outer window must bind");
+
+        // Large IN-list (~10,000 items) within Limit::AstNodes must also bind under MAX_BOUND_NODES.
+        let items: String = (0..10_000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let big_in =
+            parse(&format!("SELECT id FROM base WHERE id IN ({items})")).expect("parse big IN");
+        bind(&big_in, &cat, &[]).expect("10k-item IN list must bind within MAX_BOUND_NODES");
 
         struct Cancelled;
         impl rizzdb_core::ctx::Resources for Cancelled {

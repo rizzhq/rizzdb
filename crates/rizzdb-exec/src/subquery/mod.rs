@@ -258,8 +258,12 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     if subs.is_empty() {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
-    let values: Vec<Value> = subs.iter().map(|_| Value::Null).collect();
-    let probe = select::plan(&substitute(&select, &subs, &values, &[]).ok()?, columns)?;
+    let mut values: Vec<Value> = subs.iter().map(|_| Value::Null).collect();
+    let mut empty_sets: Vec<Vec<Value>> = Vec::new();
+    let probe = select::plan(
+        &substitute(&select, &subs, &mut values, &mut empty_sets).ok()?,
+        columns,
+    )?;
     Some(Statement::WithSubqueries {
         select: Box::new(select),
         columns: columns.to_vec(),
@@ -294,22 +298,21 @@ fn sub_of(e: &TypedExpr) -> Option<Sub> {
 fn substitute(
     select: &BoundSelect,
     subs: &[Sub],
-    values: &[Value],
-    sets: &[Vec<Value>],
+    values: &mut [Value],
+    sets: &mut [Vec<Value>],
 ) -> Result<BoundSelect> {
     let mut out = select.clone();
     let mut k = 0;
     for_each_uncorrelated(&mut out, &mut |e| {
         let sub = &subs[k];
+        let val = std::mem::replace(&mut values[k], Value::Null);
         let replacement = match sub.kind {
-            Kind::Scalar(ty) => TypedExpr::Literal(values[k].clone(), ty),
-            Kind::Exists(_) => {
-                TypedExpr::Literal(values[k].clone(), ExprType::Known(DataType::Bool))
-            }
+            Kind::Scalar(ty) => TypedExpr::Literal(val, ty),
+            Kind::Exists(_) => TypedExpr::Literal(val, ExprType::Known(DataType::Bool)),
             Kind::Array => {
                 let elem = rizzdb_core::ArrayElemType::from_data_type(sub.column)
                     .unwrap_or(rizzdb_core::ArrayElemType::Text);
-                TypedExpr::Literal(values[k].clone(), ExprType::Known(DataType::Array(elem)))
+                TypedExpr::Literal(val, ExprType::Known(DataType::Array(elem)))
             }
             Kind::In(negated) => {
                 let TypedExpr::InSubquery { expr, .. } = e else {
@@ -319,7 +322,7 @@ fn substitute(
                     expr.as_mut(),
                     TypedExpr::Literal(Value::Null, ExprType::Null),
                 );
-                let set = sets.get(k).cloned().unwrap_or_default();
+                let set = sets.get_mut(k).map(std::mem::take).unwrap_or_default();
                 TypedExpr::in_values(lhs, set, sub.column, negated)
             }
         };
@@ -331,7 +334,12 @@ fn substitute(
 }
 
 impl Sub {
-    pub(crate) fn value(&self, env: Env<'_>, storage: &dyn Storage) -> Result<(Value, Vec<Value>)> {
+    pub(crate) fn value<'a>(
+        &self,
+        env: Env<'a>,
+        storage: &dyn Storage,
+    ) -> Result<(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>)> {
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         match self.kind {
             Kind::Exists(negated) => {
                 let mut found = false;
@@ -345,6 +353,7 @@ impl Sub {
                 Ok((
                     Value::Bool(if negated { !found } else { found }),
                     Vec::new(),
+                    held,
                 ))
             }
             Kind::Scalar(_) => {
@@ -363,10 +372,14 @@ impl Sub {
                     out = Some(b.columns()[0].get(0));
                     Ok(true)
                 })?;
-                Ok((out.unwrap_or(Value::Null), Vec::new()))
+                let v = out.unwrap_or(Value::Null);
+                let bytes = rizzdb_core::query_memory::value_bytes(&v);
+                if bytes > 0 {
+                    held.grow(bytes)?;
+                }
+                Ok((v, Vec::new(), held))
             }
             Kind::In(_) => {
-                let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
                 let mut vals = Vec::new();
                 self.plan.for_each(env, storage, &mut |b| {
                     env.rc.check_cancel()?;
@@ -378,10 +391,9 @@ impl Sub {
                     }
                     Ok(true)
                 })?;
-                Ok((Value::Null, vals))
+                Ok((Value::Null, vals, held))
             }
             Kind::Array => {
-                let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
                 let mut vals = Vec::new();
                 self.plan.for_each(env, storage, &mut |b| {
                     env.rc.check_cancel()?;
@@ -396,7 +408,15 @@ impl Sub {
                 let elem = rizzdb_core::ArrayElemType::from_data_type(self.column)
                     .unwrap_or(rizzdb_core::ArrayElemType::Text);
                 let arr = rizzdb_core::ArrayVal::from_1d(elem, &vals)?;
-                Ok((Value::Array(arr), Vec::new()))
+                let val = Value::Array(arr);
+                let arr_bytes = rizzdb_core::query_memory::value_bytes(&val);
+                let held_now = held.bytes();
+                if arr_bytes > held_now {
+                    held.grow(arr_bytes - held_now)?;
+                } else {
+                    held.shrink(held_now - arr_bytes);
+                }
+                Ok((val, Vec::new(), held))
             }
         }
     }
@@ -517,15 +537,17 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let mut values = Vec::with_capacity(subs.len());
-                let mut sets = Vec::with_capacity(subs.len());
+                let mut values = Vec::new();
+                let mut sets = Vec::new();
+                let mut _sub_held = Vec::new();
                 for sub in subs {
                     env.rc.check_cancel()?;
-                    let (v, set) = sub.value(env, storage)?;
+                    let (v, set, res) = sub.value(env, storage)?;
                     values.push(v);
                     sets.push(set);
+                    _sub_held.push(res);
                 }
-                let bound = substitute(select, subs, &values, &sets)?;
+                let bound = substitute(select, subs, &mut values, &mut sets)?;
                 let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
                     message: "a statement with its subqueries' values did not plan".into(),
                 })?;
@@ -645,15 +667,17 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let mut values = Vec::with_capacity(subs.len());
-                let mut sets = Vec::with_capacity(subs.len());
+                let mut values = Vec::new();
+                let mut sets = Vec::new();
+                let mut _sub_held = Vec::new();
                 for sub in subs {
                     env.rc.check_cancel()?;
-                    let (v, set) = sub.value(env, storage)?;
+                    let (v, set, res) = sub.value(env, storage)?;
                     values.push(v);
                     sets.push(set);
+                    _sub_held.push(res);
                 }
-                let bound = substitute(select, subs, &values, &sets)?;
+                let bound = substitute(select, subs, &mut values, &mut sets)?;
                 let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
                     message: "a statement with its subqueries' values did not plan".into(),
                 })?;
