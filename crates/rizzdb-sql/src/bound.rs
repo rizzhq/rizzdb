@@ -2018,4 +2018,79 @@ mod tests {
         assert!(crate::scanner::split_sql_statements(&over_sql, 8).is_err());
         assert!(parse(&over_sql).is_err());
     }
+
+    #[test]
+    fn verify_invariants_nested_correlated_ctes_derived_and_virtual_scopes() {
+        let cat = OneTable::new();
+
+        // Grandparent `g` (1 column) -> parent `o` (`t`, 3 columns: id, price, tag) -> child `s`
+        // with a derived table referencing `o.tag` (depth=2, slot=2) and a CTE referencing `o.tag`.
+        for sql in [
+            "SELECT g.id, (SELECT (SELECT sub.v FROM (SELECT o.tag AS v) sub) FROM t o WHERE o.id = g.id) FROM (SELECT id FROM t) g",
+            "SELECT g.id, (SELECT (WITH cte AS (SELECT o.tag AS v) SELECT v FROM cte) FROM t o WHERE o.id = g.id) FROM (SELECT id FROM t) g",
+        ] {
+            let parsed = parse(sql).unwrap();
+            let BoundStatement::Query(bq) = bind(&parsed, &cat, &[]).unwrap() else {
+                panic!("expected Query for {sql}");
+            };
+            bq.select
+                .verify_invariants()
+                .unwrap_or_else(|e| panic!("verify_invariants failed on valid SQL {sql}: {e:?}"));
+        }
+
+        // Virtual outer scope must push `None` rather than shifting ancestor depth indices when
+        // an inner subquery references `o.tag` (depth=2, slot=2) across a `BoundFrom::Virtual`.
+        let virtual_sql = "SELECT o.tag, (SELECT (SELECT o.tag) FROM t v LIMIT 1) FROM t o";
+        let parsed_v = parse(virtual_sql).unwrap();
+        let BoundStatement::Query(mut bq_v) = bind(&parsed_v, &cat, &[]).unwrap() else {
+            panic!("expected Query");
+        };
+        if let TypedExpr::ScalarSubquery { subquery, .. } = &mut bq_v.select.projections[1].expr {
+            subquery.from = Some(crate::BoundFrom::Virtual {
+                name: "virt".to_owned(),
+                qualifier: "v".to_owned(),
+                columns: Vec::new(),
+            });
+        }
+        bq_v.select
+            .verify_invariants()
+            .expect("virtual outer scope must preserve ancestor depth alignment");
+        // Verify an out-of-bounds grandparent slot (depth=2, slot=99) across the virtual scope
+        // is still caught (proving depth alignment did not shift or drop the grandparent).
+        if let TypedExpr::ScalarSubquery { subquery, .. } = &mut bq_v.select.projections[1].expr
+            && let TypedExpr::ScalarSubquery {
+                subquery: inner, ..
+            } = &mut subquery.projections[0].expr
+        {
+            inner.projections[0].expr = TypedExpr::Column(crate::ColumnBinding {
+                scope: crate::ScopeId(0),
+                slot: crate::SlotId(99),
+                depth: 2,
+                data_type: DataType::Text,
+            });
+        }
+        assert!(
+            bq_v.select.verify_invariants().is_err(),
+            "out-of-bounds depth-2 ref across virtual outer scope must fail"
+        );
+
+        // An illegal depth-1 column ref inside a derived subquery (targeting its own parent's
+        // empty FROM scope) must be rejected by verify_invariants.
+        let parsed_bad = parse("SELECT sub.v FROM (SELECT 1 AS v) sub").unwrap();
+        let BoundStatement::Query(mut bq_bad) = bind(&parsed_bad, &cat, &[]).unwrap() else {
+            panic!("expected Query");
+        };
+        if let Some(crate::BoundFrom::Subquery { query, .. }) = &mut bq_bad.select.from {
+            query.projections[0].expr = TypedExpr::Column(crate::ColumnBinding {
+                scope: crate::ScopeId(0),
+                slot: crate::SlotId(0),
+                depth: 1,
+                data_type: DataType::Int64,
+            });
+        }
+        assert!(
+            bq_bad.select.verify_invariants().is_err(),
+            "depth-1 ref from derived FROM subquery into parent's own empty scope must fail"
+        );
+    }
 }

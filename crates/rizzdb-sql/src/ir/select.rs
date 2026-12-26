@@ -409,14 +409,16 @@ impl BoundSelect {
 
     fn verify_invariants_with_outer(
         &self,
-        outer_widths: &[usize],
+        outer_widths: &[Option<usize>],
         sequential_projections: bool,
     ) -> Result<()> {
+        let mut child_from_outer = outer_widths.to_vec();
+        child_from_outer.push(Some(0));
         for cte in &self.ctes {
             cte.query
-                .verify_invariants_with_outer(outer_widths, false)?;
+                .verify_invariants_with_outer(&child_from_outer, false)?;
             if let Some(rec) = &cte.recursive_term {
-                rec.verify_invariants_with_outer(outer_widths, false)?;
+                rec.verify_invariants_with_outer(&child_from_outer, false)?;
             }
         }
         for u in &self.unions {
@@ -426,7 +428,7 @@ impl BoundSelect {
         let mut has_virtual = false;
         let mut expected_types: Vec<DataType> = Vec::new();
         if let Some(from) = &self.from {
-            verify_from_invariants(from, outer_widths)?;
+            verify_from_invariants(from, outer_widths, &child_from_outer)?;
             match from.output_columns() {
                 Some(cols) => expected_types.extend(cols.into_iter().map(|(_, dt)| dt)),
                 None => has_virtual = true,
@@ -434,7 +436,7 @@ impl BoundSelect {
         }
         let mut running_width = expected_types.len();
         for j in &self.joins {
-            verify_from_invariants(&j.right, outer_widths)?;
+            verify_from_invariants(&j.right, outer_widths, &child_from_outer)?;
             let right_cols = j.right.output_columns();
             let right_width = match &right_cols {
                 Some(cols) => cols.len(),
@@ -545,7 +547,11 @@ impl BoundSelect {
     }
 }
 
-fn verify_from_invariants(from: &BoundFrom, outer_widths: &[usize]) -> Result<()> {
+fn verify_from_invariants(
+    from: &BoundFrom,
+    outer_widths: &[Option<usize>],
+    subquery_outer_widths: &[Option<usize>],
+) -> Result<()> {
     match from {
         BoundFrom::Subquery {
             query,
@@ -561,7 +567,13 @@ fn verify_from_invariants(from: &BoundFrom, outer_widths: &[usize]) -> Result<()
                     ),
                 });
             }
-            query.verify_invariants_with_outer(outer_widths, qualifier == "\u{0}apply")
+            let is_apply = qualifier == "\u{0}apply";
+            let child_outer = if is_apply {
+                outer_widths
+            } else {
+                subquery_outer_widths
+            };
+            query.verify_invariants_with_outer(child_outer, is_apply)
         }
         BoundFrom::TableFunc { args, .. } => {
             for a in args {
@@ -576,7 +588,7 @@ fn verify_from_invariants(from: &BoundFrom, outer_widths: &[usize]) -> Result<()
 fn verify_expr_invariants(
     expr: &TypedExpr,
     local_width: Option<usize>,
-    outer_widths: &[usize],
+    outer_widths: &[Option<usize>],
 ) -> Result<()> {
     match expr {
         TypedExpr::Column(b) => {
@@ -594,12 +606,13 @@ fn verify_expr_invariants(
             } else {
                 let d = b.depth as usize;
                 if let Some(idx) = outer_widths.len().checked_sub(d)
-                    && b.slot.0 >= outer_widths[idx]
+                    && let Some(w) = outer_widths[idx]
+                    && b.slot.0 >= w
                 {
                     return Err(Error::InvalidQuery {
                         message: format!(
-                            "BoundSelect invariant violation: depth-{} slot {} out of bounds (outer width={})",
-                            b.depth, b.slot.0, outer_widths[idx]
+                            "BoundSelect invariant violation: depth-{} slot {} out of bounds (outer width={w})",
+                            b.depth, b.slot.0
                         ),
                     });
                 }
@@ -610,17 +623,13 @@ fn verify_expr_invariants(
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => {
             let mut next_outer = outer_widths.to_vec();
-            if let Some(w) = local_width {
-                next_outer.push(w);
-            }
+            next_outer.push(local_width);
             subquery.verify_invariants_with_outer(&next_outer, false)
         }
         TypedExpr::InSubquery { expr, subquery, .. } => {
             verify_expr_invariants(expr, local_width, outer_widths)?;
             let mut next_outer = outer_widths.to_vec();
-            if let Some(w) = local_width {
-                next_outer.push(w);
-            }
+            next_outer.push(local_width);
             subquery.verify_invariants_with_outer(&next_outer, false)
         }
         _ => {

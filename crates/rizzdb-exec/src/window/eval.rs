@@ -544,7 +544,7 @@ fn eval_agg_running(
                     state.push(val.clone(), &mut agg_charge)?;
                 }
             }
-            push_metered_value(&mut out, state.clone().finish()?, held)?;
+            push_metered_value(&mut out, state.peek()?, held)?;
         }
     } else {
         for &(gs, ge) in peer_groups {
@@ -556,7 +556,7 @@ fn eval_agg_running(
                     state.push(v.clone(), &mut agg_charge)?;
                 }
             }
-            let snap = state.clone().finish()?;
+            let snap = state.peek()?;
             for _ in gs..ge {
                 push_metered_value(&mut out, snap.clone(), held)?;
             }

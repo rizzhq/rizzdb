@@ -919,6 +919,7 @@ fn try_rewrite_uncorrelated_in_to_semi(
     let rhs_slot = crate::decorrelate::slot_types(select)?.len();
     let mut parts = Vec::new();
     crate::decorrelate::conjuncts(filter.clone(), &mut parts);
+    let single_conjunct = parts.len() == 1;
     let mut out = select.clone();
     let mut kept = Vec::new();
     let mut rewrote = false;
@@ -933,6 +934,7 @@ fn try_rewrite_uncorrelated_in_to_semi(
             && subquery.locking.is_empty()
             && subquery.output_schema.len() == 1
             && !expr.is_volatile()
+            && (single_conjunct || self::split::expr_is_pure_infallible(expr))
             && !crate::decorrelate::has_subquery(expr)
             && !crate::decorrelate::escapes(expr, 0)
         {

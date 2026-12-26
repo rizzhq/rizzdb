@@ -348,18 +348,7 @@ fn eval_spilled_value_nav(
             let Some(rec) = reader.next_row()? else {
                 return Ok(());
             };
-            if call.args[0].is_volatile() {
-                for j in 0..emit_n {
-                    if j.is_multiple_of(256) {
-                        env.rc.check_cancel()?;
-                    }
-                    let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-                    out.append_row(&[v])?;
-                }
-                return Ok(());
-            }
-            let first = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-            return emit_repeated_value(&first, emit_n, env, out);
+            return emit_spilled_target(&call.args[0], &rec[..base_width], emit_n, env, out);
         }
     }
     if call.func == WindowFunc::LastValue
@@ -390,18 +379,7 @@ fn eval_spilled_value_nav(
                 i += 1;
             }
             if let Some(rec) = last_rec {
-                if call.args[0].is_volatile() {
-                    for j in 0..emit_n {
-                        if j.is_multiple_of(256) {
-                            env.rc.check_cancel()?;
-                        }
-                        let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-                        out.append_row(&[v])?;
-                    }
-                } else {
-                    let last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-                    emit_repeated_value(&last, emit_n, env, out)?;
-                }
+                emit_spilled_target(&call.args[0], &rec[..base_width], emit_n, env, out)?;
             }
             return emit_repeated_value(&Value::Null, empty_suffix, env, out);
         }
@@ -414,7 +392,7 @@ fn eval_spilled_value_nav(
             return eval_spilled_expr_stream(&call.args[0], part_file, base_width, env, out);
         }
         let mut prev_ok: Option<Vec<Value>> = None;
-        let mut peer_first = Value::Null;
+        let mut peer_first_base: Option<Vec<Value>> = None;
         let mut peer_count = 0usize;
         let mut i = 0usize;
         while let Some(rec) = reader.next_row()? {
@@ -424,18 +402,22 @@ fn eval_spilled_value_nav(
             let okey = &rec[base_width..];
             let new_peer = has_order && prev_ok.as_deref().is_some_and(|p| !keys_equal(p, okey));
             if new_peer && peer_count > 0 {
-                emit_repeated_value(&peer_first, peer_count, env, out)?;
+                if let Some(ref base) = peer_first_base {
+                    emit_spilled_target(&call.args[0], base, peer_count, env, out)?;
+                }
                 peer_count = 0;
             }
             if prev_ok.is_none() || new_peer {
                 prev_ok = Some(okey.to_vec());
-                peer_first = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                peer_first_base = Some(rec[..base_width].to_vec());
             }
             peer_count += 1;
             i += 1;
         }
-        if peer_count > 0 {
-            emit_repeated_value(&peer_first, peer_count, env, out)?;
+        if peer_count > 0
+            && let Some(ref base) = peer_first_base
+        {
+            emit_spilled_target(&call.args[0], base, peer_count, env, out)?;
         }
         return Ok(());
     }
@@ -504,6 +486,34 @@ fn emit_repeated_value(
         out.append_row(std::slice::from_ref(val))?;
     }
     Ok(())
+}
+
+/// Evaluates `arg` on `target_base` and emits `count` rows to `out`, matching in-memory window
+/// navigation semantics: volatile expressions run once per emitted row, while pure expressions
+/// run once and repeat the cached value.
+fn emit_spilled_target(
+    arg: &TypedExpr,
+    target_base: &[Value],
+    count: usize,
+    env: &Env<'_>,
+    out: &mut SpillFile,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    if arg.is_volatile() {
+        for j in 0..count {
+            if j.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
+            let v = expr::eval_row(arg, target_base, &[], env)?;
+            out.append_row(&[v])?;
+        }
+        Ok(())
+    } else {
+        let v = expr::eval_row(arg, target_base, &[], env)?;
+        emit_repeated_value(&v, count, env, out)
+    }
 }
 
 /// Streams a spilled partition grouped by equal `ORDER BY` peer keys, invoking
@@ -586,7 +596,7 @@ fn eval_spilled_last_value_current(
         return Ok(());
     }
     let mut prev_ok: Option<Vec<Value>> = None;
-    let mut peer_last = Value::Null;
+    let mut peer_last_base: Option<Vec<Value>> = None;
     let mut peer_count = 0usize;
     let mut i = 0usize;
     while let Some(rec) = reader.next_row()? {
@@ -597,19 +607,25 @@ fn eval_spilled_last_value_current(
         let okey = &rec[base_width..];
         let new_peer = has_order && prev_ok.as_deref().is_some_and(|p| !keys_equal(p, okey));
         if new_peer && peer_count > 0 {
-            emit_repeated_value(&peer_last, peer_count, env, out)?;
+            if let Some(ref last_base) = peer_last_base {
+                emit_spilled_target(&call.args[0], last_base, peer_count, env, out)?;
+            }
             peer_count = 0;
         }
         if prev_ok.is_none() || new_peer {
             prev_ok = Some(okey.to_vec());
         }
         validate_start(base, okey)?;
-        peer_last = expr::eval_row(&call.args[0], base, &[], env)?;
+        // Evaluate `call.args[0]` only on the peer group's final row to match in-memory
+        // `eval_value_nav` lazy evaluation and volatile per-row semantics.
+        peer_last_base = Some(base.to_vec());
         peer_count += 1;
         i += 1;
     }
-    if peer_count > 0 {
-        emit_repeated_value(&peer_last, peer_count, env, out)?;
+    if peer_count > 0
+        && let Some(ref last_base) = peer_last_base
+    {
+        emit_spilled_target(&call.args[0], last_base, peer_count, env, out)?;
     }
     Ok(())
 }
@@ -637,8 +653,9 @@ fn eval_spilled_nth_value(
         });
     }
     let target_idx = usize::try_from(nth - 1).unwrap_or(usize::MAX);
-    let mut nth_val = Value::Null;
+    let volatile = call.args[0].is_volatile();
     if matches!(frame.end, WindowFrameBound::UnboundedFollowing) {
+        let mut target_base: Option<Vec<Value>> = None;
         if target_idx < m {
             let mut i = 0usize;
             while let Some(rec) = reader.next_row()? {
@@ -646,52 +663,81 @@ fn eval_spilled_nth_value(
                     env.rc.check_cancel()?;
                 }
                 if i == target_idx {
-                    nth_val = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                    target_base = Some(rec[..base_width].to_vec());
                     break;
                 }
                 i += 1;
             }
         }
-        return emit_repeated_value(&nth_val, m, env, out);
+        return match target_base {
+            Some(ref base) => emit_spilled_target(&call.args[0], base, m, env, out),
+            None => emit_repeated_value(&Value::Null, m, env, out),
+        };
     }
     if frame.units == WindowFrameUnits::Rows {
+        let mut target_base: Option<Vec<Value>> = None;
+        let mut nth_val = Value::Null;
         let mut i = 0usize;
         while let Some(rec) = reader.next_row()? {
             if i.is_multiple_of(256) {
                 env.rc.check_cancel()?;
             }
             if i == target_idx {
-                nth_val = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                if volatile {
+                    target_base = Some(rec[..base_width].to_vec());
+                } else {
+                    nth_val = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                }
             }
-            let emit = if i >= target_idx {
-                &nth_val
+            if i >= target_idx {
+                if volatile {
+                    if let Some(ref base) = target_base {
+                        let v = expr::eval_row(&call.args[0], base, &[], env)?;
+                        out.append_row(&[v])?;
+                    } else {
+                        out.append_row(&[Value::Null])?;
+                    }
+                } else {
+                    out.append_row(std::slice::from_ref(&nth_val))?;
+                }
             } else {
-                &Value::Null
-            };
-            out.append_row(std::slice::from_ref(emit))?;
+                out.append_row(&[Value::Null])?;
+            }
             i += 1;
         }
         return Ok(());
     }
+    let mut state: (Option<Vec<Value>>, Value) = (None, Value::Null);
     for_each_peer_group(
         reader,
         base_width,
         has_order,
         env,
-        &mut nth_val,
-        |val, i, base| {
+        &mut state,
+        |st, i, base| {
             if i == target_idx {
-                *val = expr::eval_row(&call.args[0], base, &[], env)?;
+                if volatile {
+                    st.0 = Some(base.to_vec());
+                } else {
+                    st.1 = expr::eval_row(&call.args[0], base, &[], env)?;
+                }
             }
             Ok(())
         },
-        |val, end_excl, count| {
-            let emit = if target_idx < end_excl {
-                val
+        |st, end_excl, count| {
+            if target_idx < end_excl {
+                if volatile {
+                    if let Some(ref base) = st.0 {
+                        emit_spilled_target(&call.args[0], base, count, env, out)
+                    } else {
+                        emit_repeated_value(&Value::Null, count, env, out)
+                    }
+                } else {
+                    emit_repeated_value(&st.1, count, env, out)
+                }
             } else {
-                &Value::Null
-            };
-            emit_repeated_value(emit, count, env, out)
+                emit_repeated_value(&Value::Null, count, env, out)
+            }
         },
     )
 }
@@ -848,7 +894,7 @@ fn eval_spilled_agg_running(
                     state.push(v, &mut agg_mem)?;
                 }
             }
-            let snap = state.clone().finish()?;
+            let snap = state.peek()?;
             out.append_row(&[snap])?;
             i += 1;
         }
@@ -871,7 +917,7 @@ fn eval_spilled_agg_running(
             Ok(())
         },
         |st, _end, count| {
-            let snap = st.clone().finish()?;
+            let snap = st.peek()?;
             emit_repeated_value(&snap, count, env, out)
         },
     )

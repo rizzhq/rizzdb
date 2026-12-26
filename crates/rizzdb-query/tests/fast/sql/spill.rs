@@ -2634,3 +2634,223 @@ fn exec_core_r9_adaptive_chunker_and_fanout_join_oracle() {
         assert_no_query_spill_files(&vfs, "exec_core_r9_oracle");
     }
 }
+
+#[test]
+fn subquery_and_window_r10_invariants_and_spill_parity() {
+    for (label, suffix) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+        let vfs = Arc::new(SimVfs::new(9401 + u64::from(!suffix.is_empty())));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        let big_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+
+        // 1. 2-level nested correlated SQL with derived table and CTE referencing parent's slot 2
+        //    (verifies BoundSelect::verify_invariants depth-stack alignment end-to-end).
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE g (id INT PRIMARY KEY){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE o (id INT PRIMARY KEY, b INT NOT NULL, c INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO g VALUES (1), (2)").unwrap();
+        execute_sql(&engine, "INSERT INTO o VALUES (1, 10, 100), (2, 20, 200)").unwrap();
+        for sql in [
+            "SELECT g.id, (SELECT (SELECT sub.v FROM (SELECT o.c AS v) sub) FROM o WHERE o.id = g.id) FROM g ORDER BY g.id",
+            "SELECT g.id, (SELECT (WITH cte AS (SELECT o.c AS v) SELECT v FROM cte) FROM o WHERE o.id = g.id) FROM g ORDER BY g.id",
+        ] {
+            let (rows, _, _) = stream_under_pool(&engine, &big_pool, sql);
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int32(1), Value::Int32(100)],
+                    vec![Value::Int32(2), Value::Int32(200)],
+                ],
+                "[{label}] nested correlated query mismatch: {sql}"
+            );
+        }
+
+        // 2. Uncorrelated IN-to-Semi spill fallback must not break WHERE short-circuit error
+        //    semantics (`WHERE x > 0 AND (10 / x) IN (SELECT y FROM big_rhs)`).
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE sc_outer (id INT PRIMARY KEY, x INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE big_rhs (id INT PRIMARY KEY, y INT NOT NULL, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO sc_outer VALUES (1, 0), (2, 2), (3, 5)",
+        )
+        .unwrap();
+        let rpad = "r".repeat(256);
+        let rhs_rows: Vec<String> = (1..=300_i64)
+            .map(|i| format!("({i}, {i}, '{rpad}-{i}')"))
+            .collect();
+        insert_chunked(&engine, "big_rhs", &rhs_rows);
+
+        let sc_sql = "SELECT id FROM sc_outer WHERE x > 0 AND (10 / x) IN (SELECT y FROM big_rhs) ORDER BY id";
+        let (want_sc, _, _) = stream_under_pool(&engine, &big_pool, sc_sql);
+        assert_eq!(
+            want_sc,
+            vec![vec![Value::Int32(2)], vec![Value::Int32(3)]],
+            "[{label}] in-memory short-circuit IN failed"
+        );
+        let tiny_in = Arc::new(QueryMemoryPool::new(24 * 1024));
+        let st_in = Arc::new(Statement::new().metered(Some(&tiny_in)));
+        let prep_in = prepare_sql(sc_sql).unwrap();
+        let ro = engine.begin_read_only();
+        let mut got_sc = Vec::new();
+        let sc_res = st_in.run(&ro, || {
+            prep_in.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    got_sc.extend(b.rows().map(|r| r.to_vec()));
+                }
+                Ok(())
+            })
+        });
+        drop(ro);
+        match sc_res {
+            Ok(_) => assert_eq!(
+                got_sc, want_sc,
+                "[{label}] spilled short-circuit IN mismatch"
+            ),
+            Err(Error::MemoryBudgetExceeded { .. }) => {}
+            Err(other) => panic!(
+                "[{label}] spilled IN-to-Semi must not evaluate guarded 10/x (got {other:?})"
+            ),
+        }
+        assert_eq!(tiny_in.used(), 0);
+
+        // 3. `expr_is_pure_infallible` must not hoist dead branches containing fallible
+        //    string/vararg calls with invalid arity or operand types.
+        for dead_sql in [
+            "SELECT id FROM sc_outer WHERE false AND EXISTS (SELECT 1 FROM sc_outer s WHERE LENGTH(s.x) > 0)",
+            "SELECT id FROM sc_outer WHERE false AND EXISTS (SELECT 1 FROM sc_outer s WHERE OCTET_LENGTH(s.x) > 0)",
+            "SELECT id FROM sc_outer WHERE false AND EXISTS (SELECT 1 FROM sc_outer s WHERE LENGTH('a', 'b') > 0)",
+            "SELECT id FROM sc_outer WHERE false AND EXISTS (SELECT 1 FROM sc_outer s WHERE COALESCE() > 0)",
+            "SELECT id FROM sc_outer WHERE false AND EXISTS (SELECT 1 FROM sc_outer s WHERE NULLIF(1) > 0)",
+        ] {
+            let (rows, _, _) = stream_under_pool(&engine, &big_pool, dead_sql);
+            assert!(
+                rows.is_empty(),
+                "[{label}] dead branch should return empty without error: {dead_sql}"
+            );
+        }
+
+        // 4. Running `COUNT(DISTINCT)` / `SUM(DISTINCT)` / `AVG(DISTINCT)` window spill parity
+        //    and bounded RAM (`AggState::peek` without cloning HashSet).
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE w_dist (id INT PRIMARY KEY, grp INT NOT NULL, k INT NOT NULL, pad TEXT NOT NULL){suffix}"
+            ),
+        )
+        .unwrap();
+        let wpad = "w".repeat(512);
+        let w_rows: Vec<String> = (1..=360_i64)
+            .map(|i| format!("({i}, {}, {}, '{wpad}-{i}')", i % 3, i % 47))
+            .collect();
+        insert_chunked(&engine, "w_dist", &w_rows);
+
+        let dist_sql = "SELECT id, \
+            COUNT(DISTINCT k) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+            SUM(DISTINCT k) OVER (PARTITION BY grp ORDER BY id), \
+            AVG(DISTINCT k) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+            FROM w_dist ORDER BY id";
+        let (want_dist, _, _) = stream_under_pool(&engine, &big_pool, dist_sql);
+        let tight_win = Arc::new(QueryMemoryPool::new(96 * 1024));
+        let (got_dist, _, _) = stream_under_pool(&engine, &tight_win, dist_sql);
+        assert_eq!(
+            got_dist, want_dist,
+            "[{label}] running DISTINCT window spill mismatch"
+        );
+        assert_eq!(tight_win.used(), 0);
+
+        // 5. Spilled `LAST_VALUE` lazy peer-group evaluation + volatile `FIRST_VALUE` /
+        //    `LAST_VALUE` / `NTH_VALUE` per-row parity.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE w_nav (id INT PRIMARY KEY, grp INT NOT NULL, denom INT NOT NULL, pad TEXT NOT NULL){suffix}"
+            ),
+        )
+        .unwrap();
+        let nav_pad = "n".repeat(1024);
+        // 160 rows (~160 KiB > 64 KiB pool) grouped into pairs with equal `grp`; the FIRST row of
+        // each peer group has `denom = 0` and the LAST row has `denom = 2`. `LAST_VALUE(10 / denom)
+        // OVER (ORDER BY grp)` must evaluate `10 / denom` ONLY on the last peer row (`10 / 2 = 5`),
+        // both in memory and when spilled!
+        let nav_rows: Vec<String> = (0..160_i64)
+            .map(|i| {
+                let grp = i / 2;
+                let denom = if i % 2 == 0 { 0 } else { 2 };
+                format!("({i}, {grp}, {denom}, '{nav_pad}-{i}')")
+            })
+            .collect();
+        insert_chunked(&engine, "w_nav", &nav_rows);
+
+        let lazy_last_sql = "SELECT id, LAST_VALUE(10 / denom) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+             FROM w_nav ORDER BY id";
+        let (want_lazy, _, _) = stream_under_pool(&engine, &big_pool, lazy_last_sql);
+        let tight_nav = Arc::new(QueryMemoryPool::new(64 * 1024));
+        let (got_lazy, _, _) = stream_under_pool(&engine, &tight_nav, lazy_last_sql);
+        assert_eq!(
+            got_lazy, want_lazy,
+            "[{label}] spilled LAST_VALUE peer-group lazy eval mismatch"
+        );
+        assert!(
+            got_lazy
+                .iter()
+                .all(|r| matches!(r[1], Value::Int32(5) | Value::Int64(5))),
+            "[{label}] expected all LAST_VALUE(10/denom) == 5, got {:?}",
+            got_lazy.first()
+        );
+        assert_eq!(tight_nav.used(), 0);
+
+        // Volatile `nextval` inside spilled FIRST_VALUE / LAST_VALUE / NTH_VALUE over RANGE peers
+        // must evaluate once per emitted row (160 distinct values), never repeating one cached value.
+        execute_sql(&engine, "CREATE SEQUENCE nav_seq_fv").unwrap();
+        execute_sql(&engine, "CREATE SEQUENCE nav_seq_lv").unwrap();
+        execute_sql(&engine, "CREATE SEQUENCE nav_seq_nv").unwrap();
+        for (seq_name, win_sql) in [
+            (
+                "nav_seq_fv",
+                "SELECT FIRST_VALUE(nextval('nav_seq_fv')) OVER (ORDER BY grp RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w_nav",
+            ),
+            (
+                "nav_seq_lv",
+                "SELECT LAST_VALUE(nextval('nav_seq_lv')) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w_nav",
+            ),
+            (
+                "nav_seq_nv",
+                "SELECT NTH_VALUE(nextval('nav_seq_nv'), 1) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w_nav",
+            ),
+        ] {
+            let (rows, _, _) = stream_under_pool(&engine, &tight_nav, win_sql);
+            assert_eq!(rows.len(), 160, "[{label}] {seq_name} row count");
+            let mut vals: Vec<i64> = rows
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(n) => n,
+                    ref other => panic!("[{label}] {seq_name} expected Int64, got {other:?}"),
+                })
+                .collect();
+            vals.sort_unstable();
+            vals.dedup();
+            assert_eq!(
+                vals.len(),
+                160,
+                "[{label}] {seq_name}: spilled volatile window nav must evaluate once per emitted row"
+            );
+            assert_eq!(tight_nav.used(), 0);
+        }
+
+        assert_no_query_spill_files(&vfs, "subquery_and_window_r10_oracle");
+    }
+}

@@ -799,20 +799,24 @@ pub(crate) fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
             pattern: b,
             ..
         } => expr_is_pure_infallible(a) && expr_is_pure_infallible(b),
-        TypedExpr::Func { name, args, .. }
-            if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "LENGTH"
-                    | "CHAR_LENGTH"
-                    | "CHARACTER_LENGTH"
-                    | "OCTET_LENGTH"
-                    | "BIT_LENGTH"
-                    | "COALESCE"
-                    | "NULLIF"
-            ) =>
-        {
-            args.iter().all(expr_is_pure_infallible)
-        }
+        TypedExpr::Func { name, args, .. } => match name.to_ascii_uppercase().as_str() {
+            "COALESCE" => !args.is_empty() && args.iter().all(expr_is_pure_infallible),
+            "NULLIF" => args.len() == 2 && args.iter().all(expr_is_pure_infallible),
+            "LENGTH" | "OCTET_LENGTH" => {
+                args.len() == 1
+                    && matches!(
+                        args[0].expr_type().as_data_type(),
+                        Some(DataType::Text | DataType::Bytes)
+                    )
+                    && expr_is_pure_infallible(&args[0])
+            }
+            "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
+                args.len() == 1
+                    && matches!(args[0].expr_type().as_data_type(), Some(DataType::Text))
+                    && expr_is_pure_infallible(&args[0])
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

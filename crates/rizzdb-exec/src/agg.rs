@@ -184,6 +184,16 @@ impl AggState {
     pub fn finish(self) -> Result<Value> {
         self.0.finish()
     }
+
+    /// Snapshots the aggregate's current value without consuming `self` or cloning `DISTINCT`
+    /// deduplication hash sets (used by running window frames).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::finish`].
+    pub fn peek(&self) -> Result<Value> {
+        self.0.peek()
+    }
 }
 
 #[derive(Clone)]
@@ -735,6 +745,61 @@ impl Kind {
                 }
                 Ok(buf.map_or(Value::Null, |s| Value::text(&s)))
             }
+        }
+    }
+
+    fn peek(&self) -> Result<Value> {
+        match self {
+            Self::Count(n) => Ok(Value::Int64(*n)),
+            Self::CountDistinct(set) => {
+                Ok(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
+            }
+            Self::Sum {
+                acc,
+                ints,
+                out_type,
+                ..
+            } => {
+                let Some(acc) = acc.clone() else {
+                    return Ok(Value::Null);
+                };
+                if let Some(target) = out_type {
+                    return target.finish_sum_value(acc);
+                }
+                if *ints {
+                    return acc.finish_int_sum();
+                }
+                Ok(acc)
+            }
+            Self::Avg { acc, input, .. } => acc.clone().finish(*input),
+            Self::Extreme { best, .. } => Ok(best.clone().unwrap_or(Value::Null)),
+            Self::BoolAnd(acc) | Self::BoolOr(acc) => Ok(acc.map_or(Value::Null, Value::Bool)),
+            Self::ArrayAgg {
+                order,
+                items,
+                elem_is_array,
+                elem_type,
+                ..
+            } => Self::ArrayAgg {
+                distinct: None,
+                order: order.clone(),
+                items: items.clone(),
+                elem_is_array: *elem_is_array,
+                elem_type: *elem_type,
+            }
+            .finish(),
+            Self::StringAgg {
+                buf,
+                order,
+                ordered,
+                ..
+            } => Self::StringAgg {
+                distinct: None,
+                buf: buf.clone(),
+                order: order.clone(),
+                ordered: ordered.clone(),
+            }
+            .finish(),
         }
     }
 }
