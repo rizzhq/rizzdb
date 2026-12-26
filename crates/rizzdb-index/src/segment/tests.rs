@@ -571,7 +571,14 @@ proptest! {
                 for vals in truth.values() {
                     *expected_counts.entry(vals[pos].clone()).or_default() += 1;
                 }
-                let actual_counts = snap.clean_value_counts(pos, None, &Candidates::new()).unwrap();
+                let actual_counts = snap
+                    .clean_value_counts(
+                        pos,
+                        None,
+                        &Candidates::new(),
+                        &rizzdb_core::ctx::Unmetered { micros: 0 },
+                    )
+                    .unwrap();
                 prop_assert_eq!(actual_counts, expected_counts);
 
                 // Also test filtered clean counts with DenseCandidates over even row IDs.
@@ -583,7 +590,14 @@ proptest! {
                         *expected_even.entry(vals[pos].clone()).or_default() += 1;
                     }
                 }
-                let actual_even = snap.clean_value_counts(pos, Some(&dense), &Candidates::new()).unwrap();
+                let actual_even = snap
+                    .clean_value_counts(
+                        pos,
+                        Some(&dense),
+                        &Candidates::new(),
+                        &rizzdb_core::ctx::Unmetered { micros: 0 },
+                    )
+                    .unwrap();
                 prop_assert_eq!(actual_even, expected_even);
             }
 
@@ -943,5 +957,93 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
     assert!(matches!(
         err_verify,
         rizzdb_core::Error::CheckpointCorrupted { .. }
+    ));
+}
+
+#[test]
+fn bitmap_snapshot_clean_value_counts_enforces_budget_and_cancel() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TestRes {
+        budget: usize,
+        used: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+    impl rizzdb_core::ctx::Resources for TestRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.cancelled.load(Ordering::Relaxed) {
+                Err(rizzdb_core::Error::QueryCancelled {
+                    reason: "test cancel".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(rizzdb_core::Error::MemoryBudgetExceeded {
+                    used: prev + bytes,
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    let mut delta = BitmapDelta::empty(1);
+    let changes: Vec<BitmapRowChange> = (0..100u64)
+        .map(|i| BitmapRowChange {
+            row_seq: i + 1,
+            old_codes: None,
+            new_codes: Some(vec![Value::text(&format!("distinct_value_{i:04}_padding"))]),
+        })
+        .collect();
+    delta.apply_batch(Timestamp::new(1), &changes);
+    let snap = BitmapSnapshot {
+        index: IndexId::new(1),
+        table: TableId::new(1),
+        positions: vec![PositionHeader {
+            column: ColumnId::new(1),
+            data_type: DataType::Text,
+            bands: None,
+        }],
+        base: None,
+        deltas: Vec::new(),
+        frozen: Vec::new(),
+        active: delta,
+        lower: Timestamp::ZERO,
+        upper: Timestamp::new(1),
+    };
+
+    let tight = TestRes {
+        budget: 512,
+        used: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+    };
+    assert!(matches!(
+        snap.clean_value_counts(0, None, &Candidates::new(), &tight),
+        Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+
+    let cancelled = TestRes {
+        budget: 1 << 20,
+        used: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(true),
+    };
+    assert!(matches!(
+        snap.clean_value_counts(0, None, &Candidates::new(), &cancelled),
+        Err(rizzdb_core::Error::QueryCancelled { .. })
     ));
 }

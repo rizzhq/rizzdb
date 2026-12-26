@@ -1205,7 +1205,12 @@ pub fn check_derived_files_with(
                         expected_by_val.entry(code).or_default().insert(id.sequence);
                     }
                     let got_counts = snap
-                        .clean_value_counts(p, None, &empty_dirty)
+                        .clean_value_counts(
+                            p,
+                            None,
+                            &empty_dirty,
+                            &rizzdb_core::ctx::Unmetered { micros: 0 },
+                        )
                         .map_err(|e| fail(format!("position {p} counts: {e}")))?;
                     let want_counts: BTreeMap<rizzdb_core::Value, usize> = expected_by_val
                         .iter()

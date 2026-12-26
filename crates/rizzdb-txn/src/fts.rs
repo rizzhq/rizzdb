@@ -582,12 +582,6 @@ impl SegmentFamily for FtsFamily {
             if remaining.is_empty() {
                 return Ok(None);
             }
-            let workers = executor.map_or(0, Executor::concurrent_workers);
-            let max_workers = if workers >= 1 {
-                (1 + workers).min(8)
-            } else {
-                1
-            };
             let mut spill = DisjointFtsSpill::new(
                 ctx.vfs,
                 ctx.manifest,
@@ -596,100 +590,58 @@ impl SegmentFamily for FtsFamily {
                 at_ts,
                 ctx.cache.memory(),
             );
-            let mut cursor_idx = 0usize;
-            let mut overflow_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-            let mut groups_per_worker: usize = 8;
-
-            while cursor_idx < remaining.len() || !overflow_groups.is_empty() {
-                ctx.check_closing()?;
-                ctx.maybe_spill_concurrent_deltas()?;
-
-                let (wave_budget, _wave_guard) =
-                    ctx.reserve_build_wave(&consumer, max_wave_cap, MIN_FTS_WAVE_BYTES);
-                let budget_workers =
-                    (wave_budget / (MIN_FTS_WAVE_BYTES as usize)).clamp(1, max_workers);
-                if wave_budget <= 256 * 1024 {
-                    groups_per_worker = groups_per_worker.min(2);
-                }
-
-                let mut wave_input: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-                if !overflow_groups.is_empty() {
-                    wave_input.append(&mut overflow_groups);
-                }
-                let max_wave = groups_per_worker.saturating_mul(budget_workers).max(1);
-                if wave_input.len() < max_wave && cursor_idx < remaining.len() {
-                    let take = (max_wave - wave_input.len()).min(remaining.len() - cursor_idx);
-                    wave_input.extend_from_slice(&remaining[cursor_idx..cursor_idx + take]);
-                    cursor_idx += take;
-                }
-                if wave_input.is_empty() {
-                    break;
-                }
-
-                let num_shards = budget_workers.min(wave_input.len()).max(1);
-                let per_shard_budget = (wave_budget / num_shards).max(MIN_FTS_WAVE_BYTES as usize);
-                let wave_len = wave_input.len();
-                let mut tasks = Vec::with_capacity(num_shards);
-                let mut slices: Vec<Vec<(Arc<rizzdb_lsm::RunHandle>, usize)>> =
-                    Vec::with_capacity(num_shards);
-                for s in 0..num_shards {
-                    let start = (s * wave_len) / num_shards;
-                    let end = ((s + 1) * wave_len) / num_shards;
-                    let slice = wave_input[start..end].to_vec();
-                    slices.push(slice.clone());
+            let mut single_final: Option<ScatteredFtsShard64> = None;
+            crate::seg_store::run_clean_run_waves(
+                ctx,
+                &consumer,
+                executor,
+                def.id,
+                &remaining,
+                max_wave_cap,
+                MIN_FTS_WAVE_BYTES,
+                |slice, per_shard_budget, closing| {
                     let slots = unique_slots.clone();
                     let p2c = pos_to_col.clone();
-                    tasks.push(move || {
-                        build_fts_wave_from_groups64(&slice, &slots, &p2c, per_shard_budget)
-                    });
-                }
-
-                let results =
-                    crate::executor::run_parallel(executor, crate::TaskName::Build(def.id), tasks)?;
-
-                let mut non_empty_shards: Vec<ScatteredFtsShard64> =
-                    Vec::with_capacity(results.len());
-                let mut total_consumed_groups = 0usize;
-                let mut total_bytes = 0usize;
-                for ((shard, consumed, est_bytes), slice) in results.into_iter().zip(slices) {
-                    total_consumed_groups += consumed;
-                    total_bytes = total_bytes.saturating_add(est_bytes);
-                    if consumed < slice.len() {
-                        overflow_groups.extend_from_slice(&slice[consumed..]);
+                    Box::new(move || {
+                        let (shard, consumed, est) = build_fts_wave_from_groups64(
+                            &slice,
+                            &slots,
+                            &p2c,
+                            usize::try_from(per_shard_budget).unwrap_or(usize::MAX),
+                            &*closing,
+                        )?;
+                        Ok((shard, consumed, est as u64))
+                    })
+                },
+                |shards, is_final_wave| {
+                    let mut non_empty: Vec<ScatteredFtsShard64> =
+                        shards.into_iter().filter(|s| !s.is_empty()).collect();
+                    if is_final_wave && spill.is_empty() && non_empty.len() == 1 {
+                        single_final = non_empty.pop();
+                        return Ok(());
                     }
-                    if !shard.is_empty() {
-                        non_empty_shards.push(shard);
+                    for shard in non_empty {
+                        ctx.check_closing()?;
+                        spill.push_scattered(shard)?;
                     }
-                }
-                if total_consumed_groups > 0 && total_bytes > 0 {
-                    let avg_per_group = (total_bytes / total_consumed_groups).max(4096);
-                    groups_per_worker = (per_shard_budget / avg_per_group).clamp(1, 64);
-                }
-
-                let is_final_wave = cursor_idx >= remaining.len() && overflow_groups.is_empty();
-                if is_final_wave && spill.is_empty() && non_empty_shards.len() == 1 {
-                    let shard = non_empty_shards.pop().expect("len 1");
-                    let fid = alloc_segment_file_id(ctx.manifest)?;
-                    let base_ref = match write_fts_scattered_to_segment(
-                        ctx.vfs, fid, def.id, def.table, columns, shard, true, at_ts, true,
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            remove_seg_file(ctx.vfs, fid);
-                            return Err(e);
-                        }
-                    };
-                    drop(_wave_guard);
-                    return crate::seg_store::finish_base_segment_reader::<Self>(
-                        ctx, def, columns, base_ref,
-                    );
-                }
-                for shard in non_empty_shards {
-                    spill.push_scattered(shard)?;
-                }
-                drop(_wave_guard);
+                    Ok(())
+                },
+            )?;
+            if let Some(shard) = single_final {
+                let fid = alloc_segment_file_id(ctx.manifest)?;
+                let base_ref = match write_fts_scattered_to_segment(
+                    ctx.vfs, fid, def.id, def.table, columns, shard, true, at_ts, true,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        remove_seg_file(ctx.vfs, fid);
+                        return Err(e);
+                    }
+                };
+                return crate::seg_store::finish_base_segment_reader::<Self>(
+                    ctx, def, columns, base_ref,
+                );
             }
-
             if spill.is_empty() {
                 return Ok(None);
             }
@@ -1159,11 +1111,15 @@ fn build_fts_wave_from_groups64(
     unique_slots: &[usize],
     pos_to_col: &[usize],
     max_build_bytes: usize,
+    closing: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(ScatteredFtsShard64, usize, usize)> {
     let mut builder = FtsBulkBuilder64::new();
     let mut doc_ids: Vec<u32> = Vec::new();
     let mut consumed = 0usize;
     for (idx, (run, g_idx)) in groups.iter().enumerate() {
+        if closing() {
+            return Err(Error::Closed);
+        }
         let dir = run.groups()?;
         let g = &dir[*g_idx];
         crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;

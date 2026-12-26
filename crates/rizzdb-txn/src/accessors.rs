@@ -220,7 +220,12 @@ impl EngineInner {
         let empty_dirty = rizzdb_index::pbitmap::Candidates::new();
         for (p_idx, exp_map) in expected.iter().enumerate() {
             let got_counts: std::collections::BTreeMap<rizzdb_core::Value, usize> = snap
-                .clean_value_counts(p_idx, None, &empty_dirty)
+                .clean_value_counts(
+                    p_idx,
+                    None,
+                    &empty_dirty,
+                    &rizzdb_core::ctx::Unmetered { micros: 0 },
+                )
                 .map_err(|e| format!("clean_value_counts: {e}"))?
                 .into_iter()
                 .collect();

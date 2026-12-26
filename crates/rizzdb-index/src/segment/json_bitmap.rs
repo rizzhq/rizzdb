@@ -35,8 +35,7 @@ use crate::segment::bitmap::{Polarity, TARGET_BLOCK_BYTES, value_heap_bytes};
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
 use crate::segment::container::{
     SegWriter, decode_err as seg_decode_err, decode_key_block_entries, encode_key_block_payload,
-    get_candidates, get_dirty_by_ts, get_key_block_dir, io_err, open_segment, put_candidates,
-    put_dirty_by_ts, read_crc_block,
+    get_key_block_dir, io_err, open_segment, put_candidates, put_dirty_by_ts, read_crc_block,
 };
 
 /// Maximum UTF-8 byte length of a single indexed JSON dot-path.
@@ -381,6 +380,9 @@ impl JsonBitmapDelta {
                     (Some(bm.clone()), ())
                 }
             });
+            if removed_key {
+                opposite.remove(key);
+            }
             let freed = if removed_key {
                 key.heap_bytes() + 64
             } else {
@@ -3037,15 +3039,50 @@ fn decode_json_meta(
     let column = ColumnId::new(r.u16().map_err(|e| seg_decode_err(file, e))?);
     let min_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
     let max_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    if min_ts > max_ts {
+        return Err(corrupted(file, "json bitmap segment min_ts > max_ts"));
+    }
     let lower_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
     let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     let path_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     let value_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
-    let live_ins = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
-    let live_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
-    let overflow_any_add = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
-    let overflow_any_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
-    let dirty_by_ts = get_dirty_by_ts(&mut r, file, memory, MemoryClass::Query, false)?;
+    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let live_ins = super::container::get_candidates_guarded(
+        &mut r,
+        file,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    let live_del = super::container::get_candidates_guarded(
+        &mut r,
+        file,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    let overflow_any_add = super::container::get_candidates_guarded(
+        &mut r,
+        file,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    let overflow_any_del = super::container::get_candidates_guarded(
+        &mut r,
+        file,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    let dirty_by_ts = super::container::get_dirty_by_ts_guarded(
+        &mut r,
+        file,
+        memory,
+        MemoryClass::Query,
+        false,
+        &mut meta_guard,
+    )?;
     let parse_block_dir = |r: &mut Reader<'_>| {
         get_key_block_dir(
             r,
@@ -3478,5 +3515,50 @@ mod tests {
             snap.clean_path_counts("tag", &dense, &cancelled),
             Err(Error::QueryCancelled { .. })
         ));
+    }
+
+    #[test]
+    fn json_delta_apply_key_signed_prunes_empty_tombstones() {
+        let mut delta = JsonBitmapDelta::empty();
+        // Insert row 1 with an initial value, then update it 150 times across distinct scalar keys.
+        let mut prev =
+            PreparedJsonKeySet::from_json(Some(&Json::parse(r#"{"k":"val_0"}"#).expect("json")));
+        delta.apply_row_change(
+            Timestamp::new(1),
+            &JsonRowChange {
+                row_id: 1,
+                old: None,
+                new: Some(prev.clone()),
+            },
+        );
+        for i in 1..=150u64 {
+            let next = PreparedJsonKeySet::from_json(Some(
+                &Json::parse(&format!(r#"{{"k":"val_{i:04}_padding_text"}}"#)).expect("json"),
+            ));
+            delta.apply_row_change(
+                Timestamp::new(1),
+                &JsonRowChange {
+                    row_id: 1,
+                    old: Some(prev),
+                    new: Some(next.clone()),
+                },
+            );
+            prev = next;
+        }
+        // Every cancelled key must be removed from `add` (zero empty PBitmap tombstones) and
+        // `approx_bytes` must stay proportional to the single live key, not 150 leaked keys.
+        assert_eq!(delta.add.len(), 1, "cancelled keys must be pruned from add");
+        assert!(
+            delta.del.is_empty(),
+            "self-cancelled deletes must be pruned from del"
+        );
+        for (_, bm) in delta.add.iter() {
+            assert!(!bm.is_empty());
+        }
+        assert!(
+            delta.approx_bytes() < 512,
+            "approx_bytes {} should reflect 1 live key, not leaked tombstones",
+            delta.approx_bytes()
+        );
     }
 }

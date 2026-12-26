@@ -32,7 +32,7 @@ pub(crate) struct BuildContext<'a> {
     pub(crate) cache: &'a Arc<dyn SegmentCache>,
     pub(crate) max_delta_bytes: u64,
     pub(crate) work_batch: usize,
-    check_closing: &'a dyn Fn() -> bool,
+    check_closing: Arc<dyn Fn() -> bool + Send + Sync>,
     spill_live: Option<&'a dyn Fn() -> Result<()>>,
 }
 
@@ -43,7 +43,7 @@ impl<'a> BuildContext<'a> {
         cache: &'a Arc<dyn SegmentCache>,
         max_delta_bytes: u64,
         work_batch: usize,
-        check_closing: &'a dyn Fn() -> bool,
+        check_closing: Arc<dyn Fn() -> bool + Send + Sync>,
         spill_live: Option<&'a dyn Fn() -> Result<()>>,
     ) -> Self {
         Self {
@@ -55,6 +55,12 @@ impl<'a> BuildContext<'a> {
             check_closing,
             spill_live,
         }
+    }
+
+    /// Clones the closing/dropped predicate for `'static` parallel build worker closures.
+    #[inline]
+    pub(crate) fn closing_checker(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        Arc::clone(&self.check_closing)
     }
 
     /// Checks whether the engine is closing or the index was dropped at a chunk boundary.
@@ -120,6 +126,108 @@ impl<'a> BuildContext<'a> {
         let g = mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, floor);
         (usize::try_from(floor).unwrap_or(usize::MAX), g)
     }
+}
+
+/// Runs budgeted, adaptive parallel waves over `(RunHandle, group_idx)` pairs for clean-run base
+/// segment builds (`ADR-0107`, `ADR-0113`).
+///
+/// Each worker processes its slice up to `per_shard_budget` bytes while polling the closing/dropped
+/// predicate, returning `(shard, consumed_groups, approx_bytes)`. Unconsumed tail groups are
+/// re-queued into the next wave automatically so no single wave exceeds `wave_budget`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_clean_run_waves<T, FBuild, FWave>(
+    ctx: &BuildContext<'_>,
+    consumer: &rizzdb_core::ConsumerGuard,
+    executor: Option<&dyn crate::Executor>,
+    index_id: rizzdb_core::IndexId,
+    all_groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
+    max_wave_cap: u64,
+    min_wave_bytes: u64,
+    mut build_shard: FBuild,
+    mut on_wave: FWave,
+) -> Result<()>
+where
+    T: Send + 'static,
+    FBuild: FnMut(
+        Vec<(Arc<rizzdb_lsm::RunHandle>, usize)>,
+        u64,
+        Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Box<dyn FnOnce() -> Result<(T, usize, u64)> + Send>,
+    FWave: FnMut(Vec<T>, bool) -> Result<()>,
+{
+    let workers = executor.map_or(0, crate::Executor::concurrent_workers);
+    let max_workers = if workers >= 1 {
+        (1 + workers).min(8)
+    } else {
+        1
+    };
+    let mut cursor_idx = 0usize;
+    let mut overflow_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
+    let mut groups_per_worker: usize = 8;
+
+    while cursor_idx < all_groups.len() || !overflow_groups.is_empty() {
+        ctx.check_closing()?;
+        ctx.maybe_spill_concurrent_deltas()?;
+        let (wave_budget, wave_guard) =
+            ctx.reserve_build_wave(consumer, max_wave_cap, min_wave_bytes);
+        let budget_workers = (wave_budget / (min_wave_bytes as usize).max(1)).clamp(1, max_workers);
+        if wave_budget <= 256 * 1024 {
+            groups_per_worker = groups_per_worker.min(2);
+        }
+
+        let mut wave_input: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
+        if !overflow_groups.is_empty() {
+            wave_input.append(&mut overflow_groups);
+        }
+        let max_wave = groups_per_worker.saturating_mul(budget_workers).max(1);
+        if wave_input.len() < max_wave && cursor_idx < all_groups.len() {
+            let take = (max_wave - wave_input.len()).min(all_groups.len() - cursor_idx);
+            wave_input.extend_from_slice(&all_groups[cursor_idx..cursor_idx + take]);
+            cursor_idx += take;
+        }
+        if wave_input.is_empty() {
+            break;
+        }
+
+        let num_shards = budget_workers.min(wave_input.len()).max(1);
+        let per_shard_budget = ((wave_budget / num_shards) as u64).max(min_wave_bytes);
+        let wave_len = wave_input.len();
+        let mut tasks = Vec::with_capacity(num_shards);
+        let mut slices: Vec<Vec<(Arc<rizzdb_lsm::RunHandle>, usize)>> =
+            Vec::with_capacity(num_shards);
+        for s in 0..num_shards {
+            let start = (s * wave_len) / num_shards;
+            let end = ((s + 1) * wave_len) / num_shards;
+            let slice = wave_input[start..end].to_vec();
+            slices.push(slice.clone());
+            tasks.push(build_shard(slice, per_shard_budget, ctx.closing_checker()));
+        }
+
+        let results =
+            crate::executor::run_parallel(executor, crate::TaskName::Build(index_id), tasks)?;
+        drop(wave_guard);
+
+        let mut shards = Vec::with_capacity(results.len());
+        let mut total_consumed = 0usize;
+        let mut total_bytes = 0u64;
+        for ((shard, consumed, est_bytes), slice) in results.into_iter().zip(slices) {
+            total_consumed += consumed;
+            total_bytes = total_bytes.saturating_add(est_bytes);
+            if consumed < slice.len() {
+                overflow_groups.extend_from_slice(&slice[consumed..]);
+            }
+            shards.push(shard);
+        }
+        if total_consumed > 0 && total_bytes > 0 {
+            let avg_per_group = (total_bytes / total_consumed as u64).max(4096);
+            groups_per_worker = usize::try_from(per_shard_budget / avg_per_group)
+                .unwrap_or(64)
+                .clamp(1, 64);
+        }
+        let is_final_wave = cursor_idx >= all_groups.len() && overflow_groups.is_empty();
+        on_wave(shards, is_final_wave)?;
+    }
+    Ok(())
 }
 
 /// RAII manager for temporary `.seg` spill files during base-segment construction with tiered
@@ -685,7 +793,11 @@ impl EngineInner {
         let lsm = tbl.storage();
         drop(cat);
 
-        let check_closing = || self.close.is_closed() || engine_lock(&live.state).dropped;
+        let closed_flag = self.close.closed_flag();
+        let live_for_close = Arc::clone(live);
+        let check_closing: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            closed_flag.load(Ordering::Acquire) || engine_lock(&live_for_close.state).dropped
+        });
         let spill_live =
             || store.spill_frozen_during_scan(live, self.vfs.as_ref(), &self.checkpoint.manifest);
         let cache = store.cache();
@@ -695,7 +807,7 @@ impl EngineInner {
             &cache,
             store.max_delta_bytes(),
             self.config.test_work_batch().max(1),
-            &check_closing,
+            check_closing,
             Some(&spill_live),
         );
 

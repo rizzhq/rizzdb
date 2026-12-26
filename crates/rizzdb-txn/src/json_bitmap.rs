@@ -486,72 +486,48 @@ fn build_json_from_shredded_runs(
     }
 
     const MIN_JSON_WAVE_BYTES: u64 = 64 * 1024;
-    let workers = executor.map_or(0, Executor::concurrent_workers);
-    let max_workers = if workers >= 1 {
-        (1 + workers).min(8)
-    } else {
-        1
-    };
     let mut mem_guard = rizzdb_core::MemoryGuard::empty(
         ctx.cache.memory(),
         rizzdb_core::MemoryClass::MaintenanceRecovery,
     );
-    let mut cursor_idx = 0usize;
-
-    while cursor_idx < all_groups.len() {
-        ctx.check_closing()?;
-        ctx.maybe_spill_concurrent_deltas()?;
-        let (wave_budget, _wave_guard) =
-            ctx.reserve_build_wave(consumer, spill_cap, MIN_JSON_WAVE_BYTES);
-        let budget_workers = (wave_budget / (MIN_JSON_WAVE_BYTES as usize)).clamp(1, max_workers);
-        let groups_per_wave = if wave_budget <= 256 * 1024 {
-            (budget_workers * 2).max(1)
-        } else {
-            (budget_workers * 8).max(8)
-        };
-        let end_idx = (cursor_idx + groups_per_wave).min(all_groups.len());
-        let wave = &all_groups[cursor_idx..end_idx];
-        cursor_idx = end_idx;
-
-        let cur_cap = consumer.fair_budget(MIN_JSON_WAVE_BYTES).min(spill_cap);
-        let num_shards = budget_workers.min(wave.len()).max(1);
-        if num_shards == 1 {
-            drop(_wave_guard);
-            build_json_groups_into_delta(wave, slot_u16, delta)?;
-            let est = delta.approx_bytes();
-            if est >= cur_cap || !mem_guard.try_resize(est) {
-                delta.min_ts = at_ts;
-                delta.max_ts = at_ts;
-                mem_guard.clear();
-                spill.spill_delta(delta)?;
-            }
-            continue;
-        }
-        let mut tasks = Vec::with_capacity(num_shards);
-        for s in 0..num_shards {
-            let start = (s * wave.len()) / num_shards;
-            let end = ((s + 1) * wave.len()) / num_shards;
-            let slice = wave[start..end].to_vec();
-            tasks.push(move || {
+    crate::seg_store::run_clean_run_waves(
+        ctx,
+        consumer,
+        executor,
+        index_id,
+        &all_groups,
+        spill_cap,
+        MIN_JSON_WAVE_BYTES,
+        |slice, per_shard_budget, closing| {
+            Box::new(move || {
                 let mut local = JsonBitmapDelta::empty();
-                build_json_groups_into_delta(&slice, slot_u16, &mut local)?;
-                Ok(local)
-            });
-        }
-        let shards =
-            crate::executor::run_parallel(executor, crate::TaskName::Build(index_id), tasks)?;
-        drop(_wave_guard);
-        for shard in shards {
-            delta.merge_from_bulk(shard);
-            let est = delta.approx_bytes();
-            if est >= cur_cap || !mem_guard.try_resize(est) {
-                delta.min_ts = at_ts;
-                delta.max_ts = at_ts;
-                mem_guard.clear();
-                spill.spill_delta(delta)?;
+                let consumed = build_json_groups_into_delta(
+                    &slice,
+                    slot_u16,
+                    &mut local,
+                    per_shard_budget,
+                    &*closing,
+                )?;
+                let est = local.approx_bytes();
+                Ok((local, consumed, est))
+            })
+        },
+        |shards, _is_final| {
+            let cur_cap = consumer.fair_budget(MIN_JSON_WAVE_BYTES).min(spill_cap);
+            for shard in shards {
+                ctx.check_closing()?;
+                delta.merge_from_bulk(shard);
+                let est = delta.approx_bytes();
+                if est >= cur_cap || !mem_guard.try_resize(est) {
+                    delta.min_ts = at_ts;
+                    delta.max_ts = at_ts;
+                    mem_guard.clear();
+                    spill.spill_delta(delta)?;
+                }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     mem_guard.clear();
     Ok(true)
 }
@@ -560,58 +536,80 @@ fn build_json_groups_into_delta(
     groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
     slot_u16: u16,
     delta: &mut JsonBitmapDelta,
-) -> Result<()> {
+    max_build_bytes: u64,
+    closing: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<usize> {
     let mut doc_ids_u32: Vec<u32> = Vec::new();
     let mut row_ids: Vec<u64> = Vec::new();
     let mut non_null_ids: Vec<u64> = Vec::new();
+    let mut consumed = 0usize;
 
-    for (run, g_idx) in groups {
+    for (idx, (run, g_idx)) in groups.iter().enumerate() {
+        if closing() {
+            return Err(Error::Closed);
+        }
         let dir = run.groups()?;
         let g = &dir[*g_idx];
         crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
-        if doc_ids_u32.is_empty() {
-            continue;
-        }
-        row_ids.clear();
-        row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
-        delta.add_live_rows_bulk(&row_ids);
-        let chunk = run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
-        let vc = chunk.slot();
-        if let Some((subcols, residual)) = vc.shredded_parts() {
-            let nn_ids: &[u64] = if vc.has_nulls() {
-                non_null_ids.clear();
-                for (i, &id) in row_ids.iter().enumerate() {
-                    if vc.is_valid(i) {
-                        non_null_ids.push(id);
+        if !doc_ids_u32.is_empty() {
+            row_ids.clear();
+            row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
+            delta.add_live_rows_bulk(&row_ids);
+            let chunk = run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
+            let vc = chunk.slot();
+            if let Some((subcols, residual)) = vc.shredded_parts() {
+                let nn_ids: &[u64] = if vc.has_nulls() {
+                    non_null_ids.clear();
+                    for (i, &id) in row_ids.iter().enumerate() {
+                        if vc.is_valid(i) {
+                            non_null_ids.push(id);
+                        }
+                    }
+                    &non_null_ids
+                } else {
+                    &row_ids
+                };
+                for sc in subcols {
+                    let col =
+                        sc.chunk
+                            .decode_all_column()
+                            .map_err(|reason| Error::StorageCorrupted {
+                                file: run.name().to_owned(),
+                                offset: 0,
+                                reason,
+                            })?;
+                    delta.insert_shredded_column(sc.path, &col, nn_ids);
+                }
+                if let Some(res_vc) = residual {
+                    let res_col =
+                        res_vc
+                            .decode_all_column()
+                            .map_err(|reason| Error::StorageCorrupted {
+                                file: run.name().to_owned(),
+                                offset: 0,
+                                reason,
+                            })?;
+                    if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
+                        for ((j_val, &valid), &id) in
+                            v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
+                        {
+                            if valid {
+                                delta.insert_residual_json_bulk(id, j_val);
+                            }
+                        }
                     }
                 }
-                &non_null_ids
             } else {
-                &row_ids
-            };
-            for sc in subcols {
-                let col =
-                    sc.chunk
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
-                delta.insert_shredded_column(sc.path, &col, nn_ids);
-            }
-            if let Some(res_vc) = residual {
-                let res_col =
-                    res_vc
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
-                if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
+                let col = vc
+                    .decode_all_column()
+                    .map_err(|reason| Error::StorageCorrupted {
+                        file: run.name().to_owned(),
+                        offset: 0,
+                        reason,
+                    })?;
+                if let rizzdb_core::ColumnVec::Json(v) = col.data() {
                     for ((j_val, &valid), &id) in
-                        v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
+                        v.iter().zip(col.validity().iter()).zip(row_ids.iter())
                     {
                         if valid {
                             delta.insert_residual_json_bulk(id, j_val);
@@ -619,26 +617,13 @@ fn build_json_groups_into_delta(
                     }
                 }
             }
-        } else {
-            let col = vc
-                .decode_all_column()
-                .map_err(|reason| Error::StorageCorrupted {
-                    file: run.name().to_owned(),
-                    offset: 0,
-                    reason,
-                })?;
-            if let rizzdb_core::ColumnVec::Json(v) = col.data() {
-                for ((j_val, &valid), &id) in
-                    v.iter().zip(col.validity().iter()).zip(row_ids.iter())
-                {
-                    if valid {
-                        delta.insert_residual_json_bulk(id, j_val);
-                    }
-                }
-            }
+        }
+        consumed = idx + 1;
+        if delta.approx_bytes() >= max_build_bytes {
+            break;
         }
     }
-    Ok(())
+    Ok(consumed)
 }
 
 #[allow(clippy::too_many_arguments)]

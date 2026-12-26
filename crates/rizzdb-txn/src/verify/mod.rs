@@ -445,8 +445,9 @@ impl EngineInner {
                 &ro,
                 self.vfs.as_ref(),
                 &verified_blobs,
+                cancel,
                 &mut report,
-            );
+            )?;
         }
 
         Ok(report)

@@ -36,7 +36,7 @@ use crate::txn::WriteOp;
 use crate::{EngineInner, Executor};
 
 pub(crate) use self::build::{
-    BuildContext, TempSegSpill, cleanup_temp_segs, finish_base_segment_reader,
+    BuildContext, TempSegSpill, cleanup_temp_segs, finish_base_segment_reader, run_clean_run_waves,
 };
 pub(crate) use self::lifecycle::{CapturedSegmentIndex, StagedSegmentCheckpoint};
 pub(crate) use self::recovery::{RecoveredSegLive, RecoveredSegMap};

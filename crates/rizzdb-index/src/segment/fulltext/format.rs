@@ -18,14 +18,12 @@ use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
 use crate::fts::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
-use crate::segment::container::{
-    SegWriter, decode_candidates_varint, encode_candidates_varint, open_segment,
-};
+use crate::segment::container::{SegWriter, encode_candidates_varint, open_segment};
 
 use super::{
     DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, FtsDelta, PositionList64, PostingList64,
-    SortedFtsShard64, WAND_BLOCK_SHIFT, decode_positions64_blob, decode_posting64_blob,
-    encode_positions64_blob, encode_posting64_blob,
+    SortedFtsShard64, WAND_BLOCK_SHIFT, decode_posting64_blob, encode_positions64_blob,
+    encode_posting64_blob,
 };
 
 /// `SegmentCache` part tag for decoded 128-term dictionary blocks.
@@ -653,6 +651,7 @@ impl FtsSegmentWriter {
 pub struct FtsSegmentReader {
     file_name: String,
     file_ref: FileRef,
+    meta_offset: u64,
     file: Option<crate::segment::cache::SegmentFile>,
     meta: FtsSegmentMeta,
     cache: Arc<dyn SegmentCache>,
@@ -723,11 +722,12 @@ impl FtsSegmentReader {
         }
 
         let memory = cache.memory();
+        let meta_offset = opened.footer.meta_offset;
         let meta = decode_meta(
             &opened.name,
             &meta_bytes,
             opened.footer.block_count,
-            opened.file_len,
+            meta_offset,
             &memory,
         )?;
         if meta.index != expect.index
@@ -746,6 +746,7 @@ impl FtsSegmentReader {
         Ok(Self {
             file_name: opened.name,
             file_ref: opened.file_ref,
+            meta_offset,
             file: Some(opened.file),
             meta,
             cache,
@@ -876,7 +877,17 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(b.block_off, b.block_len as usize)?;
-        decode_dict_block(&self.file_name, &raw, self.file_ref.len)
+        let entries = decode_dict_block(&self.file_name, &raw, self.meta_offset)?;
+        if entries
+            .first()
+            .is_none_or(|e| e.term.as_ref() != b.first_term.as_ref())
+        {
+            return Err(corrupted(
+                &self.file_name,
+                "fts dict block first_term differs from directory",
+            ));
+        }
+        Ok(entries)
     }
 
     /// Looks up one exact term in this segment's dictionary (using the per-block Bloom filter).
@@ -1003,8 +1014,13 @@ impl FtsSegmentReader {
                 ..
             } => {
                 let raw = self.file_handle()?.read_at(pos_offset, pos_len as usize)?;
-                decode_positions64_blob(&raw)
-                    .ok_or_else(|| corrupted(&self.file_name, "corrupt fts positions blob"))
+                let memory = self.cache.memory();
+                super::decode_positions64_blob_metered(
+                    &self.file_name,
+                    &raw,
+                    &memory,
+                    MemoryClass::Query,
+                )
             }
         }
     }
@@ -1154,7 +1170,7 @@ impl<'a> FtsBytesCursor<'a> {
     }
 }
 
-fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<FtsDictEntry>> {
+fn decode_dict_block(file_name: &str, raw: &[u8], meta_offset: u64) -> Result<Vec<FtsDictEntry>> {
     if raw.len() < 6 {
         return Err(corrupted(file_name, "truncated fts dict block"));
     }
@@ -1170,10 +1186,15 @@ fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<F
     if entry_count == 0 || entry_count > DICT_BLOCK_TERMS {
         return Err(corrupted(file_name, "fts dict block entry_count invalid"));
     }
-    let mut entries = Vec::with_capacity(entry_count.min(DICT_BLOCK_TERMS));
+    let mut entries: Vec<FtsDictEntry> = Vec::with_capacity(entry_count.min(DICT_BLOCK_TERMS));
     let mut prev_bytes: Vec<u8> = Vec::new();
     let check_range = |off: u64, len: u32| -> Result<()> {
-        if len < 5 || off.checked_add(u64::from(len)).is_none_or(|e| e > file_len) {
+        if off < 8
+            || len < 5
+            || off
+                .checked_add(u64::from(len))
+                .is_none_or(|e| e > meta_offset)
+        {
             return Err(corrupted(file_name, "fts blob range out of bounds"));
         }
         Ok(())
@@ -1198,6 +1219,14 @@ fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<F
         cur.pos = suff_end;
         let term = std::str::from_utf8(&prev_bytes)
             .map_err(|_| corrupted(file_name, "non-utf8 fts term"))?;
+        if let Some(prev) = entries.last()
+            && term <= prev.term.as_ref()
+        {
+            return Err(corrupted(
+                file_name,
+                "fts dict block terms not strictly ascending",
+            ));
+        }
 
         let flags = cur.u8("truncated u8 in dict block")?;
         let all = if (flags & FLAG_ALL_SINGLETON) != 0 {
@@ -1264,7 +1293,7 @@ fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<F
     Ok(entries)
 }
 
-fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
+pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
     if raw.len() < 9 {
         return Err(corrupted(file_name, "truncated fts doc_len block"));
     }
@@ -1285,6 +1314,12 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
             pos += 8;
             let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
             pos += 4;
+            if count == 0 || first_doc_id.checked_add((count - 1) as u64).is_none() {
+                return Err(corrupted(
+                    file_name,
+                    "dense doc_len range invalid or overflow",
+                ));
+            }
             let need = count
                 .checked_mul(2)
                 .and_then(|n| pos.checked_add(n))
@@ -1324,6 +1359,9 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
             }
             let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
             pos += 4;
+            if count == 0 {
+                return Err(corrupted(file_name, "empty sparse doc_len block"));
+            }
             let cap = count.min(body_len.saturating_sub(pos) / 3);
             let mut doc_ids = Vec::with_capacity(cap);
             let mut lengths = Vec::with_capacity(cap);
@@ -1334,6 +1372,12 @@ fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
                 let d = if i == 0 {
                     delta
                 } else {
+                    if delta == 0 {
+                        return Err(corrupted(
+                            file_name,
+                            "sparse doc_len doc_ids not strictly ascending",
+                        ));
+                    }
                     prev.checked_add(delta)
                         .ok_or_else(|| corrupted(file_name, "sparse doc_id overflow"))?
                 };
@@ -1362,7 +1406,7 @@ fn decode_meta(
     file_name: &str,
     buf: &[u8],
     footer_blocks: u32,
-    file_len: u64,
+    meta_offset: u64,
     memory: &Arc<MemoryManager>,
 ) -> Result<FtsSegmentMeta> {
     let mut cur = FtsBytesCursor::new(file_name, buf);
@@ -1384,16 +1428,38 @@ fn decode_meta(
     let is_base = cur.u8("truncated meta u8")? != 0;
     let min_ts = Timestamp::new(cur.u64("truncated meta u64")?);
     let max_ts = Timestamp::new(cur.u64("truncated meta u64")?);
+    if min_ts > max_ts {
+        return Err(corrupted(file_name, "fts segment min_ts > max_ts"));
+    }
     let lower_ts = Timestamp::new(cur.u64("truncated meta u64")?);
     let row_entries = cur.u64("truncated meta u64")?;
     let doc_count_delta = cur.i64("truncated meta u64")?;
     let total_doc_len_delta = cur.i64("truncated meta u64")?;
     let vocab_size = cur.u64("truncated meta u64")?;
     let global_min_dl = cur.u16("truncated meta u16")?;
-    let deleted =
-        decode_candidates_varint(buf, &mut cur.pos, file_name, memory, MemoryClass::Query)?;
-    let written_docs =
-        decode_candidates_varint(buf, &mut cur.pos, file_name, memory, MemoryClass::Query)?;
+    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let deleted = crate::segment::container::decode_candidates_varint_guarded(
+        buf,
+        &mut cur.pos,
+        file_name,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    let written_docs = crate::segment::container::decode_candidates_varint_guarded(
+        buf,
+        &mut cur.pos,
+        file_name,
+        memory,
+        MemoryClass::Query,
+        &mut meta_guard,
+    )?;
+    if is_base && (!deleted.is_empty() || !written_docs.is_empty()) {
+        return Err(corrupted(
+            file_name,
+            "fts base segment must not carry deleted or written_docs",
+        ));
+    }
 
     let dirty_n = decode_uvarint(buf, &mut cur.pos)
         .ok_or_else(|| corrupted(file_name, "truncated dirty_by_ts count"))?
@@ -1411,15 +1477,22 @@ fn decode_meta(
             ));
         }
         prev_ts = Some(ts);
-        let bm =
-            decode_candidates_varint(buf, &mut cur.pos, file_name, memory, MemoryClass::Query)?;
+        let bm = crate::segment::container::decode_candidates_varint_guarded(
+            buf,
+            &mut cur.pos,
+            file_name,
+            memory,
+            MemoryClass::Query,
+            &mut meta_guard,
+        )?;
         dirty_by_ts.insert(ts, bm);
     }
 
     let dl_n = decode_uvarint(buf, &mut cur.pos)
         .ok_or_else(|| corrupted(file_name, "truncated doc_len_dir count"))?
         as usize;
-    let mut doc_len_dir = Vec::with_capacity(dl_n.min(buf.len().saturating_sub(cur.pos) / 32));
+    let mut doc_len_dir: Vec<DocLenBlockRef> =
+        Vec::with_capacity(dl_n.min(buf.len().saturating_sub(cur.pos) / 32));
     for _ in 0..dl_n {
         let first_doc_id = cur.u64("truncated meta u64")?;
         let last_doc_id = cur.u64("truncated meta u64")?;
@@ -1428,9 +1501,21 @@ fn decode_meta(
         let dense = cur.u8("truncated meta u8")? != 0;
         let block_off = cur.u64("truncated meta u64")?;
         let block_len = cur.u32("truncated meta u32")?;
-        if block_off
-            .checked_add(u64::from(block_len))
-            .is_none_or(|e| e > file_len)
+        if count == 0 || first_doc_id > last_doc_id {
+            return Err(corrupted(file_name, "doc_len_dir entry range invalid"));
+        }
+        if let Some(prev) = doc_len_dir.last()
+            && first_doc_id <= prev.last_doc_id
+        {
+            return Err(corrupted(
+                file_name,
+                "doc_len_dir entries not strictly ascending",
+            ));
+        }
+        if block_off < 8
+            || block_off
+                .checked_add(u64::from(block_len))
+                .is_none_or(|e| e > meta_offset)
         {
             return Err(corrupted(file_name, "doc_len block out of bounds"));
         }
@@ -1450,7 +1535,8 @@ fn decode_meta(
     if dict_n != footer_blocks as usize {
         return Err(corrupted(file_name, "dict_dir count differs from footer"));
     }
-    let mut dict_dir = Vec::with_capacity(dict_n.min(buf.len().saturating_sub(cur.pos) / 14));
+    let mut dict_dir: Vec<FtsSparseBlockRef> =
+        Vec::with_capacity(dict_n.min(buf.len().saturating_sub(cur.pos) / 14));
     for _ in 0..dict_n {
         let tlen = cur.u16("truncated meta u16")? as usize;
         let tend = cur
@@ -1461,11 +1547,20 @@ fn decode_meta(
         let first_term = std::str::from_utf8(&buf[cur.pos..tend])
             .map_err(|_| corrupted(file_name, "non-utf8 dict_dir first_term"))?;
         cur.pos = tend;
+        if let Some(prev) = dict_dir.last()
+            && first_term <= prev.first_term.as_ref()
+        {
+            return Err(corrupted(
+                file_name,
+                "dict_dir first_term not strictly ascending",
+            ));
+        }
         let block_off = cur.u64("truncated meta u64")?;
         let block_len = cur.u32("truncated meta u32")?;
-        if block_off
-            .checked_add(u64::from(block_len))
-            .is_none_or(|e| e > file_len)
+        if block_off < 8
+            || block_off
+                .checked_add(u64::from(block_len))
+                .is_none_or(|e| e > meta_offset)
         {
             return Err(corrupted(file_name, "dict block out of bounds"));
         }

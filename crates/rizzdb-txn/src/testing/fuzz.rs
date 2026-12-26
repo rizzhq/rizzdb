@@ -810,13 +810,23 @@ pub fn fuzz_fts_bytes(data: &[u8]) {
     }
     let mem = rizzdb_core::MemoryManager::unlimited();
     let _ = rizzdb_index::segment::fulltext::decode_posting64_blob("fuzz.seg", data, &mem);
-    let _ = rizzdb_index::segment::fulltext::decode_positions64_blob(data);
+    let _ = rizzdb_index::segment::fulltext::decode_positions64_blob_metered(
+        "fuzz.seg",
+        data,
+        &mem,
+        rizzdb_core::MemoryClass::Query,
+    );
     if data.len() >= 5 {
         let mut blob = data.to_vec();
         let len = blob.len() as u32;
         patch_trailing_crc_range(&mut blob, 0, len);
         let _ = rizzdb_index::segment::fulltext::decode_posting64_blob("fuzz.seg", &blob, &mem);
-        let _ = rizzdb_index::segment::fulltext::decode_positions64_blob(&blob);
+        let _ = rizzdb_index::segment::fulltext::decode_positions64_blob_metered(
+            "fuzz.seg",
+            &blob,
+            &mem,
+            rizzdb_core::MemoryClass::Query,
+        );
     }
 
     let _ = try_decode_fts_seg(data);
@@ -1017,7 +1027,12 @@ fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool 
                 let _ = snap.live_rows_at_upper();
                 let empty = Candidates::new();
                 for p in 0..expect.positions.len() {
-                    let _ = snap.clean_value_counts(p, None, &empty);
+                    let _ = snap.clean_value_counts(
+                        p,
+                        None,
+                        &empty,
+                        &rizzdb_core::ctx::Unmetered { micros: 0 },
+                    );
                 }
                 let _ = snap.effective_bitmap_at_upper(0, &Value::text("books"));
                 let _ = snap.effective_bitmap_at_upper(0, &Value::Int64(0));
