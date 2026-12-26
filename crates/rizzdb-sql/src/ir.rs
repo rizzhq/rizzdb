@@ -3947,35 +3947,37 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 
     fn resolve_window_over(&self, over: &SqlWindowOver) -> Result<SqlWindowSpec> {
+        let mut visiting = std::collections::HashSet::new();
         match over {
-            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut Vec::new()),
-            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut Vec::new()),
+            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut visiting),
+            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut visiting),
         }
     }
 
-    fn resolve_named_window(
-        &self,
-        name: &str,
-        visiting: &mut Vec<String>,
+    fn resolve_named_window<'b>(
+        &'b self,
+        name: &'b str,
+        visiting: &mut std::collections::HashSet<&'b str>,
     ) -> Result<SqlWindowSpec> {
-        if visiting.iter().any(|v| v == name) {
+        if !visiting.insert(name) {
             return Err(invalid(format!(
                 "circular reference in WINDOW definition {name:?}"
             )));
         }
+        crate::Limit::Windows.check(visiting.len(), || "WINDOW inheritance".into())?;
         let Some(spec) = self.window_defs.get(name) else {
+            visiting.remove(name);
             return Err(invalid(format!("window {name:?} does not exist")));
         };
-        visiting.push(name.to_owned());
         let res = self.merge_window_spec(spec, visiting);
-        visiting.pop();
+        visiting.remove(name);
         res
     }
 
-    fn merge_window_spec(
-        &self,
-        spec: &SqlWindowSpec,
-        visiting: &mut Vec<String>,
+    fn merge_window_spec<'b>(
+        &'b self,
+        spec: &'b SqlWindowSpec,
+        visiting: &mut std::collections::HashSet<&'b str>,
     ) -> Result<SqlWindowSpec> {
         let Some(base_name) = &spec.base_window else {
             return Ok(spec.clone());

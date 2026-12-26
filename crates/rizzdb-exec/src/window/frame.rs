@@ -232,7 +232,7 @@ fn range_bounds(
     Ok((start, end))
 }
 
-fn eval_range_offset(e: &TypedExpr, cur_row: &[Value], env: &Env<'_>) -> Result<Value> {
+pub(crate) fn eval_range_offset(e: &TypedExpr, cur_row: &[Value], env: &Env<'_>) -> Result<Value> {
     let off = expr::eval_row(e, cur_row, &[], env)?;
     validate_nonneg_range_offset(&off)?;
     Ok(off)
@@ -345,11 +345,8 @@ fn range_lower_bound(
             hi = mid;
         }
     }
-    if lo == slice.len() {
-        Ok(o_keys.len() as isize)
-    } else {
-        Ok((non_null.lo + lo) as isize)
-    }
+    // Preserve trailing NULLs (at `non_null.hi..`) for `UNBOUNDED FOLLOWING` end bounds.
+    Ok((non_null.lo + lo) as isize)
 }
 
 /// Last index `j` in `o_keys` satisfying `cand <= bound` in sort order ($O(\log m)$).
@@ -378,11 +375,8 @@ fn range_upper_bound(
             lo = mid + 1;
         }
     }
-    if lo == 0 {
-        Ok(-1)
-    } else {
-        Ok((non_null.lo + lo - 1) as isize)
-    }
+    // Preserve leading NULLs (at `..non_null.lo`) for `UNBOUNDED PRECEDING` start bounds.
+    Ok((non_null.lo as isize) + (lo as isize) - 1)
 }
 
 /// Compares `cand` against the target bound `cur ± off` in the sort direction (`ASC` or `DESC`).

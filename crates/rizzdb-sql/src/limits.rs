@@ -37,11 +37,13 @@ pub enum Limit {
     /// Joins (comma joins included) in one `FROM` clause after its first table (SQLite's 64
     /// tables per join): bounds the left-deep join trees every later pass walks.
     Joins,
+    /// Named `WINDOW` definitions in one `SELECT` clause.
+    Windows,
 }
 
 impl Limit {
     /// Every limit, for sweeps over the table.
-    pub const ALL: [Limit; 11] = [
+    pub const ALL: [Limit; 12] = [
         Limit::Tokens,
         Limit::IdentBytes,
         Limit::ParamIndex,
@@ -53,6 +55,7 @@ impl Limit {
         Limit::TableConstraints,
         Limit::Ctes,
         Limit::Joins,
+        Limit::Windows,
     ];
 
     /// The largest accepted value.
@@ -66,7 +69,7 @@ impl Limit {
             Limit::ArithChain => 256,
             Limit::AstNodes => 131_072,
             Limit::Columns | Limit::TableConstraints => 1_600,
-            Limit::Ctes | Limit::Joins => 64,
+            Limit::Ctes | Limit::Joins | Limit::Windows => 64,
         }
     }
 
@@ -83,6 +86,7 @@ impl Limit {
             Limit::TableConstraints => "constraint limit",
             Limit::Ctes => "CTE count",
             Limit::Joins => "join count",
+            Limit::Windows => "window definition count",
         }
     }
 
@@ -135,6 +139,8 @@ pub const MAX_TABLE_CONSTRAINTS: usize = Limit::TableConstraints.max();
 pub const MAX_CTES: usize = Limit::Ctes.max();
 /// [`Limit::Joins`].
 pub const MAX_JOINS: usize = Limit::Joins.max();
+/// [`Limit::Windows`].
+pub const MAX_WINDOWS: usize = Limit::Windows.max();
 
 #[cfg(test)]
 mod tests {
@@ -183,6 +189,10 @@ mod tests {
                 format!("WITH {} SELECT 1", ctes.join(", "))
             }
             Limit::Joins => format!("SELECT 1 FROM {}", list("t", n + 1)),
+            Limit::Windows => {
+                let wins: Vec<String> = (0..n).map(|i| format!("w{i} AS ()")).collect();
+                format!("SELECT 1 FROM t WINDOW {}", wins.join(", "))
+            }
         }
     }
 
@@ -244,5 +254,38 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("drop must not overflow a 64 KiB stack");
+    }
+
+    /// Window frame bound offset expressions and `WINDOW` inheritance chains must obey
+    /// [`Limit::ExprDepth`] and [`Limit::Windows`] instead of overflowing the stack.
+    #[test]
+    fn window_frame_bound_and_named_window_inheritance_respect_limits() {
+        let nested_frame = format!(
+            "SELECT {}1 PRECEDING{}",
+            "f() OVER (ROWS ".repeat(200),
+            ") PRECEDING".repeat(200),
+        );
+        assert!(
+            violates(&nested_frame, Limit::ExprDepth),
+            "deeply nested window frame bounds must hit Limit::ExprDepth"
+        );
+
+        let too_many_windows: Vec<String> = (0..=Limit::Windows.max())
+            .map(|i| {
+                if i == Limit::Windows.max() {
+                    format!("w{i} AS (ORDER BY a)")
+                } else {
+                    format!("w{i} AS (w{})", i + 1)
+                }
+            })
+            .collect();
+        let win_sql = format!(
+            "SELECT ROW_NUMBER() OVER w0 FROM t WINDOW {}",
+            too_many_windows.join(", ")
+        );
+        assert!(
+            violates(&win_sql, Limit::Windows),
+            "WINDOW clause past Limit::Windows must fail cleanly"
+        );
     }
 }

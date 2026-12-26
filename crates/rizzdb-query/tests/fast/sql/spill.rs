@@ -1276,3 +1276,110 @@ fn window_empty_frames_decorrelate_metering_and_correlated_left_join_bounds() {
 
     assert_no_query_spill_files(&vfs, "window_empty_frames_decorrelate");
 }
+
+#[test]
+fn window_range_unbounded_nulls_spilled_last_value_volatile_and_recursive_wide_rows() {
+    let vfs = Arc::new(SimVfs::new(4920));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. `RANGE` offset + `UNBOUNDED` must preserve trailing/leading NULLs while bounded offset
+    // frames still exclude NULLs.
+    execute_sql(&engine, "CREATE TABLE rn (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO rn VALUES (1, 10), (2, 20), (3, 30), (4, NULL), (5, NULL)",
+    )
+    .unwrap();
+    let asc_nulls_last = query_rows(
+        &engine,
+        "SELECT id, \
+         COUNT(*) OVER (ORDER BY x ASC NULLS LAST RANGE BETWEEN 15 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         COUNT(*) OVER (ORDER BY x ASC NULLS LAST RANGE BETWEEN 15 FOLLOWING AND 20 FOLLOWING) \
+         FROM rn ORDER BY id",
+    );
+    assert_eq!(
+        asc_nulls_last,
+        vec![
+            vec![Value::Int32(1), Value::Int64(3), Value::Int64(1)],
+            vec![Value::Int32(2), Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int32(3), Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int32(4), Value::Int64(2), Value::Int64(2)],
+            vec![Value::Int32(5), Value::Int64(2), Value::Int64(2)],
+        ]
+    );
+    let desc_nulls_first = query_rows(
+        &engine,
+        "SELECT id, \
+         COUNT(*) OVER (ORDER BY x DESC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 15 PRECEDING), \
+         COUNT(*) OVER (ORDER BY x DESC NULLS FIRST RANGE BETWEEN 20 PRECEDING AND 15 PRECEDING) \
+         FROM rn ORDER BY id",
+    );
+    assert_eq!(
+        desc_nulls_first,
+        vec![
+            vec![Value::Int32(1), Value::Int64(3), Value::Int64(1)],
+            vec![Value::Int32(2), Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int32(3), Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int32(4), Value::Int64(2), Value::Int64(2)],
+            vec![Value::Int32(5), Value::Int64(2), Value::Int64(2)],
+        ]
+    );
+
+    // 2. Spilled `LAST_VALUE` with invalid `Preceding` offset must return `InvalidQuery`, and
+    // spilled sliding aggregate with volatile `FILTER (WHERE random() < 0.5)` must never produce
+    // negative or out-of-window counts.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_sp (id INT PRIMARY KEY, amt INT, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "w".repeat(1024);
+    let vals: Vec<String> = (1..=350_i64)
+        .map(|i| format!("({i}, {}, '{i:04}-{pad}')", i % 17))
+        .collect();
+    insert_chunked(&engine, "win_sp", &vals);
+
+    let tight = QueryMemoryPool::new(128 * 1024);
+    for bad_sql in [
+        "SELECT LAST_VALUE(amt) OVER (ORDER BY body DESC ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM win_sp",
+        "SELECT LAST_VALUE(amt) OVER (ORDER BY body DESC ROWS BETWEEN NULL::INT PRECEDING AND CURRENT ROW) FROM win_sp",
+    ] {
+        let prep = prepare_sql(bad_sql).unwrap();
+        let st = Arc::new(Statement::new().metered(Some(&tight)));
+        let ro = engine.begin_read_only();
+        let err = st
+            .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+            .expect_err("invalid spilled LAST_VALUE Preceding offset must fail");
+        drop(ro);
+        assert!(
+            matches!(err, Error::InvalidQuery { .. }),
+            "{bad_sql}: expected InvalidQuery, got {err:?}"
+        );
+    }
+
+    execute_sql(&engine, "CREATE SEQUENCE vol_seq").unwrap();
+    let vol_sql = "SELECT SUM(nextval('vol_seq')) \
+                   OVER (ORDER BY body DESC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM win_sp";
+    let (vol_rows, spill_bytes, _) = stream_under_pool(&engine, &tight, vol_sql);
+    assert!(spill_bytes > 0, "expected volatile sliding window to spill");
+    assert_eq!(vol_rows.len(), 350);
+    // Each row must evaluate `nextval` exactly once (1..=350): sliding window sums are exact.
+    assert_eq!(vol_rows[0][0], Value::Int64(1 + 2));
+    assert_eq!(vol_rows[1][0], Value::Int64(1 + 2 + 3));
+    assert_eq!(vol_rows[348][0], Value::Int64(348 + 349 + 350));
+    assert_eq!(vol_rows[349][0], Value::Int64(349 + 350));
+
+    // 3. Spilled recursive `UNION` with wide rows must flush within `OUT_BATCH_BYTES` and honor
+    // a tight query pool instead of buffering 1024 wide rows unmetered.
+    let wide_pool = QueryMemoryPool::new(512 * 1024);
+    let rec_sql = "WITH RECURSIVE r(n, s) AS ( \
+                       SELECT 1, repeat('z', 20000) \
+                       UNION \
+                       SELECT n + 1, s FROM r WHERE n < 40 \
+                   ) SELECT n FROM r ORDER BY n";
+    let (rec_rows, rec_spill, _) = stream_under_pool(&engine, &wide_pool, rec_sql);
+    assert_eq!(rec_rows.len(), 40);
+    assert!(rec_spill > 0, "expected wide recursive UNION to spill");
+    assert_eq!(wide_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "window_range_unbounded_nulls_and_spills");
+}

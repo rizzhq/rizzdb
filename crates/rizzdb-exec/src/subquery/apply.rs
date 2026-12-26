@@ -248,17 +248,6 @@ fn nested_selects(e: &mut TypedExpr, n: u16, f: &mut dyn FnMut(&mut BoundSelect,
 fn bind_outer(s: &mut BoundSelect, n: u16, own: usize, outer: &mut Vec<usize>, ok: &mut bool) {
     visit_at(s, n, &mut |q, n| {
         for_each_expr_mut(q, &mut |e| bind_expr(e, n, own, outer, ok));
-        let items = q
-            .from
-            .iter_mut()
-            .chain(q.joins.iter_mut().map(|j| &mut j.right));
-        for f in items {
-            if let BoundFrom::TableFunc { args, .. } = f {
-                for a in args {
-                    bind_expr(a, n, own, outer, ok);
-                }
-            }
-        }
         q.outer_refs.retain(|b| b.depth != n + 1);
         if q.outer_refs.iter().any(|b| b.depth > n + 1) {
             *ok = false;
@@ -431,8 +420,12 @@ impl Correlated {
                 .map(rizzdb_core::query_memory::value_bytes)
                 .sum();
             drop(sub_res);
-            held.grow(bytes + 64 + 16 * set.len())?;
-            memo.insert(key, m.clone());
+            let need = bytes
+                .saturating_add(64)
+                .saturating_add(16usize.saturating_mul(set.len()));
+            if held.try_grow(need)? {
+                memo.insert(key, m.clone());
+            }
         }
         match m {
             Memo::Value(v) => Ok(v),
