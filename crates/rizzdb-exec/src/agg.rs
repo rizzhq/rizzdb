@@ -426,7 +426,15 @@ impl Kind {
                     return Err(invalid("MIN/MAX is not supported on Json"));
                 }
                 match best {
-                    None => *best = Some(val),
+                    None => {
+                        if mem.metered() {
+                            let bytes = val.heap_bytes();
+                            if bytes > 0 {
+                                mem.charge(bytes)?;
+                            }
+                        }
+                        *best = Some(val);
+                    }
                     Some(cur) => {
                         let ord = val.sql_cmp_mixed(cur)?.ok_or_else(|| {
                             invalid("MIN/MAX expression produced non-comparable values")
@@ -437,6 +445,12 @@ impl Kind {
                             ord == Ordering::Greater
                         };
                         if replace {
+                            if mem.metered() {
+                                let delta = val.heap_bytes().saturating_sub(cur.heap_bytes());
+                                if delta > 0 {
+                                    mem.charge(delta)?;
+                                }
+                            }
                             *cur = val;
                         }
                     }

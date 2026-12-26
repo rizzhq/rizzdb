@@ -701,3 +701,249 @@ fn seg_orch_resident_meta_read_bounds_verify_cancel_and_fuzz_crcs() {
         }
     }
 }
+
+#[test]
+fn txn_core_r4_savepoint_seq_overlay_blob_and_bounds() {
+    use rizzdb_core::SequenceDef;
+
+    let cfg = EngineConfig {
+        test: TestHooks {
+            work_batch: 32,
+            ..TestHooks::default()
+        },
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(4929)), cfg).unwrap();
+    let col = |name: &str, data_type| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "items".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64),
+                col("grp", DataType::Int64),
+                col("body", DataType::Text),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (ix, _) = e
+        .create_ordered_index("by_grp", t, vec![ColumnId::new(1)], false)
+        .unwrap();
+    e.wait_index_ready(ix, std::time::Duration::from_secs(10))
+        .unwrap();
+
+    // 1. Savepoint rollback clears post-savepoint `staged_seq_overrides` and restores pre-savepoint ones.
+    {
+        let mut tx = e.begin();
+        let sp1 = tx.savepoint();
+        tx.create_sequence(
+            SequenceDef::new_default("s_phantom".to_owned(), DataType::Int64, None, None).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tx.advance_sequence("s_phantom").unwrap(), 1);
+        tx.rollback_to(sp1);
+        assert!(
+            tx.sequence_def("s_phantom").is_none(),
+            "rolled-back sequence must not persist as a phantom override"
+        );
+        assert!(matches!(
+            tx.advance_sequence("s_phantom"),
+            Err(Error::UnknownTableName { .. })
+        ));
+
+        tx.create_sequence(
+            SequenceDef::new_default("s_alter".to_owned(), DataType::Int64, None, None).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tx.advance_sequence("s_alter").unwrap(), 1);
+        let sp2 = tx.savepoint();
+        let mut altered =
+            SequenceDef::new_default("s_alter".to_owned(), DataType::Int64, None, None).unwrap();
+        altered.start_value = 100;
+        altered.last_value = 100;
+        altered.is_called = false;
+        tx.alter_sequence(altered).unwrap();
+        assert_eq!(tx.advance_sequence("s_alter").unwrap(), 100);
+        tx.rollback_to(sp2);
+        assert_eq!(
+            tx.advance_sequence("s_alter").unwrap(),
+            2,
+            "pre-savepoint sequence override must be restored after rolling back ALTER + nextval"
+        );
+        tx.abort();
+    }
+
+    // 2. `index_range_filter_limit` resolves out-of-row blobs on `predicate_columns` for uncommitted rows.
+    {
+        let mut tx = e.begin();
+        let big_match = format!("{}needle{}", "a".repeat(8192), "z".repeat(8192));
+        let big_miss = "b".repeat(16384);
+        let rid1 = tx
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(10),
+                    Value::text(&big_match),
+                ]),
+            )
+            .unwrap();
+        let _rid2 = tx
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(2),
+                    Value::Int64(10),
+                    Value::text(&big_miss),
+                ]),
+            )
+            .unwrap();
+        let got = tx
+            .index_range_filter_limit(
+                ix,
+                &KeyRange::all(),
+                false,
+                10,
+                &(0..1),
+                None,
+                &[ColumnId::new(2)],
+                |row| matches!(&row.values()[2], Value::Text(s) if s.contains("needle")),
+            )
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, rid1);
+        assert_eq!(got[0].1.values()[2], Value::text(&big_match));
+        tx.abort();
+    }
+
+    // Seed committed rows for overlay read/write bounds & cancel tests.
+    {
+        let mut tx = e.begin();
+        for id in 1..=200_i64 {
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(id % 5),
+                    Value::text("base"),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // 3. `update_rows_where` & `delete_rows_where`: no double-apply with prior own writes, plus cancellation.
+    {
+        let mut tx = e.begin();
+        for id in 201..=260_i64 {
+            tx.insert(
+                t,
+                Row::new(vec![Value::Int64(id), Value::Int64(7), Value::text("own")]),
+            )
+            .unwrap();
+        }
+        let updated = tx
+            .update_rows_where(
+                t,
+                &[ColumnId::new(1)],
+                &[],
+                |row| Ok(row.values()[1] == Value::Int64(7) || row.values()[0] == Value::Int64(1)),
+                |row, out| {
+                    let Value::Int64(g) = row.values()[1] else {
+                        unreachable!();
+                    };
+                    out[0] = Value::Int64(g + 100);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(updated, 61);
+        // Verify own-inserted row 201 was updated exactly once (7 -> 107, not 207).
+        let r201 = tx.scan_range(t, &KeyRange::all()).unwrap();
+        let row201 = r201
+            .iter()
+            .find(|(_, r)| r.values()[0] == Value::Int64(201))
+            .unwrap();
+        assert_eq!(row201.1.values()[1], Value::Int64(107));
+
+        let deleted = tx
+            .delete_rows_where(t, &[], |row| Ok(row.values()[1] == Value::Int64(107)))
+            .unwrap();
+        assert_eq!(deleted, 60);
+
+        // Pre-cancelled statement aborts `update_rows_where` and `delete_rows_where`.
+        let _st = tx.enter_statement(account());
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.update_rows_where(
+                t,
+                &[ColumnId::new(1)],
+                &[],
+                |_| Ok(true),
+                |_, out| {
+                    out[0] = Value::Int64(0);
+                    Ok(())
+                }
+            ),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.delete_rows_where(t, &[], |_| Ok(true)),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        drop(_st);
+        tx.abort();
+    }
+
+    // 4. `scan_range_chunks` & `scan_range` (`key_read_unguarded`) meter own writes & poll cancel.
+    {
+        let mut tx = e.begin();
+        let pad = "x".repeat(512);
+        for id in 1001..=1400_i64 {
+            tx.insert(
+                t,
+                Row::new(vec![Value::Int64(id), Value::Int64(9), Value::text(&pad)]),
+            )
+            .unwrap();
+        }
+        let _st = tx.enter_statement(account());
+        HELD.with(|h| h.set(0));
+        CAP.with(|c| c.set(4 * 1024));
+        let err = tx
+            .scan_range_chunks(t, &KeyRange::all(), Some(10), |_| Ok(true))
+            .expect_err("tight budget must reject unbounded own_puts in scan_range_chunks");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        let err = tx
+            .scan_range(t, &KeyRange::all())
+            .expect_err("tight budget must reject unbounded own writes in key_read_unguarded");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.scan_range_chunks(t, &KeyRange::all(), Some(10), |_| Ok(true)),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.scan_range(t, &KeyRange::all()),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        drop(_st);
+        tx.abort();
+    }
+}

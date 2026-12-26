@@ -733,6 +733,7 @@ impl crate::Txn<'_> {
             let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
+                self.check_cancel()?;
                 let (ix, mut entries) = if desc {
                     self.index_read_rev(i, &cur_range, Some(chunk_size))?
                 } else {
@@ -778,10 +779,28 @@ impl crate::Txn<'_> {
                             pass.insert(batch.row_ids[r]);
                         }
                     }
-                    entries.retain(|(_, id, own)| match own {
-                        Some(row) => predicate(row),
-                        None => pass.contains(id),
-                    });
+                    let mut kept = Vec::with_capacity(entries.len());
+                    for (k, id, own) in entries {
+                        let matched = match &own {
+                            Some(row) => {
+                                if row.has_blobs() {
+                                    let resolved = crate::blobs::resolve_row_slots(
+                                        row,
+                                        predicate_columns,
+                                        self.engine.blob_reader.as_ref(),
+                                    )?;
+                                    predicate(resolved.as_ref())
+                                } else {
+                                    predicate(row)
+                                }
+                            }
+                            None => pass.contains(&id),
+                        };
+                        if matched {
+                            kept.push((k, id, own));
+                        }
+                    }
+                    entries = kept;
                     let need = limit.saturating_sub(out.len());
                     if cutoff_tie.is_none() && need > 0 && entries.len() > need {
                         let at = ties(&ix, &entries[need - 1].0);

@@ -2603,6 +2603,59 @@ impl DataType {
         )
     }
 
+    /// Whether casting a value of `self` to `target` without a type-modifier bound is provably
+    /// infallible at runtime (`ADR-0026`).
+    pub const fn is_lossless_cast_to(self, target: DataType) -> bool {
+        if matches!(
+            (self, target),
+            (
+                DataType::Int16,
+                DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64
+            ) | (
+                DataType::Int32,
+                DataType::Int32 | DataType::Int64 | DataType::Float64
+            ) | (DataType::Int64, DataType::Int64 | DataType::Float64)
+                | (DataType::Float32, DataType::Float32 | DataType::Float64)
+                | (DataType::Float64, DataType::Float64)
+                | (DataType::Bool, DataType::Bool)
+                | (DataType::Text, DataType::Text)
+                | (DataType::Bytes, DataType::Bytes)
+                | (DataType::Uuid, DataType::Uuid)
+                | (DataType::Json, DataType::Json)
+                | (DataType::Date, DataType::Date | DataType::Timestamp)
+                | (DataType::Timestamp, DataType::Timestamp)
+                | (DataType::Timestamptz, DataType::Timestamptz)
+        ) {
+            return true;
+        }
+        match (self, target) {
+            (DataType::Int16, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 5
+            }
+            (DataType::Int32, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 10
+            }
+            (DataType::Int64, DataType::Decimal { precision, scale }) => {
+                precision.saturating_sub(scale) >= 19
+            }
+            (
+                DataType::Decimal {
+                    precision: p1,
+                    scale: s1,
+                },
+                DataType::Decimal {
+                    precision: p2,
+                    scale: s2,
+                },
+            ) => s2 >= s1 && p2.saturating_sub(s2) >= p1.saturating_sub(s1),
+            _ => false,
+        }
+    }
+
     /// Common output type for two expression branches (e.g. `CASE` / `COALESCE` / `UNION`,
     /// ADR-0026): exact equality for non-numeric types, integer widening `Int16 -> Int32 -> Int64`,
     /// decimal promotion `Int* -> Decimal`, and float promotion (`Float32 + Float32 -> Float32`,

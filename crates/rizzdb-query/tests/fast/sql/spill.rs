@@ -2023,3 +2023,161 @@ fn exec_subq_and_sql_r4_fixes() {
 
     assert_no_query_spill_files(&vfs, "exec_subq_and_sql_r4_fixes");
 }
+
+#[test]
+fn exec_core_r4_extreme_array_metering_and_pre_agg_join_fixes() {
+    let vfs = Arc::new(SimVfs::new(4930));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. MIN/MAX on large Text payloads (both vectorized Extremes::Generic and row AggState::Extreme)
+    //    and GROUP BY Array keys must be metered against QueryMemoryPool and spill cleanly.
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide_agg (id INT PRIMARY KEY, grp INT NOT NULL, txt TEXT NOT NULL, arr TEXT[] NOT NULL)",
+    )
+    .unwrap();
+    let pad = "m".repeat(128);
+    let rows: Vec<String> = (1..=2500_i64)
+        .map(|i| format!("({i}, {i}, '{pad}_{i:04}', ARRAY['{pad}_{i:04}', 'b'])"))
+        .collect();
+    insert_chunked(&engine, "wide_agg", &rows);
+
+    let ext_vec_sql = "SELECT grp, MIN(txt), MAX(txt) FROM wide_agg GROUP BY grp ORDER BY grp";
+    let ext_vec_exp = query_rows(&engine, ext_vec_sql);
+    let ext_pool = QueryMemoryPool::new(512 * 1024);
+    let (ext_vec_got, ext_vec_spill, _) = stream_under_pool(&engine, &ext_pool, ext_vec_sql);
+    assert_eq!(ext_vec_got, ext_vec_exp);
+    assert!(
+        ext_vec_spill > 0,
+        "expected MIN/MAX(TEXT) vectorized aggregator to spill under 512 KiB budget"
+    );
+    assert_eq!(ext_pool.used(), 0);
+
+    let ext_row_sql =
+        "SELECT grp, MAX(txt) FILTER (WHERE id > 0) FROM wide_agg GROUP BY grp ORDER BY grp";
+    let ext_row_exp = query_rows(&engine, ext_row_sql);
+    let ext_row_pool = QueryMemoryPool::new(512 * 1024);
+    let (ext_row_got, ext_row_spill, _) = stream_under_pool(&engine, &ext_row_pool, ext_row_sql);
+    assert_eq!(ext_row_got, ext_row_exp);
+    assert!(
+        ext_row_spill > 0,
+        "expected MIN/MAX(TEXT) FILTER (AggState::Extreme) to spill under 512 KiB budget"
+    );
+    assert_eq!(ext_row_pool.used(), 0);
+
+    let arr_grp_sql = "SELECT arr, COUNT(*) FROM wide_agg GROUP BY arr ORDER BY arr";
+    let arr_grp_exp = query_rows(&engine, arr_grp_sql);
+    let arr_pool = QueryMemoryPool::new(512 * 1024);
+    let (arr_grp_got, arr_grp_spill, _) = stream_under_pool(&engine, &arr_pool, arr_grp_sql);
+    assert_eq!(arr_grp_got, arr_grp_exp);
+    assert!(
+        arr_grp_spill > 0,
+        "expected GROUP BY TEXT[] to meter ColumnVec::Array keys and spill under 512 KiB budget"
+    );
+    assert_eq!(arr_pool.used(), 0);
+
+    // 2. PreAggJoin: fallible aggregate expressions on unmatched fact rows must not raise errors,
+    //    and widened Stage-1 integer SUM prevents spurious i64 overflow on unmatched/merged FKs.
+    execute_sql(
+        &engine,
+        "CREATE TABLE paj_dim (id BIGINT PRIMARY KEY, grp TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE paj_fact (id BIGINT PRIMARY KEY, fk BIGINT NOT NULL, val BIGINT NOT NULL, denom INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO paj_dim VALUES (1, 'merged'), (2, 'merged'), (3, 'solo')",
+    )
+    .unwrap();
+    let mut fact_rows = vec![
+        // fk=1 sums to 12e18 (> i64::MAX), fk=2 sums to -5e18 -> merged group 'merged' sums to 7e18 (fits i64!).
+        "(1, 1, 6000000000000000000, 1)".to_owned(),
+        "(2, 1, 6000000000000000000, 1)".to_owned(),
+        "(3, 2, -5000000000000000000, 1)".to_owned(),
+        // Unmatched fk=999 has denom=0 AND sum > i64::MAX; must be ignored by INNER JOIN.
+        "(4, 999, 6000000000000000000, 0)".to_owned(),
+        "(5, 999, 6000000000000000000, 0)".to_owned(),
+    ];
+    // Add enough rows on fk=3 so fact_rows >= 4 * dim_rows triggers star-schema PreAggJoin.
+    for id in 6..=60_i64 {
+        fact_rows.push(format!("({id}, 3, 10, 2)"));
+    }
+    insert_chunked(&engine, "paj_fact", &fact_rows);
+
+    // 2a. Fallible expression (100 / denom) must not evaluate on unmatched fk=999 (denom=0).
+    let div_rows = query_rows(
+        &engine,
+        "SELECT d.grp, SUM(100 / f.denom) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.grp ORDER BY d.grp",
+    );
+    assert_eq!(
+        div_rows,
+        vec![
+            vec![Value::text("merged"), Value::Int64(300)],
+            vec![Value::text("solo"), Value::Int64(55 * 50)],
+        ]
+    );
+
+    // 2b. Reagg PreAggJoin widens integer SUM so fk=1 (12e18) + fk=2 (-5e18) = 7e18 succeeds
+    //     AND unmatched fk=999 (12e18) does not overflow!
+    let reagg_sql = "SELECT d.grp, SUM(f.val) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.grp ORDER BY d.grp";
+    let reagg_plan = match execute_sql(&engine, &format!("EXPLAIN {reagg_sql}")).unwrap() {
+        rizzdb_query::SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        reagg_plan.contains("PreAggJoin paj_dim on=(id) reagg"),
+        "expected PreAggJoin reagg in EXPLAIN, got:\n{reagg_plan}"
+    );
+    assert_eq!(
+        query_rows(&engine, reagg_sql),
+        vec![
+            vec![
+                Value::text("merged"),
+                Value::Int64(7_000_000_000_000_000_000)
+            ],
+            vec![Value::text("solo"), Value::Int64(550)],
+        ]
+    );
+
+    // 2c. PK-preserving PreAggJoin Top-N drops unmatched fk=999 before narrowing widened SUM to i64.
+    let topn_sql = "SELECT d.id, d.grp, SUM(f.val) AS total FROM paj_fact f JOIN paj_dim d ON f.fk = d.id WHERE d.id >= 2 GROUP BY d.id, d.grp ORDER BY total DESC LIMIT 5";
+    let topn_plan = match execute_sql(&engine, &format!("EXPLAIN {topn_sql}")).unwrap() {
+        rizzdb_query::SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        topn_plan.contains("PreAggJoin paj_dim on=(id) top_n=5"),
+        "expected PreAggJoin top_n=5 in EXPLAIN, got:\n{topn_plan}"
+    );
+    assert_eq!(
+        query_rows(&engine, topn_sql),
+        vec![
+            vec![Value::Int64(3), Value::text("solo"), Value::Int64(550)],
+            vec![
+                Value::Int64(2),
+                Value::text("merged"),
+                Value::Int64(-5_000_000_000_000_000_000),
+            ],
+        ]
+    );
+
+    // 2d. Genuine overflow on matched fk=1 in PK-preserving query still returns NumericOverflow.
+    let ovf = execute_sql(
+        &engine,
+        "SELECT d.id, SUM(f.val) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.id ORDER BY d.id LIMIT 5",
+    )
+    .expect_err("genuine matched group overflow must still fail");
+    assert!(
+        matches!(ovf, Error::NumericOverflow),
+        "expected NumericOverflow, got {ovf:?}"
+    );
+
+    assert_no_query_spill_files(
+        &vfs,
+        "exec_core_r4_extreme_array_metering_and_pre_agg_join_fixes",
+    );
+}

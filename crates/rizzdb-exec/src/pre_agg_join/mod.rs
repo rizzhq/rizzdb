@@ -83,6 +83,10 @@ pub(super) enum Stage2Agg {
     /// Standard algebraic combiner reading Stage-1 aggregate offset `stage1_col` (after the `d`
     /// foreign-key columns).
     Combine { func: AggFunc, stage1_col: usize },
+    /// Integer `SUM(expr)` widened to `Decimal(38, 0)` in Stage 1 to avoid premature per-FK
+    /// `i64` overflow, combined in exact 192-bit arithmetic and narrowed back to `Int64` at
+    /// Stage-2 finalization.
+    SumWidenedInt { stage1_col: usize },
     /// `AVG(expr)` decomposed into Stage-1 `SUM` (`sum_col`) and `COUNT` (`count_col`), combined
     /// via [`AvgAcc::push_partial`] and finalized with `input_type`.
     Avg {
@@ -95,6 +99,7 @@ pub(super) enum Stage2Agg {
 /// Runtime Stage-2 accumulator state for [`Stage2Agg`].
 enum ReaggState {
     Std(AggState),
+    SumWidenedInt(crate::kernels::Sums),
     Avg {
         acc: AvgAcc,
         input: Option<DataType>,
@@ -105,6 +110,7 @@ impl ReaggState {
     fn new(spec: &Stage2Agg) -> Self {
         match spec {
             Stage2Agg::Combine { func, .. } => Self::Std(AggState::new(*func)),
+            Stage2Agg::SumWidenedInt { .. } => Self::SumWidenedInt(crate::kernels::Sums::default()),
             Stage2Agg::Avg { input_type, .. } => Self::Avg {
                 acc: AvgAcc::default(),
                 input: *input_type,
@@ -115,6 +121,16 @@ impl ReaggState {
     fn finish(self) -> Result<Value> {
         match self {
             Self::Std(s) => s.finish(),
+            Self::SumWidenedInt(sums) => {
+                if sums.non_null == 0 {
+                    Ok(Value::Null)
+                } else {
+                    let exact = sums.exact_i128().ok_or(Error::NumericOverflow)?;
+                    Ok(Value::Int64(
+                        i64::try_from(exact).map_err(|_| Error::NumericOverflow)?,
+                    ))
+                }
+            }
             Self::Avg { acc, input } => acc.finish(input),
         }
     }
@@ -140,6 +156,10 @@ pub(crate) struct PreAggJoin {
     pub(super) top_n: Option<TopNPlan>,
     /// Stage-2 algebraic combiners when `GROUP BY` omits at least one `dim_j.pk` / `fact.fk_j`.
     pub(super) reagg: Option<Vec<Stage2Agg>>,
+    /// For PK-preserving plans (`reagg.is_none()`), marks Stage-1 integer `SUM` columns that were
+    /// widened to `Decimal(38, 0)` in Stage 1 and must be narrowed back to `Int64` after dimension
+    /// matching drops unmatched `fact` groups.
+    pub(super) narrow_int_sums: Vec<bool>,
 }
 
 /// Stage-2 Top-N early-stop metadata over Stage-1 `[fk, agg_0, ..., agg_{m-1}]` columns.
@@ -476,6 +496,22 @@ impl PreAggJoin {
                                     return Ok(None);
                                 }
                                 Err(e) => return Err(e),
+                            }
+                        }
+                        (
+                            ReaggState::SumWidenedInt(sums),
+                            Stage2Agg::SumWidenedInt { stage1_col },
+                        ) => {
+                            let val = &row[dcount + *stage1_col];
+                            if *val != Value::Null {
+                                let exact =
+                                    val.as_exact_i128().ok_or_else(|| Error::InvalidQuery {
+                                        message:
+                                            "unexpected value in widened integer SUM re-aggregation"
+                                                .into(),
+                                    })?;
+                                sums.non_null += 1;
+                                sums.add_i128_only(exact);
                             }
                         }
                         (
@@ -874,9 +910,22 @@ impl PreAggJoin {
                     .map_err(|message| Error::InvalidQuery { message })?;
             }
             for (j, av) in row[dcount..stage1_cols].iter().enumerate() {
-                out_cols[gcount + j]
-                    .try_push(av)
-                    .map_err(|message| Error::InvalidQuery { message })?;
+                if self.narrow_int_sums.get(j).copied().unwrap_or(false) {
+                    let narrowed = if *av == Value::Null {
+                        Value::Null
+                    } else if let Some(exact) = av.as_exact_i128() {
+                        Value::Int64(i64::try_from(exact).map_err(|_| Error::NumericOverflow)?)
+                    } else {
+                        av.clone()
+                    };
+                    out_cols[gcount + j]
+                        .try_push(&narrowed)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                } else {
+                    out_cols[gcount + j]
+                        .try_push(av)
+                        .map_err(|message| Error::InvalidQuery { message })?;
+                }
             }
         }
         Ok(Some(ResultBatch::new(out_cols)))

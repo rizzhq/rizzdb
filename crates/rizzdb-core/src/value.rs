@@ -307,6 +307,19 @@ impl Value {
         }
     }
 
+    /// Returns the exact integer value as `i128` for integer values and scale-0 `Decimal` values
+    /// (`ADR-0026`).
+    #[inline]
+    pub fn as_exact_i128(&self) -> Option<i128> {
+        match *self {
+            Self::Int16(n) => Some(n as i128),
+            Self::Int32(n) => Some(n as i128),
+            Self::Int64(n) => Some(n as i128),
+            Self::Decimal(d) if d.scale() == 0 => Some(d.units()),
+            _ => None,
+        }
+    }
+
     /// Widens any float value (`Float32`, `Float64`) to `f64`.
     #[inline]
     pub fn as_f64(&self) -> Option<f64> {
