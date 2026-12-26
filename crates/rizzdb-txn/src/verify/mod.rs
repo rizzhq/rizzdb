@@ -265,6 +265,80 @@ impl EngineInner {
         options: VerifyOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<VerifyReport> {
+        self.verify_cancellable_inner(options, cancel, None)
+    }
+
+    /// Like [`Self::verify_cancellable`], taking an owned `Arc<AtomicBool>` so cooperative
+    /// cancellation also propagates into read-only snapshot scans and index queries.
+    pub fn verify_cancellable_arc(
+        &self,
+        options: VerifyOptions,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<VerifyReport> {
+        let cancel_ref = cancel.as_deref();
+        self.verify_cancellable_inner(options, cancel_ref, cancel.clone())
+    }
+
+    fn verify_cancellable_inner(
+        &self,
+        options: VerifyOptions,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<VerifyReport> {
+        struct VerifyResources {
+            memory: std::sync::Arc<rizzdb_core::MemoryManager>,
+            guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
+            cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        }
+
+        impl rizzdb_core::ctx::Resources for VerifyResources {
+            fn check_cancel(&self) -> Result<()> {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(Error::QueryCancelled {
+                        reason: "verify cancelled".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                self.check_cancel()?;
+                if bytes == 0 {
+                    return Ok(());
+                }
+                let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.try_grow(bytes as u64) {
+                    return Err(g.budget_exceeded_error(bytes as u64));
+                }
+                Ok(())
+            }
+
+            fn release(&self, bytes: usize) {
+                if bytes > 0 {
+                    let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                    g.shrink(bytes as u64);
+                }
+            }
+
+            fn remaining_bytes(&self) -> Option<usize> {
+                let cap = self
+                    .memory
+                    .fair_budget(rizzdb_core::MemoryClass::MaintenanceRecovery, 0);
+                let used = self
+                    .memory
+                    .used(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
+            }
+
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
         let check_cancel = || -> Result<()> {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(Error::QueryCancelled {
@@ -290,9 +364,24 @@ impl EngineInner {
         // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
         // verification and cross-structure verification inspect one consistent snapshot
         // (`ADR-0101`).
-        let ro = options
+        let mut ro = options
             .check_cross_structures
             .then(|| self.begin_read_only());
+        let _ro_stmt_guard = ro.as_mut().map(|txn| {
+            let mem = std::sync::Arc::clone(&self.lsm_env.memory);
+            let guard = rizzdb_core::MemoryGuard::empty(
+                std::sync::Arc::clone(&mem),
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            );
+            txn.enter_statement(rizzdb_core::ctx::SharedResources::new(std::sync::Arc::new(
+                VerifyResources {
+                    memory: mem,
+                    // lock: leaf mutex protecting only this verification's local MemoryGuard
+                    guard: std::sync::Mutex::new(guard),
+                    cancel: cancel_arc,
+                },
+            )))
+        });
         let mut report = VerifyReport {
             manifest_n: held.n,
             ..VerifyReport::default()

@@ -720,9 +720,10 @@ pub(super) fn execute_control(
                     message: "VERIFY cannot run inside a transaction block".to_owned(),
                 });
             }
-            let report = runtime
-                .engine
-                .verify_cancellable(VerifyOptions::default(), Some(state.cancel_flag.as_ref()))?;
+            let report = runtime.engine.verify_cancellable_arc(
+                VerifyOptions::default(),
+                Some(Arc::clone(&state.cancel_flag)),
+            )?;
             let cols = verify_result_columns();
             let fmts = resolve_result_formats(&cols, result_formats);
             let status = if report.is_ok() { "OK" } else { "FAILED" };

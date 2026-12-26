@@ -1056,7 +1056,39 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(d.block_off, d.block_len as usize)?;
-        decode_doc_len_block(&self.file_name, &raw)
+        let blk = decode_doc_len_block(&self.file_name, &raw)?;
+        let (blk_first, blk_last) = match &blk {
+            DocLenBlock::Dense {
+                first_doc_id,
+                lengths,
+                ..
+            } => {
+                if lengths.is_empty() {
+                    return Err(corrupted(&self.file_name, "empty dense doc_len block"));
+                }
+                let last = first_doc_id
+                    .checked_add((lengths.len() - 1) as u64)
+                    .ok_or_else(|| {
+                        corrupted(&self.file_name, "fts dense doc_len range overflow")
+                    })?;
+                (*first_doc_id, last)
+            }
+            DocLenBlock::Sparse { doc_ids, .. } => (
+                *doc_ids
+                    .first()
+                    .ok_or_else(|| corrupted(&self.file_name, "empty sparse doc_len block"))?,
+                *doc_ids
+                    .last()
+                    .ok_or_else(|| corrupted(&self.file_name, "empty sparse doc_len block"))?,
+            ),
+        };
+        if blk_first != d.first_doc_id || blk_last != d.last_doc_id {
+            return Err(corrupted(
+                &self.file_name,
+                "fts doc_len block range does not match doc_len_dir",
+            ));
+        }
+        Ok(blk)
     }
 
     /// Streams and verifies every doc-length block, dictionary block, posting list, and position

@@ -12,7 +12,7 @@ use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 
 use super::{VerifyFinding, VerifyFindingKind, VerifyReport};
-use crate::{EngineInner, FacetRequest, IndexColumn, JsonBitmapPred, Txn};
+use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 
 const MAX_SAMPLES: usize = 32;
 
@@ -168,7 +168,14 @@ impl EngineInner {
             }
 
             check_cancel()?;
-            verify_ordered_index_counts(ro, table_def, &ordered_ixs, table_row_count, report);
+            verify_ordered_index_counts(
+                ro,
+                table_def,
+                &ordered_ixs,
+                table_row_count,
+                cancel,
+                report,
+            )?;
             check_cancel()?;
             verify_bitmap_indexes(
                 ro,
@@ -176,8 +183,9 @@ impl EngineInner {
                 &bitmap_ixs,
                 &samples.bitmap,
                 table_row_count,
+                cancel,
                 report,
-            );
+            )?;
             check_cancel()?;
             verify_json_bitmap_indexes(
                 ro,
@@ -185,13 +193,23 @@ impl EngineInner {
                 &json_ixs,
                 &samples.json_probes,
                 table_row_count,
+                cancel,
                 report,
-            );
+            )?;
             check_cancel()?;
-            verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, report);
+            verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, cancel, report)?;
         }
         Ok(())
     }
+}
+
+fn check_verify_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> rizzdb_core::Result<()> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(Error::QueryCancelled {
+            reason: "verify cancelled".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn collect_ordered_indexes<'a>(
@@ -450,9 +468,11 @@ fn verify_ordered_index_counts(
     table_def: &TableDef,
     ordered_ixs: &[OrderedIndexInfo<'_>],
     table_row_count: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     report: &mut VerifyReport,
-) {
+) -> rizzdb_core::Result<()> {
     for (ix, _, _) in ordered_ixs {
+        check_verify_cancel(cancel)?;
         report.indexes_checked += 1;
         match ro.index_range_count(ix.id, &KeyRange::all()) {
             Ok(got) if got != table_row_count => report.findings.push(VerifyFinding {
@@ -462,6 +482,7 @@ fn verify_ordered_index_counts(
                     "ordered index entry count {got} != table row count {table_row_count}"
                 ),
             }),
+            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
             Err(e) => report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
@@ -470,6 +491,7 @@ fn verify_ordered_index_counts(
             Ok(_) => {}
         }
     }
+    Ok(())
 }
 
 fn verify_bitmap_indexes(
@@ -478,9 +500,11 @@ fn verify_bitmap_indexes(
     bitmap_ixs: &[&IndexDef],
     bitmap_samples: &[BTreeMap<Value, usize>],
     table_row_count: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     report: &mut VerifyReport,
-) {
+) -> rizzdb_core::Result<()> {
     for (bi, ix) in bitmap_ixs.iter().enumerate() {
+        check_verify_cancel(cancel)?;
         report.indexes_checked += 1;
         let IndexKind::Bitmap { columns } = &ix.kind else {
             continue;
@@ -488,54 +512,117 @@ fn verify_bitmap_indexes(
         if columns.is_empty() {
             continue;
         }
-        let req = FacetRequest {
-            table: table_def.id,
-            rows: None,
-            rows_not: None,
-            filters: Vec::new(),
-            selections: Vec::new(),
-            counts: vec![IndexColumn {
-                index: ix.id,
-                position: 0,
-            }],
+        // Check total live row count in bounded memory without enumerating every distinct value
+        // via `clean_value_counts`: capture the snapshot directly and reconcile any post-`read_ts`
+        // dirty rows in 1,024-row chunks.
+        let snap = match ro.bitmap_capture(ix, true) {
+            Ok(s) => s,
+            Err(Error::NotCovered { .. }) => continue,
+            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+            Err(e) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IndexMismatch,
+                    target: format!("{}.{}", table_def.name, ix.name),
+                    detail: format!("bitmap snapshot capture failed: {e}"),
+                });
+                continue;
+            }
         };
-        match ro.facet_counts_filtered(&req) {
-            Ok(fc) => {
-                if fc.matched as u64 != table_row_count {
-                    report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::IndexMismatch,
-                        target: format!("{}.{}", table_def.name, ix.name),
-                        detail: format!(
-                            "bitmap index matched {} != table row count {table_row_count}",
-                            fc.matched
-                        ),
-                    });
+        let dirty = snap.dirty_after(0, ro.snapshot.read_ts);
+        let live_upper = snap.live_rows_at_upper();
+        let live_count = if dirty.is_empty() {
+            live_upper.len()
+        } else {
+            let mut clean_live = live_upper.clone();
+            clean_live.and_not_assign(&dirty);
+            let mut total = clean_live.len();
+            let reader = ro.reader_of(table_def.id);
+            let mut chunk = Vec::with_capacity(1_024.min(dirty.len() as usize));
+            let mut iter = dirty.iter();
+            let mut dirty_err = None;
+            loop {
+                check_verify_cancel(cancel)?;
+                chunk.clear();
+                for seq in iter.by_ref().take(1_024) {
+                    chunk.push(RowId::new(seq));
                 }
-                if let Some(col_counts) = fc.columns.first() {
-                    let map: BTreeMap<&Value, usize> =
-                        col_counts.iter().map(|(v, n)| (v, *n)).collect();
-                    for (sample_val, want_cnt) in &bitmap_samples[bi] {
-                        let got_cnt = map.get(sample_val).copied().unwrap_or(0);
-                        if got_cnt != *want_cnt {
-                            report.findings.push(VerifyFinding {
-                                kind: VerifyFindingKind::IndexMismatch,
-                                target: format!("{}.{}", table_def.name, ix.name),
-                                detail: format!(
-                                    "bitmap count for {sample_val:?} is {got_cnt}, expected {want_cnt}"
-                                ),
-                            });
-                        }
+                if chunk.is_empty() {
+                    break;
+                }
+                match reader.multi_get(
+                    ro.snapshot.read_ts,
+                    &chunk,
+                    crate::table::Projection::Columns {
+                        def: table_def,
+                        columns: &[],
+                    },
+                    crate::table::ReadCache::NoFill,
+                ) {
+                    Ok(crate::table::Fetched::Columns(batch)) => {
+                        total += batch.row_ids.len() as u64;
+                    }
+                    Ok(crate::table::Fetched::Rows(rows)) => {
+                        total += rows.len() as u64;
+                    }
+                    Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                    Err(e) => {
+                        dirty_err = Some(e);
+                        break;
                     }
                 }
             }
-            Err(Error::NotCovered { .. }) => {}
-            Err(e) => report.findings.push(VerifyFinding {
+            if let Some(e) = dirty_err {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IndexMismatch,
+                    target: format!("{}.{}", table_def.name, ix.name),
+                    detail: format!("bitmap dirty-row reconciliation failed: {e}"),
+                });
+                continue;
+            }
+            total
+        };
+        if live_count != table_row_count {
+            report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
-                detail: format!("bitmap facet check failed: {e}"),
-            }),
+                detail: format!(
+                    "bitmap index matched {live_count} != table row count {table_row_count}"
+                ),
+            });
+        }
+        // Probe only the bounded sample set (<= 32 distinct values) with `counts: Vec::new()`,
+        // keeping memory O(sample_hits) instead of O(all distinct values).
+        for (sample_val, want_cnt) in &bitmap_samples[bi] {
+            check_verify_cancel(cancel)?;
+            let req = FacetRequest {
+                table: table_def.id,
+                rows: None,
+                rows_not: None,
+                filters: vec![FacetSelect::new(ix.id, 0, vec![sample_val.clone()])],
+                selections: Vec::new(),
+                counts: Vec::new(),
+            };
+            match ro.facet_counts_filtered(&req) {
+                Ok(fc) if fc.matched != *want_cnt => report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IndexMismatch,
+                    target: format!("{}.{}", table_def.name, ix.name),
+                    detail: format!(
+                        "bitmap count for {sample_val:?} is {}, expected {want_cnt}",
+                        fc.matched
+                    ),
+                }),
+                Err(Error::NotCovered { .. }) => break,
+                Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                Err(e) => report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IndexMismatch,
+                    target: format!("{}.{}", table_def.name, ix.name),
+                    detail: format!("bitmap sample check failed: {e}"),
+                }),
+                Ok(_) => {}
+            }
         }
     }
+    Ok(())
 }
 
 fn verify_json_bitmap_indexes(
@@ -544,8 +631,9 @@ fn verify_json_bitmap_indexes(
     json_ixs: &[(&IndexDef, ColumnId)],
     json_probes: &[Vec<(String, Value)>],
     table_row_count: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     report: &mut VerifyReport,
-) {
+) -> rizzdb_core::Result<()> {
     // Compute exact expected counts for sampled JSON bitmap probes in one bounded projected
     // column pass (`ADR-0101`).
     let mut json_expected: Vec<Vec<u64>> = json_probes
@@ -574,7 +662,11 @@ fn verify_json_bitmap_indexes(
             ix_proj_pos.push((ji, pos));
         }
         if let Err(e) = ro.scan_projected_chunks(table_def.id, &proj_cols, |batch| {
+            check_verify_cancel(cancel)?;
             for row_i in 0..batch.row_ids.len() {
+                if (row_i & 0x3f) == 0 {
+                    check_verify_cancel(cancel)?;
+                }
                 for &(ji, col_pos) in &ix_proj_pos {
                     let val = batch.columns[col_pos].get(row_i);
                     for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
@@ -590,6 +682,9 @@ fn verify_json_bitmap_indexes(
             }
             Ok(true)
         }) {
+            if matches!(e, Error::QueryCancelled { .. }) {
+                return Err(e);
+            }
             json_eval_scan_ok = false;
             report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IoError,
@@ -600,6 +695,7 @@ fn verify_json_bitmap_indexes(
     }
 
     for (ji, (ix, _)) in json_ixs.iter().enumerate() {
+        check_verify_cancel(cancel)?;
         report.indexes_checked += 1;
         match ro.json_bitmap_eval(ix.id, &[]) {
             Ok(all_cands) => {
@@ -615,6 +711,7 @@ fn verify_json_bitmap_indexes(
                 }
             }
             Err(Error::NotCovered { .. }) => continue,
+            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
             Err(e) => report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
@@ -623,6 +720,7 @@ fn verify_json_bitmap_indexes(
         }
         if json_eval_scan_ok {
             for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
+                check_verify_cancel(cancel)?;
                 let want_cnt = json_expected[ji][pi];
                 let pred = [JsonBitmapPred::Values {
                     path: path.as_str(),
@@ -638,6 +736,7 @@ fn verify_json_bitmap_indexes(
                         ),
                     }),
                     Err(Error::NotCovered { .. }) => break,
+                    Err(e @ Error::QueryCancelled { .. }) => return Err(e),
                     Err(e) => report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::IndexMismatch,
                         target: format!("{}.{}", table_def.name, ix.name),
@@ -648,6 +747,7 @@ fn verify_json_bitmap_indexes(
             }
         }
     }
+    Ok(())
 }
 
 fn verify_fts_indexes(
@@ -655,11 +755,14 @@ fn verify_fts_indexes(
     table_def: &TableDef,
     fts_ixs: &[(&IndexDef, &[ColumnId])],
     fts_samples: &[BTreeMap<String, usize>],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     report: &mut VerifyReport,
-) {
+) -> rizzdb_core::Result<()> {
     for (fi, (ix, _)) in fts_ixs.iter().enumerate() {
+        check_verify_cancel(cancel)?;
         report.indexes_checked += 1;
         for (term, want_cnt) in &fts_samples[fi] {
+            check_verify_cancel(cancel)?;
             match ro.fts_exact_term_count_by_id(ix.id, term) {
                 Ok(got_cnt) if got_cnt != *want_cnt as u64 => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
@@ -669,6 +772,7 @@ fn verify_fts_indexes(
                     ),
                 }),
                 Err(Error::NotCovered { .. }) => break,
+                Err(e @ Error::QueryCancelled { .. }) => return Err(e),
                 Err(e) => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
                     target: format!("{}.{}", table_def.name, ix.name),
@@ -678,6 +782,7 @@ fn verify_fts_indexes(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -754,6 +859,150 @@ mod tests {
             .expect_err("cross-structure verify must honour cancellation");
         assert!(matches!(err, Error::QueryCancelled { .. }));
         drop(ro);
+        engine.close().expect("close");
+    }
+
+    #[test]
+    fn verify_high_cardinality_bitmap_cancel_and_fts_overlay_budget() {
+        use rizzdb_core::ctx::{Resources, SharedResources};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TightRes {
+            budget: usize,
+            used: AtomicUsize,
+        }
+        impl Resources for TightRes {
+            fn check_cancel(&self) -> rizzdb_core::Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+                let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                if next > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next,
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0));
+        let cfg = EngineConfig {
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).expect("create engine");
+        let (tbl, _) = engine
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "body".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .expect("create table");
+        engine
+            .create_bitmap_index(
+                "ix_bm",
+                tbl,
+                &[rizzdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: None,
+                }],
+            )
+            .expect("create bitmap");
+        engine
+            .create_fulltext_index("ix_fts", tbl, vec![ColumnId::new(2)])
+            .expect("create fts");
+
+        let mut tx = engine.begin();
+        for i in 0..120i64 {
+            let unique_words: String = (0..25).map(|w| format!("w{i}_{w} ")).collect();
+            tx.insert(
+                tbl,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("cat_{i:04}")),
+                    Value::text(&format!("alpha {unique_words}")),
+                ]),
+            )
+            .expect("insert");
+        }
+        tx.commit().expect("commit").expect("committed");
+        engine.checkpoint_flushing().expect("checkpoint");
+
+        // 1. Bounded-sample bitmap verification succeeds with zero findings, and `verify_cancellable_arc`
+        // propagates `QueryCancelled`.
+        let report = engine
+            .verify_cancellable_arc(VerifyOptions::default(), None)
+            .expect("verify ok");
+        assert!(
+            report.findings.is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(report.indexes_checked >= 2);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let err = engine
+            .verify_cancellable_arc(VerifyOptions::default(), Some(cancelled))
+            .expect_err("cancelled verify must fail");
+        assert!(matches!(err, Error::QueryCancelled { .. }));
+
+        // 2. Pin a snapshot, update existing FTS rows post-snapshot, and verify `fts_exec_snapshot`
+        // meters its historical `FtsDelta` overlay against statement `Resources`.
+        let pinned = engine.begin_read_only();
+        let mut wtx = engine.begin();
+        for i in 0..120u64 {
+            wtx.update(
+                tbl,
+                rizzdb_core::RowId::new(i),
+                Row::new(vec![
+                    Value::Int64(i as i64),
+                    Value::text(&format!("cat_{i:04}")),
+                    Value::text("updated_body"),
+                ]),
+            )
+            .expect("update dirty");
+        }
+        wtx.commit().expect("commit").expect("committed");
+
+        let tight = Arc::new(TightRes {
+            budget: 4 * 1024,
+            used: AtomicUsize::new(0),
+        });
+        let _guard = pinned.enter_statement(SharedResources::new(tight.clone()));
+        let err = pinned
+            .fts_rank("ix_fts", "alpha", None, 10)
+            .expect_err("FtsDelta overlay exceeding budget must fail");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+        drop(_guard);
+        drop(pinned);
         engine.close().expect("close");
     }
 }
