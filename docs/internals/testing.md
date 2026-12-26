@@ -19,17 +19,120 @@ oracles alongside ordinary unit tests.
    (`RIZZDB_STORAGE`, `RIZZDB_LSM_TINY`) stay behind `testing` / `verify` Cargo features so
    production and benchmark binaries never compile test hooks.
 
-## 2. Verification Layers
+## 2. Testing Tiers & CI Cadence
 
-| Layer | Suites & Locations | What It Proves |
-| --- | --- | --- |
-| **1. Fast Push Gate** | Unit tests (`src/`), grouped `tests/fast/` & `tests/suite/`, SLT (`rizzdb-query/tests/slt/`), `roaring_calibration`, `tls_calibration`, `alloc_telemetry`, `shuttle_` (`rizzdb-txn`) & `--cfg loom` type-check, `xtask check-disallowed`, `xtask health --check`, `records.py check`, `compat-smoke.py` | Codec/type/planner invariants, fast `SimVfs` recovery, `pgwire` & server lifecycles, SQL edge cases, Roaring/TLS/server `CountingAlloc` calibration, lint/doc/dependency/structural ratchets, live PG 19 + SQLAlchemy/psycopg smoke. |
-| **2. Oracles & Differentials** | `tests/diff/`, `sql_oracle_harness/`, `spill_oracle_harness/`, `ltm-oracle` (larger-than-memory spill), `rizzdb-bench::drift_oracle` (`N`-vs-`4N` `CountingAlloc` coverage across every `DataType`), stateful shrinking & metamorphic suites, type-agreement oracle, resource-cap oracle (`rizzdb-bench/tests/resource/`), `release-checked` `lsm-tiny` & `storage-column` | Row/column/index/model equivalence, spill & LTM equivalence + zero leaked `MemoryManager` reservations, bounded `CountingAlloc` memory drift, strict type/wire agreement, bounded RAM/time under generated hostile SQL. |
-| **3. Simulation, Concurrency & Faults** | Whole-engine simulator (`rizzdb-experiment sim`, 1M ops nightly / 10M weekly), `loom` (`--cfg loom` across `core`/`log`/`store`/`txn`/`lsm`/`index`), `shuttle` + `SimExecutor` (`--cfg shuttle`), `hostile_env`, `verify_scrub`, ASan/LSan/TSan/Miri, `CountingAlloc` & `stats_alloc` memory-bound binaries, `real-fs-crash.py` (1,000 `SIGKILL` + LazyFS cycles) | Zero lost committed writes, crash-consistency across kill/power-loss/bit-rot, race/deadlock/memory-safety freedom, bounded RSS. |
-| **4. Decoders & Fuzzing** | `fuzz/` (`cargo-fuzz` targets + committed corpus), `fuzz-smoke.py` nightly, sharded `fuzz-weekly.yml` | Panic- and OOM-free decoding across SQL, `pgwire`, `core` parsers, WAL, manifest, `.run`, `.seg`, `.blb`, and spill formats. |
-| **5. Real-World PG & Cross-OS** | `verify-pg-compat.py` (`pg_regress` suite, SQLancer, SQLsmith, Hermitage/Elle, `pg_isolation` specs), `verify-blackbox.py`, `test-pg-drivers.py`, `verify-orm-compat.py` (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`), `macos-smoke.yml` | End-to-end PostgreSQL 19 client/ORM parity, black-box fault handling (`EMFILE`, `ENOSPC`, corruption), and macOS/BSD POSIX parity. |
+Tests are split into speed- and depth-bounded tiers so local iteration stays instant while
+expensive exhaustive sweeps run automatically on schedule:
 
-## 3. Everyday Commands
+| Tier & Cadence | Where It Runs | Profile & Bounds | What Runs |
+| --- | --- | --- | --- |
+| **Tier 0 — Local Iteration** | Developer / devbox (`cargo nextest run -p <crate> --profile ci`) | `dev` (`debug = 0`), per-test `5 s` timeout | Unit tests (`src/`), grouped `tests/fast/` & `tests/suite/`, `cargo clippy`, `cargo xtask`. |
+| **Tier 1 — Push Gate** | Every push to `main` (`ci.yml`, `records.yml`, `scripts.yml`; locally via `scripts/check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `cargo fmt`, `clippy --all-targets` & `--lib --bins`, `xtask check-disallowed`, `xtask count-lines`, `xtask health --check`, `cargo doc`, `experimental/` check, `records.py check`, fast/suite/SLT tests, `roaring_calibration`, `tls_calibration`, `alloc_telemetry`, `shuttle_` (`rizzdb-txn`), `--cfg loom` type-check, and live PG 19 + SQLAlchemy/psycopg smoke (`compat-smoke.py`). |
+| **Tier 2 — Pre-Nightly & Differentials** | Local deeper check (`check-closeout.py --pre-nightly` / `--differentials`) & daily `nightly.yml` | `release-checked` (optimized + `debug_assertions`) & `[profile.differentials]`, uncapped seeds | `tests/slow/`, `tests/diff/` (`sql_oracle`, `spill_oracle`), `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `alloc_telemetry`, `resource-cap` hostile SQL oracle. |
+| **Tier 3 — Daily Deep Verification** | Scheduled daily (`nightly.yml`, `crash-campaign.yml`) & on-demand `workflow_dispatch` | `release` / `release-checked`, uncapped seeds, rotating seed windows | Full `nextest` matrix, `loom_` models (`core`/`log`/`store`/`txn`/`lsm`/`index`), `shuttle_`, `ltm-oracle` (larger-than-memory spill), `fuzz-smoke.py`, 1M-op whole-engine `sim`, daily rotating crash campaign (`crash-campaign.yml`), `real-fs-crash.py` (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 compatibility (`pg_regress`, SQLancer, SQLsmith, Hermitage/Elle, `pg_isolation`), `verify-blackbox.py`, drivers & full ORM matrix. |
+| **Tier 4 — Weekly Campaigns & Cross-OS** | Scheduled weekly (`sim-weekly.yml`, `fuzz-weekly.yml`, `test-strength-weekly.yml`, `macos-smoke.yml`) | Rotating non-overlapping seed windows, multi-minute fuzz shards, nightly Rust for coverage | `>= 10M`-op weekly whole-engine simulation (`sim-weekly.yml`), sharded deep `cargo-fuzz` (`fuzz-weekly.yml`), branch coverage (`llvm-cov --branch`) and targeted mutation testing (`cargo-mutants` in `test-strength-weekly.yml`), and macOS/BSD POSIX smoke (`macos-smoke.yml`). |
+
+## 3. Tools & Oracles Explained
+
+Each tool targets a distinct failure class that ordinary unit tests miss:
+
+### Deterministic Simulation & Real-FS Crash Testing
+
+- **`SimVfs` & `SimClock` (`rizzdb-log`):** In-memory virtual filesystem and deterministic clock.
+  Injects torn writes, dropped unsynced writes, `ENOSPC`, `EIO`, and crash-at-every-operation
+  faults in milliseconds, reproducing any failure from a single `RIZZDB_SEED`.
+- **Whole-engine simulator (`rizzdb-experiment sim`):** Drives randomized multi-client DDL/DML,
+  checkpoints, compactions, flushes, and simulated crashes against an independent sequential model
+  (`tests/model`) to prove zero lost committed writes and intact indexes (`1M` ops nightly, `10M`
+  ops weekly).
+- **Crash campaign (`crash-campaign.yml`):** Daily multi-seed crash sweep across row/column
+  storage and fault configurations over rotating non-overlapping seed windows.
+- **`real-fs-crash.py` (`SIGKILL` + `LazyFS`):** Complements `SimVfs` by testing real Linux
+  syscalls and page-cache durability: sends real `SIGKILL` signals to `rizzdb-server` and runs
+  over **LazyFS** (a FUSE filesystem that explicitly drops un-`fsync`ed writes on crash) to catch
+  missing `fsync`/directory-sync bugs that in-memory simulations could miss.
+- **`verify_scrub` & `hostile_env`:** Exercises online/offline `VERIFY` and background scrubbing
+  under bit-rot, truncated files, `EMFILE`, and `ENOSPC`, verifying corruption detection without
+  misclassifying transient I/O errors as corruption.
+
+### Concurrency & Memory-Safety Verifiers
+
+- **`Loom` (`--cfg loom`):** Exhaustive concurrency model checker for small lock-free/atomic
+  state machines (such as `MemoryManager`, lock primitives, and commit-flag protocols). Explores
+  every legal atomic memory-ordering interleaving under the C++11/Rust memory model; uses
+  `LoomVfs`, never `SimVfs`.
+- **`Shuttle` + `SimExecutor` (`--cfg shuttle`):** Randomized concurrency scheduler (PCT
+  algorithm) that scales to full multi-threaded `EngineInner` transactions over `SimVfs` to catch
+  races, livelocks, and deadlocks that exhaustive `Loom` cannot reach.
+- **`ASan` / `LSan` / `TSan`:** Compiler sanitizers run nightly to catch out-of-bounds memory
+  accesses, leaks, and low-level data races at native speed.
+- **`Miri`:** Rust's abstract-machine interpreter run nightly over unsafe/low-level modules (such
+  as `crates/rizzdb-core/src/memory/alloc.rs`) to detect undefined behavior, aliasing violations
+  (Stacked/Tree Borrows), and uninitialized reads.
+
+### SQL & Transaction Correctness Oracles
+
+- **Reference model (`tests/model`) & multi-storage differentials (`RIZZDB_STORAGE=column`,
+  `RIZZDB_LSM_TINY=1`):** Compares `Row` (LSM), `Column`, and `ScanOnly` execution paths against a
+  simple in-memory reference model; `RIZZDB_LSM_TINY=1` forces tiny memtables/runs so flush,
+  compaction, and multi-level merge bugs trigger on small datasets.
+- **`SLT` (`rizzdb-query/tests/slt/`) & `pg_regress` (`verify-pg-compat.py`):** Large curated SQL
+  conformance suites verifying standard SQL and PostgreSQL 19 behavior (types, casts, NULL/3VL,
+  joins, aggregates, windows, CTEs, DDL).
+- **`sql_oracle_harness` (`tests/diff/sql_oracle.rs`):** Seed-driven randomized differential
+  oracle checking `RizzRow`, `RizzColumn`, `ScanOnlyReader`, and SQLite 3 across memtables,
+  checkpoints, `ALTER TABLE`, secondary indexes, and compaction, plus adversarial never-panics
+  sweeps.
+- **SQLancer (`NoREC` / `DQE` / `TLP`) & SQLsmith (`scripts/sqlancer_oracles.py`):**
+  - *NoREC (Non-optimizing Reference Engine Construction):* compares an optimized filtered query
+    against a full-scan expression rewrite to catch index/predicate-pushdown bugs.
+  - *TLP (Ternary Logic Partitioning):* splits a query into `WHERE p`, `WHERE NOT p`, and
+    `WHERE p IS NULL` and checks that their union matches the unfiltered table.
+  - *DQE (Differential Query Execution):* checks that `SELECT`, `UPDATE`, and `DELETE` evaluate
+    the same predicate identically.
+  - *SQLsmith:* generates random complex SQL ASTs and compares results and `SQLSTATE` errors
+    differentially against live PostgreSQL 19.
+- **Hermitage / Elle & `pg_isolation`:** Verifies MVCC Snapshot Isolation anomalies (dirty/lost
+  updates, write skew boundaries, phantom reads, concurrent DDL/DML schedules) against PostgreSQL
+  isolation expectations.
+- **Real drivers & ORMs (`test-pg-drivers.py`, `verify-orm-compat.py`, `verify-blackbox.py`):**
+  Exercises `pgwire`, SCRAM-SHA-256, TLS, `COPY`, prepared statements, and real client libraries
+  (`psql`, `psycopg`, `sqlx`, SQLAlchemy, Drizzle) plus black-box process/OS fault handling.
+
+### Memory, Spill & Resource-Bound Oracles
+
+- **`CountingAlloc` & `QueryAllocScope` (`rizzdb-core`):** Generic `GlobalAlloc` wrapper with
+  exact live/peak tracking, an optional one-shot hard cap (`set_cap`), and batched per-query
+  telemetry (`alloc_telemetry`).
+- **Drift Oracle (`rizzdb-bench::drift_oracle`):** Runs core `O(N)` workloads at scale `N` and
+  `4N` across every `DataType` under `CountingAlloc`, asserting `delta_tracked >= 0.75 * delta_actual`
+  and zero post-drop leaks so untracked allocations fail deterministically.
+- **Calibration suites (`roaring_calibration`, `tls_calibration`):** Verify that wrapped
+  third-party crates (`roaring`, `rustls`) stay within their calibrated memory-accounting models
+  under `CountingAlloc`.
+- **`spill_oracle_harness` & `ltm-oracle`:** Compare tight-budget spilled execution (sorts, hash
+  joins, hash aggregates, window functions, `PreAggJoin`, recursive CTEs) against unconstrained
+  in-memory results, verifying exact row equivalence and zero leaked `MemoryManager` reservations;
+  `ltm-oracle` exercises datasets many times larger than the configured RAM budget.
+- **Resource-cap oracle (`rizzdb-bench/tests/resource/`):** Runs generated hostile SQL under
+  strict memory and time ceilings to catch algorithmic blowups and OOM traps.
+
+### Fuzzing, Static Guardrails & Test Strength
+
+- **`cargo-fuzz` (`fuzz/`, `fuzz-smoke.py`, `fuzz-weekly.yml`):** Coverage-guided libFuzzer
+  targets with committed corpora across SQL, `pgwire`, `core` parsers, WAL, manifest, `.run`,
+  `.seg`, `.blb`, and spill decoders — proving panic- and OOM-free handling of arbitrary untrusted
+  bytes.
+- **Static guardrails (`cargo xtask check-disallowed`, `cargo xtask health --check`):** AST- and
+  token-level CI gates enforcing `unsafe` confinement, deterministic seams (no ambient `std::fs`,
+  clocks, or `std::sync` locks), `ADR-0113` memory-accounting rules, crate dependency direction,
+  and structural health ratchets (`docs/project/health-baseline.json`).
+- **Branch coverage (`llvm-cov --branch`) & mutation testing (`cargo-mutants`):** Run weekly in
+  `test-strength-weekly.yml` across recovery, durability, storage, and spill crates to measure
+  branch coverage and verify that tests actually fail when production conditions/operators are
+  mutated (catching weak assertions and dead test paths).
+
+## 4. Everyday Commands
 
 ```bash
 # Fast iteration on one crate (set RUSTFLAGS below to reuse check-closeout.py's mold cache)
@@ -57,7 +160,7 @@ Other targeted suites:
 - Performance A/B (same host): `scripts/bench-smoke.py` (release A/B on `oltp-embedded`, `fts-probe`, `eshop-analytics`, `items`).
 - Replay an oracle across commits: `scripts/oracle-at.py resource <fix>^ <fix> --seeds 2`.
 
-## 4. Reproducing Failures
+## 5. Reproducing Failures
 
 ```bash
 # Exact randomized seed (overrides RIZZDB_SEED_CAP)
@@ -78,7 +181,7 @@ RIZZDB_SEED=<seed> RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle car
 Set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `2`) when attaching a debugger (`[profile.dev]`
 defaults to `debug = 0` for fast incremental builds).
 
-## 5. Checklist When Adding Tests
+## 6. Checklist When Adding Tests
 
 1. **Pick the cheapest tier with real signal:** deterministic unit / `tests/fast/` / `tests/suite/`
    stay under 1 s (`[profile.ci]` kills at 5 s); multi-storage sweeps go in `tests/diff/`;
