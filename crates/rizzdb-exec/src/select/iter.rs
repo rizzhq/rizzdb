@@ -1012,31 +1012,73 @@ pub(super) fn remap_slot_map(
 }
 
 /// Phase-2 streaming iterator for two-phase Top-N late materialization: fetches full columns,
-/// JSON projections, and FTS columns in bounded `RowId` chunks (`LATE_FETCH_CHUNK`) so wide-row
-/// high-`LIMIT` queries stay within tight query memory budgets.
+/// JSON projections, and FTS columns using the shared [`crate::spill::AdaptiveChunker`] with
+/// speculative chunk-halving retry down to 1 row so wide-row high-`LIMIT` queries stay within
+/// tight query memory budgets (`ADR-0080`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct LateMaterializeIter<'a> {
-    pub(super) plan: &'a SelectPlan,
-    pub(super) table: &'a TableSource,
-    pub(super) compiled: Arc<Compiled>,
-    pub(super) env: Env<'a>,
-    pub(super) storage: &'a dyn Storage,
-    pub(super) order: Vec<RowId>,
-    pub(super) pos: usize,
-    pub(super) _order_held: Reservation<'a>,
+    plan: &'a SelectPlan,
+    table: &'a TableSource,
+    compiled: Arc<Compiled>,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    order: Vec<RowId>,
+    pos: usize,
+    chunker: crate::spill::AdaptiveChunker,
+    first_batch: Option<ResultBatch>,
+    cur_batch_held: Reservation<'a>,
+    _order_held: Reservation<'a>,
+    done: bool,
 }
 
-impl Iterator for LateMaterializeIter<'_> {
-    type Item = Result<ResultBatch>;
+impl<'a> LateMaterializeIter<'a> {
+    pub(super) fn new(
+        plan: &'a SelectPlan,
+        table: &'a TableSource,
+        compiled: Arc<Compiled>,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        order: Vec<RowId>,
+        order_held: Reservation<'a>,
+    ) -> Self {
+        let chunker =
+            crate::spill::AdaptiveChunker::new(16, 256, crate::spill::OUT_BATCH_BYTES, env.rc);
+        Self {
+            plan,
+            table,
+            compiled,
+            env,
+            storage,
+            order,
+            pos: 0,
+            chunker,
+            first_batch: None,
+            cur_batch_held: Reservation::new(env.rc),
+            _order_held: order_held,
+            done: false,
+        }
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        const LATE_FETCH_CHUNK: usize = 256;
-        while self.pos < self.order.len() {
-            let end = (self.pos + LATE_FETCH_CHUNK).min(self.order.len());
-            let chunk_order = &self.order[self.pos..end];
-            self.pos = end;
-            let res: Result<Option<ResultBatch>> = (|| {
-                self.env.rc.check_cancel()?;
+    /// Materializes the first output batch while the caller's `SpeculativeGuard` is active so
+    /// wide rows that cannot fit even at 1 row fall back cleanly to spilling `RunSorter`.
+    pub(super) fn prime_first_batch(&mut self) -> Result<()> {
+        if let Some(batch) = self.next_inner()? {
+            self.first_batch = Some(batch);
+        }
+        Ok(())
+    }
+
+    fn next_inner(&mut self) -> Result<Option<ResultBatch>> {
+        self.cur_batch_held.clear();
+        let metered = self.env.rc.metered();
+        while !self.done && self.pos < self.order.len() {
+            self.env.rc.check_cancel()?;
+            let avail = self.order.len() - self.pos;
+            let take = self.chunker.chunk_size().min(avail);
+            let chunk_order = &self.order[self.pos..self.pos + take];
+            let can_retry = take > 1 && metered;
+            let res: Result<Option<(ResultBatch, usize)>> = (|| {
+                let _spec = can_retry.then(|| rizzdb_core::ctx::SpeculativeGuard::new(self.env.rc));
                 let mut sorted_ids = chunk_order.to_vec();
                 sorted_ids.sort_unstable();
                 let t = self.table;
@@ -1058,6 +1100,7 @@ impl Iterator for LateMaterializeIter<'_> {
                 if batch.row_ids.is_empty() {
                     return Ok(None);
                 }
+                let fetched_bytes = columns_bytes(&batch.columns, batch.row_ids.len());
                 let input_rb = if batch.columns.is_empty() {
                     nulls(batch.row_ids.len())
                 } else {
@@ -1071,16 +1114,45 @@ impl Iterator for LateMaterializeIter<'_> {
                     out_cols.push(declared(c, dt)?);
                 }
                 let out_rb = ResultBatch::new(out_cols);
-                Reservation::new(self.env.rc)
-                    .grow(columns_bytes(out_rb.columns(), out_rb.len()))?;
-                Ok(Some(out_rb))
+                let out_bytes = columns_bytes(out_rb.columns(), out_rb.len());
+                if metered {
+                    self.cur_batch_held.grow(out_bytes)?;
+                }
+                Ok(Some((out_rb, out_bytes.max(fetched_bytes))))
             })();
             match res {
-                Ok(Some(rb)) => return Some(Ok(rb)),
-                Ok(None) => continue,
-                Err(e) => return Some(Err(e)),
+                Ok(Some((rb, observed_bytes))) => {
+                    self.pos += take;
+                    self.chunker
+                        .observe_batch(rb.len(), observed_bytes, self.env.rc);
+                    return Ok(Some(rb));
+                }
+                Ok(None) => {
+                    self.pos += take;
+                    self.chunker.observe_empty(self.env.rc);
+                }
+                Err(Error::MemoryBudgetExceeded { .. }) if can_retry => {
+                    self.cur_batch_held.clear();
+                    self.chunker.halve_on_oom(take);
+                }
+                Err(e) => {
+                    self.cur_batch_held.clear();
+                    self.done = true;
+                    return Err(e);
+                }
             }
         }
-        None
+        Ok(None)
+    }
+}
+
+impl Iterator for LateMaterializeIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(batch) = self.first_batch.take() {
+            return Some(Ok(batch));
+        }
+        self.next_inner().transpose()
     }
 }

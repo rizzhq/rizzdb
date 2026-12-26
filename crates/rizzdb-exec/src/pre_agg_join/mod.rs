@@ -433,12 +433,9 @@ impl PreAggJoin {
             );
         }
         let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
-        let has_unprescanned = prescanned.iter().any(Option::is_none);
         let mut lookup =
             StreamingDimLookup::new(self, prescanned, prescan_held, env, storage, iter);
-        if has_unprescanned {
-            lookup.prime_first_batch()?;
-        }
+        lookup.prime_first_batch()?;
         Ok(Some(Box::new(lookup)))
     }
 

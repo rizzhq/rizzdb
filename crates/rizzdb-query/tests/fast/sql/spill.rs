@@ -2445,3 +2445,192 @@ fn exec_core_r8_speculative_spill_chunking_metering_and_cancel_fixes() {
 
     assert_no_query_spill_files(&vfs, "exec_core_r8_fixes");
 }
+
+#[test]
+fn exec_core_r9_adaptive_chunker_and_fanout_join_oracle() {
+    for (seed, suffix) in [(0x6aa1_u64, ""), (0x6aa0_u64, " WITH (storage = 'column')")] {
+        let vfs = Arc::new(SimVfs::new(seed));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        let big_pool = Arc::new(QueryMemoryPool::new(64 * 1024 * 1024));
+
+        // 1. Two-dim prescanned wide-payload star PreAggJoin under tight pool:
+        //    `StreamingDimLookup` uses shared `AdaptiveChunker` + `prime_first_batch` even when
+        //    both dimensions are prescanned, so wide joined batches chunk cleanly or fall back.
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE d1 (id INT PRIMARY KEY, p1 TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE d2 (id INT PRIMARY KEY, p2 TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE f_star (id INT PRIMARY KEY, k1 INT NOT NULL, k2 INT NOT NULL, v INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let p1 = "a".repeat(1_500);
+        let p2 = "b".repeat(1_500);
+        let d1_rows: Vec<String> = (1..=16_i64)
+            .map(|i| format!("({i}, '{p1}-{i:02}')"))
+            .collect();
+        let d2_rows: Vec<String> = (1..=16_i64)
+            .map(|i| format!("({i}, '{p2}-{i:02}')"))
+            .collect();
+        let f_rows: Vec<String> = (0..512_i64)
+            .map(|i| format!("({i}, {}, {}, {})", (i % 16) + 1, ((i / 16) % 16) + 1, i))
+            .collect();
+        insert_chunked(&engine, "d1", &d1_rows);
+        insert_chunked(&engine, "d2", &d2_rows);
+        insert_chunked(&engine, "f_star", &f_rows);
+
+        let star_sql = "SELECT d1.id, d2.id, d1.p1, d2.p2, SUM(f.v) \
+                        FROM f_star f \
+                        JOIN d1 ON f.k1 = d1.id \
+                        JOIN d2 ON f.k2 = d2.id \
+                        GROUP BY d1.id, d2.id, d1.p1, d2.p2 \
+                        ORDER BY d1.id, d2.id";
+        let (want_star, _, _) = stream_under_pool(&engine, &big_pool, star_sql);
+        assert_eq!(want_star.len(), 256);
+        let tight_star = Arc::new(QueryMemoryPool::new(128 * 1024));
+        let (got_star, _, _) = stream_under_pool(&engine, &tight_star, star_sql);
+        assert_eq!(
+            got_star, want_star,
+            "2-dim prescanned star PreAggJoin mismatch"
+        );
+        assert_eq!(tight_star.used(), 0);
+
+        // 2. Unindexed wide-TEXT Top-N (`LateMaterializeIter`) under tight pool:
+        //    900 rows (>= 4 * LIMIT 200) triggers `try_run_late_top_n`; 200 winning rows × 2 KiB
+        //    = ~400 KiB would OOM under fixed `LATE_FETCH_CHUNK = 256`; `AdaptiveChunker` chunks
+        //    cleanly under 128 KiB (or falls back to spilling `RunSorter`).
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE wide_topn (id INT PRIMARY KEY, score INT NOT NULL, body TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let body = "w".repeat(2_048);
+        let topn_rows: Vec<String> = (1..=900_i64)
+            .map(|i| format!("({i}, {}, '{body}-{i:04}')", (i * 37) % 1_000))
+            .collect();
+        insert_chunked(&engine, "wide_topn", &topn_rows);
+
+        let topn_sql =
+            "SELECT id, score, body FROM wide_topn ORDER BY score DESC, id ASC LIMIT 200";
+        let (want_topn, _, _) = stream_under_pool(&engine, &big_pool, topn_sql);
+        assert_eq!(want_topn.len(), 200);
+        let tight_topn = Arc::new(QueryMemoryPool::new(128 * 1024));
+        let (got_topn, _, _) = stream_under_pool(&engine, &tight_topn, topn_sql);
+        assert_eq!(
+            got_topn, want_topn,
+            "wide LateMaterializeIter Top-N mismatch"
+        );
+        assert_eq!(tight_topn.used(), 0);
+
+        // 3. Intra-probe-row high-fanout join cursor oracle (> CHUNK_PAIRS=4096 matches on 1 key)
+        //    across INNER, LEFT, RIGHT, FULL, SEMI (EXISTS), ANTI (NOT EXISTS), testing residual
+        //    hits in chunk 2 only, in both chunks, and in neither chunk, under normal + tight pool.
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE p_skew (id INT PRIMARY KEY, k INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE b_skew (id INT PRIMARY KEY, k INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO p_skew VALUES (1, 1), (2, 1), (3, 2)").unwrap();
+        let mut b_rows: Vec<String> = (1..=4_600_i64).map(|i| format!("({i}, 1)")).collect();
+        b_rows.push("(9999, 3)".to_owned());
+        insert_chunked(&engine, "b_skew", &b_rows);
+
+        let fanout_queries = [
+            // Matches only in chunk 2 (> 4096).
+            "SELECT p.id, b.id FROM p_skew p JOIN b_skew b ON p.k = b.k AND b.id = 4500 ORDER BY p.id, b.id",
+            "SELECT p.id, b.id FROM p_skew p LEFT JOIN b_skew b ON p.k = b.k AND b.id = 4500 ORDER BY p.id, b.id",
+            "SELECT p.id, b.id FROM p_skew p RIGHT JOIN b_skew b ON p.k = b.k AND b.id = 4500 WHERE b.id IN (1, 4500, 9999) ORDER BY p.id, b.id",
+            "SELECT p.id, b.id FROM p_skew p FULL JOIN b_skew b ON p.k = b.k AND b.id = 4500 WHERE p.id IS NOT NULL OR b.id = 9999 ORDER BY p.id, b.id",
+            "SELECT p.id FROM p_skew p WHERE EXISTS (SELECT 1 FROM b_skew b WHERE b.k = p.k AND b.id = 4500) ORDER BY p.id",
+            "SELECT p.id FROM p_skew p WHERE NOT EXISTS (SELECT 1 FROM b_skew b WHERE b.k = p.k AND b.id = 4500) ORDER BY p.id",
+            // Matches in BOTH chunk 1 and chunk 2.
+            "SELECT p.id, b.id FROM p_skew p LEFT JOIN b_skew b ON p.k = b.k AND b.id IN (10, 4500) ORDER BY p.id, b.id",
+            "SELECT p.id FROM p_skew p WHERE EXISTS (SELECT 1 FROM b_skew b WHERE b.k = p.k AND b.id IN (10, 4500)) ORDER BY p.id",
+            "SELECT p.id FROM p_skew p WHERE NOT EXISTS (SELECT 1 FROM b_skew b WHERE b.k = p.k AND b.id IN (10, 4500)) ORDER BY p.id",
+            // Matches in NEITHER chunk (all 4600 candidates rejected by residual).
+            "SELECT p.id, b.id FROM p_skew p LEFT JOIN b_skew b ON p.k = b.k AND b.id = -1 ORDER BY p.id, b.id",
+            "SELECT p.id FROM p_skew p WHERE NOT EXISTS (SELECT 1 FROM b_skew b WHERE b.k = p.k AND b.id = -1) ORDER BY p.id",
+        ];
+        for sql in fanout_queries {
+            let (want, _, _) = stream_under_pool(&engine, &big_pool, sql);
+            let tight = Arc::new(QueryMemoryPool::new(128 * 1024));
+            let (got, _, _) = stream_under_pool(&engine, &tight, sql);
+            assert_eq!(got, want, "high-fanout ProbeCursor mismatch for `{sql}`");
+            assert_eq!(tight.used(), 0, "pool leak for `{sql}`");
+        }
+
+        // 4. Wide-payload CROSS JOIN with residual filter under tight pool + mid-fanout cancel.
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE cj_a (id INT PRIMARY KEY, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE cj_b (id INT PRIMARY KEY, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let cpad = "x".repeat(768);
+        let ca_rows: Vec<String> = (1..=16_i64)
+            .map(|i| format!("({i}, '{cpad}-a{i}')"))
+            .collect();
+        let cb_rows: Vec<String> = (1..=80_i64)
+            .map(|i| format!("({i}, '{cpad}-b{i}')"))
+            .collect();
+        insert_chunked(&engine, "cj_a", &ca_rows);
+        insert_chunked(&engine, "cj_b", &cb_rows);
+
+        let cj_sql = "SELECT a.id, b.id, LENGTH(a.pad) + LENGTH(b.pad) \
+                      FROM cj_a a CROSS JOIN cj_b b \
+                      WHERE (a.id + b.id) % 5 = 0 \
+                      ORDER BY a.id, b.id";
+        let (want_cj, _, _) = stream_under_pool(&engine, &big_pool, cj_sql);
+        let tight_cj = Arc::new(QueryMemoryPool::new(128 * 1024));
+        let (got_cj, _, _) = stream_under_pool(&engine, &tight_cj, cj_sql);
+        assert_eq!(got_cj, want_cj, "wide CROSS JOIN tight-pool mismatch");
+        assert_eq!(tight_cj.used(), 0);
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let st_cancel = Arc::new(
+            Statement::new()
+                .metered(Some(&tight_cj))
+                .with_cancel_flag(cancel_flag.clone()),
+        );
+        let prep_cj =
+            prepare_sql("SELECT p.id, b.id FROM p_skew p JOIN b_skew b ON p.k = b.k").unwrap();
+        let ro = engine.begin_read_only();
+        let mut seen = 0usize;
+        let res = st_cancel.run(&ro, || {
+            prep_cj.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item
+                    && !b.is_empty()
+                {
+                    seen += 1;
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        });
+        drop(ro);
+        assert!(seen >= 1);
+        assert!(
+            matches!(res, Err(Error::QueryCancelled { .. })),
+            "high-fanout join must observe cancel flag, got {res:?}"
+        );
+        assert_eq!(tight_cj.used(), 0);
+
+        assert_no_query_spill_files(&vfs, "exec_core_r9_oracle");
+    }
+}

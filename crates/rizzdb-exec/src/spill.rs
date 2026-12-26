@@ -43,6 +43,106 @@ pub(crate) fn row_bytes(row: &[Value]) -> usize {
     row.iter().map(value_bytes).sum::<usize>() + 24
 }
 
+/// Shared adaptive byte-budgeted chunk controller for streaming Stage-2 / late-materialization
+/// operators (`ADR-0080`).
+///
+/// Sizes each fetch/probe chunk from the maximum observed row width and `rc.remaining_bytes()`,
+/// clamping even on empty filtered chunks and halving down to 1 row on speculative
+/// `MemoryBudgetExceeded`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdaptiveChunker {
+    chunk_size: usize,
+    max_chunk: usize,
+    target_batch_bytes: usize,
+    observed_row_bytes: usize,
+}
+
+impl AdaptiveChunker {
+    /// Creates a new chunker starting conservatively at `initial.min(max_chunk).max(1)` when
+    /// `rc.metered()`, or `max_chunk.max(1)` when unmetered.
+    #[must_use]
+    pub(crate) fn new(
+        initial: usize,
+        max_chunk: usize,
+        target_batch_bytes: usize,
+        rc: &dyn Resources,
+    ) -> Self {
+        let max_chunk = max_chunk.max(1);
+        let mut this = Self {
+            chunk_size: if rc.metered() {
+                initial.clamp(1, max_chunk)
+            } else {
+                max_chunk
+            },
+            max_chunk,
+            target_batch_bytes: target_batch_bytes.max(4096),
+            observed_row_bytes: 0,
+        };
+        if rc.metered() {
+            this.chunk_size = this.compute_cap(rc.remaining_bytes()).min(this.chunk_size);
+        }
+        this
+    }
+
+    /// Current row count to attempt in the next chunk (always `>= 1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    /// Mutable access to the peak observed row width in bytes (for callers that also observe
+    /// wide rows rejected by a filter).
+    #[inline]
+    pub(crate) fn observed_row_bytes_mut(&mut self) -> &mut usize {
+        &mut self.observed_row_bytes
+    }
+
+    fn compute_cap(&self, remaining: Option<usize>) -> usize {
+        let row_est = self.observed_row_bytes.max(256);
+        let mut cap = self
+            .target_batch_bytes
+            .checked_div(row_est)
+            .unwrap_or(self.max_chunk)
+            .clamp(1, self.max_chunk);
+        if let Some(rem) = remaining {
+            let mem_cap = (rem / 4) / row_est;
+            cap = cap.min(mem_cap.max(1));
+        }
+        cap.max(1)
+    }
+
+    /// Records a successfully materialized chunk of `rows` rows totalling `bytes` and adjusts
+    /// the next chunk size (growing at most 2× per step up to the budget cap).
+    pub(crate) fn observe_batch(&mut self, rows: usize, bytes: usize, rc: &dyn Resources) {
+        let avg = bytes / rows.max(1);
+        self.observed_row_bytes = self.observed_row_bytes.max(avg);
+        if rc.metered() {
+            let cap = self.compute_cap(rc.remaining_bytes());
+            self.chunk_size = self.chunk_size.saturating_mul(2).min(cap).max(1);
+        }
+    }
+
+    /// Recomputes the chunk size after a chunk that produced zero surviving rows (clamping if
+    /// `observed_row_bytes` grew from wide filtered-out rows).
+    pub(crate) fn observe_empty(&mut self, rc: &dyn Resources) {
+        if rc.metered() {
+            let cap = self.compute_cap(rc.remaining_bytes());
+            self.chunk_size = self.chunk_size.saturating_mul(2).min(cap).max(1);
+        }
+    }
+
+    /// Halves the chunk size after a speculative `MemoryBudgetExceeded` on an `attempted`-row
+    /// chunk. Returns `true` if a smaller retry is possible (`attempted > 1`).
+    pub(crate) fn halve_on_oom(&mut self, attempted: usize) -> bool {
+        if attempted <= 1 {
+            return false;
+        }
+        self.chunk_size = (attempted / 2).max(1);
+        true
+    }
+}
+
 /// Canonical SQL hash of `vals` (using [`SqlSetKey`] so `-0.0 == 0.0`, `NaN == NaN`, and
 /// `Decimal` scale normalization agree with `HashSet<Vec<SqlSetKey>>`), mixed with `seed`.
 pub(crate) fn hash_key_values(vals: &[Value], seed: u64) -> u64 {

@@ -958,5 +958,5 @@ pub(super) enum SourceRows<'a> {
 pub(super) struct Pending {
     pub(super) step: usize,
     pub(super) batch: ResultBatch,
-    pub(super) start: usize,
+    pub(super) start: ProbeCursor,
 }

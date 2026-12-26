@@ -1055,7 +1055,137 @@ pub(super) fn pair_columns(
     }
 }
 
-/// Keeps the pairs whose residual is true.
+/// Explicit intra-probe-row cursor for bounded hash-join probe emission (`ADR-0080`).
+///
+/// Tracks progress inside a single probe row's match bucket (`prober.rows(row)[match_off..]`) so
+/// high-fanout skewed or `CROSS JOIN` matches always yield `<= CHUNK_PAIRS` (and byte-budgeted)
+/// batches while preserving exact `LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI` semantics across chunks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ProbeCursor {
+    /// Current probe row index within the active batch (`>= batch.len()` once exhausted).
+    pub(super) row: usize,
+    /// Offset within `prober.rows(row)` for the next match to examine.
+    pub(super) match_off: usize,
+    /// Whether `row` already kept at least one match in an earlier chunk.
+    pub(super) row_matched: bool,
+}
+
+/// Computes the maximum number of candidate match pairs to materialize in one probe chunk,
+/// bounded by [`CHUNK_PAIRS`], [`crate::spill::OUT_BATCH_BYTES`], and remaining query memory.
+pub(super) fn effective_chunk_pairs(env: &Env<'_>, h: &Hashed, batch: &ResultBatch) -> usize {
+    if !env.rc.metered() {
+        return CHUNK_PAIRS;
+    }
+    let probe_avg = columns_bytes(batch.columns(), batch.len())
+        .checked_div(batch.len())
+        .unwrap_or(0);
+    let build_avg = columns_bytes(&h.build.cols, h.build.len)
+        .checked_div(h.build.len)
+        .unwrap_or(0);
+    let pair_est = probe_avg
+        .saturating_add(build_avg)
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .max(64);
+    let mut cap = crate::spill::OUT_BATCH_BYTES
+        .checked_div(pair_est)
+        .unwrap_or(CHUNK_PAIRS)
+        .clamp(1, CHUNK_PAIRS);
+    if let Some(rem) = env.rc.remaining_bytes() {
+        let mem_cap = (rem / 4) / pair_est;
+        cap = cap.min(mem_cap.max(1));
+    }
+    cap.max(1)
+}
+
+/// Row-range summary returned by [`collect_probe_pairs`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProbeChunkSpan {
+    /// First probe row examined in this chunk.
+    pub(super) begin_row: usize,
+    /// Exclusive upper bound of probe rows that finished all their matches in this chunk.
+    pub(super) end_complete_row: usize,
+    /// When true, `cursor.row` (`== end_complete_row`) still has unexamined matches at `match_off`.
+    pub(super) partial_row: bool,
+}
+
+/// Collects up to `pair_cap` `(probe_row, build_row)` candidate pairs into `(pi, bi)` starting
+/// from `cursor`, charging index vectors against `held` and polling `env.rc.check_cancel()`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_probe_pairs(
+    env: &Env<'_>,
+    prober: &mut Prober<'_>,
+    n: usize,
+    cursor: &mut ProbeCursor,
+    pair_cap: usize,
+    held: &mut Reservation<'_>,
+    pi: &mut Vec<usize>,
+    bi: &mut Vec<usize>,
+) -> Result<ProbeChunkSpan> {
+    let pair_cap = pair_cap.max(1);
+    let begin_row = cursor.row;
+    let mut i = cursor.row;
+    let mut off = cursor.match_off;
+    let metered = env.rc.metered();
+    let pair_idx_bytes = 2 * std::mem::size_of::<usize>();
+    while i < n {
+        if ((i - begin_row) & 0xff) == 0 {
+            env.rc.check_cancel()?;
+        }
+        let rows = prober.rows(i);
+        let avail = rows.len().saturating_sub(off);
+        let room = pair_cap.saturating_sub(pi.len());
+        if avail > room {
+            if metered && room > 0 {
+                held.grow(room.saturating_mul(pair_idx_bytes))?;
+            }
+            pi.reserve(room);
+            bi.reserve(room);
+            for &r in &rows[off..off + room] {
+                pi.push(i);
+                bi.push(r);
+            }
+            cursor.row = i;
+            cursor.match_off = off + room;
+            return Ok(ProbeChunkSpan {
+                begin_row,
+                end_complete_row: i,
+                partial_row: true,
+            });
+        }
+        if avail > 0 {
+            if metered {
+                held.grow(avail.saturating_mul(pair_idx_bytes))?;
+            }
+            pi.reserve(avail);
+            bi.reserve(avail);
+            for &r in &rows[off..] {
+                pi.push(i);
+                bi.push(r);
+            }
+        }
+        i += 1;
+        off = 0;
+        if pi.len() >= pair_cap || i >= n {
+            cursor.row = i;
+            cursor.match_off = 0;
+            return Ok(ProbeChunkSpan {
+                begin_row,
+                end_complete_row: i,
+                partial_row: false,
+            });
+        }
+    }
+    cursor.row = i;
+    cursor.match_off = 0;
+    Ok(ProbeChunkSpan {
+        begin_row,
+        end_complete_row: i,
+        partial_row: false,
+    })
+}
+
+/// Keeps only pairs satisfying `step.residual`, metering the temporary candidate batch on a
+/// [`Reservation`] before evaluating the residual expression.
 pub(super) fn keep_residual(
     env: &Env<'_>,
     step: &Step,
@@ -1071,6 +1201,10 @@ pub(super) fn keep_residual(
         return Ok(());
     }
     let cand = ResultBatch::new(pair_columns(h, batch, pi, bi));
+    let mut cand_held = Reservation::new(env.rc);
+    if env.rc.metered() {
+        cand_held.grow(columns_bytes(cand.columns(), cand.len()))?;
+    }
     let mask = eval_column(res, &cand, env)?;
     let ColumnVec::Bool(bits) = mask.data() else {
         return Err(Error::InvalidQuery {
@@ -1091,11 +1225,12 @@ pub(super) fn keep_residual(
     }
     pi.truncate(k);
     bi.truncate(k);
+    drop(cand_held);
     Ok(())
 }
 
-/// Joins one probe batch, handing the joined rows to `out` in chunks of about
-/// [`CHUNK_PAIRS`].
+/// Joins one probe batch, handing the joined rows to `out` in bounded chunks of at most
+/// [`CHUNK_PAIRS`] pairs.
 pub(super) fn probe(
     env: &Env<'_>,
     step: &Step,
@@ -1103,98 +1238,163 @@ pub(super) fn probe(
     batch: &ResultBatch,
     out: &mut dyn FnMut(ResultBatch) -> Result<()>,
 ) -> Result<()> {
-    let mut start = 0;
-    while start < batch.len() {
-        if let Some(b) = probe_chunk(env, step, h, batch, &mut start)? {
+    let mut cursor = ProbeCursor::default();
+    while cursor.row < batch.len() {
+        if let Some(b) = probe_chunk(env, step, h, batch, &mut cursor)? {
             out(b)?;
         }
     }
     Ok(())
 }
 
-/// Joins `batch`'s probe rows from `*start` until about [`CHUNK_PAIRS`] pairs or the batch's
-/// end, moving `*start` past them: one bounded chunk of the joined rows (`None` when none is
-/// kept), so a join's output streams whatever its fan-out.
+/// Joins `batch`'s probe rows from `*cursor` up to `effective_chunk_pairs` (at most
+/// [`CHUNK_PAIRS`]) candidate pairs, advancing `*cursor` (including mid-row `match_off` on high
+/// fan-out) so a join's output streams with bounded memory whatever its skew or fan-out.
 pub(super) fn probe_chunk(
     env: &Env<'_>,
     step: &Step,
     h: &mut Hashed,
     batch: &ResultBatch,
-    start: &mut usize,
+    cursor: &mut ProbeCursor,
 ) -> Result<Option<ResultBatch>> {
     let _t = profile::timer(Phase::JoinProbe);
     let n = batch.len();
+    if cursor.row >= n {
+        return Ok(None);
+    }
     let key_cols = eval_join_keys(&step.probe_keys, batch, env)?;
     let keys: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
     let mut prober = Prober::new(&h.build.table, keys);
-    let mut pi: Vec<usize> = Vec::new();
-    let mut bi: Vec<usize> = Vec::new();
-    let begin = *start;
-    let mut i = begin;
-    loop {
-        for &r in prober.rows(i) {
-            pi.push(i);
-            bi.push(r);
-        }
-        if pi.len() < CHUNK_PAIRS && i + 1 < n {
-            i += 1;
-            continue;
-        }
-        break;
+    let pair_cap = effective_chunk_pairs(env, h, batch);
+    let mut held = Reservation::new(env.rc);
+    let metered = env.rc.metered();
+    let prev_first_matched = cursor.row_matched;
+    let mut pi = Vec::new();
+    let mut bi = Vec::new();
+    let ProbeChunkSpan {
+        begin_row,
+        end_complete_row,
+        partial_row,
+    } = collect_probe_pairs(
+        env,
+        &mut prober,
+        n,
+        cursor,
+        pair_cap,
+        &mut held,
+        &mut pi,
+        &mut bi,
+    )?;
+    let completed_rows = end_complete_row.saturating_sub(begin_row);
+    if completed_rows > 0 {
+        profile::count(Counter::JoinProbeRows, completed_rows as u64);
     }
-    profile::count(Counter::JoinProbeRows, (i + 1 - begin) as u64);
-    *start = i + 1;
-    let start = begin;
-    {
-        env.rc.check_cancel()?;
-        keep_residual(env, step, h, batch, &mut pi, &mut bi)?;
-        if matches!(step.kind, JoinKind::Right | JoinKind::Full) {
-            for &r in &bi {
-                bit_set(&mut h.matched, r);
+    env.rc.check_cancel()?;
+    keep_residual(env, step, h, batch, &mut pi, &mut bi)?;
+    if matches!(step.kind, JoinKind::Right | JoinKind::Full) {
+        for &r in &bi {
+            bit_set(&mut h.matched, r);
+        }
+    }
+    if matches!(step.kind, JoinKind::Left | JoinKind::Full) {
+        // Each completed probe row in `begin_row..end_complete_row`: its kept pairs, else itself
+        // with NULLs unless an earlier chunk already emitted a match for `begin_row`.
+        let est_out = pi.len().saturating_add(completed_rows);
+        if metered {
+            held.grow(est_out.saturating_mul(2 * std::mem::size_of::<usize>()))?;
+        }
+        let mut lo = Vec::with_capacity(est_out.min(CHUNK_PAIRS));
+        let mut ro = Vec::with_capacity(est_out.min(CHUNK_PAIRS));
+        let mut p = 0;
+        for row in begin_row..end_complete_row {
+            let at = lo.len();
+            while p < pi.len() && pi[p] == row {
+                lo.push(row);
+                ro.push(bi[p]);
+                p += 1;
+            }
+            let already = row == begin_row && prev_first_matched;
+            if lo.len() == at && !already {
+                lo.push(row);
+                ro.push(NONE);
             }
         }
-        if matches!(step.kind, JoinKind::Left | JoinKind::Full) {
-            // Each probe row of the chunk: its kept pairs, else itself with NULLs.
-            let mut lo = Vec::with_capacity(pi.len());
-            let mut ro = Vec::with_capacity(pi.len());
-            let mut p = 0;
-            for row in start..=i {
-                let at = lo.len();
-                while p < pi.len() && pi[p] == row {
-                    lo.push(row);
-                    ro.push(bi[p]);
-                    p += 1;
-                }
-                if lo.len() == at {
-                    lo.push(row);
-                    ro.push(NONE);
-                }
+        if partial_row {
+            let row = cursor.row;
+            let at = lo.len();
+            while p < pi.len() && pi[p] == row {
+                lo.push(row);
+                ro.push(bi[p]);
+                p += 1;
             }
-            pi = lo;
-            bi = ro;
-        } else if matches!(step.kind, JoinKind::Semi | JoinKind::Anti) {
-            // Each probe row once, by whether it kept a pair; the hashed side adds no column.
-            let keep = step.kind == JoinKind::Semi;
-            let mut lo = Vec::new();
-            let mut p = 0;
-            for row in start..=i {
-                let mut hit = false;
-                while p < pi.len() && pi[p] == row {
-                    hit = true;
-                    p += 1;
-                }
-                if hit == keep {
-                    lo.push(row);
-                }
-            }
-            bi = vec![NONE; lo.len()];
-            pi = lo;
+            let already = row == begin_row && prev_first_matched;
+            cursor.row_matched = already || lo.len() > at;
+        } else {
+            cursor.row_matched = false;
         }
-        if !pi.is_empty() {
-            let b = ResultBatch::new(pair_columns(h, batch, &pi, &bi));
-            if !b.is_empty() {
-                return Ok(Some(b));
+        pi = lo;
+        bi = ro;
+    } else if matches!(step.kind, JoinKind::Semi | JoinKind::Anti) {
+        let keep_semi = step.kind == JoinKind::Semi;
+        if metered {
+            held.grow(
+                completed_rows
+                    .saturating_add(usize::from(partial_row))
+                    .saturating_mul(2 * std::mem::size_of::<usize>()),
+            )?;
+        }
+        let mut lo = Vec::new();
+        let mut p = 0;
+        for row in begin_row..end_complete_row {
+            let mut hit = false;
+            while p < pi.len() && pi[p] == row {
+                hit = true;
+                p += 1;
             }
+            let already = row == begin_row && prev_first_matched;
+            if keep_semi {
+                if hit && !already {
+                    lo.push(row);
+                }
+            } else if !hit && !already {
+                lo.push(row);
+            }
+        }
+        if partial_row {
+            let row = cursor.row;
+            let mut hit = false;
+            while p < pi.len() && pi[p] == row {
+                hit = true;
+                p += 1;
+            }
+            let already = row == begin_row && prev_first_matched;
+            if hit || already {
+                if keep_semi && hit && !already {
+                    lo.push(row);
+                }
+                // `row` is already matched: skip the rest of its match bucket immediately.
+                cursor.row += 1;
+                cursor.match_off = 0;
+                cursor.row_matched = false;
+                profile::count(Counter::JoinProbeRows, 1);
+            } else {
+                cursor.row_matched = false;
+            }
+        } else {
+            cursor.row_matched = false;
+        }
+        bi = vec![NONE; lo.len()];
+        pi = lo;
+    } else if !partial_row {
+        cursor.row_matched = false;
+    }
+    if !pi.is_empty() {
+        let b = ResultBatch::new(pair_columns(h, batch, &pi, &bi));
+        if metered {
+            held.grow(columns_bytes(b.columns(), b.len()))?;
+        }
+        if !b.is_empty() {
+            return Ok(Some(b));
         }
     }
     Ok(None)

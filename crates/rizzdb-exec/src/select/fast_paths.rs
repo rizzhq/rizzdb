@@ -1084,16 +1084,16 @@ impl SelectPlan {
             return Ok(Some(Box::new(std::iter::empty())));
         }
         let compiled = self.compiled_for(&env, true)?;
-        Ok(Some(Box::new(LateMaterializeIter {
-            plan: self,
-            table: t,
-            compiled,
-            env,
-            storage,
-            order,
-            pos: 0,
-            _order_held: order_held,
-        })))
+        let mut iter = LateMaterializeIter::new(self, t, compiled, env, storage, order, order_held);
+        let prime_res = {
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            iter.prime_first_batch()
+        };
+        match prime_res {
+            Ok(()) => Ok(Some(Box::new(iter))),
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Two-phase late materialization for `ORDER BY bm25(...) DESC, <tie_keys...> LIMIT k`.

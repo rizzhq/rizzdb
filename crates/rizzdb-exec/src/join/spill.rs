@@ -96,7 +96,7 @@ impl Joined<'_> {
                         self.pending.push(Pending {
                             step: 0,
                             batch,
-                            start: 0,
+                            start: ProbeCursor::default(),
                         });
                         continue;
                     }
@@ -128,7 +128,7 @@ impl Joined<'_> {
                     self.pending.push(Pending {
                         step: j + 1,
                         batch: b,
-                        start: 0,
+                        start: ProbeCursor::default(),
                     });
                     break;
                 }
@@ -139,7 +139,7 @@ impl Joined<'_> {
                 let done = self.pending.pop().expect("a pending batch");
                 return Ok(Some(done.batch));
             }
-            if top.start >= top.batch.len() {
+            if top.start.row >= top.batch.len() {
                 self.pending.pop();
                 continue;
             }
@@ -160,7 +160,7 @@ impl Joined<'_> {
             self.pending.push(Pending {
                 step: j + 1,
                 batch: b,
-                start: 0,
+                start: ProbeCursor::default(),
             });
         }
     }
@@ -414,7 +414,7 @@ pub(super) struct InMemoryJoinStep<'a> {
     pub(super) hashed: Hashed,
     pub(super) _held: Reservation<'a>,
     pub(super) probe: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
-    pub(super) cur_batch: Option<(ResultBatch, usize)>,
+    pub(super) cur_batch: Option<(ResultBatch, ProbeCursor)>,
     pub(super) probe_done: bool,
     pub(super) unmatched_cursor: usize,
 }
@@ -443,7 +443,7 @@ pub(super) struct HashedJoinPart<'a> {
     pub(super) hashed: Hashed,
     pub(super) _held: Reservation<'a>,
     pub(super) probe: rizzdb_txn::OwnedSpillReader,
-    pub(super) cur_batch: Option<(ResultBatch, usize)>,
+    pub(super) cur_batch: Option<(ResultBatch, ProbeCursor)>,
     pub(super) probe_done: bool,
     pub(super) unmatched_cursor: usize,
 }
@@ -467,7 +467,7 @@ pub(super) struct ChunkedBnlPart<'a> {
     /// While `Some(cursor)`, draining unmatched build rows of `chunk` (`RIGHT`/`FULL`).
     pub(super) chunk_unmatched_cursor: Option<usize>,
     pub(super) probe_reader: Option<rizzdb_txn::SpillReader>,
-    pub(super) cur_batch: Option<(ResultBatch, usize)>,
+    pub(super) cur_batch: Option<(ResultBatch, ProbeCursor)>,
     /// 0-based probe row index of row 0 of `cur_batch` in `probe_sf`.
     pub(super) row_base: usize,
     /// Packed bitset of probe rows that matched at least one build row across chunks (used for
@@ -736,7 +736,7 @@ impl Iterator for GraceJoinStep<'_> {
                     }
                     if cur_batch.is_none() {
                         match probe.next() {
-                            Some(Ok(b)) => *cur_batch = Some((b, 0)),
+                            Some(Ok(b)) => *cur_batch = Some((b, ProbeCursor::default())),
                             Some(Err(e)) => return Some(Err(e)),
                             None => {
                                 *probe_done = true;
@@ -745,7 +745,7 @@ impl Iterator for GraceJoinStep<'_> {
                         }
                     }
                     let (b, start) = cur_batch.as_mut().expect("loaded above");
-                    if *start >= b.len() {
+                    if start.row >= b.len() {
                         *cur_batch = None;
                         continue;
                     }
@@ -1010,7 +1010,7 @@ impl<'a> SpilledJoinState<'a> {
                                 &self.probe_types,
                                 select::OUT_BATCH_ROWS,
                             )? {
-                                Some(pb) => *cur_batch = Some((pb, 0)),
+                                Some(pb) => *cur_batch = Some((pb, ProbeCursor::default())),
                                 None => {
                                     *probe_done = true;
                                     continue;
@@ -1018,7 +1018,7 @@ impl<'a> SpilledJoinState<'a> {
                             }
                         }
                         let (pb, start) = cur_batch.as_mut().expect("loaded above");
-                        if *start >= pb.len() {
+                        if start.row >= pb.len() {
                             *cur_batch = None;
                             false
                         } else if let Some(out) =
@@ -1189,7 +1189,7 @@ pub(super) fn next_bnl_batch<'a>(
             let pr = bnl.probe_reader.as_mut().expect("opened with chunk");
             match read_spill_batch(pr, probe_types, select::OUT_BATCH_ROWS)? {
                 Some(pb) => {
-                    bnl.cur_batch = Some((pb, 0));
+                    bnl.cur_batch = Some((pb, ProbeCursor::default()));
                 }
                 None => {
                     // Finished probing this build chunk: flush unmatched build rows if needed,
@@ -1206,15 +1206,15 @@ pub(super) fn next_bnl_batch<'a>(
         }
 
         let (hashed, _) = bnl.chunk.as_mut().expect("loaded above");
-        let (pb, start) = bnl.cur_batch.as_mut().expect("loaded above");
-        if *start >= pb.len() {
+        let (pb, cursor) = bnl.cur_batch.as_mut().expect("loaded above");
+        if cursor.row >= pb.len() {
             bnl.row_base += pb.len();
             bnl.cur_batch = None;
             continue;
         }
 
         if step.kind == JoinKind::Inner {
-            if let Some(out) = probe_chunk(env, step, hashed, pb, start)?
+            if let Some(out) = probe_chunk(env, step, hashed, pb, cursor)?
                 && let Some(kept) = apply_after(env, step, out)?
             {
                 return Ok(Some(kept));
@@ -1222,29 +1222,29 @@ pub(super) fn next_bnl_batch<'a>(
             continue;
         }
 
-        // `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` across multiple build chunks: find matching
-        // pairs for this sub-range of `pb`, filter by `step.residual`, update probe/build
+        // `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI` across multiple build chunks: find bounded
+        // matching pairs via `collect_probe_pairs`, filter by `step.residual`, update probe/build
         // `matched` bitsets, and emit matched pairs (`LEFT`/`RIGHT`/`FULL`) or first-time
         // matching probe rows (`SEMI`).
         let key_cols = eval_join_keys(&step.probe_keys, pb, env)?;
         let keys: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
         let mut prober = Prober::new(&hashed.build.table, keys);
-        let mut pi: Vec<usize> = Vec::new();
-        let mut bi: Vec<usize> = Vec::new();
-        let begin = *start;
-        let mut i = begin;
-        loop {
-            for &r in prober.rows(i) {
-                pi.push(i);
-                bi.push(r);
-            }
-            if pi.len() < CHUNK_PAIRS && i + 1 < pb.len() {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        *start = i + 1;
+        let pair_cap = effective_chunk_pairs(env, hashed, pb);
+        let mut held = Reservation::new(env.rc);
+        let metered = env.rc.metered();
+        let mut pi = Vec::new();
+        let mut bi = Vec::new();
+        let _ = collect_probe_pairs(
+            env,
+            &mut prober,
+            pb.len(),
+            cursor,
+            pair_cap,
+            &mut held,
+            &mut pi,
+            &mut bi,
+        )?;
+        env.rc.check_cancel()?;
         keep_residual(env, step, hashed, pb, &mut pi, &mut bi)?;
         if pi.is_empty() {
             continue;
@@ -1255,6 +1255,9 @@ pub(super) fn next_bnl_batch<'a>(
                     bit_set(&mut bnl.matched, bnl.row_base + p_idx);
                 }
                 let out = ResultBatch::new(pair_columns(hashed, pb, &pi, &bi));
+                if metered {
+                    held.grow(columns_bytes(out.columns(), out.len()))?;
+                }
                 if let Some(kept) = apply_after(env, step, out)? {
                     return Ok(Some(kept));
                 }
@@ -1264,6 +1267,9 @@ pub(super) fn next_bnl_batch<'a>(
                     bit_set(&mut hashed.matched, b_idx);
                 }
                 let out = ResultBatch::new(pair_columns(hashed, pb, &pi, &bi));
+                if metered {
+                    held.grow(columns_bytes(out.columns(), out.len()))?;
+                }
                 if let Some(kept) = apply_after(env, step, out)? {
                     return Ok(Some(kept));
                 }
@@ -1276,6 +1282,9 @@ pub(super) fn next_bnl_batch<'a>(
                     bit_set(&mut hashed.matched, b_idx);
                 }
                 let out = ResultBatch::new(pair_columns(hashed, pb, &pi, &bi));
+                if metered {
+                    held.grow(columns_bytes(out.columns(), out.len()))?;
+                }
                 if let Some(kept) = apply_after(env, step, out)? {
                     return Ok(Some(kept));
                 }
@@ -1290,8 +1299,18 @@ pub(super) fn next_bnl_batch<'a>(
                     }
                 }
                 if !emit_pi.is_empty() {
+                    if metered {
+                        held.grow(
+                            emit_pi
+                                .len()
+                                .saturating_mul(2 * std::mem::size_of::<usize>()),
+                        )?;
+                    }
                     let none_bi = vec![NONE; emit_pi.len()];
                     let out = ResultBatch::new(pair_columns(hashed, pb, &emit_pi, &none_bi));
+                    if metered {
+                        held.grow(columns_bytes(out.columns(), out.len()))?;
+                    }
                     if let Some(kept) = apply_after(env, step, out)? {
                         return Ok(Some(kept));
                     }

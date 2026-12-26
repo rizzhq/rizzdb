@@ -10,7 +10,7 @@ use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, SqlSetKey, Value
 
 use crate::expr::{Env, eval_row};
 use crate::select::OUT_BATCH_ROWS;
-use crate::spill::RunSorter;
+use crate::spill::{AdaptiveChunker, RunSorter};
 use crate::storage::{ScanFilters, Storage};
 
 use super::{DimJoin, DimMap, PreAggJoin, REAGG_GROUP_BYTES, ReaggState};
@@ -162,25 +162,45 @@ pub(super) fn extract_non_null_fk_rows(batch: &ResultBatch, dcount: usize) -> Ve
     rows
 }
 
-/// Computes the next dimension-lookup chunk size from the observed fetched dimension row width
-/// and remaining query memory budget (`ADR-0080`). Clamps even when a chunk produced zero
-/// output rows (e.g. a selective dimension filter rejected every fetched row) so wide rows
-/// cannot trigger an unbounded `pk_points` spike on the next iteration.
-fn next_dim_chunk_size(cur: usize, observed_row_bytes: usize, remaining: Option<usize>) -> usize {
-    let row_est = observed_row_bytes.max(256);
-    let mut cap = TOPN_STAGE2_BATCH_BYTES
-        .checked_div(row_est)
-        .unwrap_or(OUT_BATCH_ROWS)
-        .clamp(1, OUT_BATCH_ROWS);
-    if let Some(rem) = remaining {
-        let mem_cap = (rem / 4) / row_est;
-        cap = cap.min(mem_cap.max(1));
+/// Extracts up to `max_rows` Stage-1 rows with non-NULL `0..dcount` foreign keys starting at
+/// `start_row` in `batch`, returning the next unexamined row index in `batch`.
+fn extract_non_null_fk_chunk(
+    batch: &ResultBatch,
+    dcount: usize,
+    start_row: usize,
+    max_rows: usize,
+    out: &mut rizzdb_core::TrackedVec<Box<[Value]>>,
+) -> Result<usize> {
+    out.clear();
+    let len = batch.len();
+    let cols = batch.columns();
+    let stage1_cols = cols.len();
+    let mut r = start_row;
+    while r < len && out.len() < max_rows {
+        let mut row = Vec::with_capacity(stage1_cols);
+        let mut has_null = false;
+        for c in &cols[..dcount] {
+            let fk = c.get(r);
+            if fk == Value::Null {
+                has_null = true;
+                break;
+            }
+            row.push(fk);
+        }
+        r += 1;
+        if has_null {
+            continue;
+        }
+        for c in &cols[dcount..] {
+            row.push(c.get(r - 1));
+        }
+        out.try_push(row.into_boxed_slice())?;
     }
-    cur.saturating_mul(2).min(cap).max(1)
+    Ok(r)
 }
 
 enum DimChunkProbe {
-    Batch(ResultBatch),
+    Batch(ResultBatch, usize),
     Empty,
     RetrySmaller,
 }
@@ -230,9 +250,7 @@ fn probe_dim_chunk<'a, R: AsRef<[Value]>>(
                 }
                 grow_res?;
             }
-            let avg_row = batch_bytes / rb.len().max(1);
-            *observed_dim_row_bytes = (*observed_dim_row_bytes).max(avg_row);
-            Ok(DimChunkProbe::Batch(rb))
+            Ok(DimChunkProbe::Batch(rb, batch_bytes))
         }
         Ok(None) => Ok(DimChunkProbe::Empty),
         Err(Error::MemoryBudgetExceeded { .. }) if can_retry => Ok(DimChunkProbe::RetrySmaller),
@@ -240,7 +258,8 @@ fn probe_dim_chunk<'a, R: AsRef<[Value]>>(
     }
 }
 
-/// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions.
+/// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions using the shared
+/// [`AdaptiveChunker`] for both prescanned and unprescanned dimensions.
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct StreamingDimLookup<'a> {
     plan: &'a PreAggJoin,
@@ -250,13 +269,11 @@ pub(super) struct StreamingDimLookup<'a> {
     env: Env<'a>,
     storage: &'a dyn Storage,
     inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
-    pending_rows: Vec<Vec<Value>>,
+    pending_batch: Option<ResultBatch>,
     pending_pos: usize,
-    pending_stage1_cols: usize,
-    chunk_size: usize,
-    observed_dim_row_bytes: usize,
+    scratch_rows: rizzdb_core::TrackedVec<Box<[Value]>>,
+    chunker: AdaptiveChunker,
     first_batch: Option<ResultBatch>,
-    has_unprescanned: bool,
     done: bool,
 }
 
@@ -269,12 +286,7 @@ impl<'a> StreamingDimLookup<'a> {
         storage: &'a dyn Storage,
         inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
     ) -> Self {
-        let has_unprescanned = prescanned.iter().any(Option::is_none);
-        let chunk_size = if has_unprescanned && env.rc.metered() {
-            next_dim_chunk_size(8, 0, env.rc.remaining_bytes()).min(16)
-        } else {
-            OUT_BATCH_ROWS
-        };
+        let chunker = AdaptiveChunker::new(16, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, env.rc);
         Self {
             plan,
             prescanned,
@@ -283,20 +295,18 @@ impl<'a> StreamingDimLookup<'a> {
             env,
             storage,
             inner,
-            pending_rows: Vec::new(),
+            pending_batch: None,
             pending_pos: 0,
-            pending_stage1_cols: 0,
-            chunk_size,
-            observed_dim_row_bytes: 0,
+            scratch_rows: rizzdb_core::TrackedVec::new_query(env.rc.tracked_resources()),
+            chunker,
             first_batch: None,
-            has_unprescanned,
             done: false,
         }
     }
 
     /// Probes the first output batch while the caller's `SpeculativeGuard` is active so wide
-    /// unprescanned dimension rows can fall back cleanly to Grace hash join before any row is
-    /// emitted.
+    /// dimension rows (prescanned or unprescanned) can fall back cleanly to Grace hash join
+    /// before any row is emitted.
     pub(super) fn prime_first_batch(&mut self) -> Result<()> {
         if let Some(batch) = self.next_inner()? {
             self.first_batch = Some(batch);
@@ -310,8 +320,12 @@ impl<'a> StreamingDimLookup<'a> {
         let metered = self.env.rc.metered();
         loop {
             self.env.rc.check_cancel()?;
-            if self.pending_pos >= self.pending_rows.len() {
-                self.pending_rows.clear();
+            let need_next = self
+                .pending_batch
+                .as_ref()
+                .is_none_or(|b| self.pending_pos >= b.len());
+            if need_next {
+                self.pending_batch = None;
                 self.pending_pos = 0;
                 if self.done {
                     return Ok(None);
@@ -321,57 +335,57 @@ impl<'a> StreamingDimLookup<'a> {
                     return Ok(None);
                 };
                 let batch = batch?;
-                self.pending_stage1_cols = batch.columns().len();
-                self.pending_rows = extract_non_null_fk_rows(&batch, dcount);
-                if self.pending_rows.is_empty() {
+                if batch.is_empty() {
                     continue;
                 }
+                self.pending_batch = Some(batch);
             }
-            let avail = self.pending_rows.len() - self.pending_pos;
-            let take = if self.has_unprescanned {
-                self.chunk_size.min(avail)
-            } else {
-                avail
-            };
-            let slice = &self.pending_rows[self.pending_pos..self.pending_pos + take];
-            let can_retry = self.has_unprescanned && take > 1 && metered;
+            let batch = self.pending_batch.as_ref().expect("loaded above");
+            let stage1_cols = batch.columns().len();
+            let target = self.chunker.chunk_size();
+            let next_pos = extract_non_null_fk_chunk(
+                batch,
+                dcount,
+                self.pending_pos,
+                target,
+                &mut self.scratch_rows,
+            )?;
+            if self.scratch_rows.is_empty() {
+                self.pending_pos = next_pos;
+                continue;
+            }
+            let take = self.scratch_rows.len();
+            let can_retry = take > 1 && metered;
             match probe_dim_chunk(
                 self.plan,
-                slice,
-                self.pending_stage1_cols,
+                &self.scratch_rows,
+                stage1_cols,
                 &self.prescanned,
                 None,
                 can_retry,
-                &mut self.observed_dim_row_bytes,
+                self.chunker.observed_row_bytes_mut(),
                 &mut self.cur_batch_held,
                 &self.env,
                 self.storage,
             ) {
-                Ok(DimChunkProbe::Batch(out)) => {
-                    self.pending_pos += take;
-                    if self.has_unprescanned && metered {
-                        self.chunk_size = next_dim_chunk_size(
-                            self.chunk_size,
-                            self.observed_dim_row_bytes,
-                            self.env.rc.remaining_bytes(),
-                        );
-                    }
+                Ok(DimChunkProbe::Batch(out, batch_bytes)) => {
+                    self.pending_pos = next_pos;
+                    self.scratch_rows.clear();
+                    self.chunker
+                        .observe_batch(out.len(), batch_bytes, self.env.rc);
                     return Ok(Some(out));
                 }
                 Ok(DimChunkProbe::Empty) => {
-                    self.pending_pos += take;
-                    if self.has_unprescanned && metered {
-                        self.chunk_size = next_dim_chunk_size(
-                            self.chunk_size,
-                            self.observed_dim_row_bytes,
-                            self.env.rc.remaining_bytes(),
-                        );
-                    }
+                    self.pending_pos = next_pos;
+                    self.scratch_rows.clear();
+                    self.chunker.observe_empty(self.env.rc);
                 }
                 Ok(DimChunkProbe::RetrySmaller) => {
-                    self.chunk_size = (take / 2).max(1);
+                    self.scratch_rows.clear();
+                    self.chunker.halve_on_oom(take);
                 }
                 Err(e) => {
+                    self.scratch_rows.clear();
                     self.done = true;
                     return Err(e);
                 }
@@ -463,8 +477,7 @@ pub(super) struct TopNStage2Iter<'a> {
     stage1_cols: usize,
     keep: usize,
     emitted: usize,
-    chunk_size: usize,
-    observed_dim_row_bytes: usize,
+    chunker: AdaptiveChunker,
     env: Env<'a>,
     storage: &'a dyn Storage,
     source: TopNStage2Source<'a>,
@@ -485,18 +498,14 @@ impl<'a> TopNStage2Iter<'a> {
         source: TopNStage2Source<'a>,
     ) -> Result<Self> {
         let base_chunk = keep.clamp(1, 16);
-        let chunk_size = if env.rc.metered() {
-            next_dim_chunk_size(base_chunk / 2, 0, env.rc.remaining_bytes()).min(base_chunk)
-        } else {
-            base_chunk
-        };
+        let chunker =
+            AdaptiveChunker::new(base_chunk, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, env.rc);
         let mut iter = Self {
             plan,
             stage1_cols,
             keep,
             emitted: 0,
-            chunk_size: chunk_size.max(1),
-            observed_dim_row_bytes: 0,
+            chunker,
             env,
             storage,
             source,
@@ -515,7 +524,7 @@ impl<'a> TopNStage2Iter<'a> {
     fn fill_chunk(&mut self) -> Result<bool> {
         self.pending_rows.clear();
         self.pending_pos = 0;
-        let target = self.chunk_size;
+        let target = self.chunker.chunk_size();
         let stage1_cols = self.stage1_cols;
         match &mut self.source {
             TopNStage2Source::Spilled(sorted) => {
@@ -637,7 +646,7 @@ impl<'a> TopNStage2Iter<'a> {
                 }
             }
             let avail = self.pending_rows.len() - self.pending_pos;
-            let take = self.chunk_size.min(avail);
+            let take = self.chunker.chunk_size().min(avail);
             let slice = &self.pending_rows[self.pending_pos..self.pending_pos + take];
             let need = self.keep - self.emitted;
             let can_retry = take > 1 && metered;
@@ -648,31 +657,24 @@ impl<'a> TopNStage2Iter<'a> {
                 &no_prescan,
                 Some(need),
                 can_retry,
-                &mut self.observed_dim_row_bytes,
+                self.chunker.observed_row_bytes_mut(),
                 &mut self.cur_batch_held,
                 &self.env,
                 self.storage,
             ) {
-                Ok(DimChunkProbe::Batch(rb)) => {
+                Ok(DimChunkProbe::Batch(rb, batch_bytes)) => {
                     self.pending_pos += take;
                     self.emitted += rb.len();
-                    self.chunk_size = next_dim_chunk_size(
-                        self.chunk_size,
-                        self.observed_dim_row_bytes,
-                        self.env.rc.remaining_bytes(),
-                    );
+                    self.chunker
+                        .observe_batch(rb.len(), batch_bytes, self.env.rc);
                     return Ok(Some(rb));
                 }
                 Ok(DimChunkProbe::Empty) => {
                     self.pending_pos += take;
-                    self.chunk_size = next_dim_chunk_size(
-                        self.chunk_size,
-                        self.observed_dim_row_bytes,
-                        self.env.rc.remaining_bytes(),
-                    );
+                    self.chunker.observe_empty(self.env.rc);
                 }
                 Ok(DimChunkProbe::RetrySmaller) => {
-                    self.chunk_size = (take / 2).max(1);
+                    self.chunker.halve_on_oom(take);
                 }
                 Err(e) => {
                     self.done = true;
