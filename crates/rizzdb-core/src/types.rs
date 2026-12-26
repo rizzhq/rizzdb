@@ -5066,6 +5066,9 @@ impl Value {
             ) => {
                 return Ok(Some(a.cmp(b)));
             }
+            (Value::Array(a), Value::Array(b)) => {
+                return a.cmp_mixed(b).map(Some);
+            }
             _ => {}
         }
         let (Some(at), Some(bt)) = (DataType::of_literal(self), DataType::of_literal(other)) else {
@@ -5123,6 +5126,7 @@ impl Value {
                 Value::Timestamp(a) | Value::Timestamptz(a),
                 Value::Timestamp(b) | Value::Timestamptz(b),
             ) => a.cmp(b),
+            (Value::Array(a), Value::Array(b)) => a.order_cmp(b),
             _ => self.cmp(other),
         }
     }
@@ -5170,6 +5174,7 @@ impl Value {
                 Value::Timestamp(a) | Value::Timestamptz(a),
                 Value::Timestamp(b) | Value::Timestamptz(b),
             ) => a == b,
+            (Value::Array(a), Value::Array(b)) => a.sql_set_eq(b),
             _ => self == other,
         }
     }
@@ -5212,6 +5217,7 @@ impl Value {
                 0xDF_u8.hash(state);
                 t.hash(state);
             }
+            Value::Array(a) => a.sql_set_hash(state),
             other => other.hash(state),
         }
     }

@@ -2143,7 +2143,8 @@ fn exec_core_r4_extreme_array_metering_and_pre_agg_join_fixes() {
         ]
     );
 
-    // 2c. PK-preserving PreAggJoin Top-N drops unmatched fk=999 before narrowing widened SUM to i64.
+    // 2c. PK-preserving PreAggJoin Top-N plans `top_n=5` and bails out at runtime to full dim join
+    //     when any Stage-1 group overflows its narrow SUM target, dropping unmatched fk=999 before narrowing.
     let topn_sql = "SELECT d.id, d.grp, SUM(f.val) AS total FROM paj_fact f JOIN paj_dim d ON f.fk = d.id WHERE d.id >= 2 GROUP BY d.id, d.grp ORDER BY total DESC LIMIT 5";
     let topn_plan = match execute_sql(&engine, &format!("EXPLAIN {topn_sql}")).unwrap() {
         rizzdb_query::SqlResult::Explain(p) => p,
@@ -2165,19 +2166,86 @@ fn exec_core_r4_extreme_array_metering_and_pre_agg_join_fixes() {
         ]
     );
 
-    // 2d. Genuine overflow on matched fk=1 in PK-preserving query still returns NumericOverflow.
-    let ovf = execute_sql(
+    // Non-widened COUNT(*) still uses PreAggJoin top_n=5.
+    let cnt_plan = match execute_sql(
         &engine,
-        "SELECT d.id, SUM(f.val) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.id ORDER BY d.id LIMIT 5",
+        "EXPLAIN SELECT d.id, COUNT(*) AS c FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.id ORDER BY c DESC LIMIT 5",
     )
-    .expect_err("genuine matched group overflow must still fail");
+    .unwrap()
+    {
+        rizzdb_query::SqlResult::Explain(p) => p,
+        other => panic!("expected Explain, got {other:?}"),
+    };
     assert!(
-        matches!(ovf, Error::NumericOverflow),
-        "expected NumericOverflow, got {ovf:?}"
+        cnt_plan.contains("PreAggJoin paj_dim on=(id) top_n=5"),
+        "expected PreAggJoin top_n=5 for non-widened COUNT(*), got:\n{cnt_plan}"
     );
+
+    // 2d. Genuine overflow on matched fk=1 in PK-preserving query still returns NumericOverflow,
+    //     even when ORDER BY d.id DESC LIMIT 1 would otherwise select fk=3 first!
+    for ovf_sql in [
+        "SELECT d.id, SUM(f.val) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.id ORDER BY d.id LIMIT 5",
+        "SELECT d.id, SUM(f.val) FROM paj_fact f JOIN paj_dim d ON f.fk = d.id GROUP BY d.id ORDER BY d.id DESC LIMIT 1",
+    ] {
+        let ovf = execute_sql(&engine, ovf_sql)
+            .expect_err("genuine matched group overflow must still fail");
+        assert!(
+            matches!(ovf, Error::NumericOverflow),
+            "expected NumericOverflow for `{ovf_sql}`, got {ovf:?}"
+        );
+    }
 
     assert_no_query_spill_files(
         &vfs,
         "exec_core_r4_extreme_array_metering_and_pre_agg_join_fixes",
     );
+}
+
+#[test]
+fn speculative_spill_fallback_for_expr_join_union_distinct_and_aggregate() {
+    let vfs = Arc::new(SimVfs::new(0x8f01));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE sp_a (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE sp_b (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "p".repeat(160);
+    let rows_a: Vec<String> = (0..600_i64)
+        .map(|i| format!("({i}, {}, 'a-{i:04}-{pad}')", i % 200))
+        .collect();
+    let rows_b: Vec<String> = (0..600_i64)
+        .map(|i| format!("({i}, {}, 'b-{i:04}-{pad}')", i % 200))
+        .collect();
+    insert_chunked(&engine, "sp_a", &rows_a);
+    insert_chunked(&engine, "sp_b", &rows_b);
+
+    let big_pool = Arc::new(QueryMemoryPool::new(32 << 20));
+    let queries = [
+        // 1. Expression-key hash join (exercises Build::try_new + JoinPlan::open + GraceJoinStep)
+        "SELECT COUNT(*) FROM sp_a a JOIN sp_b b ON (a.k + 1) = (b.k + 1)",
+        // 2. UNION distinct over wide rows (exercises UnionDistinctIter proactive spill)
+        "SELECT COUNT(*) FROM (SELECT k, pad FROM sp_a UNION SELECT k, pad FROM sp_b) u",
+        // 3. Grouped aggregate over wide keys (exercises fold_rows / fold_kernel SpeculativeGuard)
+        "SELECT COUNT(*) FROM (SELECT pad, SUM(k) AS s FROM sp_a GROUP BY pad) g",
+    ];
+
+    for sql in queries {
+        let (expected, _, _) = stream_under_pool(&engine, &big_pool, sql);
+        for budget in [128 * 1024, 192 * 1024, 256 * 1024] {
+            let tight = Arc::new(QueryMemoryPool::new(budget));
+            let (got, _, _) = stream_under_pool(&engine, &tight, sql);
+            assert_eq!(
+                got, expected,
+                "spill fallback mismatch for `{sql}` under {budget} B"
+            );
+            assert_eq!(tight.used(), 0, "leaked bytes for `{sql}` under {budget} B");
+        }
+    }
+    assert_no_query_spill_files(&vfs, "speculative_spill_fallback_r7");
 }

@@ -398,6 +398,11 @@ impl Value {
         {
             return Some(a.cmp(b));
         }
+        if let (Self::Array(a), Self::Array(b)) = (self, other)
+            && a.same_sql_family(b)
+        {
+            return a.cmp_mixed(b).ok();
+        }
         assert!(
             self.same_type(other),
             "SQL comparison of different types: {self:?}, {other:?}"

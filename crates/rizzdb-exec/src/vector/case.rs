@@ -16,8 +16,9 @@ pub(super) fn eval_like_const(
     let mut out = Vec::with_capacity(n);
     match col.data() {
         ColumnVec::Dict(d) => {
-            let lut = dict_match_lut(d, |s| compiled.matches(s) ^ negated);
-            env.rc.check_cancel()?;
+            let lut = try_dict_match_lut(d, |s| {
+                Ok(compiled.matches_with_cancel(s, &mut || env.rc.check_cancel())? ^ negated)
+            })?;
             dict_apply_lut(d, validity, &lut, &mut out);
         }
         ColumnVec::Text(v) => {

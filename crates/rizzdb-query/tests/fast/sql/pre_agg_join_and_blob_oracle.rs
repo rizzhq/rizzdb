@@ -612,4 +612,46 @@ fn pre_agg_join_top_n_rejects_fallible_having_and_order_by_on_unmatched_fact_gro
             vec![Value::Int64(2), Value::text("15")],
         ]
     );
+
+    // Float overflow (`1e308 + 1e308`) on an unmatched fact row must NOT fire in Stage 1.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fact_flt (id BIGINT PRIMARY KEY, dim_id BIGINT NOT NULL, x DOUBLE PRECISION NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO fact_flt VALUES (1, 1, 1.0), (2, 2, 2.0), (3, 999, 1e308)",
+    )
+    .unwrap();
+    let flt_res = query_result(
+        &engine,
+        "SELECT d.id, SUM(f.x + f.x) AS s \
+         FROM fact_flt f INNER JOIN dim_tn d ON d.id = f.dim_id \
+         GROUP BY d.id ORDER BY d.id LIMIT 5",
+    )
+    .unwrap();
+    assert_eq!(
+        flt_res,
+        vec![
+            vec![Value::Int64(1), Value::Float64(rizzdb_core::F64::new(2.0))],
+            vec![Value::Int64(2), Value::Float64(rizzdb_core::F64::new(4.0))],
+        ]
+    );
+    let flt_having = query_result(
+        &engine,
+        "SELECT d.id, MIN(f.x) AS m \
+         FROM fact_flt f INNER JOIN dim_tn d ON d.id = f.dim_id \
+         GROUP BY d.id \
+         HAVING MIN(f.x) + MIN(f.x) > 0 \
+         ORDER BY d.id LIMIT 5",
+    )
+    .unwrap();
+    assert_eq!(
+        flt_having,
+        vec![
+            vec![Value::Int64(1), Value::Float64(rizzdb_core::F64::new(1.0))],
+            vec![Value::Int64(2), Value::Float64(rizzdb_core::F64::new(2.0))],
+        ]
+    );
 }

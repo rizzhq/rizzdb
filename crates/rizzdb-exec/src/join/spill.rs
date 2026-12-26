@@ -505,29 +505,27 @@ impl<'a> GraceJoinStep<'a> {
         // First try keeping this step's build side in memory (e.g. a small dimension table
         // joined after an earlier large spilled join).
         let mut held = Reservation::new(env.rc);
-        if let Some(build) = try_build_leaf(
-            env,
-            storage,
-            build_leaf_ref,
-            &build_key_pos,
-            None,
-            &mut held,
-        )? {
-            if build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi) {
-                let hashed = Hashed::new(build, false, step.kind, &mut held)?;
-                return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+        let in_mem_build: Result<Option<Hashed>> = {
+            let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
+            (|| -> Result<Option<Hashed>> {
+                let Some(build) = try_build_leaf(
                     env,
-                    step,
-                    probe_types,
-                    hashed,
-                    _held: held,
-                    probe: Box::new(std::iter::empty()),
-                    cur_batch: None,
-                    probe_done: true,
-                    unmatched_cursor: 0,
-                })));
-            }
-            if let Some(hashed) = Hashed::try_new(build, false, step.kind, &mut held)? {
+                    storage,
+                    build_leaf_ref,
+                    &build_key_pos,
+                    None,
+                    &mut held,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi) {
+                    let hashed = Hashed::new(build, false, step.kind, &mut held)?;
+                    return Ok(Some(hashed));
+                }
+                let Some(hashed) = Hashed::try_new(build, false, step.kind, &mut held)? else {
+                    return Ok(None);
+                };
                 let enough_headroom = !env.rc.remaining_bytes().is_some_and(|rem| {
                     rem < env
                         .rc
@@ -535,20 +533,31 @@ impl<'a> GraceJoinStep<'a> {
                         .max(crate::spill::OUT_BATCH_BYTES)
                         .saturating_add(8192)
                 });
-                if enough_headroom {
-                    return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
-                        env,
-                        step,
-                        probe_types,
-                        hashed,
-                        _held: held,
-                        probe: probe_iter,
-                        cur_batch: None,
-                        probe_done: false,
-                        unmatched_cursor: 0,
-                    })));
-                }
+                Ok(enough_headroom.then_some(hashed))
+            })()
+        };
+        match in_mem_build {
+            Ok(Some(hashed)) => {
+                let empty_inner =
+                    hashed.build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi);
+                return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+                    env,
+                    step,
+                    probe_types,
+                    hashed,
+                    _held: held,
+                    probe: if empty_inner {
+                        Box::new(std::iter::empty())
+                    } else {
+                        probe_iter
+                    },
+                    cur_batch: None,
+                    probe_done: empty_inner,
+                    unmatched_cursor: 0,
+                })));
             }
+            Ok(None) | Err(Error::MemoryBudgetExceeded { .. }) => {}
+            Err(e) => return Err(e),
         }
         drop(held);
 

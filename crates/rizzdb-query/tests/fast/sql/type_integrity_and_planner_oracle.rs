@@ -1326,3 +1326,93 @@ fn sql_binder_r6_bool_case_insert_select_natural_full_join_cte_and_describe_orac
         "WITH c AS (SELECT 1 AS x), C AS (SELECT 2 AS x) SELECT * FROM c",
     );
 }
+
+#[test]
+fn cross_type_array_comparison_hashing_and_join_semantics() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x8a51)), EngineConfig::default()).unwrap();
+
+    // 1. Scalar mixed-type array comparisons (numeric & temporal families, inner NULLs, -0.0).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT \
+                ARRAY[1::int] = ARRAY[1::bigint], \
+                ARRAY[1::int] < ARRAY[2::bigint], \
+                ARRAY[1::int, NULL] = ARRAY[1::bigint, NULL], \
+                ARRAY[1::int, NULL] > ARRAY[1::bigint, 2::bigint], \
+                ARRAY[1::int] IS DISTINCT FROM ARRAY[1::bigint], \
+                NULLIF(ARRAY[1::int], ARRAY[1::bigint]) IS NULL, \
+                ARRAY[1::smallint] = ARRAY[1.00::decimal(10,2)], \
+                ARRAY[-0.0::double precision] = ARRAY[0.0::double precision], \
+                ARRAY[DATE '2024-01-01'] = ARRAY[TIMESTAMP '2024-01-01 00:00:00']"
+        ),
+        vec![vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+        ]]
+    );
+
+    // Incompatible array element families return InvalidQuery rather than panicking.
+    assert_err(&engine, "SELECT ARRAY[1::int] = ARRAY['1'::text]");
+
+    // 2. HashJoin, GROUP BY, DISTINCT, UNION, and ORDER BY across INT[] and BIGINT[].
+    execute_sql(
+        &engine,
+        "CREATE TABLE arr_i32 (id INT PRIMARY KEY, a INT[])",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE arr_i64 (id INT PRIMARY KEY, a BIGINT[])",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO arr_i32 VALUES (1, ARRAY[1, 2]), (2, ARRAY[3, NULL]), (3, ARRAY[9])",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO arr_i64 VALUES (10, ARRAY[1::bigint, 2::bigint]), (20, ARRAY[3::bigint, NULL]), (30, ARRAY[8::bigint])",
+    )
+    .unwrap();
+
+    // HashJoin across INT[] and BIGINT[] must find matching keys (equal hash + equal sql_set_eq).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT l.id, r.id FROM arr_i32 l JOIN arr_i64 r ON l.a = r.a ORDER BY l.id"
+        ),
+        vec![
+            vec![Value::Int32(1), Value::Int32(10)],
+            vec![Value::Int32(2), Value::Int32(20)],
+        ]
+    );
+
+    // UNION distinct deduplicates identical INT[] and BIGINT[] arrays.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM (SELECT a FROM arr_i32 UNION SELECT a FROM arr_i64) u"
+        ),
+        vec![vec![Value::Int64(4)]]
+    );
+
+    // GROUP BY over UNION ALL of INT[] and BIGINT[] merges equal arrays into the same group.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a, COUNT(*) FROM (SELECT a FROM arr_i32 UNION ALL SELECT a FROM arr_i64) u \
+             GROUP BY a ORDER BY a"
+        )
+        .len(),
+        4
+    );
+}

@@ -1147,194 +1147,215 @@ impl SelectPlan {
             return Ok(None);
         }
 
-        let target = t.target(t.projected_cols(), false);
-        let (within_top_k, top_k_empty) = if f.non_fts_facts.conjuncts > 0 {
-            let indexes = storage.indexes_of(t.table);
-            match crate::access::exact_bitmap_filter_rows(
-                &f.non_fts_facts,
-                &target,
-                &indexes,
-                &env,
-                storage,
-            )? {
-                Some(Ok(c)) => (Some(c), false),
-                Some(Err(())) => (None, true),
-                None => (None, false),
-            }
-        } else {
-            (None, false)
-        };
-        let Some(page) = fts::rank_top_k_page(
-            f,
-            t.table,
-            &t.def,
-            within_top_k.as_ref(),
-            top_k_empty,
-            &env,
-            storage,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let mut seen = rizzdb_txn::Candidates::new();
-        let mut deduped: Vec<(RowId, f32)> = Vec::with_capacity(page.len());
-        for (id, score) in page {
-            if seen.insert(id.sequence) {
-                deduped.push((id, score));
-            }
-        }
-        if deduped.is_empty() {
-            return Ok(Some(Box::new(std::iter::empty())));
-        }
-
-        let mut winners: Vec<RowId> = Vec::with_capacity(k.min(deduped.len()));
-        if deduped.len() <= k {
-            winners.extend(deduped.into_iter().map(|(id, _)| id));
-        } else {
-            let cutoff = deduped[k - 1].1;
-            let cutoff_bits = cutoff.to_bits();
-            let mut tied_ids: Vec<RowId> = Vec::new();
-            for (id, score) in deduped {
-                if score.to_bits() == cutoff_bits {
-                    tied_ids.push(id);
-                } else if score > cutoff {
-                    winners.push(id);
-                }
-            }
-            let need = k.saturating_sub(winners.len());
-            if need > 0 {
-                if tied_ids.len() <= need || (p1_col_slots.is_empty() && p1_proj_slots.is_empty()) {
-                    winners.extend(tied_ids.into_iter().take(need));
+        let can_spill = storage.create_spill_file().is_some();
+        let phase1: Result<Option<Vec<RowId>>> = {
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            (|| -> Result<Option<Vec<RowId>>> {
+                let target = t.target(t.projected_cols(), false);
+                let (within_top_k, top_k_empty) = if f.non_fts_facts.conjuncts > 0 {
+                    let indexes = storage.indexes_of(t.table);
+                    match crate::access::exact_bitmap_filter_rows(
+                        &f.non_fts_facts,
+                        &target,
+                        &indexes,
+                        &env,
+                        storage,
+                    )? {
+                        Some(Ok(c)) => (Some(c), false),
+                        Some(Err(())) => (None, true),
+                        None => (None, false),
+                    }
                 } else {
-                    tied_ids.sort_unstable();
-                    let p1_cols: Vec<ColumnId> =
-                        p1_col_slots.iter().map(|&i| t.columns[i]).collect();
-                    let p1_projs: Vec<rizzdb_core::JsonPathProj> = p1_proj_slots
-                        .iter()
-                        .map(|&i| t.scan.projs[i].clone())
-                        .collect();
-                    let mut slot_map: std::collections::HashMap<usize, usize> =
-                        std::collections::HashMap::with_capacity(tie_slots.len());
-                    for (compact, &orig) in p1_col_slots.iter().enumerate() {
-                        slot_map.insert(orig, compact);
+                    (None, false)
+                };
+                let Some(page) = fts::rank_top_k_page(
+                    f,
+                    t.table,
+                    &t.def,
+                    within_top_k.as_ref(),
+                    top_k_empty,
+                    &env,
+                    storage,
+                )?
+                else {
+                    return Ok(None);
+                };
+
+                let mut seen = rizzdb_txn::Candidates::new();
+                let mut deduped: Vec<(RowId, f32)> = Vec::with_capacity(page.len());
+                for (id, score) in page {
+                    if seen.insert(id.sequence) {
+                        deduped.push((id, score));
                     }
-                    for (j, &proj_i) in p1_proj_slots.iter().enumerate() {
-                        slot_map.insert(base_cols + proj_i, p1_cols.len() + j);
-                    }
-                    let mut p1_sort_exprs: Vec<Arc<CompiledExpr>> =
-                        Vec::with_capacity(tie_sort.len());
-                    for &(out_pos, _) in tie_sort {
-                        let mut e = self.outputs[out_pos].clone();
-                        remap_slot_map(&mut e, &slot_map);
-                        bind_params(&mut e, Some(env.params))?;
-                        let compiled =
-                            compile_typed_expr(&e).ok_or_else(|| Error::InvalidQuery {
-                                message: "expression outside the evaluator".into(),
-                            })?;
-                        p1_sort_exprs.push(Arc::new(compiled));
-                    }
-                    let mut held_ids = Reservation::new(env.rc);
-                    held_ids.grow(tied_ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
-                    let p1_batches: Batches<'_> = if p1_projs.is_empty() {
-                        crate::storage::rows_by_ids(
-                            storage,
-                            t.table,
-                            &p1_cols,
-                            tied_ids,
-                            Some(held_ids),
-                        )
-                    } else {
-                        crate::storage::rows_by_ids_with_json(
-                            storage,
-                            t.table,
-                            &p1_cols,
-                            &p1_projs,
-                            tied_ids,
-                            Some(held_ids),
-                        )
-                    };
-                    let orders: Arc<[Order]> = tie_sort.iter().map(|&(_, o)| o).collect();
-                    let mut heap: std::collections::BinaryHeap<LateTopEntry> =
-                        std::collections::BinaryHeap::with_capacity(need.min(256));
-                    let mut held = Reservation::new(env.rc);
-                    let mut next_seq = 0u64;
-                    for batch in charged(p1_batches, env.rc) {
-                        env.rc.check_cancel()?;
-                        let Batch { row_ids, columns } = batch?;
-                        if row_ids.is_empty() {
-                            continue;
+                }
+                if deduped.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
+
+                let mut winners: Vec<RowId> = Vec::with_capacity(k.min(deduped.len()));
+                if deduped.len() <= k {
+                    winners.extend(deduped.into_iter().map(|(id, _)| id));
+                } else {
+                    let cutoff = deduped[k - 1].1;
+                    let cutoff_bits = cutoff.to_bits();
+                    let mut tied_ids: Vec<RowId> = Vec::new();
+                    for (id, score) in deduped {
+                        if score.to_bits() == cutoff_bits {
+                            tied_ids.push(id);
+                        } else if score > cutoff {
+                            winners.push(id);
                         }
-                        let input_rb = if columns.is_empty() {
-                            nulls(row_ids.len())
+                    }
+                    let need = k.saturating_sub(winners.len());
+                    if need > 0 {
+                        if tied_ids.len() <= need
+                            || (p1_col_slots.is_empty() && p1_proj_slots.is_empty())
+                        {
+                            winners.extend(tied_ids.into_iter().take(need));
                         } else {
-                            ResultBatch::new(columns)
-                        };
-                        let mut sort_cols: Vec<Column> = Vec::with_capacity(p1_sort_exprs.len());
-                        for expr in &p1_sort_exprs {
-                            sort_cols.push(eval_column(expr, &input_rb, &env)?);
-                        }
-                        for (i, &row_id) in row_ids.iter().enumerate() {
-                            let seq = next_seq;
-                            next_seq += 1;
-                            if heap.len() == need {
-                                let worst = heap.peek().expect("heap non-empty");
-                                let mut better = false;
-                                for (col, (w_val, &ord)) in
-                                    sort_cols.iter().zip(worst.keys.iter().zip(orders.iter()))
-                                {
-                                    match cmp_order(&col.get(i), w_val, ord) {
-                                        Ordering::Less => {
-                                            better = true;
-                                            break;
-                                        }
-                                        Ordering::Greater => break,
-                                        Ordering::Equal => {}
-                                    }
-                                }
-                                if !better {
+                            tied_ids.sort_unstable();
+                            let p1_cols: Vec<ColumnId> =
+                                p1_col_slots.iter().map(|&i| t.columns[i]).collect();
+                            let p1_projs: Vec<rizzdb_core::JsonPathProj> = p1_proj_slots
+                                .iter()
+                                .map(|&i| t.scan.projs[i].clone())
+                                .collect();
+                            let mut slot_map: std::collections::HashMap<usize, usize> =
+                                std::collections::HashMap::with_capacity(tie_slots.len());
+                            for (compact, &orig) in p1_col_slots.iter().enumerate() {
+                                slot_map.insert(orig, compact);
+                            }
+                            for (j, &proj_i) in p1_proj_slots.iter().enumerate() {
+                                slot_map.insert(base_cols + proj_i, p1_cols.len() + j);
+                            }
+                            let mut p1_sort_exprs: Vec<Arc<CompiledExpr>> =
+                                Vec::with_capacity(tie_sort.len());
+                            for &(out_pos, _) in tie_sort {
+                                let mut e = self.outputs[out_pos].clone();
+                                remap_slot_map(&mut e, &slot_map);
+                                bind_params(&mut e, Some(env.params))?;
+                                let compiled =
+                                    compile_typed_expr(&e).ok_or_else(|| Error::InvalidQuery {
+                                        message: "expression outside the evaluator".into(),
+                                    })?;
+                                p1_sort_exprs.push(Arc::new(compiled));
+                            }
+                            let mut held_ids = Reservation::new(env.rc);
+                            held_ids.grow(
+                                tied_ids.len().saturating_mul(std::mem::size_of::<RowId>()),
+                            )?;
+                            let p1_batches: Batches<'_> = if p1_projs.is_empty() {
+                                crate::storage::rows_by_ids(
+                                    storage,
+                                    t.table,
+                                    &p1_cols,
+                                    tied_ids,
+                                    Some(held_ids),
+                                )
+                            } else {
+                                crate::storage::rows_by_ids_with_json(
+                                    storage,
+                                    t.table,
+                                    &p1_cols,
+                                    &p1_projs,
+                                    tied_ids,
+                                    Some(held_ids),
+                                )
+                            };
+                            let orders: Arc<[Order]> = tie_sort.iter().map(|&(_, o)| o).collect();
+                            let mut heap: std::collections::BinaryHeap<LateTopEntry> =
+                                std::collections::BinaryHeap::with_capacity(need.min(256));
+                            let mut held = Reservation::new(env.rc);
+                            let mut next_seq = 0u64;
+                            for batch in charged(p1_batches, env.rc) {
+                                env.rc.check_cancel()?;
+                                let Batch { row_ids, columns } = batch?;
+                                if row_ids.is_empty() {
                                     continue;
                                 }
+                                let input_rb = if columns.is_empty() {
+                                    nulls(row_ids.len())
+                                } else {
+                                    ResultBatch::new(columns)
+                                };
+                                let mut sort_cols: Vec<Column> =
+                                    Vec::with_capacity(p1_sort_exprs.len());
+                                for expr in &p1_sort_exprs {
+                                    sort_cols.push(eval_column(expr, &input_rb, &env)?);
+                                }
+                                for (i, &row_id) in row_ids.iter().enumerate() {
+                                    let seq = next_seq;
+                                    next_seq += 1;
+                                    if heap.len() == need {
+                                        let worst = heap.peek().expect("heap non-empty");
+                                        let mut better = false;
+                                        for (col, (w_val, &ord)) in sort_cols
+                                            .iter()
+                                            .zip(worst.keys.iter().zip(orders.iter()))
+                                        {
+                                            match cmp_order(&col.get(i), w_val, ord) {
+                                                Ordering::Less => {
+                                                    better = true;
+                                                    break;
+                                                }
+                                                Ordering::Greater => break,
+                                                Ordering::Equal => {}
+                                            }
+                                        }
+                                        if !better {
+                                            continue;
+                                        }
+                                    }
+                                    let keys: Vec<Value> =
+                                        sort_cols.iter().map(|c| c.get(i)).collect();
+                                    let entry_bytes = 64usize.saturating_add(
+                                        keys.iter().map(value_bytes).sum::<usize>(),
+                                    );
+                                    if heap.len() < need {
+                                        if !held.try_grow(entry_bytes)? {
+                                            return Ok(None);
+                                        }
+                                        heap.push(LateTopEntry {
+                                            keys,
+                                            seq,
+                                            row_id,
+                                            orders: Arc::clone(&orders),
+                                            bytes: entry_bytes,
+                                        });
+                                    } else {
+                                        let old_bytes = heap.peek().expect("heap non-empty").bytes;
+                                        if entry_bytes > old_bytes
+                                            && !held.try_grow(entry_bytes - old_bytes)?
+                                        {
+                                            return Ok(None);
+                                        }
+                                        let _ = heap.pop();
+                                        if old_bytes > entry_bytes {
+                                            held.shrink(old_bytes - entry_bytes);
+                                        }
+                                        heap.push(LateTopEntry {
+                                            keys,
+                                            seq,
+                                            row_id,
+                                            orders: Arc::clone(&orders),
+                                            bytes: entry_bytes,
+                                        });
+                                    }
+                                }
                             }
-                            let keys: Vec<Value> = sort_cols.iter().map(|c| c.get(i)).collect();
-                            let entry_bytes =
-                                64usize.saturating_add(keys.iter().map(value_bytes).sum::<usize>());
-                            if heap.len() < need {
-                                if !held.try_grow(entry_bytes)? {
-                                    return Ok(None);
-                                }
-                                heap.push(LateTopEntry {
-                                    keys,
-                                    seq,
-                                    row_id,
-                                    orders: Arc::clone(&orders),
-                                    bytes: entry_bytes,
-                                });
-                            } else {
-                                let old_bytes = heap.peek().expect("heap non-empty").bytes;
-                                if entry_bytes > old_bytes
-                                    && !held.try_grow(entry_bytes - old_bytes)?
-                                {
-                                    return Ok(None);
-                                }
-                                let _ = heap.pop();
-                                if old_bytes > entry_bytes {
-                                    held.shrink(old_bytes - entry_bytes);
-                                }
-                                heap.push(LateTopEntry {
-                                    keys,
-                                    seq,
-                                    row_id,
-                                    orders: Arc::clone(&orders),
-                                    bytes: entry_bytes,
-                                });
-                            }
+                            winners.extend(heap.into_iter().map(|e| e.row_id));
                         }
                     }
-                    winners.extend(heap.into_iter().map(|e| e.row_id));
                 }
-            }
-        }
+                Ok(Some(winners))
+            })()
+        };
+        let mut winners = match phase1 {
+            Ok(Some(w)) => w,
+            Ok(None) => return Ok(None),
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
+            Err(e) => return Err(e),
+        };
 
         if winners.is_empty() {
             return Ok(Some(Box::new(std::iter::empty())));
