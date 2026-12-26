@@ -786,7 +786,7 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         .create_json_bitmap_index("docs_jbm", docs, ColumnId::new(2))
         .unwrap();
 
-    let held_pin = e.begin_read_only();
+    let held_pin = e.begin();
     for batch in 0..30i64 {
         let mut tx = e.begin();
         for i in 0..50i64 {
@@ -1312,4 +1312,38 @@ fn background_maintenance_compacts_dirty_fts_deltas_and_persist_rebases_concurre
             );
         }
     }
+}
+
+#[test]
+fn conflict_table_refreshes_horizon_under_resident_meta_pressure_without_gc() {
+    // Under `Maintenance::Manual` with no explicit `gc()` calls and no active read-write snapshot
+    // pin, rapid single-row commits must refresh `conflict_horizon` once `ConflictTable` crosses
+    // half the `ResidentMeta` share rather than leaking `ResidentMeta` until OOM.
+    let lsm = LsmConfig {
+        memory_budget: 512 << 10,
+        block_bytes: 512,
+        run_target_bytes: 64 << 10,
+        level_base_bytes: 256 << 10,
+        checkpoint_wal_bytes: 1 << 20,
+        ..LsmConfig::standard()
+    }
+    .with_memtable_bytes(32 << 10);
+    let vfs = SimVfs::new(4319);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, lsm)).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let resident_share = e
+        .memory_manager()
+        .share(rizzdb_core::MemoryClass::ResidentMeta);
+    assert!(resident_share > 0);
+
+    for k in 0..800i64 {
+        insert(&e, t, k..k + 1, 0);
+    }
+    let stats = e.lsm_stats();
+    assert!(
+        stats.conflict_bytes <= resident_share,
+        "ConflictTable must self-prune under ResidentMeta pressure without explicit gc(): conflict_bytes={} resident_share={}",
+        stats.conflict_bytes,
+        resident_share
+    );
 }

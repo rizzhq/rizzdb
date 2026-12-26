@@ -41,7 +41,7 @@ use rizzdb_core::{
 use rizzdb_sql::{AggregatePlan, BoundFrom, BoundSelect, JoinKind, TypedExpr};
 
 use crate::agg::AggState;
-use crate::aggregate::Aggregate;
+use crate::aggregate::{Aggregate, SoftCharge};
 use crate::expr::{Env, eval_row};
 use crate::select::OUT_BATCH_ROWS;
 use crate::spill::RunSorter;
@@ -349,7 +349,23 @@ impl PreAggJoin {
         }
 
         let can_spill = storage.create_spill_file().is_some();
+        // Single speculative fallback boundary: before any row is emitted, any
+        // `MemoryBudgetExceeded` across `prescan_dim`, Stage-1 `fold_keyed`, `match_dim_rows`, or
+        // Stage-2 `run_reagg` drops all local `Reservation`s and returns `Ok(None)` so the caller
+        // falls back to Grace hash join + spilled `HashAggregate`.
+        match self.try_run_speculative(env, storage, can_spill) {
+            Ok(iter) => Ok(iter),
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 
+    fn try_run_speculative<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        can_spill: bool,
+    ) -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
         // Pre-scan filtered or small dimensions up front into in-memory PK maps. If any filtered
         // dimension produces zero surviving rows, short-circuit without touching `fact`.
         let mut prescan_held = Reservation::new(env.rc);
@@ -404,11 +420,7 @@ impl PreAggJoin {
                 storage,
             );
         }
-        let iter = match self.fact_agg.fold_keyed(env, storage, push_keys) {
-            Ok(it) => it,
-            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
         Ok(Some(Box::new(StreamingDimLookup {
             plan: self,
             prescanned,
@@ -438,25 +450,28 @@ impl PreAggJoin {
         let gcount = self.dim_groups.len();
         let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<ReaggState>)> = Vec::new();
-
-        let stage1_iter = match self.fact_agg.fold_keyed(env, storage, push_keys) {
-            Ok(it) => it,
-            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
-            Err(e) => return Err(e),
+        let soft_rc = crate::ctx::SoftResources(env.rc);
+        let match_env = if can_spill {
+            Env {
+                rc: &soft_rc,
+                ..env
+            }
+        } else {
+            env
         };
+
+        let mut max_batch_bytes = 0usize;
+        let stage1_iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
         for batch in stage1_iter {
             env.rc.check_cancel()?;
-            let batch = match batch {
-                Ok(b) => b,
-                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
-                Err(e) => return Err(e),
-            };
+            let batch = batch?;
+            max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
             let rows = extract_non_null_fk_rows(&batch, dcount);
             if rows.is_empty() {
                 continue;
             }
             let stage1_cols = batch.columns().len();
-            let matched = self.match_dim_rows(&rows, prescanned, &env, storage)?;
+            let matched = self.match_dim_rows(&rows, prescanned, &match_env, storage)?;
             if matched.is_empty() {
                 continue;
             }
@@ -494,12 +509,21 @@ impl PreAggJoin {
                 for (state, spec) in groups[gid].1.iter_mut().zip(specs) {
                     match (state, spec) {
                         (ReaggState::Std(st), Stage2Agg::Combine { stage1_col, .. }) => {
-                            match st.push(row[dcount + *stage1_col].clone(), &mut held) {
-                                Ok(()) => {}
-                                Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
-                                    return Ok(None);
+                            if can_spill {
+                                let mut soft = SoftCharge {
+                                    held: &mut held,
+                                    hit: false,
+                                };
+                                if let Err(e) =
+                                    st.push(row[dcount + *stage1_col].clone(), &mut soft)
+                                {
+                                    if soft.hit {
+                                        return Ok(None);
+                                    }
+                                    return Err(e);
                                 }
-                                Err(e) => return Err(e),
+                            } else {
+                                st.push(row[dcount + *stage1_col].clone(), &mut held)?;
                             }
                         }
                         (
@@ -533,6 +557,16 @@ impl PreAggJoin {
                         _ => unreachable!("ReaggState matches Stage2Agg variant"),
                     }
                 }
+            }
+            if can_spill
+                && env.rc.remaining_bytes().is_some_and(|rem| {
+                    rem < max_batch_bytes
+                        .max(env.rc.scan_batch_headroom())
+                        .max(32 * 1024)
+                        .saturating_add(8192)
+                })
+            {
+                return Ok(None);
             }
         }
         drop(prescan_held);
@@ -1009,6 +1043,15 @@ fn prescan_dim(
     } else {
         None
     };
+    let soft_rc = crate::ctx::SoftResources(env.rc);
+    let flt_env = if can_spill {
+        Env {
+            rc: &soft_rc,
+            ..*env
+        }
+    } else {
+        *env
+    };
     let mut dim_bytes = 0usize;
     for batch in storage.scan(dim.table, &dim.cols, &empty_filters)? {
         env.rc.check_cancel()?;
@@ -1028,7 +1071,7 @@ fn prescan_dim(
                 continue;
             }
             if let Some(flt) = &dim.filter {
-                let v = eval_row(flt, &row, &[], env)?;
+                let v = eval_row(flt, &row, &[], &flt_env)?;
                 if !matches!(v, Value::Bool(true)) {
                     continue;
                 }

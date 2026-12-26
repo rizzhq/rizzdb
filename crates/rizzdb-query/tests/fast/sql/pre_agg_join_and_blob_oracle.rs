@@ -425,3 +425,99 @@ fn low_inline_blob_threshold_adversarial_oracle() {
         );
     }
 }
+
+#[test]
+fn pre_agg_join_stage2_oom_falls_back_without_latching_statement() {
+    use rizzdb_core::MemoryClass;
+    use rizzdb_query::{QueryMemoryPool, Statement, StreamItem, prepare_sql};
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(0x46F1_0001));
+        let mut cfg = EngineConfig {
+            row_storage: storage,
+            inline_value_threshold: 128,
+            stream_batch_rows: 128,
+            ..EngineConfig::default()
+        };
+        cfg.durable.preallocate = false;
+        let engine = Engine::create(vfs, cfg).unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE t_dim (id INT PRIMARY KEY, note TEXT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE t_fact (id INT PRIMARY KEY, grp INT, amt DECIMAL(12, 2))",
+        )
+        .unwrap();
+
+        let pad = "n".repeat(420);
+        let dim_vals: Vec<String> = (0..240)
+            .map(|i| format!("({i}, '{pad}-grp-{:03}')", i % 160))
+            .collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO t_dim VALUES {}", dim_vals.join(", ")),
+        )
+        .unwrap();
+        let fact_vals: Vec<String> = (0..1_000)
+            .map(|i| format!("({i}, {}, {}.25)", i % 240, (i * 13) % 500))
+            .collect();
+        for chunk in fact_vals.chunks(250) {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO t_fact VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+        }
+
+        let sql = "SELECT d.note, COUNT(*), SUM(f.amt), AVG(f.amt) \
+                   FROM t_fact f INNER JOIN t_dim d ON d.id = f.grp \
+                   GROUP BY d.note ORDER BY d.note";
+        let prep = prepare_sql(sql).unwrap();
+        let mgr = engine.memory_manager();
+        let gen_pool = QueryMemoryPool::with_manager(64 << 20, mgr.clone());
+
+        let run_stream = |pool: &Arc<QueryMemoryPool>| -> Vec<Vec<Value>> {
+            let st = Arc::new(Statement::new().metered(Some(pool)));
+            let ro = engine.begin_read_only();
+            let mut out = Vec::new();
+            st.run(&ro, || {
+                prep.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(b) = item {
+                        for r in 0..b.len() {
+                            out.push(b.columns().iter().map(|c| c.get(r)).collect());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap_or_else(|e| panic!("[{storage:?}] pool={} failed: {e}", pool.limit()));
+            drop(ro);
+            assert_eq!(pool.used(), 0, "[{storage:?}] pool leaked bytes");
+            assert_eq!(
+                mgr.used(MemoryClass::Query),
+                0,
+                "[{storage:?}] MemoryManager(Query) leaked bytes"
+            );
+            out
+        };
+
+        let expected = run_stream(&gen_pool);
+        assert_eq!(expected.len(), 160);
+
+        // Sweep tight pools right through the boundary where `PreAggJoin::should_use` and
+        // `prescan_dim` pass, then Stage-2 `match_dim_rows` / `run_reagg` crosses the budget and
+        // must fall back cleanly without latching `MemoryBudgetExceeded` on `Statement`.
+        for budget in [256 * 1024, 320 * 1024, 384 * 1024, 448 * 1024] {
+            let tight = QueryMemoryPool::with_manager(budget, mgr.clone());
+            let got = run_stream(&tight);
+            assert_eq!(
+                got, expected,
+                "[{storage:?}] tight budget {budget} result mismatch"
+            );
+        }
+    }
+}
