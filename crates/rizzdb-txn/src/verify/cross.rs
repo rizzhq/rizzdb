@@ -11,7 +11,9 @@ use rizzdb_index::fts::tokenize;
 use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 
-use super::{VerifyFinding, VerifyFindingKind, VerifyReport, is_verify_abort_err};
+use super::{
+    VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyReport, classify_verify_err,
+};
 use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 
 const MAX_SAMPLES: usize = 32;
@@ -130,13 +132,14 @@ impl EngineInner {
                     }
                     let row = match ro.resolve_row(raw_row) {
                         Ok(r) => r,
-                        Err(e) if is_verify_abort_err(&e) => return Err(e),
                         Err(e) => {
-                            report.findings.push(VerifyFinding {
-                                kind: VerifyFindingKind::BlobCorrupted,
-                                target: table_def.name.clone(),
-                                detail: format!("failed to resolve row {:?}: {e}", rid),
-                            });
+                            record_cross_err(
+                                report,
+                                e,
+                                VerifyFindingKind::BlobCorrupted,
+                                table_def.name.clone(),
+                                format_args!("failed to resolve row {rid:?}"),
+                            )?;
                             continue;
                         }
                     };
@@ -161,10 +164,7 @@ impl EngineInner {
             });
 
             if let Err(e) = scan_res {
-                if is_verify_abort_err(&e) {
-                    return Err(e);
-                }
-                push_scan_error_finding(table_def, &e, report);
+                push_scan_error_finding(table_def, e, "table scan failed", report)?;
                 continue;
             }
 
@@ -329,12 +329,13 @@ fn verify_row_ordered_indexes(
                             });
                         }
                     }
-                    Err(e) if is_verify_abort_err(&e) => return Err(e),
-                    Err(e) => report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::IndexMismatch,
-                        target: format!("{}.{}", table_def.name, ix.name),
-                        detail: format!("ordered index probe failed: {e}"),
-                    }),
+                    Err(e) => record_cross_err(
+                        report,
+                        e,
+                        VerifyFindingKind::IndexMismatch,
+                        format!("{}.{}", table_def.name, ix.name),
+                        "ordered index probe failed",
+                    )?,
                 }
             }
             Err(e) => report.findings.push(VerifyFinding {
@@ -361,12 +362,13 @@ fn verify_row_ordered_indexes(
                     target: format!("{}.{}", table_def.name, ix.name),
                     detail: format!("unique index count for row {:?} is {cnt}, expected 1", rid),
                 }),
-                Err(e) if is_verify_abort_err(&e) => return Err(e),
-                Err(e) => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!("unique index range count failed: {e}"),
-                }),
+                Err(e) => record_cross_err(
+                    report,
+                    e,
+                    VerifyFindingKind::IndexMismatch,
+                    format!("{}.{}", table_def.name, ix.name),
+                    "unique index range count failed",
+                )?,
                 Ok(_) => {}
             }
         }
@@ -448,21 +450,51 @@ fn sample_row_derived_indexes(
     }
 }
 
-fn push_scan_error_finding(table_def: &TableDef, e: &Error, report: &mut VerifyReport) {
-    let kind = match e {
+/// Single-authority error classifier for Step-5 cross-structure verification (`VerifyErrorClass`):
+/// - `Abort` (`QueryCancelled`, `MemoryBudgetExceeded`, `Closed`, `Poisoned`) propagates as `Err`.
+/// - `Io` records `VerifyFindingKind::IoError` (never misclassified as data corruption/mismatch).
+/// - `Corruption` records `corruption_kind` (`BlobCorrupted`, `FileCorrupted`, or `IndexMismatch`).
+fn record_cross_err(
+    report: &mut VerifyReport,
+    err: Error,
+    corruption_kind: VerifyFindingKind,
+    target: String,
+    context: impl std::fmt::Display,
+) -> rizzdb_core::Result<()> {
+    match classify_verify_err(err) {
+        VerifyErrorClass::Abort(err) => Err(err),
+        VerifyErrorClass::Io(err) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::IoError,
+                target,
+                detail: format!("{context}: {err}"),
+            });
+            Ok(())
+        }
+        VerifyErrorClass::Corruption(err) => {
+            report.findings.push(VerifyFinding {
+                kind: corruption_kind,
+                target,
+                detail: format!("{context}: {err}"),
+            });
+            Ok(())
+        }
+    }
+}
+
+fn push_scan_error_finding(
+    table_def: &TableDef,
+    e: Error,
+    context: &str,
+    report: &mut VerifyReport,
+) -> rizzdb_core::Result<()> {
+    let corruption_kind = match &e {
         Error::CheckpointCorrupted { file, .. } if file.ends_with(".blb") => {
             VerifyFindingKind::BlobCorrupted
         }
-        Error::StorageCorrupted { .. } | Error::CheckpointCorrupted { .. } => {
-            VerifyFindingKind::FileCorrupted
-        }
-        _ => VerifyFindingKind::IoError,
+        _ => VerifyFindingKind::FileCorrupted,
     };
-    report.findings.push(VerifyFinding {
-        kind,
-        target: table_def.name.clone(),
-        detail: format!("table scan failed: {e}"),
-    });
+    record_cross_err(report, e, corruption_kind, table_def.name.clone(), context)
 }
 
 /// Reverse count check for ordered indexes (pigeonhole: forward match + exact count proves
@@ -486,12 +518,13 @@ fn verify_ordered_index_counts(
                     "ordered index entry count {got} != table row count {table_row_count}"
                 ),
             }),
-            Err(e) if is_verify_abort_err(&e) => return Err(e),
-            Err(e) => report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IndexMismatch,
-                target: format!("{}.{}", table_def.name, ix.name),
-                detail: format!("ordered index count failed: {e}"),
-            }),
+            Err(e) => record_cross_err(
+                report,
+                e,
+                VerifyFindingKind::IndexMismatch,
+                format!("{}.{}", table_def.name, ix.name),
+                "ordered index count failed",
+            )?,
             Ok(_) => {}
         }
     }
@@ -522,13 +555,14 @@ fn verify_bitmap_indexes(
         let snap = match ro.bitmap_capture(ix, true) {
             Ok(s) => s,
             Err(Error::NotCovered { .. }) => continue,
-            Err(e) if is_verify_abort_err(&e) => return Err(e),
             Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!("bitmap snapshot capture failed: {e}"),
-                });
+                record_cross_err(
+                    report,
+                    e,
+                    VerifyFindingKind::IndexMismatch,
+                    format!("{}.{}", table_def.name, ix.name),
+                    "bitmap snapshot capture failed",
+                )?;
                 continue;
             }
         };
@@ -568,7 +602,6 @@ fn verify_bitmap_indexes(
                     Ok(crate::table::Fetched::Rows(rows)) => {
                         total += rows.len() as u64;
                     }
-                    Err(e) if is_verify_abort_err(&e) => return Err(e),
                     Err(e) => {
                         dirty_err = Some(e);
                         break;
@@ -576,11 +609,13 @@ fn verify_bitmap_indexes(
                 }
             }
             if let Some(e) = dirty_err {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!("bitmap dirty-row reconciliation failed: {e}"),
-                });
+                record_cross_err(
+                    report,
+                    e,
+                    VerifyFindingKind::IndexMismatch,
+                    format!("{}.{}", table_def.name, ix.name),
+                    "bitmap dirty-row reconciliation failed",
+                )?;
                 continue;
             }
             total
@@ -616,12 +651,13 @@ fn verify_bitmap_indexes(
                     ),
                 }),
                 Err(Error::NotCovered { .. }) => break,
-                Err(e) if is_verify_abort_err(&e) => return Err(e),
-                Err(e) => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!("bitmap sample check failed: {e}"),
-                }),
+                Err(e) => record_cross_err(
+                    report,
+                    e,
+                    VerifyFindingKind::IndexMismatch,
+                    format!("{}.{}", table_def.name, ix.name),
+                    "bitmap sample check failed",
+                )?,
                 Ok(_) => {}
             }
         }
@@ -686,15 +722,13 @@ fn verify_json_bitmap_indexes(
             }
             Ok(true)
         }) {
-            if is_verify_abort_err(&e) {
-                return Err(e);
-            }
             json_eval_scan_ok = false;
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IoError,
-                target: table_def.name.clone(),
-                detail: format!("JSON bitmap verification projection scan failed: {e}"),
-            });
+            push_scan_error_finding(
+                table_def,
+                e,
+                "JSON bitmap verification projection scan failed",
+                report,
+            )?;
         }
     }
 
@@ -715,12 +749,13 @@ fn verify_json_bitmap_indexes(
                 }
             }
             Err(Error::NotCovered { .. }) => continue,
-            Err(e) if is_verify_abort_err(&e) => return Err(e),
-            Err(e) => report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IndexMismatch,
-                target: format!("{}.{}", table_def.name, ix.name),
-                detail: format!("JSON bitmap eval failed: {e}"),
-            }),
+            Err(e) => record_cross_err(
+                report,
+                e,
+                VerifyFindingKind::IndexMismatch,
+                format!("{}.{}", table_def.name, ix.name),
+                "JSON bitmap eval failed",
+            )?,
         }
         if json_eval_scan_ok {
             for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
@@ -740,12 +775,13 @@ fn verify_json_bitmap_indexes(
                         ),
                     }),
                     Err(Error::NotCovered { .. }) => break,
-                    Err(e) if is_verify_abort_err(&e) => return Err(e),
-                    Err(e) => report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::IndexMismatch,
-                        target: format!("{}.{}", table_def.name, ix.name),
-                        detail: format!("JSON bitmap sample eval failed: {e}"),
-                    }),
+                    Err(e) => record_cross_err(
+                        report,
+                        e,
+                        VerifyFindingKind::IndexMismatch,
+                        format!("{}.{}", table_def.name, ix.name),
+                        "JSON bitmap sample eval failed",
+                    )?,
                     Ok(_) => {}
                 }
             }
@@ -776,12 +812,13 @@ fn verify_fts_indexes(
                     ),
                 }),
                 Err(Error::NotCovered { .. }) => break,
-                Err(e) if is_verify_abort_err(&e) => return Err(e),
-                Err(e) => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!("FTS search failed: {e}"),
-                }),
+                Err(e) => record_cross_err(
+                    report,
+                    e,
+                    VerifyFindingKind::IndexMismatch,
+                    format!("{}.{}", table_def.name, ix.name),
+                    "FTS search failed",
+                )?,
                 Ok(_) => {}
             }
         }
@@ -1134,5 +1171,98 @@ mod tests {
         drop(_guard);
         drop(ro);
         engine.close().expect("close");
+    }
+
+    #[test]
+    fn record_cross_err_and_scan_finding_respect_verify_error_class() {
+        use super::{push_scan_error_finding, record_cross_err};
+        use crate::{VerifyFindingKind, VerifyReport};
+
+        let vfs = Arc::new(SimVfs::new(0xC055));
+        let engine = Engine::create(vfs, EngineConfig::default()).expect("engine");
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                }],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .expect("table");
+        let ro = engine.begin_read_only();
+        let table_def = ro
+            .live_tables()
+            .into_iter()
+            .find(|td| td.id == t)
+            .expect("table_def");
+        drop(ro);
+
+        // 1. Transient Error::Io must record IoError, NEVER BlobCorrupted / FileCorrupted / IndexMismatch.
+        let mut rep = VerifyReport::default();
+        record_cross_err(
+            &mut rep,
+            Error::Io {
+                op: "read",
+                file: "seg.seg".to_owned(),
+                message: "simulated transient io".to_owned(),
+            },
+            VerifyFindingKind::IndexMismatch,
+            "t.ix".to_owned(),
+            "probe",
+        )
+        .expect("Io must not abort");
+        assert_eq!(rep.findings.len(), 1);
+        assert_eq!(rep.findings[0].kind, VerifyFindingKind::IoError);
+
+        // 2. StorageCorrupted on projection scan must record FileCorrupted, NEVER IoError.
+        let mut rep_corrupt = VerifyReport::default();
+        push_scan_error_finding(
+            &table_def,
+            Error::StorageCorrupted {
+                file: "000001.run".to_owned(),
+                offset: 0,
+                reason: "bad crc".to_owned(),
+            },
+            "JSON bitmap verification projection scan failed",
+            &mut rep_corrupt,
+        )
+        .expect("Corruption must record finding");
+        assert_eq!(rep_corrupt.findings.len(), 1);
+        assert_eq!(
+            rep_corrupt.findings[0].kind,
+            VerifyFindingKind::FileCorrupted
+        );
+
+        // 3. Blob corruption records BlobCorrupted; Abort errors always propagate as Err.
+        let mut rep_blob = VerifyReport::default();
+        push_scan_error_finding(
+            &table_def,
+            Error::CheckpointCorrupted {
+                file: "000007.blb".to_owned(),
+                reason: "blob crc".to_owned(),
+            },
+            "table scan failed",
+            &mut rep_blob,
+        )
+        .expect("Blob corruption records finding");
+        assert_eq!(rep_blob.findings[0].kind, VerifyFindingKind::BlobCorrupted);
+        engine.close().expect("close");
+
+        let mut rep_abort = VerifyReport::default();
+        let err = record_cross_err(
+            &mut rep_abort,
+            Error::MemoryBudgetExceeded {
+                used: 64,
+                budget: 32,
+            },
+            VerifyFindingKind::IndexMismatch,
+            "t.ix".to_owned(),
+            "probe",
+        )
+        .expect_err("MemoryBudgetExceeded must abort");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert!(rep_abort.findings.is_empty());
     }
 }

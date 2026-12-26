@@ -107,6 +107,8 @@ impl BitmapDelta {
         let mut any_effective = false;
         let num_pos = self.positions.len();
         let mut dirty_per_pos: Vec<PBitmap> = vec![PBitmap::new(); num_pos];
+        let live_bytes_before =
+            self.live_ins.approx_heap_bytes() as u64 + self.live_del.approx_heap_bytes() as u64;
 
         for ch in changes {
             let row = ch.row_seq;
@@ -152,6 +154,18 @@ impl BitmapDelta {
             if row_changed || ch.old_codes.is_none() || ch.new_codes.is_none() {
                 self.changed_entries += 1;
             }
+        }
+
+        let live_bytes_after =
+            self.live_ins.approx_heap_bytes() as u64 + self.live_del.approx_heap_bytes() as u64;
+        if live_bytes_after >= live_bytes_before {
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_add(live_bytes_after - live_bytes_before);
+        } else {
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_sub(live_bytes_before - live_bytes_after);
         }
 
         if !any_effective {

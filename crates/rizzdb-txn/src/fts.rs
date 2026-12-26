@@ -1336,7 +1336,11 @@ impl crate::Txn<'_> {
 
         let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
         let (own_bm, own_map) = self.own_fts_writes(table, &mut own_budget)?;
+        self.check_cancel()?;
+        let stmt = self.statement();
+        let mut bm_res = rizzdb_core::ctx::Reservation::new(stmt.get());
         let dirty = snap.dirty_after(read_ts);
+        bm_res.grow(dirty.approx_bytes())?;
 
         if dirty.is_empty() && own_bm.is_empty() {
             if need_matched {
@@ -1362,7 +1366,7 @@ impl crate::Txn<'_> {
 
         let mut affected = dirty.clone();
         affected.or_assign(&own_bm);
-        let stmt = self.statement();
+        bm_res.grow(affected.approx_bytes())?;
         let mut overlay_res = rizzdb_core::ctx::Reservation::new(stmt.get());
         let mut overlay = FtsDelta::empty();
         let mut scratch = FtsInsertScratch::default();
@@ -1399,6 +1403,7 @@ impl crate::Txn<'_> {
 
         let mut to_fetch = dirty;
         to_fetch.and_not_assign(&own_bm);
+        bm_res.grow(to_fetch.approx_bytes())?;
         if !to_fetch.is_empty() {
             let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
             let reader = self.reader_of(table);
