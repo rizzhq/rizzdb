@@ -876,6 +876,7 @@ fn write_copy_csv_field(
 ) -> Result<()> {
     let needs_quote = force_quote
         || raw == null_str.as_bytes()
+        || raw == b"\\."
         || raw
             .iter()
             .any(|&b| b == delimiter || b == quote || b == b'\n' || b == b'\r');
@@ -1252,28 +1253,37 @@ fn handle_copy_from_stdin_inner(
                 Ok(0)
             } else {
                 let mut tx = session.begin()?;
-                if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
-                    drop(prefix_res);
-                    drop(tx);
-                    return Err(Error::SchemaChanged {
-                        table: target.table_id,
-                    });
-                }
-                let count = prefix.len();
-                let mut insert_err = None;
-                for row in prefix {
-                    if let Err(err) = tx.insert(target.table_id, row) {
-                        insert_err = Some(err);
-                        break;
+                let stmt_res = {
+                    let _stmt_guard = tx.enter_statement(statement.shared());
+                    if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
+                        Err(Error::SchemaChanged {
+                            table: target.table_id,
+                        })
+                    } else {
+                        let count = prefix.len();
+                        let mut insert_err = None;
+                        for row in prefix {
+                            if let Err(err) = tx.insert(target.table_id, row) {
+                                insert_err = Some(err);
+                                break;
+                            }
+                        }
+                        match insert_err {
+                            Some(err) => Err(err),
+                            None => Ok(count),
+                        }
                     }
-                }
+                };
                 drop(prefix_res);
-                if let Some(err) = insert_err {
-                    drop(tx);
-                    Err(err)
-                } else {
-                    tx.commit()?;
-                    Ok(count)
+                match stmt_res {
+                    Err(err) => {
+                        drop(tx);
+                        Err(err)
+                    }
+                    Ok(count) => {
+                        tx.commit()?;
+                        Ok(count)
+                    }
                 }
             }
         } else {
@@ -1332,21 +1342,24 @@ fn handle_copy_from_stdin_inner(
         match session.begin() {
             Err(err) => Err(err),
             Ok(mut tx) => {
-                if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
-                    drop(tx);
-                    Err(Error::SchemaChanged {
-                        table: target.table_id,
-                    })
-                } else {
-                    match insert_with_fks(&mut tx, &mut wire_iter) {
-                        Ok(count) => {
-                            tx.commit()?;
-                            Ok(count)
-                        }
-                        Err(err) => {
-                            drop(tx);
-                            Err(err)
-                        }
+                let stmt_res = {
+                    let _stmt_guard = tx.enter_statement(statement.shared());
+                    if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
+                        Err(Error::SchemaChanged {
+                            table: target.table_id,
+                        })
+                    } else {
+                        insert_with_fks(&mut tx, &mut wire_iter)
+                    }
+                };
+                match stmt_res {
+                    Ok(count) => {
+                        tx.commit()?;
+                        Ok(count)
+                    }
+                    Err(err) => {
+                        drop(tx);
+                        Err(err)
                     }
                 }
             }
@@ -2325,5 +2338,32 @@ mod tests {
         }
         assert_eq!(pool.used(), 0);
         assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn copy_csv_quotes_backslash_dot_for_lossless_round_trip() {
+        let mgr = rizzdb_core::MemoryManager::new(4 << 20);
+        let pool = QueryMemoryPool::with_manager(1 << 20, Arc::clone(&mgr));
+        let mut exported =
+            rizzdb_core::TrackedBuf::new(Arc::clone(&mgr), rizzdb_core::MemoryClass::Query);
+        write_copy_csv_field(b"\\.", b',', b'"', b'"', "", false, &mut exported).unwrap();
+        exported.try_push(b'\n').unwrap();
+        write_copy_csv_field(b"after", b',', b'"', b'"', "", false, &mut exported).unwrap();
+        exported.try_push(b'\n').unwrap();
+        assert_eq!(exported.as_slice(), b"\"\\.\"\nafter\n");
+
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(rizzdb_log::SimVfs::new(0));
+        let engine = rizzdb_txn::Engine::create(vfs, rizzdb_txn::EngineConfig::default()).unwrap();
+        rizzdb_query::execute_sql(&engine, "CREATE TABLE t (s TEXT)").unwrap();
+        let spec = parse_copy_command("COPY t FROM STDIN (FORMAT csv)").unwrap();
+        let stmt = Arc::new(rizzdb_query::Statement::new());
+        let target = resolve_copy_target(&engine, None, &spec, &stmt).unwrap();
+        let mut parser = CopyRecordParser::new(&spec, Some(&pool));
+        parser.push_chunk(exported.as_slice()).unwrap();
+        let r1 = parser.next_row(&target, false).unwrap().expect("row 1");
+        assert_eq!(r1.values(), &[Value::text("\\.")]);
+        let r2 = parser.next_row(&target, false).unwrap().expect("row 2");
+        assert_eq!(r2.values(), &[Value::text("after")]);
+        assert!(parser.next_row(&target, true).unwrap().is_none());
     }
 }

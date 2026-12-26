@@ -1,11 +1,12 @@
 ---
 id: IS-cvyb
 title: "Fix TrackedVec reclaim, savepoint undo_bytes, late TopN/array metering, implicit SET, and COPY P1s"
-status: planned
+status: done
 priority: P0
 milestone: MS-0049
 depends: []
 created: 2026-12-26
+closed: 2026-12-26
 ---
 
 # IS-cvyb — Fix TrackedVec reclaim, savepoint undo_bytes, late TopN/array metering, implicit SET, and COPY P1s
@@ -43,3 +44,31 @@ Close all 7 P1 findings surfaced by the Round 2 independent blind BARS re-audit 
 
 - `refs/postgres/src/backend/commands/copyto.c`, `refs/postgres/src/backend/utils/misc/guc.c`,
   `refs/datafusion/datafusion/execution/src/memory_pool/pool.rs`.
+
+## Outcome
+
+Closed all 7 P1 findings surfaced by the Round 2 blind BARS re-audit across `core`, `txn-core`,
+`exec-core`, `server-ops`, and `wire-copy`:
+
+- **`core`:** Added `BoundedAlloc::try_reclaim_for` outside `Allocator::allocate` and wired
+  soft-limit and `MemoryClass::Cache` reclaim-and-retry into `TrackedVec::{try_reserve,
+  try_reserve_exact, try_reserve_or_full}` (`crates/rizzdb-core/src/memory/alloc.rs`).
+- **`txn-core`:** Fixed both branches of `spill_with_savepoints` (`crates/rizzdb-txn/src/txn/mod.rs`)
+  to strip `UndoEntry::Write | UndoEntry::OwnKey` across the full undo log while updating all
+  `0..k` savepoint marks and keeping `undo_bytes` exact for keyless tables.
+- **`exec-core`:** Replaced eager `Vec<Result<Batch>>` collection in `try_run_late_top_n`'s FTS
+  fallback (`crates/rizzdb-exec/src/select.rs`) with a lazy `charged(batches, env.rc).filter_map(...)`
+  streaming iterator; extracted `PgArray::subscript_1d` (`crates/rizzdb-core/src/array.rs`) and
+  routed `PG_ARRAY_INDEX` on `Value::Text` (`expr.rs`, `funcs.rs`) through single-parse metered
+  `eval_array_subscript_text` (`parse_pg_array_metered`).
+- **`server-ops`:** Added `implicit_eligible` to `execute_control` (`protocol/{control,simple,extended}.rs`)
+  and invoked `state.sql.ensure_implicit(implicit_eligible)?` before `ControlCommand::Set` and
+  `ControlCommand::Reset` so GUC mutations revert if an implicit transaction aborts.
+- **`wire-copy`:** Quoted literal `\.` in `write_copy_csv_field` (`crates/rizzdb-server/src/copy.rs`)
+  for lossless CSV round-trips and bound `tx.enter_statement(statement.shared())` in both autocommit
+  `COPY FROM STDIN` branches so deferred FK checks honor cancellation and timeouts.
+
+Verified with 5 new permanent regression tests across `rizzdb-core`, `rizzdb-txn`, `rizzdb-query`,
+and `rizzdb-server`, plus full `scripts/check-closeout.py --pre-push` (`16/16` build + `7/7` run
+steps, including `pg-regress` 3,862/0 and SQLAlchemy/psycopg compat 433/0).
+

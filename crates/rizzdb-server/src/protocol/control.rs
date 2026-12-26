@@ -487,6 +487,7 @@ pub(super) fn execute_control(
     cmd: &ControlCommand,
     result_formats: &[i16],
     in_multi_simple: bool,
+    implicit_eligible: bool,
 ) -> Result<PortalResult> {
     check_not_aborted(state, cmd.is_txn_end())?;
 
@@ -554,6 +555,7 @@ pub(super) fn execute_control(
                     tag: "SET".to_owned(),
                 });
             }
+            state.sql.ensure_implicit(implicit_eligible)?;
             let action = if *local {
                 GucAction::Local
             } else {
@@ -570,6 +572,7 @@ pub(super) fn execute_control(
             })
         }
         ControlCommand::Reset(param) => {
+            state.sql.ensure_implicit(implicit_eligible)?;
             let param_statuses = match param {
                 None => state.sql.gucs_mut().reset_all(),
                 Some(name) => state

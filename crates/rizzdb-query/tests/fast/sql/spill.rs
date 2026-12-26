@@ -1383,3 +1383,55 @@ fn window_range_unbounded_nulls_spilled_last_value_volatile_and_recursive_wide_r
     assert_eq!(wide_pool.used(), 0);
     assert_no_query_spill_files(&vfs, "window_range_unbounded_nulls_and_spills");
 }
+
+#[test]
+fn pg_array_text_subscript_is_metered_and_late_top_n_fts_streams_lazily() {
+    let vfs = Arc::new(SimVfs::new(4921));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. Subscripting a huge text-encoded PG array (`expr::eval_row` PG_ARRAY_INDEX) must meter
+    // `parse_pg_array_metered` against `QueryMemoryPool` instead of allocating unmetered.
+    let small_pool = QueryMemoryPool::new(512 * 1024);
+    let prep_arr =
+        prepare_sql("SELECT ('{' || repeat('a,', 25000) || 'a}')[1]").expect("prepare array");
+    let st = Arc::new(Statement::new().metered(Some(&small_pool)));
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep_arr.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("large text array subscript must fail under tight QueryMemoryPool");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert_eq!(small_pool.used(), 0);
+
+    // 2. Late Top-N FTS fallback (`ORDER BY sort_key LIMIT 5` with non-FTS filter referencing
+    // `body`) must stream and decorate lazily instead of eagerly materializing all matching rows.
+    execute_sql(
+        &engine,
+        "CREATE TABLE docs_topn (id INT PRIMARY KEY, sort_key INT, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX ix_docs_topn ON docs_topn (body)",
+    )
+    .unwrap();
+    let pad = "z".repeat(1000);
+    let vals: Vec<String> = (1..=2000_i64)
+        .map(|i| format!("({i}, {}, 'rust doc {i} {pad}')", 2001 - i))
+        .collect();
+    insert_chunked(&engine, "docs_topn", &vals);
+
+    let fts_pool = QueryMemoryPool::new(1536 * 1024);
+    let sql = "SELECT sort_key, length(body) FROM docs_topn \
+               WHERE fts_match('ix_docs_topn', 'rust') AND body <> '' \
+               ORDER BY sort_key LIMIT 5";
+    let expected = query_rows(&engine, sql);
+    let (got, _, _) = stream_under_pool(&engine, &fts_pool, sql);
+    assert_eq!(got, expected);
+    assert_eq!(got.len(), 5);
+    assert_eq!(fts_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "late_top_n_fts_lazy_stream");
+}

@@ -2461,17 +2461,14 @@ impl SelectPlan {
                         &env,
                         storage,
                     )?;
-                    let mut decorated = Vec::new();
-                    for b in charged(batches, env.rc) {
-                        let b = b?;
-                        if b.row_ids.is_empty() {
-                            continue;
-                        }
-                        decorated.push(Ok(fts::decorate_batch(
-                            f, t.table, &t.def, b, &env, storage,
-                        )?));
-                    }
-                    let input = Input::Table(Box::new(decorated.into_iter()));
+                    let table = t.table;
+                    let def = &t.def;
+                    let decorated = charged(batches, env.rc).filter_map(move |b| match b {
+                        Err(e) => Some(Err(e)),
+                        Ok(b) if b.row_ids.is_empty() => None,
+                        Ok(b) => Some(fts::decorate_batch(f, table, def, b, &env, storage)),
+                    });
+                    let input = Input::Table(Box::new(decorated));
                     let compiled = self.compiled_for(&env, false)?;
                     let rows = Rows {
                         visible: self.visible,

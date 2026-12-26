@@ -705,6 +705,28 @@ impl BoundedAlloc {
         }
     }
 
+    /// Triggers cache/soft-limit reclamation outside `Allocator::allocate` when a Manager-backed
+    /// reservation fails under a soft process limit or `MemoryClass::Cache`, matching
+    /// `MemoryManager::try_reserve`.
+    fn try_reclaim_for(&self, requested: usize) -> bool {
+        match &self.backing {
+            BoundedBacking::Manager { manager, class } => {
+                let bytes = requested as u64;
+                let soft_exceeded = manager.soft_limit_exceeded(bytes);
+                if soft_exceeded || *class == MemoryClass::Cache {
+                    if soft_exceeded {
+                        manager.reclaim_for_soft_limit(bytes);
+                    } else {
+                        manager.reclaim();
+                    }
+                    return true;
+                }
+                false
+            }
+            BoundedBacking::Query(_) => false,
+        }
+    }
+
     #[inline]
     fn release(&self, bytes: usize) {
         if bytes == 0 {
@@ -928,9 +950,15 @@ impl<T> TrackedVec<T> {
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
         let requested = additional.saturating_mul(std::mem::size_of::<T>());
-        self.inner
-            .try_reserve(additional)
-            .map_err(|_| self.inner.allocator().budget_error(requested))
+        if self.inner.try_reserve(additional).is_ok() {
+            return Ok(());
+        }
+        if self.inner.allocator().try_reclaim_for(requested)
+            && self.inner.try_reserve(additional).is_ok()
+        {
+            return Ok(());
+        }
+        Err(self.inner.allocator().budget_error(requested))
     }
 
     /// Reserves the minimum capacity for `additional` more elements, failing cleanly on cap breach.
@@ -941,9 +969,15 @@ impl<T> TrackedVec<T> {
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
         let requested = additional.saturating_mul(std::mem::size_of::<T>());
-        self.inner
-            .try_reserve_exact(additional)
-            .map_err(|_| self.inner.allocator().budget_error(requested))
+        if self.inner.try_reserve_exact(additional).is_ok() {
+            return Ok(());
+        }
+        if self.inner.allocator().try_reclaim_for(requested)
+            && self.inner.try_reserve_exact(additional).is_ok()
+        {
+            return Ok(());
+        }
+        Err(self.inner.allocator().budget_error(requested))
     }
 
     /// Attempts to reserve capacity for `additional` more elements: returns `Ok(true)` on success,
@@ -956,6 +990,12 @@ impl<T> TrackedVec<T> {
     pub fn try_reserve_or_full(&mut self, additional: usize) -> Result<bool> {
         self.inner.allocator().check_cancel()?;
         if self.inner.try_reserve(additional).is_ok() {
+            return Ok(true);
+        }
+        let requested = additional.saturating_mul(std::mem::size_of::<T>());
+        if self.inner.allocator().try_reclaim_for(requested)
+            && self.inner.try_reserve(additional).is_ok()
+        {
             return Ok(true);
         }
         self.inner.allocator().check_cancel()?;
@@ -2193,6 +2233,37 @@ mod tests {
         assert_eq!(inner_snap.alloc_count, 1);
         assert_eq!(inner_snap.live_bytes, 0);
         assert_eq!(inner_snap.peak_live_bytes, 24 * 1024);
+    }
+
+    #[test]
+    fn tracked_buf_reclaims_cache_under_soft_process_limit() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let mgr = MemoryManager::new(1024 * 1024);
+        let simulated_live = Arc::new(AtomicU64::new(3 * 1024));
+        {
+            let live = Arc::clone(&simulated_live);
+            mgr.set_process_allocated_hook(Arc::new(move || live.load(Ordering::Acquire)));
+        }
+        mgr.set_soft_process_limit(4 * 1024);
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let live = Arc::clone(&simulated_live);
+            let reclaim_calls = Arc::clone(&reclaim_calls);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                reclaim_calls.fetch_add(1, Ordering::Relaxed);
+                live.store(1024, Ordering::Release);
+            }));
+        }
+
+        // Requesting 2 KiB in `MemoryClass::Query` exceeds the 4 KiB soft limit while 3 KiB of
+        // simulated live heap is held; `TrackedBuf` must trigger reclaim and succeed on retry.
+        let buf = TrackedBuf::try_with_capacity(2 * 1024, Arc::clone(&mgr), MemoryClass::Query)
+            .expect("TrackedBuf should reclaim evictable cache under soft process limit");
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert!(buf.capacity() >= 2 * 1024);
+        drop(buf);
+        assert_eq!(mgr.used(MemoryClass::Query), 0);
     }
 }
 
