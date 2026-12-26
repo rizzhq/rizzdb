@@ -2129,12 +2129,26 @@ pub fn fuzz_blob_bytes(data: &[u8]) {
         };
         let _ = validate_blob_file_unreferenced(&vfs, id);
         let _ = verify_blob_file_full(&vfs, expected);
-        for kind in [BlobKind::Text, BlobKind::Json, BlobKind::Bytes] {
+        let (hdr_len, hdr_crc) = if let Some(hdr) =
+            bytes.get(rizzdb_log::files::HEADER_LEN..rizzdb_log::files::HEADER_LEN + 24)
+        {
+            let payload_len = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+            let payload_crc = u32::from_le_bytes(hdr[16..20].try_into().expect("4 bytes"));
+            (payload_len.min(u32::MAX as u64) as u32, payload_crc)
+        } else {
+            (bytes.len().min(u32::MAX as usize) as u32, 0)
+        };
+        for kind in [
+            BlobKind::Text,
+            BlobKind::Json,
+            BlobKind::Bytes,
+            BlobKind::Array,
+        ] {
             let bref = BlobRef {
                 file_id: id.0,
                 offset: rizzdb_log::files::HEADER_LEN as u64,
-                len: bytes.len().min(u32::MAX as usize) as u32,
-                crc: 0,
+                len: hdr_len,
+                crc: hdr_crc,
             };
             let _ = rizzdb_log::blob::read_blob_metered(
                 &vfs,
@@ -2350,8 +2364,24 @@ pub fn fuzz_core_parsers(data: &[u8]) {
             let _ = DataType::parse_pg_float32(text);
             let _ = DataType::parse_pg_float(text);
             let _ = DataType::Text.parse_value(text);
-            let _ = DataType::Int64.parse_assignment_value(text);
-            let _ = DataType::Float64.parse_assignment_value(text);
+            for dt in [
+                DataType::Bool,
+                DataType::Int32,
+                DataType::Int64,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP"),
+                DataType::Timestamptz,
+                DataType::Uuid,
+                DataType::Array(rizzdb_core::ArrayElemType::Timestamptz),
+            ] {
+                if let Ok(val) = dt.parse_assignment_value(text) {
+                    assert!(
+                        dt.admits(&val),
+                        "{dt:?}.parse_assignment_value({text:?}) returned unadmitted {val:?}"
+                    );
+                }
+            }
             let _ = parse_qualified_ident(text);
         }
     }

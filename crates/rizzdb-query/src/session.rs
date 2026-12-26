@@ -453,6 +453,24 @@ impl SessionGucs {
             return Vec::new();
         }
         let mut updates = Vec::new();
+        if is_commit {
+            for level in (target_level..=self.nest_level).rev() {
+                self.at_eoxact_step(true, level, &mut updates);
+            }
+        } else {
+            self.at_eoxact_step(false, target_level, &mut updates);
+        }
+        self.nest_level = target_level - 1;
+        self.pending_reports.extend(updates.iter().cloned());
+        updates
+    }
+
+    fn at_eoxact_step(
+        &mut self,
+        is_commit: bool,
+        target_level: usize,
+        updates: &mut Vec<(&'static str, String)>,
+    ) {
         for key in GucKey::ALL {
             while let Some(top) = self.stacks.get_mut(&key).and_then(Vec::pop) {
                 if top.nest_level < target_level {
@@ -513,9 +531,6 @@ impl SessionGucs {
                 self.stacks.remove(&key);
             }
         }
-        self.nest_level = target_level - 1;
-        self.pending_reports.extend(updates.iter().cloned());
-        updates
     }
 
     /// Applies `SET <param> = <value>` (`value = Some(...)`) or `RESET <param>` / `SET <param> =
@@ -1827,5 +1842,40 @@ mod tests {
             vec![("application_name", "lvl1".to_owned())]
         );
         s.rollback_explicit();
+
+        // 5. COMMIT with 1 unreleased savepoint must revert SET LOCAL and emit ParameterStatus.
+        s.begin_explicit().unwrap();
+        s.savepoint("u1").unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("u1_local"), GucAction::Local)
+            .unwrap();
+        s.gucs_mut()
+            .set_param_with_action("statement_timeout", Some("100ms"), GucAction::Local)
+            .unwrap();
+        s.commit_explicit().unwrap();
+        assert_eq!(s.gucs().nest_level(), 0);
+        assert_eq!(s.gucs().cur().application_name, "lvl1");
+        assert_eq!(s.gucs().statement_timeout(), None);
+        assert_eq!(
+            s.gucs_mut().take_param_statuses(),
+            vec![("application_name", "lvl1".to_owned())]
+        );
+
+        // 6. COMMIT with 2 unreleased savepoints must fully unwind stack without corrupting next txn.
+        s.begin_explicit().unwrap();
+        s.savepoint("d1").unwrap();
+        s.savepoint("d2").unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("deep_set"), GucAction::Set)
+            .unwrap();
+        s.commit_explicit().unwrap();
+        assert_eq!(s.gucs().nest_level(), 0);
+        assert_eq!(s.gucs().cur().application_name, "deep_set");
+        s.begin_explicit().unwrap();
+        s.gucs_mut()
+            .set_param_with_action("application_name", Some("next_txn"), GucAction::Set)
+            .unwrap();
+        s.commit_explicit().unwrap();
+        assert_eq!(s.gucs().cur().application_name, "next_txn");
     }
 }
