@@ -93,6 +93,45 @@ pub trait Resources {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         RandomState::new().hash_one(seq)
     }
+
+    /// Enters a speculative execution scope where hitting the memory budget returns
+    /// `Err(Error::MemoryBudgetExceeded)` without latching failure on the underlying statement
+    /// (`ADR-0080`). Prefer [`SpeculativeGuard::new`] for RAII pairing.
+    #[doc(hidden)]
+    fn enter_speculative_raw(&self) {}
+
+    /// Exits a speculative execution scope previously entered with
+    /// [`Resources::enter_speculative_raw`].
+    #[doc(hidden)]
+    fn exit_speculative_raw(&self) {}
+}
+
+/// RAII scope guard that prevents `MemoryBudgetExceeded` refusals inside a speculative
+/// pre-emit execution path (such as `PreAggJoin` or late-materialized `TopN`) from latching
+/// permanent failure on the underlying statement (`ADR-0080`).
+///
+/// While at least one guard is active, every [`Resources::reserve`] call (including storage
+/// `ReadBudget` charges and allocator-backed `TrackedVec` growth) still enforces the exact
+/// memory limit and rolls back on refusal, and cancellation/timeout checks still latch
+/// unconditionally, but the caller may drop its speculative state and fall back to a spilling
+/// plan on the same statement.
+#[must_use]
+pub struct SpeculativeGuard<'a> {
+    res: &'a dyn Resources,
+}
+
+impl<'a> SpeculativeGuard<'a> {
+    /// Enters a non-latching speculative memory-budget scope on `res`.
+    pub fn new(res: &'a dyn Resources) -> Self {
+        res.enter_speculative_raw();
+        Self { res }
+    }
+}
+
+impl Drop for SpeculativeGuard<'_> {
+    fn drop(&mut self) {
+        self.res.exit_speculative_raw();
+    }
 }
 
 /// Bytes held against a [`Resources`] account, returned when dropped.

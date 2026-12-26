@@ -182,6 +182,10 @@ pub struct Statement {
     search_path: Vec<String>,
     /// Per-session `currval`/`lastval` state shared across statements in one session.
     seq_state: Arc<Mutex<SessionSeqState>>,
+    /// Nesting depth of active [`rizzdb_core::ctx::SpeculativeGuard`]s. While `> 0`,
+    /// [`Resources::reserve`] enforces the exact pool limit without latching `Account::exceeded`
+    /// so speculative pre-emit plans can fall back to spilling operators on the same statement.
+    speculative_depth: AtomicUsize,
 }
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
@@ -228,6 +232,7 @@ impl Statement {
             search_path: vec!["public".to_owned()],
             // lock: leaf (held only to read/update per-session currval/lastval map)
             seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
+            speculative_depth: AtomicUsize::new(0),
         }
     }
 
@@ -327,6 +332,7 @@ impl Statement {
             capture: Mutex::new(None),
             search_path: self.search_path.clone(),
             seq_state: Arc::clone(&self.seq_state),
+            speculative_depth: AtomicUsize::new(0),
         })
     }
 
@@ -525,8 +531,9 @@ impl Resources for Statement {
 
     fn reserve(&self, bytes: usize) -> Result<()> {
         self.check(false)?;
+        let latch = self.speculative_depth.load(Ordering::Acquire) == 0;
         match &self.account {
-            Some(account) => lock(account).charge(bytes, true),
+            Some(account) => lock(account).charge(bytes, latch),
             None => Ok(()),
         }
     }
@@ -555,6 +562,15 @@ impl Resources for Statement {
 
     fn remaining_bytes(&self) -> Option<usize> {
         self.account.as_ref().map(|a| lock(a).remaining_bytes())
+    }
+
+    fn enter_speculative_raw(&self) {
+        self.speculative_depth.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn exit_speculative_raw(&self) {
+        let prev = self.speculative_depth.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "speculative_depth underflow");
     }
 
     fn statement_micros(&self) -> i64 {
@@ -1076,5 +1092,62 @@ mod tests {
         drop((wb, meta));
         assert_eq!(pool.used(), 0);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn speculative_guard_prevents_oom_latch_while_preserving_cancel_latch() {
+        let pool = QueryMemoryPool::new(4_000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = Statement::new()
+            .metered(Some(&pool))
+            .with_cancel_flag(Arc::clone(&cancel));
+        st.reserve(FREE_BYTES).unwrap();
+
+        {
+            let _outer = rizzdb_core::ctx::SpeculativeGuard::new(&st);
+            {
+                let _inner = rizzdb_core::ctx::SpeculativeGuard::new(&st);
+                assert!(matches!(
+                    st.reserve(8_000),
+                    Err(Error::MemoryBudgetExceeded { .. })
+                ));
+                // Must NOT latch Statement::account.exceeded while guard is held.
+                st.check_cancel().unwrap();
+                st.reserve(1_000).unwrap();
+                st.release(1_000);
+            }
+            // Outer guard still active: refusal still does not latch.
+            assert!(matches!(
+                st.reserve(8_000),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ));
+            st.check_cancel().unwrap();
+        }
+
+        // After all SpeculativeGuards drop, refusal latches normally.
+        assert!(matches!(
+            st.reserve(8_000),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            st.check_cancel(),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(pool.used(), 0);
+
+        // Cancellation inside a SpeculativeGuard STILL latches unconditionally.
+        let st2 = Statement::new()
+            .metered(Some(&pool))
+            .with_cancel_flag(Arc::clone(&cancel));
+        {
+            let _spec = rizzdb_core::ctx::SpeculativeGuard::new(&st2);
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(st2.reserve(16), Err(Error::QueryCancelled { .. })));
+        }
+        cancel.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            st2.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
     }
 }

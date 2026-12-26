@@ -349,10 +349,13 @@ impl PreAggJoin {
         }
 
         let can_spill = storage.create_spill_file().is_some();
-        // Single speculative fallback boundary: before any row is emitted, any
-        // `MemoryBudgetExceeded` across `prescan_dim`, Stage-1 `fold_keyed`, `match_dim_rows`, or
-        // Stage-2 `run_reagg` drops all local `Reservation`s and returns `Ok(None)` so the caller
-        // falls back to Grace hash join + spilled `HashAggregate`.
+        // Single speculative fallback boundary: before any row is emitted, hold a
+        // `SpeculativeGuard` so any `MemoryBudgetExceeded` across `prescan_dim`, Stage-1
+        // `fold_keyed` (including storage `ReadBudget` charges), `match_dim_rows`, or Stage-2
+        // `run_reagg` drops all local reservations without latching `Statement::account.exceeded`
+        // and returns `Ok(None)` so the caller falls back to Grace hash join + spilled
+        // `HashAggregate`.
+        let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
         match self.try_run_speculative(env, storage, can_spill) {
             Ok(iter) => Ok(iter),
             Err(Error::MemoryBudgetExceeded { .. }) if can_spill => Ok(None),

@@ -1756,10 +1756,11 @@ impl<'e> Txn<'e> {
             if limit == 0 || range.is_empty() {
                 return Ok(empty_batch());
             }
+            let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
             let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
             if let Some((ref c, _)) = allowed
                 && c.is_empty()
-                && !self.has_writes_for_table(t)
+                && (rows_includes_own || !self.has_writes_for_table(t))
             {
                 return Ok(empty_batch());
             }
@@ -1807,7 +1808,9 @@ impl<'e> Txn<'e> {
                     done_after_chunk = true;
                 }
                 if let Some((ref c, _)) = allowed {
-                    entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
+                    entries.retain(|(_, id, own)| {
+                        (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
+                    });
                 }
                 if self.filter_limit_accept_chunk(
                     &*authority.reader,
