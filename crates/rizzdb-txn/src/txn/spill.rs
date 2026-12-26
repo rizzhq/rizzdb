@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use rizzdb_core::{ColumnId, Error, Key, Result, RowId, TableId, Timestamp, TxnId};
-use rizzdb_log::Vfs;
 use rizzdb_log::codec::{Reader, Writer, get_row, get_row_id, put_row, put_row_id};
+use rizzdb_log::{FilePool, Vfs};
 
 use super::WriteOp;
 
@@ -305,7 +305,7 @@ impl SpillRun {
         res
     }
 
-    fn get(&self, vfs: &dyn Vfs, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
+    fn get(&self, pool: &FilePool, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
         let Some(last) = self.last_key else {
             return Ok(None);
         };
@@ -319,7 +319,7 @@ impl SpillRun {
             Err(i) => i - 1,
         };
         let (_, offset, len) = self.blocks[idx];
-        let rf = vfs.open_read(&self.file)?;
+        let rf = pool.get_named(&self.file)?;
         let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
@@ -335,58 +335,48 @@ impl SpillRun {
         Ok(None)
     }
 
-    fn cursor<'a>(&'a self, vfs: &'a dyn Vfs) -> Result<SpillRunCursor<'a>> {
-        let rf = if self.blocks.is_empty() {
-            None
-        } else {
-            Some(vfs.open_read(&self.file)?)
-        };
-        Ok(SpillRunCursor {
+    fn cursor<'a>(&'a self, pool: &'a FilePool) -> SpillRunCursor<'a> {
+        SpillRunCursor {
             run: self,
-            rf,
+            pool,
             next_block: 0,
             stop_table: None,
             buf: Vec::new(),
             pos: 0,
-        })
+        }
     }
 
-    fn cursor_for_table<'a>(
-        &'a self,
-        vfs: &'a dyn Vfs,
-        table: TableId,
-    ) -> Result<SpillRunCursor<'a>> {
+    fn cursor_for_table<'a>(&'a self, pool: &'a FilePool, table: TableId) -> SpillRunCursor<'a> {
         if self.blocks.is_empty() || !self.tables.contains(&table) {
-            return Ok(SpillRunCursor {
+            return SpillRunCursor {
                 run: self,
-                rf: None,
+                pool,
                 next_block: self.blocks.len(),
                 stop_table: Some(table),
                 buf: Vec::new(),
                 pos: 0,
-            });
+            };
         }
         let target = (table, RowId::new(0));
         let start_block = match self.blocks.binary_search_by_key(&target, |b| b.0) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        let rf = Some(vfs.open_read(&self.file)?);
-        Ok(SpillRunCursor {
+        SpillRunCursor {
             run: self,
-            rf,
+            pool,
             next_block: start_block,
             stop_table: Some(table),
             buf: Vec::new(),
             pos: 0,
-        })
+        }
     }
 }
 
 // mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SpillRunCursor<'a> {
     run: &'a SpillRun,
-    rf: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    pool: &'a FilePool,
     next_block: usize,
     stop_table: Option<TableId>,
     buf: Vec<u8>,
@@ -426,7 +416,7 @@ impl SpillRunCursor<'_> {
                 return Ok(None);
             }
             self.next_block += 1;
-            let rf = self.rf.as_ref().expect("open spill reader");
+            let rf = self.pool.get_named(&self.run.file)?;
             self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
@@ -515,7 +505,7 @@ impl KeySpillRun {
         res
     }
 
-    fn get(&self, vfs: &dyn Vfs, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
+    fn get(&self, pool: &FilePool, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
         let Some((last_t, last_k)) = &self.last_key else {
             return Ok(None);
         };
@@ -534,7 +524,7 @@ impl KeySpillRun {
             Err(i) => i - 1,
         };
         let (_, offset, len) = self.blocks[idx];
-        let rf = vfs.open_read(&self.file)?;
+        let rf = pool.get_named(&self.file)?;
         let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
@@ -549,26 +539,21 @@ impl KeySpillRun {
         Ok(None)
     }
 
-    fn cursor<'a>(&'a self, vfs: &'a dyn Vfs) -> Result<KeySpillCursor<'a>> {
-        let rf = if self.blocks.is_empty() {
-            None
-        } else {
-            Some(vfs.open_read(&self.file)?)
-        };
-        Ok(KeySpillCursor {
+    fn cursor<'a>(&'a self, pool: &'a FilePool) -> KeySpillCursor<'a> {
+        KeySpillCursor {
             run: self,
-            rf,
+            pool,
             next_block: 0,
             buf: Vec::new(),
             pos: 0,
-        })
+        }
     }
 }
 
 // mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct KeySpillCursor<'a> {
     run: &'a KeySpillRun,
-    rf: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    pool: &'a FilePool,
     next_block: usize,
     buf: Vec<u8>,
     pos: usize,
@@ -591,7 +576,7 @@ impl KeySpillCursor<'_> {
             }
             let (_, offset, len) = self.run.blocks[self.next_block];
             self.next_block += 1;
-            let rf = self.rf.as_ref().expect("open key spill reader");
+            let rf = self.pool.get_named(&self.run.file)?;
             self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
@@ -645,14 +630,14 @@ pub(crate) struct MergedWriteIter<'a> {
 
 impl<'a> MergedWriteIter<'a> {
     fn new(
-        vfs: &'a dyn Vfs,
+        pool: &'a FilePool,
         runs: &'a [SpillRun],
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
     ) -> Result<Self> {
         let mut cursors = Vec::with_capacity(runs.len());
         let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
         for (idx, run) in runs.iter().enumerate() {
-            let mut c = run.cursor(vfs)?;
+            let mut c = run.cursor(pool);
             if let Some((table, row_id, op)) = c.next_item()? {
                 heap.push(WriteMergeItem {
                     table,
@@ -681,7 +666,7 @@ impl<'a> MergedWriteIter<'a> {
     }
 
     fn for_table(
-        vfs: &'a dyn Vfs,
+        pool: &'a FilePool,
         runs: &'a [SpillRun],
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
         table: TableId,
@@ -689,7 +674,7 @@ impl<'a> MergedWriteIter<'a> {
         let mut cursors = Vec::with_capacity(runs.len());
         let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
         for (idx, run) in runs.iter().enumerate() {
-            let mut c = run.cursor_for_table(vfs, table)?;
+            let mut c = run.cursor_for_table(pool, table);
             if let Some((wt, row_id, op)) = c.next_item()? {
                 heap.push(WriteMergeItem {
                     table: wt,
@@ -760,10 +745,10 @@ impl<'a> MergedWriteIter<'a> {
     }
 }
 
-/// Private disk-backed spilled write set of one transaction (`ADR-0081`).
+/// Private disk-backed spilled write set of one transaction (`ADR-0081`, `ADR-0106`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct SpilledWriteSet {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<FilePool>,
     txn_id: TxnId,
     next_seq: u32,
     runs: Vec<SpillRun>,
@@ -784,19 +769,22 @@ impl std::fmt::Debug for SpilledWriteSet {
 
 impl Drop for SpilledWriteSet {
     fn drop(&mut self) {
+        let vfs = self.pool.vfs();
         for r in &self.runs {
-            let _ = self.vfs.remove(&r.file);
+            self.pool.forget_named(&r.file);
+            let _ = vfs.remove(&r.file);
         }
         for r in &self.key_runs {
-            let _ = self.vfs.remove(&r.file);
+            self.pool.forget_named(&r.file);
+            let _ = vfs.remove(&r.file);
         }
     }
 }
 
 impl SpilledWriteSet {
-    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId) -> Self {
+    pub(crate) fn new(pool: Arc<FilePool>, txn_id: TxnId) -> Self {
         Self {
-            vfs,
+            pool,
             txn_id,
             next_seq: 0,
             runs: Vec::new(),
@@ -836,7 +824,8 @@ impl SpilledWriteSet {
     pub(crate) fn truncate_to(&mut self, write_runs: usize, key_runs: usize) {
         if write_runs < self.runs.len() {
             for r in self.runs.drain(write_runs..) {
-                let _ = self.vfs.remove(&r.file);
+                self.pool.forget_named(&r.file);
+                let _ = self.pool.vfs().remove(&r.file);
             }
             self.tables.clear();
             for r in &self.runs {
@@ -845,7 +834,8 @@ impl SpilledWriteSet {
         }
         if key_runs < self.key_runs.len() {
             for r in self.key_runs.drain(key_runs..) {
-                let _ = self.vfs.remove(&r.file);
+                self.pool.forget_named(&r.file);
+                let _ = self.pool.vfs().remove(&r.file);
             }
         }
     }
@@ -906,7 +896,7 @@ impl SpilledWriteSet {
         let write_run = if !writes.is_empty() {
             let file = self.alloc_name();
             Some(SpillRun::write_from_iter(
-                self.vfs.as_ref(),
+                self.pool.vfs().as_ref(),
                 file,
                 writes.iter().map(|(&(t, id), op)| Ok((t, id, op))),
             )?)
@@ -925,14 +915,15 @@ impl SpilledWriteSet {
                 entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
                 let file = self.alloc_name();
                 match KeySpillRun::write_from_sorted(
-                    self.vfs.as_ref(),
+                    self.pool.vfs().as_ref(),
                     file,
                     entries.into_iter().map(Ok),
                 ) {
                     Ok(run) => Some(run),
                     Err(e) => {
                         if let Some(wr) = write_run {
-                            let _ = self.vfs.remove(&wr.file);
+                            self.pool.forget_named(&wr.file);
+                            let _ = self.pool.vfs().remove(&wr.file);
                         }
                         return Err(e);
                     }
@@ -970,15 +961,16 @@ impl SpilledWriteSet {
         let empty = BTreeMap::new();
         let file = self.alloc_name();
         let merged = {
-            let mut iter =
-                MergedWriteIter::new(self.vfs.as_ref(), &self.runs[idx..=idx + 1], &empty)?;
+            let mut iter = MergedWriteIter::new(&self.pool, &self.runs[idx..=idx + 1], &empty)?;
             let mut items = std::iter::from_fn(move || iter.next_entry().transpose());
-            SpillRun::write_from_iter(self.vfs.as_ref(), file, &mut items)?
+            SpillRun::write_from_iter(self.pool.vfs().as_ref(), file, &mut items)?
         };
         let old1 = self.runs.remove(idx + 1);
         let old0 = std::mem::replace(&mut self.runs[idx], merged);
-        let _ = self.vfs.remove(&old0.file);
-        let _ = self.vfs.remove(&old1.file);
+        self.pool.forget_named(&old0.file);
+        self.pool.forget_named(&old1.file);
+        let _ = self.pool.vfs().remove(&old0.file);
+        let _ = self.pool.vfs().remove(&old1.file);
         Ok(())
     }
 
@@ -1000,7 +992,7 @@ impl SpilledWriteSet {
             type KeyHeapItem = Reverse<(TableId, Key, Reverse<usize>, u32, RowId)>;
             let mut heap: BinaryHeap<KeyHeapItem> = BinaryHeap::with_capacity(pair.len());
             for (idx, r) in pair.iter().enumerate() {
-                let mut c = r.cursor(self.vfs.as_ref())?;
+                let mut c = r.cursor(&self.pool);
                 if let Some((t, k, cnt, id)) = c.next_item()? {
                     heap.push(Reverse((t, k, Reverse(idx), cnt, id)));
                 }
@@ -1031,19 +1023,21 @@ impl SpilledWriteSet {
                 }
                 Some(Ok((t, k, cnt, id)))
             });
-            KeySpillRun::write_from_sorted(self.vfs.as_ref(), file, &mut items)?
+            KeySpillRun::write_from_sorted(self.pool.vfs().as_ref(), file, &mut items)?
         };
         let old1 = self.key_runs.remove(pair_idx + 1);
         let old0 = std::mem::replace(&mut self.key_runs[pair_idx], merged);
-        let _ = self.vfs.remove(&old0.file);
-        let _ = self.vfs.remove(&old1.file);
+        self.pool.forget_named(&old0.file);
+        self.pool.forget_named(&old1.file);
+        let _ = self.pool.vfs().remove(&old0.file);
+        let _ = self.pool.vfs().remove(&old1.file);
         Ok(())
     }
 
     /// Looks up `(t, id)` across private spill runs, newest first.
     pub(crate) fn get_write(&self, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
         for run in self.runs.iter().rev() {
-            if let Some(op) = run.get(self.vfs.as_ref(), t, id)? {
+            if let Some(op) = run.get(&self.pool, t, id)? {
                 return Ok(Some(op));
             }
         }
@@ -1053,7 +1047,7 @@ impl SpilledWriteSet {
     /// Looks up `(t, key)` across spilled key runs, newest first.
     pub(crate) fn get_own_key(&self, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
         for run in self.key_runs.iter().rev() {
-            if let Some(found) = run.get(self.vfs.as_ref(), t, key)? {
+            if let Some(found) = run.get(&self.pool, t, key)? {
                 return Ok(Some(found));
             }
         }
@@ -1087,7 +1081,7 @@ impl SpilledWriteSet {
         }
         let mut merged_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>> = HashMap::new();
         for run in &self.key_runs {
-            let mut cursor = run.cursor(self.vfs.as_ref())?;
+            let mut cursor = run.cursor(&self.pool);
             while let Some((t, key, cnt, rid)) = cursor.next_item()? {
                 if cnt == 0 {
                     if let Some(map) = merged_keys.get_mut(&t) {
@@ -1129,7 +1123,7 @@ impl SpilledWriteSet {
         &'a self,
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
     ) -> Result<MergedWriteIter<'a>> {
-        MergedWriteIter::new(self.vfs.as_ref(), &self.runs, mem)
+        MergedWriteIter::new(&self.pool, &self.runs, mem)
     }
 
     /// Returns a streaming merged iterator scoped to table `table` in strict ascending `RowId`
@@ -1139,7 +1133,7 @@ impl SpilledWriteSet {
         table: TableId,
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
     ) -> Result<MergedWriteIter<'a>> {
-        MergedWriteIter::for_table(self.vfs.as_ref(), &self.runs, mem, table)
+        MergedWriteIter::for_table(&self.pool, &self.runs, mem, table)
     }
 }
 
@@ -1148,7 +1142,7 @@ impl SpilledWriteSet {
 /// above it (`ADR-0081`, `ADR-0113`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct IdSpillBuffer {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<FilePool>,
     file_name: String,
     threshold_bytes: usize,
     mem: Vec<RowId>,
@@ -1172,14 +1166,15 @@ impl Drop for IdSpillBuffer {
     fn drop(&mut self) {
         self.spilled_file.take();
         if self.spilled_count > 0 {
-            let _ = self.vfs.remove(&self.file_name);
+            self.pool.forget_named(&self.file_name);
+            let _ = self.pool.vfs().remove(&self.file_name);
         }
     }
 }
 
 impl IdSpillBuffer {
     pub(crate) fn new(
-        vfs: Arc<dyn Vfs>,
+        pool: Arc<FilePool>,
         txn_id: TxnId,
         seq: u32,
         threshold_bytes: usize,
@@ -1187,7 +1182,7 @@ impl IdSpillBuffer {
     ) -> Self {
         let consumer = memory.register_consumer(rizzdb_core::MemoryClass::TxnSpill);
         Self {
-            vfs,
+            pool,
             file_name: spill_filename(txn_id, seq),
             threshold_bytes: threshold_bytes.max(1024 * std::mem::size_of::<RowId>()),
             mem: Vec::new(),
@@ -1267,7 +1262,7 @@ impl IdSpillBuffer {
             return Ok(());
         }
         if self.spilled_file.is_none() {
-            self.spilled_file = Some(self.vfs.create(&self.file_name)?);
+            self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
         }
         let mut buf = Vec::with_capacity(self.mem.len() * 8);
         for &id in &self.mem {
@@ -1306,12 +1301,17 @@ impl IdSpillBuffer {
         self.mem = Vec::new();
         self.mem_guard.clear();
         self.spilled_file.take();
-        let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;
         let mut offset = 0u64;
         let mut buf = Vec::with_capacity(chunk_size.min(65_536));
         while offset < total {
-            let (frame, next) = read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+            let frame = {
+                let rf = self.pool.get_named(&self.file_name)?;
+                let (frame, next) =
+                    read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+                offset = next;
+                frame
+            };
             if !frame.len().is_multiple_of(8) {
                 return Err(spill_corrupt(
                     &self.file_name,
@@ -1319,7 +1319,6 @@ impl IdSpillBuffer {
                     "ID spill frame length not a multiple of 8",
                 ));
             }
-            offset = next;
             for b in frame.as_chunks::<8>().0 {
                 buf.push(RowId::new(u64::from_le_bytes(*b)));
                 if buf.len() >= chunk_size {
@@ -1340,7 +1339,7 @@ impl IdSpillBuffer {
 /// file on the engine's [`Vfs`] above it (`ADR-0081`, `ADR-0113`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct RowSpillBuffer {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<FilePool>,
     file_name: String,
     threshold_bytes: usize,
     mem: Vec<Vec<rizzdb_core::Value>>,
@@ -1365,14 +1364,15 @@ impl Drop for RowSpillBuffer {
     fn drop(&mut self) {
         self.spilled_file.take();
         if self.spilled_len > 0 {
-            let _ = self.vfs.remove(&self.file_name);
+            self.pool.forget_named(&self.file_name);
+            let _ = self.pool.vfs().remove(&self.file_name);
         }
     }
 }
 
 impl RowSpillBuffer {
     pub(crate) fn new(
-        vfs: Arc<dyn Vfs>,
+        pool: Arc<FilePool>,
         txn_id: TxnId,
         seq: u32,
         threshold_bytes: usize,
@@ -1380,7 +1380,7 @@ impl RowSpillBuffer {
     ) -> Self {
         let consumer = memory.register_consumer(rizzdb_core::MemoryClass::TxnSpill);
         Self {
-            vfs,
+            pool,
             file_name: spill_filename(txn_id, seq),
             threshold_bytes: threshold_bytes.max(64 * 1024),
             mem: Vec::new(),
@@ -1453,7 +1453,7 @@ impl RowSpillBuffer {
             return Ok(());
         }
         if self.spilled_file.is_none() {
-            self.spilled_file = Some(self.vfs.create(&self.file_name)?);
+            self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
         }
         let mut w = Writer::with_capacity(self.mem_bytes.min(SPILL_BLOCK_BYTES * 2));
         for vals in &self.mem {
@@ -1496,18 +1496,23 @@ impl RowSpillBuffer {
         self.mem = Vec::new();
         self.mem_guard.clear();
         self.spilled_file.take();
-        let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;
         let mut offset = 0u64;
         while offset < total {
-            let (frame, next) = read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+            let frame_off = offset;
+            let frame = {
+                let rf = self.pool.get_named(&self.file_name)?;
+                let (frame, next) =
+                    read_crc_frame_seq(rf.as_ref(), &self.file_name, offset, total)?;
+                offset = next;
+                frame
+            };
             let mut r = Reader::new(&frame);
             while r.remaining() > 0 {
                 let row = get_row(&mut r)
-                    .map_err(|reason| spill_corrupt(&self.file_name, offset, reason))?;
+                    .map_err(|reason| spill_corrupt(&self.file_name, frame_off, reason))?;
                 f(row.values().to_vec())?;
             }
-            offset = next;
         }
         Ok(())
     }
@@ -1531,7 +1536,7 @@ fn query_spill_filename(id: u64, seq: u32) -> String {
 /// `LIMIT`, cancellation, or error). Any file left behind by a hard process crash is swept on
 /// recovery via `is_query_spill_name`.
 pub struct SpillFile {
-    vfs: Arc<dyn Vfs>,
+    pool: Arc<FilePool>,
     file_name: String,
     writer: Option<Box<dyn rizzdb_log::VfsFile>>,
     buf: Writer,
@@ -1556,16 +1561,17 @@ impl Drop for SpillFile {
     fn drop(&mut self) {
         self.writer.take();
         if self.file_created {
-            let _ = self.vfs.remove(&self.file_name);
+            self.pool.forget_named(&self.file_name);
+            let _ = self.pool.vfs().remove(&self.file_name);
         }
     }
 }
 
 impl SpillFile {
-    /// Creates a lazy private query spill file on `vfs`.
-    pub(crate) fn new(vfs: Arc<dyn Vfs>, id: u64, seq: u32) -> Self {
+    /// Creates a lazy private query spill file backed by a shared [`FilePool`] (`ADR-0106`).
+    pub(crate) fn with_pool(pool: Arc<FilePool>, id: u64, seq: u32) -> Self {
         Self {
-            vfs,
+            pool,
             file_name: query_spill_filename(id, seq),
             writer: None,
             buf: Writer::new(),
@@ -1575,6 +1581,12 @@ impl SpillFile {
             total_bytes: 0,
             file_created: false,
         }
+    }
+
+    /// Creates a lazy private query spill file over `vfs` with a small local [`FilePool`] (tests).
+    #[cfg(test)]
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, id: u64, seq: u32) -> Self {
+        Self::with_pool(Arc::new(FilePool::new(vfs, 16)), id, seq)
     }
 
     /// Sets the write-buffer flush threshold (clamped to at least 1 KiB).
@@ -1644,7 +1656,7 @@ impl SpillFile {
         hdr[4..8].copy_from_slice(&crc.to_le_bytes());
         hdr[8..12].copy_from_slice(&self.buf_rows.to_le_bytes());
         if self.writer.is_none() {
-            let f = self.vfs.create(&self.file_name)?;
+            let f = self.pool.vfs().create(&self.file_name)?;
             self.file_created = true;
             self.writer = Some(f);
             rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillFiles, 1);
@@ -1690,16 +1702,18 @@ impl SpillFile {
         );
         if self.total_bytes == 0 {
             return Ok(SpillReader {
-                file: None,
+                pool: None,
                 file_name: self.file_name.clone(),
                 offset: 0,
                 total: 0,
                 chunk_rows: std::collections::VecDeque::new(),
             });
         }
-        let file = self.vfs.open_read(&self.file_name)?;
+        // Validate availability through the shared `FilePool` without pinning an owned FD across
+        // chunk reads (`ADR-0106`).
+        let _ = self.pool.get_named(&self.file_name)?;
         Ok(SpillReader {
-            file: Some(file),
+            pool: Some(Arc::clone(&self.pool)),
             file_name: self.file_name.clone(),
             offset: 0,
             total: self.total_bytes,
@@ -1723,10 +1737,11 @@ impl SpillFile {
     }
 }
 
-/// Streaming reader over a finalized [`SpillFile`], decoding one CRC-32C-checked chunk at a time.
+/// Streaming reader over a finalized [`SpillFile`], decoding one CRC-32C-checked chunk at a time
+/// through the shared [`FilePool`] (`ADR-0106`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct SpillReader {
-    file: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    pool: Option<Arc<FilePool>>,
     file_name: String,
     offset: u64,
     total: u64,
@@ -1756,7 +1771,7 @@ impl SpillReader {
         if self.offset >= self.total {
             return Ok(None);
         }
-        let Some(file) = &self.file else {
+        let Some(pool) = &self.pool else {
             return Ok(None);
         };
         let hdr_off = self.offset;
@@ -1767,40 +1782,44 @@ impl SpillReader {
                 "truncated spill chunk header",
             ));
         }
-        let hdr = file.read_at(hdr_off, QUERY_SPILL_CHUNK_HDR)?;
-        if hdr.len() != QUERY_SPILL_CHUNK_HDR {
-            return Err(spill_corrupt(
-                &self.file_name,
-                hdr_off,
-                "short read on spill chunk header",
-            ));
-        }
-        let payload_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
-        let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
-        let row_count = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
-        let payload_off = hdr_off + QUERY_SPILL_CHUNK_HDR as u64;
-        if (payload_len as u64) > self.total - payload_off {
-            return Err(spill_corrupt(
-                &self.file_name,
-                payload_off,
-                "spill chunk payload exceeds file length",
-            ));
-        }
-        let payload = file.read_at(payload_off, payload_len)?;
-        if payload.len() != payload_len {
-            return Err(spill_corrupt(
-                &self.file_name,
-                payload_off,
-                "short read on spill chunk payload",
-            ));
-        }
-        if rizzdb_log::crc32c(&payload) != expected_crc {
-            return Err(spill_corrupt(
-                &self.file_name,
-                payload_off,
-                "spill chunk CRC mismatch",
-            ));
-        }
+        let (payload, payload_off, payload_len, row_count) = {
+            let file = pool.get_named(&self.file_name)?;
+            let hdr = file.read_at(hdr_off, QUERY_SPILL_CHUNK_HDR)?;
+            if hdr.len() != QUERY_SPILL_CHUNK_HDR {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    hdr_off,
+                    "short read on spill chunk header",
+                ));
+            }
+            let payload_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+            let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
+            let row_count = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
+            let payload_off = hdr_off + QUERY_SPILL_CHUNK_HDR as u64;
+            if (payload_len as u64) > self.total - payload_off {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    payload_off,
+                    "spill chunk payload exceeds file length",
+                ));
+            }
+            let payload = file.read_at(payload_off, payload_len)?;
+            if payload.len() != payload_len {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    payload_off,
+                    "short read on spill chunk payload",
+                ));
+            }
+            if rizzdb_log::crc32c(&payload) != expected_crc {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    payload_off,
+                    "spill chunk CRC mismatch",
+                ));
+            }
+            (payload, payload_off, payload_len, row_count)
+        };
         self.offset = payload_off + payload_len as u64;
         let mut r = Reader::new(&payload);
         // Each encoded row begins with a 4-byte column count, so `row_count` cannot exceed
@@ -1897,11 +1916,9 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
             return;
         }
         drop(f);
-        let Ok(rf) = vfs.open_read(name) else {
-            return;
-        };
+        let pool = Arc::new(FilePool::new(vfs, 4));
         let mut reader = SpillReader {
-            file: Some(rf),
+            pool: Some(pool),
             file_name: name.to_owned(),
             offset: 0,
             total: bytes.len() as u64,
@@ -1974,7 +1991,8 @@ pub(crate) fn seed_corpus_spill_inner() -> Vec<(&'static str, Vec<u8>)> {
 
     // 1. Valid multi-type operator SpillFile (2 chunks).
     let vfs = Arc::new(rizzdb_log::SimVfs::new(0x5B11_5EED));
-    let mut sf = SpillFile::new(vfs.clone(), 1, 1).with_buffer_limit(256);
+    let mut sf =
+        SpillFile::with_pool(Arc::new(FilePool::new(vfs.clone(), 16)), 1, 1).with_buffer_limit(256);
     let rows = [
         vec![
             Value::Int64(42),
@@ -2133,6 +2151,7 @@ mod query_spill_tests {
         drop(r);
         let mut raw = vfs.open_read(&name).unwrap().read_all().unwrap();
         raw[QUERY_SPILL_CHUNK_HDR + 4] ^= 0x08;
+        sf.pool.forget_named(&name);
         vfs.remove(&name).unwrap();
         let mut f = vfs.create(&name).unwrap();
         f.append(&raw).unwrap();
@@ -2170,10 +2189,11 @@ mod query_spill_tests {
     #[test]
     fn id_and_row_spill_buffers_detect_crc32c_bit_flip() {
         let vfs = Arc::new(SimVfs::new(0x47C4_C2C1));
+        let pool = Arc::new(FilePool::new(vfs.clone(), 4));
         let mem = rizzdb_core::MemoryManager::new(16 << 20);
 
         // 1. IdSpillBuffer bit flip detected via CRC-32C.
-        let mut ids = IdSpillBuffer::new(vfs.clone(), TxnId::new(1), 1, 1024, mem.clone());
+        let mut ids = IdSpillBuffer::new(pool.clone(), TxnId::new(1), 1, 1024, mem.clone());
         let batch: Vec<RowId> = (0..1200_u64).map(RowId::new).collect();
         ids.push_slice(&batch).unwrap();
         let id_file = ids.file_name.clone();
@@ -2191,7 +2211,7 @@ mod query_spill_tests {
         );
 
         // 2. RowSpillBuffer bit flip detected via CRC-32C.
-        let mut rows = RowSpillBuffer::new(vfs.clone(), TxnId::new(1), 2, 64 * 1024, mem);
+        let mut rows = RowSpillBuffer::new(pool, TxnId::new(1), 2, 64 * 1024, mem);
         let pad = "x".repeat(1024);
         for i in 0..80_i64 {
             rows.push(vec![Value::Int64(i), Value::text(&pad)]).unwrap();
@@ -2208,6 +2228,53 @@ mod query_spill_tests {
         assert!(
             matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
             "expected CRC-32C error for RowSpillBuffer, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn many_spill_files_share_bounded_file_pool_fd_cap() {
+        let vfs = Arc::new(SimVfs::new(0x5B11_00FD));
+        let pool = Arc::new(FilePool::new(vfs.clone(), 2));
+        let mut files = Vec::new();
+        for i in 0..8u32 {
+            let mut sf = SpillFile::with_pool(Arc::clone(&pool), 99, i).with_buffer_limit(1024);
+            for r in 0..40i64 {
+                sf.append_row(&[
+                    Value::Int64(i64::from(i) * 100 + r),
+                    Value::text(&"a".repeat(64)),
+                ])
+                .unwrap();
+            }
+            sf.finish_write().unwrap();
+            files.push(sf);
+        }
+        let mut readers: Vec<SpillReader> = files.iter().map(|f| f.reader().unwrap()).collect();
+        // Round-robin reading across all 8 spill readers simultaneously must stay <= pool cap=2.
+        for r in 0..40i64 {
+            for (i, reader) in readers.iter_mut().enumerate() {
+                let row = reader.next_row().unwrap().expect("row present");
+                assert_eq!(row[0], Value::Int64((i as i64) * 100 + r));
+                assert!(
+                    pool.stats().open <= 2,
+                    "open spill FDs exceeded pool cap=2: {:?}",
+                    pool.stats()
+                );
+            }
+        }
+        for reader in &mut readers {
+            assert_eq!(reader.next_row().unwrap(), None);
+        }
+        assert!(
+            pool.stats().evictions > 0,
+            "expected LRU evictions: {:?}",
+            pool.stats()
+        );
+        drop(readers);
+        drop(files);
+        assert_eq!(
+            pool.stats().open,
+            0,
+            "Drop must forget all spill files from pool"
         );
     }
 }

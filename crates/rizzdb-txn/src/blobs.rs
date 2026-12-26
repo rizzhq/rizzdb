@@ -77,6 +77,7 @@ pub(crate) fn resolve_write_ops_for_cols(
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct StagedBlobs {
     vfs: Arc<dyn Vfs>,
+    file_pool: Arc<rizzdb_log::FilePool>,
     active: BTreeMap<TableId, BlobFileWriter>,
     finished: Vec<BlobEntry>,
     all_files: Vec<FileId>,
@@ -106,9 +107,10 @@ pub(crate) struct StagedBlobsMark {
 }
 
 impl StagedBlobs {
-    pub(crate) fn new(vfs: Arc<dyn Vfs>) -> Self {
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, file_pool: Arc<rizzdb_log::FilePool>) -> Self {
         Self {
             vfs,
+            file_pool,
             active: BTreeMap::new(),
             finished: Vec::new(),
             all_files: Vec::new(),
@@ -147,6 +149,7 @@ impl StagedBlobs {
         self.torn_errors
             .retain(|(fid, _)| !dropped_set.contains(fid));
         for fid in dropped {
+            self.file_pool.forget(fid, FileKind::Blob);
             let _ = self.vfs.remove(&file_name(fid, FileKind::Blob));
         }
     }
@@ -248,8 +251,11 @@ impl StagedBlobs {
                 drop(writer);
                 if had_prior {
                     self.torn_errors.push((fid, e.clone()));
-                } else if self.vfs.remove(&file_name(fid, FileKind::Blob)).is_ok() {
-                    self.all_files.retain(|id| *id != fid);
+                } else {
+                    self.file_pool.forget(fid, FileKind::Blob);
+                    if self.vfs.remove(&file_name(fid, FileKind::Blob)).is_ok() {
+                        self.all_files.retain(|id| *id != fid);
+                    }
                 }
                 Err(e)
             }
@@ -312,6 +318,7 @@ impl Drop for StagedBlobs {
         }
         self.active.clear();
         for &fid in &self.all_files {
+            self.file_pool.forget(fid, FileKind::Blob);
             let _ = self.vfs.remove(&file_name(fid, FileKind::Blob));
         }
     }
@@ -329,7 +336,8 @@ mod tests {
         let vfs = Arc::new(SimVfs::new(4242));
         let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
         let manifest = &engine.inner.checkpoint.manifest;
-        let mut staged = StagedBlobs::new(vfs.clone());
+        let mut staged =
+            StagedBlobs::new(vfs.clone(), Arc::clone(engine.inner.lsm_env.files.pool()));
         let t1 = TableId::new(1);
         let t2 = TableId::new(2);
 

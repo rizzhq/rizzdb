@@ -756,7 +756,16 @@ impl ReadBatch {
             if i >= total {
                 break;
             }
-            let res = self.work.read_one(i);
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.work.read_one(i)
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(Error::Io {
+                    op: "pread",
+                    file: String::new(),
+                    message: "read pool worker panicked during pread".to_owned(),
+                }),
+            };
             {
                 let mut slot = self.results[i]
                     .lock()
@@ -2010,5 +2019,50 @@ mod tests {
         }
         assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 0);
         assert_eq!(mem.total_used(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pool_worker_panic_returns_error_without_deadlock() {
+        struct PanicReadFile;
+        impl VfsReadFile for PanicReadFile {
+            fn len(&self) -> Result<u64> {
+                Ok(64)
+            }
+            fn read_at(&self, _offset: u64, _len: usize) -> Result<Vec<u8>> {
+                panic!("simulated pread worker panic");
+            }
+        }
+        struct OkReadFile;
+        impl VfsReadFile for OkReadFile {
+            fn len(&self) -> Result<u64> {
+                Ok(4)
+            }
+            fn read_at(&self, _offset: u64, _len: usize) -> Result<Vec<u8>> {
+                Ok(vec![1, 2, 3, 4])
+            }
+        }
+
+        let pool = ReadPool::new();
+        let mut reqs: Vec<(Arc<dyn VfsReadFile>, u64, usize)> = Vec::new();
+        for _ in 0..8 {
+            reqs.push((Arc::new(PanicReadFile), 0, 16));
+        }
+        let err = pool
+            .execute_work(ReadWork::MultiFile { requests: reqs })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io { op: "pread", .. }),
+            "expected Io error from panicking worker, got {err:?}"
+        );
+
+        // Pool workers must still be alive and serve subsequent batches cleanly.
+        let ok_reqs: Vec<(Arc<dyn VfsReadFile>, u64, usize)> =
+            (0..8).map(|_| (Arc::new(OkReadFile) as _, 0, 4)).collect();
+        let out = pool
+            .execute_work(ReadWork::MultiFile { requests: ok_reqs })
+            .unwrap();
+        assert_eq!(out.len(), 8);
+        assert!(out.iter().all(|b| b == &[1, 2, 3, 4]));
     }
 }

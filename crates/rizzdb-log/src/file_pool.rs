@@ -21,22 +21,39 @@ use crate::vfs::{Vfs, VfsReadFile};
 /// Maximum shard count (power of two; caps lock contention without inflating tiny test budgets).
 const MAX_SHARDS: usize = 16;
 
-/// Composite key identifying one immutable file in [`FilePool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct FileKey {
-    id: FileId,
-    kind: FileKind,
+/// Composite key identifying one pooled read file in [`FilePool`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FileKey {
+    Typed { id: FileId, kind: FileKind },
+    Named(Arc<str>),
 }
 
 impl FileKey {
     #[inline]
-    fn shard_index(self, num_shards: usize) -> usize {
-        // SplitMix64-style mix of file id and kind so sequential IDs spread evenly across shards.
-        let mut x = self.id.0 ^ ((self.kind as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    fn shard_index(&self, num_shards: usize) -> usize {
+        // SplitMix64-style mix so sequential IDs and spill filenames spread evenly across shards.
+        let mut x = match self {
+            Self::Typed { id, kind } => id.0 ^ ((*kind as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            Self::Named(name) => {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            }
+        };
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         x ^= x >> 31;
         (x as usize) % num_shards
+    }
+
+    fn vfs_name(&self) -> String {
+        match self {
+            Self::Typed { id, kind } => file_name(*id, *kind),
+            Self::Named(name) => name.to_string(),
+        }
     }
 }
 
@@ -163,8 +180,8 @@ struct LruMap {
 }
 
 impl LruMap {
-    fn get_and_promote(&mut self, key: FileKey) -> Option<Arc<dyn VfsReadFile>> {
-        let &idx = self.map.get(&key)?;
+    fn get_and_promote(&mut self, key: &FileKey) -> Option<Arc<dyn VfsReadFile>> {
+        let &idx = self.map.get(key)?;
         self.promote(idx);
         Some(Arc::clone(
             &self.nodes[idx].as_ref().expect("live node").file,
@@ -185,7 +202,7 @@ impl LruMap {
         }
         let idx = if let Some(slot) = self.free.pop() {
             self.nodes[slot] = Some(Node {
-                key,
+                key: key.clone(),
                 file,
                 prev: None,
                 next: None,
@@ -194,7 +211,7 @@ impl LruMap {
         } else {
             let slot = self.nodes.len();
             self.nodes.push(Some(Node {
-                key,
+                key: key.clone(),
                 file,
                 prev: None,
                 next: None,
@@ -206,21 +223,21 @@ impl LruMap {
         (true, None)
     }
 
-    fn remove(&mut self, key: FileKey) -> Option<Arc<dyn VfsReadFile>> {
-        let idx = self.map.remove(&key)?;
+    fn remove(&mut self, key: &FileKey) -> Option<Arc<dyn VfsReadFile>> {
+        let idx = self.map.remove(key)?;
         self.detach(idx);
         let node = self.nodes[idx].take().expect("live node");
         self.free.push(idx);
         Some(node.file)
     }
 
-    fn evict_to(&mut self, capacity: usize, keep: FileKey) -> Vec<Arc<dyn VfsReadFile>> {
+    fn evict_to(&mut self, capacity: usize, keep: &FileKey) -> Vec<Arc<dyn VfsReadFile>> {
         let mut evicted = Vec::new();
         while self.map.len() > capacity {
             let victim = match self.tail {
                 Some(t) => {
                     let t_node = self.nodes[t].as_ref().expect("live tail");
-                    if t_node.key == keep {
+                    if &t_node.key == keep {
                         match t_node.prev {
                             Some(p) => p,
                             None => break,
@@ -231,14 +248,24 @@ impl LruMap {
                 }
                 None => break,
             };
-            let key = self.nodes[victim].as_ref().expect("live victim").key;
-            self.map.remove(&key);
-            self.detach(victim);
             let node = self.nodes[victim].take().expect("live victim");
+            self.map.remove(&node.key);
+            self.detach_detached(victim, node.prev, node.next);
             self.free.push(victim);
             evicted.push(node.file);
         }
         evicted
+    }
+
+    fn detach_detached(&mut self, _idx: usize, prev: Option<usize>, next: Option<usize>) {
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("live prev").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("live next").prev = prev,
+            None => self.tail = prev,
+        }
     }
 
     fn promote(&mut self, idx: usize) {
@@ -395,12 +422,12 @@ impl FilePool {
     /// Inserts an already-opened, validated `file` for `(id, kind)`, evicting LRU handles if
     /// needed (outside the shard lock).
     pub fn insert(&self, id: FileId, kind: FileKind, file: Arc<dyn VfsReadFile>) {
-        let key = FileKey { id, kind };
+        let key = FileKey::Typed { id, kind };
         let shard = &self.shards[key.shard_index(self.shards.len())];
         let (replaced, evicted) = {
             let mut s = shard.lock();
-            let (was_new, replaced) = s.lru.insert(key, file);
-            let evicted = s.lru.evict_to(shard.capacity, key);
+            let (was_new, replaced) = s.lru.insert(key.clone(), file);
+            let evicted = s.lru.evict_to(shard.capacity, &key);
             let added = usize::from(was_new);
             if added > evicted.len() {
                 self.open_count
@@ -427,13 +454,28 @@ impl FilePool {
         kind: FileKind,
         expected_len: u64,
     ) -> Result<Arc<dyn VfsReadFile>> {
-        let key = FileKey { id, kind };
+        self.get_key(FileKey::Typed { id, kind }, Some(expected_len))
+    }
+
+    /// Returns `(id, kind)`'s open file handle without requiring a manifest length check (used by
+    /// out-of-row `.blb` readers whose `BlobRef` carries record bounds rather than total file len).
+    pub fn get_unverified_len(&self, id: FileId, kind: FileKind) -> Result<Arc<dyn VfsReadFile>> {
+        self.get_key(FileKey::Typed { id, kind }, None)
+    }
+
+    /// Returns the open read handle for an arbitrary VFS filename (e.g. `txn-spill-*.tmp`) through
+    /// the shared FD pool (`ADR-0106`). Call [`Self::forget_named`] before removing the file.
+    pub fn get_named(&self, name: &str) -> Result<Arc<dyn VfsReadFile>> {
+        self.get_key(FileKey::Named(Arc::from(name)), None)
+    }
+
+    fn get_key(&self, key: FileKey, expected_len: Option<u64>) -> Result<Arc<dyn VfsReadFile>> {
         let shard = &self.shards[key.shard_index(self.shards.len())];
 
         loop {
             let role = {
                 let mut s = shard.lock();
-                if let Some(f) = s.lru.get_and_promote(key) {
+                if let Some(f) = s.lru.get_and_promote(&key) {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(f);
                 }
@@ -441,7 +483,7 @@ impl FilePool {
                     Err(Arc::clone(waiter))
                 } else {
                     let inflight = Arc::new(Inflight::new());
-                    s.inflight.insert(key, Arc::clone(&inflight));
+                    s.inflight.insert(key.clone(), Arc::clone(&inflight));
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     Ok(inflight)
                 }
@@ -461,12 +503,12 @@ impl FilePool {
 
             let mut guard = LeaderGuard {
                 shard,
-                key,
+                key: key.clone(),
                 inflight: Arc::clone(&inflight),
                 finished: false,
             };
 
-            let opened = self.reopen_file(id, kind, expected_len);
+            let opened = self.reopen_file(&key, expected_len);
             match opened {
                 Ok(file) => {
                     self.reopens.fetch_add(1, Ordering::Relaxed);
@@ -478,8 +520,8 @@ impl FilePool {
                             .is_some_and(|cur| Arc::ptr_eq(cur, &inflight));
                         if still_live {
                             s.inflight.remove(&key);
-                            let (was_new, replaced) = s.lru.insert(key, Arc::clone(&file));
-                            let evicted = s.lru.evict_to(shard.capacity, key);
+                            let (was_new, replaced) = s.lru.insert(key.clone(), Arc::clone(&file));
+                            let evicted = s.lru.evict_to(shard.capacity, &key);
                             let added = usize::from(was_new);
                             if added > evicted.len() {
                                 self.open_count
@@ -494,8 +536,8 @@ impl FilePool {
                             }
                             (replaced, evicted)
                         } else {
-                            // `forget(id, kind)` ran while this reopen was in flight: do not
-                            // re-cache a retired handle.
+                            // `forget` ran while this reopen was in flight: do not re-cache a
+                            // retired handle.
                             (None, Vec::new())
                         }
                     };
@@ -525,19 +567,20 @@ impl FilePool {
 
     fn reopen_file(
         &self,
-        id: FileId,
-        kind: FileKind,
-        expected_len: u64,
+        key: &FileKey,
+        expected_len: Option<u64>,
     ) -> Result<Arc<dyn VfsReadFile>> {
-        let name = file_name(id, kind);
+        let name = key.vfs_name();
         let file: Arc<dyn VfsReadFile> = Arc::from(self.vfs.open_read(&name)?);
-        let found = file.len()?;
-        if found != expected_len {
-            return Err(Error::StorageCorrupted {
-                file: name,
-                offset: 0,
-                reason: format!("reopened with length {found}, manifest {expected_len}"),
-            });
+        if let Some(expected_len) = expected_len {
+            let found = file.len()?;
+            if found != expected_len {
+                return Err(Error::StorageCorrupted {
+                    file: name,
+                    offset: 0,
+                    reason: format!("reopened with length {found}, manifest {expected_len}"),
+                });
+            }
         }
         Ok(file)
     }
@@ -545,11 +588,20 @@ impl FilePool {
     /// Removes `(id, kind)` from the pool (and suppresses caching of any in-flight reopen for it)
     /// and closes its cached handle outside the lock.
     pub fn forget(&self, id: FileId, kind: FileKind) {
-        let key = FileKey { id, kind };
+        self.forget_key(&FileKey::Typed { id, kind });
+    }
+
+    /// Removes a named file (opened via [`Self::get_named`]) from the pool and closes its cached
+    /// handle outside the lock.
+    pub fn forget_named(&self, name: &str) {
+        self.forget_key(&FileKey::Named(Arc::from(name)));
+    }
+
+    fn forget_key(&self, key: &FileKey) {
         let shard = &self.shards[key.shard_index(self.shards.len())];
         let removed = {
             let mut s = shard.lock();
-            s.inflight.remove(&key);
+            s.inflight.remove(key);
             let removed = s.lru.remove(key);
             if removed.is_some() {
                 self.open_count.fetch_sub(1, Ordering::Relaxed);

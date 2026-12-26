@@ -4,6 +4,7 @@ title: "Unified bounded FilePool shared across .run and .seg files"
 status: accepted
 created: 2026-12-23
 issue: IS-ra8m
+issues: [IS-4y0p]
 ---
 
 # ADR-0106 — Unified bounded FilePool shared across .run and .seg files
@@ -53,3 +54,23 @@ while keeping compact reader metadata resident and performing singleflight reope
   (plus reads actively in flight), eliminating `EMFILE` risk under many derived indexes.
 - Eviction drops from $O(N)$ under one global lock to $O(1)$ per shard with singleflight reopen.
 - `rizzdb-index` stays decoupled from `rizzdb-lsm` (both depend only on `rizzdb-log::FilePool`).
+
+## Amendments
+
+### 2026-12-26, IS-4y0p
+
+Extended `FilePool` to cover `.blb` out-of-row blob files and transaction/query spill files
+(`txn-spill-*.tmp`, `query-spill-*.tmp`) under the same engine-wide FD cap (`capacity`):
+
+- Generalized `FilePool` keys to `Typed { id, kind } | Named(Arc<str>)` and added
+  `get_unverified_len(id, kind)` (for `.blb` reads whose `BlobRef` carries record offsets rather
+  than total file length), `get_named(name)`, and `forget_named(name)`.
+- `VfsBlobReader` (`rizzdb-log`) now reads through `Arc<FilePool>` (`VfsBlobReader::with_pool`
+  sharing `RunFiles::pool()`); blob GC (`gc_blobs`), staged-blob rollback/drop (`StagedBlobs`),
+  and aborted bulk loads (`BulkFileGuard`) all call `pool.forget(id, FileKind::Blob)` before file
+  removal/retirement.
+- `rizzdb-txn` spill readers (`SpillRun`, `SpillRunCursor`, `KeySpillRun`, `KeySpillCursor`,
+  `MergedWriteIter`, `IdSpillBuffer`, `RowSpillBuffer`, `SpillFile`, `SpillReader`) acquire short-
+  lived `Arc<dyn VfsReadFile>` handles via `pool.get_named` per block/frame instead of holding raw
+  owned `Box<dyn VfsReadFile>` handles open, and call `pool.forget_named` before every `vfs.remove`.
+

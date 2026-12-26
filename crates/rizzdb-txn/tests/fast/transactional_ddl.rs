@@ -2531,3 +2531,118 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
     drop(t1);
     engine.close().unwrap();
 }
+
+#[test]
+fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(0x57A6_E001));
+        let mut cfg = config(storage);
+        // Tight TxnSpill share (2 KiB) inside a 1 MiB engine so staging a unique index over a
+        // table with ~200 rows trips MemoryClass::TxnSpill and releases 100% on error/rollback.
+        cfg.memory_shares =
+            Some(rizzdb_core::MemoryShares::from_budget(1 << 20).with_txn_spill(2 * 1024));
+        let engine = Engine::create(vfs, cfg).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "u_items".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("code", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut tx = engine.begin();
+            for id in 0..200i64 {
+                tx.insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text(&format!("code-{id:04}-{}", "x".repeat(40))),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // 1. Tight TxnSpill budget rejects staged unique index with MemoryBudgetExceeded and zero leak.
+        {
+            let mut tx = engine.begin();
+            let err = tx
+                .create_index_def(
+                    "u_code",
+                    t,
+                    rizzdb_core::IndexKind::Ordered {
+                        columns: vec![ColumnId::new(1)],
+                        desc: vec![false],
+                        unique: true,
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::MemoryBudgetExceeded { .. }),
+                "[{storage:?}] expected MemoryBudgetExceeded on tight TxnSpill, got {err:?}"
+            );
+            drop(tx);
+        }
+        assert_eq!(
+            engine
+                .memory_manager()
+                .used(rizzdb_core::MemoryClass::TxnSpill),
+            0,
+            "[{storage:?}] TxnSpill leaked after rejected staged CREATE UNIQUE INDEX"
+        );
+
+        // 2. Cooperative cancellation interrupts staged CREATE UNIQUE INDEX scan cleanly.
+        struct AlwaysCancelled;
+        impl rizzdb_core::ctx::Resources for AlwaysCancelled {
+            fn check_cancel(&self) -> rizzdb_core::Result<()> {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".to_owned(),
+                })
+            }
+            fn reserve(&self, _bytes: usize) -> rizzdb_core::Result<()> {
+                Ok(())
+            }
+            fn release(&self, _bytes: usize) {}
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+        {
+            let mut tx = engine.begin();
+            let _stmt = tx.enter_statement(rizzdb_core::ctx::SharedResources::new(Arc::new(
+                AlwaysCancelled,
+            )));
+            let err = tx
+                .create_index_def(
+                    "u_code_cancel",
+                    t,
+                    rizzdb_core::IndexKind::Ordered {
+                        columns: vec![ColumnId::new(1)],
+                        desc: vec![false],
+                        unique: true,
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::QueryCancelled { .. }),
+                "[{storage:?}] expected QueryCancelled on cancelled staged CREATE UNIQUE INDEX, got {err:?}"
+            );
+            drop(_stmt);
+            drop(tx);
+        }
+        assert_eq!(
+            engine
+                .memory_manager()
+                .used(rizzdb_core::MemoryClass::TxnSpill),
+            0,
+            "[{storage:?}] TxnSpill leaked after cancelled staged CREATE UNIQUE INDEX"
+        );
+        engine.close().unwrap();
+    }
+}

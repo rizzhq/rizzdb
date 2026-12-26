@@ -347,7 +347,9 @@ impl SegmentFamily for JsonBitmapFamily {
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
-        let spill_cap = ctx.max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
+        const MIN_JSON_BUILD_BYTES: u64 = 64 * 1024;
+        let max_spill_cap = ctx.max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
+        let (consumer, _initial_cap) = ctx.maintenance_budget(max_spill_cap, MIN_JSON_BUILD_BYTES);
         let mut delta = JsonBitmapDelta::empty();
         let mut spill = TempSegSpill::<Self>::new(
             ctx.vfs,
@@ -364,14 +366,23 @@ impl SegmentFamily for JsonBitmapFamily {
             lsm_storage,
             executor,
             at_ts,
-            spill_cap,
+            max_spill_cap,
             ctx,
+            &consumer,
             &mut delta,
             &mut spill,
         )?;
         if !used_shredded {
             build_json_from_scan(
-                column, table_def, reader, at_ts, spill_cap, ctx, &mut delta, &mut spill,
+                column,
+                table_def,
+                reader,
+                at_ts,
+                max_spill_cap,
+                ctx,
+                &consumer,
+                &mut delta,
+                &mut spill,
             )?;
         }
 
@@ -453,6 +464,7 @@ fn build_json_from_shredded_runs(
     at_ts: Timestamp,
     spill_cap: u64,
     ctx: &BuildContext<'_>,
+    consumer: &rizzdb_core::ConsumerGuard,
     delta: &mut JsonBitmapDelta,
     spill: &mut TempSegSpill<'_, JsonBitmapFamily>,
 ) -> Result<bool> {
@@ -473,23 +485,44 @@ fn build_json_from_shredded_runs(
         return Ok(true);
     }
 
+    const MIN_JSON_WAVE_BYTES: u64 = 64 * 1024;
     let workers = executor.map_or(0, Executor::concurrent_workers);
     let max_workers = if workers >= 1 {
         (1 + workers).min(8)
     } else {
         1
     };
-    let groups_per_wave = (max_workers * 8).max(8);
+    let mut mem_guard = rizzdb_core::MemoryGuard::empty(
+        ctx.cache.memory(),
+        rizzdb_core::MemoryClass::MaintenanceRecovery,
+    );
+    let mut cursor_idx = 0usize;
 
-    for wave in all_groups.chunks(groups_per_wave) {
+    while cursor_idx < all_groups.len() {
         ctx.check_closing()?;
         ctx.maybe_spill_concurrent_deltas()?;
-        let num_shards = max_workers.min(wave.len()).max(1);
+        let (wave_budget, _wave_guard) =
+            ctx.reserve_build_wave(consumer, spill_cap, MIN_JSON_WAVE_BYTES);
+        let budget_workers = (wave_budget / (MIN_JSON_WAVE_BYTES as usize)).clamp(1, max_workers);
+        let groups_per_wave = if wave_budget <= 256 * 1024 {
+            (budget_workers * 2).max(1)
+        } else {
+            (budget_workers * 8).max(8)
+        };
+        let end_idx = (cursor_idx + groups_per_wave).min(all_groups.len());
+        let wave = &all_groups[cursor_idx..end_idx];
+        cursor_idx = end_idx;
+
+        let cur_cap = consumer.fair_budget(MIN_JSON_WAVE_BYTES).min(spill_cap);
+        let num_shards = budget_workers.min(wave.len()).max(1);
         if num_shards == 1 {
+            drop(_wave_guard);
             build_json_groups_into_delta(wave, slot_u16, delta)?;
-            if delta.approx_bytes() >= spill_cap {
+            let est = delta.approx_bytes();
+            if est >= cur_cap || !mem_guard.try_resize(est) {
                 delta.min_ts = at_ts;
                 delta.max_ts = at_ts;
+                mem_guard.clear();
                 spill.spill_delta(delta)?;
             }
             continue;
@@ -507,15 +540,19 @@ fn build_json_from_shredded_runs(
         }
         let shards =
             crate::executor::run_parallel(executor, crate::TaskName::Build(index_id), tasks)?;
+        drop(_wave_guard);
         for shard in shards {
             delta.merge_from_bulk(shard);
-            if delta.approx_bytes() >= spill_cap {
+            let est = delta.approx_bytes();
+            if est >= cur_cap || !mem_guard.try_resize(est) {
                 delta.min_ts = at_ts;
                 delta.max_ts = at_ts;
+                mem_guard.clear();
                 spill.spill_delta(delta)?;
             }
         }
     }
+    mem_guard.clear();
     Ok(true)
 }
 
@@ -612,9 +649,15 @@ fn build_json_from_scan(
     at_ts: Timestamp,
     spill_cap: u64,
     ctx: &BuildContext<'_>,
+    consumer: &rizzdb_core::ConsumerGuard,
     delta: &mut JsonBitmapDelta,
     spill: &mut TempSegSpill<'_, JsonBitmapFamily>,
 ) -> Result<()> {
+    const MIN_JSON_SCAN_BYTES: u64 = 64 * 1024;
+    let mut mem_guard = rizzdb_core::MemoryGuard::empty(
+        ctx.cache.memory(),
+        rizzdb_core::MemoryClass::MaintenanceRecovery,
+    );
     let cols = [column];
     let mut cursor = reader.scan(
         at_ts,
@@ -624,6 +667,7 @@ fn build_json_from_scan(
     loop {
         ctx.check_closing()?;
         ctx.maybe_spill_concurrent_deltas()?;
+        let cur_cap = consumer.fair_budget(MIN_JSON_SCAN_BYTES).min(spill_cap);
         let chunk = cursor.next_chunk(batch_rows)?;
         let batch = chunk
             .fetched
@@ -659,15 +703,18 @@ fn build_json_from_scan(
                 }
             }
         }
-        if delta.approx_bytes() >= spill_cap {
+        let est = delta.approx_bytes();
+        if est >= cur_cap || !mem_guard.try_resize(est) {
             delta.min_ts = at_ts;
             delta.max_ts = at_ts;
+            mem_guard.clear();
             spill.spill_delta(delta)?;
         }
         if !chunk.more {
             break;
         }
     }
+    mem_guard.clear();
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use crate::{EngineInner, locks};
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct BulkFileGuard {
     queue: rizzdb_log::checkpoint::RetireQueue,
+    pool: std::sync::Arc<rizzdb_log::FilePool>,
     files: Vec<(rizzdb_log::files::FileId, rizzdb_log::files::FileKind)>,
     installed: bool,
 }
@@ -20,6 +21,9 @@ struct BulkFileGuard {
 impl Drop for BulkFileGuard {
     fn drop(&mut self) {
         if !self.installed && !self.files.is_empty() {
+            for &(id, kind) in &self.files {
+                self.pool.forget(id, kind);
+            }
             self.queue.retire_all(self.files.iter().copied());
         }
     }
@@ -339,8 +343,10 @@ impl EngineInner {
         }
 
         let retire_queue = lock_manifest(&self.checkpoint.manifest).0.retire_queue();
+        let file_pool = std::sync::Arc::clone(self.lsm_env.files.pool());
         let mut guard = BulkFileGuard {
             queue: retire_queue.clone(),
+            pool: std::sync::Arc::clone(&file_pool),
             files: Vec::new(),
             installed: false,
         };
@@ -348,6 +354,7 @@ impl EngineInner {
         // into the manifest and must always be retired when bulk_load exits (success or error).
         let mut spill_guard = BulkFileGuard {
             queue: retire_queue.clone(),
+            pool: file_pool,
             files: Vec::new(),
             installed: false,
         };

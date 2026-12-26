@@ -560,10 +560,15 @@ impl SegmentFamily for FtsFamily {
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
 
-        // Parallel bounded-memory row-group waves for clean column runs (preserves dictionary
-        // term caching and shredded JSON subcolumns at any scale without bailing out to row scan).
-        let total_build_budget =
-            (ctx.max_delta_bytes.saturating_mul(16)).clamp(256 * 1024, 96 * 1024 * 1024) as usize;
+        // Route both parallel clean-run waves and the fallback row-scan builder through the
+        // engine's `MemoryManager` (`MaintenanceRecovery`, `ADR-0113`) so concurrent base builds
+        // share RAM fairly and stay strictly bounded under tight engine budgets.
+        const MIN_FTS_WAVE_BYTES: u64 = 64 * 1024;
+        let max_wave_cap = ctx
+            .max_delta_bytes
+            .saturating_mul(16)
+            .clamp(MIN_FTS_WAVE_BYTES, 96 * 1024 * 1024);
+        let (consumer, _) = ctx.maintenance_budget(max_wave_cap, MIN_FTS_WAVE_BYTES);
         if let Some(lsm) = lsm_storage
             && let Some(runs) = lsm.clean_column_runs_at(at_ts, &unique_slots)
             && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
@@ -599,11 +604,19 @@ impl SegmentFamily for FtsFamily {
                 ctx.check_closing()?;
                 ctx.maybe_spill_concurrent_deltas()?;
 
+                let (wave_budget, _wave_guard) =
+                    ctx.reserve_build_wave(&consumer, max_wave_cap, MIN_FTS_WAVE_BYTES);
+                let budget_workers =
+                    (wave_budget / (MIN_FTS_WAVE_BYTES as usize)).clamp(1, max_workers);
+                if wave_budget <= 256 * 1024 {
+                    groups_per_worker = groups_per_worker.min(2);
+                }
+
                 let mut wave_input: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
                 if !overflow_groups.is_empty() {
                     wave_input.append(&mut overflow_groups);
                 }
-                let max_wave = groups_per_worker.saturating_mul(max_workers).max(1);
+                let max_wave = groups_per_worker.saturating_mul(budget_workers).max(1);
                 if wave_input.len() < max_wave && cursor_idx < remaining.len() {
                     let take = (max_wave - wave_input.len()).min(remaining.len() - cursor_idx);
                     wave_input.extend_from_slice(&remaining[cursor_idx..cursor_idx + take]);
@@ -613,8 +626,8 @@ impl SegmentFamily for FtsFamily {
                     break;
                 }
 
-                let num_shards = max_workers.min(wave_input.len()).max(1);
-                let per_shard_budget = (total_build_budget / num_shards).max(64 * 1024);
+                let num_shards = budget_workers.min(wave_input.len()).max(1);
+                let per_shard_budget = (wave_budget / num_shards).max(MIN_FTS_WAVE_BYTES as usize);
                 let wave_len = wave_input.len();
                 let mut tasks = Vec::with_capacity(num_shards);
                 let mut slices: Vec<Vec<(Arc<rizzdb_lsm::RunHandle>, usize)>> =
@@ -666,6 +679,7 @@ impl SegmentFamily for FtsFamily {
                             return Err(e);
                         }
                     };
+                    drop(_wave_guard);
                     return crate::seg_store::finish_base_segment_reader::<Self>(
                         ctx, def, columns, base_ref,
                     );
@@ -673,6 +687,7 @@ impl SegmentFamily for FtsFamily {
                 for shard in non_empty_shards {
                     spill.push_scattered(shard)?;
                 }
+                drop(_wave_guard);
             }
 
             if spill.is_empty() {
@@ -685,8 +700,12 @@ impl SegmentFamily for FtsFamily {
         }
 
         // General memory-bounded spilling scan (used for row-primary tables or non-clean L0 runs).
-        let spill_cap = (ctx.max_delta_bytes.max(MIN_FTS_DELTA_BYTES)) as usize;
+        let max_scan_cap = ctx.max_delta_bytes.max(MIN_FTS_DELTA_BYTES);
         let mut builder = FtsBulkBuilder64::new();
+        let mut mem_guard = rizzdb_core::MemoryGuard::empty(
+            ctx.cache.memory(),
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+        );
         let mut spill = DisjointFtsSpill::new(
             ctx.vfs,
             ctx.manifest,
@@ -705,6 +724,7 @@ impl SegmentFamily for FtsFamily {
         loop {
             ctx.check_closing()?;
             ctx.maybe_spill_concurrent_deltas()?;
+            let spill_cap = consumer.fair_budget(MIN_FTS_WAVE_BYTES).min(max_scan_cap) as usize;
             let chunk = cursor.next_chunk(4_096)?;
             let batch = chunk
                 .fetched
@@ -720,8 +740,11 @@ impl SegmentFamily for FtsFamily {
                     append_column_text(&batch.columns[col_idx], j, &mut body);
                 }
                 builder.add_doc(row_id.sequence, &title, &body);
-                if builder.estimated_bytes() >= spill_cap {
+                let est = builder.estimated_bytes();
+                let over_budget = est >= spill_cap || !mem_guard.try_resize(est as u64);
+                if over_budget && !builder.is_empty() {
                     let full = std::mem::take(&mut builder);
+                    mem_guard.clear();
                     spill.push_scattered(full.into_scattered_shard())?;
                 }
             }
@@ -729,6 +752,7 @@ impl SegmentFamily for FtsFamily {
                 break;
             }
         }
+        mem_guard.clear();
 
         if builder.is_empty() && spill.is_empty() {
             return Ok(None);

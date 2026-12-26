@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rizzdb_core::{Key, Result, RowId, TableId, TxnId};
-use rizzdb_log::Vfs;
 
 use super::WriteOp;
 use super::spill::{MergedWriteIter, SpilledWriteSet};
@@ -255,11 +254,11 @@ impl WriteOverlay {
 
     pub(super) fn ensure_spilled(
         &mut self,
-        vfs: Arc<dyn Vfs>,
+        pool: Arc<rizzdb_log::FilePool>,
         txn_id: TxnId,
     ) -> &mut SpilledWriteSet {
         self.spilled
-            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(vfs, txn_id)))
+            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(pool, txn_id)))
     }
 
     pub(super) fn clear_spilled_if_empty(&mut self) {
@@ -284,19 +283,19 @@ impl WriteOverlay {
 
     pub(super) fn spill_mem(
         &mut self,
-        vfs: Arc<dyn Vfs>,
+        pool: Arc<rizzdb_log::FilePool>,
         txn_id: TxnId,
         own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
     ) -> Result<()> {
         let spilled = self
             .spilled
-            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(vfs, txn_id)));
+            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(pool, txn_id)));
         spilled.spill(&mut self.writes, own_keys)
     }
 
     pub(super) fn spill_mem_above(
         &mut self,
-        vfs: Arc<dyn Vfs>,
+        pool: Arc<rizzdb_log::FilePool>,
         txn_id: TxnId,
         own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
         min_write_merge: usize,
@@ -304,7 +303,7 @@ impl WriteOverlay {
     ) -> Result<()> {
         let spilled = self
             .spilled
-            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(vfs, txn_id)));
+            .get_or_insert_with(|| Box::new(SpilledWriteSet::new(pool, txn_id)));
         spilled.spill_above(&mut self.writes, own_keys, min_write_merge, min_key_merge)
     }
 
