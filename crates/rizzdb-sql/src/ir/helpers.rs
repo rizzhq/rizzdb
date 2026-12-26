@@ -88,6 +88,9 @@ pub(super) fn check_count_expr(e: &TypedExpr) -> Result<()> {
                 "aggregate functions are not allowed in LIMIT/OFFSET",
             ));
         }
+        TypedExpr::Window { .. } => {
+            return Err(invalid("window functions are not allowed in LIMIT/OFFSET"));
+        }
         _ => {}
     }
     let mut res = Ok(());

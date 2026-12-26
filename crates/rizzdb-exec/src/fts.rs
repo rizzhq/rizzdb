@@ -441,6 +441,7 @@ pub(crate) fn open<'a>(
         return Ok(Box::new(std::iter::empty()));
     }
     let mut held = Reservation::new(env.rc);
+    let can_spill = storage.create_spill_file().is_some();
     let top_k_filter_ok = fts.non_fts_facts.conjuncts == 0 || within_top_k.is_some() || top_k_empty;
     let top = fts.top_k.as_ref().filter(|tk| {
         top_k_filter_ok && wheres.len() == 1 && specs[tk.order].as_ref() == Some(&wheres[0])
@@ -450,49 +451,67 @@ pub(crate) fn open<'a>(
             return Ok(Box::new(std::iter::empty()));
         }
         let spec = &wheres[0];
-        let page = if tk.ask == 0 {
-            Vec::new()
-        } else {
-            storage.fts_ranked(&spec.index, &spec.query, within_top_k, tk.ask, tk.ties)?
+        let mut top_held = Reservation::new(env.rc);
+        let top_res: Result<(Option<Batch>, Vec<Computed>, Reservation<'a>)> = {
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            (|| {
+                let page = if tk.ask == 0 {
+                    Vec::new()
+                } else {
+                    storage.fts_ranked(&spec.index, &spec.query, within_top_k, tk.ask, tk.ties)?
+                };
+                top_held.grow(page.len().saturating_mul(32))?;
+                let mut set = Candidates::new();
+                // The page's rows, in its rank order: the sort keeps that order among equal keys.
+                let mut order: Vec<RowId> = Vec::with_capacity(page.len());
+                for (id, _) in &page {
+                    if set.insert(id.sequence) {
+                        order.push(*id);
+                    }
+                }
+                let mut computed = Vec::with_capacity(specs.len());
+                for (call, s) in fts.calls.iter().zip(&specs) {
+                    computed.push(match (call.kind, s) {
+                        (_, None) => empty(call.kind),
+                        (Kind::Match, Some(s)) if s == spec => Computed::Match(Some(set.clone())),
+                        (Kind::Match, Some(s)) => Computed::Match(Some(storage.fts_matched(
+                            &s.index,
+                            &s.query,
+                            Some(&set),
+                        )?)),
+                        (Kind::Bm25, Some(s)) if s == spec => {
+                            Computed::Score(Some(page.iter().copied().collect()))
+                        }
+                        (Kind::Bm25, Some(s)) => Computed::Score(Some(
+                            storage
+                                .fts_ranked(&s.index, &s.query, Some(&set), page.len(), false)?
+                                .into_iter()
+                                .collect(),
+                        )),
+                    });
+                }
+                let batch = if order.is_empty() {
+                    None
+                } else {
+                    let mut ids = order.clone();
+                    ids.sort_unstable();
+                    let batch = fetch_ids(&ids)?;
+                    Some(in_order(batch, &order))
+                };
+                Ok((batch, computed, top_held))
+            })()
         };
-        held.grow(page.len().saturating_mul(32))?;
-        let mut set = Candidates::new();
-        // The page's rows, in its rank order: the sort keeps that order among equal keys.
-        let mut order: Vec<RowId> = Vec::with_capacity(page.len());
-        for (id, _) in &page {
-            if set.insert(id.sequence) {
-                order.push(*id);
+        match top_res {
+            Ok((batch, computed, kept_held)) => {
+                let batches: Batches<'a> = Box::new(batch.into_iter().map(Ok));
+                return Ok(decorated(batches, computed, kept_held));
             }
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                // Fall through to streaming `fts_matched` + `read_matched` so `RunSorter` can
+                // spill when a tie-heavy top-k page or wide document fetch exceeds the pool.
+            }
+            Err(e) => return Err(e),
         }
-        let mut computed = Vec::with_capacity(specs.len());
-        for (call, s) in fts.calls.iter().zip(&specs) {
-            computed.push(match (call.kind, s) {
-                (_, None) => empty(call.kind),
-                (Kind::Match, Some(s)) if s == spec => Computed::Match(Some(set.clone())),
-                (Kind::Match, Some(s)) => {
-                    Computed::Match(Some(storage.fts_matched(&s.index, &s.query, Some(&set))?))
-                }
-                (Kind::Bm25, Some(s)) if s == spec => {
-                    Computed::Score(Some(page.iter().copied().collect()))
-                }
-                (Kind::Bm25, Some(s)) => Computed::Score(Some(
-                    storage
-                        .fts_ranked(&s.index, &s.query, Some(&set), page.len(), false)?
-                        .into_iter()
-                        .collect(),
-                )),
-            });
-        }
-        let batch = if order.is_empty() {
-            None
-        } else {
-            let mut ids = order.clone();
-            ids.sort_unstable();
-            let batch = fetch_ids(&ids)?;
-            Some(in_order(batch, &order))
-        };
-        let batches: Batches<'a> = Box::new(batch.into_iter().map(Ok));
-        return Ok(decorated(batches, computed, held));
     }
     let mut sets: HashMap<&Spec, Candidates> = HashMap::new();
     for (call, s) in fts.calls.iter().zip(&specs) {

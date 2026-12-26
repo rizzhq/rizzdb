@@ -739,11 +739,6 @@ impl<'p, 'r> SegmentFacetSets<'p, 'r> {
         })
     }
 
-    /// Consumes the precomputed sets and returns the conservative filter candidate superset (`F`).
-    pub fn into_filter_candidates(self) -> Option<Candidates> {
-        self.f
-    }
-
     /// Consumes the precomputed sets and returns `(candidates, dirty, reservation)` so the
     /// returned bitmaps remain metered until dropped (`ADR-0080`).
     pub fn into_filter_candidates_and_dirty(

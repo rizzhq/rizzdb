@@ -1158,12 +1158,17 @@ fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_f
     {
         let mut tx = engine.begin();
         for id in 1..=12i64 {
+            let body = if id % 2 == 0 {
+                format!("alpha inline doc {id}")
+            } else {
+                format!("alpha blob doc {id} {}", "payload ".repeat(24))
+            };
             tx.insert(
                 tid,
                 Row::new(vec![
                     Value::Int64(id),
                     Value::text("alpha"),
-                    Value::text(&format!("blob doc {id} {}", "payload ".repeat(24))),
+                    Value::text(&body),
                     Value::Json(Json::parse(r#"{"tier":"alpha","rank":1}"#).unwrap()),
                 ]),
             )
@@ -1186,7 +1191,7 @@ fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_f
         .clone();
 
     // 1. Online verify with transient I/O error on `.blb`: must emit `IoError`, never false
-    // `BlobMissing` or `BlobCorrupted`.
+    // `BlobMissing`, `BlobCorrupted`, or `IndexMismatch` on mixed inline/out-of-row tables.
     vfs.fail_reads_matching(&blob_name);
     let online_blob = engine.verify(VerifyOptions::default()).unwrap();
     vfs.clear_faults();
@@ -1201,16 +1206,18 @@ fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_f
     assert!(
         !online_blob.findings.iter().any(|f| matches!(
             f.kind,
-            VerifyFindingKind::BlobMissing | VerifyFindingKind::BlobCorrupted
+            VerifyFindingKind::BlobMissing
+                | VerifyFindingKind::BlobCorrupted
+                | VerifyFindingKind::IndexMismatch
         )),
-        "online verify must not emit false BlobMissing/BlobCorrupted on transient IoError: {:?}",
+        "online verify must not emit false BlobMissing/BlobCorrupted/IndexMismatch on transient IoError: {:?}",
         online_blob.findings
     );
 
     engine.close().unwrap();
 
     // 2. Offline verify with transient I/O error on `.blb`: must emit `IoError`, never false
-    // `BlobMissing`.
+    // `BlobMissing` or `IndexMismatch`.
     vfs.fail_reads_matching(&blob_name);
     let offline_blob =
         Engine::verify_offline(Arc::new(vfs.clone()), cfg.clone(), VerifyOptions::default())
@@ -1227,9 +1234,11 @@ fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_f
     assert!(
         !offline_blob.findings.iter().any(|f| matches!(
             f.kind,
-            VerifyFindingKind::BlobMissing | VerifyFindingKind::BlobCorrupted
+            VerifyFindingKind::BlobMissing
+                | VerifyFindingKind::BlobCorrupted
+                | VerifyFindingKind::IndexMismatch
         )),
-        "offline verify must not emit false BlobMissing/BlobCorrupted on transient IoError: {:?}",
+        "offline verify must not emit false BlobMissing/BlobCorrupted/IndexMismatch on transient IoError: {:?}",
         offline_blob.findings
     );
 

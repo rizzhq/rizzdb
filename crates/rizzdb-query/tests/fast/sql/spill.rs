@@ -2249,3 +2249,177 @@ fn speculative_spill_fallback_for_expr_join_union_distinct_and_aggregate() {
     }
     assert_no_query_spill_files(&vfs, "speculative_spill_fallback_r7");
 }
+
+#[test]
+fn exec_core_r8_speculative_spill_chunking_metering_and_cancel_fixes() {
+    let vfs = Arc::new(SimVfs::new(0x8f08));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    let big_pool = Arc::new(QueryMemoryPool::new(64 << 20));
+
+    // 1. PreAggJoin unprescanned wide dim: StreamingDimLookup + TopNStage2Iter ok(None) chunk clamp.
+    execute_sql(
+        &engine,
+        "CREATE TABLE paj_w_dim (id BIGINT PRIMARY KEY, flag BIGINT NOT NULL, big TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE paj_w_fact (id BIGINT PRIMARY KEY, dim_id BIGINT NOT NULL, amt BIGINT NOT NULL)",
+    )
+    .unwrap();
+    let wide = "w".repeat(1_500);
+    // > 4,096 dim rows ensures dim is unprescanned (`SMALL_DIM_PRESCAN_ROWS = 4096`).
+    let dim_rows: Vec<String> = (1..=4_200_i64)
+        .map(|i| {
+            let flag = i64::from(i > 250);
+            format!("({i}, {flag}, '{wide}-{i:04}')")
+        })
+        .collect();
+    let fact_rows: Vec<String> = (1..=4_200_i64)
+        .map(|i| format!("({i}, {i}, {i})"))
+        .collect();
+    insert_chunked(&engine, "paj_w_dim", &dim_rows);
+    insert_chunked(&engine, "paj_w_fact", &fact_rows);
+
+    // 1a. TopNStage2Iter where the first 250 Stage-1 groups fail `d.flag = 1` (`Ok(None)` loop)
+    //     must keep chunk_size bounded by observed wide dim rows + remaining_bytes().
+    let topn_sql = "SELECT d.id, d.big, SUM(f.amt) AS s \
+                    FROM paj_w_fact f JOIN paj_w_dim d ON f.dim_id = d.id \
+                    WHERE d.flag = 1 \
+                    GROUP BY d.id, d.big \
+                    ORDER BY s ASC LIMIT 10";
+    let (want_topn, _, _) = stream_under_pool(&engine, &big_pool, topn_sql);
+    assert_eq!(want_topn.len(), 10);
+    assert_eq!(want_topn[0][0], Value::Int64(251));
+    let tight_topn = Arc::new(QueryMemoryPool::new(128 * 1024));
+    let (got_topn, _, _) = stream_under_pool(&engine, &tight_topn, topn_sql);
+    assert_eq!(got_topn, want_topn, "TopNStage2Iter wide-dim mismatch");
+    assert_eq!(tight_topn.used(), 0);
+
+    // 1b. StreamingDimLookup over unprescanned wide dim (ordered by non-Stage1 dim column)
+    //     must chunk pk_points safely under a tight 192 KiB pool without OOM.
+    let stream_sql = "SELECT d.id, d.big, SUM(f.amt) AS s \
+                      FROM paj_w_fact f JOIN paj_w_dim d ON f.dim_id = d.id \
+                      WHERE f.id <= 120 \
+                      GROUP BY d.id, d.big \
+                      ORDER BY d.id ASC LIMIT 15";
+    let (want_stream, _, _) = stream_under_pool(&engine, &big_pool, stream_sql);
+    assert_eq!(want_stream.len(), 15);
+    let tight_stream = Arc::new(QueryMemoryPool::new(192 * 1024));
+    let (got_stream, _, _) = stream_under_pool(&engine, &tight_stream, stream_sql);
+    assert_eq!(
+        got_stream, want_stream,
+        "StreamingDimLookup wide-dim mismatch"
+    );
+    assert_eq!(tight_stream.used(), 0);
+
+    // 2. Narrow multi-key hash join (`Groups<Vec<SqlSetKey>>`) must meter bucket capacity and
+    //    key heap allocations and fall back cleanly to GraceJoinStep under a tight 128 KiB pool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE nk_a (id INT PRIMARY KEY, k1 SMALLINT NOT NULL, k2 BOOLEAN NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nk_b (id INT PRIMARY KEY, k1 SMALLINT NOT NULL, k2 BOOLEAN NOT NULL)",
+    )
+    .unwrap();
+    let nk_rows: Vec<String> = (0..3_000_i64)
+        .map(|i| format!("({i}, {}, {})", i % 1_500, i % 2 == 0))
+        .collect();
+    insert_chunked(&engine, "nk_a", &nk_rows);
+    insert_chunked(&engine, "nk_b", &nk_rows);
+    let nk_sql = "SELECT COUNT(*) FROM nk_a a JOIN nk_b b ON a.k1 = b.k1 AND a.k2 = b.k2";
+    let (want_nk, _, _) = stream_under_pool(&engine, &big_pool, nk_sql);
+    let tight_nk = Arc::new(QueryMemoryPool::new(128 * 1024));
+    let (got_nk, spill_nk, _) = stream_under_pool(&engine, &tight_nk, nk_sql);
+    assert_eq!(got_nk, want_nk, "narrow multi-key join mismatch");
+    assert!(
+        spill_nk > 0,
+        "expected narrow multi-key Groups build to meter capacity + Vec<SqlSetKey> and spill under 128 KiB"
+    );
+    assert_eq!(tight_nk.used(), 0);
+
+    // 3. SpilledDistinctIter duplicate-heavy partition must check cancellation inside its drain loop.
+    execute_sql(
+        &engine,
+        "CREATE TABLE dup_dist (id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let dpad = "d".repeat(120);
+    let dup_rows: Vec<String> = (0..5_000_i64)
+        .map(|i| {
+            let g = if i < 4_200 { 1 } else { i };
+            format!("({i}, {g}, '{dpad}-{g}')")
+        })
+        .collect();
+    insert_chunked(&engine, "dup_dist", &dup_rows);
+    let tight_dist = Arc::new(QueryMemoryPool::new(96 * 1024));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let st_cancel = Arc::new(
+        Statement::new()
+            .metered(Some(&tight_dist))
+            .with_cancel_flag(cancel_flag.clone()),
+    );
+    let prep_dist = prepare_sql("SELECT DISTINCT grp, pad FROM dup_dist").unwrap();
+    let ro = engine.begin_read_only();
+    let mut batches_seen = 0usize;
+    let res = st_cancel.run(&ro, || {
+        prep_dist.stream_query(&ro, &[], |item| {
+            if let StreamItem::Batch(b) = item
+                && !b.is_empty()
+            {
+                batches_seen += 1;
+                cancel_flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    });
+    drop(ro);
+    assert!(
+        batches_seen >= 1,
+        "expected at least one spilled distinct batch"
+    );
+    assert!(
+        matches!(res, Err(Error::QueryCancelled { .. })),
+        "SpilledDistinctIter must observe Statement cancel flag, got {res:?}"
+    );
+    assert_eq!(tight_dist.used(), 0);
+
+    // 4. FTS top-k tie-page (`fts::open`) and `try_late_fts_top_k_ties` phase-2 `rows_by_id`
+    //    must run under SpeculativeGuard and fall back cleanly to streaming/spilling under 128 KiB.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fts_wide (id BIGINT PRIMARY KEY, body TEXT NOT NULL, payload TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_fts_wide ON fts_wide (body)",
+    )
+    .unwrap();
+    let fpad = "f".repeat(2_048);
+    let fts_rows: Vec<String> = (1..=250_i64)
+        .map(|i| format!("({i}, 'alpha token', '{fpad}-{i:03}')"))
+        .collect();
+    insert_chunked(&engine, "fts_wide", &fts_rows);
+
+    for fts_sql in [
+        // Exercises `fts::open` top-k tie-page fallback when wide rows overflow 128 KiB.
+        "SELECT id, payload FROM fts_wide WHERE fts_match('alpha') ORDER BY bm25() DESC, id + 0 ASC LIMIT 10",
+        // Exercises `try_late_fts_top_k_ties` phase-2 `rows_by_id` fallback when 60 wide winners overflow 128 KiB.
+        "SELECT id, payload FROM fts_wide WHERE fts_match('alpha') ORDER BY bm25() DESC, id ASC LIMIT 60",
+    ] {
+        let (want_fts, _, _) = stream_under_pool(&engine, &big_pool, fts_sql);
+        let tight_fts = Arc::new(QueryMemoryPool::new(128 * 1024));
+        let (got_fts, _, _) = stream_under_pool(&engine, &tight_fts, fts_sql);
+        assert_eq!(
+            got_fts, want_fts,
+            "FTS tight-pool fallback mismatch for `{fts_sql}`"
+        );
+        assert_eq!(tight_fts.used(), 0, "FTS leaked pool bytes for `{fts_sql}`");
+    }
+
+    assert_no_query_spill_files(&vfs, "exec_core_r8_fixes");
+}

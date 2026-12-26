@@ -1556,4 +1556,35 @@ fn sql_binder_r7_cte_depth_arith_json_natural_join_and_describe_parity_oracle() 
         query_rows(&engine, "SELECT id, v FROM t_upd WHERE id = 3"),
         vec![vec![Value::Int32(3), Value::Int32(30)]]
     );
+
+    // 5. Non-public schema DML `describe` parity, non-array ANY/ALL rejection, IS TRUE bool check,
+    // and LIMIT window rejection.
+    execute_sql(&engine, "CREATE SCHEMA s_r8").unwrap();
+    execute_sql(&engine, "CREATE TABLE s_r8.t (id INT PRIMARY KEY, v INT)").unwrap();
+    let ro = engine.begin_read_only();
+    let d_schema_upd = prepare_sql("UPDATE s_r8.t SET v = t.id + $1 WHERE t.v = $2")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(
+        d_schema_upd.param_types,
+        vec![Some(DataType::Int32), Some(DataType::Int32)]
+    );
+    let d_schema_del = prepare_sql("DELETE FROM s_r8.t WHERE t.v = $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_schema_del.param_types, vec![Some(DataType::Int32)]);
+    drop(ro);
+
+    for bad in [
+        "SELECT 1 = ANY(1)",
+        "SELECT 1 = ALL(5)",
+        "SELECT id FROM t_empty WHERE id = ANY(true)",
+        "SELECT id FROM t_empty WHERE id IS TRUE",
+        "SELECT CASE WHEN false THEN 1 IS FALSE ELSE false END",
+        "SELECT 1 LIMIT (ROW_NUMBER() OVER ())",
+    ] {
+        assert_err(&engine, bad);
+    }
 }

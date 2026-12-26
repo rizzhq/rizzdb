@@ -1366,9 +1366,18 @@ impl SelectPlan {
         } else {
             &t.fetch
         };
-        let batch = storage.rows_by_id(t.table, &winners, fetch_cols)?;
-        self.finish_fts_stop_batches(t, f, vec![batch], offset, k, env, storage)
-            .map(Some)
+        let phase2 = {
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            (|| -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+                let batch = storage.rows_by_id(t.table, &winners, fetch_cols)?;
+                self.finish_fts_stop_batches(t, f, vec![batch], offset, k, env, storage)
+            })()
+        };
+        match phase2 {
+            Ok(iter) => Ok(Some(iter)),
+            Err(Error::MemoryBudgetExceeded { .. }) if can_spill => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Finishes an FTS `Read::Stop` fast path by decorating only the `<= k` returned rows with

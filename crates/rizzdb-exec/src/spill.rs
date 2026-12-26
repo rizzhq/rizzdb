@@ -957,7 +957,12 @@ impl<'a> SpilledDistinctIter<'a> {
                 } => {
                     let mut overflow: Option<(bool, Vec<Value>)> = None;
                     let mut eof = false;
+                    let mut scanned = 0usize;
                     while out_rows.len() < OUT_BATCH_ROWS && out_bytes < OUT_BATCH_BYTES {
+                        if (scanned & 0x3f) == 0 {
+                            self.rc.check_cancel()?;
+                        }
+                        scanned += 1;
                         let Some(rec) = reader.next_row()? else {
                             eof = true;
                             break;

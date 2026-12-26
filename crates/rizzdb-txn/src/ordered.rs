@@ -1641,6 +1641,7 @@ impl crate::Txn<'_> {
         }
         let before_own = committed.len();
         self.for_each_table_write(table, |id, op| {
+            self.check_cancel()?;
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
@@ -1742,6 +1743,7 @@ impl crate::Txn<'_> {
         }
         let before_own = committed.len();
         self.for_each_table_write(table, |id, op| {
+            self.check_cancel()?;
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)

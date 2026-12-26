@@ -302,13 +302,10 @@ pub(super) fn eval_pg_array_cmp(
     let rhs_str = match &rhs {
         Value::Text(s) => s.as_ref(),
         other => {
-            if lhs == Value::Null {
-                return Ok(Value::Null);
-            }
-            return Ok(match safe_sql_cmp(&lhs, other)? {
-                None => Value::Null,
-                Some(ord) => Value::Bool(op.holds(ord)),
-            });
+            return Err(invalid(format!(
+                "op ANY/ALL (array) requires array on right side, found {:?}",
+                value_data_type(other)
+            )));
         }
     };
     let (elems, _parse_guard) = parse_pg_array(rc, rhs_str)?;
