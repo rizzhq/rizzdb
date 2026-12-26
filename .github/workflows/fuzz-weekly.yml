@@ -6,7 +6,7 @@ name: Coverage-guided fuzzing (weekly)
 # reports, and any discovered crash reproducers.
 on:
   schedule:
-    # Weekly Saturday off the hour (staggered from `nightly.yml`, `crash-campaign.yml`, `sim-weekly.yml`).
+    # Weekly Saturday off the hour (staggered from `nightly.yml` and `sim-weekly.yml`).
     - cron: "17 4 * * 6"
   workflow_dispatch:
     inputs:
