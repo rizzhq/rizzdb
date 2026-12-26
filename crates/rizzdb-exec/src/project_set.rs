@@ -3,7 +3,7 @@
 
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
-use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, TableId, Value};
+use rizzdb_core::{DataType, Error, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
     BoundOrderTarget, BoundSelect, ColumnBinding, ScopeId, SlotId, TypedExpr, contains_srf,
     is_srf_func,
@@ -224,6 +224,12 @@ impl<'a> ProjectSetIter<'a> {
         }
     }
 
+    fn has_buffered_input_row(&self) -> bool {
+        self.pending_batch
+            .as_ref()
+            .is_some_and(|b| self.pending_row < b.len())
+    }
+
     fn advance_source_row(&mut self) -> Result<bool> {
         self.cur_held = Reservation::new(self.env.rc);
         self.cur_expanded.clear();
@@ -257,47 +263,50 @@ impl Iterator for ProjectSetIter<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut cols: Vec<Column> = self
-            .plan
-            .output_types
-            .iter()
-            .map(|t| Column::with_capacity(*t, 16))
-            .collect();
-        let mut count = 0usize;
-        while count < select::OUT_BATCH_ROWS {
+        let mut out = crate::spill::MeteredBatchBuilder::new(&self.plan.output_types, self.env.rc);
+        let mut cur_base_charged = false;
+        while !out.is_full() {
             if self.cur_pos >= self.cur_len {
+                if !self.has_buffered_input_row() && !out.can_pull_upstream() {
+                    break;
+                }
                 match self.advance_source_row() {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        cur_base_charged = false;
+                    }
                     Ok(false) => break,
                     Err(e) => return Some(Err(e)),
                 }
             }
-            if (count & 63) == 0
+            if (out.len() & 63) == 0
                 && let Err(e) = self.env.rc.check_cancel()
             {
                 return Some(Err(e));
             }
             let k = self.cur_pos;
+            let mut payload_bytes = 0usize;
+            if !cur_base_charged {
+                for v in &self.cur_base {
+                    payload_bytes = payload_bytes.saturating_add(value_bytes(v));
+                }
+            }
+            for exp in &self.cur_expanded {
+                if let Some(v) = exp.get(k) {
+                    payload_bytes = payload_bytes.saturating_add(value_bytes(v));
+                }
+            }
+            match out.try_reserve(payload_bytes) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Some(Err(e)),
+            }
+            cur_base_charged = true;
             self.cur_pos += 1;
-            let base_len = self.cur_base.len();
-            for (c, v) in cols[..base_len].iter_mut().zip(&self.cur_base) {
-                if let Err(message) = c.try_push(v) {
-                    return Some(Err(Error::InvalidQuery { message }));
-                }
+            if let Err(e) = out.push_base_and_expanded(&self.cur_base, &self.cur_expanded, k) {
+                return Some(Err(e));
             }
-            for (idx, exp) in self.cur_expanded.iter().enumerate() {
-                let v = exp.get(k).unwrap_or(&Value::Null);
-                if let Err(message) = cols[base_len + idx].try_push(v) {
-                    return Some(Err(Error::InvalidQuery { message }));
-                }
-            }
-            count += 1;
         }
-        if count == 0 {
-            None
-        } else {
-            Some(Ok(ResultBatch::new(cols)))
-        }
+        out.finish().map(Ok)
     }
 }
 

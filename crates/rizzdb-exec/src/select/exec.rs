@@ -186,11 +186,10 @@ impl SelectPlan {
                     row.push(Value::Int64(row_id.sequence as i64));
                     sorter.push(row)?;
                 }
-                sorter.ensure_headroom(
-                    max_batch_bytes
-                        .max(env.rc.scan_batch_headroom())
-                        .saturating_add(8192),
-                )?;
+                sorter.ensure_headroom(crate::spill::sort_upstream_headroom(
+                    max_batch_bytes,
+                    env.rc,
+                ))?;
             }
             let sorted = sorter.finish()?;
             let mut held = Reservation::new(env.rc);
@@ -226,8 +225,21 @@ impl SelectPlan {
                                 .sum();
                             held.grow(row_b.max(8))?;
                         }
-                        for (c, v) in cols.iter_mut().zip(row.iter().take(self.visible)) {
-                            c.push(v);
+                        for ((c, dt), v) in cols
+                            .iter_mut()
+                            .zip(visible_types)
+                            .zip(row.iter().take(self.visible))
+                        {
+                            let coerced = if *v == Value::Null || dt.admits(v) {
+                                std::borrow::Cow::Borrowed(v)
+                            } else {
+                                std::borrow::Cow::Owned(rizzdb_core::CastRegistry::cast_scalar(
+                                    v.clone(),
+                                    *dt,
+                                )?)
+                            };
+                            c.try_push(&coerced)
+                                .map_err(|message| Error::InvalidQuery { message })?;
                         }
                         emitted += 1;
                     }
@@ -301,8 +313,10 @@ impl SelectPlan {
                         .collect(),
                 );
                 let proj = project(&compiled, kept, &env)?;
-                let mut cols: Vec<Column> = proj.into_columns();
-                cols.truncate(self.visible);
+                let mut cols: Vec<Column> = Vec::with_capacity(visible_types.len());
+                for (c, &dt) in proj.into_columns().into_iter().zip(visible_types) {
+                    cols.push(declared(c, dt)?);
+                }
                 let rb = ResultBatch::new(cols);
                 held.grow(columns_bytes(rb.columns(), rb.len()))?;
                 out_batches.push(rb);

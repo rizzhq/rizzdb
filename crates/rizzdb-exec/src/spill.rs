@@ -143,15 +143,182 @@ impl AdaptiveChunker {
     }
 }
 
+/// Where a hash-join operator reads its probe batches from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeSource {
+    /// Live upstream table/index/operator scan (must preserve `scan_batch_headroom()`).
+    UpstreamScan,
+    /// Local partition `SpillFile` read in bounded chunks (`initial_rem` was free before build).
+    SpillPartition { initial_rem: Option<usize> },
+}
+
+/// Whether enough `QueryMemoryPool` headroom remains after loading a hash-join build side for
+/// probing and output batch construction without tripping `MemoryBudgetExceeded`.
+pub(crate) fn has_probe_headroom(rc: &dyn Resources, source: ProbeSource) -> bool {
+    let Some(rem) = rc.remaining_bytes() else {
+        return true;
+    };
+    let need = match source {
+        ProbeSource::UpstreamScan => rc
+            .scan_batch_headroom()
+            .max(OUT_BATCH_BYTES)
+            .saturating_add(8192),
+        ProbeSource::SpillPartition { initial_rem } => initial_rem
+            .map_or(OUT_BATCH_BYTES, |avail| (avail / 2).min(OUT_BATCH_BYTES))
+            .max(1),
+    };
+    rem >= need
+}
+
+/// Minimum free `QueryMemoryPool` headroom a spilling [`RunSorter`] must preserve between
+/// upstream batches so the next upstream scan or projection batch fits without tripping
+/// `MemoryBudgetExceeded`.
+#[inline]
+pub(crate) fn sort_upstream_headroom(max_batch_bytes: usize, rc: &dyn Resources) -> usize {
+    max_batch_bytes
+        .saturating_mul(3)
+        .max(rc.scan_batch_headroom().saturating_mul(2))
+        .saturating_add(64 * 1024)
+}
+
+/// Single-authority metered columnar output batch builder (`ADR-0080`).
+///
+/// Enforces `OUT_BATCH_ROWS`, `OUT_BATCH_BYTES`, soft-flushing when `QueryMemoryPool` headroom is
+/// tight, hard reservation for the first row (preventing pool bypass), and upstream-pull headroom
+/// gating (`can_pull_upstream`) so a streaming operator never holds a partial output batch across
+/// a new upstream scan that would overflow the query pool.
+pub(crate) struct MeteredBatchBuilder<'a> {
+    cols: Box<[Column]>,
+    held: Reservation<'a>,
+    rc: &'a dyn Resources,
+    count: usize,
+    batch_bytes: usize,
+    slot_spine_bytes: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl<'a> MeteredBatchBuilder<'a> {
+    pub(crate) fn new(types: &[DataType], rc: &'a dyn Resources) -> Self {
+        let cols = types
+            .iter()
+            .map(|t| Column::with_capacity(*t, 16))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            cols,
+            held: Reservation::new(rc),
+            rc,
+            count: 0,
+            batch_bytes: 0,
+            slot_spine_bytes: types.len().saturating_mul(16).max(16),
+            max_rows: crate::select::OUT_BATCH_ROWS,
+            max_bytes: OUT_BATCH_BYTES,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.count >= self.max_rows || (self.count > 0 && self.batch_bytes >= self.max_bytes)
+    }
+
+    /// Whether it is safe to pull a new upstream batch while holding this partial output batch.
+    /// Always `true` when empty; when non-empty, requires headroom for at least one upstream
+    /// scan batch so caller flushes the partial batch first instead of stacking two live batches.
+    #[inline]
+    pub(crate) fn can_pull_upstream(&self) -> bool {
+        if self.count == 0 {
+            return true;
+        }
+        if self.is_full() {
+            return false;
+        }
+        let need = self
+            .rc
+            .scan_batch_headroom()
+            .max(64 * 1024)
+            .saturating_add(8192);
+        !self.rc.remaining_bytes().is_some_and(|rem| rem < need)
+    }
+
+    /// Reserves `payload_bytes` (plus per-row column spine bytes) for the next row.
+    ///
+    /// Returns `Ok(false)` without mutating state when `len() > 0` and adding the row would
+    /// exceed `OUT_BATCH_ROWS`, `OUT_BATCH_BYTES`, or remaining `QueryMemoryPool` headroom (the
+    /// caller should flush via [`Self::finish`] and emit the row in the next batch). For the
+    /// first row (`len() == 0`), performs a hard reservation so single oversized rows cannot
+    /// bypass `QueryMemoryPool`.
+    pub(crate) fn try_reserve(&mut self, payload_bytes: usize) -> Result<bool> {
+        let total = self.slot_spine_bytes.saturating_add(payload_bytes);
+        if self.count > 0 {
+            if self.count >= self.max_rows
+                || self.batch_bytes.saturating_add(total) > self.max_bytes
+            {
+                return Ok(false);
+            }
+            if !self.held.try_grow(total)? {
+                return Ok(false);
+            }
+        } else {
+            self.held.grow(total)?;
+        }
+        self.batch_bytes = self.batch_bytes.saturating_add(total);
+        Ok(true)
+    }
+
+    /// Appends one complete row after a successful [`Self::try_reserve`].
+    pub(crate) fn push_row(&mut self, row: &[Value]) -> Result<()> {
+        for (c, v) in self.cols.iter_mut().zip(row) {
+            c.try_push(v)
+                .map_err(|message| rizzdb_core::Error::InvalidQuery { message })?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Appends a base slice plus indexed expanded values (used by `ProjectSet`) after a
+    /// successful [`Self::try_reserve`].
+    pub(crate) fn push_base_and_expanded(
+        &mut self,
+        base: &[Value],
+        expanded: &[Vec<Value>],
+        k: usize,
+    ) -> Result<()> {
+        let base_len = base.len();
+        for (c, v) in self.cols[..base_len].iter_mut().zip(base) {
+            c.try_push(v)
+                .map_err(|message| rizzdb_core::Error::InvalidQuery { message })?;
+        }
+        for (idx, exp) in expanded.iter().enumerate() {
+            let v = exp.get(k).unwrap_or(&Value::Null);
+            self.cols[base_len + idx]
+                .try_push(v)
+                .map_err(|message| rizzdb_core::Error::InvalidQuery { message })?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Option<ResultBatch> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(ResultBatch::new(self.cols.into_vec()))
+        }
+    }
+}
+
 /// Canonical SQL hash of `vals` (using [`SqlSetKey`] so `-0.0 == 0.0`, `NaN == NaN`, and
 /// `Decimal` scale normalization agree with `HashSet<Vec<SqlSetKey>>`), mixed with `seed`.
 pub(crate) fn hash_key_values(vals: &[Value], seed: u64) -> u64 {
     let mut h = FxHasher::default();
     seed.hash(&mut h);
-    vals.len().hash(&mut h);
-    for v in vals {
-        SqlSetKeyRef(v).hash(&mut h);
-    }
+    SqlSetKey::hash_slice(vals, &mut h);
     splitmix64(h.finish() ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
@@ -167,15 +334,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
-}
-
-/// Borrowed wrapper hashing a [`Value`] identically to [`SqlSetKey`] without cloning.
-struct SqlSetKeyRef<'a>(&'a Value);
-
-impl Hash for SqlSetKeyRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        SqlSetKey(self.0.clone()).hash(state);
-    }
 }
 
 /// Compares two rows according to `sort`.

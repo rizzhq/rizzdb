@@ -114,10 +114,12 @@ impl Joined<'_> {
                     }
                     self.env.rc.check_cancel()?;
                     let Some(b) = unmatched_build_chunk(
+                        self.env.rc,
                         &self.hashed[j],
                         &self.probe_types[j],
                         &mut self.flush_cursor,
-                    ) else {
+                    )?
+                    else {
                         self.flush_step += 1;
                         self.flush_cursor = 0;
                         continue;
@@ -289,15 +291,35 @@ pub(super) fn null_probe_batch(probe_types: &[DataType], build: ResultBatch) -> 
     ResultBatch::new(cols)
 }
 
-/// Emits up to [`CHUNK_PAIRS`] unmatched build rows from `h` starting at `*cursor`, paired with
-/// NULL probe columns (`RIGHT` and `FULL` joins).
+pub(super) use crate::spill::has_probe_headroom;
+
+/// Emits up to [`CHUNK_PAIRS`] (and at most `OUT_BATCH_BYTES` estimated output) unmatched build
+/// rows from `h` starting at `*cursor`, paired with NULL probe columns (`RIGHT` and `FULL` joins).
 pub(super) fn unmatched_build_chunk(
+    rc: &dyn rizzdb_core::ctx::Resources,
     h: &Hashed,
     probe_types: &[DataType],
     cursor: &mut usize,
-) -> Option<ResultBatch> {
+) -> Result<Option<ResultBatch>> {
+    let est_build_row = columns_bytes(&h.build.cols, h.build.len)
+        .checked_div(h.build.len)
+        .unwrap_or(0);
+    let est_row_bytes = est_build_row
+        .saturating_add(probe_types.len().saturating_mul(16))
+        .max(16);
+    let max_bytes = rc
+        .remaining_bytes()
+        .map_or(crate::spill::OUT_BATCH_BYTES, |rem| {
+            crate::spill::OUT_BATCH_BYTES.min((rem / 2).max(est_row_bytes))
+        });
+    let row_cap = (max_bytes / est_row_bytes).clamp(1, CHUNK_PAIRS);
     let mut bi = Vec::new();
-    while *cursor < h.build.len && bi.len() < CHUNK_PAIRS {
+    let mut scanned = 0usize;
+    while *cursor < h.build.len && bi.len() < row_cap {
+        if (scanned & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        scanned += 1;
         let r = *cursor;
         *cursor += 1;
         if !bit_get(&h.matched, r) {
@@ -305,9 +327,18 @@ pub(super) fn unmatched_build_chunk(
         }
     }
     if bi.is_empty() {
-        return None;
+        return Ok(None);
     }
     let n = bi.len();
+    let mut held = Reservation::new(rc);
+    let spine_bytes = n.saturating_mul(
+        probe_types
+            .len()
+            .saturating_add(h.build.cols.len())
+            .saturating_mul(16)
+            .saturating_add(std::mem::size_of::<usize>()),
+    );
+    held.grow(spine_bytes)?;
     let mut cols = Vec::with_capacity(probe_types.len() + h.build.cols.len());
     for &dt in probe_types {
         let mut c = Column::with_capacity(dt, n);
@@ -319,7 +350,7 @@ pub(super) fn unmatched_build_chunk(
     for c in &h.build.cols {
         cols.push(c.gather(&bi));
     }
-    Some(ResultBatch::new(cols))
+    Ok(Some(ResultBatch::new(cols)))
 }
 
 pub(super) fn extract_batch_key_non_null(
@@ -526,14 +557,10 @@ impl<'a> GraceJoinStep<'a> {
                 let Some(hashed) = Hashed::try_new(build, false, step.kind, &mut held)? else {
                     return Ok(None);
                 };
-                let enough_headroom = !env.rc.remaining_bytes().is_some_and(|rem| {
-                    rem < env
-                        .rc
-                        .scan_batch_headroom()
-                        .max(crate::spill::OUT_BATCH_BYTES)
-                        .saturating_add(8192)
-                });
-                Ok(enough_headroom.then_some(hashed))
+                Ok(
+                    has_probe_headroom(env.rc, crate::spill::ProbeSource::UpstreamScan)
+                        .then_some(hashed),
+                )
             })()
         };
         match in_mem_build {
@@ -727,7 +754,16 @@ impl Iterator for GraceJoinStep<'_> {
                         if let Err(e) = env.rc.check_cancel() {
                             return Some(Err(e));
                         }
-                        let b = unmatched_build_chunk(hashed, probe_types, unmatched_cursor)?;
+                        let b = match unmatched_build_chunk(
+                            env.rc,
+                            hashed,
+                            probe_types,
+                            unmatched_cursor,
+                        ) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => return None,
+                            Err(e) => return Some(Err(e)),
+                        };
                         match apply_after(env, step, b) {
                             Ok(Some(kept)) => return Some(Ok(kept)),
                             Ok(None) => continue,
@@ -770,6 +806,7 @@ impl<'a> SpilledJoinState<'a> {
         &self,
         bsf: &rizzdb_txn::SpillFile,
     ) -> Result<Option<(Hashed, Reservation<'a>)>> {
+        let initial_rem = self.env.rc.remaining_bytes();
         let mut held = Reservation::new(self.env.rc);
         let mut batches = Vec::new();
         let mut reader = bsf.reader()?;
@@ -790,6 +827,12 @@ impl<'a> SpilledJoinState<'a> {
         let Some(hashed) = Hashed::try_new(build, false, self.step.kind, &mut held)? else {
             return Ok(None);
         };
+        if !has_probe_headroom(
+            self.env.rc,
+            crate::spill::ProbeSource::SpillPartition { initial_rem },
+        ) {
+            return Ok(None);
+        }
         Ok(Some((hashed, held)))
     }
 
@@ -993,9 +1036,12 @@ impl<'a> SpilledJoinState<'a> {
                     if *probe_done {
                         if !matches!(self.step.kind, JoinKind::Right | JoinKind::Full) {
                             true
-                        } else if let Some(out) =
-                            unmatched_build_chunk(hashed, &self.probe_types, unmatched_cursor)
-                        {
+                        } else if let Some(out) = unmatched_build_chunk(
+                            self.env.rc,
+                            hashed,
+                            &self.probe_types,
+                            unmatched_cursor,
+                        )? {
                             if let Some(kept) = apply_after(&self.env, &self.step, out)? {
                                 return Ok(Some(kept));
                             }
@@ -1132,7 +1178,7 @@ pub(super) fn next_bnl_batch<'a>(
         }
         if let Some(cursor) = &mut bnl.chunk_unmatched_cursor {
             let (hashed, _) = bnl.chunk.as_ref().expect("chunk live while flushing");
-            if let Some(out) = unmatched_build_chunk(hashed, probe_types, cursor) {
+            if let Some(out) = unmatched_build_chunk(env.rc, hashed, probe_types, cursor)? {
                 if let Some(kept) = apply_after(env, step, out)? {
                     return Ok(Some(kept));
                 }

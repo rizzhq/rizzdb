@@ -623,13 +623,7 @@ impl JoinPlan {
             && can_spill
             && !matches!(source, SourceRows::Empty)
             && held.bytes() > 0
-            && env.rc.remaining_bytes().is_some_and(|rem| {
-                rem < env
-                    .rc
-                    .scan_batch_headroom()
-                    .max(crate::spill::OUT_BATCH_BYTES)
-                    .saturating_add(8192)
-            })
+            && !crate::spill::has_probe_headroom(env.rc, crate::spill::ProbeSource::UpstreamScan)
         {
             spill_needed = true;
         }

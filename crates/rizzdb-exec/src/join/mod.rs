@@ -1165,7 +1165,7 @@ pub(super) fn collect_probe_pairs(
         }
         i += 1;
         off = 0;
-        if pi.len() >= pair_cap || i >= n {
+        if pi.len() >= pair_cap || (i - begin_row) >= pair_cap || i >= n {
             cursor.row = i;
             cursor.match_off = 0;
             return Ok(ProbeChunkSpan {

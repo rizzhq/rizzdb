@@ -614,6 +614,8 @@ pub(super) fn row_bytes(row: &[Value]) -> usize {
 pub(super) struct Sorted<'a> {
     pub(super) rows: crate::spill::SortedRowIter<'a>,
     pub(super) types: Vec<DataType>,
+    pub(super) rc: &'a dyn rizzdb_core::ctx::Resources,
+    pub(super) pending_row: Option<Vec<Value>>,
 }
 
 impl<'a> Sorted<'a> {
@@ -638,15 +640,15 @@ impl<'a> Sorted<'a> {
             }
             sorter.push_batch(&batch)?;
             drop(batch);
-            sorter.ensure_headroom(
-                max_batch_bytes
-                    .saturating_mul(3)
-                    .max(rc.scan_batch_headroom().saturating_mul(2))
-                    .saturating_add(64 * 1024),
-            )?;
+            sorter.ensure_headroom(crate::spill::sort_upstream_headroom(max_batch_bytes, rc))?;
         }
         let rows = sorter.finish()?;
-        Ok(Self { rows, types })
+        Ok(Self {
+            rows,
+            types,
+            rc,
+            pending_row: None,
+        })
     }
 }
 
@@ -654,31 +656,30 @@ impl Iterator for Sorted<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut cols: Vec<Column> = self
-            .types
-            .iter()
-            .map(|t| Column::with_capacity(*t, 16))
-            .collect();
-        let mut count = 0usize;
-        let mut batch_bytes = 0usize;
-        while count < OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
-            match self.rows.next() {
-                Some(Ok(r)) => {
-                    for (c, v) in cols.iter_mut().zip(&r) {
-                        batch_bytes =
-                            batch_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(v));
-                        c.push(v);
-                    }
-                    count += 1;
+        let mut out = crate::spill::MeteredBatchBuilder::new(&self.types, self.rc);
+        while !out.is_full() {
+            let row = match self.pending_row.take() {
+                Some(r) => r,
+                None => match self.rows.next() {
+                    Some(Ok(r)) => r,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => break,
+                },
+            };
+            let payload_bytes: usize = row.iter().map(rizzdb_core::query_memory::value_bytes).sum();
+            match out.try_reserve(payload_bytes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.pending_row = Some(row);
+                    break;
                 }
-                Some(Err(e)) => return Some(Err(e)),
-                None => break,
+                Err(e) => return Some(Err(e)),
+            }
+            if let Err(e) = out.push_row(&row) {
+                return Some(Err(e));
             }
         }
-        if count == 0 {
-            return None;
-        }
-        Some(Ok(ResultBatch::new(cols)))
+        out.finish().map(Ok)
     }
 }
 

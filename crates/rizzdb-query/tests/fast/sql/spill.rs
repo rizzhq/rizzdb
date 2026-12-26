@@ -2854,3 +2854,150 @@ fn subquery_and_window_r10_invariants_and_spill_parity() {
         assert_no_query_spill_files(&vfs, "subquery_and_window_r10_oracle");
     }
 }
+
+#[test]
+fn exec_core_r10_project_set_and_grace_headroom_oracle() {
+    for (label, suffix) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+        let vfs = Arc::new(SimVfs::new(9501 + u64::from(!suffix.is_empty())));
+        let cfg = EngineConfig {
+            stream_batch_rows: 32,
+            inline_value_threshold: 512,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs.clone(), cfg).unwrap();
+        let big_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+
+        // 1. Wide-row ProjectSet (`SELECT id, pad, generate_series(1, 1)` over 300 × 4 KiB rows =
+        //    ~1.2 MiB): must stay bounded by `OUT_BATCH_BYTES` and `QueryMemoryPool` instead of
+        //    accumulating 1,024 distinct wide rows in a single unmetered batch.
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE ps_wide (id INT PRIMARY KEY, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let wpad = "p".repeat(4096);
+        let ps_rows: Vec<String> = (1..=200_i64)
+            .map(|i| format!("({i}, '{wpad}-{i:03}')"))
+            .collect();
+        insert_chunked(&engine, "ps_wide", &ps_rows);
+
+        let ps_sql = "SELECT id, pad, generate_series(1, 1) AS gs FROM ps_wide";
+        let (mut want_ps, _, _) = stream_under_pool(&engine, &big_pool, ps_sql);
+        want_ps.sort_by(|a, b| a[0].cmp(&b[0]));
+
+        // Under a 256 KiB pool (much smaller than 800 KiB total), `ProjectSetIter::next` backed by
+        // `MeteredBatchBuilder` must emit multiple bounded batches with zero pool leak and exact
+        // row parity.
+        let tight_ps = Arc::new(QueryMemoryPool::new(256 * 1024));
+        let st_ps = Arc::new(Statement::new().metered(Some(&tight_ps)));
+        let prep_ps = prepare_sql(ps_sql).unwrap();
+        let ro = engine.begin_read_only();
+        let mut got_ps = Vec::new();
+        let mut batch_count = 0usize;
+        let mut max_batch_rows = 0usize;
+        st_ps
+            .run(&ro, || {
+                prep_ps.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(b) = item {
+                        batch_count += 1;
+                        max_batch_rows = max_batch_rows.max(b.len());
+                        got_ps.extend(b.rows().map(|r| r.to_vec()));
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+        drop(ro);
+        got_ps.sort_by(|a, b| a[0].cmp(&b[0]));
+        assert_eq!(got_ps, want_ps, "[{label}] wide ProjectSet parity mismatch");
+        assert!(
+            batch_count >= 4 && max_batch_rows <= 64,
+            "[{label}] ProjectSetIter must split wide rows into OUT_BATCH_BYTES-bounded batches \
+             (batches={batch_count}, max_batch_rows={max_batch_rows})"
+        );
+        assert_eq!(
+            tight_ps.used(),
+            0,
+            "[{label}] ProjectSetIter leaked pool bytes"
+        );
+
+        // Under an ultra-tight pool smaller than 1 batch of wide rows (24 KiB < 256 KiB
+        // OUT_BATCH_BYTES, > 4 KiB single row), ProjectSetIter must still reject with
+        // MemoryBudgetExceeded if a single wide batch would overflow rather than bypassing the
+        // pool, and release all reservations cleanly.
+        let micro_ps = Arc::new(QueryMemoryPool::new(24 * 1024));
+        let st_micro = Arc::new(Statement::new().metered(Some(&micro_ps)));
+        let ro = engine.begin_read_only();
+        let micro_res = st_micro.run(&ro, || prep_ps.stream_query(&ro, &[], |_item| Ok(())));
+        drop(ro);
+        assert!(
+            matches!(micro_res, Ok(_) | Err(Error::MemoryBudgetExceeded { .. })),
+            "[{label}] unexpected error under micro pool: {micro_res:?}"
+        );
+        assert_eq!(micro_ps.used(), 0, "[{label}] micro pool leaked bytes");
+
+        // 2. Spilled Grace hash-join build headroom + wide unmatched LEFT / RIGHT / FULL / ANTI
+        //    chunks under tight pools where a spilled partition's build side nears pool capacity.
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE j_left (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE j_right (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let jpad = "j".repeat(1536);
+        // 120 rows × 1.5 KiB = ~180 KiB per side; keys span both matching (`k = 1..=60`) and
+        // unmatched (`k = 1001..=1060` on left, `2001..=2060` on right) plus one skewed key (`k = 1`)
+        // concentrating 35 build rows (~56 KiB) in one spilled partition to pressure `try_load_build`
+        // probe headroom under a 96 KiB pool!
+        let left_rows: Vec<String> = (1..=120_i64)
+            .map(|i| {
+                let k = if i <= 35 {
+                    1
+                } else if i <= 60 {
+                    i
+                } else {
+                    1000 + i
+                };
+                format!("({i}, {k}, '{jpad}-l{i:03}')")
+            })
+            .collect();
+        let right_rows: Vec<String> = (1..=120_i64)
+            .map(|i| {
+                let k = if i <= 35 {
+                    1
+                } else if i <= 60 {
+                    i
+                } else {
+                    2000 + i
+                };
+                format!("({i}, {k}, '{jpad}-r{i:03}')")
+            })
+            .collect();
+        insert_chunked(&engine, "j_left", &left_rows);
+        insert_chunked(&engine, "j_right", &right_rows);
+
+        for join_sql in [
+            "SELECT l.id, r.id, LENGTH(l.pad), LENGTH(r.pad) FROM j_left l INNER JOIN j_right r ON l.k = r.k AND (l.id + r.id) % 7 = 0 ORDER BY l.id, r.id",
+            "SELECT l.id, r.id, LENGTH(l.pad), LENGTH(r.pad) FROM j_left l LEFT JOIN j_right r ON l.k = r.k AND (l.id + r.id) % 5 = 0 ORDER BY l.id, r.id NULLS LAST",
+            "SELECT l.id, r.id, LENGTH(l.pad), LENGTH(r.pad) FROM j_left l RIGHT JOIN j_right r ON l.k = r.k AND (l.id + r.id) % 5 = 0 ORDER BY l.id NULLS LAST, r.id",
+            "SELECT l.id, r.id, LENGTH(l.pad), LENGTH(r.pad) FROM j_left l FULL OUTER JOIN j_right r ON l.k = r.k AND (l.id + r.id) % 5 = 0 ORDER BY l.id NULLS LAST, r.id NULLS LAST",
+        ] {
+            let (want, _, _) = stream_under_pool(&engine, &big_pool, join_sql);
+            for pool_kib in [96_usize, 160] {
+                let tight_j = Arc::new(QueryMemoryPool::new(pool_kib * 1024));
+                let (got, _, _) = stream_under_pool(&engine, &tight_j, join_sql);
+                assert_eq!(
+                    got, want,
+                    "[{label}] Grace join headroom/unmatched mismatch at {pool_kib} KiB: {join_sql}"
+                );
+                assert_eq!(tight_j.used(), 0, "[{label}] leaked pool at {pool_kib} KiB");
+            }
+        }
+
+        assert_no_query_spill_files(&vfs, "exec_core_r10_oracle");
+    }
+}

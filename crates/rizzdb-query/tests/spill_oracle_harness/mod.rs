@@ -78,6 +78,7 @@ enum OpFamily {
     Correlated,
     StringAggDistinct,
     PreAggJoin,
+    ProjectSet,
     Combined,
 }
 
@@ -642,6 +643,13 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
             family: OpFamily::PreAggJoin,
             ordered: false,
             sql: "SELECT d.note, COUNT(*), SUM(f.amt), AVG(f.amt) FROM t_main f INNER JOIN t_third d ON d.id = f.grp GROUP BY d.note".to_owned(),
+        },
+        // Wide-row ProjectSet SRF expansion + sort: verifies `ProjectSetIter::next` stays bounded
+        // by `OUT_BATCH_BYTES` and `QueryMemoryPool` under tight memory.
+        GeneratedQuery {
+            family: OpFamily::ProjectSet,
+            ordered: true,
+            sql: "SELECT id, body, generate_series(1, 2) AS gs FROM t_main ORDER BY body DESC NULLS LAST, id ASC, gs ASC".to_owned(),
         },
     ];
     queries.extend(all_window_func_spill_queries());
