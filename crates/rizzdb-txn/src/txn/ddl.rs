@@ -361,6 +361,17 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.schemas.truncate(mark.schemas_len);
         s.overlay.catalog.sequences.truncate(mark.sequences_len);
         s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
+        if mark.ops_len < s.ops.len() {
+            let mut guard = s
+                .staged_seq_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for op in &s.ops[mark.ops_len..] {
+                if let CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d) = op {
+                    guard.remove(&d.name.to_ascii_lowercase());
+                }
+            }
+        }
         s.ops.truncate(mark.ops_len);
         s.version = mark.version;
         let prev_next_table = mark.next_table_id;

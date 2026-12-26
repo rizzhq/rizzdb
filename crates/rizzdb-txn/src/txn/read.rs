@@ -965,16 +965,28 @@ impl<'e> Txn<'e> {
             }
             let conform = Conformer::of(def);
             let has_own = self.state.overlay.has_table(t);
+            let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
             let mut own_puts: Vec<(Key, RowId, Row)> = Vec::new();
             if has_own {
                 let mut iter = self.state.overlay.table_iter(t)?;
+                let mut seen = 0usize;
                 while let Some((id, op)) = iter.next_entry()? {
+                    seen += 1;
+                    if seen & 255 == 0 {
+                        self.check_cancel()?;
+                    }
                     if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
                         op.into_owned()
                         && let Some(k) = def.key_of(&row)
                         && range.contains(&k)
                     {
-                        own_puts.push((k, id, self.resolve_row(row)?));
+                        let entry_bytes = k
+                            .as_bytes()
+                            .len()
+                            .saturating_add(rizzdb_core::query_memory::row_entry_bytes(&row))
+                            .saturating_add(24);
+                        own_budget.grow(entry_bytes)?;
+                        own_puts.push((k, id, row));
                     }
                 }
             }
@@ -1017,7 +1029,7 @@ impl<'e> Txn<'e> {
                         if let Some(ckey) = def.key_of(&row) {
                             while own_pos < own_puts.len() && own_puts[own_pos].0 <= ckey {
                                 let (_, oid, ref orow) = own_puts[own_pos];
-                                merged.push((oid, orow.clone()));
+                                merged.push((oid, self.resolve_row(orow.clone())?));
                                 own_pos += 1;
                             }
                         }
@@ -1035,12 +1047,13 @@ impl<'e> Txn<'e> {
             }
             drop(cursor);
             while own_pos < own_puts.len() {
+                self.check_cancel()?;
                 self.pin.check_live()?;
                 let end = (own_pos + max_chunk).min(own_puts.len());
-                let part: Vec<(RowId, Row)> = own_puts[own_pos..end]
-                    .iter()
-                    .map(|(_, oid, orow)| (*oid, orow.clone()))
-                    .collect();
+                let mut part: Vec<(RowId, Row)> = Vec::with_capacity((end - own_pos).min(256));
+                for (_, oid, orow) in &own_puts[own_pos..end] {
+                    part.push((*oid, self.resolve_row(orow.clone())?));
+                }
                 own_pos = end;
                 if !on_chunk(part)? {
                     return Ok(());
@@ -1269,6 +1282,7 @@ impl<'e> Txn<'e> {
         // The entries kept count against the query's memory pool while they are read.
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         loop {
+            self.check_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             let dir = if rev {
@@ -1306,13 +1320,20 @@ impl<'e> Txn<'e> {
         let before_own = committed.len();
         if self.state.overlay.has_table(t) {
             let mut iter = self.state.overlay.table_iter(t)?;
+            let mut seen = 0usize;
             while let Some((id, op)) = iter.next_entry()? {
+                seen += 1;
+                if seen & 255 == 0 {
+                    self.check_cancel()?;
+                }
                 if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) =
                     op.into_owned()
                     && let Some(key) = def.key_of(&row)
                     && range.contains(&key)
                 {
+                    let start = committed.len();
                     committed.push((key, id, Some(row)));
+                    budget.grow(crate::chunked::key_entries_bytes(&committed[start..]))?;
                 }
             }
         }

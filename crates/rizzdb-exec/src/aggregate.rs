@@ -801,8 +801,13 @@ impl Aggregate {
                 if self.types[self.groups + i].is_decimal()
                     && matches!(
                         a,
-                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Sum, Some(arg), _, _)
-                            if arg.data_type().is_some_and(DataType::is_integer)
+                        PlanAgg::Std(
+                            rizzdb_core::ast::AggFunc::Sum
+                                | rizzdb_core::ast::AggFunc::SumDistinct,
+                            Some(arg),
+                            _,
+                            _
+                        ) if arg.data_type().is_some_and(DataType::is_integer)
                     )
                 {
                     st.with_widened_int_sum(true)
@@ -823,8 +828,13 @@ impl Aggregate {
                 if self.types[self.groups + i].is_decimal()
                     && matches!(
                         a,
-                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Sum, Some(arg), _, _)
-                            if arg.data_type().is_some_and(DataType::is_integer)
+                        PlanAgg::Std(
+                            rizzdb_core::ast::AggFunc::Sum
+                                | rizzdb_core::ast::AggFunc::SumDistinct,
+                            Some(arg),
+                            _,
+                            _
+                        ) if arg.data_type().is_some_and(DataType::is_integer)
                     )
                 {
                     st.with_widened_int_sum(true)

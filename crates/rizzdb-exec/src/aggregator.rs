@@ -1059,6 +1059,7 @@ impl<'q> Aggregator<'q> {
                         key_bytes = key_bytes.saturating_add(v[gi].as_str().len());
                     }
                     ColumnVec::Bytes(v) => key_bytes = key_bytes.saturating_add(v[gi].len()),
+                    ColumnVec::Array(v) => key_bytes = key_bytes.saturating_add(v[gi].byte_len()),
                     _ => {}
                 }
             }
@@ -1218,7 +1219,7 @@ impl<'q> Aggregator<'q> {
                     let is_min = agg.func == AggFunc::Min;
                     if !self.extremes[a].accumulate_all(src, is_min) {
                         let zeros = vec![0; n];
-                        self.extremes[a].accumulate_whole(src, &zeros, is_min);
+                        self.extremes[a].accumulate_whole(src, &zeros, is_min, self.mem);
                     }
                 }
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
@@ -1270,7 +1271,7 @@ impl<'q> Aggregator<'q> {
             match agg.func {
                 AggFunc::Min | AggFunc::Max => {
                     let is_min = agg.func == AggFunc::Min;
-                    self.extremes[a].accumulate_whole(src, &group_of, is_min);
+                    self.extremes[a].accumulate_whole(src, &group_of, is_min, self.mem);
                 }
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
                     crate::kernels::accumulate_whole(src, &group_of, &mut self.sums[a]);
@@ -2065,7 +2066,7 @@ impl<'q> Aggregator<'q> {
                             zeros = vec![0; rows.len()];
                             &zeros
                         };
-                        self.extremes[a].accumulate(src, rows, groups, is_min);
+                        self.extremes[a].accumulate(src, rows, groups, is_min, self.mem);
                     }
                 }
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg if whole => {

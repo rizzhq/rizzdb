@@ -1037,7 +1037,13 @@ impl Extremes {
     }
 
     /// Accumulates every row of `col` into `self` for each group `group[i]` without a row list.
-    pub fn accumulate_whole(&mut self, col: &Column, group: &[u32], is_min: bool) {
+    pub fn accumulate_whole(
+        &mut self,
+        col: &Column,
+        group: &[u32],
+        is_min: bool,
+        mem: &crate::meter::Meter<'_>,
+    ) {
         let src_valid = col.validity();
         let whole_valid = all_valid(src_valid);
         match (self, col.data()) {
@@ -1207,6 +1213,13 @@ impl Extremes {
                         _ => true,
                     };
                     if take {
+                        let delta = s.len().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = Value::Text(Arc::clone(s));
                     }
                 }
@@ -1229,6 +1242,13 @@ impl Extremes {
                         _ => true,
                     };
                     if take {
+                        let delta = s.len().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = Value::Text(Arc::clone(s));
                     }
                 }
@@ -1242,6 +1262,13 @@ impl Extremes {
                     let cur = &mut out[g as usize];
                     let take = *cur == Value::Null || if is_min { v < *cur } else { v > *cur };
                     if take {
+                        let delta = v.heap_bytes().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = v;
                     }
                 }
@@ -1251,13 +1278,20 @@ impl Extremes {
     }
 
     /// Accumulates `col` into `self` for each selected row `rows[k]` and group `group[k]`.
-    pub fn accumulate(&mut self, col: &Column, rows: &[usize], group: &[u32], is_min: bool) {
+    pub fn accumulate(
+        &mut self,
+        col: &Column,
+        rows: &[usize],
+        group: &[u32],
+        is_min: bool,
+        mem: &crate::meter::Meter<'_>,
+    ) {
         if rows.len() == col.len() {
             debug_assert!(
                 rows.iter().enumerate().all(|(i, r)| i == *r),
                 "ascending rows"
             );
-            self.accumulate_whole(col, group, is_min);
+            self.accumulate_whole(col, group, is_min, mem);
             return;
         }
         let src_valid = col.validity();
@@ -1369,6 +1403,13 @@ impl Extremes {
                         _ => true,
                     };
                     if take {
+                        let delta = s.len().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = Value::Text(Arc::clone(s));
                     }
                 }
@@ -1392,6 +1433,13 @@ impl Extremes {
                         _ => true,
                     };
                     if take {
+                        let delta = s.len().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = Value::Text(Arc::clone(s));
                     }
                 }
@@ -1405,6 +1453,13 @@ impl Extremes {
                     let cur = &mut out[g as usize];
                     let take = *cur == Value::Null || if is_min { v < *cur } else { v > *cur };
                     if take {
+                        let delta = v.heap_bytes().saturating_sub(cur.heap_bytes());
+                        if delta > 0 {
+                            mem.charge(delta);
+                            if mem.is_refused() {
+                                return;
+                            }
+                        }
                         *cur = v;
                     }
                 }

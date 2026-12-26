@@ -1968,6 +1968,11 @@ impl<'e> Txn<'e> {
     /// Resolves a live persisted SQL sequence by canonical key (ASCII case-insensitive) in the
     /// transaction's effective catalog, reflecting any uncommitted advances in this transaction.
     pub fn sequence_def(&self, name: &str) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        let base = self
+            .catalog_view()
+            .catalog
+            .sequence_by_name(self.effective_catalog_version(), name)
+            .cloned()?;
         let key = name.to_ascii_lowercase();
         if let Some(s) = self.state.staged_ddl.as_deref()
             && let Ok(guard) = s.staged_seq_overrides.lock()
@@ -1975,10 +1980,7 @@ impl<'e> Txn<'e> {
         {
             return Some(Arc::new(def.clone()));
         }
-        self.catalog_view()
-            .catalog
-            .sequence_by_name(self.effective_catalog_version(), name)
-            .cloned()
+        Some(base)
     }
 
     /// Resolves `bare` within a single `schema` across tables, views, and sequences (shared

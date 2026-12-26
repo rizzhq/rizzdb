@@ -1385,13 +1385,26 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let plan = self.prepare_batch_update(t, changed, "update_rows_where")?;
         let conform = Conformer::of(&plan.def);
-        let had_own: BTreeSet<RowId> = {
-            let mut set: BTreeSet<RowId> = BTreeSet::new();
+        let has_prior_own = self.state.overlay.has_table(t);
+        let own_ids = if has_prior_own {
+            let mut buf = self.id_spill_buffer();
+            let mut batch_ids: Vec<RowId> = Vec::with_capacity(256);
             let mut iter = self.state.overlay.table_iter(t)?;
             while let Some((id, _)) = iter.next_entry()? {
-                set.insert(id);
+                batch_ids.push(id);
+                if batch_ids.len() >= 256 {
+                    self.check_cancel()?;
+                    buf.push_slice(&batch_ids)?;
+                    batch_ids.clear();
+                }
             }
-            set
+            if !batch_ids.is_empty() {
+                self.check_cancel()?;
+                buf.push_slice(&batch_ids)?;
+            }
+            Some(buf)
+        } else {
+            None
         };
         let mut new_vals = vec![Value::Null; changed.len()];
         let mut write_checked = false;
@@ -1403,10 +1416,11 @@ impl<'e> Txn<'e> {
             crate::table::ScanRequest::filtered_rows(&plan.def, pushdown),
         )?;
         loop {
+            self.check_cancel()?;
             let chunk = scan.next_chunk(work_batch)?;
             self.pin.check_live()?;
             for (id, ts, raw) in chunk.fetched.into_rows() {
-                if had_own.contains(&id) {
+                if has_prior_own && self.has_write(t, id)? {
                     continue;
                 }
                 let raw_len = encoded_len(&raw);
@@ -1442,37 +1456,43 @@ impl<'e> Txn<'e> {
         }
         drop(scan);
 
-        for id in had_own {
-            let (current, prev_len, base_ts) = match self.get_write(t, id)? {
-                Some(WriteOp::Insert(row)) => (row, None, None),
-                Some(WriteOp::Update(row, len)) => (row, Some(len), None),
-                Some(WriteOp::Patch(row, _, len, base)) => (row, Some(len), Some(base)),
-                Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
-            };
-            let pred_row = if current.has_blobs() {
-                Some(self.resolve_row(current.clone())?)
-            } else {
-                None
-            };
-            if !predicate(pred_row.as_ref().unwrap_or(&current))? {
-                continue;
-            }
-            if !write_checked {
-                self.writable()?;
-                unsupported(&*plan.authority.sink, t, "update")?;
-                write_checked = true;
-            }
-            self.apply_row_column_update(
-                &plan,
-                id,
-                &current,
-                prev_len,
-                base_ts,
-                true,
-                &mut new_vals,
-                &mut compute,
-            )?;
-            affected += 1;
+        if let Some(own_ids) = own_ids {
+            own_ids.for_each_chunk(work_batch, |chunk| {
+                self.check_cancel()?;
+                for &id in chunk {
+                    let (current, prev_len, base_ts) = match self.get_write(t, id)? {
+                        Some(WriteOp::Insert(row)) => (row, None, None),
+                        Some(WriteOp::Update(row, len)) => (row, Some(len), None),
+                        Some(WriteOp::Patch(row, _, len, base)) => (row, Some(len), Some(base)),
+                        Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
+                    };
+                    let pred_row = if current.has_blobs() {
+                        Some(self.resolve_row(current.clone())?)
+                    } else {
+                        None
+                    };
+                    if !predicate(pred_row.as_ref().unwrap_or(&current))? {
+                        continue;
+                    }
+                    if !write_checked {
+                        self.writable()?;
+                        unsupported(&*plan.authority.sink, t, "update")?;
+                        write_checked = true;
+                    }
+                    self.apply_row_column_update(
+                        &plan,
+                        id,
+                        &current,
+                        prev_len,
+                        base_ts,
+                        true,
+                        &mut new_vals,
+                        &mut compute,
+                    )?;
+                    affected += 1;
+                }
+                Ok(())
+            })?;
         }
         Ok(affected)
     }
@@ -1497,13 +1517,26 @@ impl<'e> Txn<'e> {
         let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
         let ixs = self.ordered_of(t)?;
         let conform = Conformer::of(&def);
-        let had_own: BTreeSet<RowId> = {
-            let mut set: BTreeSet<RowId> = BTreeSet::new();
+        let has_prior_own = self.state.overlay.has_table(t);
+        let own_ids = if has_prior_own {
+            let mut buf = self.id_spill_buffer();
+            let mut batch_ids: Vec<RowId> = Vec::with_capacity(256);
             let mut iter = self.state.overlay.table_iter(t)?;
             while let Some((id, _)) = iter.next_entry()? {
-                set.insert(id);
+                batch_ids.push(id);
+                if batch_ids.len() >= 256 {
+                    self.check_cancel()?;
+                    buf.push_slice(&batch_ids)?;
+                    batch_ids.clear();
+                }
             }
-            set
+            if !batch_ids.is_empty() {
+                self.check_cancel()?;
+                buf.push_slice(&batch_ids)?;
+            }
+            Some(buf)
+        } else {
+            None
         };
         let mut write_checked = false;
         let mut affected = 0usize;
@@ -1514,10 +1547,11 @@ impl<'e> Txn<'e> {
             crate::table::ScanRequest::filtered_rows(&def, pushdown),
         )?;
         loop {
+            self.check_cancel()?;
             let chunk = scan.next_chunk(work_batch)?;
             self.pin.check_live()?;
             for (id, _, raw) in chunk.fetched.into_rows() {
-                if had_own.contains(&id) {
+                if has_prior_own && self.has_write(t, id)? {
                     continue;
                 }
                 let raw_len = encoded_len(&raw);
@@ -1549,29 +1583,35 @@ impl<'e> Txn<'e> {
         }
         drop(scan);
 
-        for id in had_own {
-            let (current, prev_len) = match self.get_write(t, id)? {
-                Some(WriteOp::Insert(row)) => (row, None),
-                Some(WriteOp::Update(row, len)) | Some(WriteOp::Patch(row, _, len, _)) => {
-                    (row, Some(len))
+        if let Some(own_ids) = own_ids {
+            own_ids.for_each_chunk(work_batch, |chunk| {
+                self.check_cancel()?;
+                for &id in chunk {
+                    let (current, prev_len) = match self.get_write(t, id)? {
+                        Some(WriteOp::Insert(row)) => (row, None),
+                        Some(WriteOp::Update(row, len)) | Some(WriteOp::Patch(row, _, len, _)) => {
+                            (row, Some(len))
+                        }
+                        Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
+                    };
+                    let pred_row = if current.has_blobs() {
+                        Some(self.resolve_row(current.clone())?)
+                    } else {
+                        None
+                    };
+                    if !predicate(pred_row.as_ref().unwrap_or(&current))? {
+                        continue;
+                    }
+                    if !write_checked {
+                        self.writable()?;
+                        unsupported(&*authority.sink, t, "delete")?;
+                        write_checked = true;
+                    }
+                    self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
+                    affected += 1;
                 }
-                Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
-            };
-            let pred_row = if current.has_blobs() {
-                Some(self.resolve_row(current.clone())?)
-            } else {
-                None
-            };
-            if !predicate(pred_row.as_ref().unwrap_or(&current))? {
-                continue;
-            }
-            if !write_checked {
-                self.writable()?;
-                unsupported(&*authority.sink, t, "delete")?;
-                write_checked = true;
-            }
-            self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
-            affected += 1;
+                Ok(())
+            })?;
         }
         Ok(affected)
     }

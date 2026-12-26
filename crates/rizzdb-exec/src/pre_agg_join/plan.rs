@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, CmpOp};
-use rizzdb_core::{ColumnId, DataType, TableDef, TableId};
+use rizzdb_core::{CastTarget, ColumnId, DataType, TableDef, TableId};
 use rizzdb_sql::{
     AggregatePlan, BindScope, BoundFrom, BoundOrderTarget, BoundSelect, ColumnBinding, PlanAgg,
-    ScopeId, SlotId, TypedExpr,
+    ScopeId, SlotId, SqlArithOp, TypedExpr,
 };
 
 use crate::aggregate;
@@ -179,7 +179,18 @@ pub(super) fn try_plan_star(
     // Build Stage-1 aggregates and optional Stage-2 algebraic combiners (including AVG -> (SUM, COUNT)).
     let (stage1_aggs, stage1_widen, reagg) = if all_pks_covered {
         let remapped: Vec<PlanAgg> = ap.aggs.iter().map(|a| remap_agg(a, fact_base)).collect();
-        (remapped, Vec::new(), None)
+        let s1_widen: Vec<bool> = ap
+            .aggs
+            .iter()
+            .map(|a| {
+                matches!(
+                    a,
+                    PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _)
+                        if arg.data_type().is_some_and(DataType::is_integer)
+                )
+            })
+            .collect();
+        (remapped, s1_widen, None)
     } else {
         let mut s1: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
         let mut s1_widen: Vec<bool> = Vec::with_capacity(ap.aggs.len());
@@ -215,6 +226,14 @@ pub(super) fn try_plan_star(
                         count_col,
                         input_type,
                     });
+                }
+                PlanAgg::Std(AggFunc::Sum, Some(arg), _, obs)
+                    if obs.is_empty() && arg.data_type().is_some_and(DataType::is_integer) =>
+                {
+                    let stage1_col = s1.len();
+                    s1.push(remap_agg(agg, fact_base));
+                    s1_widen.push(true);
+                    s2.push(Stage2Agg::SumWidenedInt { stage1_col });
                 }
                 other => {
                     let combiner = stage2_combiner(other)?;
@@ -388,9 +407,14 @@ pub(super) fn try_plan_star(
 
     // Check optional Top-N early stop (single-dimension, PK-preserving, constant LIMIT).
     let top_n = if dims.len() == 1 && reagg.is_none() {
-        plan_top_n(s, ap, &pk_group_positions[0])
+        plan_top_n(s, ap, &pk_group_positions[0], &stage1_widen)
     } else {
         None
+    };
+    let narrow_int_sums = if reagg.is_none() {
+        stage1_widen
+    } else {
+        Vec::new()
     };
 
     Some(PreAggJoin {
@@ -401,6 +425,7 @@ pub(super) fn try_plan_star(
         out_types: out_types.to_vec(),
         top_n,
         reagg,
+        narrow_int_sums,
     })
 }
 
@@ -422,6 +447,7 @@ fn plan_top_n(
     s: &BoundSelect,
     ap: &AggregatePlan,
     pk_group_positions: &[usize],
+    stage1_widen: &[bool],
 ) -> Option<TopNPlan> {
     let limit = s.limit?;
     if s.distinct || s.limit_expr.is_some() || s.offset_expr.is_some() || ap.order_by.is_empty() {
@@ -445,7 +471,10 @@ fn plan_top_n(
         let mut out = e.clone();
         let mut ok = true;
         remap_slots_checked(&mut out, &map_stage1_slot, &mut ok);
-        ok.then_some(out)
+        if !ok || !expr_safe_on_widened_sum(&out, stage1_widen) {
+            return None;
+        }
+        Some(out)
     };
     let pre_having = match &ap.having {
         Some(h) => Some(remap_stage1(h)?),
@@ -464,6 +493,33 @@ fn plan_top_n(
         pre_having,
         order_exprs,
     })
+}
+
+/// Whether `e` (in Stage-1 slot space `[0 = fk, 1.. = aggs]`) produces identical results when
+/// widened integer `SUM` columns carry `Decimal(38, 0)` instead of `Int64`.
+fn expr_safe_on_widened_sum(e: &TypedExpr, stage1_widen: &[bool]) -> bool {
+    let is_widened =
+        |slot: usize| -> bool { slot > 0 && stage1_widen.get(slot - 1).copied().unwrap_or(false) };
+    let mut refs_widened = false;
+    walk(e, |n| {
+        if let TypedExpr::Column(b) = n
+            && b.depth == 0
+            && is_widened(b.slot.0)
+        {
+            refs_widened = true;
+        }
+    });
+    if !refs_widened {
+        return true;
+    }
+    match e {
+        TypedExpr::Column(_) | TypedExpr::Literal(_, _) | TypedExpr::Param { .. } => true,
+        TypedExpr::IsNull(x) | TypedExpr::Not(x) => expr_safe_on_widened_sum(x, stage1_widen),
+        TypedExpr::And(a, b) | TypedExpr::Or(a, b) | TypedExpr::Cmp { lhs: a, rhs: b, .. } => {
+            expr_safe_on_widened_sum(a, stage1_widen) && expr_safe_on_widened_sum(b, stage1_widen)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn from_width(from: &BoundFrom) -> Option<usize> {
@@ -528,9 +584,76 @@ fn has_subquery_or_volatile_or_fts(e: &TypedExpr) -> bool {
     bad
 }
 
+/// Whether `e` cannot fail at runtime on unmatched `fact` rows when evaluated in Stage 1 before
+/// joining dimensions.
+fn expr_is_stage1_infallible(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Column(_) | TypedExpr::Literal(_, _) | TypedExpr::Param { .. } => true,
+        TypedExpr::IsNull(x) | TypedExpr::Not(x) | TypedExpr::InSet { expr: x, .. } => {
+            expr_is_stage1_infallible(x)
+        }
+        TypedExpr::And(a, b)
+        | TypedExpr::Or(a, b)
+        | TypedExpr::Cmp { lhs: a, rhs: b, .. }
+        | TypedExpr::Like {
+            expr: a,
+            pattern: b,
+            ..
+        } => expr_is_stage1_infallible(a) && expr_is_stage1_infallible(b),
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(expr_is_stage1_infallible)
+                && branches
+                    .iter()
+                    .all(|(w, t)| expr_is_stage1_infallible(w) && expr_is_stage1_infallible(t))
+                && else_expr.as_deref().is_none_or(expr_is_stage1_infallible)
+        }
+        TypedExpr::Cast { expr, target } => {
+            expr_is_stage1_infallible(expr) && is_infallible_cast(expr.data_type(), target)
+        }
+        TypedExpr::Neg { expr, ty } => {
+            expr_is_stage1_infallible(expr)
+                && matches!(
+                    ty.as_data_type(),
+                    Some(DataType::Float32 | DataType::Float64)
+                )
+        }
+        TypedExpr::BinOp { op, lhs, rhs, ty } => {
+            matches!(op, SqlArithOp::Add | SqlArithOp::Sub | SqlArithOp::Mul)
+                && matches!(
+                    ty.as_data_type(),
+                    Some(DataType::Float32 | DataType::Float64)
+                )
+                && expr_is_stage1_infallible(lhs)
+                && expr_is_stage1_infallible(rhs)
+        }
+        TypedExpr::Func { name, args, .. }
+            if name.eq_ignore_ascii_case("COALESCE") || name.eq_ignore_ascii_case("NULLIF") =>
+        {
+            args.iter().all(expr_is_stage1_infallible)
+        }
+        _ => false,
+    }
+}
+
+fn is_infallible_cast(src: Option<DataType>, target: &CastTarget) -> bool {
+    let CastTarget::Scalar {
+        data_type: dst,
+        bound: None,
+    } = target
+    else {
+        return false;
+    };
+    src.is_some_and(|s| s == *dst || s.is_lossless_cast_to(*dst))
+}
+
 fn agg_refs_only_fact(agg: &PlanAgg, in_fact: &dyn Fn(usize) -> bool) -> bool {
     let check = |e: &TypedExpr| -> bool {
-        if has_subquery_or_volatile_or_fts(e) {
+        if has_subquery_or_volatile_or_fts(e) || !expr_is_stage1_infallible(e) {
             return false;
         }
         let mut refs = Vec::new();
