@@ -951,6 +951,7 @@ fn bind_insert(
                         ),
                     });
                 }
+                hint_select_insert_params(&mut bound, &slots, &def, params);
                 finalize_select(&mut bound);
                 BoundInsertSource::Select(Box::new(bound))
             }
@@ -984,24 +985,9 @@ fn bind_insert(
         if sel.output_schema.len() <= slots.len() {
             for (i, &col_id) in slots.iter().take(sel.output_schema.len()).enumerate() {
                 let target_ty = def.columns[col_id.index()].data_type;
-                if sel.unions.is_empty()
-                    && let Some(proj) = sel.projections.get_mut(i)
-                {
-                    if matches!(proj.expr, TypedExpr::Literal(Value::Null, _)) {
-                        proj.expr = TypedExpr::Literal(Value::Null, ExprType::Known(target_ty));
-                        proj.data_type = target_ty;
-                        sel.output_schema[i].1 = target_ty;
-                        continue;
-                    }
-                    if let TypedExpr::Literal(Value::Text(s), _) = &proj.expr
-                        && target_ty != DataType::Text
-                    {
-                        let parsed = target_ty.parse_assignment_value(s)?;
-                        proj.expr = TypedExpr::Literal(parsed, ExprType::Known(target_ty));
-                        proj.data_type = target_ty;
-                        sel.output_schema[i].1 = target_ty;
-                        continue;
-                    }
+                if all_branches_untyped_insert_literal(sel, i) {
+                    coerce_insert_select_col(sel, i, target_ty)?;
+                    continue;
                 }
                 let src_ty = sel.output_schema[i].1;
                 if !DataType::can_coerce(
@@ -1138,6 +1124,7 @@ fn bind_on_conflict(
     let filter = filter
         .as_ref()
         .map(|f| {
+            hint_param(f, DataType::Bool, params);
             let mut bound = binder.bind_inferring_with_catalog(
                 catalog,
                 f,
@@ -1148,6 +1135,16 @@ fn bind_on_conflict(
                 },
                 params,
             )?;
+            if let ExprType::Known(dt) = bound.expr.expr_type()
+                && dt != DataType::Bool
+            {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "ON CONFLICT WHERE condition must be boolean, found {:?}",
+                        Some(dt)
+                    ),
+                });
+            }
             finalize_expr(&mut bound.expr, Some(DataType::Bool));
             Ok::<_, Error>(bound)
         })
@@ -1156,6 +1153,72 @@ fn bind_on_conflict(
         target,
         update: Some((out, filter)),
     })
+}
+
+fn hint_select_insert_params(
+    bs: &mut BoundSelect,
+    slots: &[rizzdb_core::ColumnId],
+    def: &rizzdb_core::TableDef,
+    params: &mut [Option<DataType>],
+) {
+    for (i, &col_id) in slots.iter().take(bs.projections.len()).enumerate() {
+        let target_ty = def.columns[col_id.index()].data_type;
+        if let TypedExpr::Param { index, ty } = &mut bs.projections[i].expr {
+            if *index > 0
+                && let Some(slot) = params.get_mut(*index - 1)
+                && slot.is_none()
+            {
+                *slot = Some(target_ty);
+            }
+            if *ty == ExprType::Unknown {
+                *ty = ExprType::Known(target_ty);
+                bs.projections[i].data_type = target_ty;
+                if let Some((_, dt)) = bs.output_schema.get_mut(i) {
+                    *dt = target_ty;
+                }
+            }
+        }
+    }
+    for ub in &mut bs.unions {
+        hint_select_insert_params(&mut ub.select, slots, def, params);
+    }
+}
+
+fn all_branches_untyped_insert_literal(bs: &BoundSelect, col_idx: usize) -> bool {
+    let here = bs
+        .projections
+        .get(col_idx)
+        .is_some_and(|p| matches!(p.expr, TypedExpr::Literal(Value::Null | Value::Text(_), _)));
+    here && bs
+        .unions
+        .iter()
+        .all(|ub| all_branches_untyped_insert_literal(&ub.select, col_idx))
+}
+
+fn coerce_insert_select_col(
+    bs: &mut BoundSelect,
+    col_idx: usize,
+    target_ty: DataType,
+) -> Result<()> {
+    if let Some(proj) = bs.projections.get_mut(col_idx) {
+        if matches!(proj.expr, TypedExpr::Literal(Value::Null, _)) {
+            proj.expr = TypedExpr::Literal(Value::Null, ExprType::Known(target_ty));
+            proj.data_type = target_ty;
+        } else if let TypedExpr::Literal(Value::Text(s), _) = &proj.expr
+            && target_ty != DataType::Text
+        {
+            let parsed = target_ty.parse_assignment_value(s)?;
+            proj.expr = TypedExpr::Literal(parsed, ExprType::Known(target_ty));
+            proj.data_type = target_ty;
+        }
+    }
+    if let Some((_, dt)) = bs.output_schema.get_mut(col_idx) {
+        *dt = target_ty;
+    }
+    for ub in &mut bs.unions {
+        coerce_insert_select_col(&mut ub.select, col_idx, target_ty)?;
+    }
+    Ok(())
 }
 
 /// The float of the decimal literal `text`, which must be finite.

@@ -215,6 +215,28 @@ fn describe_typed(
                     }
                 }
                 InsertSource::Select(sel) => {
+                    fn hint_select_ast_params(
+                        sel: &SelectStmt,
+                        col_types: &[DataType],
+                        param_types: &mut [Option<DataType>],
+                    ) {
+                        for (item, &target_ty) in sel.items.iter().zip(col_types.iter()) {
+                            if let SelectItem::Expr {
+                                expr: SqlExpr::Param(idx),
+                                ..
+                            } = item
+                                && *idx > 0
+                                && let Some(slot) = param_types.get_mut(*idx - 1)
+                                && slot.is_none()
+                            {
+                                *slot = Some(target_ty);
+                            }
+                        }
+                        for (_, _, arm) in &sel.unions {
+                            hint_select_ast_params(arm, col_types, param_types);
+                        }
+                    }
+                    hint_select_ast_params(sel, &target_types, &mut param_types);
                     let _ = describe_select(reader, sel, &mut param_types)?;
                 }
             }
@@ -228,7 +250,7 @@ fn describe_typed(
             }) = on_conflict
             {
                 let mut scope = table_scope(reader, table, table.clone())?;
-                scope.push_item(Some("excluded".to_owned()), table_cols(&def))?;
+                scope.push_join(Some("excluded".to_owned()), table_cols(&def), true)?;
                 for (col_name, expr) in assignments {
                     let cid =
                         live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
@@ -238,6 +260,13 @@ fn describe_typed(
                     infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
                 }
                 if let Some(f) = filter {
+                    if let SqlExpr::Param(idx) = f
+                        && *idx > 0
+                        && let Some(slot) = param_types.get_mut(*idx - 1)
+                        && slot.is_none()
+                    {
+                        *slot = Some(DataType::Bool);
+                    }
                     bind_expr_type(Some(reader), f, &scope, &mut param_types);
                 }
             }

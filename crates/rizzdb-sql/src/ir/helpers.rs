@@ -309,11 +309,15 @@ pub(super) fn coerce_untyped_literal_to(lit: &mut TypedExpr, target: DataType) -
     Ok(())
 }
 
-/// Checks that two non-NULL typed operands are comparable under [`BinaryTypeCoercer::comparison_type`].
+/// Checks that two typed operands are comparable under [`BinaryTypeCoercer::comparison_type`].
 pub(super) fn check_comparable_pair(lhs: &TypedExpr, rhs: &TypedExpr, op: &str) -> Result<()> {
-    if matches!(lhs, TypedExpr::Literal(Value::Null, _))
-        || matches!(rhs, TypedExpr::Literal(Value::Null, _))
-    {
+    if matches!(
+        lhs,
+        TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
+    ) || matches!(
+        rhs,
+        TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
+    ) {
         return Ok(());
     }
     if let (Some(ldt), Some(rdt)) = (lhs.data_type(), rhs.data_type())
@@ -326,6 +330,55 @@ pub(super) fn check_comparable_pair(lhs: &TypedExpr, rhs: &TypedExpr, op: &str) 
         )));
     }
     Ok(())
+}
+
+#[inline(never)]
+pub(super) fn finish_bool_binop(
+    mode: BindMode,
+    is_and: bool,
+    mut lhs: TypedExpr,
+    mut rhs: TypedExpr,
+    params: &mut [Option<DataType>],
+) -> Result<TypedExpr> {
+    let op = if is_and { "AND" } else { "OR" };
+    param_as(&mut lhs, DataType::Bool, params);
+    param_as(&mut rhs, DataType::Bool, params);
+    if mode == BindMode::Strict {
+        for operand in [&lhs, &rhs] {
+            if let ExprType::Known(dt) = operand.expr_type()
+                && dt != DataType::Bool
+            {
+                return Err(invalid(format!(
+                    "argument of {op} must be type boolean, not type {}",
+                    dt.pg_type_name()
+                )));
+            }
+        }
+    }
+    Ok(if is_and {
+        TypedExpr::And(Box::new(lhs), Box::new(rhs))
+    } else {
+        TypedExpr::Or(Box::new(lhs), Box::new(rhs))
+    })
+}
+
+#[inline(never)]
+pub(super) fn finish_not(
+    mode: BindMode,
+    mut inner: TypedExpr,
+    params: &mut [Option<DataType>],
+) -> Result<TypedExpr> {
+    param_as(&mut inner, DataType::Bool, params);
+    if mode == BindMode::Strict
+        && let ExprType::Known(dt) = inner.expr_type()
+        && dt != DataType::Bool
+    {
+        return Err(invalid(format!(
+            "argument of NOT must be type boolean, not type {}",
+            dt.pg_type_name()
+        )));
+    }
+    Ok(TypedExpr::Not(Box::new(inner)))
 }
 
 /// Checks that a pattern-matching (`LIKE` / `ILIKE` / regex) operand is `Text` (or `NULL`/unknown).
@@ -497,7 +550,7 @@ pub(super) fn propagate_binary_param_types(
 /// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
 /// nested `UNION`/`VALUES` branches, ignoring untyped string literals so they can adopt a sibling
 /// branch's type.
-pub(super) fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
+pub(crate) fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
     let first = bs
         .projections
         .get(col_idx)

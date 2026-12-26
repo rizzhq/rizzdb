@@ -154,12 +154,16 @@ impl ScopeEntry {
         }
         let mut args = Vec::with_capacity(1 + self.coalesce_with.len());
         args.push(TypedExpr::Column(first));
+        let mut merged_ty = self.binding.data_type;
         for &b in &self.coalesce_with {
             let mut b = b;
             b.depth = depth;
+            if let Some(common) = merged_ty.common_type(b.data_type) {
+                merged_ty = common;
+            }
             args.push(TypedExpr::Column(b));
         }
-        let ty = ExprType::Known(self.binding.data_type);
+        let ty = ExprType::Known(merged_ty);
         TypedExpr::Func {
             name: "COALESCE".to_owned(),
             args,

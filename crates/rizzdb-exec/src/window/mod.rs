@@ -11,6 +11,7 @@ mod eval;
 mod frame;
 mod sliding;
 mod spilled;
+mod spilled_frames;
 mod spool;
 
 use rizzdb_core::{DataType, Result, ResultBatch, TableId};

@@ -1167,3 +1167,162 @@ fn native_array_ordered_index_asc_desc_mixed_scale_and_timestamptz() {
         );
     }
 }
+
+#[test]
+fn sql_binder_r6_bool_case_insert_select_natural_full_join_cte_and_describe_oracle() {
+    use rizzdb_core::DataType;
+    use rizzdb_query::prepare_sql;
+
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5016)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_bind (id INT PRIMARY KEY, v INT, d DATE, flag BOOL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t_bind VALUES (1, 10, DATE '2026-01-01', true)",
+    )
+    .unwrap();
+
+    // 1. Bare `$1` in WHERE / HAVING / JOIN ON / ON CONFLICT WHERE infers Bool.
+    let ro = engine.begin_read_only();
+    let d_where = prepare_sql("SELECT id FROM t_bind WHERE $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_where.param_types, vec![Some(DataType::Bool)]);
+    let d_having = prepare_sql("SELECT id FROM t_bind GROUP BY id HAVING $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_having.param_types, vec![Some(DataType::Bool)]);
+    let d_on = prepare_sql("SELECT a.id FROM t_bind a JOIN t_bind b ON $1")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_on.param_types, vec![Some(DataType::Bool)]);
+    // 2. Describe ON CONFLICT DO UPDATE with unqualified target col + `excluded.*` + WHERE $3.
+    let d_upsert = prepare_sql(
+        "INSERT INTO t_bind (id, v) VALUES ($1, $2) \
+         ON CONFLICT (id) DO UPDATE SET v = v + excluded.v WHERE $3",
+    )
+    .unwrap()
+    .describe(&ro)
+    .unwrap();
+    assert_eq!(
+        d_upsert.param_types,
+        vec![
+            Some(DataType::Int32),
+            Some(DataType::Int32),
+            Some(DataType::Bool)
+        ]
+    );
+    // 3. INSERT ... SELECT bare `$1` infers target column types (including across UNION).
+    let d_ins_sel = prepare_sql("INSERT INTO t_bind (id, v, d) SELECT $1, $2, $3")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(
+        d_ins_sel.param_types,
+        vec![
+            Some(DataType::Int32),
+            Some(DataType::Int32),
+            Some(DataType::Date)
+        ]
+    );
+    drop(ro);
+
+    // Executing `WHERE $1` with Bool param works.
+    assert_eq!(
+        query_params(
+            &engine,
+            "SELECT id FROM t_bind WHERE $1",
+            &[Value::Bool(true)]
+        ),
+        vec![vec![Value::Int32(1)]]
+    );
+
+    // 4. Non-boolean operands in AND / OR / NOT / ON CONFLICT WHERE rejected at bind time.
+    assert_err(&engine, "SELECT false AND 1");
+    assert_err(&engine, "SELECT true OR 'abc'::text");
+    assert_err(&engine, "SELECT NOT 42");
+    assert_err(
+        &engine,
+        "INSERT INTO t_bind (id, v) VALUES (1, 20) \
+         ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE 123",
+    );
+
+    // 5. Simple CASE comparability rejected at bind time (even on NULL::int vs 'abc'::text).
+    assert_err(
+        &engine,
+        "SELECT CASE NULL::int WHEN 'abc'::text THEN 1 ELSE 2 END",
+    );
+    assert_err(&engine, "SELECT CASE 1 WHEN 'abc'::text THEN 1 ELSE 2 END");
+    assert_err(
+        &engine,
+        "SELECT CASE v WHEN true THEN 1 ELSE 2 END FROM t_bind",
+    );
+
+    // 6. INSERT ... SELECT with bare params and UNION NULL/untyped-text coercion.
+    let d2 = eval_scalar(&engine, "DATE '2026-01-02'");
+    let prep_ins = prepare_sql("INSERT INTO t_bind (id, v, d) SELECT $1, $2, $3").unwrap();
+    prep_ins
+        .execute(&engine, &[Value::Int32(2), Value::Int32(20), d2])
+        .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t_bind (id, v, d) \
+         SELECT 3, NULL, '2026-02-01' UNION ALL SELECT 4, NULL, '2026-02-02'",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, v FROM t_bind WHERE id >= 2 ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int32(2), Value::Int32(20)],
+            vec![Value::Int32(3), Value::Null],
+            vec![Value::Int32(4), Value::Null],
+        ]
+    );
+
+    // 7. NATURAL FULL JOIN mixed integer widths widens merged column metadata to common type.
+    execute_sql(
+        &engine,
+        "CREATE TABLE nfj_l (k SMALLINT PRIMARY KEY, lv INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE nfj_r (k BIGINT PRIMARY KEY, rv INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO nfj_l VALUES (1, 10)").unwrap();
+    execute_sql(&engine, "INSERT INTO nfj_r VALUES (100000, 20)").unwrap();
+    let ro = engine.begin_read_only();
+    let d_nfj = prepare_sql("SELECT k, lv, rv FROM nfj_l NATURAL FULL JOIN nfj_r")
+        .unwrap()
+        .describe(&ro)
+        .unwrap();
+    assert_eq!(d_nfj.columns.as_ref().unwrap()[0].1, DataType::Int64);
+    drop(ro);
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT k, lv, rv FROM nfj_l NATURAL FULL JOIN nfj_r ORDER BY k"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int32(10), Value::Null],
+            vec![Value::Int64(100000), Value::Null, Value::Int32(20)],
+        ]
+    );
+
+    // 8. Duplicate CTE names in the same WITH clause rejected at bind time.
+    assert_err(
+        &engine,
+        "WITH c AS (SELECT 1 AS x), c AS (SELECT 2 AS x) SELECT * FROM c",
+    );
+    // Case-insensitive duplicate CTE names also rejected.
+    assert_err(
+        &engine,
+        "WITH c AS (SELECT 1 AS x), C AS (SELECT 2 AS x) SELECT * FROM c",
+    );
+}

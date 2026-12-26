@@ -266,6 +266,25 @@ pub(crate) fn const_nonneg_int_offset(e: &TypedExpr, env: &Env<'_>) -> Result<Op
     Ok(Some(off.max(0) as usize))
 }
 
+/// Evaluates a constant non-negative `RANGE` frame bound expression (returns `None` if it
+/// references input columns or is volatile).
+pub(crate) fn const_range_offset(e: &TypedExpr, env: &Env<'_>) -> Result<Option<Value>> {
+    if e.is_volatile() || has_column_ref(e) {
+        return Ok(None);
+    }
+    eval_range_offset(e, &[], env).map(Some)
+}
+
+/// Validates that `off` is type-compatible with a non-NULL `ORDER BY` key `key` for `RANGE`
+/// offset bounds (e.g., rejects numeric offsets on temporal `ORDER BY` keys).
+pub(crate) fn validate_range_key_offset(key: &Value, off: &Value) -> Result<()> {
+    if *key == Value::Null {
+        return Ok(());
+    }
+    let _ = compare_cand_to_bound(key, key, off, true, false)?;
+    Ok(())
+}
+
 /// Evaluates a constant signed integer window-argument expression (`LAG`/`LEAD` offset,
 /// `NTH_VALUE` index). Returns `Ok(None)` if the expression depends on input columns or is
 /// volatile, `Ok(Some(None))` if it evaluates to SQL `NULL`, or `Ok(Some(Some(n)))`.
@@ -380,7 +399,7 @@ fn range_upper_bound(
 }
 
 /// Compares `cand` against the target bound `cur ± off` in the sort direction (`ASC` or `DESC`).
-fn compare_cand_to_bound(
+pub(crate) fn compare_cand_to_bound(
     cand: &Value,
     cur: &Value,
     off: &Value,

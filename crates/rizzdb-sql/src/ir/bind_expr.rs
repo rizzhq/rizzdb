@@ -82,20 +82,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
             }
             SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-                let mut lhs = self.bind_expr_inner(a, params)?;
-                let mut rhs = self.bind_expr_inner(b, params)?;
-                param_as(&mut lhs, DataType::Bool, params);
-                param_as(&mut rhs, DataType::Bool, params);
-                if matches!(expr, SqlExpr::And(..)) {
-                    TypedExpr::And(Box::new(lhs), Box::new(rhs))
-                } else {
-                    TypedExpr::Or(Box::new(lhs), Box::new(rhs))
-                }
+                let lhs = self.bind_expr_inner(a, params)?;
+                let rhs = self.bind_expr_inner(b, params)?;
+                return finish_bool_binop(
+                    self.mode,
+                    matches!(expr, SqlExpr::And(..)),
+                    lhs,
+                    rhs,
+                    params,
+                );
             }
             SqlExpr::Not(a) => {
-                let mut inner = self.bind_expr_inner(a, params)?;
-                param_as(&mut inner, DataType::Bool, params);
-                TypedExpr::Not(Box::new(inner))
+                let inner = self.bind_expr_inner(a, params)?;
+                return finish_not(self.mode, inner, params);
             }
             SqlExpr::IsNull(a) => TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?)),
             SqlExpr::Like {
@@ -212,6 +211,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 Some(op) => {
                     propagate_binary_param_types(op, &mut bw, params);
                     coerce_untyped_cmp_pair(op, &mut bw)?;
+                    if self.mode == BindMode::Strict {
+                        check_comparable_pair(op, &bw, "CASE")?;
+                    }
                 }
                 None => {
                     param_as(&mut bw, DataType::Bool, params);
@@ -448,7 +450,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         clause: &str,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound = self.bind_expr_inner(expr, params)?;
+        let mut bound = self.bind_expr_inner(expr, params)?;
+        param_as(&mut bound, DataType::Bool, params);
         if self.mode == BindMode::Strict
             && let ExprType::Known(dt) = bound.expr_type()
             && dt != DataType::Bool

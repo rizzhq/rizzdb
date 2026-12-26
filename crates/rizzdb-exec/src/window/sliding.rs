@@ -83,6 +83,18 @@ impl InvertibleAgg {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.count = 0;
+        self.int_sum = 0;
+    }
+
+    pub(crate) fn empty_value(&self) -> Value {
+        match self.func {
+            AggFunc::Count => Value::Int64(0),
+            _ => Value::Null,
+        }
+    }
+
     pub(crate) fn finish(&self) -> Result<Value> {
         match self.func {
             AggFunc::Count => Ok(Value::Int64(self.count)),
