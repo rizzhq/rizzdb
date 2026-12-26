@@ -101,6 +101,26 @@ impl<'a> Meter<'a> {
         }
     }
 
+    /// Charges `bytes` and returns `true` iff the meter accepted the reservation (not refused or
+    /// over budget).
+    pub fn try_charge(&self, bytes: usize) -> bool {
+        if self.is_refused() {
+            return false;
+        }
+        self.charge(bytes);
+        !self.is_refused()
+    }
+
+    /// Returns up to `bytes` of previously charged memory back to the underlying `Resources`.
+    pub fn release(&self, bytes: usize) {
+        let cur = self.held.get();
+        let give = bytes.min(cur);
+        if give > 0 {
+            self.held.set(cur - give);
+            self.res.release(give);
+        }
+    }
+
     /// The first refusal since the meter was made, or the cancel reason.
     ///
     /// # Errors

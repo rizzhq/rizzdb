@@ -942,6 +942,37 @@ impl<T> TrackedVec<T> {
         }
     }
 
+    #[inline]
+    fn reserve_growth_bytes(&self, additional: usize, exact: bool) -> usize {
+        let elem = std::mem::size_of::<T>();
+        if elem == 0 {
+            return 0;
+        }
+        let old_cap = self.inner.capacity();
+        let required_cap = self.inner.len().saturating_add(additional);
+        if required_cap <= old_cap {
+            return 0;
+        }
+        let target_cap = if exact {
+            required_cap
+        } else {
+            // Match `alloc::raw_vec` amortized doubling so soft-limit reclamation and error
+            // diagnostics request the full allocation delta `BoundedAlloc::grow` needs.
+            let min_non_zero = if elem == 1 {
+                8
+            } else if elem <= 1024 {
+                4
+            } else {
+                1
+            };
+            old_cap
+                .saturating_mul(2)
+                .max(required_cap)
+                .max(min_non_zero)
+        };
+        target_cap.saturating_sub(old_cap).saturating_mul(elem)
+    }
+
     /// Reserves capacity for at least `additional` more elements, failing cleanly on cap breach.
     ///
     /// # Errors
@@ -949,16 +980,16 @@ impl<T> TrackedVec<T> {
     /// Returns [`Error::QueryCancelled`] or [`Error::MemoryBudgetExceeded`].
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
-        let requested = additional.saturating_mul(std::mem::size_of::<T>());
         if self.inner.try_reserve(additional).is_ok() {
             return Ok(());
         }
-        if self.inner.allocator().try_reclaim_for(requested)
+        let delta = self.reserve_growth_bytes(additional, false);
+        if self.inner.allocator().try_reclaim_for(delta)
             && self.inner.try_reserve(additional).is_ok()
         {
             return Ok(());
         }
-        Err(self.inner.allocator().budget_error(requested))
+        Err(self.inner.allocator().budget_error(delta))
     }
 
     /// Reserves the minimum capacity for `additional` more elements, failing cleanly on cap breach.
@@ -968,16 +999,16 @@ impl<T> TrackedVec<T> {
     /// Returns [`Error::QueryCancelled`] or [`Error::MemoryBudgetExceeded`].
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
-        let requested = additional.saturating_mul(std::mem::size_of::<T>());
         if self.inner.try_reserve_exact(additional).is_ok() {
             return Ok(());
         }
-        if self.inner.allocator().try_reclaim_for(requested)
+        let delta = self.reserve_growth_bytes(additional, true);
+        if self.inner.allocator().try_reclaim_for(delta)
             && self.inner.try_reserve_exact(additional).is_ok()
         {
             return Ok(());
         }
-        Err(self.inner.allocator().budget_error(requested))
+        Err(self.inner.allocator().budget_error(delta))
     }
 
     /// Attempts to reserve capacity for `additional` more elements: returns `Ok(true)` on success,
@@ -992,8 +1023,8 @@ impl<T> TrackedVec<T> {
         if self.inner.try_reserve(additional).is_ok() {
             return Ok(true);
         }
-        let requested = additional.saturating_mul(std::mem::size_of::<T>());
-        if self.inner.allocator().try_reclaim_for(requested)
+        let delta = self.reserve_growth_bytes(additional, false);
+        if self.inner.allocator().try_reclaim_for(delta)
             && self.inner.try_reserve(additional).is_ok()
         {
             return Ok(true);
@@ -2262,6 +2293,45 @@ mod tests {
             .expect("TrackedBuf should reclaim evictable cache under soft process limit");
         assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
         assert!(buf.capacity() >= 2 * 1024);
+        drop(buf);
+        assert_eq!(mgr.used(MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn tracked_buf_amortized_try_push_reclaims_cache_under_soft_process_limit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mgr = MemoryManager::new(1024 * 1024);
+        let simulated_live = Arc::new(AtomicU64::new(0));
+        {
+            let live = Arc::clone(&simulated_live);
+            mgr.set_process_allocated_hook(Arc::new(move || live.load(Ordering::Acquire)));
+        }
+        mgr.set_soft_process_limit(64 * 1024);
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let live = Arc::clone(&simulated_live);
+            let reclaim_calls = Arc::clone(&reclaim_calls);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                reclaim_calls.fetch_add(1, Ordering::Relaxed);
+                live.store(16 * 1024, Ordering::Release);
+            }));
+        }
+
+        // Fill a 32 KiB buffer to exact capacity, then raise simulated live heap to 48 KiB
+        // (16 KiB below the 64 KiB soft limit). A 1-byte `try_push` doubles capacity by 32 KiB
+        // (`delta = 32 KiB > 16 KiB` remaining soft headroom), so `TrackedVec::try_reserve` must
+        // pass the amortized `delta` (not `1 B`) to `try_reclaim_for` and succeed on retry.
+        let mut buf =
+            TrackedBuf::try_with_capacity(32 * 1024, Arc::clone(&mgr), MemoryClass::Query)
+                .expect("initial 32 KiB alloc");
+        buf.try_resize(32 * 1024, 0xAB).expect("fill to exact cap");
+        assert_eq!(buf.len(), 32 * 1024);
+        assert_eq!(buf.capacity(), 32 * 1024);
+        simulated_live.store(48 * 1024, Ordering::Release);
+        buf.try_push(0xCD)
+            .expect("amortized doubling try_push must reclaim cache under soft process limit");
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(buf.len(), 32 * 1024 + 1);
         drop(buf);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
     }

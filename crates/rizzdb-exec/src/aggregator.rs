@@ -899,7 +899,7 @@ impl<'q> Aggregator<'q> {
             a.counted_columns = q.aggs.iter().filter_map(|agg| agg.column).collect();
             a.counted_columns.sort_unstable();
             a.counted_columns.dedup();
-            a.kernel = Some(Kernel::new(!q.group_by.is_empty(), a.summed.len()));
+            a.kernel = Some(Kernel::new(a.mem, !q.group_by.is_empty(), a.summed.len()));
         }
         a
     }
@@ -1151,20 +1151,25 @@ impl<'q> Aggregator<'q> {
                         let keys = keys.flatten();
                         let mut from = 0;
                         done = loop {
-                            match kernel.fold(keys, &inputs, n, from) {
+                            match kernel.fold(self.mem, keys, &inputs, n, from) {
                                 Step::Done => break n,
                                 Step::Rest { from } => break from,
                                 Step::Rebase { from: at, lo, hi } => {
                                     // The window's integer totals go to the groups (as at
                                     // `finish`), and new slots cover the rest of the batch.
                                     let totals = kernel.take_totals();
-                                    kernel.rebase(lo, hi);
                                     flushed.push(totals);
+                                    if !kernel.rebase(self.mem, lo, hi) {
+                                        break at;
+                                    }
                                     from = at;
                                 }
                             }
                         };
                         crate::kernels::count_kernel_rows(done);
+                        if self.mem.is_refused() {
+                            return;
+                        }
                         // Fold the rows beyond the kernel's span, still typed.
                         if let Some(keys) = keys
                             && done < n
@@ -1176,8 +1181,14 @@ impl<'q> Aggregator<'q> {
                 }
             }
         }
+        if self.mem.is_refused() {
+            return;
+        }
         for totals in flushed {
             self.merge_totals(totals);
+        }
+        if self.mem.is_refused() {
+            return;
         }
         if done < n {
             if done == 0 && self.q.group_by.is_empty() {
@@ -2133,7 +2144,13 @@ impl<'q> Aggregator<'q> {
     /// Adds the kernel's slots to their groups (each typed key becomes a `Value` once, here).
     fn merge_kernel(&mut self) {
         let kernel = match self.kernel.take() {
-            Some(kernel) => kernel.totals(),
+            Some(kernel) => {
+                let totals = kernel.totals();
+                let charged = kernel.charged_bytes();
+                drop(kernel);
+                self.mem.release(charged);
+                totals
+            }
             None => Vec::new(),
         };
         let sparse = std::mem::take(&mut self.sparse);

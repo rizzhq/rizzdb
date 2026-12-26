@@ -1001,10 +1001,12 @@ impl Update {
             0
         } else if row_level {
             // One row at a time: a key may move, and the foreign keys see each old and new row.
+            let mut changed_held = rizzdb_core::ctx::Reservation::new(env.rc);
             let mut changed_rows = Vec::new();
             let mut out = vec![Value::Null; self.changed.len()];
             let mut n = 0;
             for id in &ids {
+                env.rc.check_cancel()?;
                 let Some(old) = writer.row(self.table, *id)? else {
                     continue;
                 };
@@ -1021,11 +1023,14 @@ impl Update {
                 let new = Row::new(values);
                 writer.update_row(self.table, *id, new.clone())?;
                 if self.parent_keys {
+                    changed_held.grow(dml_row_bytes(&old).saturating_add(dml_row_bytes(&new)))?;
                     changed_rows.push((old, new));
                 }
                 n += 1;
             }
             writer.parent_updated(def, &changed_rows, env.rc)?;
+            drop(changed_rows);
+            drop(changed_held);
             if self.child_keys {
                 for id in &ids {
                     env.rc.check_cancel()?;
@@ -1051,6 +1056,18 @@ impl Update {
     }
 }
 
+fn dml_row_bytes(row: &Row) -> usize {
+    std::mem::size_of::<Row>().saturating_add(
+        row.values()
+            .iter()
+            .map(|v| {
+                std::mem::size_of::<Value>()
+                    .saturating_add(rizzdb_core::query_memory::value_bytes(v))
+            })
+            .fold(0usize, usize::saturating_add),
+    )
+}
+
 impl Insert {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
         let def = &*self.def;
@@ -1066,6 +1083,7 @@ impl Insert {
         // the same statement writes), and the conflict updates of referenced rows.
         let mut fk_rows: Vec<RowId> = Vec::new();
         let mut parent_changes: Vec<(Row, Row)> = Vec::new();
+        let mut aux_held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut record = |row: &Row| -> Result<()> {
             cap.key(|| {
                 (!def.primary_key.is_empty()).then(|| {
@@ -1139,22 +1157,28 @@ impl Insert {
                 let updated = self.finish_row(values, &env)?;
                 record(&updated)?;
                 if has_fks {
+                    aux_held.grow(std::mem::size_of::<RowId>())?;
                     fk_rows.push(rid);
                 }
                 if parent_refs {
+                    aux_held
+                        .grow(dml_row_bytes(&existing).saturating_add(dml_row_bytes(&updated)))?;
                     parent_changes.push((existing, updated.clone()));
                 }
                 writer.update_row(self.table, rid, updated)?;
-                targets.insert(rid);
+                if targets.insert(rid) {
+                    aux_held.grow(std::mem::size_of::<RowId>().saturating_mul(2))?;
+                }
                 affected += 1;
                 return Ok(());
             }
             record(&row)?;
             let rid = writer.insert_row(self.table, row)?;
-            if track {
-                targets.insert(rid);
+            if track && targets.insert(rid) {
+                aux_held.grow(std::mem::size_of::<RowId>().saturating_mul(2))?;
             }
             if has_fks {
+                aux_held.grow(std::mem::size_of::<RowId>())?;
                 fk_rows.push(rid);
             }
             affected += 1;

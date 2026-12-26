@@ -634,58 +634,44 @@ impl PreAggJoin {
             }
         }
 
-        let no_prescan: [Option<DimMap>; 1] = [None];
         if let Some(s) = sorter {
-            let mut sorted = s.finish()?;
-            let mut out_batches: Vec<ResultBatch> = Vec::new();
-            let mut emitted = 0usize;
-            let mut chunk_size = tn.keep.clamp(16, 256);
-            let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size.min(256));
-            let mut finished = false;
-            while !finished && emitted < tn.keep {
-                env.rc.check_cancel()?;
-                chunk.clear();
-                for _ in 0..chunk_size {
-                    match sorted.next() {
-                        Some(Ok(row)) => chunk.push(row),
-                        Some(Err(e)) => return Err(e),
-                        None => {
-                            finished = true;
-                            break;
-                        }
-                    }
-                }
-                if chunk.is_empty() {
-                    break;
-                }
-                let need = tn.keep - emitted;
-                if let Some(rb) = self.probe_dim_rows(
-                    &chunk,
-                    stage1_cols,
-                    &no_prescan,
-                    Some(need),
-                    &env,
-                    storage,
-                )? {
-                    emitted += rb.len();
-                    out_batches.push(rb);
-                }
-                chunk_size = (chunk_size * 2).min(OUT_BATCH_ROWS);
-            }
-            return Ok(Box::new(out_batches.into_iter().map(Ok)));
+            let sorted = s.finish()?;
+            let iter = TopNStage2Iter::new(
+                self,
+                stage1_cols,
+                tn.keep,
+                env,
+                storage,
+                TopNStage2Source::Spilled(sorted),
+            );
+            return Ok(Box::new(iter));
         }
 
         // Fast in-memory columnar partial-selection path (zero per-row `Vec<Value>` allocations
-        // and O(N) selection instead of O(N log N) full sort).
-        let mut out_batches: Vec<ResultBatch> = Vec::new();
-        let mut emitted = 0usize;
-        let mut chunk_size = tn.keep.clamp(16, 256);
-        let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(chunk_size.min(256));
+        // and O(N) selection instead of O(N log N) full sort), streamed lazily one Stage-2 batch
+        // at a time.
+        if buffered.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
+        }
         if buffered.len() == 1 {
-            let batch = &buffered[0];
-            let cols = batch.columns();
-            let fk_valid = cols[0].validity();
-            let mut indices: Vec<u32> = if fk_valid.iter().all(|&v| v) {
+            let batch = buffered.pop().expect("len == 1");
+            let idx_bytes = batch.len().saturating_mul(std::mem::size_of::<u32>());
+            if env.rc.metered() && !buffered_held.try_grow(idx_bytes)? {
+                drop(buffered_held);
+                let mut s = RunSorter::new(sort_specs, env.rc, storage);
+                push_non_null_fk_batch(&mut s, &batch)?;
+                let iter = TopNStage2Iter::new(
+                    self,
+                    stage1_cols,
+                    tn.keep,
+                    env,
+                    storage,
+                    TopNStage2Source::Spilled(s.finish()?),
+                );
+                return Ok(Box::new(iter));
+            }
+            let fk_valid = batch.columns()[0].validity();
+            let indices: Vec<u32> = if fk_valid.iter().all(|&v| v) {
                 (0..batch.len() as u32).collect()
             } else {
                 fk_valid
@@ -694,111 +680,63 @@ impl PreAggJoin {
                     .filter_map(|(i, &v)| v.then_some(i as u32))
                     .collect()
             };
-            let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
-                for &(c, ord) in &sort_specs {
-                    let o = crate::kernels::cmp_slots_order(&cols[c], a as usize, b as usize, ord);
-                    if o != std::cmp::Ordering::Equal {
-                        return o;
-                    }
-                }
-                a.cmp(&b)
-            };
-            let mut start = 0usize;
-            while start < indices.len() && emitted < tn.keep {
-                env.rc.check_cancel()?;
-                let take = chunk_size.min(indices.len() - start);
-                let end = start + take;
-                if end < indices.len() {
-                    indices[start..].select_nth_unstable_by(take - 1, cmp);
-                }
-                indices[start..end].sort_unstable_by(cmp);
-                chunk.clear();
-                for &idx in &indices[start..end] {
-                    let r = idx as usize;
-                    chunk.push(cols[..stage1_cols].iter().map(|c| c.get(r)).collect());
-                }
-                let need = tn.keep - emitted;
-                if let Some(rb) = self.probe_dim_rows(
-                    &chunk,
-                    stage1_cols,
-                    &no_prescan,
-                    Some(need),
-                    &env,
-                    storage,
-                )? {
-                    emitted += rb.len();
-                    out_batches.push(rb);
-                }
-                start = end;
-                chunk_size = (chunk_size * 2).min(OUT_BATCH_ROWS);
+            let iter = TopNStage2Iter::new(
+                self,
+                stage1_cols,
+                tn.keep,
+                env,
+                storage,
+                TopNStage2Source::SingleBatch {
+                    batch,
+                    _held: buffered_held,
+                    indices,
+                    start: 0,
+                    sort_specs,
+                },
+            );
+            return Ok(Box::new(iter));
+        }
+        let total: usize = buffered.iter().map(ResultBatch::len).sum();
+        let idx_bytes = total.saturating_mul(std::mem::size_of::<(u32, u32)>());
+        if env.rc.metered() && !buffered_held.try_grow(idx_bytes)? {
+            drop(buffered_held);
+            let mut s = RunSorter::new(sort_specs, env.rc, storage);
+            for b in buffered {
+                push_non_null_fk_batch(&mut s, &b)?;
             }
-        } else if !buffered.is_empty() {
-            let total: usize = buffered.iter().map(ResultBatch::len).sum();
-            let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total.min(1 << 16));
-            for (bi, b) in buffered.iter().enumerate() {
-                for (ri, &v) in b.columns()[0].validity().iter().enumerate() {
-                    if v {
-                        indices.push((bi as u32, ri as u32));
-                    }
+            let iter = TopNStage2Iter::new(
+                self,
+                stage1_cols,
+                tn.keep,
+                env,
+                storage,
+                TopNStage2Source::Spilled(s.finish()?),
+            );
+            return Ok(Box::new(iter));
+        }
+        let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total.min(1 << 16));
+        for (bi, b) in buffered.iter().enumerate() {
+            for (ri, &v) in b.columns()[0].validity().iter().enumerate() {
+                if v {
+                    indices.push((bi as u32, ri as u32));
                 }
-            }
-            let cmp = |&(ba, ra): &(u32, u32), &(bb, rb): &(u32, u32)| -> std::cmp::Ordering {
-                for &(c, ord) in &sort_specs {
-                    let o = if ba == bb {
-                        crate::kernels::cmp_slots_order(
-                            &buffered[ba as usize].columns()[c],
-                            ra as usize,
-                            rb as usize,
-                            ord,
-                        )
-                    } else {
-                        let va = buffered[ba as usize].columns()[c].get(ra as usize);
-                        let vb = buffered[bb as usize].columns()[c].get(rb as usize);
-                        cmp_values_order(&va, &vb, ord)
-                    };
-                    if o != std::cmp::Ordering::Equal {
-                        return o;
-                    }
-                }
-                (ba, ra).cmp(&(bb, rb))
-            };
-            let mut start = 0usize;
-            while start < indices.len() && emitted < tn.keep {
-                env.rc.check_cancel()?;
-                let take = chunk_size.min(indices.len() - start);
-                let end = start + take;
-                if end < indices.len() {
-                    indices[start..].select_nth_unstable_by(take - 1, cmp);
-                }
-                indices[start..end].sort_unstable_by(cmp);
-                chunk.clear();
-                for &(bi, ri) in &indices[start..end] {
-                    let cols = buffered[bi as usize].columns();
-                    chunk.push(
-                        cols[..stage1_cols]
-                            .iter()
-                            .map(|c| c.get(ri as usize))
-                            .collect(),
-                    );
-                }
-                let need = tn.keep - emitted;
-                if let Some(rb) = self.probe_dim_rows(
-                    &chunk,
-                    stage1_cols,
-                    &no_prescan,
-                    Some(need),
-                    &env,
-                    storage,
-                )? {
-                    emitted += rb.len();
-                    out_batches.push(rb);
-                }
-                start = end;
-                chunk_size = (chunk_size * 2).min(OUT_BATCH_ROWS);
             }
         }
-        drop(buffered_held);
-        Ok(Box::new(out_batches.into_iter().map(Ok)))
+        let iter = TopNStage2Iter::new(
+            self,
+            stage1_cols,
+            tn.keep,
+            env,
+            storage,
+            TopNStage2Source::MultiBatch {
+                buffered,
+                _held: buffered_held,
+                indices,
+                start: 0,
+                sort_specs,
+            },
+        );
+        Ok(Box::new(iter))
     }
 
     /// Probes every dimension for `rows` (using pre-scanned in-memory maps when present, or
@@ -812,19 +750,28 @@ impl PreAggJoin {
         storage: &dyn Storage,
     ) -> Result<Vec<(Vec<Value>, usize)>> {
         let dcount = self.dims.len();
+        let mut held = Reservation::new(env.rc);
         let mut local_maps: Vec<Option<DimMap>> = Vec::with_capacity(dcount);
         for (j, dim) in self.dims.iter().enumerate() {
             if prescanned[j].is_some() {
                 local_maps.push(None);
                 continue;
             }
+            env.rc.check_cancel()?;
             let fks: Vec<Value> = rows.iter().map(|r| r[j].clone()).collect();
             let dim_batch = storage.pk_points(dim.table, &fks, &dim.cols)?;
             if dim_batch.row_ids.is_empty() {
                 return Ok(Vec::new());
             }
             let dim_len = dim_batch.row_ids.len();
-            let mut map: DimMap = HashMap::with_capacity(dim_len);
+            let dim_batch_bytes = if env.rc.metered() {
+                let b = columns_bytes(&dim_batch.columns, dim_len);
+                held.grow(b)?;
+                b
+            } else {
+                0
+            };
+            let mut map: DimMap = HashMap::with_capacity(dim_len.min(OUT_BATCH_ROWS));
             for r in 0..dim_len {
                 let mut dim_row = Vec::with_capacity(dim.cols.len());
                 for c in &dim_batch.columns {
@@ -836,7 +783,18 @@ impl PreAggJoin {
                         continue;
                     }
                 }
+                if env.rc.metered() {
+                    let row_b: usize = dim_row
+                        .iter()
+                        .map(value_bytes)
+                        .fold(REAGG_GROUP_BYTES, usize::saturating_add);
+                    held.grow(row_b)?;
+                }
                 map.insert(SqlSetKey(dim_row[0].clone()), dim_row);
+            }
+            drop(dim_batch);
+            if dim_batch_bytes > 0 {
+                held.shrink(dim_batch_bytes);
             }
             if map.is_empty() {
                 return Ok(Vec::new());
@@ -846,7 +804,7 @@ impl PreAggJoin {
 
         let total_dim_cols: usize = self.dims.iter().map(|d| d.cols.len()).sum();
         let mut combined_dim_row: Vec<Value> = Vec::with_capacity(total_dim_cols.min(4096));
-        let mut out = Vec::with_capacity(rows.len());
+        let mut out = Vec::with_capacity(rows.len().min(OUT_BATCH_ROWS));
         'row: for (ri, row) in rows.iter().enumerate() {
             combined_dim_row.clear();
             for j in 0..dcount {
@@ -862,6 +820,13 @@ impl PreAggJoin {
             let mut gvals = Vec::with_capacity(self.dim_groups.len());
             for g in &self.dim_groups {
                 gvals.push(eval_row(g, &combined_dim_row, &[], env)?);
+            }
+            if env.rc.metered() {
+                let gv_b: usize = gvals
+                    .iter()
+                    .map(value_bytes)
+                    .fold(32usize, usize::saturating_add);
+                held.grow(gv_b)?;
             }
             out.push((gvals, ri));
         }
@@ -890,10 +855,19 @@ impl PreAggJoin {
         let mut out_cols: Vec<Column> = self
             .out_types
             .iter()
-            .map(|t| Column::with_capacity(*t, take))
+            .map(|t| Column::with_capacity(*t, take.min(OUT_BATCH_ROWS)))
             .collect();
+        let mut out_held = Reservation::new(env.rc);
         for (gvals, ri) in matched.into_iter().take(take) {
             let row = &rows[ri];
+            if env.rc.metered() {
+                let row_b: usize = gvals
+                    .iter()
+                    .chain(row[dcount..stage1_cols].iter())
+                    .map(value_bytes)
+                    .fold(0usize, usize::saturating_add);
+                out_held.grow(row_b)?;
+            }
             for (i, gv) in gvals.iter().enumerate() {
                 out_cols[i]
                     .try_push(gv)
@@ -1139,6 +1113,239 @@ fn cmp_values_order(a: &Value, b: &Value, order: Order) -> std::cmp::Ordering {
             let o = a.cmp(b);
             if order.is_desc() { o.reverse() } else { o }
         }
+    }
+}
+
+const TOPN_STAGE2_BATCH_BYTES: usize = 256 * 1024;
+
+enum TopNStage2Source<'a> {
+    Spilled(crate::spill::SortedRowIter<'a>),
+    SingleBatch {
+        batch: ResultBatch,
+        _held: Reservation<'a>,
+        indices: Vec<u32>,
+        start: usize,
+        sort_specs: Vec<(usize, Order)>,
+    },
+    MultiBatch {
+        buffered: Vec<ResultBatch>,
+        _held: Reservation<'a>,
+        indices: Vec<(u32, u32)>,
+        start: usize,
+        sort_specs: Vec<(usize, Order)>,
+    },
+}
+
+struct TopNStage2Iter<'a> {
+    plan: &'a PreAggJoin,
+    stage1_cols: usize,
+    keep: usize,
+    emitted: usize,
+    chunk_size: usize,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    source: TopNStage2Source<'a>,
+    cur_batch_held: Reservation<'a>,
+    done: bool,
+}
+
+impl<'a> TopNStage2Iter<'a> {
+    fn new(
+        plan: &'a PreAggJoin,
+        stage1_cols: usize,
+        keep: usize,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        source: TopNStage2Source<'a>,
+    ) -> Self {
+        let chunk_size = keep.clamp(1, 16);
+        Self {
+            plan,
+            stage1_cols,
+            keep,
+            emitted: 0,
+            chunk_size,
+            env,
+            storage,
+            source,
+            cur_batch_held: Reservation::new(env.rc),
+            done: false,
+        }
+    }
+
+    fn fill_chunk(&mut self, chunk: &mut Vec<Vec<Value>>) -> Result<bool> {
+        chunk.clear();
+        let target = self.chunk_size;
+        let stage1_cols = self.stage1_cols;
+        match &mut self.source {
+            TopNStage2Source::Spilled(sorted) => {
+                for _ in 0..target {
+                    match sorted.next() {
+                        Some(Ok(row)) => chunk.push(row),
+                        Some(Err(e)) => return Err(e),
+                        None => {
+                            self.done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            TopNStage2Source::SingleBatch {
+                batch,
+                indices,
+                start,
+                sort_specs,
+                ..
+            } => {
+                if *start >= indices.len() {
+                    self.done = true;
+                    return Ok(false);
+                }
+                let cols = batch.columns();
+                let take = target.min(indices.len() - *start);
+                let end = *start + take;
+                let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
+                    for &(c, ord) in sort_specs.iter() {
+                        let o =
+                            crate::kernels::cmp_slots_order(&cols[c], a as usize, b as usize, ord);
+                        if o != std::cmp::Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    a.cmp(&b)
+                };
+                if end < indices.len() {
+                    indices[*start..].select_nth_unstable_by(take - 1, cmp);
+                }
+                indices[*start..end].sort_unstable_by(cmp);
+                for &idx in &indices[*start..end] {
+                    let r = idx as usize;
+                    chunk.push(cols[..stage1_cols].iter().map(|c| c.get(r)).collect());
+                }
+                *start = end;
+                if *start >= indices.len() {
+                    self.done = true;
+                }
+            }
+            TopNStage2Source::MultiBatch {
+                buffered,
+                indices,
+                start,
+                sort_specs,
+                ..
+            } => {
+                if *start >= indices.len() {
+                    self.done = true;
+                    return Ok(false);
+                }
+                let take = target.min(indices.len() - *start);
+                let end = *start + take;
+                let cmp = |&(ba, ra): &(u32, u32), &(bb, rb): &(u32, u32)| -> std::cmp::Ordering {
+                    for &(c, ord) in sort_specs.iter() {
+                        let o = if ba == bb {
+                            crate::kernels::cmp_slots_order(
+                                &buffered[ba as usize].columns()[c],
+                                ra as usize,
+                                rb as usize,
+                                ord,
+                            )
+                        } else {
+                            let va = buffered[ba as usize].columns()[c].get(ra as usize);
+                            let vb = buffered[bb as usize].columns()[c].get(rb as usize);
+                            cmp_values_order(&va, &vb, ord)
+                        };
+                        if o != std::cmp::Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    (ba, ra).cmp(&(bb, rb))
+                };
+                if end < indices.len() {
+                    indices[*start..].select_nth_unstable_by(take - 1, cmp);
+                }
+                indices[*start..end].sort_unstable_by(cmp);
+                for &(bi, ri) in &indices[*start..end] {
+                    let cols = buffered[bi as usize].columns();
+                    chunk.push(
+                        cols[..stage1_cols]
+                            .iter()
+                            .map(|c| c.get(ri as usize))
+                            .collect(),
+                    );
+                }
+                *start = end;
+                if *start >= indices.len() {
+                    self.done = true;
+                }
+            }
+        }
+        Ok(!chunk.is_empty())
+    }
+}
+
+impl Iterator for TopNStage2Iter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.cur_batch_held = Reservation::new(self.env.rc);
+        let no_prescan: [Option<DimMap>; 1] = [None];
+        let mut chunk = Vec::with_capacity(self.chunk_size.min(256));
+        while self.emitted < self.keep {
+            if let Err(e) = self.env.rc.check_cancel() {
+                self.done = true;
+                return Some(Err(e));
+            }
+            if self.done {
+                return None;
+            }
+            match self.fill_chunk(&mut chunk) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+            let need = self.keep - self.emitted;
+            match self.plan.probe_dim_rows(
+                &chunk,
+                self.stage1_cols,
+                &no_prescan,
+                Some(need),
+                &self.env,
+                self.storage,
+            ) {
+                Ok(Some(rb)) => {
+                    self.emitted += rb.len();
+                    let batch_bytes = estimate_batch_bytes(&rb);
+                    if self.env.rc.metered()
+                        && let Err(e) = self.cur_batch_held.grow(batch_bytes)
+                    {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                    let avg_row = batch_bytes / rb.len().max(1);
+                    let mut cap = TOPN_STAGE2_BATCH_BYTES
+                        .checked_div(avg_row.max(1))
+                        .unwrap_or(OUT_BATCH_ROWS)
+                        .clamp(1, OUT_BATCH_ROWS);
+                    if let Some(rem) = self.env.rc.remaining_bytes() {
+                        let mem_cap = (rem / 4) / avg_row.max(1);
+                        cap = cap.min(mem_cap.max(1));
+                    }
+                    self.chunk_size = (self.chunk_size.saturating_mul(2)).min(cap).max(1);
+                    return Some(Ok(rb));
+                }
+                Ok(None) => {
+                    self.chunk_size = (self.chunk_size.saturating_mul(2)).min(OUT_BATCH_ROWS);
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        None
     }
 }
 

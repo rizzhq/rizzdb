@@ -203,6 +203,8 @@ pub(crate) struct TxnMutableState {
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
     /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
     pub(crate) key_refs: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId, Key)>,
+    /// Exact tracked heap bytes of `key_refs` (`64 + key.as_bytes().len()` per entry).
+    pub(crate) key_refs_bytes: usize,
     /// Per-`(TableId, IndexId)` count of entries in `key_refs` for `O(1)` overflow promotion.
     pub(crate) key_ref_counts: HashMap<(TableId, rizzdb_core::IndexId), usize>,
     /// Parent `(TableId, IndexId)` pairs promoted from exact `key_refs` to conservative
@@ -216,7 +218,7 @@ pub(crate) struct TxnMutableState {
     next_savepoint_gen: u64,
     /// Incremental undo log populated only while `!savepoints.is_empty()`.
     pub(crate) undo: Vec<UndoEntry>,
-    /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
+    /// Approximate heap bytes held by `WriteOp` pre-images and `KeyRefAdded` entries in `undo`.
     undo_bytes: usize,
     /// Row and table locks held by this transaction (`None` until first lock; ADR-0082).
     /// Wrapped in an uncontended mutex so `SELECT ... FOR UPDATE/SHARE` can lock rows through
@@ -245,6 +247,7 @@ impl TxnMutableState {
             own_keys: HashMap::new(),
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
+            key_refs_bytes: 0,
             key_ref_counts: HashMap::new(),
             key_ref_overflow: std::collections::BTreeSet::new(),
             staged_ddl: None,
@@ -886,45 +889,128 @@ impl<'e> Txn<'e> {
             .filter(|(cnt, _)| *cnt > 0))
     }
 
+    #[inline]
+    fn key_ref_entry_bytes(key: &Key) -> usize {
+        64usize.saturating_add(key.as_bytes().len())
+    }
+
+    /// Promotes `(table, index)` from exact `key_refs` to conservative `key_ref_overflow`
+    /// (`ADR-0081`), dropping exact entries and any `UndoEntry::KeyRefAdded` records for that
+    /// `(table, index)` while keeping `key_refs_bytes`, `undo_bytes`, savepoint marks, and
+    /// `write_mem_guard` exact.
+    fn promote_key_ref_overflow(&mut self, table: TableId, index: rizzdb_core::IndexId) {
+        self.state.key_ref_overflow.insert((table, index));
+        self.state.key_ref_counts.remove(&(table, index));
+        let mut removed_bytes = 0usize;
+        self.state.key_refs.retain(|(et, ei, k)| {
+            if *et == table && *ei == index {
+                removed_bytes = removed_bytes.saturating_add(Self::key_ref_entry_bytes(k));
+                false
+            } else {
+                true
+            }
+        });
+        self.state.key_refs_bytes = self.state.key_refs_bytes.saturating_sub(removed_bytes);
+
+        if !self.state.undo.is_empty() {
+            let mut new_undo = Vec::with_capacity(self.state.undo.len());
+            let mut next_sp = 0usize;
+            let mut dropped_undo_bytes = 0usize;
+            for (old_idx, entry) in self.state.undo.drain(..).enumerate() {
+                while next_sp < self.state.savepoints.len()
+                    && self.state.savepoints[next_sp].undo_len == old_idx
+                {
+                    let mark = &mut self.state.savepoints[next_sp];
+                    mark.undo_len = new_undo.len();
+                    mark.undo_bytes = mark.undo_bytes.saturating_sub(dropped_undo_bytes);
+                    next_sp += 1;
+                }
+                match entry {
+                    UndoEntry::KeyRefAdded((et, ei, ref k)) if et == table && ei == index => {
+                        dropped_undo_bytes =
+                            dropped_undo_bytes.saturating_add(Self::key_ref_entry_bytes(k));
+                    }
+                    other => new_undo.push(other),
+                }
+            }
+            while next_sp < self.state.savepoints.len() {
+                let mark = &mut self.state.savepoints[next_sp];
+                mark.undo_len = new_undo.len();
+                mark.undo_bytes = mark.undo_bytes.saturating_sub(dropped_undo_bytes);
+                next_sp += 1;
+            }
+            self.state.undo = new_undo;
+            self.state.undo_bytes = self.state.undo_bytes.saturating_sub(dropped_undo_bytes);
+        }
+
+        let post_heap = self.current_tracked_write_heap() as u64;
+        let cur = self.state.write_mem_guard.bytes();
+        if post_heap < cur {
+            self.state.write_mem_guard.shrink(cur - post_heap);
+        }
+    }
+
     /// Spills existing in-memory writes and `own_keys` to private disk runs **before** buffering
     /// a new write of `additional_bytes` when approximate in-memory heap bytes would reach the
     /// effective spill budget and no staged DDL is active (`ADR-0081`).
     ///
     /// Records a cross-table FK key-existence dependency, promoting `(table, index)` to
     /// conservative index-level tracking (`key_ref_overflow`) once exact entries exceed
-    /// `MAX_TXN_KEY_REFS_PER_INDEX` (when no savepoint is open) so memory stays bounded.
+    /// `MAX_TXN_KEY_REFS_PER_INDEX` or `TxnSpill` budget (even under active savepoints, since
+    /// conservative overflow is monotonic and SI-safe across savepoint rollback).
     pub(super) fn record_key_ref(&mut self, table: TableId, index: rizzdb_core::IndexId, key: Key) {
         const MAX_TXN_KEY_REFS_PER_INDEX: usize = 4_096;
         if self.state.key_ref_overflow.contains(&(table, index)) {
             return;
         }
         let entry = (table, index, key);
-        if !self.state.savepoints.is_empty() {
-            if self.state.key_refs.insert(entry.clone()) {
-                *self.state.key_ref_counts.entry((table, index)).or_default() += 1;
-                self.state.undo.push(UndoEntry::KeyRefAdded(entry));
-            }
+        if self.state.key_refs.contains(&entry) {
             return;
         }
-        if self.state.key_refs.insert(entry) {
-            let cnt = self.state.key_ref_counts.entry((table, index)).or_default();
-            *cnt += 1;
-            if *cnt > MAX_TXN_KEY_REFS_PER_INDEX {
-                self.state.key_ref_overflow.insert((table, index));
-                self.state.key_ref_counts.remove(&(table, index));
-                self.state
-                    .key_refs
-                    .retain(|(et, ei, _)| *et != table || *ei != index);
-            }
+        if self.state.spill_consumer.is_none() {
+            self.state.spill_consumer = Some(
+                self.engine
+                    .lsm_env
+                    .memory
+                    .register_consumer(rizzdb_core::MemoryClass::TxnSpill),
+            );
         }
+        let entry_bytes = Self::key_ref_entry_bytes(&entry.2);
+        let has_savepoints = !self.state.savepoints.is_empty();
+        let added_undo = if has_savepoints { entry_bytes } else { 0 };
+        let next_cnt = self
+            .state
+            .key_ref_counts
+            .get(&(table, index))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let needed = self
+            .current_tracked_write_heap()
+            .saturating_add(entry_bytes)
+            .saturating_add(added_undo) as u64;
+        let budget_ok = needed <= self.state.write_mem_guard.bytes()
+            || self.state.write_mem_guard.try_resize(needed);
+        if next_cnt > MAX_TXN_KEY_REFS_PER_INDEX || !budget_ok {
+            self.promote_key_ref_overflow(table, index);
+            return;
+        }
+        if has_savepoints {
+            self.state.key_refs.insert(entry.clone());
+            self.state.undo.push(UndoEntry::KeyRefAdded(entry));
+            self.state.undo_bytes = self.state.undo_bytes.saturating_add(entry_bytes);
+        } else {
+            self.state.key_refs.insert(entry);
+        }
+        self.state.key_refs_bytes = self.state.key_refs_bytes.saturating_add(entry_bytes);
+        *self.state.key_ref_counts.entry((table, index)).or_default() = next_cnt;
     }
 
     /// Returns the total in-memory write-set heap estimate currently tracked against
-    /// `write_mem_guard`, including `delete_preimages_bytes` and `undo_bytes`.
+    /// `write_mem_guard`, including `delete_preimages_bytes`, `key_refs_bytes`, and `undo_bytes`.
     pub(super) fn current_tracked_write_heap(&self) -> usize {
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
-        const KEY_REF_OVERHEAD: usize = 64;
         let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
         self.state
             .writes_bytes
@@ -936,7 +1022,7 @@ impl<'e> Txn<'e> {
             )
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD))
             .saturating_add(self.state.delete_preimages_bytes)
-            .saturating_add(self.state.key_refs.len().saturating_mul(KEY_REF_OVERHEAD))
+            .saturating_add(self.state.key_refs_bytes)
             .saturating_add(self.state.indexes.approx_bytes())
             .saturating_add(self.state.undo_bytes)
     }
@@ -1011,12 +1097,11 @@ impl<'e> Txn<'e> {
     /// leaves the failing DML call completely unapplied rather than half-buffered.
     pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead, `own_keys` `HashMap`
-        // bucket overhead, and auxiliary transaction state (`delete_preimages_bytes`, `key_refs`,
+        // bucket overhead, and auxiliary transaction state (`delete_preimages_bytes`, `key_refs_bytes`,
         // `TxnIndexes`, `undo_bytes`) alongside encoded payload bytes so the spill trigger and
         // `MemoryManager` reservation reflect actual RAM without over-splitting into tiny runs.
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
-        const KEY_REF_OVERHEAD: usize = 64;
         const CHARGE_QUANTUM: usize = 16 * 1024;
 
         // Register lazily on first write so read-only and idle transactions never hoard
@@ -1044,9 +1129,7 @@ impl<'e> Txn<'e> {
             .saturating_add(self.state.delete_preimages_bytes);
         let non_spillable_aux = self
             .state
-            .key_refs
-            .len()
-            .saturating_mul(KEY_REF_OVERHEAD)
+            .key_refs_bytes
             .saturating_add(self.state.indexes.approx_bytes())
             .saturating_add(self.state.undo_bytes);
         let approx_heap = spillable_heap.saturating_add(non_spillable_aux);
@@ -1117,9 +1200,7 @@ impl<'e> Txn<'e> {
 
         let post_spill_aux = self
             .state
-            .key_refs
-            .len()
-            .saturating_mul(KEY_REF_OVERHEAD)
+            .key_refs_bytes
             .saturating_add(self.state.indexes.approx_bytes())
             .saturating_add(self.state.undo_bytes);
         let post_spill_projected = post_spill_aux
@@ -1174,31 +1255,37 @@ impl<'e> Txn<'e> {
             self.state.writes_bytes = 31;
             // All savepoints are pinned to spill runs: drop every Write/OwnKey undo entry
             // (including cancelled keyless insert+delete pairs between earlier pinned savepoints)
-            // while keeping KeyRefAdded and Ddl entries intact.
+            // while keeping KeyRefAdded and Ddl entries intact with exact `undo_bytes`.
             let mut new_undo = Vec::with_capacity(self.state.undo.len());
             let mut next_sp = 0usize;
+            let mut retained_undo_bytes = 0usize;
             for (old_idx, entry) in self.state.undo.drain(..).enumerate() {
                 while next_sp < self.state.savepoints.len()
                     && self.state.savepoints[next_sp].undo_len == old_idx
                 {
                     let mark = &mut self.state.savepoints[next_sp];
                     mark.undo_len = new_undo.len();
-                    mark.undo_bytes = 0;
+                    mark.undo_bytes = retained_undo_bytes;
                     next_sp += 1;
                 }
                 match entry {
                     UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
+                    UndoEntry::KeyRefAdded(kr) => {
+                        retained_undo_bytes =
+                            retained_undo_bytes.saturating_add(Self::key_ref_entry_bytes(&kr.2));
+                        new_undo.push(UndoEntry::KeyRefAdded(kr));
+                    }
                     other => new_undo.push(other),
                 }
             }
             while next_sp < self.state.savepoints.len() {
                 let mark = &mut self.state.savepoints[next_sp];
                 mark.undo_len = new_undo.len();
-                mark.undo_bytes = 0;
+                mark.undo_bytes = retained_undo_bytes;
                 next_sp += 1;
             }
             self.state.undo = new_undo;
-            self.state.undo_bytes = 0;
+            self.state.undo_bytes = retained_undo_bytes;
             return Ok(());
         }
 
@@ -1350,13 +1437,14 @@ impl<'e> Txn<'e> {
 
         let mut new_undo = Vec::with_capacity(self.state.undo.len());
         let mut next_sp = 0usize;
+        let mut retained_undo_bytes = 0usize;
         for (old_idx, entry) in self.state.undo.drain(..).enumerate() {
             while next_sp < self.state.savepoints.len()
                 && self.state.savepoints[next_sp].undo_len == old_idx
             {
                 let mark = &mut self.state.savepoints[next_sp];
                 mark.undo_len = new_undo.len();
-                mark.undo_bytes = 0;
+                mark.undo_bytes = retained_undo_bytes;
                 if next_sp >= first_unpinned {
                     let (wr, kr) = new_marks[next_sp - first_unpinned];
                     mark.writes_bytes = 31;
@@ -1368,13 +1456,18 @@ impl<'e> Txn<'e> {
             }
             match entry {
                 UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
+                UndoEntry::KeyRefAdded(kr) => {
+                    retained_undo_bytes =
+                        retained_undo_bytes.saturating_add(Self::key_ref_entry_bytes(&kr.2));
+                    new_undo.push(UndoEntry::KeyRefAdded(kr));
+                }
                 other => new_undo.push(other),
             }
         }
         while next_sp < self.state.savepoints.len() {
             let mark = &mut self.state.savepoints[next_sp];
             mark.undo_len = new_undo.len();
-            mark.undo_bytes = 0;
+            mark.undo_bytes = retained_undo_bytes;
             if next_sp >= first_unpinned {
                 let (wr, kr) = new_marks[next_sp - first_unpinned];
                 mark.writes_bytes = 31;
@@ -1385,7 +1478,7 @@ impl<'e> Txn<'e> {
             next_sp += 1;
         }
         self.state.undo = new_undo;
-        self.state.undo_bytes = 0;
+        self.state.undo_bytes = retained_undo_bytes;
         Ok(())
     }
 
@@ -1652,10 +1745,14 @@ impl<'e> Txn<'e> {
                 }
                 UndoEntry::KeyRefAdded(entry) => {
                     let key_id = (entry.0, entry.1);
-                    if self.state.key_refs.remove(&entry)
-                        && let Some(cnt) = self.state.key_ref_counts.get_mut(&key_id)
-                    {
-                        *cnt = cnt.saturating_sub(1);
+                    if self.state.key_refs.remove(&entry) {
+                        self.state.key_refs_bytes = self
+                            .state
+                            .key_refs_bytes
+                            .saturating_sub(Self::key_ref_entry_bytes(&entry.2));
+                        if let Some(cnt) = self.state.key_ref_counts.get_mut(&key_id) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
                     }
                 }
                 UndoEntry::Ddl(ddl_mark) => {
@@ -1747,6 +1844,7 @@ impl<'e> Txn<'e> {
                     }
                 }
                 UndoEntry::KeyRefAdded(key_ref) => {
+                    tail_bytes = tail_bytes.saturating_add(Self::key_ref_entry_bytes(&key_ref.2));
                     self.state.undo.push(UndoEntry::KeyRefAdded(key_ref));
                 }
                 UndoEntry::Ddl(ddl_mark) => {
@@ -2988,5 +3086,76 @@ mod unit_tests {
         assert_eq!(tx.scan(t).unwrap().len(), 0);
         tx.rollback_to(sp0);
         assert_eq!(tx.scan(t).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn savepoint_key_ref_promotes_overflow_and_tracks_exact_bytes() {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(rizzdb_log::SimVfs::new(0));
+        let cfg = EngineConfig {
+            write_set_spill_bytes: 64 << 10,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).expect("create");
+        let (parent, _) = engine
+            .create_table(TableDefInput {
+                name: "kr_parent".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                }],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .expect("create parent");
+        let pk_id = rizzdb_core::IndexId::new(0);
+
+        // 1. Under an active savepoint, > 4,096 distinct key_refs must promote to
+        // `key_ref_overflow`, stripping exact entries and `UndoEntry::KeyRefAdded` records.
+        let mut tx = engine.begin();
+        let sp = tx.savepoint();
+        for i in 0..4_100u32 {
+            let s = format!("k{i:06}");
+            let k = Key::from_bytes(s.as_bytes());
+            tx.record_key_ref(parent, pk_id, k);
+        }
+        assert!(
+            tx.state.key_ref_overflow.contains(&(parent, pk_id)),
+            "expected key_ref_overflow promotion under savepoint"
+        );
+        assert!(tx.state.key_refs.is_empty());
+        assert_eq!(tx.state.key_refs_bytes, 0);
+        assert_eq!(tx.state.undo_bytes, 0);
+        assert!(tx.state.undo.is_empty());
+        tx.rollback_to(sp);
+        assert!(tx.state.key_ref_overflow.contains(&(parent, pk_id)));
+
+        // 2. Large keys under a savepoint track actual key bytes in both `key_refs_bytes` and
+        // `undo_bytes`, and `spill_with_savepoints` preserves `KeyRefAdded` `undo_bytes`.
+        let mut tx2 = engine.begin();
+        let sp0 = tx2.savepoint();
+        let big_k = Key::from_bytes(&vec![b'a'; 4096]);
+        let expected_kr_bytes = 64 + 4096;
+        tx2.record_key_ref(parent, pk_id, big_k);
+        assert_eq!(tx2.state.key_refs_bytes, expected_kr_bytes);
+        assert_eq!(tx2.state.undo_bytes, expected_kr_bytes);
+        let sp1 = tx2.savepoint();
+        let big_val = "v".repeat(3 * 1024);
+        for i in 0..30 {
+            let row_val = format!("r{i:03}_{big_val}");
+            tx2.insert(parent, Row::new(vec![Value::text(&row_val)]))
+                .unwrap();
+        }
+        assert!(tx2.state.overlay.is_spilled());
+        assert!(
+            tx2.state.undo_bytes >= expected_kr_bytes,
+            "spill_with_savepoints must preserve retained KeyRefAdded undo_bytes: {}",
+            tx2.state.undo_bytes
+        );
+        tx2.rollback_to(sp1);
+        assert_eq!(tx2.state.key_refs_bytes, expected_kr_bytes);
+        assert_eq!(tx2.state.undo_bytes, expected_kr_bytes);
+        tx2.rollback_to(sp0);
+        assert_eq!(tx2.state.key_refs_bytes, 0);
+        assert_eq!(tx2.state.undo_bytes, 0);
     }
 }
