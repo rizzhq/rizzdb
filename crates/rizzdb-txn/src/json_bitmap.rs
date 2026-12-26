@@ -809,10 +809,10 @@ impl crate::Txn<'_> {
         &self,
         table: TableId,
         column: ColumnId,
+        budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let blob_reader = self.engine.blob_reader.as_ref();
         let mut iter = self.state.overlay.table_iter(table)?;
         let mut seen = 0usize;
@@ -885,7 +885,7 @@ impl crate::Txn<'_> {
         table: TableId,
         col: ColumnId,
         to_fetch: &Candidates,
-        mut on_row: impl FnMut(RowId, Value),
+        mut on_row: impl FnMut(RowId, Value) -> Result<()>,
     ) -> Result<usize> {
         if to_fetch.is_empty() {
             return Ok(0);
@@ -923,7 +923,10 @@ impl crate::Txn<'_> {
                 })?;
             rows_fetched = rows_fetched.saturating_add(batch.row_ids.len());
             for (r, &row_id) in batch.row_ids.iter().enumerate() {
-                on_row(row_id, batch.columns[0].get(r));
+                if (r & 0x3f) == 0 {
+                    self.check_cancel()?;
+                }
+                on_row(row_id, batch.columns[0].get(r))?;
             }
         }
         Ok(rows_fetched)
@@ -956,7 +959,8 @@ impl crate::Txn<'_> {
         let read_ts = self.snapshot.read_ts;
         self.guarded(Some(table), || {
             let snap = self.load_covered_json_bitmap_snapshot(index, table, staged_dropped)?;
-            let (own_bm, own_map) = self.own_json_writes(table, col)?;
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let (own_bm, own_map) = self.own_json_writes(table, col, &mut budget)?;
             let dirty = snap.dirty_after(read_ts);
 
             let res = self.statement();
@@ -980,10 +984,16 @@ impl crate::Txn<'_> {
                 });
             }
             let mut hits = acc.unwrap_or_else(|| snap.live_rows_at_upper());
-
             let mut recheck = dirty;
             recheck.or_assign(&own_bm);
             recheck.or_assign(&uncertain);
+            let bm_bytes = usize::try_from(
+                hits.heap_bytes()
+                    .saturating_add(recheck.heap_bytes())
+                    .saturating_add(uncertain.heap_bytes()),
+            )
+            .unwrap_or(usize::MAX);
+            budget.grow(bm_bytes)?;
 
             if !recheck.is_empty() {
                 let matches_all = |val: &Value| {
@@ -1004,8 +1014,12 @@ impl crate::Txn<'_> {
                     if matches_all(&val) {
                         hits.insert(row_id.sequence);
                     }
+                    Ok(())
                 })?;
-                for (seq, opt_val) in own_map {
+                for (idx, (seq, opt_val)) in own_map.into_iter().enumerate() {
+                    if (idx & 0x3f) == 0 {
+                        self.check_cancel()?;
+                    }
                     if let Some(val) = opt_val
                         && matches_all(&val)
                     {
@@ -1016,6 +1030,145 @@ impl crate::Txn<'_> {
 
             Ok(hits)
         })
+    }
+
+    /// Evaluates range/selection filters and partitions live rows into `(clean_base, recheck,
+    /// sel_bms, own_bm, own_map)` while charging all retained bitmaps to `budget`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_json_count_sets(
+        &self,
+        snap: &JsonBitmapSnapshot,
+        table: TableId,
+        col: ColumnId,
+        base: Option<&Candidates>,
+        base_not: Option<&Candidates>,
+        ranges: &[(String, DataType, ValueRange)],
+        selections: &[(String, Vec<Value>)],
+        count_paths: &[&str],
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<(
+        Candidates,
+        Candidates,
+        Vec<Candidates>,
+        Candidates,
+        HashMap<u64, Option<Value>>,
+    )> {
+        let (own_bm, own_map) = self.own_json_writes(table, col, budget)?;
+        let dirty = snap.dirty_after(self.snapshot.read_ts);
+        let res = self.statement();
+
+        let mut uncertain = Candidates::new();
+        let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
+        for (path, ty, range) in ranges {
+            let (h, u) = snap.match_range(path, *ty, range, res.get())?;
+            uncertain.or_assign(&u);
+            budget.grow(usize::try_from(h.heap_bytes()).unwrap_or(usize::MAX))?;
+            range_bms.push(h);
+        }
+        let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
+        for (path, values) in selections {
+            let (h, u) = snap.match_values(path, values, res.get())?;
+            uncertain.or_assign(&u);
+            budget.grow(usize::try_from(h.heap_bytes()).unwrap_or(usize::MAX))?;
+            sel_bms.push(h);
+        }
+
+        let mut live_or_base = match base {
+            Some(b) => b.and(&snap.live_rows_at_upper()),
+            None => snap.live_rows_at_upper(),
+        };
+        if let Some(not) = base_not {
+            live_or_base.and_not_assign(not);
+        }
+
+        for path in count_paths {
+            let u = snap.path_uncertain_at_upper(path)?;
+            if !u.is_empty() {
+                uncertain.or_assign(&u.and(&live_or_base));
+            }
+        }
+
+        let mut recheck = dirty;
+        recheck.or_assign(&own_bm);
+        recheck.or_assign(&uncertain);
+        if let Some(b) = base {
+            recheck = recheck.and(b);
+        }
+        if let Some(not) = base_not {
+            recheck.and_not_assign(not);
+        }
+
+        let mut clean_base = live_or_base;
+        clean_base.and_not_assign(&recheck);
+        for rbm in &range_bms {
+            clean_base = clean_base.and(rbm);
+        }
+        budget.grow(
+            usize::try_from(
+                clean_base
+                    .heap_bytes()
+                    .saturating_add(recheck.heap_bytes())
+                    .saturating_add(uncertain.heap_bytes()),
+            )
+            .unwrap_or(usize::MAX),
+        )?;
+        Ok((clean_base, recheck, sel_bms, own_bm, own_map))
+    }
+
+    fn clean_path_counts_budgeted(
+        &self,
+        snap: &JsonBitmapSnapshot,
+        path: &str,
+        rows: &Candidates,
+    ) -> Result<BTreeMap<Value, usize>> {
+        let mut dense_budget = rizzdb_core::ReadBudget::new(self.statement());
+        dense_budget.grow(DenseCandidates::estimated_bytes(rows))?;
+        let dense = DenseCandidates::new(rows);
+        snap.clean_path_counts(path, &dense, self.statement().get())
+    }
+
+    fn add_budgeted_count(
+        map: &mut BTreeMap<Value, usize>,
+        key: Value,
+        delta: usize,
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<()> {
+        match map.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                *occ.get_mut() += delta;
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                let eb = rizzdb_core::query_memory::value_bytes(vac.key()).saturating_add(48);
+                budget.grow(eb)?;
+                vac.insert(delta);
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_recheck_and_own_json(
+        &self,
+        table: TableId,
+        col: ColumnId,
+        recheck: &Candidates,
+        own_bm: &Candidates,
+        own_map: HashMap<u64, Option<Value>>,
+        mut eval_row: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<usize> {
+        let to_fetch = recheck.and_not(own_bm);
+        let rows_fetched =
+            self.for_each_recheck_json_row(table, col, &to_fetch, |_, val| eval_row(&val))?;
+        for (idx, (seq, opt_val)) in own_map.into_iter().enumerate() {
+            if (idx & 0x3f) == 0 {
+                self.check_cancel()?;
+            }
+            if recheck.contains(seq)
+                && let Some(val) = opt_val
+            {
+                eval_row(&val)?;
+            }
+        }
+        Ok(rows_fetched)
     }
 
     /// Computes exact disjunctive JSON path facet counts and total matched rows over `index`
@@ -1034,57 +1187,21 @@ impl crate::Txn<'_> {
         counts: &[String],
     ) -> Result<JsonFacetResult> {
         let (table, col, staged_dropped) = self.resolve_json_bitmap_meta(index)?;
-        let read_ts = self.snapshot.read_ts;
         self.guarded(Some(table), || {
             let snap = self.load_covered_json_bitmap_snapshot(index, table, staged_dropped)?;
-            let (own_bm, own_map) = self.own_json_writes(table, col)?;
-            let dirty = snap.dirty_after(read_ts);
-            let res = self.statement();
-
-            let mut uncertain = Candidates::new();
-            let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
-            for (path, ty, range) in ranges {
-                let (h, u) = snap.match_range(path, *ty, range, res.get())?;
-                uncertain.or_assign(&u);
-                range_bms.push(h);
-            }
-            let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
-            for (path, values) in selections {
-                let (h, u) = snap.match_values(path, values, res.get())?;
-                uncertain.or_assign(&u);
-                sel_bms.push(h);
-            }
-
-            let mut live_or_base = match base {
-                Some(b) => b.and(&snap.live_rows_at_upper()),
-                None => snap.live_rows_at_upper(),
-            };
-            if let Some(not) = base_not {
-                live_or_base.and_not_assign(not);
-            }
-
-            for path in counts {
-                let u = snap.path_uncertain_at_upper(path)?;
-                if !u.is_empty() {
-                    uncertain.or_assign(&u.and(&live_or_base));
-                }
-            }
-
-            let mut recheck = dirty;
-            recheck.or_assign(&own_bm);
-            recheck.or_assign(&uncertain);
-            if let Some(b) = base {
-                recheck = recheck.and(b);
-            }
-            if let Some(not) = base_not {
-                recheck.and_not_assign(not);
-            }
-
-            let mut clean_base = live_or_base;
-            clean_base.and_not_assign(&recheck);
-            for rbm in &range_bms {
-                clean_base = clean_base.and(rbm);
-            }
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let count_refs: Vec<&str> = counts.iter().map(String::as_str).collect();
+            let (clean_base, recheck, sel_bms, own_bm, own_map) = self.prepare_json_count_sets(
+                &snap,
+                table,
+                col,
+                base,
+                base_not,
+                ranges,
+                selections,
+                &count_refs,
+                &mut budget,
+            )?;
 
             let mut all_matched = clean_base.clone();
             for sbm in &sel_bms {
@@ -1097,57 +1214,58 @@ impl crate::Txn<'_> {
                 let norm = path.strip_prefix("$.").unwrap_or(path);
                 let mut path_base = clean_base.clone();
                 for ((sel_path, _), sbm) in selections.iter().zip(&sel_bms) {
-                    let sel_norm = sel_path.strip_prefix("$.").unwrap_or(sel_path);
-                    if sel_norm != norm {
+                    if sel_path.strip_prefix("$.").unwrap_or(sel_path) != norm {
                         path_base = path_base.and(sbm);
                     }
                 }
                 let m = if path_base.is_empty() {
                     BTreeMap::new()
                 } else {
-                    let dense = DenseCandidates::new(&path_base);
-                    snap.clean_path_counts(path, &dense, res.get())?
+                    self.clean_path_counts_budgeted(&snap, path, &path_base)?
                 };
+                let map_bytes = m
+                    .keys()
+                    .map(|v| rizzdb_core::query_memory::value_bytes(v).saturating_add(48))
+                    .fold(0usize, usize::saturating_add);
+                budget.grow(map_bytes)?;
                 count_maps.push(m);
             }
 
             let mut rows_fetched = 0usize;
             if !recheck.is_empty() {
-                let mut eval_row = |val: &Value| {
-                    for (path, ty, range) in ranges {
-                        if !match_json_range_row(val, path, *ty, range) {
-                            return;
-                        }
-                    }
-                    let meets: Vec<bool> = selections
-                        .iter()
-                        .map(|(path, vals)| match_json_values_row(val, path, vals))
-                        .collect();
-                    if meets.iter().all(|&m| m) {
-                        matched += 1;
-                    }
-                    for (map, path) in count_maps.iter_mut().zip(counts) {
-                        let norm = path.strip_prefix("$.").unwrap_or(path);
-                        let meets_others = selections
+                rows_fetched = self.for_each_recheck_and_own_json(
+                    table,
+                    col,
+                    &recheck,
+                    &own_bm,
+                    own_map,
+                    |val| {
+                        if !ranges
                             .iter()
-                            .zip(&meets)
-                            .all(|((sp, _), &m)| m || sp.strip_prefix("$.").unwrap_or(sp) == norm);
-                        if meets_others && let Some(sv) = eval_json_scalar(val, path) {
-                            *map.entry(sv).or_default() += 1;
+                            .all(|(p, ty, r)| match_json_range_row(val, p, *ty, r))
+                        {
+                            return Ok(());
                         }
-                    }
-                };
-
-                let to_fetch = recheck.and_not(&own_bm);
-                rows_fetched =
-                    self.for_each_recheck_json_row(table, col, &to_fetch, |_, val| eval_row(&val))?;
-                for (seq, opt_val) in own_map {
-                    if recheck.contains(seq)
-                        && let Some(val) = opt_val
-                    {
-                        eval_row(&val);
-                    }
-                }
+                        let meets: Vec<bool> = selections
+                            .iter()
+                            .map(|(p, vals)| match_json_values_row(val, p, vals))
+                            .collect();
+                        if meets.iter().all(|&m| m) {
+                            matched += 1;
+                        }
+                        for (map, path) in count_maps.iter_mut().zip(counts) {
+                            let norm = path.strip_prefix("$.").unwrap_or(path);
+                            let meets_others =
+                                selections.iter().zip(&meets).all(|((sp, _), &m)| {
+                                    m || sp.strip_prefix("$.").unwrap_or(sp) == norm
+                                });
+                            if meets_others && let Some(sv) = eval_json_scalar(val, path) {
+                                Self::add_budgeted_count(map, sv, 1, &mut budget)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
             }
 
             let out_cols = count_maps
@@ -1188,7 +1306,6 @@ impl crate::Txn<'_> {
             return Ok(None);
         }
         let (table, col, staged_dropped) = self.resolve_json_bitmap_meta(index)?;
-        let read_ts = self.snapshot.read_ts;
         self.guarded(Some(table), || {
             let snap = match self.load_covered_json_bitmap_snapshot(index, table, staged_dropped) {
                 Ok(s) => s,
@@ -1199,52 +1316,19 @@ impl crate::Txn<'_> {
             if target == DataType::Text && snap.path_has_float(path) {
                 return Ok(None);
             }
-            let (own_bm, own_map) = self.own_json_writes(table, col)?;
-            let dirty = snap.dirty_after(read_ts);
-            let res = self.statement();
-
-            let mut uncertain = Candidates::new();
-            let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
-            for (p, ty, range) in ranges {
-                let (h, u) = snap.match_range(p, *ty, range, res.get())?;
-                uncertain.or_assign(&u);
-                range_bms.push(h);
-            }
-            let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
-            for (p, values) in selections {
-                let (h, u) = snap.match_values(p, values, res.get())?;
-                uncertain.or_assign(&u);
-                sel_bms.push(h);
-            }
-
-            let mut live_or_base = match base {
-                Some(b) => b.and(&snap.live_rows_at_upper()),
-                None => snap.live_rows_at_upper(),
-            };
-            if let Some(not) = base_not {
-                live_or_base.and_not_assign(not);
-            }
-
-            let path_u = snap.path_uncertain_at_upper(path)?;
-            if !path_u.is_empty() {
-                uncertain.or_assign(&path_u.and(&live_or_base));
-            }
-
-            let mut recheck = dirty;
-            recheck.or_assign(&own_bm);
-            recheck.or_assign(&uncertain);
-            if let Some(b) = base {
-                recheck = recheck.and(b);
-            }
-            if let Some(not) = base_not {
-                recheck.and_not_assign(not);
-            }
-
-            let mut clean_base = live_or_base;
-            clean_base.and_not_assign(&recheck);
-            for rbm in &range_bms {
-                clean_base = clean_base.and(rbm);
-            }
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let (mut clean_base, recheck, sel_bms, own_bm, own_map) = self
+                .prepare_json_count_sets(
+                    &snap,
+                    table,
+                    col,
+                    base,
+                    base_not,
+                    ranges,
+                    selections,
+                    &[path],
+                    &mut budget,
+                )?;
             for sbm in &sel_bms {
                 clean_base = clean_base.and(sbm);
             }
@@ -1252,8 +1336,7 @@ impl crate::Txn<'_> {
             let clean_matched = usize::try_from(clean_base.len()).unwrap_or(usize::MAX);
             let mut groups: BTreeMap<Value, usize> = BTreeMap::new();
             if clean_matched > 0 {
-                let dense = DenseCandidates::new(&clean_base);
-                let raw_counts = snap.clean_path_counts(path, &dense, res.get())?;
+                let raw_counts = self.clean_path_counts_budgeted(&snap, path, &clean_base)?;
                 let mut accounted = 0usize;
                 for (val, cnt) in raw_counts {
                     if cnt == 0 {
@@ -1261,43 +1344,43 @@ impl crate::Txn<'_> {
                     }
                     accounted = accounted.saturating_add(cnt);
                     let out_v = rizzdb_core::coerce_shredded_scalar(&val, target);
-                    *groups.entry(out_v).or_default() += cnt;
+                    Self::add_budgeted_count(&mut groups, out_v, cnt, &mut budget)?;
                 }
                 if clean_matched > accounted {
-                    *groups.entry(Value::Null).or_default() += clean_matched - accounted;
+                    Self::add_budgeted_count(
+                        &mut groups,
+                        Value::Null,
+                        clean_matched - accounted,
+                        &mut budget,
+                    )?;
                 }
             }
 
             if !recheck.is_empty() {
-                let mut eval_row = |val: &Value| {
-                    for (p, ty, range) in ranges {
-                        if !match_json_range_row(val, p, *ty, range) {
-                            return;
+                self.for_each_recheck_and_own_json(
+                    table,
+                    col,
+                    &recheck,
+                    &own_bm,
+                    own_map,
+                    |val| {
+                        let ok = ranges
+                            .iter()
+                            .all(|(p, ty, r)| match_json_range_row(val, p, *ty, r))
+                            && selections
+                                .iter()
+                                .all(|(p, vals)| match_json_values_row(val, p, vals));
+                        if !ok {
+                            return Ok(());
                         }
-                    }
-                    for (p, vals) in selections {
-                        if !match_json_values_row(val, p, vals) {
-                            return;
-                        }
-                    }
-                    let out_v = match val {
-                        Value::Json(j) => {
-                            rizzdb_core::json_extract_typed(j, path, target).unwrap_or(Value::Null)
-                        }
-                        _ => Value::Null,
-                    };
-                    *groups.entry(out_v).or_default() += 1;
-                };
-
-                let to_fetch = recheck.and_not(&own_bm);
-                self.for_each_recheck_json_row(table, col, &to_fetch, |_, val| eval_row(&val))?;
-                for (seq, opt_val) in own_map {
-                    if recheck.contains(seq)
-                        && let Some(val) = opt_val
-                    {
-                        eval_row(&val);
-                    }
-                }
+                        let out_v = match val {
+                            Value::Json(j) => rizzdb_core::json_extract_typed(j, path, target)
+                                .unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        };
+                        Self::add_budgeted_count(&mut groups, out_v, 1, &mut budget)
+                    },
+                )?;
             }
 
             Ok(Some(groups.into_iter().filter(|(_, n)| *n > 0).collect()))

@@ -947,3 +947,208 @@ fn txn_core_r4_savepoint_seq_overlay_blob_and_bounds() {
         tx.abort();
     }
 }
+
+#[test]
+fn seg_orch_and_index_fmt_bounds_and_cancel_regression() {
+    use rizzdb_core::{BitmapColumn, Json, JsonPathProj};
+    use rizzdb_txn::{FacetRequest, JsonBitmapPred};
+
+    let cfg = EngineConfig {
+        test: TestHooks {
+            work_batch: 16,
+            ..TestHooks::default()
+        },
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(0x99)), cfg).unwrap();
+    let c = |name: &str, data_type| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64),
+                c("cat", DataType::Text),
+                c("body", DataType::Text),
+                c("meta", DataType::Json),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    e.create_ordered_index("ix_cat", t, vec![ColumnId::new(1)], false)
+        .unwrap();
+    let (ix_bm, _) = e
+        .create_bitmap_index(
+            "ix_bm",
+            t,
+            &[BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .unwrap();
+    let (ix_jbm, _) = e
+        .create_json_bitmap_index("ix_jbm", t, ColumnId::new(3))
+        .unwrap();
+    e.create_fulltext_index("ix_fts", t, vec![ColumnId::new(2)])
+        .unwrap();
+
+    let pad = "p".repeat(120);
+    let mut rids = Vec::new();
+    {
+        let mut tx = e.begin();
+        for i in 0..160_i64 {
+            let doc = Json::parse(&format!(r#"{{"tag":"t{}","note":"{pad}"}}"#, i % 40)).unwrap();
+            let rid = tx
+                .insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::text(&format!("cat_{i:04}")),
+                        Value::text(&format!("common_term {pad} w{i}")),
+                        Value::Json(doc),
+                    ]),
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        tx.commit().unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+
+    // 1. `fetch_rows_columns_with_json` and `lookup_by_scan` honor budget and cancellation.
+    {
+        let tx = e.begin_read_only();
+        let _st = tx.enter_statement(account());
+        HELD.with(|h| h.set(0));
+        CAP.with(|c| c.set(1024));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+
+        let err = tx
+            .fetch_rows_columns_with_json(
+                t,
+                &rids,
+                &[ColumnId::new(0), ColumnId::new(2)],
+                &[JsonPathProj {
+                    column: ColumnId::new(3),
+                    path: "tag".to_owned(),
+                    target_type: DataType::Text,
+                }],
+            )
+            .expect_err("tight budget must reject fetch_rows_columns_with_json");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        CAP.with(|c| c.set(64));
+        let err = tx
+            .lookup_by_scan(ix_bm, &Value::text("cat_0001"))
+            .expect_err("tiny budget must reject lookup_by_scan");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.fetch_rows_columns_with_json(t, &rids, &[ColumnId::new(0)], &[]),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        drop(_st);
+    }
+
+    // 2. Own writes + bitmap facets, FTS search, and JSON bitmap eval/facets/group counts all
+    // enforce ReadBudget and cooperative cancellation.
+    {
+        let mut tx = e.begin();
+        for i in 1000..1120_i64 {
+            let doc =
+                Json::parse(&format!(r#"{{"tag":"own_{}","note":"{pad}"}}"#, i % 40)).unwrap();
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("own_cat_{i}")),
+                    Value::text(&format!("common_term {pad} own{i}")),
+                    Value::Json(doc),
+                ]),
+            )
+            .unwrap();
+        }
+        let _st = tx.enter_statement(account());
+        HELD.with(|h| h.set(0));
+        CAP.with(|c| c.set(1024));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+
+        // 2a. Bitmap facet counts (meters own_rows_for_plan + DenseCandidates + counts map).
+        let freq = FacetRequest {
+            table: t,
+            rows: None,
+            rows_not: None,
+            filters: Vec::new(),
+            selections: Vec::new(),
+            counts: vec![rizzdb_txn::IndexColumn::new(ix_bm, 0)],
+        };
+        assert!(matches!(
+            tx.facet_counts_filtered(&freq),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        // 2b. FTS search with own writes + committed row fetch.
+        assert!(matches!(
+            tx.fts_search("ix_fts", "common_term", None, 100),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        // 2c. JSON bitmap eval, facet counts, and SQL group counts.
+        assert!(matches!(
+            tx.json_bitmap_eval(ix_jbm, &[]),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        assert!(matches!(
+            tx.json_bitmap_facet_counts(ix_jbm, None, None, &[], &[], &["tag".to_owned()]),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        assert!(matches!(
+            tx.json_bitmap_sql_group_counts(ix_jbm, None, None, &[], &[], "tag", DataType::Text),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        // 2d. Cooperative cancellation across all three paths.
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.facet_counts_filtered(&freq),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.fts_search("ix_fts", "common_term", None, 50),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            tx.json_bitmap_eval(
+                ix_jbm,
+                &[JsonBitmapPred::Values {
+                    path: "tag",
+                    values: &[Value::text("t0")],
+                }]
+            ),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        drop(_st);
+        tx.abort();
+    }
+}

@@ -1473,7 +1473,7 @@ impl JsonBitmapSegmentReader {
         expect: &JsonSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes) = open_segment(vfs, seg_ref, cache.as_ref())?;
+        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg_ref, cache.as_ref())?;
         let memory = cache.memory();
         let meta = decode_json_meta(
             &opened.name,
@@ -2484,14 +2484,20 @@ impl JsonBitmapSnapshot {
             apply_seg(d, Polarity::Del, &mut by_val, &mut mem)?;
             apply_seg(d, Polarity::Add, &mut by_val, &mut mem)?;
             if !d.meta().live_del.is_empty() {
-                for dst in by_val.values_mut() {
+                for (idx, dst) in by_val.values_mut().enumerate() {
+                    if (idx & 0xFF) == 0 {
+                        res.check_cancel()?;
+                    }
                     dst.and_not_assign(&d.meta().live_del);
                 }
             }
         }
         for m in self.mem_deltas() {
             res.check_cancel()?;
-            for (k, bm) in m.path_del_entries(path) {
+            for (idx, (k, bm)) in m.path_del_entries(path).enumerate() {
+                if (idx & 0xFF) == 0 {
+                    res.check_cancel()?;
+                }
                 if let JsonSubKey::Scalar(v) = &k.sub
                     && predicate(v)
                     && let Some(dst) = by_val.get_mut(v)
@@ -2510,7 +2516,10 @@ impl JsonBitmapSnapshot {
                 }
             }
             if !m.live_del.is_empty() {
-                for dst in by_val.values_mut() {
+                for (idx, dst) in by_val.values_mut().enumerate() {
+                    if (idx & 0xFF) == 0 {
+                        res.check_cancel()?;
+                    }
                     dst.and_not_assign_pbitmap(&m.live_del);
                 }
             }
@@ -2552,11 +2561,17 @@ impl JsonBitmapSnapshot {
                 return self.effective_key_and_uncertain(path, &JsonKey::scalar(path, v.clone()));
             }
         }
+        let mut mem = rizzdb_core::ctx::Reservation::new(res);
         let uncertain = self.path_uncertain_at_upper(path)?;
+        let unc_bytes = usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX);
+        if unc_bytes > 0 {
+            mem.grow(unc_bytes)?;
+        }
         if type_mask == 0 {
             return Ok((Candidates::new(), uncertain));
         }
         let mut hits: Option<Candidates> = None;
+        let mut hits_bytes = 0usize;
         let mut need_text_coercion: Vec<&Value> = Vec::new();
         let mut need_float_i64_ranges: Vec<(i64, i64, rizzdb_core::F64)> = Vec::new();
 
@@ -2567,6 +2582,13 @@ impl JsonBitmapSnapshot {
             match &mut hits {
                 Some(acc) => acc.or_assign(&bm),
                 None => hits = Some(bm),
+            }
+            if let Some(acc) = &hits {
+                let new_b = usize::try_from(acc.heap_bytes()).unwrap_or(usize::MAX);
+                if new_b > hits_bytes {
+                    mem.grow(new_b - hits_bytes)?;
+                    hits_bytes = new_b;
+                }
             }
             match v {
                 Value::Float64(f) if (type_mask & TYPE_INT64) != 0 => {
@@ -2579,6 +2601,12 @@ impl JsonBitmapSnapshot {
                                 ))?;
                                 if let Some(acc) = &mut hits {
                                     acc.or_assign(&bm);
+                                    let new_b =
+                                        usize::try_from(acc.heap_bytes()).unwrap_or(usize::MAX);
+                                    if new_b > hits_bytes {
+                                        mem.grow(new_b - hits_bytes)?;
+                                        hits_bytes = new_b;
+                                    }
                                 }
                             }
                         } else {
@@ -2612,6 +2640,10 @@ impl JsonBitmapSnapshot {
                 false
             })?;
             hits.or_assign(&extra);
+            let new_b = usize::try_from(hits.heap_bytes()).unwrap_or(usize::MAX);
+            if new_b > hits_bytes {
+                mem.grow(new_b - hits_bytes)?;
+            }
         }
 
         Ok((hits, uncertain))
@@ -3129,12 +3161,13 @@ fn decode_json_meta(
         false,
         &mut meta_guard,
     )?;
-    let parse_block_dir = |r: &mut Reader<'_>| {
+    let parse_block_dir = |r: &mut Reader<'_>, guard: &mut rizzdb_core::MemoryGuard| {
         get_key_block_dir(
             r,
             file,
             data_start,
             data_end,
+            guard,
             |r| get_json_key(file, r),
             |r, offset, len, first_key, last_key| {
                 let type_mask = r.u8().map_err(|e| seg_decode_err(file, e))?;
@@ -3153,10 +3186,15 @@ fn decode_json_meta(
                     },
                 ))
             },
+            |e: &JsonBlockDirEntry| {
+                (std::mem::size_of::<JsonBlockDirEntry>() as u64)
+                    .saturating_add(e.first_key.heap_bytes())
+                    .saturating_add(e.last_key.heap_bytes())
+            },
         )
     };
-    let add_blocks = parse_block_dir(&mut r)?;
-    let del_blocks = parse_block_dir(&mut r)?;
+    let add_blocks = parse_block_dir(&mut r, &mut meta_guard)?;
+    let del_blocks = parse_block_dir(&mut r, &mut meta_guard)?;
     if is_base && (!del_blocks.is_empty() || !live_del.is_empty() || !overflow_any_del.is_empty()) {
         return Err(corrupted(
             file,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{ColumnId, IndexId, Result, TableId, Timestamp};
 
-use crate::fts::automaton::{Lev1Automaton, for_each_edit_distance_one};
+use crate::fts::automaton::{for_each_edit_distance_one, is_damerau_lev1_chars};
 use crate::fts::tokenize::parse_query;
 use crate::pbitmap::Candidates;
 
@@ -578,57 +578,106 @@ impl<'a> LayerPlan<'a> {
             return Ok(out);
         }
 
-        let mut names: BTreeMap<String, ()> = BTreeMap::new();
-        // Fast path: enumerate all Damerau-Levenshtein-1 edits and probe Bloom filters / deltas,
-        // verifying liveness against layer masks before counting toward the expansion cap.
-        if tok.len() <= 30 && tok.is_ascii() {
-            let mut probe_err: Option<rizzdb_core::Error> = None;
-            let mut seen_blocks: HashMap<(usize, usize), Arc<Vec<FtsDictEntry>>> = HashMap::new();
-            for_each_edit_distance_one(tok, |cand| {
-                if names.contains_key(cand) {
-                    return true;
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        fn insert_top_k(
+            names: &mut std::collections::BTreeSet<String>,
+            term: &str,
+            held: &mut Reservation<'_>,
+        ) -> Result<()> {
+            if names.contains(term) {
+                return Ok(());
+            }
+            if names.len() >= MAX_TYPO_EXPANSIONS {
+                if let Some(last) = names.last()
+                    && term >= last.as_str()
+                {
+                    return Ok(());
                 }
-                for (li, (layer, mask)) in self.layers.iter().zip(self.masks.iter()).enumerate() {
-                    match layer {
-                        Layer::Seg(s) => {
-                            let Some(bidx) = s.block_for_term(cand) else {
-                                continue;
-                            };
-                            if !s.meta().dict_dir[bidx].bloom.may_contain(cand) {
-                                continue;
+                if let Some(evicted) = names.pop_last() {
+                    held.shrink(evicted.len().saturating_add(48));
+                }
+            }
+            held.grow(term.len().saturating_add(48))?;
+            names.insert(term.to_owned());
+            Ok(())
+        }
+
+        // Fast path: enumerate Damerau-Levenshtein-1 edits for short ASCII tokens, streaming
+        // one dict block at a time per segment layer (no unbounded `seen_blocks` cache) and
+        // maintaining the lexicographically smallest `MAX_TYPO_EXPANSIONS` live terms.
+        if tok.len() <= 30 && tok.is_ascii() {
+            for (layer, mask) in self.layers.iter().zip(self.masks.iter()) {
+                res.check_cancel()?;
+                match layer {
+                    Layer::Seg(s) => {
+                        let mut hit_cands: Vec<(usize, String)> = Vec::new();
+                        let mut cancel_err: Option<rizzdb_core::Error> = None;
+                        let mut edits_seen = 0usize;
+                        for_each_edit_distance_one(tok, |cand| {
+                            edits_seen += 1;
+                            if (edits_seen & 0xff) == 0
+                                && let Err(e) = res.check_cancel()
+                            {
+                                cancel_err = Some(e);
+                                return false;
                             }
-                            let blk = match seen_blocks.get(&(li, bidx)) {
-                                Some(b) => Arc::clone(b),
-                                None => match s.read_dict_block(bidx) {
-                                    Ok(b) => {
-                                        seen_blocks.insert((li, bidx), Arc::clone(&b));
-                                        b
-                                    }
-                                    Err(e) => {
-                                        probe_err = Some(e);
-                                        return false;
-                                    }
-                                },
+                            if let Some(bidx) = s.block_for_term(cand)
+                                && s.meta().dict_dir[bidx].bloom.may_contain(cand)
+                            {
+                                hit_cands.push((bidx, cand.to_owned()));
+                            }
+                            true
+                        });
+                        if let Some(e) = cancel_err {
+                            return Err(e);
+                        }
+                        hit_cands.sort_unstable();
+                        hit_cands.dedup();
+                        let mut cur_blk: Option<(usize, Arc<Vec<FtsDictEntry>>)> = None;
+                        for (bidx, cand) in hit_cands {
+                            if names.len() >= MAX_TYPO_EXPANSIONS
+                                && names
+                                    .last()
+                                    .is_some_and(|last| cand.as_str() >= last.as_str())
+                            {
+                                break;
+                            }
+                            res.check_cancel()?;
+                            let blk = match &cur_blk {
+                                Some((i, b)) if *i == bidx => Arc::clone(b),
+                                _ => {
+                                    let b = s.read_dict_block(bidx)?;
+                                    cur_blk = Some((bidx, Arc::clone(&b)));
+                                    b
+                                }
                             };
-                            if let Ok(idx) = blk.binary_search_by(|e| e.term.as_ref().cmp(cand)) {
+                            if let Ok(idx) =
+                                blk.binary_search_by(|e| e.term.as_ref().cmp(cand.as_str()))
+                            {
                                 let is_live = if mask.is_empty() {
                                     true
                                 } else {
-                                    match s.read_all_posting(blk[idx].all) {
-                                        Ok(p) => p.subtract_docs(mask).is_some(),
-                                        Err(e) => {
-                                            probe_err = Some(e);
-                                            return false;
-                                        }
-                                    }
+                                    s.read_all_posting(blk[idx].all)?
+                                        .subtract_docs(mask)
+                                        .is_some()
                                 };
                                 if is_live {
-                                    names.insert(cand.to_owned(), ());
-                                    break;
+                                    insert_top_k(&mut names, &cand, held)?;
                                 }
                             }
                         }
-                        Layer::Delta(d) => {
+                    }
+                    Layer::Delta(d) => {
+                        let mut loop_err: Option<rizzdb_core::Error> = None;
+                        let mut edits_seen = 0usize;
+                        for_each_edit_distance_one(tok, |cand| {
+                            edits_seen += 1;
+                            if (edits_seen & 0xff) == 0
+                                && let Err(e) = res.check_cancel()
+                            {
+                                loop_err = Some(e);
+                                return false;
+                            }
                             let key: Arc<str> = Arc::from(cand);
                             if let Some(td) = d.terms.get(&key) {
                                 let is_live = if mask.is_empty() {
@@ -638,21 +687,21 @@ impl<'a> LayerPlan<'a> {
                                         .iter()
                                         .any(|(&doc_id, _)| !mask.contains(doc_id))
                                 };
-                                if is_live {
-                                    names.insert(cand.to_owned(), ());
-                                    break;
+                                if is_live && let Err(e) = insert_top_k(&mut names, cand, held) {
+                                    loop_err = Some(e);
+                                    return false;
                                 }
                             }
+                            true
+                        });
+                        if let Some(e) = loop_err {
+                            return Err(e);
                         }
                     }
                 }
-                names.len() < MAX_TYPO_EXPANSIONS * 2
-            });
-            if let Some(e) = probe_err {
-                return Err(e);
             }
-        } else if let Some(auto) = Lev1Automaton::new(tok.as_bytes()) {
-            // Fallback automaton scan for long tokens (> 30 bytes).
+        } else {
+            // Character-level Damerau-Levenshtein-1 fallback for long (> 30 B) or non-ASCII tokens.
             for (layer, mask) in self.layers.iter().zip(self.masks.iter()) {
                 res.check_cancel()?;
                 match layer {
@@ -661,38 +710,49 @@ impl<'a> LayerPlan<'a> {
                             if (bidx & 0x7) == 0 {
                                 res.check_cancel()?;
                             }
+                            if names.len() >= MAX_TYPO_EXPANSIONS
+                                && names.last().is_some_and(|last| {
+                                    s.meta().dict_dir[bidx].first_term.as_ref() >= last.as_str()
+                                })
+                            {
+                                break;
+                            }
                             let blk = s.read_dict_block(bidx)?;
-                            for e in blk.iter() {
-                                let mut st = auto.start();
-                                for &b in e.term.as_bytes() {
-                                    st = auto.accept(st, b);
-                                    if !auto.can_match(st) {
-                                        break;
-                                    }
+                            for (eidx, e) in blk.iter().enumerate() {
+                                if (eidx & 0xff) == 0 {
+                                    res.check_cancel()?;
                                 }
-                                if auto.is_match(st) {
+                                if names.len() >= MAX_TYPO_EXPANSIONS
+                                    && names
+                                        .last()
+                                        .is_some_and(|last| e.term.as_ref() >= last.as_str())
+                                {
+                                    break;
+                                }
+                                if is_damerau_lev1_chars(tok, e.term.as_ref()) {
                                     let is_live = if mask.is_empty() {
                                         true
                                     } else {
                                         s.read_all_posting(e.all)?.subtract_docs(mask).is_some()
                                     };
                                     if is_live {
-                                        names.insert(e.term.to_string(), ());
+                                        insert_top_k(&mut names, e.term.as_ref(), held)?;
                                     }
                                 }
                             }
                         }
                     }
                     Layer::Delta(d) => {
-                        for (t, td) in d.terms.iter() {
-                            let mut st = auto.start();
-                            for &b in t.as_bytes() {
-                                st = auto.accept(st, b);
-                                if !auto.can_match(st) {
-                                    break;
-                                }
+                        for (tidx, (t, td)) in d.terms.iter().enumerate() {
+                            if (tidx & 0xff) == 0 {
+                                res.check_cancel()?;
                             }
-                            if auto.is_match(st) {
+                            if names.len() >= MAX_TYPO_EXPANSIONS
+                                && names.last().is_some_and(|last| t.as_ref() >= last.as_str())
+                            {
+                                break;
+                            }
+                            if is_damerau_lev1_chars(tok, t.as_ref()) {
                                 let is_live = if mask.is_empty() {
                                     !td.positions.is_empty()
                                 } else {
@@ -701,7 +761,7 @@ impl<'a> LayerPlan<'a> {
                                         .any(|(&doc_id, _)| !mask.contains(doc_id))
                                 };
                                 if is_live {
-                                    names.insert(t.to_string(), ());
+                                    insert_top_k(&mut names, t.as_ref(), held)?;
                                 }
                             }
                         }
@@ -711,7 +771,7 @@ impl<'a> LayerPlan<'a> {
         }
 
         let mut out = Vec::new();
-        for term in names.into_keys() {
+        for term in names {
             if out.len() >= MAX_TYPO_EXPANSIONS {
                 break;
             }
@@ -1204,20 +1264,19 @@ impl FtsSnapshot {
 
         // Compute candidate intersection (avoiding cloning single-token bitmap when `!need_matched`).
         let mut matched_set = if let Some(f) = filter {
-            MatchedSet::Owned(intersect_with_filter64(&resolved, f, res)?)
+            MatchedSet::Owned(intersect_with_filter64(&resolved, f, res, &mut held)?)
         } else if resolved.len() == 1 && parsed.phrases.is_empty() && !need_matched {
             MatchedSet::Borrowed(resolved[0].bitmap.as_ref())
         } else if resolved.len() == 1 {
-            MatchedSet::Owned(resolved[0].bitmap.as_ref().clone())
-        } else {
-            MatchedSet::Owned(intersect_resolved64(&resolved, res)?)
-        };
-        if matches!(matched_set, MatchedSet::Owned(_)) {
-            let mb = usize::try_from(matched_set.as_ref().heap_bytes()).unwrap_or(usize::MAX);
+            let mb =
+                usize::try_from(resolved[0].bitmap.as_ref().heap_bytes()).unwrap_or(usize::MAX);
             if mb > 0 {
                 held.grow(mb)?;
             }
-        }
+            MatchedSet::Owned(resolved[0].bitmap.as_ref().clone())
+        } else {
+            MatchedSet::Owned(intersect_resolved64(&resolved, res, &mut held)?)
+        };
 
         if !parsed.phrases.is_empty() && !matched_set.as_ref().is_empty() {
             let filtered = filter_phrases64(
@@ -1287,19 +1346,39 @@ fn build_resolved_token64(
             expanded,
         }));
     }
+    let mut charged = 0usize;
     let mut union_bm = match &exact {
-        Some((all, _)) => all.bm.as_ref().clone(),
+        Some((all, _)) => {
+            let b = usize::try_from(all.bm.as_ref().heap_bytes()).unwrap_or(usize::MAX);
+            if b > 0 {
+                held.grow(b)?;
+                charged = b;
+            }
+            all.bm.as_ref().clone()
+        }
         None => Candidates::new(),
     };
     for (p, _, _) in &expanded {
+        let add_est = usize::try_from(p.bm.as_ref().heap_bytes()).unwrap_or(usize::MAX);
+        if add_est > 0 {
+            held.grow(add_est)?;
+            charged = charged.saturating_add(add_est);
+        }
         union_bm.or_assign(p.bm.as_ref());
+        let actual = usize::try_from(union_bm.heap_bytes()).unwrap_or(usize::MAX);
+        if actual < charged {
+            held.shrink(charged - actual);
+            charged = actual;
+        } else if actual > charged {
+            held.grow(actual - charged)?;
+            charged = actual;
+        }
     }
     if union_bm.is_empty() {
+        if charged > 0 {
+            held.shrink(charged);
+        }
         return Ok(None);
-    }
-    let bytes = usize::try_from(union_bm.heap_bytes()).unwrap_or(usize::MAX);
-    if bytes > 0 {
-        held.grow(bytes)?;
     }
     Ok(Some(ResolvedToken64 {
         bitmap: Arc::new(union_bm),
@@ -1308,15 +1387,32 @@ fn build_resolved_token64(
     }))
 }
 
-fn intersect_resolved64(resolved: &[ResolvedToken64], res: &dyn Resources) -> Result<Candidates> {
+fn intersect_resolved64(
+    resolved: &[ResolvedToken64],
+    res: &dyn Resources,
+    held: &mut Reservation<'_>,
+) -> Result<Candidates> {
     debug_assert!(!resolved.is_empty());
+    let mut charged =
+        usize::try_from(resolved[0].bitmap.as_ref().heap_bytes()).unwrap_or(usize::MAX);
+    if charged > 0 {
+        held.grow(charged)?;
+    }
     let mut acc = resolved[0].bitmap.as_ref().clone();
     for rt in resolved.iter().skip(1) {
         res.check_cancel()?;
         if acc.is_empty() {
             break;
         }
-        acc = acc.and(rt.bitmap.as_ref());
+        let next = acc.and(rt.bitmap.as_ref());
+        let next_b = usize::try_from(next.heap_bytes()).unwrap_or(usize::MAX);
+        if next_b > charged {
+            held.grow(next_b - charged)?;
+        } else if next_b < charged {
+            held.shrink(charged - next_b);
+        }
+        charged = next_b;
+        acc = next;
     }
     Ok(acc)
 }
@@ -1325,29 +1421,54 @@ fn intersect_with_filter64(
     resolved: &[ResolvedToken64],
     filter: &Candidates,
     res: &dyn Resources,
+    held: &mut Reservation<'_>,
 ) -> Result<Candidates> {
-    let acc = if filter.len() <= resolved[0].bitmap_len() {
-        let mut a = filter.clone();
-        for rt in resolved {
-            res.check_cancel()?;
-            if a.is_empty() {
-                break;
-            }
-            a = a.and(rt.bitmap.as_ref());
+    let mut charged;
+    let mut a = if filter.len() <= resolved[0].bitmap_len() {
+        charged = usize::try_from(filter.heap_bytes()).unwrap_or(usize::MAX);
+        if charged > 0 {
+            held.grow(charged)?;
         }
-        a
+        filter.clone()
     } else {
-        let mut a = resolved[0].bitmap.as_ref().and(filter);
-        for rt in resolved.iter().skip(1) {
-            res.check_cancel()?;
-            if a.is_empty() {
-                break;
-            }
-            a = a.and(rt.bitmap.as_ref());
+        let est = usize::try_from(
+            resolved[0]
+                .bitmap
+                .as_ref()
+                .heap_bytes()
+                .min(filter.heap_bytes()),
+        )
+        .unwrap_or(usize::MAX);
+        if est > 0 {
+            held.grow(est)?;
         }
-        a
+        let out = resolved[0].bitmap.as_ref().and(filter);
+        let actual = usize::try_from(out.heap_bytes()).unwrap_or(usize::MAX);
+        if actual > est {
+            held.grow(actual - est)?;
+        } else if actual < est {
+            held.shrink(est - actual);
+        }
+        charged = actual;
+        out
     };
-    Ok(acc)
+    let skip = usize::from(filter.len() > resolved[0].bitmap_len());
+    for rt in resolved.iter().skip(skip) {
+        res.check_cancel()?;
+        if a.is_empty() {
+            break;
+        }
+        let next = a.and(rt.bitmap.as_ref());
+        let next_b = usize::try_from(next.heap_bytes()).unwrap_or(usize::MAX);
+        if next_b > charged {
+            held.grow(next_b - charged)?;
+        } else if next_b < charged {
+            held.shrink(charged - next_b);
+        }
+        charged = next_b;
+        a = next;
+    }
+    Ok(a)
 }
 
 fn filter_phrases64(
@@ -1358,6 +1479,7 @@ fn filter_phrases64(
     held: &mut Reservation<'_>,
 ) -> Result<Candidates> {
     let mut pos_cache: HashMap<&str, Arc<PositionList64>> = HashMap::new();
+    let mut matched_bytes = usize::try_from(matched.heap_bytes()).unwrap_or(usize::MAX);
     for phrase in phrases {
         if matched.is_empty() {
             break;
@@ -1365,6 +1487,9 @@ fn filter_phrases64(
         for term in phrase {
             if !pos_cache.contains_key(term.as_str()) {
                 let Some(pl) = plan.resolve_positions(term.as_str(), held)? else {
+                    if matched_bytes > 0 {
+                        held.shrink(matched_bytes);
+                    }
                     return Ok(Candidates::new());
                 };
                 pos_cache.insert(term.as_str(), pl);
@@ -1375,15 +1500,31 @@ fn filter_phrases64(
             .map(|t| pos_cache[t.as_str()].as_ref())
             .collect();
         let mut next = Candidates::new();
+        let mut next_bytes = 0usize;
         for (idx, doc_id) in matched.iter().enumerate() {
             if (idx & 0x3f) == 0 {
                 res.check_cancel()?;
+                let cur = usize::try_from(next.heap_bytes()).unwrap_or(usize::MAX);
+                if cur > next_bytes {
+                    held.grow(cur - next_bytes)?;
+                    next_bytes = cur;
+                }
             }
             if doc_matches_phrase64(doc_id, &lists) {
                 next.insert(doc_id);
             }
         }
+        let final_next = usize::try_from(next.heap_bytes()).unwrap_or(usize::MAX);
+        if final_next > next_bytes {
+            held.grow(final_next - next_bytes)?;
+            next_bytes = final_next;
+        }
+        drop(matched);
+        if matched_bytes > 0 {
+            held.shrink(matched_bytes);
+        }
         matched = next;
+        matched_bytes = next_bytes;
     }
     Ok(matched)
 }
@@ -1820,6 +1961,10 @@ fn score_single_tier64(
         let mut iter = rb.iter();
         let mut pending = iter.next();
         while let Some(lo) = pending {
+            checked += 1;
+            if (checked & 0xff) == 0 {
+                res.check_cancel()?;
+            }
             let doc_id = chunk_base | u64::from(lo);
             while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
                 block_idx += 1;
@@ -2472,6 +2617,10 @@ fn score_multi_on_base64(
             let mut iter = rb.iter();
             let mut pending = iter.next();
             while let Some(lo) = pending {
+                checked += 1;
+                if (checked & 0xff) == 0 {
+                    res.check_cancel()?;
+                }
                 let doc_id = chunk_base | u64::from(lo);
                 while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
                     block_idx += 1;
@@ -2659,6 +2808,10 @@ fn score_multi_on_base64(
         let mut iter = rb.iter();
         let mut pending = iter.next();
         while let Some(lo) = pending {
+            checked += 1;
+            if (checked & 0xff) == 0 {
+                res.check_cancel()?;
+            }
             let doc_id = chunk_base | u64::from(lo);
             while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
                 block_idx += 1;

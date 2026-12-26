@@ -1268,10 +1268,13 @@ impl Engine {
 type FtsExecOutput = (u64, Candidates, Vec<(RowId, f32)>, bool);
 
 impl crate::Txn<'_> {
-    fn own_fts_writes(&self, table: TableId) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
+    fn own_fts_writes(
+        &self,
+        table: TableId,
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut iter = self.state.overlay.table_iter(table)?;
         let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {
@@ -1331,7 +1334,8 @@ impl crate::Txn<'_> {
             })));
         }
 
-        let (own_bm, own_map) = self.own_fts_writes(table)?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let (own_bm, own_map) = self.own_fts_writes(table, &mut own_budget)?;
         let dirty = snap.dirty_after(read_ts);
 
         if dirty.is_empty() && own_bm.is_empty() {
@@ -1561,37 +1565,62 @@ impl crate::Txn<'_> {
                 return Ok(hits);
             }
 
-            let (_, own_map) = self.own_fts_writes(table)?;
+            let mut fetch_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let (_, own_map) = self.own_fts_writes(table, &mut fetch_budget)?;
             let mut sorted_ids: Vec<RowId> = top_docs
                 .iter()
                 .filter_map(|&(id, _)| (!own_map.contains_key(&id.sequence)).then_some(id))
                 .collect();
             sorted_ids.sort_unstable();
             sorted_ids.dedup();
-            let by_id: HashMap<RowId, Row> = if sorted_ids.is_empty() {
-                HashMap::new()
-            } else {
+            fetch_budget.grow(
+                sorted_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RowId>()),
+            )?;
+            let mut by_id: HashMap<RowId, Row> = HashMap::new();
+            if !sorted_ids.is_empty() {
                 let conform = self.conformer(table)?;
-                self.reader_of(table)
-                    .multi_get(
-                        self.snapshot().read_ts,
-                        &sorted_ids,
-                        Projection::Rows,
-                        crate::table::ReadCache::Fill,
-                    )?
-                    .into_rows()
-                    .into_iter()
-                    .map(|(id, _ts, row)| (id, conform.row(row)))
-                    .collect()
-            };
-            for (id, score) in top_docs {
+                let reader = self.reader_of(table);
+                let chunk_len = self.engine.work_batch().max(1);
+                for part in sorted_ids.chunks(chunk_len) {
+                    self.check_cancel()?;
+                    let fetched = reader
+                        .multi_get(
+                            self.snapshot().read_ts,
+                            part,
+                            Projection::Rows,
+                            crate::table::ReadCache::Fill,
+                        )?
+                        .into_rows();
+                    for (id, _ts, row) in fetched {
+                        let conformed = conform.row(row);
+                        fetch_budget.grow(32usize.saturating_add(
+                            rizzdb_core::query_memory::row_entry_bytes(&conformed),
+                        ))?;
+                        by_id.insert(id, conformed);
+                    }
+                }
+            }
+            for (idx, (id, score)) in top_docs.into_iter().enumerate() {
+                if (idx & 0x3f) == 0 {
+                    self.check_cancel()?;
+                }
                 if let Some(opt_row) = own_map.get(&id.sequence) {
                     if let Some(row) = opt_row {
-                        hits.rows.push((score, self.resolve_row(row.clone())?));
+                        let resolved = self.resolve_row(row.clone())?;
+                        fetch_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                        hits.rows.push((score, resolved));
                         hits.ids.push(id);
                     }
-                } else if let Some(row) = by_id.get(&id) {
-                    hits.rows.push((score, self.resolve_row(row.clone())?));
+                } else if let Some(row) = by_id.remove(&id) {
+                    let before = rizzdb_core::query_memory::row_entry_bytes(&row);
+                    let resolved = self.resolve_row(row)?;
+                    let after = rizzdb_core::query_memory::row_entry_bytes(&resolved);
+                    if after > before {
+                        fetch_budget.grow(after - before)?;
+                    }
+                    hits.rows.push((score, resolved));
                     hits.ids.push(id);
                 }
             }

@@ -465,6 +465,34 @@ impl DenseCandidates {
         Self { chunks }
     }
 
+    /// Approximate heap bytes that [`DenseCandidates::new`] will allocate for `set`.
+    #[must_use]
+    pub fn estimated_bytes(set: &Candidates) -> usize {
+        let mut dense_left = DENSE_MAX_CHUNKS;
+        let mut bytes = 0usize;
+        for (_, c) in set.chunks() {
+            bytes = bytes.saturating_add(c.serialized_size()).saturating_add(64);
+            if c.len() <= DENSE_PROBE && dense_left > 0 {
+                dense_left -= 1;
+                bytes = bytes.saturating_add(8_192);
+            }
+        }
+        bytes
+    }
+
+    /// Approximate heap bytes held by `self`.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.chunks
+            .values()
+            .map(|(bm, comp)| {
+                bm.serialized_size()
+                    .saturating_add(comp.as_ref().map_or(0, RoaringBitmap::serialized_size))
+                    .saturating_add(64)
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// `|b ∩ self|`, as [`Candidates::and_len`].
     pub fn and_len(&self, b: &PBitmap) -> u64 {
         let pair = |c: &RoaringBitmap, (e, complement): &DenseChunk| match complement {

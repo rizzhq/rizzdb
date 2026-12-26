@@ -144,7 +144,8 @@ impl Txn<'_> {
         // One root per involved index, each covering `read_ts` (ADR-0032 decision 3: no common
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
-        let own_resolved = self.own_rows_for_plan(r.table, &plan)?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let own_resolved = self.own_rows_for_plan(r.table, &plan, &mut own_budget)?;
         let own: Vec<OwnRow<'_>> = own_resolved
             .iter()
             .map(|(id, row)| OwnRow {
@@ -208,10 +209,16 @@ impl Txn<'_> {
     fn own_rows_cow(
         &self,
         t: TableId,
+        budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<Vec<(RowId, Option<std::borrow::Cow<'_, rizzdb_core::Row>>)>> {
         let mut iter = self.state.overlay.table_iter(t)?;
         let mut out = Vec::new();
+        let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {
+            if (seen & 0xff) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
             let row = match op {
                 std::borrow::Cow::Borrowed(
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
@@ -221,6 +228,11 @@ impl Txn<'_> {
                 ) => Some(std::borrow::Cow::Owned(row)),
                 _ => None,
             };
+            let entry_bytes = 64usize.saturating_add(match &row {
+                Some(std::borrow::Cow::Owned(r)) => rizzdb_core::query_memory::row_entry_bytes(r),
+                _ => 0,
+            });
+            budget.grow(entry_bytes)?;
             out.push((id, row));
         }
         Ok(out)
@@ -232,6 +244,7 @@ impl Txn<'_> {
         &self,
         t: TableId,
         plan: &FacetPlan,
+        budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<Vec<(RowId, Option<std::borrow::Cow<'_, rizzdb_core::Row>>)>> {
         let cols: Vec<ColumnId> = plan
             .indexes()
@@ -241,7 +254,12 @@ impl Txn<'_> {
         let reader = self.engine.blob_reader.as_ref();
         let mut iter = self.state.overlay.table_iter(t)?;
         let mut out = Vec::new();
+        let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {
+            if (seen & 0xff) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
             let row = match op {
                 std::borrow::Cow::Borrowed(
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
@@ -253,6 +271,11 @@ impl Txn<'_> {
                 )),
                 _ => None,
             };
+            let entry_bytes = 64usize.saturating_add(match &row {
+                Some(std::borrow::Cow::Owned(r)) => rizzdb_core::query_memory::row_entry_bytes(r),
+                _ => 0,
+            });
+            budget.grow(entry_bytes)?;
             out.push((id, row));
         }
         Ok(out)
@@ -318,7 +341,8 @@ impl Txn<'_> {
         let r = s.as_request();
         let (table, plan) = self.facet_plan(&r)?;
         let sets = self.facet_sets(&plan, &r, wait)?;
-        let own_resolved = self.own_rows_for_plan(s.table, &plan)?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let own_resolved = self.own_rows_for_plan(s.table, &plan, &mut own_budget)?;
         let own: Vec<OwnRow<'_>> = own_resolved
             .iter()
             .map(|(id, row)| OwnRow {
@@ -384,7 +408,8 @@ impl Txn<'_> {
         let plan = self.facet_plan(&s.as_request()).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "bitmap_estimate of an invalid scan")?;
         let roots = self.estimate_roots(&plan)?;
-        let own_buf = self.own_rows_cow(s.table).ok()?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let own_buf = self.own_rows_cow(s.table, &mut own_budget).ok()?;
         let own: Vec<OwnRow<'_>> = own_buf
             .iter()
             .map(|(id, row)| OwnRow {
@@ -485,7 +510,8 @@ impl Txn<'_> {
             let (table, plan) = self.facet_plan(r)?;
             plan.debug_assert_fetches_conditions(r, columns);
             let sets = self.facet_sets(&plan, r, wait)?;
-            let own_buf = self.own_rows_cow(r.table)?;
+            let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let own_buf = self.own_rows_cow(r.table, &mut own_budget)?;
             let own: Vec<OwnRow<'_>> = own_buf
                 .iter()
                 .map(|(id, row)| OwnRow {
@@ -559,7 +585,8 @@ impl Txn<'_> {
         self.guarded(Some(r.table), || {
             let (_table, plan) = self.facet_plan(r)?;
             let sets = self.facet_sets(&plan, r, wait)?;
-            let own_buf = self.own_rows_cow(r.table)?;
+            let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let own_buf = self.own_rows_cow(r.table, &mut own_budget)?;
             let own: Vec<OwnRow<'_>> = own_buf
                 .iter()
                 .map(|(id, row)| OwnRow {
@@ -641,7 +668,8 @@ impl Txn<'_> {
         let plan = self.facet_plan(r).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "facet_candidates_estimate of an invalid request")?;
         let roots = self.estimate_roots(&plan)?;
-        let own_buf = self.own_rows_cow(r.table).ok()?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let own_buf = self.own_rows_cow(r.table, &mut own_budget).ok()?;
         let own: Vec<OwnRow<'_>> = own_buf
             .iter()
             .map(|(id, row)| OwnRow {

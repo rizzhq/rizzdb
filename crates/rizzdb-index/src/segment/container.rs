@@ -216,7 +216,7 @@ pub(crate) fn open_segment(
     vfs: &dyn Vfs,
     seg: &IndexSegmentRef,
     cache: &dyn SegmentCache,
-) -> Result<(OpenedSegment, Vec<u8>)> {
+) -> Result<(OpenedSegment, Vec<u8>, rizzdb_core::MemoryGuard)> {
     let name = file_name(seg.file.id, FileKind::IndexSegment);
     let file = vfs.open_read(&name)?;
     let actual_len = file.len()?;
@@ -276,6 +276,9 @@ pub(crate) fn open_segment(
     {
         return Err(corrupted(&name, "invalid metadata offset/length in footer"));
     }
+    let raw_meta_guard = cache
+        .memory()
+        .reserve_hard(MemoryClass::Query, u64::from(meta_len))?;
     let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
     if meta_bytes.len() != meta_len as usize || crc32c(&meta_bytes) != meta_crc {
         return Err(corrupted(&name, "metadata CRC mismatch"));
@@ -297,6 +300,7 @@ pub(crate) fn open_segment(
             },
         },
         meta_bytes,
+        raw_meta_guard,
     ))
 }
 
@@ -601,13 +605,16 @@ pub(crate) fn decode_key_block_entries<K: Ord>(
 
 /// Validates and decodes a sorted block directory whose entries carry `(offset, len, first_key,
 /// last_key, extra, entry_count, row_sum)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn get_key_block_dir<K: Ord + Clone, E>(
     r: &mut Reader<'_>,
     file: &str,
     data_start: u64,
     data_end: u64,
+    guard: &mut rizzdb_core::MemoryGuard,
     mut get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
     mut build_entry: impl FnMut(&mut Reader<'_>, u64, u32, K, K) -> Result<(u32, E)>,
+    mut entry_bytes: impl FnMut(&E) -> u64,
 ) -> Result<Vec<E>> {
     let n = r.u32().map_err(|e| decode_err(file, e))? as usize;
     let mut dir = Vec::with_capacity(n.min(1024));
@@ -636,6 +643,10 @@ pub(crate) fn get_key_block_dir<K: Ord + Clone, E>(
         let (entry_count, entry) = build_entry(r, offset, len, first_key, last_key)?;
         if entry_count == 0 {
             return Err(corrupted(file, "invalid block directory entry_count 0"));
+        }
+        let bytes = entry_bytes(&entry);
+        if bytes > 0 && !guard.try_grow(bytes) {
+            return Err(guard.budget_exceeded_error(bytes));
         }
         prev_last = Some(next_last);
         dir.push(entry);
