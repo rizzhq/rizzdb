@@ -57,6 +57,7 @@ use rizzdb_sync::locks::LockStats;
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct DerivedReport {
     rebuilt: Vec<(RepKey, String)>,
+    rebuilt_kinds: Vec<(RepKey, rizzdb_log::recovery::DerivedRebuildKind)>,
 }
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
@@ -338,7 +339,8 @@ impl<'a> EngineReplay<'a> {
                         vfs,
                         &seg_cache,
                         &mut derived.rebuilt,
-                    ),
+                        &mut derived.rebuilt_kinds,
+                    )?,
                     IndexSegmentFamily::JsonBitmap => json_bitmap_segs.load_manifest_entry(
                         idx_id,
                         entry,
@@ -348,7 +350,8 @@ impl<'a> EngineReplay<'a> {
                         vfs,
                         &seg_cache,
                         &mut derived.rebuilt,
-                    ),
+                        &mut derived.rebuilt_kinds,
+                    )?,
                     IndexSegmentFamily::Fulltext => fts_segs.load_manifest_entry(
                         idx_id,
                         entry,
@@ -358,7 +361,8 @@ impl<'a> EngineReplay<'a> {
                         vfs,
                         &seg_cache,
                         &mut derived.rebuilt,
-                    ),
+                        &mut derived.rebuilt_kinds,
+                    )?,
                 }
             }
         }
@@ -601,7 +605,8 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             &self.seg_cache,
             &mut self.derived.rebuilt,
-        );
+            &mut self.derived.rebuilt_kinds,
+        )?;
         self.json_bitmap_segs.on_create_index(
             def,
             tdef.as_ref(),
@@ -609,7 +614,8 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             &self.seg_cache,
             &mut self.derived.rebuilt,
-        );
+            &mut self.derived.rebuilt_kinds,
+        )?;
         self.fts_segs.on_create_index(
             def,
             tdef.as_ref(),
@@ -617,7 +623,8 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             &self.seg_cache,
             &mut self.derived.rebuilt,
-        );
+            &mut self.derived.rebuilt_kinds,
+        )?;
         Ok(())
     }
 
@@ -1175,6 +1182,7 @@ pub(crate) fn open(
         staged_seg_files: Vec::new(),
         derived_loaded: Vec::new(),
         derived_rebuilt: std::mem::take(&mut derived.rebuilt),
+        derived_rebuild_kinds: std::mem::take(&mut derived.rebuilt_kinds),
         bytes_read: 0,
         bytes_written: 0,
     };
@@ -1412,9 +1420,11 @@ pub(crate) fn open(
     mark(Phase::RecoveryRepersist);
 
     acc.derived_rebuilt.sort_by_key(|(k, _)| *k);
+    acc.derived_rebuild_kinds.sort_by_key(|(k, _)| *k);
     let report = &mut plan.report;
     report.derived_loaded = acc.derived_loaded;
     report.derived_rebuilt = acc.derived_rebuilt;
+    report.derived_rebuild_kinds = acc.derived_rebuild_kinds;
     report.derived_bytes_read = acc.bytes_read;
     report.derived_bytes_written = acc.bytes_written;
     report.settle_rows = 0;

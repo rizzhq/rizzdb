@@ -1547,8 +1547,11 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
-            if let Some(ref c) = allowed
+            let allowed = prefilter
+                .map(|s| self.bitmap_prefilter(s))
+                .transpose()?
+                .flatten();
+            if let Some((ref c, _)) = allowed
                 && c.is_empty()
                 && !self.has_writes_for_table(t)
             {
@@ -1593,7 +1596,7 @@ impl<'e> Txn<'e> {
                     entries.truncate(pos);
                     done_after_chunk = true;
                 }
-                if let Some(ref c) = allowed {
+                if let Some((ref c, _)) = allowed {
                     entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
                 }
                 if !predicate_columns.is_empty() && !entries.is_empty() {
@@ -1757,15 +1760,18 @@ impl<'e> Txn<'e> {
                 return Ok(empty_batch());
             }
             let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
-            let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
-            if let Some((ref c, _)) = allowed
+            let allowed = prefilter
+                .map(|p| self.prefilter_rows(p))
+                .transpose()?
+                .flatten();
+            if let Some((ref c, _, _)) = allowed
                 && c.is_empty()
                 && (rows_includes_own || !self.has_writes_for_table(t))
             {
                 return Ok(empty_batch());
             }
             let dirty_if_exact = if prefilter_exact {
-                allowed.as_ref().and_then(|(_, d)| d.as_ref())
+                allowed.as_ref().and_then(|(_, d, _)| d.as_ref())
             } else {
                 None
             };
@@ -1807,7 +1813,7 @@ impl<'e> Txn<'e> {
                     entries.truncate(pos);
                     done_after_chunk = true;
                 }
-                if let Some((ref c, _)) = allowed {
+                if let Some((ref c, _, _)) = allowed {
                     entries.retain(|(_, id, own)| {
                         (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
                     });

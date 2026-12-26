@@ -245,6 +245,9 @@ impl<'a> LayerPlan<'a> {
                     };
                     let filtered_title = if need_title {
                         match entry.title {
+                            Some(crate::segment::fulltext::format::FtsTitleRef::SameAsAll) => {
+                                Some(Arc::clone(&filtered_all))
+                            }
                             Some(tr) => {
                                 let raw_t = s.read_title_posting(tr, &filtered_all)?;
                                 if mask.is_empty() {

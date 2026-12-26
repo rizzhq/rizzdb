@@ -1529,3 +1529,172 @@ fn scan_range_filter_limit_columns_honors_prefilter_rows_exclusion_on_own_writes
     assert_eq!(b_one.columns[0].get(0), Value::Int64(ROWS + 1));
     tx.abort();
 }
+
+#[test]
+fn ordered_index_entries_rows_prefilter_and_facet_candidates_enforce_bounds_and_cancel() {
+    use rizzdb_core::BitmapColumn;
+    use rizzdb_index::facets::{FacetRequest, FacetSelect};
+    use rizzdb_txn::BitmapScan;
+
+    let (e, t, ord_ix) = engine("ord_pf_bounds", RowStorage::Lsm, false);
+    let (bm_ix, _) = e
+        .create_bitmap_index(
+            "ix_bm",
+            t,
+            &[BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .unwrap();
+    e.checkpoint_flushing().unwrap();
+
+    // Open an older snapshot before mutating rows so segmented bitmap evaluation has non-empty
+    // `dirty_after` bitmaps.
+    let ro_old = e.begin_read_only();
+    {
+        let mut w = e.begin();
+        for k in 1..=200i64 {
+            if let Some((rid, _)) = w.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
+                w.update(
+                    t,
+                    rid,
+                    Row::new(vec![
+                        Value::Int64(k),
+                        Value::Int64(999),
+                        Value::text(&"q".repeat(120)),
+                    ]),
+                )
+                .unwrap();
+            }
+        }
+        w.commit().unwrap();
+    }
+
+    let _stmt = ro_old.enter_statement(account());
+    let bscan = BitmapScan {
+        table: t,
+        conds: vec![FacetSelect::new(bm_ix, 0, vec![Value::Int64(0)])],
+    };
+    let freq = FacetRequest {
+        table: t,
+        rows: None,
+        rows_not: None,
+        filters: vec![FacetSelect::new(bm_ix, 0, vec![Value::Int64(0)])],
+        selections: Vec::new(),
+        counts: Vec::new(),
+    };
+
+    // 1. `index_entries` and `index_range` (`index_rows`) must enforce `ReadBudget` and cancel.
+    CAP.with(|c| c.set(16 * 1024));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+    assert!(matches!(
+        ro_old.index_entries(ord_ix, &KeyRange::all(), None),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    assert!(matches!(
+        ro_old.index_range(ord_ix, &KeyRange::all(), None),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    CAP.with(|c| c.set(usize::MAX));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.index_entries(ord_ix, &KeyRange::all(), None),
+        Err(Error::QueryCancelled { .. })
+    ));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.index_range(ord_ix, &KeyRange::all(), None),
+        Err(Error::QueryCancelled { .. })
+    ));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.index_ranges_cursor(ord_ix, &[KeyRange::all()], &IndexKeep::All, false, &COLS),
+        Err(Error::QueryCancelled { .. })
+    ));
+
+    // 2. `scan_range_filter_limit` and `index_range_filter_limit` with `BitmapScan` prefilter must
+    // propagate `MemoryBudgetExceeded` and `QueryCancelled` rather than silently falling back.
+    CAP.with(|c| c.set(64));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+    assert!(matches!(
+        ro_old.scan_range_filter_limit(
+            t,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(&bscan),
+            &[],
+            |_| true,
+        ),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    assert!(matches!(
+        ro_old.index_range_filter_limit(
+            ord_ix,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(&bscan),
+            &[],
+            |_| true,
+        ),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    CAP.with(|c| c.set(usize::MAX));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.scan_range_filter_limit(
+            t,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(&bscan),
+            &[],
+            |_| true,
+        ),
+        Err(Error::QueryCancelled { .. })
+    ));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.index_range_filter_limit(
+            ord_ix,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(&bscan),
+            &[],
+            |_| true,
+        ),
+        Err(Error::QueryCancelled { .. })
+    ));
+
+    // 3. `try_facet_candidates` (`facet_candidates_segmented`) must meter bitmaps and cancel.
+    CAP.with(|c| c.set(64));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+    assert!(matches!(
+        ro_old.try_facet_candidates(&freq, &[ColumnId::new(1)]),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    CAP.with(|c| c.set(usize::MAX));
+    POLLS_LEFT.with(|p| p.set(0));
+    assert!(matches!(
+        ro_old.try_facet_candidates(&freq, &[ColumnId::new(1)]),
+        Err(Error::QueryCancelled { .. })
+    ));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+}

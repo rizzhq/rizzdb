@@ -18,8 +18,8 @@ use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{RunHandle, Tree};
 
 use super::{
-    VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport,
-    classify_verify_err,
+    VerifiedBlob, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport,
+    classify_verify_err, enter_verify_statement,
 };
 use crate::{Engine, EngineConfig, Maintenance};
 
@@ -70,7 +70,7 @@ impl Engine {
 
         let plan_meta = plan.history.meta_at(plan.history.last_ts());
         let mut known_ids: HashSet<FileId> = HashSet::new();
-        let mut verified_blobs: HashMap<FileId, FileRef> = HashMap::new();
+        let mut verified_blobs: HashMap<FileId, VerifiedBlob> = HashMap::new();
         let mut deferred_lsm_runs: Vec<(TableId, Vec<rizzdb_log::manifest::RunRef>)> = Vec::new();
         let mut deferred_index_segs: Vec<(
             IndexId,
@@ -237,31 +237,48 @@ impl Engine {
                     }
                 }
 
-                // Surface any corruption-triggered derived rebuild not already reported above.
-                for (rep_key, reason) in &rec.derived_rebuilt {
-                    let is_corruption_rebuild = matches!(
-                        reason.as_str(),
-                        "file check" | "replay panic" | "settle read error"
-                    ) || reason
-                        .starts_with("bitmap segment load failed:")
-                        || reason.starts_with("json segment load failed:")
-                        || reason.starts_with("fts segment load failed:");
+                // Surface any error-triggered derived rebuild not already reported above using
+                // typed `DerivedRebuildKind` rather than parsing diagnostic strings (`ADR-0101`).
+                for (rep_key, kind) in &rec.derived_rebuild_kinds {
                     let target = format!("{rep_key:?}");
-                    if is_corruption_rebuild
-                        && !report.findings.iter().any(|f| {
-                            matches!(
-                                f.kind,
-                                VerifyFindingKind::FileCorrupted | VerifyFindingKind::FileMissing
-                            ) && (f.target == target || f.target.ends_with(".seg"))
-                        })
-                    {
-                        report.findings.push(VerifyFinding {
-                            kind: VerifyFindingKind::FileCorrupted,
-                            target,
-                            detail: format!(
-                                "derived index required rebuild during replay: {reason}"
-                            ),
-                        });
+                    let reason = rec
+                        .derived_rebuilt
+                        .iter()
+                        .find(|(k, _)| k == rep_key)
+                        .map_or("derived rebuild", |(_, r)| r.as_str());
+                    match kind {
+                        rizzdb_log::recovery::DerivedRebuildKind::Normal => {}
+                        rizzdb_log::recovery::DerivedRebuildKind::IoError => {
+                            if !report.findings.iter().any(|f| {
+                                f.kind == VerifyFindingKind::IoError
+                                    && (f.target == target || f.target.ends_with(".seg"))
+                            }) {
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::IoError,
+                                    target,
+                                    detail: format!(
+                                        "derived index segment read failed with I/O error during replay: {reason}"
+                                    ),
+                                });
+                            }
+                        }
+                        rizzdb_log::recovery::DerivedRebuildKind::Corrupted => {
+                            if !report.findings.iter().any(|f| {
+                                matches!(
+                                    f.kind,
+                                    VerifyFindingKind::FileCorrupted
+                                        | VerifyFindingKind::FileMissing
+                                ) && (f.target == target || f.target.ends_with(".seg"))
+                            }) {
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::FileCorrupted,
+                                    target,
+                                    detail: format!(
+                                        "derived index required rebuild during replay: {reason}"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -271,6 +288,7 @@ impl Engine {
 
                 if options.check_cross_structures {
                     let ro = overlay.inner.begin_read_only();
+                    let _ro_stmt_guard = enter_verify_statement(&ro, &overlay_memory, None);
                     overlay.inner.verify_cross_structures_with_vfs(
                         &ro,
                         ro_vfs.as_ref(),
@@ -708,7 +726,7 @@ pub(super) fn verify_blob_file_on_vfs(
     vfs: &dyn Vfs,
     fid: FileId,
     fref: FileRef,
-    verified_blobs: &mut HashMap<FileId, FileRef>,
+    verified_blobs: &mut HashMap<FileId, VerifiedBlob>,
     report: &mut VerifyReport,
 ) -> Result<()> {
     report.files_checked += 1;
@@ -717,17 +735,37 @@ pub(super) fn verify_blob_file_on_vfs(
     match verify_blob_file_full(vfs, fref) {
         Ok((_, bytes)) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-            verified_blobs.insert(fid, fref);
+            verified_blobs.insert(fid, VerifiedBlob::Ok(fref));
             Ok(())
         }
-        Err(e) => push_file_verify_err(
-            vfs,
-            name,
-            e,
-            VerifyFindingKind::BlobMissing,
-            VerifyFindingKind::BlobCorrupted,
-            report,
-        ),
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => Err(abort),
+            VerifyErrorClass::Io(err) => {
+                verified_blobs.insert(fid, VerifiedBlob::IoError);
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target: name,
+                    detail: err.to_string(),
+                });
+                Ok(())
+            }
+            VerifyErrorClass::Corruption(err) => {
+                let kind = match vfs.exists(&name) {
+                    Ok(false) => VerifyFindingKind::BlobMissing,
+                    Ok(true) => VerifyFindingKind::BlobCorrupted,
+                    Err(_) => {
+                        verified_blobs.insert(fid, VerifiedBlob::IoError);
+                        VerifyFindingKind::IoError
+                    }
+                };
+                report.findings.push(VerifyFinding {
+                    kind,
+                    target: name,
+                    detail: err.to_string(),
+                });
+                Ok(())
+            }
+        },
     }
 }
 

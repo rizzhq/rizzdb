@@ -68,6 +68,7 @@ pub(crate) struct Step5bAcc {
     pub(crate) staged_seg_files: Vec<FileId>,
     pub(crate) derived_loaded: Vec<RepKey>,
     pub(crate) derived_rebuilt: Vec<(RepKey, String)>,
+    pub(crate) derived_rebuild_kinds: Vec<(RepKey, rizzdb_log::recovery::DerivedRebuildKind)>,
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
 }
@@ -85,6 +86,16 @@ impl<F: SegmentFamily> Default for RecoveredSegMap<F> {
             active: BTreeMap::new(),
             uncreated: BTreeMap::new(),
         }
+    }
+}
+
+fn classify_segment_load_err(
+    err: Error,
+) -> Result<(rizzdb_log::recovery::DerivedRebuildKind, Error)> {
+    match err {
+        e @ (Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. }) => Err(e),
+        e @ Error::Io { .. } => Ok((rizzdb_log::recovery::DerivedRebuildKind::IoError, e)),
+        e => Ok((rizzdb_log::recovery::DerivedRebuildKind::Corrupted, e)),
     }
 }
 
@@ -145,32 +156,37 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         vfs: &dyn Vfs,
         cache: &Arc<dyn SegmentCache>,
         rebuilt: &mut Vec<(RepKey, String)>,
-    ) {
+        rebuilt_kinds: &mut Vec<(RepKey, rizzdb_log::recovery::DerivedRebuildKind)>,
+    ) -> Result<()> {
         debug_assert_eq!(entry.family, F::FAMILY);
         if let Some(def) = catalog_def {
             if is_dropped_or_failed || def.table != entry.table {
-                return;
+                return Ok(());
             }
             let Some(tdef) = table_def else {
-                return;
+                return Ok(());
             };
             let Some(spec) = F::spec_from_def(def, tdef) else {
-                return;
+                return Ok(());
             };
             match Self::open_entry(vfs, def, spec, entry, cache) {
                 Ok(seg) => {
                     self.active.insert(idx_id, seg);
                 }
                 Err(e) => {
+                    let (kind, e) = classify_segment_load_err(e)?;
+                    let key = RepKey::Index(idx_id);
                     rebuilt.push((
-                        RepKey::Index(idx_id),
+                        key,
                         format!("{} segment load failed: {e}", family_label(F::FAMILY)),
                     ));
+                    rebuilt_kinds.push((key, kind));
                 }
             }
         } else {
             self.uncreated.insert(idx_id, entry.clone());
         }
+        Ok(())
     }
 
     pub(crate) fn keep_row(&self, table: TableId) -> bool {
@@ -195,33 +211,38 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         vfs: &dyn Vfs,
         cache: &Arc<dyn SegmentCache>,
         rebuilt: &mut Vec<(RepKey, String)>,
-    ) {
+        rebuilt_kinds: &mut Vec<(RepKey, rizzdb_log::recovery::DerivedRebuildKind)>,
+    ) -> Result<()> {
         if !load_reps {
-            return;
+            return Ok(());
         }
         let Some(tdef) = table_def else {
-            return;
+            return Ok(());
         };
         let Some(spec) = F::spec_from_def(def, tdef) else {
-            return;
+            return Ok(());
         };
         let Some(entry) = self.uncreated.remove(&def.id) else {
-            return;
+            return Ok(());
         };
         if entry.table != def.table {
-            return;
+            return Ok(());
         }
         match Self::open_entry(vfs, def, spec, &entry, cache) {
             Ok(seg) => {
                 self.active.insert(def.id, seg);
             }
             Err(e) => {
+                let (kind, e) = classify_segment_load_err(e)?;
+                let key = RepKey::Index(def.id);
                 rebuilt.push((
-                    RepKey::Index(def.id),
+                    key,
                     format!("{} segment load failed: {e}", family_label(F::FAMILY)),
                 ));
+                rebuilt_kinds.push((key, kind));
             }
         }
+        Ok(())
     }
 
     /// Removes a dropped index during WAL replay and cleans up any spilled temp `.seg` files.
@@ -640,6 +661,8 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                         "no manifest segment entry"
                     };
                     acc.derived_rebuilt.push((key, reason.to_owned()));
+                    acc.derived_rebuild_kinds
+                        .push((key, rizzdb_log::recovery::DerivedRebuildKind::Normal));
                 }
                 let Some(table_def) = table_defs.get(&def.table) else {
                     cleanup_file_ids(vfs, &acc.staged_seg_files);

@@ -9,10 +9,11 @@ use rizzdb_core::{
 };
 use rizzdb_index::fts::tokenize;
 use rizzdb_log::Vfs;
-use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
+use rizzdb_log::files::{FileId, FileKind, file_name};
 
 use super::{
-    VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyReport, classify_verify_err,
+    VerifiedBlob, VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyReport,
+    classify_verify_err,
 };
 use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 
@@ -47,7 +48,7 @@ impl EngineInner {
         &self,
         ro: &Txn,
         _blob_vfs: &dyn Vfs,
-        verified_blobs: &HashMap<FileId, FileRef>,
+        verified_blobs: &HashMap<FileId, VerifiedBlob>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         report: &mut VerifyReport,
     ) -> rizzdb_core::Result<()> {
@@ -255,7 +256,7 @@ fn verify_row_blob_bounds(
     table_def: &TableDef,
     rid: RowId,
     raw_row: &Row,
-    verified_blobs: &HashMap<FileId, FileRef>,
+    verified_blobs: &HashMap<FileId, VerifiedBlob>,
     report: &mut VerifyReport,
 ) -> bool {
     let mut raw_blob_failed = false;
@@ -274,7 +275,12 @@ fn verify_row_blob_bounds(
                     ),
                 });
             }
-            Some(fref) => {
+            Some(VerifiedBlob::IoError) => {
+                // File-level verification already recorded `VerifyFindingKind::IoError` for this
+                // `.blb` file; skip row-level bounds/resolution to avoid fabricating `BlobMissing`.
+                raw_blob_failed = true;
+            }
+            Some(VerifiedBlob::Ok(fref)) => {
                 if bref.offset.saturating_add(u64::from(bref.len)) > fref.len {
                     raw_blob_failed = true;
                     report.findings.push(VerifyFinding {
@@ -489,7 +495,9 @@ fn push_scan_error_finding(
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     let corruption_kind = match &e {
-        Error::CheckpointCorrupted { file, .. } if file.ends_with(".blb") => {
+        Error::CheckpointCorrupted { file, .. } | Error::StorageCorrupted { file, .. }
+            if file.ends_with(".blb") =>
+        {
             VerifyFindingKind::BlobCorrupted
         }
         _ => VerifyFindingKind::FileCorrupted,
@@ -566,12 +574,16 @@ fn verify_bitmap_indexes(
                 continue;
             }
         };
+        let mut bm_budget = rizzdb_core::ReadBudget::new(ro.statement());
         let dirty = snap.dirty_after(0, ro.snapshot.read_ts);
+        bm_budget.grow(dirty.approx_bytes())?;
         let live_upper = snap.live_rows_at_upper();
+        bm_budget.grow(live_upper.approx_bytes())?;
         let live_count = if dirty.is_empty() {
             live_upper.len()
         } else {
             let mut clean_live = live_upper.clone();
+            bm_budget.grow(clean_live.approx_bytes())?;
             clean_live.and_not_assign(&dirty);
             let mut total = clean_live.len();
             let reader = ro.reader_of(table_def.id);

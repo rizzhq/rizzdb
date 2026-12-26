@@ -323,4 +323,26 @@ fn tracked_roaring_enforces_pre_deserialization_budget_and_mutation_rollback() {
     tracked.clear();
     assert_eq!(tracked.charged_bytes(), 0);
     assert_eq!(mem.used(MemoryClass::IndexDelta), 0);
+
+    // `try_insert_range` must roll back newly added bits while preserving pre-existing
+    // overlapping bits when `try_resize` refuses the growth.
+    let mut range_tracked = TrackedRoaring::new(Arc::clone(&tight), MemoryClass::IndexDelta);
+    assert!(range_tracked.try_insert(10).unwrap());
+    assert!(range_tracked.try_insert(20).unwrap());
+    let charged_before = range_tracked.charged_bytes();
+    let range_err = range_tracked
+        .try_insert_range(0..(1024 * 65_536))
+        .unwrap_err();
+    assert!(
+        matches!(range_err, Error::MemoryBudgetExceeded { .. }),
+        "{range_err:?}"
+    );
+    assert_eq!(range_tracked.len(), 2, "only pre-existing bits must remain");
+    assert!(range_tracked.contains(10));
+    assert!(range_tracked.contains(20));
+    assert!(!range_tracked.contains(15));
+    assert_eq!(range_tracked.charged_bytes(), charged_before);
+    assert_eq!(tight.used(MemoryClass::IndexDelta), charged_before);
+    drop(range_tracked);
+    assert_eq!(tight.used(MemoryClass::IndexDelta), 0);
 }

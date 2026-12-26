@@ -466,8 +466,11 @@ impl JsonBitmapSnapshot {
     ) -> Result<(Candidates, Candidates)> {
         res.check_cancel()?;
         let path = normalize_json_path(path);
+        let mut mem = rizzdb_core::ctx::Reservation::new(res);
         if values.is_empty() {
-            return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
+            let uncertain = self.path_uncertain_at_upper(path)?;
+            mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
+            return Ok((Candidates::new(), uncertain));
         }
         let type_mask = self.path_type_mask(path);
         if values.len() == 1 {
@@ -478,10 +481,15 @@ impl JsonBitmapSnapshot {
                 _ => true,
             };
             if no_extra {
-                return self.effective_key_and_uncertain(path, &JsonKey::scalar(path, v.clone()));
+                let (hits, uncertain) =
+                    self.effective_key_and_uncertain(path, &JsonKey::scalar(path, v.clone()))?;
+                let bytes =
+                    usize::try_from(hits.heap_bytes().saturating_add(uncertain.heap_bytes()))
+                        .unwrap_or(usize::MAX);
+                mem.grow(bytes)?;
+                return Ok((hits, uncertain));
             }
         }
-        let mut mem = rizzdb_core::ctx::Reservation::new(res);
         let uncertain = self.path_uncertain_at_upper(path)?;
         let unc_bytes = usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX);
         if unc_bytes > 0 {
@@ -579,25 +587,45 @@ impl JsonBitmapSnapshot {
         res: &dyn Resources,
     ) -> Result<(Candidates, Candidates)> {
         res.check_cancel()?;
+        let mut mem = rizzdb_core::ctx::Reservation::new(res);
         let path = normalize_json_path(path);
         let type_mask = self.path_type_mask(path);
         if type_mask == 0 {
-            return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
+            let uncertain = self.path_uncertain_at_upper(path)?;
+            mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
+            return Ok((Candidates::new(), uncertain));
         }
+
+        let charge_pair = |mem: &mut rizzdb_core::ctx::Reservation<'_>,
+                           hits: &Candidates,
+                           uncertain: &Candidates|
+         -> Result<()> {
+            let bytes = usize::try_from(hits.heap_bytes().saturating_add(uncertain.heap_bytes()))
+                .unwrap_or(usize::MAX);
+            if bytes > mem.bytes() {
+                mem.grow(bytes - mem.bytes())?;
+            }
+            Ok(())
+        };
 
         match target_type {
             DataType::Int64 => {
                 if (type_mask & TYPE_INT64) == 0 {
-                    return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
+                    let uncertain = self.path_uncertain_at_upper(path)?;
+                    charge_pair(&mut mem, &Candidates::new(), &uncertain)?;
+                    return Ok((Candidates::new(), uncertain));
                 }
                 if let (Bound::Included(lo), Bound::Included(hi)) = (&range.lower, &range.upper)
                     && lo == hi
                     && matches!(lo, Value::Int64(_))
                 {
-                    return self
-                        .effective_key_and_uncertain(path, &JsonKey::scalar(path, lo.clone()));
+                    let (hits, uncertain) =
+                        self.effective_key_and_uncertain(path, &JsonKey::scalar(path, lo.clone()))?;
+                    charge_pair(&mut mem, &hits, &uncertain)?;
+                    return Ok((hits, uncertain));
                 }
                 let uncertain = self.path_uncertain_at_upper(path)?;
+                mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
                 let lo = match &range.lower {
                     Bound::Unbounded => Bound::Included(Value::Int64(i64::MIN)),
                     Bound::Included(v) => Bound::Included(v.clone()),
@@ -614,10 +642,12 @@ impl JsonBitmapSnapshot {
                 let hits = self.collect_matching_path_values(path, res, |k| {
                     matches!(k, Value::Int64(_)) && value_in_range(k, &lo, &hi)
                 })?;
+                charge_pair(&mut mem, &hits, &uncertain)?;
                 Ok((hits, uncertain))
             }
             DataType::Bool => {
                 let uncertain = self.path_uncertain_at_upper(path)?;
+                mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
                 if (type_mask & TYPE_BOOL) == 0 {
                     return Ok((Candidates::new(), uncertain));
                 }
@@ -628,6 +658,7 @@ impl JsonBitmapSnapshot {
                     if value_in_range(&v, &range.lower, &range.upper) {
                         let bm = self.effective_key_at_upper(&JsonKey::scalar(path, v))?;
                         hits.or_assign(&bm);
+                        charge_pair(&mut mem, &hits, &uncertain)?;
                     }
                 }
                 Ok((hits, uncertain))
@@ -638,36 +669,50 @@ impl JsonBitmapSnapshot {
                         && lo == hi
                         && matches!(lo, Value::Text(_))
                     {
-                        return self
-                            .effective_key_and_uncertain(path, &JsonKey::scalar(path, lo.clone()));
+                        let (hits, uncertain) = self.effective_key_and_uncertain(
+                            path,
+                            &JsonKey::scalar(path, lo.clone()),
+                        )?;
+                        charge_pair(&mut mem, &hits, &uncertain)?;
+                        return Ok((hits, uncertain));
                     }
                     let uncertain = self.path_uncertain_at_upper(path)?;
+                    mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
                     if lower_exceeds_upper(&range.lower, &range.upper) {
                         return Ok((Candidates::new(), uncertain));
                     }
                     let hits = self.collect_matching_path_values(path, res, |k| {
                         matches!(k, Value::Text(_)) && value_in_range(k, &range.lower, &range.upper)
                     })?;
+                    charge_pair(&mut mem, &hits, &uncertain)?;
                     Ok((hits, uncertain))
                 } else {
                     let uncertain = self.path_uncertain_at_upper(path)?;
+                    mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
                     let hits = self.collect_matching_path_values(path, res, |k| {
                         let coerced = coerce_shredded_scalar(k, DataType::Text);
                         coerced != Value::Null
                             && value_in_range(&coerced, &range.lower, &range.upper)
                     })?;
+                    charge_pair(&mut mem, &hits, &uncertain)?;
                     Ok((hits, uncertain))
                 }
             }
             DataType::Float64 => {
                 let uncertain = self.path_uncertain_at_upper(path)?;
+                mem.grow(usize::try_from(uncertain.heap_bytes()).unwrap_or(usize::MAX))?;
                 let hits = self.collect_matching_path_values(path, res, |k| {
                     let coerced = coerce_shredded_scalar(k, DataType::Float64);
                     coerced != Value::Null && value_in_range(&coerced, &range.lower, &range.upper)
                 })?;
+                charge_pair(&mut mem, &hits, &uncertain)?;
                 Ok((hits, uncertain))
             }
-            _ => Ok((Candidates::new(), self.path_uncertain_at_upper(path)?)),
+            _ => {
+                let uncertain = self.path_uncertain_at_upper(path)?;
+                charge_pair(&mut mem, &Candidates::new(), &uncertain)?;
+                Ok((Candidates::new(), uncertain))
+            }
         }
     }
 
