@@ -304,17 +304,19 @@ pub(crate) fn open_segment(
     ))
 }
 
-/// Reads a `[payload (len bytes) || crc32c (4 bytes)]` block from `file` and validates its CRC.
+/// Reads a `[payload (len bytes) || crc32c (4 bytes)]` block from `file` into a [`MeteredBuf`]
+/// governed by `memory` and validates its CRC (`ADR-0113`).
 pub(crate) fn read_crc_block(
     file: &SegmentFile,
     file_name: &str,
     offset: u64,
     len: u32,
-) -> Result<Vec<u8>> {
+    memory: &std::sync::Arc<MemoryManager>,
+) -> Result<super::cache::MeteredBuf> {
     let total = (len as usize)
         .checked_add(4)
         .ok_or_else(|| corrupted(file_name, "block length overflow"))?;
-    let mut raw = file.read_at(offset, total)?;
+    let mut raw = file.read_at(offset, total, memory)?;
     if raw.len() != total {
         return Err(corrupted(file_name, "short read on segment block"));
     }

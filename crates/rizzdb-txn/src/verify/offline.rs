@@ -17,7 +17,10 @@ use rizzdb_log::{ReadOnlyOverlayVfs, Vfs};
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{RunHandle, Tree};
 
-use super::{VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport};
+use super::{
+    VerifyErrorClass, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport,
+    classify_verify_err,
+};
 use crate::{Engine, EngineConfig, Maintenance};
 
 impl Engine {
@@ -36,8 +39,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// `Io` if `ro_vfs` itself cannot be listed. All database corruption and missing-file issues
-    /// are returned inside [`VerifyReport::findings`].
+    /// `Io` if `ro_vfs` itself cannot be listed, or `MemoryBudgetExceeded` / `QueryCancelled` if
+    /// verification runs out of configured memory or is cancelled. All database corruption and
+    /// missing-file issues are returned inside [`VerifyReport::findings`].
     pub fn verify_offline(
         ro_vfs: Arc<dyn Vfs>,
         mut config: EngineConfig,
@@ -51,15 +55,18 @@ impl Engine {
         // Step A: Raw on-disk plan + manifest/file/WAL checks directly on `ro_vfs`.
         let plan = match rizzdb_log::recovery::plan(&ro_vfs) {
             Ok(p) => p,
-            Err(e) => {
-                report.findings.push(finding_from_recovery_error(&e));
-                return Ok(report);
-            }
+            Err(e) => match classify_verify_err(e) {
+                VerifyErrorClass::Abort(abort) => return Err(abort),
+                VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                    report.findings.push(finding_from_recovery_error(&err));
+                    return Ok(report);
+                }
+            },
         };
 
         let held = &plan.manifest;
         report.manifest_n = held.n;
-        verify_manifest_on_vfs(ro_vfs.as_ref(), held, &mut report);
+        verify_manifest_on_vfs(ro_vfs.as_ref(), held, &mut report)?;
 
         let plan_meta = plan.history.meta_at(plan.history.last_ts());
         let mut known_ids: HashSet<FileId> = HashSet::new();
@@ -73,7 +80,7 @@ impl Engine {
 
         if let Some(fref) = held.system.file {
             known_ids.insert(fref.id);
-            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::System, fref, &mut report);
+            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::System, fref, &mut report)?;
         }
 
         for (&tid, comp) in &held.tables {
@@ -86,7 +93,7 @@ impl Engine {
                             FileKind::Table,
                             fref,
                             &mut report,
-                        );
+                        )?;
                     }
                 }
                 TableComponent::Lsm(lsm) => {
@@ -107,7 +114,7 @@ impl Engine {
                                 run,
                                 &BlockFormat::Entries,
                                 &mut report,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -116,7 +123,7 @@ impl Engine {
 
         for (_, d) in held.persisted_derived() {
             known_ids.insert(d.file.id);
-            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::Index, d.file, &mut report);
+            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::Index, d.file, &mut report)?;
         }
 
         let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
@@ -127,7 +134,7 @@ impl Engine {
             for seg in entry.segments() {
                 known_ids.insert(seg.file.id);
                 if idx_def.is_some() {
-                    let _ = verify_index_segment_on_vfs(
+                    verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
                         entry.family,
                         seg,
@@ -137,7 +144,7 @@ impl Engine {
                         None,
                         &|| Ok(()),
                         &mut report,
-                    );
+                    )?;
                 } else {
                     deferred_index_segs.push((idx_id, entry.family, *seg));
                 }
@@ -152,7 +159,7 @@ impl Engine {
                 entry.file,
                 &mut verified_blobs,
                 &mut report,
-            );
+            )?;
         }
 
         // Offline WAL check enforces strict clean-tail on every on-disk segment so torn/damaged
@@ -164,7 +171,7 @@ impl Engine {
             true,
             true,
             &mut report,
-        );
+        )?;
 
         // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
         config.maintenance = Maintenance::Manual;
@@ -194,7 +201,7 @@ impl Engine {
                             run,
                             &row_format,
                             &mut report,
-                        );
+                        )?;
                     }
                 }
                 for (idx_id, family, seg) in deferred_index_segs {
@@ -203,7 +210,7 @@ impl Engine {
                         .as_ref()
                         .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                         .cloned();
-                    let _ = verify_index_segment_on_vfs(
+                    verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
                         family,
                         &seg,
@@ -213,7 +220,7 @@ impl Engine {
                         Some(overlay.inner.lsm_env.files.pool()),
                         &|| Ok(()),
                         &mut report,
-                    );
+                    )?;
                 }
 
                 // Verify committed uncheckpointed `.blb` files discovered by WAL replay on disk.
@@ -226,7 +233,7 @@ impl Engine {
                             e.file,
                             &mut verified_blobs,
                             &mut report,
-                        );
+                        )?;
                     }
                 }
 
@@ -264,59 +271,63 @@ impl Engine {
 
                 if options.check_cross_structures {
                     let ro = overlay.inner.begin_read_only();
-                    let _ = overlay.inner.verify_cross_structures_with_vfs(
+                    overlay.inner.verify_cross_structures_with_vfs(
                         &ro,
                         ro_vfs.as_ref(),
                         &verified_blobs,
                         None,
                         &mut report,
-                    );
+                    )?;
                 }
 
                 report.recovery = Some(rec);
                 // Drop `overlay` without `close()` (all writes stay strictly in memory anyway).
             }
-            Err(e) => {
-                // Verify deferred runs/segments with fallback envelope check so findings are complete.
-                for (tid, runs) in deferred_lsm_runs {
-                    let row_format = plan_meta
-                        .tables
-                        .get(&tid)
-                        .map(|m| crate::lsm::block_format(&m.def))
-                        .unwrap_or(BlockFormat::Entries);
-                    for run in &runs {
-                        verify_run_file_on_vfs(
+            Err(e) => match classify_verify_err(e) {
+                VerifyErrorClass::Abort(abort) => return Err(abort),
+                VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                    // Verify deferred runs/segments with fallback envelope check so findings are
+                    // complete.
+                    for (tid, runs) in deferred_lsm_runs {
+                        let row_format = plan_meta
+                            .tables
+                            .get(&tid)
+                            .map(|m| crate::lsm::block_format(&m.def))
+                            .unwrap_or(BlockFormat::Entries);
+                        for run in &runs {
+                            verify_run_file_on_vfs(
+                                ro_vfs.as_ref(),
+                                tid,
+                                Tree::Rows,
+                                run,
+                                &row_format,
+                                &mut report,
+                            )?;
+                        }
+                    }
+                    for (_, family, seg) in deferred_index_segs {
+                        verify_index_segment_on_vfs(
                             ro_vfs.as_ref(),
-                            tid,
-                            Tree::Rows,
-                            run,
-                            &row_format,
+                            family,
+                            &seg,
+                            None,
+                            None,
+                            &overlay_memory,
+                            None,
+                            &|| Ok(()),
                             &mut report,
-                        );
+                        )?;
+                    }
+                    let f = finding_from_recovery_error(&err);
+                    if !report
+                        .findings
+                        .iter()
+                        .any(|existing| existing.kind == f.kind && existing.target == f.target)
+                    {
+                        report.findings.push(f);
                     }
                 }
-                for (_, family, seg) in deferred_index_segs {
-                    let _ = verify_index_segment_on_vfs(
-                        ro_vfs.as_ref(),
-                        family,
-                        &seg,
-                        None,
-                        None,
-                        &overlay_memory,
-                        None,
-                        &|| Ok(()),
-                        &mut report,
-                    );
-                }
-                let f = finding_from_recovery_error(&e);
-                if !report
-                    .findings
-                    .iter()
-                    .any(|existing| existing.kind == f.kind && existing.target == f.target)
-                {
-                    report.findings.push(f);
-                }
-            }
+            },
         }
 
         Ok(report)
@@ -371,29 +382,91 @@ fn finding_from_recovery_error(err: &Error) -> VerifyFinding {
     }
 }
 
-pub(super) fn verify_manifest_on_vfs(vfs: &dyn Vfs, held: &ManifestV2, report: &mut VerifyReport) {
-    let name = manifest_name(held.n);
-    let rf = match vfs.open_read(&name) {
-        Ok(f) => f,
-        Err(e) => {
+fn push_file_verify_err(
+    vfs: &dyn Vfs,
+    name: String,
+    err: Error,
+    missing_kind: VerifyFindingKind,
+    corrupt_kind: VerifyFindingKind,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    match classify_verify_err(err) {
+        VerifyErrorClass::Abort(abort) => Err(abort),
+        VerifyErrorClass::Io(e) => {
+            let kind = if !vfs.exists(&name).unwrap_or(true) {
+                missing_kind
+            } else {
+                VerifyFindingKind::IoError
+            };
             report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::ManifestCorrupted,
-                target: name,
-                detail: format!("cannot open active manifest: {e}"),
-            });
-            return;
-        }
-    };
-    let len = match rf.len() {
-        Ok(l) => l,
-        Err(e) => {
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IoError,
+                kind,
                 target: name,
                 detail: e.to_string(),
             });
-            return;
+            Ok(())
         }
+        VerifyErrorClass::Corruption(e) => {
+            let kind = if !vfs.exists(&name).unwrap_or(true) {
+                missing_kind
+            } else {
+                corrupt_kind
+            };
+            report.findings.push(VerifyFinding {
+                kind,
+                target: name,
+                detail: e.to_string(),
+            });
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn verify_manifest_on_vfs(
+    vfs: &dyn Vfs,
+    held: &ManifestV2,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    let name = manifest_name(held.n);
+    let rf = match vfs.open_read(&name) {
+        Ok(f) => f,
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => return Err(abort),
+            VerifyErrorClass::Io(err) => {
+                let kind = if !vfs.exists(&name).unwrap_or(true) {
+                    VerifyFindingKind::ManifestCorrupted
+                } else {
+                    VerifyFindingKind::IoError
+                };
+                report.findings.push(VerifyFinding {
+                    kind,
+                    target: name,
+                    detail: format!("cannot open active manifest: {err}"),
+                });
+                return Ok(());
+            }
+            VerifyErrorClass::Corruption(err) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::ManifestCorrupted,
+                    target: name,
+                    detail: format!("cannot open active manifest: {err}"),
+                });
+                return Ok(());
+            }
+        },
+    };
+    let len = match rf.len() {
+        Ok(l) => l,
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => return Err(abort),
+            VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target: name,
+                    detail: err.to_string(),
+                });
+                return Ok(());
+            }
+        },
     };
     if len > MAX_MANIFEST_LEN as u64 {
         report.findings.push(VerifyFinding {
@@ -401,18 +474,21 @@ pub(super) fn verify_manifest_on_vfs(vfs: &dyn Vfs, held: &ManifestV2, report: &
             target: name,
             detail: format!("manifest length {len} exceeds MAX_MANIFEST_LEN"),
         });
-        return;
+        return Ok(());
     }
     let bytes = match rf.read_at(0, len as usize) {
         Ok(b) => b,
-        Err(e) => {
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IoError,
-                target: name,
-                detail: e.to_string(),
-            });
-            return;
-        }
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => return Err(abort),
+            VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target: name,
+                    detail: err.to_string(),
+                });
+                return Ok(());
+            }
+        },
     };
     report.bytes_checked = report.bytes_checked.saturating_add(len);
     match ManifestV2::decode_checked(&name, &bytes) {
@@ -433,6 +509,7 @@ pub(super) fn verify_manifest_on_vfs(vfs: &dyn Vfs, held: &ManifestV2, report: &
             });
         }
     }
+    Ok(())
 }
 
 pub(super) fn verify_small_file_on_vfs(
@@ -440,7 +517,7 @@ pub(super) fn verify_small_file_on_vfs(
     kind: FileKind,
     fref: FileRef,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
     let name = file_name(fref.id, kind);
     report.files_checked += 1;
     let res = vfs.list().and_then(|mut names| {
@@ -450,19 +527,16 @@ pub(super) fn verify_small_file_on_vfs(
     match res {
         Ok(_) => {
             report.bytes_checked = report.bytes_checked.saturating_add(fref.len);
+            Ok(())
         }
-        Err(e) => {
-            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
-                VerifyFindingKind::FileMissing
-            } else {
-                VerifyFindingKind::FileCorrupted
-            };
-            report.findings.push(VerifyFinding {
-                kind: finding_kind,
-                target: name,
-                detail: e.to_string(),
-            });
-        }
+        Err(e) => push_file_verify_err(
+            vfs,
+            name,
+            e,
+            VerifyFindingKind::FileMissing,
+            VerifyFindingKind::FileCorrupted,
+            report,
+        ),
     }
 }
 
@@ -501,32 +575,24 @@ pub(super) fn verify_run_file_on_vfs(
     run: &rizzdb_log::manifest::RunRef,
     format: &BlockFormat,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
     let name = file_name(run.file.id, FileKind::Run);
     report.files_checked += 1;
-    match RunHandle::open_format(vfs, run, tree, table, format) {
-        Ok(handle) => match handle.verify_all_blocks() {
-            Ok(bytes) => {
-                report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-            }
-            Err(e) => report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::FileCorrupted,
-                target: name,
-                detail: e.to_string(),
-            }),
-        },
-        Err(e) => {
-            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
-                VerifyFindingKind::FileMissing
-            } else {
-                VerifyFindingKind::FileCorrupted
-            };
-            report.findings.push(VerifyFinding {
-                kind: finding_kind,
-                target: name,
-                detail: e.to_string(),
-            });
+    let res = RunHandle::open_format(vfs, run, tree, table, format)
+        .and_then(|handle| handle.verify_all_blocks());
+    match res {
+        Ok(bytes) => {
+            report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+            Ok(())
         }
+        Err(e) => push_file_verify_err(
+            vfs,
+            name,
+            e,
+            VerifyFindingKind::FileMissing,
+            VerifyFindingKind::FileCorrupted,
+            report,
+        ),
     }
 }
 
@@ -602,22 +668,17 @@ pub(super) fn verify_index_segment_on_vfs(
     match res {
         Ok(bytes) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+            Ok(())
         }
-        Err(e @ Error::QueryCancelled { .. }) => return Err(e),
-        Err(e) => {
-            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
-                VerifyFindingKind::FileMissing
-            } else {
-                VerifyFindingKind::FileCorrupted
-            };
-            report.findings.push(VerifyFinding {
-                kind: finding_kind,
-                target: name,
-                detail: e.to_string(),
-            });
-        }
+        Err(e) => push_file_verify_err(
+            vfs,
+            name,
+            e,
+            VerifyFindingKind::FileMissing,
+            VerifyFindingKind::FileCorrupted,
+            report,
+        ),
     }
-    Ok(())
 }
 
 pub(super) fn verify_seg_envelope_only_on_vfs(
@@ -649,7 +710,7 @@ pub(super) fn verify_blob_file_on_vfs(
     fref: FileRef,
     verified_blobs: &mut HashMap<FileId, FileRef>,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
     report.files_checked += 1;
     report.blobs_checked += 1;
     let name = file_name(fid, FileKind::Blob);
@@ -657,31 +718,16 @@ pub(super) fn verify_blob_file_on_vfs(
         Ok((_, bytes)) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
             verified_blobs.insert(fid, fref);
+            Ok(())
         }
-        Err(Error::Io { message, .. }) => {
-            let kind = if !vfs.exists(&name).unwrap_or(true) {
-                VerifyFindingKind::BlobMissing
-            } else {
-                VerifyFindingKind::IoError
-            };
-            report.findings.push(VerifyFinding {
-                kind,
-                target: name,
-                detail: message,
-            });
-        }
-        Err(e) => {
-            let kind = if !vfs.exists(&name).unwrap_or(true) {
-                VerifyFindingKind::BlobMissing
-            } else {
-                VerifyFindingKind::BlobCorrupted
-            };
-            report.findings.push(VerifyFinding {
-                kind,
-                target: name,
-                detail: e.to_string(),
-            });
-        }
+        Err(e) => push_file_verify_err(
+            vfs,
+            name,
+            e,
+            VerifyFindingKind::BlobMissing,
+            VerifyFindingKind::BlobCorrupted,
+            report,
+        ),
     }
 }
 
@@ -692,23 +738,37 @@ pub(super) fn verify_wal_on_vfs(
     require_clean_tail: bool,
     check_all_segments: bool,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
     match verify_wal_segments(vfs, replay_from, require_clean_tail) {
         Ok((segs, bytes)) => {
             report.wal_segments_checked += segs;
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
         }
-        Err(e) => {
-            let target = match &e {
-                Error::WalCorrupted { file, .. } if !file.is_empty() => file.clone(),
-                _ => "wal".to_owned(),
-            };
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::WalCorrupted,
-                target,
-                detail: e.to_string(),
-            });
-        }
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => return Err(abort),
+            VerifyErrorClass::Io(err) => {
+                let target = match &err {
+                    Error::Io { file, .. } if !file.is_empty() => file.clone(),
+                    _ => "wal".to_owned(),
+                };
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target,
+                    detail: err.to_string(),
+                });
+            }
+            VerifyErrorClass::Corruption(err) => {
+                let target = match &err {
+                    Error::WalCorrupted { file, .. } if !file.is_empty() => file.clone(),
+                    _ => "wal".to_owned(),
+                };
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::WalCorrupted,
+                    target,
+                    detail: err.to_string(),
+                });
+            }
+        },
     }
     if let Ok(all_segs) = list_segments(vfs) {
         for (i, (_, name)) in all_segs.iter().enumerate() {
@@ -719,20 +779,40 @@ pub(super) fn verify_wal_on_vfs(
                 continue;
             }
             let allow_torn_tail = !require_clean_tail && is_last;
-            if let Err(e) = verify_wal_segment_file(vfs, name, allow_torn_tail)
-                && !report
-                    .findings
-                    .iter()
-                    .any(|f| f.kind == VerifyFindingKind::WalCorrupted && f.target == *name)
-            {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::WalCorrupted,
-                    target: name.clone(),
-                    detail: e.to_string(),
-                });
+            if let Err(e) = verify_wal_segment_file(vfs, name, allow_torn_tail) {
+                match classify_verify_err(e) {
+                    VerifyErrorClass::Abort(abort) => return Err(abort),
+                    VerifyErrorClass::Io(err) => {
+                        if !report
+                            .findings
+                            .iter()
+                            .any(|f| f.kind == VerifyFindingKind::IoError && f.target == *name)
+                        {
+                            report.findings.push(VerifyFinding {
+                                kind: VerifyFindingKind::IoError,
+                                target: name.clone(),
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
+                    VerifyErrorClass::Corruption(err) => {
+                        if !report
+                            .findings
+                            .iter()
+                            .any(|f| f.kind == VerifyFindingKind::WalCorrupted && f.target == *name)
+                        {
+                            report.findings.push(VerifyFinding {
+                                kind: VerifyFindingKind::WalCorrupted,
+                                target: name.clone(),
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
+    Ok(())
 }
 
 pub(super) fn verify_no_orphans_on_vfs(

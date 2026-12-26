@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use rizzdb_core::{Error, IndexId, Result, TableId};
 use rizzdb_log::RecoveryReport;
-use rizzdb_log::blob::verify_blob_file_full;
 use rizzdb_log::checkpoint::FileHold;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name, parse_file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, TableComponent};
@@ -163,6 +162,41 @@ impl ScrubReport {
     pub fn is_ok(&self) -> bool {
         self.findings.is_empty()
     }
+}
+
+/// Single-authority classification of errors encountered during verification or scrubbing.
+///
+/// - `Abort`: operational/resource/cancellation aborts (`QueryCancelled`, `MemoryBudgetExceeded`,
+///   `Closed`, `Poisoned`) that must propagate as `Err` rather than being recorded as corruption.
+/// - `Io`: underlying VFS I/O errors (`Error::Io`) that prevent completing a check (mapped to
+///   `FileMissing`/`BlobMissing` if the target is genuinely absent on disk, else `IoError` and
+///   never `FileCorrupted` or `Event::ScrubCorruption`).
+/// - `Corruption`: checksum, framing, magic, format, or structural errors indicating corruption.
+pub(super) enum VerifyErrorClass {
+    Abort(Error),
+    Io(Error),
+    Corruption(Error),
+}
+
+pub(super) fn classify_verify_err(err: Error) -> VerifyErrorClass {
+    match err {
+        e @ (Error::QueryCancelled { .. }
+        | Error::MemoryBudgetExceeded { .. }
+        | Error::Closed
+        | Error::Poisoned) => VerifyErrorClass::Abort(e),
+        e @ Error::Io { .. } => VerifyErrorClass::Io(e),
+        e => VerifyErrorClass::Corruption(e),
+    }
+}
+
+pub(super) fn is_verify_abort_err(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::QueryCancelled { .. }
+            | Error::MemoryBudgetExceeded { .. }
+            | Error::Closed
+            | Error::Poisoned
+    )
 }
 
 /// One target item in the incremental background scrub queue.
@@ -388,7 +422,7 @@ impl EngineInner {
         };
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
-        verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report);
+        verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report)?;
         check_cancel()?;
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
@@ -403,7 +437,7 @@ impl EngineInner {
         // 2a. System file (.sys).
         if let Some(fref) = held.system.file {
             known_ids.insert(fref.id);
-            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::System, fref, &mut report);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::System, fref, &mut report)?;
         }
 
         // 2b. Table files (.tbl full-state or LSM .run files).
@@ -418,7 +452,7 @@ impl EngineInner {
                             FileKind::Table,
                             fref,
                             &mut report,
-                        );
+                        )?;
                     }
                 }
                 TableComponent::Lsm(lsm) => {
@@ -435,7 +469,7 @@ impl EngineInner {
                             run,
                             &row_format,
                             &mut report,
-                        );
+                        )?;
                     }
                     for ix_entry in &lsm.indexes {
                         for run in ix_entry.tree.levels.iter().flatten() {
@@ -448,7 +482,7 @@ impl EngineInner {
                                 run,
                                 &BlockFormat::Entries,
                                 &mut report,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -459,7 +493,7 @@ impl EngineInner {
         for (_, d) in held.persisted_derived() {
             check_cancel()?;
             known_ids.insert(d.file.id);
-            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report)?;
         }
 
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
@@ -502,7 +536,7 @@ impl EngineInner {
                 fref,
                 &mut verified_blobs,
                 &mut report,
-            );
+            )?;
         }
 
         check_cancel()?;
@@ -518,7 +552,7 @@ impl EngineInner {
             false,
             false,
             &mut report,
-        );
+        )?;
 
         check_cancel()?;
         // 4. Orphan file check on disk.
@@ -553,7 +587,8 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// `Closed` after close, or `Poisoned` if the engine is already poisoned.
+    /// `Closed` after close, `Poisoned` if the engine is already poisoned, or
+    /// `MemoryBudgetExceeded` / `QueryCancelled` if verification aborts on resource limits.
     pub fn scrub_step(&self) -> Result<ScrubReport> {
         let _gate = self.close.enter()?;
         if self.poisoned() {
@@ -595,7 +630,7 @@ impl EngineInner {
             let mut tmp = VerifyReport::default();
             match &target {
                 ScrubTarget::Small(kind, fref) => {
-                    verify_small_file_on_vfs(self.vfs.as_ref(), *kind, *fref, &mut tmp);
+                    verify_small_file_on_vfs(self.vfs.as_ref(), *kind, *fref, &mut tmp)?;
                 }
                 ScrubTarget::Run {
                     table,
@@ -617,7 +652,7 @@ impl EngineInner {
                         run,
                         &format,
                         &mut tmp,
-                    );
+                    )?;
                 }
                 ScrubTarget::IndexSeg { index, family, seg } => {
                     let idx_def = latest_index_def(&cat_snap.catalog, *index).cloned();
@@ -625,7 +660,7 @@ impl EngineInner {
                         .as_ref()
                         .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                         .cloned();
-                    let _ = verify_index_segment_on_vfs(
+                    verify_index_segment_on_vfs(
                         self.vfs.as_ref(),
                         *family,
                         seg,
@@ -635,29 +670,35 @@ impl EngineInner {
                         Some(self.lsm_env.files.pool()),
                         &|| Ok(()),
                         &mut tmp,
-                    );
+                    )?;
                 }
                 ScrubTarget::Blob(fref) => {
-                    let name = file_name(fref.id, FileKind::Blob);
-                    tmp.files_checked += 1;
-                    match verify_blob_file_full(self.vfs.as_ref(), *fref) {
-                        Ok((_, bytes)) => tmp.bytes_checked += bytes,
-                        Err(e) => tmp.findings.push(VerifyFinding {
-                            kind: VerifyFindingKind::BlobCorrupted,
-                            target: name,
-                            detail: e.to_string(),
-                        }),
-                    }
+                    let mut ignored = HashMap::new();
+                    verify_blob_file_on_vfs(
+                        self.vfs.as_ref(),
+                        fref.id,
+                        *fref,
+                        &mut ignored,
+                        &mut tmp,
+                    )?;
                 }
                 ScrubTarget::WalSegment(name) => {
                     tmp.files_checked += 1;
                     match verify_wal_segment_file(self.vfs.as_ref(), name, false) {
                         Ok(bytes) => tmp.bytes_checked += bytes,
-                        Err(e) => tmp.findings.push(VerifyFinding {
-                            kind: VerifyFindingKind::WalCorrupted,
-                            target: name.clone(),
-                            detail: e.to_string(),
-                        }),
+                        Err(e) => match classify_verify_err(e) {
+                            VerifyErrorClass::Abort(abort) => return Err(abort),
+                            VerifyErrorClass::Io(err) => tmp.findings.push(VerifyFinding {
+                                kind: VerifyFindingKind::IoError,
+                                target: name.clone(),
+                                detail: err.to_string(),
+                            }),
+                            VerifyErrorClass::Corruption(err) => tmp.findings.push(VerifyFinding {
+                                kind: VerifyFindingKind::WalCorrupted,
+                                target: name.clone(),
+                                detail: err.to_string(),
+                            }),
+                        },
                     }
                 }
             }
@@ -666,10 +707,12 @@ impl EngineInner {
                 step_report.bytes_scrubbed.saturating_add(tmp.bytes_checked);
             if !tmp.findings.is_empty() {
                 for f in &tmp.findings {
-                    self.send_event(&Event::ScrubCorruption {
-                        file: f.target.clone(),
-                        detail: f.detail.clone(),
-                    });
+                    if f.kind != VerifyFindingKind::IoError {
+                        self.send_event(&Event::ScrubCorruption {
+                            file: f.target.clone(),
+                            detail: f.detail.clone(),
+                        });
+                    }
                 }
                 step_report.findings.extend(tmp.findings);
             } else if tmp.files_checked == 0 {
@@ -690,11 +733,18 @@ impl EngineInner {
             .scrub
             .bytes_scrubbed
             .fetch_add(step_report.bytes_scrubbed, Ordering::Relaxed);
-        if !step_report.findings.is_empty() {
+        let corruption_findings = step_report
+            .findings
+            .iter()
+            .filter(|f| f.kind != VerifyFindingKind::IoError)
+            .count() as u64;
+        if corruption_findings > 0 {
             self.tasks
                 .scrub
                 .corruption_count
-                .fetch_add(step_report.findings.len() as u64, Ordering::Relaxed);
+                .fetch_add(corruption_findings, Ordering::Relaxed);
+        }
+        if !step_report.findings.is_empty() {
             self.tasks
                 .scrub
                 .last_step_ok
@@ -776,7 +826,15 @@ impl EngineInner {
                 Step::Idle
             }
             Err(Error::Closed | Error::Poisoned) => Step::Done,
-            Err(_) => Step::Idle,
+            Err(_) => {
+                let due = self
+                    .clock()
+                    .now()
+                    .saturating_add(self.config.scrub.interval);
+                rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due = Some(due);
+                self.wake_task_at(StorageTask::Scrub, Some(due));
+                Step::Idle
+            }
         }
     }
 

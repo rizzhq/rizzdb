@@ -1024,8 +1024,8 @@ impl BitmapSegmentReader {
             .file
             .as_ref()
             .expect("segment reader file is live until Drop");
-        let payload = read_crc_block(file, &self.name, entry.offset, entry.len)?;
         let memory = self.cache.memory();
+        let payload = read_crc_block(file, &self.name, entry.offset, entry.len, &memory)?;
         let entries = decode_key_block_entries(
             &self.name,
             &payload,
@@ -1066,8 +1066,8 @@ impl BitmapSegmentReader {
             .file
             .as_ref()
             .expect("segment reader file is live until Drop");
-        let payload = read_crc_block(file, &self.name, entry.offset, entry.len)?;
         let memory = self.cache.memory();
+        let payload = read_crc_block(file, &self.name, entry.offset, entry.len, &memory)?;
         decode_level_node(&self.name, &payload, entry, &memory)
     }
 
@@ -1092,7 +1092,8 @@ impl BitmapSegmentReader {
     }
 
     /// Unions all non-NULL entry bitmaps at `(pos, polarity)` whose value falls in `(lower, upper)`
-    /// into `out`, exploiting the hierarchical level-tree when available (`O(log N)` block unions).
+    /// into `out`, exploiting the hierarchical level-tree when available (`O(log N)` block unions),
+    /// polling cancellation and charging `out`'s growth against `res`.
     pub fn range_union(
         &self,
         pos: usize,
@@ -1100,8 +1101,9 @@ impl BitmapSegmentReader {
         lower: std::ops::Bound<&Value>,
         upper: std::ops::Bound<&Value>,
         out: &mut Candidates,
+        res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<()> {
-        let _ = self.range_union_with_stats(pos, polarity, lower, upper, out)?;
+        let _ = self.range_union_with_stats(pos, polarity, lower, upper, out, res)?;
         Ok(())
     }
 
@@ -1113,6 +1115,7 @@ impl BitmapSegmentReader {
         lower: std::ops::Bound<&Value>,
         upper: std::ops::Bound<&Value>,
         out: &mut Candidates,
+        res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<RangeUnionStats> {
         let mut stats = RangeUnionStats::default();
         // Exclude `Value::Null` (which sorts first in `Value::Ord`) when lower is unbounded.
@@ -1130,13 +1133,29 @@ impl BitmapSegmentReader {
             return Ok(stats);
         }
 
+        let mut held = rizzdb_core::ctx::Reservation::new(res);
+        let mut tracked_bytes = out.approx_bytes();
+        let charge_delta = |out: &Candidates,
+                            tracked: &mut usize,
+                            held: &mut rizzdb_core::ctx::Reservation<'_>|
+         -> Result<()> {
+            let now = out.approx_bytes();
+            if now > *tracked {
+                held.grow(now - *tracked)?;
+                *tracked = now;
+            }
+            Ok(())
+        };
+
         // Handle partially overlapping left edge block at Level 0.
         if is_below_lower(&dir[blk_lo].first_value, eff_lo)
             || is_above_upper(&dir[blk_lo].last_value, upper)
         {
+            res.check_cancel()?;
             let block = self.read_block(&dir[blk_lo])?;
             stats.leaf_blocks_read += 1;
             union_block_range(&block, eff_lo, upper, out);
+            charge_delta(out, &mut tracked_bytes, &mut held)?;
             blk_lo += 1;
         }
         // Handle partially overlapping right edge block at Level 0.
@@ -1144,9 +1163,11 @@ impl BitmapSegmentReader {
             && (is_below_lower(&dir[blk_hi - 1].first_value, eff_lo)
                 || is_above_upper(&dir[blk_hi - 1].last_value, upper))
         {
+            res.check_cancel()?;
             let block = self.read_block(&dir[blk_hi - 1])?;
             stats.leaf_blocks_read += 1;
             union_block_range(&block, eff_lo, upper, out);
+            charge_delta(out, &mut tracked_bytes, &mut held)?;
             blk_hi -= 1;
         }
         if blk_lo >= blk_hi {
@@ -1159,7 +1180,18 @@ impl BitmapSegmentReader {
             &[]
         };
         let top_level = levels.len().checked_sub(1);
-        self.cover_blocks(dir, levels, top_level, blk_lo, blk_hi, out, &mut stats)?;
+        self.cover_blocks(
+            dir,
+            levels,
+            top_level,
+            blk_lo,
+            blk_hi,
+            out,
+            &mut stats,
+            res,
+            &mut held,
+            &mut tracked_bytes,
+        )?;
         Ok(stats)
     }
 
@@ -1173,16 +1205,26 @@ impl BitmapSegmentReader {
         hi: usize,
         out: &mut Candidates,
         stats: &mut RangeUnionStats,
+        res: &dyn rizzdb_core::ctx::Resources,
+        held: &mut rizzdb_core::ctx::Reservation<'_>,
+        tracked_bytes: &mut usize,
     ) -> Result<()> {
         if lo >= hi {
             return Ok(());
         }
+        res.check_cancel()?;
         let Some(li) = level_idx else {
             for b in &dir[lo..hi] {
+                res.check_cancel()?;
                 let block = self.read_block(b)?;
                 stats.leaf_blocks_read += 1;
                 for (_, bm) in &block.entries {
                     out.or_assign(bm);
+                }
+                let now = out.approx_bytes();
+                if now > *tracked_bytes {
+                    held.grow(now - *tracked_bytes)?;
+                    *tracked_bytes = now;
                 }
             }
             return Ok(());
@@ -1192,21 +1234,49 @@ impl BitmapSegmentReader {
         let first = nodes.partition_point(|n| (n.block_start as usize) < lo);
         let mut cur = lo;
         for node in &nodes[first..] {
+            res.check_cancel()?;
             let n_start = node.block_start as usize;
             let n_end = node.block_end as usize;
             if n_start >= hi || n_end > hi {
                 break;
             }
             if n_start > cur {
-                self.cover_blocks(dir, levels, next_level, cur, n_start, out, stats)?;
+                self.cover_blocks(
+                    dir,
+                    levels,
+                    next_level,
+                    cur,
+                    n_start,
+                    out,
+                    stats,
+                    res,
+                    held,
+                    tracked_bytes,
+                )?;
             }
             let nb = self.read_level_node(node)?;
             stats.level_nodes_read += 1;
             out.or_assign(&nb.bitmap);
+            let now = out.approx_bytes();
+            if now > *tracked_bytes {
+                held.grow(now - *tracked_bytes)?;
+                *tracked_bytes = now;
+            }
             cur = n_end;
         }
         if cur < hi {
-            self.cover_blocks(dir, levels, next_level, cur, hi, out, stats)?;
+            self.cover_blocks(
+                dir,
+                levels,
+                next_level,
+                cur,
+                hi,
+                out,
+                stats,
+                res,
+                held,
+                tracked_bytes,
+            )?;
         }
         Ok(())
     }
@@ -1424,6 +1494,7 @@ fn get_level_trees(
     add_blocks: &[BlockIndexEntry],
     data_start: u64,
     data_end: u64,
+    guard: &mut rizzdb_core::MemoryGuard,
 ) -> Result<Vec<Vec<LevelNodeEntry>>> {
     let level_count = r.u8().map_err(|e| seg_decode_err(file, e))? as usize;
     let mut levels = Vec::with_capacity(level_count.min(r.remaining() / 4));
@@ -1466,6 +1537,12 @@ fn get_level_trees(
                 .ok_or_else(|| corrupted(file, "level node offset overflow"))?;
             if offset < data_start || block_end_off > data_end {
                 return Err(corrupted(file, "level node out of data section bounds"));
+            }
+            let node_bytes = (std::mem::size_of::<LevelNodeEntry>()
+                .saturating_add(first_value.heap_bytes())
+                .saturating_add(last_value.heap_bytes())) as u64;
+            if !guard.try_grow(node_bytes) {
+                return Err(guard.budget_exceeded_error(node_bytes));
             }
             prev_end = block_end;
             nodes.push(LevelNodeEntry {
@@ -1614,21 +1691,16 @@ fn decode_meta(
             &mut meta_guard,
         )?;
         let level_trees = if version >= FORMAT_VERSION {
-            let lt = get_level_trees(file, &mut r, &add_blocks, data_start, data_end)?;
+            let lt = get_level_trees(
+                file,
+                &mut r,
+                &add_blocks,
+                data_start,
+                data_end,
+                &mut meta_guard,
+            )?;
             if !is_base && !lt.is_empty() {
                 return Err(corrupted(file, "delta segment has non-empty level_trees"));
-            }
-            let lt_bytes: u64 = lt
-                .iter()
-                .flat_map(|lvl| lvl.iter())
-                .map(|n| {
-                    (std::mem::size_of::<LevelNodeEntry>()
-                        .saturating_add(n.first_value.heap_bytes())
-                        .saturating_add(n.last_value.heap_bytes())) as u64
-                })
-                .fold(0u64, u64::saturating_add);
-            if lt_bytes > 0 && !meta_guard.try_grow(lt_bytes) {
-                return Err(meta_guard.budget_exceeded_error(lt_bytes));
             }
             lt
         } else {

@@ -1651,8 +1651,8 @@ impl JsonBitmapSegmentReader {
             .file
             .as_ref()
             .expect("reader handle open while referenced");
-        let payload = read_crc_block(file, &self.file_name, entry.offset, entry.len)?;
         let memory = self.cache.memory();
+        let payload = read_crc_block(file, &self.file_name, entry.offset, entry.len, &memory)?;
         let entries = decode_key_block_entries(
             &self.file_name,
             &payload,

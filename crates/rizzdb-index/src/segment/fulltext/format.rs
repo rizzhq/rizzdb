@@ -672,22 +672,13 @@ impl std::fmt::Debug for FtsSegmentReader {
 
 impl Drop for FtsSegmentReader {
     fn drop(&mut self) {
-        // Close/forget the VFS file handle first (`ADR-0036`, `ADR-0106`), evict directory-known
-        // cache entries, then queue deferred file deletion if retired.
+        // Close/forget the VFS file handle first (`ADR-0036`, `ADR-0106`), evict all cached
+        // entries for this segment file (dict, doc_len, posting, and position blocks), then queue
+        // deferred file deletion if retired.
         if let Some(f) = self.file.take() {
             f.close();
         }
-        if !self.meta.dict_dir.is_empty() || !self.meta.doc_len_dir.is_empty() {
-            let mut keys =
-                Vec::with_capacity(self.meta.dict_dir.len() + self.meta.doc_len_dir.len());
-            for b in &self.meta.dict_dir {
-                keys.push((b.block_off, PART_DICT_BLOCK));
-            }
-            for d in &self.meta.doc_len_dir {
-                keys.push((d.block_off, PART_DOC_LENS));
-            }
-            self.cache.evict_file(self.file_ref.id, &keys);
-        }
+        self.cache.evict_all_of_file(self.file_ref.id);
         if let Some(q) = self.retire.get() {
             q.retire(self.file_ref.id, FileKind::IndexSegment);
         }
@@ -874,10 +865,10 @@ impl FtsSegmentReader {
     /// Reads dictionary block `block_idx` directly from VFS without populating `SegmentCache`.
     pub fn read_dict_block_uncached(&self, block_idx: usize) -> Result<Vec<FtsDictEntry>> {
         let b = &self.meta.dict_dir[block_idx];
+        let memory = self.cache.memory();
         let raw = self
             .file_handle()?
-            .read_at(b.block_off, b.block_len as usize)?;
-        let memory = self.cache.memory();
+            .read_at(b.block_off, b.block_len as usize, &memory)?;
         let entries = decode_dict_block(&self.file_name, &raw, self.meta_offset, &memory)?;
         if entries
             .first()
@@ -969,8 +960,8 @@ impl FtsSegmentReader {
     }
 
     fn read_posting_blob_uncached(&self, offset: u64, len: u32) -> Result<PostingList64> {
-        let raw = self.file_handle()?.read_at(offset, len as usize)?;
         let memory = self.cache.memory();
+        let raw = self.file_handle()?.read_at(offset, len as usize, &memory)?;
         decode_posting64_blob(&self.file_name, &raw, &memory)
     }
 
@@ -1014,8 +1005,10 @@ impl FtsSegmentReader {
                 pos_len,
                 ..
             } => {
-                let raw = self.file_handle()?.read_at(pos_offset, pos_len as usize)?;
                 let memory = self.cache.memory();
+                let raw = self
+                    .file_handle()?
+                    .read_at(pos_offset, pos_len as usize, &memory)?;
                 super::decode_positions64_blob_metered(
                     &self.file_name,
                     &raw,
@@ -1054,10 +1047,10 @@ impl FtsSegmentReader {
     /// Reads document-length block `idx` uncached (for streaming merges).
     pub fn read_doc_len_block_uncached(&self, idx: usize) -> Result<DocLenBlock> {
         let d = &self.meta.doc_len_dir[idx];
+        let memory = self.cache.memory();
         let raw = self
             .file_handle()?
-            .read_at(d.block_off, d.block_len as usize)?;
-        let memory = self.cache.memory();
+            .read_at(d.block_off, d.block_len as usize, &memory)?;
         let blk = decode_doc_len_block(&self.file_name, &raw, &memory)?;
         let (blk_first, blk_last) = match &blk {
             DocLenBlock::Dense {

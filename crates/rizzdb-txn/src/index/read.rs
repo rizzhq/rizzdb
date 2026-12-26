@@ -37,15 +37,16 @@ fn merge_by_id(
 }
 
 /// Merges own rows (their values pushed, resolving projected out-of-row blobs) into a committed
-/// batch by `RowId`.
+/// batch by `RowId`, metering peak merged allocations and polling cancellation against `budget`.
 pub(crate) fn merge_batch(
     committed: Batch,
     own: &[(RowId, &Row)],
     table: &rizzdb_core::TableDef,
     columns: &[ColumnId],
     blob_reader: &dyn rizzdb_core::BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
 ) -> Result<Batch> {
-    merge_batch_with_json(committed, own, table, columns, &[], blob_reader)
+    merge_batch_with_json(committed, own, table, columns, &[], blob_reader, budget)
 }
 
 /// Like [`merge_batch`], also appending typed JSON path projections (`json_projs`) after `columns`.
@@ -56,11 +57,34 @@ pub(crate) fn merge_batch_with_json(
     columns: &[ColumnId],
     json_projs: &[rizzdb_core::JsonPathProj],
     blob_reader: &dyn rizzdb_core::BlobReader,
+    budget: &mut rizzdb_core::ReadBudget,
 ) -> Result<Batch> {
     if own.is_empty() {
         return Ok(committed);
     }
     let n = committed.len() + own.len();
+    // Reserve the new output `Vec` slot arrays (`committed` already holds the reservation for
+    // its shared `Arc`-backed heap payloads, which `Column::push_from` clones in O(1)).
+    let per_row_slots: usize = committed
+        .columns
+        .iter()
+        .map(|src| {
+            let elem = match src.data() {
+                rizzdb_core::ColumnVec::Bool(_) => std::mem::size_of::<bool>(),
+                rizzdb_core::ColumnVec::Int16(_) => std::mem::size_of::<i16>(),
+                rizzdb_core::ColumnVec::Int32(_) | rizzdb_core::ColumnVec::Float32(_) => 4,
+                rizzdb_core::ColumnVec::Int64(_) | rizzdb_core::ColumnVec::Float64(_) => 8,
+                rizzdb_core::ColumnVec::Int128(_) => 16,
+                rizzdb_core::ColumnVec::Dict(_) => std::mem::size_of::<u32>(),
+                rizzdb_core::ColumnVec::Text(_)
+                | rizzdb_core::ColumnVec::Json(_)
+                | rizzdb_core::ColumnVec::Bytes(_)
+                | rizzdb_core::ColumnVec::Array(_) => 16,
+            };
+            elem.saturating_add(1)
+        })
+        .fold(std::mem::size_of::<RowId>(), usize::saturating_add);
+    budget.grow(n.saturating_mul(per_row_slots))?;
     // Dictionary columns stay dictionary columns, so committed codes are copied.
     let mut out: Vec<rizzdb_core::Column> = columns
         .iter()
@@ -81,21 +105,35 @@ pub(crate) fn merge_batch_with_json(
         .collect();
     let mut row_ids = Vec::with_capacity(n);
     let mut own = own.iter().peekable();
-    let push_own = |out: &mut Vec<rizzdb_core::Column>, row: &Row| -> Result<()> {
+    let push_own = |out: &mut Vec<rizzdb_core::Column>,
+                    row: &Row,
+                    budget: &mut rizzdb_core::ReadBudget|
+     -> Result<()> {
+        let mut row_bytes = 0usize;
         for (col, c) in out[..columns.len()].iter_mut().zip(columns) {
             let v = crate::blobs::resolve_slot_cow(row, table, *c, blob_reader)?;
+            row_bytes = row_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(&v));
+            budget.grow(row_bytes)?;
+            row_bytes = 0;
             col.push(&v);
         }
         for (col, jp) in out[columns.len()..].iter_mut().zip(json_projs) {
             let v = crate::blobs::resolve_slot_cow(row, table, jp.column, blob_reader)?;
             let extracted = jp.eval(&v)?;
+            row_bytes =
+                row_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(&extracted));
+            budget.grow(row_bytes)?;
+            row_bytes = 0;
             col.push(&extracted);
         }
         Ok(())
     };
     for (i, id) in committed.row_ids.iter().enumerate() {
+        if (i & 0xff) == 0 {
+            budget.grow(0)?;
+        }
         while let Some((o, row)) = own.next_if(|(o, _)| o < id) {
-            push_own(&mut out, row)?;
+            push_own(&mut out, row, budget)?;
             row_ids.push(*o);
         }
         for (col, src) in out.iter_mut().zip(&committed.columns) {
@@ -104,7 +142,7 @@ pub(crate) fn merge_batch_with_json(
         row_ids.push(*id);
     }
     for (o, row) in own {
-        push_own(&mut out, row)?;
+        push_own(&mut out, row, budget)?;
         row_ids.push(*o);
     }
     Ok(Batch {
@@ -223,7 +261,8 @@ impl Txn<'_> {
         authority: &dyn TableReader,
     ) -> Result<Vec<RowId>> {
         self.check_cancel()?;
-        let (bits, dirty_set) = captured.lookup_pos0(value, self.snapshot.read_ts)?;
+        let (bits, dirty_set) =
+            captured.lookup_pos0(value, self.snapshot.read_ts, self.statement().get())?;
         if bits.is_empty() {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
@@ -429,8 +468,11 @@ impl Txn<'_> {
         let table = self.table_def(def.table)?;
         let authority = self.reader_of(def.table);
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
-        // No columns: the exact ids are the answer.
-        let committed = self.fetch_from_store(&*authority, &table, &ids, columns)?;
+        // Hold one `ReadBudget` across both the committed fetch and the own-row merge so peak
+        // memory while both batches are live is metered against the statement pool.
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let committed =
+            self.fetch_from_store_budgeted(&*authority, &table, &ids, columns, &mut budget)?;
         debug_assert_eq!(committed.row_ids, ids);
         let own_buf = self.own_matches(&def, value)?;
         let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
@@ -440,6 +482,7 @@ impl Txn<'_> {
             &table,
             columns,
             self.engine.blob_reader.as_ref(),
+            &mut budget,
         )
     }
 
@@ -451,20 +494,34 @@ impl Txn<'_> {
         ids: &[RowId],
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        self.fetch_from_store_with_json(authority, table, ids, columns, &[])
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        self.fetch_from_store_with_json_budgeted(authority, table, ids, columns, &[], &mut budget)
+    }
+
+    /// Like [`Self::fetch_from_store`], charging the caller's `budget` so callers that merge
+    /// own writes retain the reservation across the merge.
+    pub(crate) fn fetch_from_store_budgeted(
+        &self,
+        authority: &dyn TableReader,
+        table: &rizzdb_core::TableDef,
+        ids: &[RowId],
+        columns: &[ColumnId],
+        budget: &mut rizzdb_core::ReadBudget,
+    ) -> Result<Batch> {
+        self.fetch_from_store_with_json_budgeted(authority, table, ids, columns, &[], budget)
     }
 
     /// Like [`Self::fetch_from_store`], also fetching shredded JSON path projections (`json_projs`)
-    /// directly via [`TableReader::multi_get_columns_with_json`].
-    pub(crate) fn fetch_from_store_with_json(
+    /// directly via [`TableReader::multi_get_columns_with_json`] into a caller-owned `budget`.
+    pub(crate) fn fetch_from_store_with_json_budgeted(
         &self,
         authority: &dyn TableReader,
         table: &rizzdb_core::TableDef,
         ids: &[RowId],
         columns: &[ColumnId],
         json_projs: &[rizzdb_core::JsonPathProj],
+        budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<Batch> {
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         if columns.is_empty() && json_projs.is_empty() {
             budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
             return Ok(Batch {
@@ -635,18 +692,15 @@ impl Txn<'_> {
                 })
             };
             let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
-            let merged = merge_batch_with_json(
+            merge_batch_with_json(
                 committed,
                 &own,
                 &def,
                 columns,
                 json_projs,
                 self.engine.blob_reader.as_ref(),
-            )?;
-            if !own.is_empty() {
-                budget.grow(rizzdb_core::query_memory::batch_bytes(&merged))?;
-            }
-            Ok(merged)
+                &mut budget,
+            )
         })
     }
 

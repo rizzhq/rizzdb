@@ -142,6 +142,7 @@ impl<'t> RowCursor<'t> {
         let ids = &*committed_ids;
         let (def, columns) = (&self.def, &self.columns[..]);
         let batch = self.txn.guarded(Some(self.table), || {
+            let mut budget = rizzdb_core::ReadBudget::new(self.txn.statement());
             let committed = if ids.is_empty() {
                 Batch {
                     row_ids: Vec::new(),
@@ -152,7 +153,8 @@ impl<'t> RowCursor<'t> {
                 }
             } else {
                 let authority = self.txn.reader_of(self.table);
-                self.txn.fetch_from_store(&*authority, def, ids, columns)?
+                self.txn
+                    .fetch_from_store_budgeted(&*authority, def, ids, columns, &mut budget)?
             };
             crate::index::merge_batch(
                 committed,
@@ -160,6 +162,7 @@ impl<'t> RowCursor<'t> {
                 def,
                 columns,
                 self.txn.engine.blob_reader.as_ref(),
+                &mut budget,
             )
         })?;
         if !batch.row_ids.is_empty() {

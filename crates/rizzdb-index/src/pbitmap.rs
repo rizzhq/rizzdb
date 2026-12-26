@@ -890,6 +890,12 @@ impl Candidates {
         total
     }
 
+    /// Approximate decoded heap bytes as a saturated `usize` for query-memory reservation.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        usize::try_from(self.heap_bytes()).unwrap_or(usize::MAX)
+    }
+
     /// The values in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         self.chunks

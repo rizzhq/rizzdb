@@ -879,3 +879,298 @@ fn copy_to_stdout_n_vs_4n_stays_bounded_and_metered() {
         "rejected COPY TO STDOUT leaked Query bytes"
     );
 }
+
+/// Systemic `CountingAlloc` heap-bound + OOM-verify oracle:
+/// 1. Exercises bitmap facets/ranges, JSON bitmap predicates, FTS exact/prefix/typo queries, and
+///    ordered filter-limit scans under a tight query memory pool, verifying bounded actual heap,
+///    zero panics, and zero leaked `MemoryClass::Query` reservations.
+/// 2. Exercises `Engine::verify`, `Engine::verify_offline`, and `Engine::scrub_step` under tight
+///    `MemoryManager` budgets where `MeteredBuf` / query reservations fail with
+///    `MemoryBudgetExceeded`, asserting that resource exhaustion propagates cleanly as
+///    `Err(MemoryBudgetExceeded)` and NEVER fabricates `FileCorrupted`, `IndexMismatch`, or
+///    `Event::ScrubCorruption`.
+#[test]
+fn index_and_verify_heap_bounds_and_oom_taxonomy_oracle() {
+    use rizzdb_core::Error;
+    use rizzdb_log::{SimVfs, Vfs};
+    use rizzdb_txn::{
+        Engine, EngineConfig, LsmConfig, Maintenance, VerifyFindingKind, VerifyOptions,
+    };
+
+    // Part 1: Tight query memory pool over bitmap, JSON, FTS, and ordered filter-limit SQL paths.
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        memory_budget: Some(16 * 1024 * 1024),
+        query_memory_limit: Some(96 * 1024),
+        ..Default::default()
+    })
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+    db.execute(
+        "CREATE TABLE catalog (
+            id BIGINT PRIMARY KEY,
+            cat TEXT NOT NULL,
+            price BIGINT NOT NULL,
+            doc JSON NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.execute("CREATE INDEX ix_bm_cat ON catalog USING BITMAP (cat)")
+        .unwrap();
+    db.execute("CREATE INDEX ix_bm_price ON catalog USING BITMAP (price)")
+        .unwrap();
+    db.execute("CREATE INDEX ix_jbm_doc ON catalog USING BITMAP (doc)")
+        .unwrap();
+    db.execute("CREATE INDEX ix_fts_text ON catalog USING FULLTEXT (title, body)")
+        .unwrap();
+    db.execute("CREATE INDEX ix_ord_price ON catalog (price)")
+        .unwrap();
+
+    let pad = "searchable_token ".repeat(12);
+    let mut conn_load = db.connect();
+    conn_load.begin().unwrap();
+    for i in 0..400_i64 {
+        let cat = format!("cat_{:03}", i % 40);
+        let doc = format!(
+            r#"{{"brand":"b{}","tier":{},"pad":"{}"}}"#,
+            i % 25,
+            i % 5,
+            "p".repeat(128)
+        );
+        conn_load
+            .execute(&format!(
+                "INSERT INTO catalog VALUES ({i}, '{cat}', {}, '{doc}', 'alpha_{} widget', '{pad} beta_{i} gamma_{}')",
+                i * 7,
+                i % 30,
+                i % 17,
+            ))
+            .unwrap();
+    }
+    conn_load.commit().unwrap();
+    drop(conn_load);
+    db.engine_arc().checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(96 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut conn = connect_pg(handle.local_addr());
+
+    let queries = [
+        "SELECT cat, COUNT(*) FROM catalog WHERE price >= 100 AND price <= 2000 GROUP BY cat ORDER BY cat",
+        "SELECT id, price FROM catalog WHERE doc->>'brand' = 'b1' ORDER BY price LIMIT 50",
+        "SELECT id, title FROM catalog WHERE fts_match('alpha_1 searchable_token') ORDER BY bm25() DESC, id ASC LIMIT 50",
+        "SELECT id, title FROM catalog WHERE fts_match('alpha') ORDER BY bm25() DESC, id ASC LIMIT 50",
+        "SELECT id, body FROM catalog WHERE price > 0 AND body LIKE '%searchable%' ORDER BY price LIMIT 200",
+    ];
+    ALLOC.reset_peak();
+    let base_live = ALLOC.live();
+    for sql in queries {
+        let (_rows, errs) = run_simple_query(&mut conn, sql);
+        for code in &errs {
+            assert_eq!(
+                code, "53200",
+                "unexpected SQLSTATE {code} for query `{sql}` under tight query pool"
+            );
+        }
+    }
+    let peak_delta = ALLOC.peak().saturating_sub(base_live);
+    assert!(
+        peak_delta < 32 * 1024 * 1024,
+        "indexed SQL queries under 96 KiB pool spiked heap by {peak_delta} B"
+    );
+    drop(conn);
+    handle.shutdown().unwrap();
+    assert_eq!(
+        mgr.used(MemoryClass::Query),
+        0,
+        "indexed SQL queries leaked MemoryClass::Query bytes"
+    );
+
+    // Part 2: `verify`, `verify_offline`, and `scrub_step` under tight `MemoryManager` budget.
+    // Resource exhaustion must return `Err(MemoryBudgetExceeded)` and NEVER misreport corruption.
+    let vfs = SimVfs::new(0xA110_C001);
+    let shared_vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let build_cfg = EngineConfig {
+        maintenance: Maintenance::Manual,
+        lsm: LsmConfig {
+            memory_budget: 8 * 1024 * 1024,
+            ..LsmConfig::standard()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::clone(&shared_vfs), build_cfg).unwrap();
+    let (tbl, _) = engine
+        .create_table(rizzdb_core::TableDefInput {
+            name: "v_docs".to_owned(),
+            columns: vec![
+                rizzdb_core::ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: rizzdb_core::DataType::Int64,
+                    nullable: false,
+                },
+                rizzdb_core::ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: rizzdb_core::DataType::Text,
+                    nullable: false,
+                },
+                rizzdb_core::ColumnDef {
+                    name: "doc".to_owned(),
+                    data_type: rizzdb_core::DataType::Json,
+                    nullable: false,
+                },
+                rizzdb_core::ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: rizzdb_core::DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![rizzdb_core::ColumnId::new(0)],
+        })
+        .unwrap();
+    engine
+        .create_bitmap_index(
+            "ix_bm",
+            tbl,
+            &[rizzdb_core::BitmapColumn {
+                column: rizzdb_core::ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .unwrap();
+    engine
+        .create_json_bitmap_index("ix_jbm", tbl, rizzdb_core::ColumnId::new(2))
+        .unwrap();
+    engine
+        .create_fulltext_index("ix_fts", tbl, vec![rizzdb_core::ColumnId::new(3)])
+        .unwrap();
+    {
+        let mut tx = engine.begin();
+        for i in 0..160_i64 {
+            let doc = format!(r#"{{"k":"v{}","n":{i}}}"#, i % 16);
+            let body = format!(
+                "alpha_{i} beta_{} sharedword {}",
+                i % 12,
+                "filler ".repeat(16)
+            );
+            tx.insert(
+                tbl,
+                rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(i),
+                    rizzdb_core::Value::text(&format!("cat_{:03}", i % 32)),
+                    rizzdb_core::Value::Json(rizzdb_core::Json::parse(&doc).unwrap()),
+                    rizzdb_core::Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint().unwrap();
+    engine.close().unwrap();
+
+    // Open with a deliberately tiny memory budget so segment block reads hit `MemoryBudgetExceeded`.
+    let tight_cfg = EngineConfig {
+        maintenance: Maintenance::Manual,
+        lsm: LsmConfig {
+            memory_budget: 2 * 1024,
+            ..LsmConfig::standard()
+        },
+        ..EngineConfig::default()
+    };
+
+    // 2a. Offline verify under tiny memory budget must either succeed cleanly or abort with
+    // `MemoryBudgetExceeded` — never report false `FileCorrupted` / `IndexMismatch`.
+    match Engine::verify_offline(
+        Arc::clone(&shared_vfs),
+        tight_cfg.clone(),
+        VerifyOptions::default(),
+    ) {
+        Ok(rep) => {
+            assert!(
+                rep.findings.is_empty(),
+                "verify_offline under tight memory reported false corruption: {:?}",
+                rep.findings
+            );
+        }
+        Err(e) => {
+            assert!(
+                matches!(e, Error::MemoryBudgetExceeded { .. }),
+                "verify_offline under tight memory must propagate MemoryBudgetExceeded, got {e:?}"
+            );
+        }
+    }
+
+    // 2b. Online verify + scrub_step under exhausted `MemoryManager` budget: pin the manager so
+    // `MeteredBuf` / query reservations deterministically return `MemoryBudgetExceeded`, then
+    // assert that neither `verify` nor `scrub_step` fabricates corruption findings or increments
+    // `scrub.corruption_count`.
+    let open_cfg = EngineConfig {
+        maintenance: Maintenance::Manual,
+        lsm: LsmConfig {
+            memory_budget: 4 * 1024 * 1024,
+            ..LsmConfig::standard()
+        },
+        ..EngineConfig::default()
+    };
+    let reopened = Engine::open(Arc::clone(&shared_vfs), open_cfg).unwrap();
+    let pin = reopened
+        .memory_manager()
+        .reserve_mandatory(MemoryClass::Query, 4 * 1024 * 1024);
+    let vres = reopened.verify(VerifyOptions::default());
+    assert!(
+        matches!(vres, Err(Error::MemoryBudgetExceeded { .. })),
+        "online verify under exhausted memory must propagate MemoryBudgetExceeded, got {vres:?}"
+    );
+    let mut saw_scrub_oom = false;
+    for _ in 0..8 {
+        match reopened.scrub_step() {
+            Ok(srep) => {
+                assert!(
+                    !srep.findings.iter().any(|f| matches!(
+                        f.kind,
+                        VerifyFindingKind::FileCorrupted
+                            | VerifyFindingKind::BlobCorrupted
+                            | VerifyFindingKind::WalCorrupted
+                            | VerifyFindingKind::IndexMismatch
+                    )),
+                    "scrub_step under exhausted memory reported false corruption: {:?}",
+                    srep.findings
+                );
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, Error::MemoryBudgetExceeded { .. }),
+                    "scrub_step under exhausted memory must propagate MemoryBudgetExceeded, got {e:?}"
+                );
+                saw_scrub_oom = true;
+            }
+        }
+    }
+    assert!(
+        saw_scrub_oom,
+        "expected at least one scrub_step to hit MemoryBudgetExceeded when MemoryManager is pinned"
+    );
+    assert_eq!(
+        reopened.metrics().scrub.corruption_count,
+        0,
+        "scrub_step OOM must never increment corruption_count or emit ScrubCorruption"
+    );
+    drop(pin);
+
+    // Once memory pressure lifts, full online verify must pass cleanly with zero findings.
+    let clean = reopened.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        clean.findings.is_empty(),
+        "expected clean verify after memory pressure lifts, got {:?}",
+        clean.findings
+    );
+    reopened.close().unwrap();
+}

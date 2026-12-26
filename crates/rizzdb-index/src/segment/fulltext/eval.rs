@@ -485,7 +485,14 @@ impl<'a> LayerPlan<'a> {
                 }
                 Layer::Delta(d) => {
                     let key: Arc<str> = Arc::from(prefix);
-                    for (t, td) in d.terms.range((Bound::Included(key), Bound::Unbounded)) {
+                    for (scanned, (t, td)) in d
+                        .terms
+                        .range((Bound::Included(key), Bound::Unbounded))
+                        .enumerate()
+                    {
+                        if (scanned & 0xff) == 0 {
+                            res.check_cancel()?;
+                        }
                         if !t.starts_with(prefix) {
                             break;
                         }
@@ -2154,9 +2161,7 @@ fn score_exact_high_tf64(
     let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
     let mut idx = 0usize;
     while idx < extra.len() {
-        if (idx & 0x3ff) == 0 {
-            res.check_cancel()?;
-        }
+        res.check_cancel()?;
         let first_doc = extra[idx].0;
         while block_idx < dir.len() && dir[block_idx].last_doc_id < first_doc {
             block_idx += 1;
@@ -2199,7 +2204,10 @@ fn score_exact_high_tf64(
                 b
             }
         };
-        for &(doc_id, tf_all) in &extra[idx..end] {
+        for (step, &(doc_id, tf_all)) in extra[idx..end].iter().enumerate() {
+            if (step & 0x3ff) == 0 {
+                res.check_cancel()?;
+            }
             if !matched.contains(doc_id) {
                 continue;
             }
@@ -2213,6 +2221,88 @@ fn score_exact_high_tf64(
             top.push(doc_id, score)?;
         }
         idx = end;
+    }
+    Ok(())
+}
+
+/// Scores the title (`2.0 * mult`) and body (`1.0 * mult`) `tf == 1` tiers for a candidate set
+/// `docs`, metering every temporary `Candidates` intersection/difference against `res`.
+#[allow(clippy::too_many_arguments)]
+fn score_title_body_tiers64(
+    docs: &Candidates,
+    title_pl: Option<&Arc<PostingList64>>,
+    title_same_as_all: bool,
+    skip_extra: &[(u64, u16)],
+    idf: f32,
+    mult: f32,
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    gmin: u16,
+    top: &mut TopKState<'_>,
+    res: &dyn Resources,
+) -> Result<()> {
+    let can_compete = |top: &TopKState<'_>, tf_weight: f32| -> bool {
+        let Some(floor) = top.floor() else {
+            return true;
+        };
+        bm25_term(idf, tf_weight, gmin, avgdl) >= floor.score
+    };
+    if title_same_as_all {
+        if can_compete(top, 2.0 * mult) {
+            score_single_tier64(
+                docs,
+                skip_extra,
+                idf,
+                2.0 * mult,
+                avgdl,
+                base,
+                gmin,
+                top,
+                res,
+            )?;
+        }
+        return Ok(());
+    }
+    let Some(tp) = title_pl else {
+        if can_compete(top, mult) {
+            score_single_tier64(docs, skip_extra, idf, mult, avgdl, base, gmin, top, res)?;
+        }
+        return Ok(());
+    };
+    let mut title_guard = Reservation::new(res);
+    let mut title_bm = None;
+    if can_compete(top, 2.0 * mult) {
+        let et = docs.and(tp.bm.as_ref());
+        let bytes = usize::try_from(et.heap_bytes()).unwrap_or(usize::MAX);
+        if bytes > 0 {
+            title_guard.grow(bytes)?;
+        }
+        score_single_tier64(
+            &et,
+            skip_extra,
+            idf,
+            2.0 * mult,
+            avgdl,
+            base,
+            gmin,
+            top,
+            res,
+        )?;
+        title_bm = Some(et);
+    }
+    if can_compete(top, mult) {
+        let mut body_guard = Reservation::new(res);
+        let body = match &title_bm {
+            Some(et) => docs.and_not(et),
+            None => docs.and_not(tp.bm.as_ref()),
+        };
+        drop(title_bm);
+        drop(title_guard);
+        let bytes = usize::try_from(body.heap_bytes()).unwrap_or(usize::MAX);
+        if bytes > 0 {
+            body_guard.grow(bytes)?;
+        }
+        score_single_tier64(&body, skip_extra, idf, mult, avgdl, base, gmin, top, res)?;
     }
     Ok(())
 }
@@ -2264,102 +2354,40 @@ fn score_single_token64(
         });
         let matched_is_exact = rt.expanded.is_empty();
         if matched_is_exact {
-            if title_same_as_all {
-                if can_tier_compete(&top, 2.0) {
-                    score_single_tier64(
-                        matched, skip_extra, idf, 2.0, avgdl, base, gmin, &mut top, res,
-                    )?;
-                }
-            } else if let Some(tp) = exact_title {
-                let mut exact_title_bm = None;
-                if can_tier_compete(&top, 2.0) {
-                    let et = matched.and(tp.bm.as_ref());
-                    score_single_tier64(
-                        &et, skip_extra, idf, 2.0, avgdl, base, gmin, &mut top, res,
-                    )?;
-                    exact_title_bm = Some(et);
-                }
-                if can_tier_compete(&top, 1.0) {
-                    let exact_body = match exact_title_bm {
-                        Some(et) => matched.and_not(&et),
-                        None => matched.and_not(tp.bm.as_ref()),
-                    };
-                    score_single_tier64(
-                        &exact_body,
-                        skip_extra,
-                        idf,
-                        1.0,
-                        avgdl,
-                        base,
-                        gmin,
-                        &mut top,
-                        res,
-                    )?;
-                }
-            } else if can_tier_compete(&top, 1.0) {
-                score_single_tier64(
-                    matched, skip_extra, idf, 1.0, avgdl, base, gmin, &mut top, res,
-                )?;
-            }
+            score_title_body_tiers64(
+                matched,
+                exact_title.as_ref(),
+                title_same_as_all,
+                skip_extra,
+                idf,
+                1.0,
+                avgdl,
+                base,
+                gmin,
+                &mut top,
+                res,
+            )?;
         } else if can_tier_compete(&top, if exact_title.is_some() { 2.0 } else { 1.0 }) {
+            let mut exact_guard = Reservation::new(res);
             let exact_matched = matched.and(exact_all.bm.as_ref());
+            let bytes = usize::try_from(exact_matched.heap_bytes()).unwrap_or(usize::MAX);
+            if bytes > 0 {
+                exact_guard.grow(bytes)?;
+            }
             if !exact_matched.is_empty() {
-                if title_same_as_all {
-                    if can_tier_compete(&top, 2.0) {
-                        score_single_tier64(
-                            &exact_matched,
-                            skip_extra,
-                            idf,
-                            2.0,
-                            avgdl,
-                            base,
-                            gmin,
-                            &mut top,
-                            res,
-                        )?;
-                    }
-                } else if let Some(tp) = exact_title {
-                    let exact_title_bm = exact_matched.and(tp.bm.as_ref());
-                    if can_tier_compete(&top, 2.0) {
-                        score_single_tier64(
-                            &exact_title_bm,
-                            skip_extra,
-                            idf,
-                            2.0,
-                            avgdl,
-                            base,
-                            gmin,
-                            &mut top,
-                            res,
-                        )?;
-                    }
-                    if can_tier_compete(&top, 1.0) {
-                        let exact_body = exact_matched.and_not(&exact_title_bm);
-                        score_single_tier64(
-                            &exact_body,
-                            skip_extra,
-                            idf,
-                            1.0,
-                            avgdl,
-                            base,
-                            gmin,
-                            &mut top,
-                            res,
-                        )?;
-                    }
-                } else if can_tier_compete(&top, 1.0) {
-                    score_single_tier64(
-                        &exact_matched,
-                        skip_extra,
-                        idf,
-                        1.0,
-                        avgdl,
-                        base,
-                        gmin,
-                        &mut top,
-                        res,
-                    )?;
-                }
+                score_title_body_tiers64(
+                    &exact_matched,
+                    exact_title.as_ref(),
+                    title_same_as_all,
+                    skip_extra,
+                    idf,
+                    1.0,
+                    avgdl,
+                    base,
+                    gmin,
+                    &mut top,
+                    res,
+                )?;
             }
         }
     }
@@ -2376,9 +2404,14 @@ fn score_single_token64(
             .fold(0.0f32, f32::max);
 
         if can_tier_compete(&top, max_exp_tf) {
+            let mut non_exact_guard = Reservation::new(res);
             let non_exact_owned;
             let non_exact: &Candidates = if let Some((exact_all, _)) = &rt.exact {
                 non_exact_owned = matched.and_not(exact_all.bm.as_ref());
+                let bytes = usize::try_from(non_exact_owned.heap_bytes()).unwrap_or(usize::MAX);
+                if bytes > 0 {
+                    non_exact_guard.grow(bytes)?;
+                }
                 &non_exact_owned
             } else {
                 matched
@@ -2404,51 +2437,19 @@ fn score_single_token64(
                         Arc::ptr_eq(&t.bm, &exp_all.bm)
                             && Arc::ptr_eq(&t.extra_tf, &exp_all.extra_tf)
                     });
-                    if title_same_as_all {
-                        if can_tier_compete(&top, 2.0 * *mult) {
-                            score_single_tier64(
-                                non_exact,
-                                skip_extra,
-                                idf,
-                                2.0 * *mult,
-                                avgdl,
-                                base,
-                                gmin,
-                                &mut top,
-                                res,
-                            )?;
-                        }
-                    } else if let Some(tp) = exp_title {
-                        let mut exp_title_bm = None;
-                        if can_tier_compete(&top, 2.0 * *mult) {
-                            let et = non_exact.and(tp.bm.as_ref());
-                            score_single_tier64(
-                                &et,
-                                skip_extra,
-                                idf,
-                                2.0 * *mult,
-                                avgdl,
-                                base,
-                                gmin,
-                                &mut top,
-                                res,
-                            )?;
-                            exp_title_bm = Some(et);
-                        }
-                        if can_tier_compete(&top, *mult) {
-                            let exp_body = match exp_title_bm {
-                                Some(et) => non_exact.and_not(&et),
-                                None => non_exact.and_not(tp.bm.as_ref()),
-                            };
-                            score_single_tier64(
-                                &exp_body, skip_extra, idf, *mult, avgdl, base, gmin, &mut top, res,
-                            )?;
-                        }
-                    } else if can_tier_compete(&top, *mult) {
-                        score_single_tier64(
-                            non_exact, skip_extra, idf, *mult, avgdl, base, gmin, &mut top, res,
-                        )?;
-                    }
+                    score_title_body_tiers64(
+                        non_exact,
+                        exp_title.as_ref(),
+                        title_same_as_all,
+                        skip_extra,
+                        idf,
+                        *mult,
+                        avgdl,
+                        base,
+                        gmin,
+                        &mut top,
+                        res,
+                    )?;
                 } else {
                     let all_tf_one = rt.expanded.iter().all(|(a, _, _)| a.max_tf <= 1);
                     let first_mult = rt.expanded[0].2;
@@ -2459,14 +2460,31 @@ fn score_single_token64(
                     let any_exp_title = rt.expanded.iter().any(|(_, tb, _)| tb.is_some());
 
                     if all_tf_one && uniform_mult {
+                        let mut exp_title_guard = Reservation::new(res);
+                        let mut exp_title_charged = 0usize;
                         let mut exp_title = Candidates::new();
                         if any_exp_title && can_tier_compete(&top, 2.0 * first_mult) {
-                            for (_, tb, _) in &rt.expanded {
+                            for (step, (_, tb, _)) in rt.expanded.iter().enumerate() {
+                                if (step & 0xff) == 0 {
+                                    res.check_cancel()?;
+                                }
                                 if let Some(t) = tb {
                                     exp_title.or_assign(t.bm.as_ref());
+                                    let now = usize::try_from(exp_title.heap_bytes())
+                                        .unwrap_or(usize::MAX);
+                                    if now > exp_title_charged {
+                                        exp_title_guard.grow(now - exp_title_charged)?;
+                                        exp_title_charged = now;
+                                    }
                                 }
                             }
                             exp_title = exp_title.and(non_exact);
+                            let now = usize::try_from(exp_title.heap_bytes()).unwrap_or(usize::MAX);
+                            if now > exp_title_charged {
+                                exp_title_guard.grow(now - exp_title_charged)?;
+                            } else if exp_title_charged > now {
+                                exp_title_guard.shrink(exp_title_charged - now);
+                            }
                             score_single_tier64(
                                 &exp_title,
                                 &[],
@@ -2493,7 +2511,15 @@ fn score_single_token64(
                                     res,
                                 )?;
                             } else {
+                                let mut body_guard = Reservation::new(res);
                                 let exp_body = non_exact.and_not(&exp_title);
+                                drop(exp_title);
+                                drop(exp_title_guard);
+                                let bytes =
+                                    usize::try_from(exp_body.heap_bytes()).unwrap_or(usize::MAX);
+                                if bytes > 0 {
+                                    body_guard.grow(bytes)?;
+                                }
                                 score_single_tier64(
                                     &exp_body,
                                     &[],

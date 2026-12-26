@@ -364,11 +364,12 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
             let at = whole.row_ids.iter().position(|id| *id == id_of(6)).unwrap();
             assert_eq!(pads[at], Value::text(&wide), "{name} {read}: own update");
             assert!(!ids.contains(&id_of(8)), "{name} {read}: own delete");
-            // About a batch (256 KiB) beside the kept entries (16 bytes each), below what the
+            // About a batch (256 KiB) beside the kept entries (16 bytes each) plus transient
+            // merge-batch slot vectors when own writes fall inside a batch, well below what the
             // whole read holds.
             let peak = PEAK.with(Cell::get);
             assert!(
-                peak < whole_peak && peak <= 320 * 1024,
+                peak < whole_peak && peak <= 384 * 1024,
                 "{name} {read}: peak {peak}, the whole read's {whole_peak}"
             );
             // Cancelled after the first batch: the next one fails.

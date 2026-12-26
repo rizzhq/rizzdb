@@ -7,9 +7,10 @@
 
 use std::any::Any;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
-use rizzdb_core::{MemoryManager, Result};
+use rizzdb_core::{MemoryClass, MemoryGuard, MemoryManager, Result};
 use rizzdb_log::files::{FileId, FileKind};
 use rizzdb_log::{FilePool, VfsReadFile};
 
@@ -31,12 +32,44 @@ pub trait SegmentCache: Send + Sync + fmt::Debug {
     /// Evicts all listed `(offset, part)` keys of `file` when a retired segment is dropped.
     fn evict_file(&self, file: FileId, keys: &[(u64, u32)]);
 
+    /// Evicts every cached entry belonging to `file` (used by segment readers with variable
+    /// posting/position offsets such as FTS).
+    fn evict_all_of_file(&self, file: FileId) {
+        let _ = file;
+    }
+
     /// Engine [`MemoryManager`] governing metered Roaring bitmap deserialization (`ADR-0113`).
     fn memory(&self) -> Arc<MemoryManager>;
 
     /// Optional shared [`FilePool`] bounding open `.run` and `.seg` OS file handles (`ADR-0106`).
     fn file_pool(&self) -> Option<Arc<FilePool>> {
         None
+    }
+}
+
+/// Raw segment read buffer paired with its [`MemoryGuard`] so no `.seg` VFS read can allocate
+/// an unbounded byte buffer without reserving in `MemoryManager` first (`ADR-0113`).
+///
+/// Backed by a fixed-capacity `Box<[u8]>` so the buffer can never grow beyond the bytes reserved
+/// in `_guard`.
+pub(crate) struct MeteredBuf {
+    data: Box<[u8]>,
+    len: usize,
+    _guard: MemoryGuard,
+}
+
+impl MeteredBuf {
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl Deref for MeteredBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.data[..self.len]
     }
 }
 
@@ -70,18 +103,42 @@ impl SegmentFile {
         }
     }
 
-    pub(crate) fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        match self {
-            Self::Owned(f) => f.read_at(offset, len),
+    /// Reserves `len` bytes in `mem` before reading from VFS, returning a [`MeteredBuf`] that
+    /// releases the reservation on drop (`ADR-0113`).
+    ///
+    /// Charges `MemoryClass::Cache` when the engine has a non-zero cache share (so cold cached
+    /// blocks reclaim on demand and raw 32 KiB block reads do not starve decoded `Query` buffers
+    /// on tight budgets), falling back to `MemoryClass::Query` when caching is disabled
+    /// (`share(Cache) == 0`).
+    pub(crate) fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        mem: &Arc<MemoryManager>,
+    ) -> Result<MeteredBuf> {
+        let class = if mem.share(MemoryClass::Cache) > 0 {
+            MemoryClass::Cache
+        } else {
+            MemoryClass::Query
+        };
+        let guard = mem.reserve_hard(class, len as u64)?;
+        let data = match self {
+            Self::Owned(f) => f.read_at(offset, len)?,
             Self::Pooled {
                 pool,
                 id,
                 len: file_len,
             } => {
                 let f = pool.get(*id, FileKind::IndexSegment, *file_len)?;
-                f.read_at(offset, len)
+                f.read_at(offset, len)?
             }
-        }
+        };
+        let actual_len = data.len();
+        Ok(MeteredBuf {
+            data: data.into_boxed_slice(),
+            len: actual_len,
+            _guard: guard,
+        })
     }
 
     pub(crate) fn close(self) {

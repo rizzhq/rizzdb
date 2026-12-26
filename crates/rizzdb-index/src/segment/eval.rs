@@ -181,13 +181,15 @@ impl BitmapSnapshot {
 
     /// ADR-0008 conservative candidate superset for non-NULL codes at `pos` falling in
     /// `(lower, upper)` at `read_ts`, using hierarchical level-trees on the base segment and
-    /// exact chronological signed-delta application across deltas, frozen, and active layers.
+    /// exact chronological signed-delta application across deltas, frozen, and active layers,
+    /// polling cancellation and metering intermediate bitmaps against `res`.
     pub fn range_candidates(
         &self,
         pos: usize,
         lower: Bound<&Value>,
         upper: Bound<&Value>,
         read_ts: Timestamp,
+        res: &dyn Resources,
     ) -> Result<Candidates> {
         let eff_lo = match lower {
             Bound::Unbounded => Bound::Excluded(&Value::Null),
@@ -197,35 +199,76 @@ impl BitmapSnapshot {
         if is_empty_value_range(eff_lo, upper) {
             return Ok(bm);
         }
+        let mut held = rizzdb_core::ctx::Reservation::new(res);
+        let mut bm_bytes = 0usize;
+        let charge_bm = |c: &Candidates,
+                         tracked: &mut usize,
+                         held: &mut rizzdb_core::ctx::Reservation<'_>|
+         -> Result<()> {
+            let now = c.approx_bytes();
+            if now > *tracked {
+                held.grow(now - *tracked)?;
+                *tracked = now;
+            }
+            Ok(())
+        };
         if let Some(b) = &self.base {
-            b.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm)?;
+            b.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm, res)?;
+            charge_bm(&bm, &mut bm_bytes, &mut held)?;
         }
         for d in &self.deltas {
+            res.check_cancel()?;
             let mut del = Candidates::new();
-            d.range_union(pos, Polarity::Del, eff_lo, upper, &mut del)?;
+            d.range_union(pos, Polarity::Del, eff_lo, upper, &mut del, res)?;
             if !del.is_empty() {
                 bm.and_not_assign(&del);
             }
-            d.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm)?;
+            drop(del);
+            d.range_union(pos, Polarity::Add, eff_lo, upper, &mut bm, res)?;
+            charge_bm(&bm, &mut bm_bytes, &mut held)?;
         }
         for f in &self.frozen {
-            for (_, del) in f.positions[pos].del.range((eff_lo, upper)) {
+            res.check_cancel()?;
+            for (step, (_, del)) in f.positions[pos].del.range((eff_lo, upper)).enumerate() {
+                if (step & 0xff) == 0 {
+                    res.check_cancel()?;
+                }
                 bm.and_not_assign_pbitmap(del);
             }
-            for (_, add) in f.positions[pos].add.range((eff_lo, upper)) {
+            for (step, (_, add)) in f.positions[pos].add.range((eff_lo, upper)).enumerate() {
+                if (step & 0xff) == 0 {
+                    res.check_cancel()?;
+                }
                 bm.or_assign_pbitmap(add);
             }
+            charge_bm(&bm, &mut bm_bytes, &mut held)?;
         }
-        for (_, del) in self.active.positions[pos].del.range((eff_lo, upper)) {
+        for (step, (_, del)) in self.active.positions[pos]
+            .del
+            .range((eff_lo, upper))
+            .enumerate()
+        {
+            if (step & 0xff) == 0 {
+                res.check_cancel()?;
+            }
             bm.and_not_assign_pbitmap(del);
         }
-        for (_, add) in self.active.positions[pos].add.range((eff_lo, upper)) {
+        for (step, (_, add)) in self.active.positions[pos]
+            .add
+            .range((eff_lo, upper))
+            .enumerate()
+        {
+            if (step & 0xff) == 0 {
+                res.check_cancel()?;
+            }
             bm.or_assign_pbitmap(add);
         }
         if read_ts < self.upper {
+            res.check_cancel()?;
             let dirty = self.dirty_after(pos, read_ts);
             bm.or_assign(&dirty);
         }
+        charge_bm(&bm, &mut bm_bytes, &mut held)?;
         Ok(bm)
     }
 
@@ -277,20 +320,40 @@ impl BitmapSnapshot {
         pos: usize,
         values: &[Value],
         read_ts: Timestamp,
+        res: &dyn Resources,
     ) -> Result<Candidates> {
         if self.positions[pos].bands.is_some()
             && let Some((lo, hi)) = contiguous_band_run(values)
         {
-            return self.range_candidates(pos, Bound::Included(&lo), Bound::Included(&hi), read_ts);
+            return self.range_candidates(
+                pos,
+                Bound::Included(&lo),
+                Bound::Included(&hi),
+                read_ts,
+                res,
+            );
         }
+        let mut held = rizzdb_core::ctx::Reservation::new(res);
         let mut out = Candidates::new();
+        let mut out_bytes = 0usize;
         for v in values {
+            res.check_cancel()?;
             let bm = self.effective_bitmap_at_upper(pos, v)?;
             out.or_assign(&bm);
+            let now = out.approx_bytes();
+            if now > out_bytes {
+                held.grow(now - out_bytes)?;
+                out_bytes = now;
+            }
         }
         if read_ts < self.upper {
+            res.check_cancel()?;
             let dirty = self.dirty_after(pos, read_ts);
             out.or_assign(&dirty);
+            let now = out.approx_bytes();
+            if now > out_bytes {
+                held.grow(now - out_bytes)?;
+            }
         }
         Ok(out)
     }
@@ -323,11 +386,16 @@ impl BitmapSnapshot {
     }
 
     /// Candidate superset for a [`FacetSelect`] (discrete values or range).
-    pub fn select_candidates(&self, sel: &FacetSelect, read_ts: Timestamp) -> Result<Candidates> {
+    pub fn select_candidates(
+        &self,
+        sel: &FacetSelect,
+        read_ts: Timestamp,
+        res: &dyn Resources,
+    ) -> Result<Candidates> {
         let pos = usize::from(sel.position);
         match &sel.range {
-            Some((lo, hi)) => self.range_candidates(pos, lo.as_ref(), hi.as_ref(), read_ts),
-            None => self.condition_candidates(pos, &sel.values, read_ts),
+            Some((lo, hi)) => self.range_candidates(pos, lo.as_ref(), hi.as_ref(), read_ts, res),
+            None => self.condition_candidates(pos, &sel.values, read_ts, res),
         }
     }
 
@@ -507,17 +575,23 @@ impl BitmapSnapshot {
         Ok(out)
     }
 
-    /// Single-value point lookup at position 0 (returns `(candidates_superset, dirty)`).
+    /// Single-value point lookup at position 0 (returns `(candidates_superset, dirty)`),
+    /// polling cancellation and charging the returned bitmaps against `res`.
     pub fn lookup_pos0(
         &self,
         value: &Value,
         read_ts: Timestamp,
+        res: &dyn Resources,
     ) -> Result<(Candidates, Candidates)> {
+        res.check_cancel()?;
+        let mut held = rizzdb_core::ctx::Reservation::new(res);
         let dirty = self.dirty_after(0, read_ts);
+        held.grow(dirty.approx_bytes())?;
         let mut cand = self.effective_bitmap_at_upper(0, value)?;
         if !dirty.is_empty() {
             cand.or_assign(&dirty);
         }
+        held.grow(cand.approx_bytes())?;
         Ok((cand, dirty))
     }
 }
@@ -558,8 +632,8 @@ fn and_set(a: Set, b: &Candidates) -> Set {
 }
 
 /// Precomputed filter/selection candidate sets over captured [`BitmapSnapshot`]s.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
-pub struct SegmentFacetSets<'p> {
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
+pub struct SegmentFacetSets<'p, 'r> {
     plan: &'p FacetPlan,
     roots: SegmentFacetRoots,
     read_ts: Timestamp,
@@ -567,25 +641,34 @@ pub struct SegmentFacetSets<'p> {
     f: Set,
     /// Per selection, its column and conservative candidate set.
     selections: Vec<(ColumnId, Candidates)>,
+    /// Query-memory reservation covering `f` and `selections` for the lifetime of this struct.
+    _held: rizzdb_core::ctx::Reservation<'r>,
 }
 
-impl<'p> SegmentFacetSets<'p> {
-    /// Builds `F` and selection candidate sets over `roots` at `read_ts`.
+impl<'p, 'r> SegmentFacetSets<'p, 'r> {
+    /// Builds `F` and selection candidate sets over `roots` at `read_ts`, polling cancellation
+    /// and charging retained candidate bitmaps against `res`.
     pub fn new(
         plan: &'p FacetPlan,
         r: &FacetRequest,
         roots: SegmentFacetRoots,
         read_ts: Timestamp,
+        res: &'r dyn Resources,
     ) -> Result<Self> {
+        let mut held = rizzdb_core::ctx::Reservation::new(res);
         let cond = |s: &FacetSelect| -> Result<Candidates> {
+            res.check_cancel()?;
             let snap = &roots[&s.index];
-            snap.select_candidates(s, read_ts)
+            snap.select_candidates(s, read_ts, res)
         };
 
+        let mut f_bytes = 0usize;
         let mut f: Set = if r.rows.is_some() || r.rows_not.is_some() {
+            res.check_cancel()?;
             let first = plan.positions.keys().next().expect("at least one position");
             let mut visible = roots[&first.index].live_rows_at_upper();
             for c in plan.positions.keys() {
+                res.check_cancel()?;
                 let d = roots[&c.index].dirty_after(usize::from(c.position), read_ts);
                 visible.or_assign(&d);
             }
@@ -593,22 +676,35 @@ impl<'p> SegmentFacetSets<'p> {
                 Some(rows) => rows.and(&visible),
                 None => visible,
             };
-            Some(match &r.rows_not {
+            let out = match &r.rows_not {
                 Some(not) => visible.and_not(not),
                 None => visible,
-            })
+            };
+            f_bytes = out.approx_bytes();
+            held.grow(f_bytes)?;
+            Some(out)
         } else {
             None
         };
 
         for s in &r.filters {
             let c = cond(s)?;
-            f = and_set(f, &c);
+            let next = and_set(f, &c);
+            let next_bytes = next.as_ref().map_or(0, Candidates::approx_bytes);
+            if next_bytes > f_bytes {
+                held.grow(next_bytes - f_bytes)?;
+            } else if f_bytes > next_bytes {
+                held.shrink(f_bytes - next_bytes);
+            }
+            f_bytes = next_bytes;
+            f = next;
         }
 
         let mut selections = Vec::with_capacity(r.selections.len());
         for s in &r.selections {
-            selections.push((plan.column(s.at()), cond(s)?));
+            let c = cond(s)?;
+            held.grow(c.approx_bytes().saturating_add(32))?;
+            selections.push((plan.column(s.at()), c));
         }
 
         Ok(Self {
@@ -617,6 +713,7 @@ impl<'p> SegmentFacetSets<'p> {
             read_ts,
             f,
             selections,
+            _held: held,
         })
     }
 
@@ -677,7 +774,7 @@ fn own_set(own: &[OwnRow<'_>]) -> Candidates {
 #[allow(clippy::too_many_arguments)]
 pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     plan: &FacetPlan,
-    sets: &SegmentFacetSets<'_>,
+    sets: &SegmentFacetSets<'_, '_>,
     r: &FacetRequest,
     table: &TableDef,
     read_ts: Timestamp,
@@ -685,9 +782,12 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     rows: &dyn Fn() -> Result<Arc<R>>,
     res: &dyn Resources,
 ) -> Result<FacetCounts> {
-    let w = own_set(own);
-    let x = sets.dirty(w.clone());
+    res.check_cancel()?;
     let mut held = rizzdb_core::ctx::Reservation::new(res);
+    let w = own_set(own);
+    held.grow(w.approx_bytes())?;
+    let x = sets.dirty(w.clone());
+    held.grow(x.approx_bytes())?;
 
     let keys: Vec<Option<ColumnId>> = r
         .counts
@@ -699,6 +799,9 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
         if let std::collections::btree_map::Entry::Vacant(vac) = e_by_key.entry(key) {
             res.check_cancel()?;
             let e = sets.e(key);
+            if let Some(ref e_bm) = e {
+                held.grow(e_bm.approx_bytes())?;
+            }
             let clean = match &e {
                 Some(e) => {
                     let clean_set = e.and_not(&x);
@@ -714,6 +817,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     let e_all = &e_by_key[&None].0;
     let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
     for (c, key) in r.counts.iter().zip(&keys) {
+        res.check_cancel()?;
         let clean = e_by_key[key].1.as_ref();
         let snap = &sets.roots[&c.index];
         let col_map = snap.clean_value_counts(usize::from(c.position), clean, &x, res)?;
@@ -737,6 +841,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     };
 
     let x_committed = x.and_not(&w);
+    held.grow(x_committed.approx_bytes())?;
     let reach: Set = e_by_key
         .values()
         .try_fold(Candidates::new(), |acc, (e, _)| {
@@ -746,6 +851,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
         Some(reach) => x_committed.and(&reach),
         None => x_committed,
     };
+    held.grow(recheck.approx_bytes())?;
 
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
     let mut matched_extra = 0_u64;
@@ -843,7 +949,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
 /// Exact matched row set for a facet request without uncommitted table writes.
 pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
     plan: &FacetPlan,
-    sets: &SegmentFacetSets<'_>,
+    sets: &SegmentFacetSets<'_, '_>,
     r: &FacetRequest,
     table: &TableDef,
     read_ts: Timestamp,
@@ -891,7 +997,7 @@ pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
     plan: &FacetPlan,
-    sets: &SegmentFacetSets<'_>,
+    sets: &SegmentFacetSets<'_, '_>,
     s: &BitmapScan,
     table: &TableDef,
     read_ts: Timestamp,
@@ -953,7 +1059,7 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
 /// Conservative committed candidate row IDs for `Txn::facet_candidates` over segmented indexes.
 pub fn facet_candidates_segmented(
     plan: &FacetPlan,
-    sets: &SegmentFacetSets<'_>,
+    sets: &SegmentFacetSets<'_, '_>,
     r: &FacetRequest,
     own: &[OwnRow<'_>],
     res: &dyn Resources,

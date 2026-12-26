@@ -143,8 +143,9 @@ impl Txn<'_> {
         let (table, plan) = self.facet_plan(r)?;
         // One root per involved index, each covering `read_ts` (ADR-0032 decision 3: no common
         // commit needed); `F` and each selection's set.
-        let sets = self.facet_sets(&plan, r, wait)?;
-        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let sets = self.facet_sets(&plan, r, wait, stmt.get())?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let own_resolved = self.own_rows_for_plan(r.table, &plan, &mut own_budget)?;
         let own: Vec<OwnRow<'_>> = own_resolved
             .iter()
@@ -165,7 +166,7 @@ impl Txn<'_> {
                     self.reader_of(r.table),
                 )))
             },
-            self.statement().get(),
+            stmt.get(),
         )?;
         // After the recheck read, as before: a failed read counts nothing.
         self.count_index_scan(0, counts.rows_fetched, 0);
@@ -176,12 +177,13 @@ impl Txn<'_> {
 impl Txn<'_> {
     /// Captures every involved snapshot of `plan` (`wait`: waits for initial build if any) and
     /// builds `F` and the selections' sets.
-    fn facet_sets<'p>(
+    fn facet_sets<'p, 'r>(
         &self,
         plan: &'p FacetPlan,
         r: &FacetRequest,
         wait: bool,
-    ) -> Result<SegmentFacetSets<'p>> {
+        res: &'r dyn rizzdb_core::ctx::Resources,
+    ) -> Result<SegmentFacetSets<'p, 'r>> {
         let mut roots = BTreeMap::new();
         #[cfg(feature = "testing")]
         let hook = self.engine.config.test.facet_capture.as_ref();
@@ -201,7 +203,7 @@ impl Txn<'_> {
                 hook.run(*i, crate::testing::FacetCapture::After);
             }
         }
-        SegmentFacetSets::new(plan, r, roots, self.snapshot.read_ts)
+        SegmentFacetSets::new(plan, r, roots, self.snapshot.read_ts, res)
     }
 
     /// The write set's active rows of `t` (both in-memory and spilled, `ADR-0102`), ascending,
@@ -340,8 +342,9 @@ impl Txn<'_> {
     ) -> Result<Batch> {
         let r = s.as_request();
         let (table, plan) = self.facet_plan(&r)?;
-        let sets = self.facet_sets(&plan, &r, wait)?;
-        let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let sets = self.facet_sets(&plan, &r, wait, stmt.get())?;
+        let mut own_budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let own_resolved = self.own_rows_for_plan(s.table, &plan, &mut own_budget)?;
         let own: Vec<OwnRow<'_>> = own_resolved
             .iter()
@@ -362,12 +365,19 @@ impl Txn<'_> {
                     self.reader_of(s.table),
                 )))
             },
-            self.statement().get(),
+            stmt.get(),
         )?;
         // The columns (and shredded JSON path projections), from the table's store.
         let authority = self.reader_of(s.table);
-        let fetched =
-            self.fetch_from_store_with_json(&*authority, &table, &scan.ids, columns, json_projs)?;
+        let mut fetch_budget = rizzdb_core::ReadBudget::new(stmt.clone());
+        let fetched = self.fetch_from_store_with_json_budgeted(
+            &*authority,
+            &table,
+            &scan.ids,
+            columns,
+            json_projs,
+            &mut fetch_budget,
+        )?;
         self.count_index_scan(
             usize::try_from(scan.committed).unwrap_or(usize::MAX),
             usize::try_from(scan.rechecked).unwrap_or(usize::MAX),
@@ -380,6 +390,7 @@ impl Txn<'_> {
             columns,
             json_projs,
             self.engine.blob_reader.as_ref(),
+            &mut fetch_budget,
         )
     }
 
@@ -464,7 +475,8 @@ impl Txn<'_> {
     )> {
         let r = s.as_request();
         let (_, plan) = self.facet_plan(&r).ok()?;
-        let sets = self.facet_sets(&plan, &r, false).ok()?;
+        let stmt = self.statement();
+        let sets = self.facet_sets(&plan, &r, false, stmt.get()).ok()?;
         sets.into_filter_candidates_and_dirty()
     }
 
@@ -509,8 +521,9 @@ impl Txn<'_> {
         {
             let (table, plan) = self.facet_plan(r)?;
             plan.debug_assert_fetches_conditions(r, columns);
-            let sets = self.facet_sets(&plan, r, wait)?;
-            let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let stmt = self.statement();
+            let sets = self.facet_sets(&plan, r, wait, stmt.get())?;
+            let mut own_budget = rizzdb_core::ReadBudget::new(stmt.clone());
             let own_buf = self.own_rows_cow(r.table, &mut own_budget)?;
             let own: Vec<OwnRow<'_>> = own_buf
                 .iter()
@@ -519,10 +532,10 @@ impl Txn<'_> {
                     row: row.as_deref(),
                 })
                 .collect();
-            let ids = facet_candidates_segmented(&plan, &sets, r, &own, self.statement().get())?;
+            let ids = facet_candidates_segmented(&plan, &sets, r, &own, stmt.get())?;
             // Bits are a superset: a candidate not visible at `read_ts` is skipped.
             let authority = self.reader_of(r.table);
-            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
             let mut out: Option<Batch> = None;
             let chunk_len = self.engine.work_batch().max(1);
             for part in ids.chunks(chunk_len) {
@@ -570,6 +583,7 @@ impl Txn<'_> {
                 &table,
                 columns,
                 self.engine.blob_reader.as_ref(),
+                &mut budget,
             )
         }
     }
@@ -584,8 +598,9 @@ impl Txn<'_> {
     pub fn facet_candidate_ids(&self, r: &FacetRequest, wait: bool) -> Result<Vec<RowId>> {
         self.guarded(Some(r.table), || {
             let (_table, plan) = self.facet_plan(r)?;
-            let sets = self.facet_sets(&plan, r, wait)?;
-            let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let stmt = self.statement();
+            let sets = self.facet_sets(&plan, r, wait, stmt.get())?;
+            let mut own_budget = rizzdb_core::ReadBudget::new(stmt.clone());
             let own_buf = self.own_rows_cow(r.table, &mut own_budget)?;
             let own: Vec<OwnRow<'_>> = own_buf
                 .iter()
@@ -594,11 +609,10 @@ impl Txn<'_> {
                     row: row.as_deref(),
                 })
                 .collect();
-            let mut ids =
-                facet_candidates_segmented(&plan, &sets, r, &own, self.statement().get())?;
+            let mut ids = facet_candidates_segmented(&plan, &sets, r, &own, stmt.get())?;
             let own_live = images(&own);
             if !own_live.is_empty() {
-                let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+                let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
                 budget.grow(
                     ids.len()
                         .saturating_add(own_live.len())
@@ -636,7 +650,8 @@ impl Txn<'_> {
         }
         self.guarded(Some(r.table), || {
             let (table, plan) = self.facet_plan(r)?;
-            let sets = self.facet_sets(&plan, r, false)?;
+            let stmt = self.statement();
+            let sets = self.facet_sets(&plan, r, false, stmt.get())?;
             let Some((rows, rechecked)) =
                 facet_matched_rows_segmented::<crate::table::ReaderSource>(
                     &plan,

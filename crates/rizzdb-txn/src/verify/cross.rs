@@ -11,7 +11,7 @@ use rizzdb_index::fts::tokenize;
 use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 
-use super::{VerifyFinding, VerifyFindingKind, VerifyReport};
+use super::{VerifyFinding, VerifyFindingKind, VerifyReport, is_verify_abort_err};
 use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 
 const MAX_SAMPLES: usize = 32;
@@ -211,13 +211,6 @@ fn check_verify_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> rizzdb
         });
     }
     Ok(())
-}
-
-fn is_verify_abort_err(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::QueryCancelled { .. } | Error::MemoryBudgetExceeded { .. }
-    )
 }
 
 fn collect_ordered_indexes<'a>(
