@@ -31,6 +31,15 @@ allocation-coverage, and static-RAM-partitioning gaps without leaving safe Rust:
   (via `hashbrown` + `allocator-api2` bridge over `BoundedAlloc`/`AccountingAlloc`, or flat
   `TrackedVec`-backed tables on hot operators), slab/arena-backed ordered structures for memtables
   and write overlays, and `TrackedArc` where shared inline payloads require exact accounting.
+- **Two-tier `#![no_std]` isolation (compiler-enforced determinism & zero-alloc wire core):**
+  - *Tier 1 (pure `#![no_std]`, no `alloc`):* isolate pure binary wire/format/codec/Bloom/MVCC
+    kernels so `rustc` guarantees 0 B heap allocation and 0 OS calls by construction (ideal input
+    for `cargo-kani`).
+  - *Tier 2 (`#![no_std]` + `alloc`):* convert `rizzdb-sql` and `rizzdb-core` first (and stage
+    upward expansion once `TrackedHashMap` replaces `std::collections::HashMap` and OS locks/`StdVfs`
+    sit behind `feature = "std"`), gated in CI by `cargo check --no-default-features` to ban
+    ambient OS/libc access transitively and unlock `wasm32-unknown-unknown` builds (complementary
+    to `MS-0048`'s static `musl` Linux server binaries).
 - **Offline `cargo-kani` formal verification in nightly CI:** add targeted bit-precise CBMC proofs
   (MVCC snapshot visibility, unbounded `MemoryArbitrator` accounting induction, total panic-free
   wire/footer/Bloom decoding, Bloom zero-false-negatives, and WAL/manifest state transitions) to

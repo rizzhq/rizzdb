@@ -33,8 +33,9 @@ below v1 readiness, excluding `experimental/`):
 2. **[MS-0050 — Hardened core runtime, formal verification, and physical slab memory](../records/milestones/0050-hardened-core-runtime-formal-verification-and.md):**
    Two-wave production adoption of the validated `experimental/rizzlang` findings: (Wave A)
    panic-free `zerocopy` trust boundaries, deterministic `HashMap` / `DepthBudget` / `must_use`
-   guardrails, allocator-backed `TrackedString`/`TrackedHashMap`/slab-backed collections, and
-   offline `cargo-kani` proofs in nightly CI; (Wave B) dynamic lock-free `MemoryArbitrator`,
+   guardrails, allocator-backed `TrackedString`/`TrackedHashMap`/slab-backed collections, two-tier
+   `#![no_std]` isolation (pure `no_std` wire core + `no_std`/`alloc` engine crates), and offline
+   `cargo-kani` proofs in nightly CI; (Wave B) dynamic lock-free `MemoryArbitrator`,
    `SizeClassSlabCache`, and closure-scoped `io_uring` `IoBatch` reads.
 3. **[MS-0010 — Single-node analytical scaling](../records/milestones/0010-scaling-on-one-node-and-beyond.md):**
    Multi-core parallel morsel execution, packed validity and compressed scan filters, pipelined
