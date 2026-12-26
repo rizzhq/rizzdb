@@ -346,6 +346,18 @@ impl EngineInner {
         Txn::new(EngineRef::Borrowed(self), self.read_only_pin(), TxnId::ZERO)
     }
 
+    /// Begins an internal read-only transaction pinned as non-revocable
+    /// [`PinKind::Maintenance`] (ADR-0017) so GC retention cannot revoke its snapshot mid-run.
+    pub(crate) fn begin_read_only_maintenance(&self, purpose: MaintenancePurpose) -> Txn<'_> {
+        let pin = SnapshotRegistry::pin_current(
+            &self.snapshots.registry,
+            &self.commit.visible_ts,
+            PinKind::Maintenance(purpose),
+            &*self.config.clock,
+        );
+        Txn::new(EngineRef::Borrowed(self), pin, TxnId::ZERO)
+    }
+
     /// A read-only transaction at a historical timestamp, pinned while it lives. `ts` must be
     /// at or above the version horizon.
     pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {

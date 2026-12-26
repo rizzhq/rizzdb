@@ -23,6 +23,8 @@ pub enum MaintenancePurpose {
     Build,
     /// A checkpoint.
     Checkpoint,
+    /// An online consistency verification (`Engine::verify`).
+    Verify,
 }
 
 /// The kind of a pin (ADR-0017). Fixed when the pin is taken.
@@ -67,6 +69,8 @@ pub struct PinAges {
     pub build: PinAge,
     /// Checkpoints.
     pub checkpoint: PinAge,
+    /// Online consistency verifications.
+    pub verify: PinAge,
 }
 
 /// Liveness of a pin, shared by the pin and its registry entry. Set once, under the registry
@@ -542,6 +546,7 @@ impl SnapshotRegistry {
             read_only: pins.age(PinKind::ReadOnly, now),
             build: maintenance(MaintenancePurpose::Build),
             checkpoint: maintenance(MaintenancePurpose::Checkpoint),
+            verify: maintenance(MaintenancePurpose::Verify),
         }
     }
 

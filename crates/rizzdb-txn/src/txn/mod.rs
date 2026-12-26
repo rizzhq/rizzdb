@@ -385,8 +385,7 @@ impl<'e> Txn<'e> {
         let read_ts = pin.ts();
         let kind = match pin.kind() {
             PinKind::ReadWrite => TxnKind::ReadWrite,
-            PinKind::ReadOnly => TxnKind::ReadOnly,
-            PinKind::Maintenance(_) => unreachable!("a transaction never holds a maintenance pin"),
+            PinKind::ReadOnly | PinKind::Maintenance(_) => TxnKind::ReadOnly,
         };
         // After the pin loaded `visible_ts` (Acquire): the snapshot has every DDL at or below
         // `read_ts` (DDL swaps the cell before it publishes `visible_ts`).

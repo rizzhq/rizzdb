@@ -1902,3 +1902,236 @@ fn seg_orch_pre_io_blob_budget_rejects_before_vfs_read() {
         engine.close().unwrap();
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // spawns concurrent online verify thread alongside DROP INDEX + GC
+fn verify_online_concurrent_ordered_drop_index_and_maintenance_pin() {
+    use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
+    use rizzdb_txn::{PinPolicy, RetentionBudget, SimClock};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct PauseCrossBlobVfs {
+        inner: SimVfs,
+        armed: AtomicBool,
+        blob_opens: AtomicUsize,
+        paused: AtomicBool,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Vfs for PauseCrossBlobVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsReadFile>> {
+            if self.armed.load(Ordering::Acquire) && name.ends_with(".blb") {
+                let n = self.blob_opens.fetch_add(1, Ordering::AcqRel);
+                // First `.blb` open is file-level scrub; second `.blb` open is inside
+                // cross-structure row resolution after `ordered_ixs` have been collected.
+                if n >= 1 && !self.paused.swap(true, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+            self.inner.open_read(name)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn VfsLock>> {
+            self.inner.lock()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    for (label, column_primary) in [("row", false), ("column", true)] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let vfs = Arc::new(PauseCrossBlobVfs {
+            inner: SimVfs::new(0x50B0_8201 + u64::from(column_primary)),
+            armed: AtomicBool::new(false),
+            blob_opens: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let clock = SimClock::new();
+        let clock_dyn: Arc<dyn rizzdb_txn::Clock> = clock.clone();
+        let mut cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            inline_value_threshold: 64,
+            maintenance: Maintenance::Manual,
+            clock: clock_dyn,
+            pin_policy: PinPolicy {
+                read_write_limit: Duration::from_secs(60),
+                read_only_guarantee: Duration::ZERO,
+                retention_budget: RetentionBudget::Fixed(1),
+            },
+            ..EngineConfig::default()
+        };
+        if column_primary {
+            cfg.column_primary_tables = vec!["docs".to_owned()];
+        }
+        let engine = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
+        let tbl_def = TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "tag".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        };
+        let (tid, _) = engine.create_table(tbl_def).unwrap();
+        let (ord_id, _) = engine
+            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (uord_id, _) = engine
+            .create_ordered_index("docs_tag_uord", tid, vec![ColumnId::new(2)], true)
+            .unwrap();
+
+        for i in 0..32i64 {
+            let mut tx = engine.begin();
+            let body = format!("ordered drop test doc {i} {}", "blobval ".repeat(20));
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("c{}", i % 4)),
+                    Value::text(&format!("t{i}")),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..32 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        engine.checkpoint_flushing().unwrap();
+        let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
+        let _ = engine.wait_index_ready(uord_id, Duration::from_secs(2));
+
+        // Arm the pause hook and launch online `verify()` on a background thread.
+        vfs.armed.store(true, Ordering::Release);
+        let verify_engine = Arc::clone(&engine);
+        let verify_handle =
+            std::thread::spawn(move || verify_engine.verify(VerifyOptions::default()));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("online verify should enter cross-structure .blb resolution");
+
+        // 1. Online `verify()` must hold a non-revocable `MaintenancePurpose::Verify` pin.
+        let ages = engine.pin_ages();
+        assert_eq!(
+            ages.verify.count, 1,
+            "[{label}] expected active MaintenancePurpose::Verify pin while verify() is running"
+        );
+        assert_eq!(
+            ages.read_only.count, 0,
+            "[{label}] online verify() must not use a revocable ReadOnly pin"
+        );
+
+        // 2. Drop both non-unique and unique ordered indexes concurrently while verify() is mid-scan.
+        engine.drop_index(ord_id).unwrap();
+        engine.drop_index(uord_id).unwrap();
+
+        // 3. Apply concurrent overwrites, advance SimClock past `read_only_guarantee = 0`, and run
+        //    GC retention with `RetentionBudget::Fixed(1)` — verify()'s Maintenance pin must stay
+        //    protected and unrevoked.
+        for round in 0..8i64 {
+            let mut tx = engine.begin();
+            let body = format!("updated round {round} {}", "gcdata ".repeat(24));
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(100 + round),
+                    Value::text("newcat"),
+                    Value::text(&format!("newtag{round}")),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        clock.advance(Duration::from_secs(10));
+        for _ in 0..16 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        assert_eq!(
+            engine.pin_ages().verify.count,
+            1,
+            "[{label}] GC retention must never revoke MaintenancePurpose::Verify pin"
+        );
+
+        // Release verify() and confirm clean completion with zero false findings.
+        release_tx.send(()).unwrap();
+        let report = verify_handle
+            .join()
+            .unwrap()
+            .expect("online verify must succeed across concurrent ordered DROP INDEX and GC");
+        assert!(
+            report.findings.is_empty(),
+            "[{label}] concurrent ordered DROP INDEX + GC must produce 0 false findings, got: {:?}",
+            report.findings
+        );
+        assert_eq!(
+            engine.pin_ages().verify.count,
+            0,
+            "[{label}] verify maintenance pin must be released on completion"
+        );
+        engine.close_shared().unwrap();
+    }
+}

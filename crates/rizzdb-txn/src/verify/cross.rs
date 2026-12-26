@@ -318,6 +318,7 @@ fn verify_row_ordered_indexes(
                             });
                         }
                     }
+                    Err(Error::NotCovered { .. }) => continue,
                     Err(e) => record_cross_err(
                         report,
                         e,
@@ -351,6 +352,7 @@ fn verify_row_ordered_indexes(
                     target: format!("{}.{}", table_def.name, ix.name),
                     detail: format!("unique index count for row {:?} is {cnt}, expected 1", rid),
                 }),
+                Err(Error::NotCovered { .. }) => continue,
                 Err(e) => record_cross_err(
                     report,
                     e,
@@ -509,6 +511,7 @@ fn verify_ordered_index_counts(
                     "ordered index entry count {got} != table row count {table_row_count}"
                 ),
             }),
+            Err(Error::NotCovered { .. }) => continue,
             Err(e) => record_cross_err(
                 report,
                 e,
@@ -1259,6 +1262,33 @@ mod tests {
         )
         .expect_err("MemoryBudgetExceeded must abort");
         assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert!(rep_abort.findings.is_empty());
+
+        let err_old = record_cross_err(
+            &mut rep_abort,
+            Error::SnapshotTooOld {
+                requested: rizzdb_core::Timestamp::new(1),
+                horizon: rizzdb_core::Timestamp::new(10),
+            },
+            VerifyFindingKind::IndexMismatch,
+            "t.ix".to_owned(),
+            "probe",
+        )
+        .expect_err("SnapshotTooOld must abort");
+        assert!(matches!(err_old, Error::SnapshotTooOld { .. }));
+        assert!(rep_abort.findings.is_empty());
+
+        let err_scan_old = push_scan_error_finding(
+            &table_def,
+            Error::SnapshotTooOld {
+                requested: rizzdb_core::Timestamp::new(1),
+                horizon: rizzdb_core::Timestamp::new(10),
+            },
+            "table scan failed",
+            &mut rep_abort,
+        )
+        .expect_err("SnapshotTooOld on scan must abort");
+        assert!(matches!(err_scan_old, Error::SnapshotTooOld { .. }));
         assert!(rep_abort.findings.is_empty());
     }
 }

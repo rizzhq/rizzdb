@@ -182,6 +182,7 @@ pub(super) fn classify_verify_err(err: Error) -> VerifyErrorClass {
     match err {
         e @ (Error::QueryCancelled { .. }
         | Error::MemoryBudgetExceeded { .. }
+        | Error::SnapshotTooOld { .. }
         | Error::Closed
         | Error::Poisoned) => VerifyErrorClass::Abort(e),
         e @ Error::Io { .. } => VerifyErrorClass::Io(e),
@@ -463,10 +464,11 @@ impl EngineInner {
         let held = hold.manifest();
         // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
         // verification and cross-structure verification inspect one consistent snapshot
-        // (`ADR-0101`).
+        // (`ADR-0101`). Use a non-revocable `MaintenancePurpose::Verify` pin (`ADR-0017`) so
+        // concurrent GC retention cannot revoke the snapshot mid-verification.
         let ro = options
             .check_cross_structures
-            .then(|| self.begin_read_only());
+            .then(|| self.begin_read_only_maintenance(crate::MaintenancePurpose::Verify));
         let _ro_stmt_guard = ro.as_ref().map(|txn| {
             enter_verify_statement(
                 txn,
