@@ -198,8 +198,8 @@ pub fn validate_roaring_and_estimate_heap(bytes: &[u8]) -> std::result::Result<u
                 let start = u32::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
                 let run_len = u32::from(u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]));
                 pos += 4;
-                if r > 0 && start <= prev_end {
-                    return Err("overlapping or unsorted roaring runs");
+                if r > 0 && start <= prev_end.saturating_add(1) {
+                    return Err("overlapping, contiguous, or unsorted roaring runs");
                 }
                 let end = start + run_len;
                 if end > 65_535 {
@@ -211,13 +211,10 @@ pub fn validate_roaring_and_estimate_heap(bytes: &[u8]) -> std::result::Result<u
             if total_card != card {
                 return Err("roaring run container cardinality mismatch");
             }
-            // `roaring 0.10` materializes portable run containers into an `Array` (`card * 2` B)
-            // when `card <= ARRAY_MAX_CARD` or a `Bitmap` (8 KiB) when `card > ARRAY_MAX_CARD`.
-            let decoded_store = if card <= ARRAY_MAX_CARD {
-                (card * 2) as u64
-            } else {
-                BITSET_STORE_BYTES
-            };
+            // `roaring 0.12` keeps run containers natively as `Store::Run(IntervalStore(Vec<Interval>))`
+            // (`n_runs * 4` B retained; up to `n_runs * 8` B peak during `deserialize_from`,
+            // reconciled back to exact retained size by `guard.try_resize` post-decode).
+            let decoded_store = (run_bytes as u64).saturating_mul(2);
             store_bytes = store_bytes.saturating_add(decoded_store);
         } else if card <= ARRAY_MAX_CARD {
             let payload_len = card * 2;

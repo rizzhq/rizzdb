@@ -1285,3 +1285,180 @@ fn filter_limit_scans_enforce_read_budget_and_cancellation() {
         }
     }
 }
+
+#[test]
+fn fts_zero_cache_retained_postings_and_segmented_bitmap_eval_enforce_bounds() {
+    use rizzdb_core::{BitmapColumn, RowId};
+    use rizzdb_txn::{BitmapScan, FacetRequest, FacetSelect, Maintenance};
+
+    let vfs = Arc::new(SimVfs::new(0x264B));
+    let mut cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    // Disable BlockCache (`block_cache = false`) so FTS posting reads bypass `BlockCache` and
+    // retained `Arc<PostingList64>`s must be charged directly to `Resources` (`MemoryClass::Query`).
+    cfg.lsm.block_cache = false;
+    cfg.lsm.memory_budget = 4 << 20;
+    let e = Engine::create(vfs, cfg).unwrap();
+
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "docs_bm".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let (ix_bm, _) = e
+        .create_bitmap_index(
+            "ix_bm",
+            t,
+            &[BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .unwrap();
+    let (_ix_fts, _) = e
+        .create_fulltext_index("ix_fts", t, vec![ColumnId::new(2)])
+        .unwrap();
+
+    {
+        let mut tx = e.begin();
+        for i in 0..600_i64 {
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("cat_{}", i % 4)),
+                    Value::text(&format!(
+                        "alpha beta gamma delta common_tok pref_{:03} row_{i}",
+                        i % 32
+                    )),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+
+    // Hold an older snapshot before committing a wave of dirty updates so `facet_matched_rows`
+    // and `bitmap_scan` must allocate non-empty `dirty` / `recheck` bitmaps.
+    let ro_old = e.begin_read_only();
+    {
+        let mut tx = e.begin();
+        for i in 0..400_i64 {
+            tx.update(
+                t,
+                RowId::new(i as u64),
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text("cat_dirty"),
+                    Value::text(&format!("updated common_tok row_{i}")),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // 1. Zero-cache FTS search (`single_clean_base`) must meter retained `Arc<PostingList64>`s
+    // under tight `Resources` budget (exact, prefix, and typo paths).
+    {
+        let ro = e.begin_read_only();
+        let _st = ro.enter_statement(account());
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        PEAK.with(|p| p.set(0));
+        let ok = ro
+            .fts_search("ix_fts", "common_tok alpha beta", None, 20)
+            .unwrap();
+        assert!(ok.total_hits > 0);
+        assert_eq!(HELD.with(Cell::get), 0);
+        assert!(
+            PEAK.with(Cell::get) > 512,
+            "zero-cache FTS search must charge retained postings to Resources (peak={})",
+            PEAK.with(Cell::get)
+        );
+
+        CAP.with(|c| c.set(128));
+        assert!(matches!(
+            ro.fts_search("ix_fts", "common_tok alpha beta", None, 20),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+        CAP.with(|c| c.set(usize::MAX));
+    }
+
+    // 2. `facet_matched_rows` and `bitmap_scan` on `ro_old` (non-empty `dirty` set) must meter
+    // intermediate `Candidates` bitmaps and honor immediate cancellation.
+    {
+        let _st = ro_old.enter_statement(account());
+        let freq = FacetRequest {
+            table: t,
+            rows: None,
+            rows_not: None,
+            filters: vec![FacetSelect::new(ix_bm, 0, vec![Value::text("cat_0")])],
+            selections: Vec::new(),
+            counts: Vec::new(),
+        };
+        let bscan = BitmapScan {
+            table: t,
+            conds: vec![FacetSelect::new(ix_bm, 0, vec![Value::text("cat_0")])],
+        };
+
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+        PEAK.with(|p| p.set(0));
+        assert!(ro_old.try_facet_matched_rows(&freq).unwrap().is_some());
+        assert_eq!(HELD.with(Cell::get), 0);
+        assert!(
+            PEAK.with(Cell::get) > 0,
+            "facet_matched_rows must meter bitmaps"
+        );
+
+        CAP.with(|c| c.set(64));
+        assert!(matches!(
+            ro_old.try_facet_matched_rows(&freq),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        assert!(matches!(
+            ro_old.bitmap_scan(&bscan, &[ColumnId::ZERO]),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(HELD.with(Cell::get), 0);
+
+        CAP.with(|c| c.set(usize::MAX));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            ro_old.try_facet_matched_rows(&freq),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(0));
+        assert!(matches!(
+            ro_old.bitmap_scan(&bscan, &[ColumnId::ZERO]),
+            Err(Error::QueryCancelled { .. })
+        ));
+        POLLS_LEFT.with(|p| p.set(usize::MAX));
+    }
+}

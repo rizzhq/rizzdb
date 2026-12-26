@@ -262,10 +262,28 @@ fn tracked_roaring_enforces_pre_deserialization_budget_and_mutation_rollback() {
         "pre-reservation rejection must not retain decoded containers"
     );
 
-    // Portable run-container decompression bomb: 16 containers × 1 full run of 65,536 bits is
-    // only ~240 bytes serialized, yet expands to 128 KiB of bitset containers on decode.
-    let run_bomb = build_portable_run_roaring(16, &[(0, 65_535)]);
-    assert!(run_bomb.len() < 512, "run bomb should be tiny on wire");
+    // Under `roaring 0.12`, compact single-run containers stay `Store::Run` (~896 B total), so
+    // they decode cleanly without false `MemoryBudgetExceeded`, whereas an adversarial many-run
+    // payload (4 containers × 2,048 disjoint runs = 64 KiB peak > 32 KiB share) must be rejected
+    // before `deserialize_from` allocates.
+    let compact_runs = build_portable_run_roaring(16, &[(0, 65_535)]);
+    assert!(
+        compact_runs.len() < 512,
+        "compact run payload should be tiny on wire"
+    );
+    let decoded_compact = validate_and_deserialize_roaring_metered(
+        &compact_runs,
+        Arc::clone(&tight),
+        MemoryClass::IndexDelta,
+    )
+    .expect("roaring 0.12 compact run containers fit well inside 32 KiB");
+    assert_eq!(decoded_compact.len(), 16 * 65_536);
+    assert!(tight.used(MemoryClass::IndexDelta) < 2_048);
+    drop(decoded_compact);
+    assert_eq!(tight.used(MemoryClass::IndexDelta), 0);
+
+    let many_runs: Vec<(u16, u16)> = (0u16..2_048).map(|i| (i * 2, 0)).collect();
+    let run_bomb = build_portable_run_roaring(4, &many_runs);
     let live_before_bomb = ALLOC.live();
     let bomb_err = validate_and_deserialize_roaring_metered(
         &run_bomb,

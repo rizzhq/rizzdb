@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rizzdb_core::ctx::Resources;
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{ColumnId, IndexId, Result, Row, RowId, TableDef, TableId, Timestamp, Value};
 
 use crate::facets::{
@@ -956,12 +956,20 @@ pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
     rows: &dyn Fn() -> Result<Arc<R>>,
     res: &dyn Resources,
 ) -> Result<Option<(Candidates, usize)>> {
+    res.check_cancel()?;
     let Some(e_all) = sets.e(None) else {
         return Ok(None);
     };
+    let mut held = Reservation::new(res);
+    held.grow(e_all.approx_bytes())?;
+    res.check_cancel()?;
     let x = sets.dirty(Candidates::new());
+    held.grow(x.approx_bytes())?;
     let mut matched = e_all.and_not(&x);
+    let mut matched_bytes = matched.approx_bytes();
+    held.grow(matched_bytes)?;
     let recheck = x.and(&e_all);
+    held.grow(recheck.approx_bytes())?;
     if recheck.is_empty() {
         return Ok(Some((matched, 0)));
     }
@@ -989,6 +997,11 @@ pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
                 matched.insert(batch.row_ids[j].sequence);
             }
         }
+        let now_bytes = matched.approx_bytes();
+        if now_bytes > matched_bytes {
+            held.grow(now_bytes - matched_bytes)?;
+            matched_bytes = now_bytes;
+        }
     }
     Ok(Some((matched, rechecked)))
 }
@@ -1005,17 +1018,32 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
     rows: &dyn Fn() -> Result<Arc<R>>,
     res: &dyn Resources,
 ) -> Result<ScanRows<'a>> {
+    res.check_cancel()?;
+    let mut held = Reservation::new(res);
     let c = sets.f.clone().expect("a bitmap scan has a condition");
+    held.grow(c.approx_bytes())?;
     let w = own_set(own);
+    held.grow(w.approx_bytes())?;
+    res.check_cancel()?;
     let d = sets.dirty(Candidates::new());
+    held.grow(d.approx_bytes())?;
     let committed = c.and_not(&w);
+    let committed_len = committed.len();
+    held.grow(committed.approx_bytes())?;
+    drop(c);
+    drop(w);
     let dirty = committed.and(&d);
+    held.grow(dirty.approx_bytes())?;
     let meets = |get: &dyn Fn(ColumnId) -> Value| {
         s.conds
             .iter()
             .all(|c| c.matches(&plan.code(c.at(), &get(plan.column(c.at())))))
     };
     let mut exact = committed.and_not(&d);
+    let mut exact_bytes = exact.approx_bytes();
+    held.grow(exact_bytes)?;
+    drop(committed);
+    drop(d);
     let (rechecked, mut passed) = (dirty.len(), 0_u64);
     if !dirty.is_empty() {
         const RECHECK_CHUNK: usize = 4_096;
@@ -1037,20 +1065,36 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
                     passed += 1;
                 }
             }
+            let now_bytes = exact.approx_bytes();
+            if now_bytes > exact_bytes {
+                held.grow(now_bytes - exact_bytes)?;
+                exact_bytes = now_bytes;
+            }
         }
     }
+    drop(dirty);
+    // Keep only `exact` reserved while materializing `ids` so transient bitmaps do not double-bill.
+    drop(held);
+    let mut exact_held = Reservation::new(res);
+    exact_held.grow(exact.approx_bytes())?;
     let ids = collect_row_ids_metered(&exact, res)?;
-    let own: Vec<(RowId, &Row)> = own
-        .iter()
-        .filter_map(|own| match own.row {
-            Some(row) if meets(&|c| row.slot(table, c).clone()) => Some((own.id, row)),
-            _ => None,
-        })
-        .collect();
+    drop(exact);
+    drop(exact_held);
+    let mut own_matched: Vec<(RowId, &Row)> = Vec::new();
+    for (idx, o) in own.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            res.check_cancel()?;
+        }
+        if let Some(row) = o.row
+            && meets(&|c| row.slot(table, c).clone())
+        {
+            own_matched.push((o.id, row));
+        }
+    }
     Ok(ScanRows {
         ids,
-        own,
-        committed: committed.len(),
+        own: own_matched,
+        committed: committed_len,
         rechecked,
         passed,
     })

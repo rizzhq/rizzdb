@@ -189,16 +189,6 @@ pub(super) fn classify_verify_err(err: Error) -> VerifyErrorClass {
     }
 }
 
-pub(super) fn is_verify_abort_err(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::QueryCancelled { .. }
-            | Error::MemoryBudgetExceeded { .. }
-            | Error::Closed
-            | Error::Poisoned
-    )
-}
-
 /// One target item in the incremental background scrub queue.
 #[derive(Clone, Debug)]
 enum ScrubTarget {

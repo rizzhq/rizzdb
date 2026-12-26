@@ -78,6 +78,28 @@ pub struct FtsSnapshot {
 
 pub(super) type PostingPair64 = (Arc<PostingList64>, Option<Arc<PostingList64>>);
 
+#[inline]
+fn posting_pair_bytes(all: &PostingList64, title: Option<&Arc<PostingList64>>) -> usize {
+    usize::try_from(
+        all.approx_bytes()
+            .saturating_add(title.map_or(0, |t| t.approx_bytes())),
+    )
+    .unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn charge_posting_pair(
+    held: &mut Reservation<'_>,
+    all: &PostingList64,
+    title: Option<&Arc<PostingList64>>,
+) -> Result<()> {
+    let bytes = posting_pair_bytes(all, title);
+    if bytes > 0 {
+        held.grow(bytes)?;
+    }
+    Ok(())
+}
+
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct ResolvedToken64 {
     bitmap: Arc<Candidates>,
@@ -200,6 +222,7 @@ impl<'a> LayerPlan<'a> {
             } else {
                 None
             };
+            charge_posting_pair(held, &all, title.as_ref())?;
             return Ok(Some((all, title)));
         }
 
@@ -212,16 +235,12 @@ impl<'a> LayerPlan<'a> {
                         continue;
                     };
                     let raw_all = s.read_all_posting(entry.all)?;
-                    let mut fresh = 0usize;
                     let filtered_all = if mask.is_empty() {
                         raw_all
                     } else {
                         let Some(sub) = raw_all.subtract_docs(mask) else {
                             continue;
                         };
-                        fresh = fresh.saturating_add(
-                            usize::try_from(sub.approx_bytes()).unwrap_or(usize::MAX),
-                        );
                         Arc::new(sub)
                     };
                     let filtered_title = if need_title {
@@ -231,13 +250,7 @@ impl<'a> LayerPlan<'a> {
                                 if mask.is_empty() {
                                     Some(raw_t)
                                 } else {
-                                    raw_t.subtract_docs(mask).map(|sub| {
-                                        fresh = fresh.saturating_add(
-                                            usize::try_from(sub.approx_bytes())
-                                                .unwrap_or(usize::MAX),
-                                        );
-                                        Arc::new(sub)
-                                    })
+                                    raw_t.subtract_docs(mask).map(Arc::new)
                                 }
                             }
                             None => None,
@@ -245,7 +258,8 @@ impl<'a> LayerPlan<'a> {
                     } else {
                         None
                     };
-                    ((filtered_all, filtered_title), fresh)
+                    let retained = posting_pair_bytes(&filtered_all, filtered_title.as_ref());
+                    ((filtered_all, filtered_title), retained)
                 }
                 Layer::Delta(d) => {
                     let key: Arc<str> = Arc::from(term);
@@ -437,6 +451,7 @@ impl<'a> LayerPlan<'a> {
                     } else {
                         None
                     };
+                    charge_posting_pair(held, &all, title.as_ref())?;
                     out.push((e.term.to_string(), (all, title)));
                     if out.len() >= MAX_PREFIX_EXPANSIONS {
                         return Ok(out);
@@ -588,6 +603,7 @@ impl<'a> LayerPlan<'a> {
                     } else {
                         None
                     };
+                    charge_posting_pair(held, &all, title.as_ref())?;
                     out.push((cand, (all, title)));
                 }
             }
