@@ -1497,14 +1497,14 @@ impl<'a> ExtraTfCursor64<'a> {
     }
 
     #[inline]
-    fn block_slice(&mut self, start_id: u64, end_excl: u64) -> (&'a [(u64, u16)], u16) {
+    fn block_slice(&mut self, start_id: u64, end_incl: u64) -> (&'a [(u64, u16)], u16) {
         self.advance_to(start_id);
         let start = self.idx;
         let mut end = start;
         let mut max_tf = 0u16;
         while end < self.slice.len() {
             let (d, tf) = self.slice[end];
-            if d >= end_excl {
+            if d > end_incl {
                 break;
             }
             if tf > max_tf {
@@ -1739,9 +1739,9 @@ fn score_single_tier64(
                         }
                         let rel = (d - *first_doc_id) as usize;
                         let sub = rel >> WAND_BLOCK_SHIFT;
-                        let sub_end = first_doc_id
-                            .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
-                            .min(end_id.saturating_add(1));
+                        let sub_last = first_doc_id
+                            .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
+                            .min(end_id);
                         // 128-doc sub-block prune.
                         let mut eff_cap = dl_cap;
                         if let Some(floor) = top.floor() {
@@ -1755,7 +1755,9 @@ fn score_single_tier64(
                             }
                             let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
                             if sm > eff_cap {
-                                cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                                cur_lo = sub_last
+                                    .checked_add(1)
+                                    .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
                                 continue;
                             }
                         }
@@ -1765,7 +1767,7 @@ fn score_single_tier64(
                         cur_lo = None;
                         while let Some(slo) = sub_lo {
                             let sd = chunk_base | u64::from(slo);
-                            if sd >= sub_end {
+                            if sd > sub_last {
                                 cur_lo = Some(slo);
                                 break;
                             }
@@ -2384,9 +2386,9 @@ fn score_multi_on_base64(
                             }
                             let rel = (d - *first_doc_id) as usize;
                             let sub = rel >> WAND_BLOCK_SHIFT;
-                            let sub_end = first_doc_id
-                                .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
-                                .min(end_id.saturating_add(1));
+                            let sub_last = first_doc_id
+                                .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
+                                .min(end_id);
                             let mut eff_cap = dl_cap;
                             if let Some(floor) = top.floor() {
                                 if !top.include_ties
@@ -2398,7 +2400,9 @@ fn score_multi_on_base64(
                                 }
                                 let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
                                 if sm > eff_cap {
-                                    cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                                    cur_lo = sub_last
+                                        .checked_add(1)
+                                        .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
                                     continue;
                                 }
                             }
@@ -2406,7 +2410,7 @@ fn score_multi_on_base64(
                             cur_lo = None;
                             while let Some(slo) = sub_lo {
                                 let sd = chunk_base | u64::from(slo);
-                                if sd >= sub_end {
+                                if sd > sub_last {
                                     cur_lo = Some(slo);
                                     break;
                                 }
@@ -2570,9 +2574,9 @@ fn score_multi_on_base64(
                         let sub = rel >> WAND_BLOCK_SHIFT;
                         let sub_start =
                             first_doc_id.saturating_add((sub << WAND_BLOCK_SHIFT) as u64);
-                        let sub_end = first_doc_id
-                            .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
-                            .min(end_id.saturating_add(1));
+                        let sub_last = first_doc_id
+                            .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
+                            .min(end_id);
 
                         // Compute per-sub-block `extra_tf` slices (and upper bound when top-K is full).
                         let need_ub = top.is_full();
@@ -2580,13 +2584,13 @@ fn score_multi_on_base64(
                         let mut sub_ub = 0.0f32;
                         for (si, s) in scorers.iter().enumerate() {
                             if let Some(cur) = exact_all_cur[si].as_mut() {
-                                let (all_sl, max_all_extra) = cur.block_slice(sub_start, sub_end);
+                                let (all_sl, max_all_extra) = cur.block_slice(sub_start, sub_last);
                                 sub_all_slices[si] = all_sl;
                                 let max_title = if exact_title_same[si] {
                                     sub_title_slices[si] = all_sl;
                                     max_all_extra.max(1)
                                 } else if let Some(tcur) = exact_title_cur[si].as_mut() {
-                                    let (tsl, max_t_extra) = tcur.block_slice(sub_start, sub_end);
+                                    let (tsl, max_t_extra) = tcur.block_slice(sub_start, sub_last);
                                     sub_title_slices[si] = tsl;
                                     max_t_extra.max(1)
                                 } else {
@@ -2607,7 +2611,9 @@ fn score_multi_on_base64(
                             }
                         }
                         if need_ub && top.can_prune(sub_ub, d) {
-                            cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                            cur_lo = sub_last
+                                .checked_add(1)
+                                .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
                             continue;
                         }
 
@@ -2615,7 +2621,7 @@ fn score_multi_on_base64(
                         cur_lo = None;
                         while let Some(slo) = sub_lo {
                             let sd = chunk_base | u64::from(slo);
-                            if sd >= sub_end {
+                            if sd > sub_last {
                                 cur_lo = Some(slo);
                                 break;
                             }

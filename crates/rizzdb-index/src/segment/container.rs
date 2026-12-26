@@ -479,19 +479,6 @@ pub(crate) fn decode_candidates_varint_guarded(
     Ok(out)
 }
 
-/// Decodes `bm` from varint framing via [`decode_validated_roaring_chunk`], enforcing the same
-/// ascending `hi`, `< 2^16`, and metered Roaring invariants as [`get_candidates`].
-pub(crate) fn decode_candidates_varint(
-    buf: &[u8],
-    pos: &mut usize,
-    file: &str,
-    memory: &Arc<MemoryManager>,
-    class: MemoryClass,
-) -> Result<Candidates> {
-    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
-    decode_candidates_varint_guarded(buf, pos, file, memory, class, &mut guard)
-}
-
 /// Encodes a `dirty_by_ts` map using fixed-width [`put_candidates`] framing.
 pub(crate) fn put_dirty_by_ts(
     file: &str,

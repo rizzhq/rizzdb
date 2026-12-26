@@ -1377,10 +1377,23 @@ impl crate::Txn<'_> {
 
         let mut affected = dirty.clone();
         affected.or_assign(&own_bm);
+        let stmt = self.statement();
+        let mut overlay_res = rizzdb_core::ctx::Reservation::new(stmt.get());
         let mut overlay = FtsDelta::empty();
         let mut scratch = FtsInsertScratch::default();
         let mut title = String::new();
         let mut body = String::new();
+        let sync_overlay_res =
+            |overlay: &FtsDelta, res: &mut rizzdb_core::ctx::Reservation<'_>| -> Result<()> {
+                let want = usize::try_from(overlay.approx_bytes()).unwrap_or(usize::MAX);
+                let held = res.bytes();
+                if want > held {
+                    res.grow(want - held)?;
+                } else if held > want {
+                    res.shrink(held - want);
+                }
+                Ok(())
+            };
 
         for (i, (&doc_id, opt_row)) in own_map.iter().enumerate() {
             if (i & 0x3f) == 0 {
@@ -1395,6 +1408,7 @@ impl crate::Txn<'_> {
                 extract_title_body_into(&resolved, table_def, columns, &mut title, &mut body);
                 let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
                 overlay.insert_overlay_doc(doc_id, &doc);
+                sync_overlay_res(&overlay, &mut overlay_res)?;
             }
         }
 
@@ -1444,19 +1458,14 @@ impl crate::Txn<'_> {
                     }
                     let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
                     overlay.insert_overlay_doc(row_id.sequence, &doc);
+                    sync_overlay_res(&overlay, &mut overlay_res)?;
                 }
             }
         }
 
         if need_matched {
-            let res = snap.search_with_overlay(
-                query,
-                within,
-                limit,
-                &affected,
-                &overlay,
-                self.statement().get(),
-            )?;
+            let res =
+                snap.search_with_overlay(query, within, limit, &affected, &overlay, stmt.get())?;
             let top = res
                 .top_docs
                 .into_iter()

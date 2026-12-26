@@ -30,7 +30,7 @@ use crate::fts::{
 };
 use crate::pbitmap::{Candidates, PBitmap};
 use crate::pmap::PMap;
-use crate::segment::container::{decode_candidates_varint, encode_candidates_varint};
+use crate::segment::container::{decode_candidates_varint_guarded, encode_candidates_varint};
 
 pub mod eval;
 pub mod format;
@@ -1037,7 +1037,15 @@ pub fn decode_posting64_blob(
     }
     let body = &raw[..body_len];
     let mut pos = 0usize;
-    let bm = decode_candidates_varint(body, &mut pos, file, memory, MemoryClass::Query)?;
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let bm = decode_candidates_varint_guarded(
+        body,
+        &mut pos,
+        file,
+        memory,
+        MemoryClass::Query,
+        &mut guard,
+    )?;
     let extra_n = decode_uvarint(body, &mut pos)
         .ok_or_else(|| corrupted(file, "truncated fts extra_tf count"))? as usize;
     if extra_n > bm.len() as usize {
@@ -1046,7 +1054,15 @@ pub fn decode_posting64_blob(
             "fts extra_tf count exceeds bitmap cardinality",
         ));
     }
-    let mut extra_tf = Vec::with_capacity(extra_n.min(body.len().saturating_sub(pos) / 2));
+    let max_entries = body.len().saturating_sub(pos) / 2;
+    if extra_n > max_entries {
+        return Err(corrupted(file, "truncated fts extra_tf payload"));
+    }
+    let extra_bytes = (extra_n as u64).saturating_mul(std::mem::size_of::<(u64, u16)>() as u64);
+    if !guard.try_grow(extra_bytes) {
+        return Err(guard.budget_exceeded_error(extra_bytes));
+    }
+    let mut extra_tf = Vec::with_capacity(extra_n.min(max_entries));
     let mut prev_doc = 0u64;
     for i in 0..extra_n {
         let delta = decode_uvarint64(body, &mut pos)
@@ -1854,5 +1870,133 @@ mod tests {
             format::decode_doc_len_block("sparse_dup.seg", &sparse_dup),
             Err(Error::StorageCorrupted { .. })
         ));
+    }
+
+    #[test]
+    fn fts_wand_u64_max_doc_len_dir_mismatch_and_extra_tf_metering() {
+        use std::sync::Arc;
+
+        use rizzdb_core::ctx::Unmetered;
+        use rizzdb_core::{ColumnId, IndexId, MemoryManager, TableId, Timestamp};
+        use rizzdb_log::SimVfs;
+        use rizzdb_log::files::FileId;
+
+        use crate::segment::cache::{NoopSegmentCache, SegmentCache};
+
+        // 1. Dense WAND scoring at `doc_id == u64::MAX` must terminate and score accurately across
+        // single-term, multi-term const-tf, and multi-term extra-tf paths.
+        let vfs = SimVfs::new(0);
+        let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+        let idx = IndexId::new(1);
+        let tbl = TableId::new(1);
+        let cols = vec![ColumnId::new(1), ColumnId::new(2)];
+        let mut bulk = FtsBulkBuilder64::new();
+        bulk.add_doc(u64::MAX - 2, "alpha", "beta");
+        bulk.add_doc(u64::MAX - 1, "alpha beta", "gamma");
+        bulk.add_doc(u64::MAX, "alpha beta", "alpha alpha beta gamma");
+        let shard = bulk.into_sorted_shard();
+        let base_ref = format::write_fts_shards_to_segment(
+            &vfs,
+            FileId(1),
+            idx,
+            tbl,
+            &cols,
+            vec![shard],
+            true,
+            Timestamp::new(1),
+        )
+        .expect("write base");
+        let expect = format::FtsSegmentExpect {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            is_base: true,
+        };
+        let reader = Arc::new(
+            format::FtsSegmentReader::open(&vfs, &base_ref, &expect, Arc::clone(&cache))
+                .expect("open"),
+        );
+        reader.verify_all_blocks().expect("verify valid");
+        let snap = eval::FtsSnapshot {
+            index: idx,
+            table: tbl,
+            columns: cols,
+            base: Some(Arc::clone(&reader)),
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: FtsDelta::empty(),
+            lower: Timestamp::ZERO,
+            upper: Timestamp::new(1),
+        };
+        let res = Unmetered { micros: 0 };
+        for q in ["alpha", "alpha gamma", "alpha beta"] {
+            let sr = snap.search(q, None, 5, &res).expect("search u64::MAX");
+            assert!(
+                sr.top_docs.iter().any(|&(d, _)| d == u64::MAX),
+                "expected u64::MAX in top_docs for {q:?}, got {:?}",
+                sr.top_docs
+            );
+        }
+
+        // 2. Corrupt the on-disk `DocLenBlock` payload (shifting `first_doc_id` with a valid
+        // block CRC-32C) so it disagrees with `doc_len_dir[0]`; `verify_all_blocks` and
+        // `read_doc_len_block_uncached` must reject it instead of panicking during WAND scoring.
+        use rizzdb_log::Vfs;
+        use rizzdb_log::files::{FileKind, file_name};
+        let seg_name = file_name(FileId(1), FileKind::IndexSegment);
+        let d0 = reader.meta().doc_len_dir[0];
+        let full_len = base_ref.file.len as usize;
+        let mut bytes = vfs
+            .open_read(&seg_name)
+            .expect("open_read")
+            .read_at(0, full_len)
+            .expect("read_at");
+        let off = d0.block_off as usize;
+        let len = d0.block_len as usize;
+        // Dense DocLenBlock layout: [0u8 kind][first_doc_id: u64 LE][count: u32 LE]...[crc: u32 LE]
+        let bad_first = d0.first_doc_id - 1;
+        bytes[off + 1..off + 9].copy_from_slice(&bad_first.to_le_bytes());
+        let body_end = off + len - 4;
+        let new_crc = crc32c(&bytes[off..body_end]);
+        bytes[body_end..off + len].copy_from_slice(&new_crc.to_le_bytes());
+        let bad_vfs = SimVfs::new(1);
+        let mut w = bad_vfs.create(&seg_name).expect("create");
+        w.append(&bytes).expect("append");
+        w.sync().expect("sync");
+        drop(w);
+        let bad_reader =
+            format::FtsSegmentReader::open(&bad_vfs, &base_ref, &expect, Arc::clone(&cache))
+                .expect("open bad");
+        let err = bad_reader
+            .verify_all_blocks()
+            .expect_err("mismatched doc_len_dir range must fail");
+        assert!(
+            matches!(
+                err,
+                Error::StorageCorrupted { .. } | Error::CheckpointCorrupted { .. }
+            ),
+            "expected corruption error, got {err:?}"
+        );
+
+        // 3. `decode_posting64_blob` must charge `extra_tf` cumulatively against `MemoryClass::Query`.
+        let mut bm = Candidates::new();
+        let mut extra_tf = Vec::new();
+        for d in 0..500u64 {
+            bm.insert(d);
+            extra_tf.push((d, 3u16));
+        }
+        let pl = PostingList64::from_parts(bm, extra_tf);
+        let mut raw = Vec::new();
+        encode_posting64_blob(&pl, &mut raw);
+        let tight = MemoryManager::new(4 * 1024);
+        let err = decode_posting64_blob("tight.seg", &raw, &tight)
+            .expect_err("extra_tf exceeding Query budget must fail");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+        let mem = MemoryManager::unlimited();
+        let decoded = decode_posting64_blob("ok.seg", &raw, &mem).expect("unlimited decode");
+        assert_eq!(decoded.extra_tf.len(), 500);
     }
 }
