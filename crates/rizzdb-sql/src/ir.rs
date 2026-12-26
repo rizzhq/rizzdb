@@ -1812,8 +1812,10 @@ type BoundTableRef = (BoundFrom, Vec<(String, DataType)>, String);
 /// Maximum total view expansions permitted while binding a single statement (bounds exponential
 /// view-DAG fanout even below the 16-level nesting depth cap).
 const MAX_VIEW_EXPANSIONS: usize = 64;
-/// Maximum total bound select/expression nodes visited while binding a single statement.
-const MAX_BOUND_NODES: usize = 32_768;
+/// Maximum total bound select/expression nodes visited while binding a single statement
+/// (`2 * Limit::AstNodes`, preserving the documented ~20,000-item `IN`/`OR` list contract while
+/// bounding view-expansion fanout).
+const MAX_BOUND_NODES: usize = 262_144;
 
 /// Unified SQL binder translating the parsed statement into [`BoundSelect`] and
 /// [`TypedExpr`] with integer [`ColumnBinding`] / [`SlotId`] coordinates (`ADR-0062`).
@@ -2152,6 +2154,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<Box<BoundSelect>> {
         self.check_bind_budget()?;
         let saved_ctes = self.cte_schemas.clone();
+        let saved_in_window = std::mem::replace(&mut self.in_window, false);
         let scope_id = self.alloc_scope_id();
 
         // Push this query's scope (initially empty so CTEs, FROM table functions, and derived
@@ -2164,6 +2167,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
         let my_outer_refs = self.outer_ref_stack.pop().unwrap_or_default();
         self.scope_stack.pop();
+        self.in_window = saved_in_window;
         self.cte_schemas = saved_ctes;
 
         // Propagate any outer refs targeting grandparents (`depth > 1`) up to the enclosing query.

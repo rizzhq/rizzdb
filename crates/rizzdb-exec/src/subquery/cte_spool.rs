@@ -247,6 +247,13 @@ impl<'a> CteSpoolBuilder<'a> {
         }
     }
 
+    pub(crate) fn spilled_bytes(&self) -> u64 {
+        match &self.state {
+            BuilderState::InMem { .. } => 0,
+            BuilderState::Spilled { file } => file.bytes_written(),
+        }
+    }
+
     pub(crate) fn push(&mut self, b: &ResultBatch) -> Result<()> {
         if b.is_empty() {
             return Ok(());
@@ -479,6 +486,12 @@ pub(crate) fn eval_ctes<'a>(
     Ok((tables, reservations))
 }
 
+/// Safety cap on recursive CTE fixpoint iterations (prevents unbounded non-terminating loops when
+/// `statement_timeout` is unset while permitting multi-million-step finite workloads).
+const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000_000;
+/// Safety cap on spilled bytes accumulated by a single recursive CTE spool.
+const MAX_RECURSIVE_SPILL_BYTES: u64 = 512 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn eval_one_recursive<'a>(
     name: &str,
@@ -493,6 +506,7 @@ fn eval_one_recursive<'a>(
     let mut seen_held = Reservation::new(env.rc);
     let mut total = CteSpoolBuilder::new(env.rc, storage);
     let mut seen_spill: Option<SpillFile> = None;
+    let mut seen_spill_sorted = false;
 
     let anchor_env = Env {
         cte_tables: Some(tables),
@@ -506,12 +520,29 @@ fn eval_one_recursive<'a>(
         &mut seen,
         &mut seen_held,
         &mut seen_spill,
+        &mut seen_spill_sorted,
         storage,
     )?;
     append_spool_to_builder(&working, &mut total, env.rc)?;
 
+    let mut iterations = 0usize;
     while !working.is_empty() {
         env.rc.check_cancel()?;
+        iterations += 1;
+        if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
+            return Err(rizzdb_core::Error::InvalidQuery {
+                message: format!(
+                    "recursive CTE {name:?} exceeded maximum iteration limit ({MAX_RECURSIVE_CTE_ITERATIONS})"
+                ),
+            });
+        }
+        if total.spilled_bytes() > MAX_RECURSIVE_SPILL_BYTES {
+            return Err(rizzdb_core::Error::InvalidQuery {
+                message: format!(
+                    "recursive CTE {name:?} exceeded maximum spill size ({MAX_RECURSIVE_SPILL_BYTES} bytes)"
+                ),
+            });
+        }
         tables.insert(name.to_owned(), Arc::clone(&working));
         let step_env = Env {
             cte_tables: Some(tables),
@@ -525,6 +556,7 @@ fn eval_one_recursive<'a>(
             &mut seen,
             &mut seen_held,
             &mut seen_spill,
+            &mut seen_spill_sorted,
             storage,
         )?;
         append_spool_to_builder(&next_working, &mut total, env.rc)?;
@@ -548,6 +580,7 @@ fn append_spool_to_builder(
     rc: &dyn Resources,
 ) -> Result<()> {
     for b in Arc::clone(spool).scan(rc)? {
+        rc.check_cancel()?;
         builder.push(&b?)?;
     }
     Ok(())
@@ -562,6 +595,7 @@ fn collect_recursive_step<'a>(
     seen: &mut Option<HashSet<Vec<SqlSetKey>>>,
     seen_held: &mut Reservation<'_>,
     seen_spill: &mut Option<SpillFile>,
+    seen_spill_sorted: &mut bool,
     storage: &'a dyn Storage,
 ) -> Result<(Arc<CteSpool>, Reservation<'a>)> {
     if union_all {
@@ -609,13 +643,17 @@ fn collect_recursive_step<'a>(
                 } else if let Some(mut sf) = storage.create_spill_file() {
                     // Flush existing `seen` set to `seen_spill`, free `seen`, and route remaining
                     // rows of this step through `RunSorter`.
-                    for k in set.drain() {
+                    for (drained, k) in set.drain().enumerate() {
+                        if drained.is_multiple_of(256) {
+                            rc.check_cancel()?;
+                        }
                         let vals: Vec<Value> = k.into_iter().map(|x| x.0).collect();
                         sf.append_row(&vals)?;
                     }
                     sf.finish_write()?;
                     seen_held.shrink(seen_held.bytes());
                     *seen_spill = Some(sf);
+                    *seen_spill_sorted = false;
                     let types: Vec<DataType> = b.columns().iter().map(Column::data_type).collect();
                     let sort_spec: Vec<(usize, Order)> =
                         (0..types.len()).map(|i| (i, Order::Asc)).collect();
@@ -656,15 +694,29 @@ fn collect_recursive_step<'a>(
 
     if let Some((types, cand_sorter)) = raw_overflow {
         let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
-        let mut seen_sorter = RunSorter::new(sort_spec.clone(), rc, storage);
-        if let Some(sf) = seen_spill.as_ref() {
-            let mut r = sf.reader()?;
-            while let Some(row) = r.next_row()? {
-                seen_sorter.push(row)?;
-            }
-        }
         let mut cand_it = cand_sorter.finish()?;
-        let mut seen_it = seen_sorter.finish()?;
+        let mut seen_it: Box<dyn Iterator<Item = Result<Vec<Value>>> + '_> = if *seen_spill_sorted {
+            if let Some(sf) = seen_spill.as_ref() {
+                let mut reader = sf.reader()?;
+                Box::new(std::iter::from_fn(move || reader.next_row().transpose()))
+            } else {
+                Box::new(std::iter::empty())
+            }
+        } else {
+            let mut seen_sorter = RunSorter::new(sort_spec.clone(), rc, storage);
+            if let Some(sf) = seen_spill.as_ref() {
+                let mut r = sf.reader()?;
+                let mut i = 0usize;
+                while let Some(row) = r.next_row()? {
+                    if i.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
+                    i += 1;
+                    seen_sorter.push(row)?;
+                }
+            }
+            Box::new(seen_sorter.finish()?)
+        };
         let mut next_seen = seen_it.next().transpose()?;
         let mut new_seen = storage.create_spill_file().expect("spill support checked");
         let mut prev_cand: Option<Vec<Value>> = None;
@@ -694,7 +746,12 @@ fn collect_recursive_step<'a>(
                 }
             }
         }
+        let mut tail = 0usize;
         while let Some(s) = next_seen {
+            if tail.is_multiple_of(256) {
+                rc.check_cancel()?;
+            }
+            tail += 1;
             new_seen.append_row(&s)?;
             next_seen = seen_it.next().transpose()?;
         }
@@ -703,6 +760,7 @@ fn collect_recursive_step<'a>(
         }
         new_seen.finish_write()?;
         *seen_spill = Some(new_seen);
+        *seen_spill_sorted = true;
     }
 
     out.finish_spool()

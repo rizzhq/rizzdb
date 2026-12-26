@@ -138,6 +138,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         || sub.offset_expr.is_some()
         || crate::aggregate::aggregates(sub)
         || crate::project_set::has_srfs(sub)
+        || crate::window::has_windows(sub)
         || sub
             .joins
             .iter()

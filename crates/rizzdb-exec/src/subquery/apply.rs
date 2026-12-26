@@ -413,7 +413,7 @@ impl Correlated {
             scans: &[],
             ..env
         };
-        let (v, set) = self.sub.value(inner, storage)?;
+        let (v, set, sub_res) = self.sub.value(inner, storage)?;
         let m = match (&self.lhs, &self.sub.kind) {
             (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values(
                 lhs.clone(),
@@ -430,6 +430,7 @@ impl Correlated {
                 .chain(set.iter())
                 .map(rizzdb_core::query_memory::value_bytes)
                 .sum();
+            drop(sub_res);
             held.grow(bytes + 64 + 16 * set.len())?;
             memo.insert(key, m.clone());
         }
@@ -649,41 +650,70 @@ impl CorrelatedLeftJoin {
         let mut left_iter = self.left.run(env, storage)?;
         let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
         let mut done = false;
+        let mut cur_batch: Option<ResultBatch> = None;
+        let mut left_idx = 0usize;
+        let mut right_idx = 0usize;
+        let mut matched = false;
+        let mut combined =
+            Vec::with_capacity((self.left_width + self.right_width + self.subs.len()).min(4096));
         Ok(Box::new(std::iter::from_fn(move || {
             if done {
                 return None;
             }
-            let next_batch = match left_iter.next() {
-                Some(Ok(b)) => b,
-                Some(Err(e)) => {
-                    done = true;
-                    return Some(Err(e));
-                }
-                None => {
-                    done = true;
-                    return None;
-                }
-            };
-            let n = next_batch.len();
-            let lcols = next_batch.columns();
             let mut out_cols: Vec<Column> = self
                 .types
                 .iter()
-                .map(|&dt| Column::with_capacity(dt, n))
+                .map(|&dt| Column::with_capacity(dt, 64))
                 .collect();
-            let mut combined = Vec::with_capacity(
-                (self.left_width + self.right_width + self.subs.len()).min(4096),
-            );
-            for i in 0..n {
-                if let Err(e) = env.rc.check_cancel() {
+            let mut out_rows = 0usize;
+            let mut out_bytes = 0usize;
+            let mut probes = 0usize;
+            loop {
+                if out_rows >= crate::select::OUT_BATCH_ROWS
+                    || out_bytes >= crate::spill::OUT_BATCH_BYTES
+                {
+                    return Some(Ok(ResultBatch::new(out_cols)));
+                }
+                if cur_batch.as_ref().is_none_or(|b| left_idx >= b.len()) {
+                    match left_iter.next() {
+                        Some(Ok(b)) => {
+                            cur_batch = Some(b);
+                            left_idx = 0;
+                            right_idx = 0;
+                            matched = false;
+                            continue;
+                        }
+                        Some(Err(e)) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                        None => {
+                            done = true;
+                            return (out_rows > 0).then(|| Ok(ResultBatch::new(out_cols)));
+                        }
+                    }
+                }
+                let batch = cur_batch.as_ref().expect("checked above");
+                let lcols = batch.columns();
+                if right_idx == 0
+                    && let Err(e) = env.rc.check_cancel()
+                {
                     done = true;
                     return Some(Err(e));
                 }
-                let mut matched = false;
-                for rrow in &right_rows {
+                if right_idx < right_rows.len() {
+                    probes += 1;
+                    if probes.is_multiple_of(64)
+                        && let Err(e) = env.rc.check_cancel()
+                    {
+                        done = true;
+                        return Some(Err(e));
+                    }
+                    let rrow = &right_rows[right_idx];
+                    right_idx += 1;
                     combined.clear();
                     for lc in lcols {
-                        combined.push(lc.get(i));
+                        combined.push(lc.get(left_idx));
                     }
                     combined.extend(rrow.iter().cloned());
                     let mut plain_ok = true;
@@ -732,32 +762,45 @@ impl CorrelatedLeftJoin {
                     }
                     if corr_ok {
                         matched = true;
+                        let mut row_b = 0usize;
                         for (col, val) in out_cols
                             .iter_mut()
                             .zip(&combined[..self.left_width + self.right_width])
                         {
+                            row_b = row_b
+                                .saturating_add(rizzdb_core::query_memory::value_bytes(val) + 8);
                             if let Err(message) = col.try_push(val) {
                                 done = true;
                                 return Some(Err(Error::InvalidQuery { message }));
                             }
                         }
+                        out_rows += 1;
+                        out_bytes = out_bytes.saturating_add(row_b);
                     }
-                }
-                if !matched {
-                    for (idx, col) in out_cols.iter_mut().enumerate() {
-                        let val = if idx < self.left_width {
-                            lcols[idx].get(i)
-                        } else {
-                            Value::Null
-                        };
-                        if let Err(message) = col.try_push(&val) {
-                            done = true;
-                            return Some(Err(Error::InvalidQuery { message }));
+                } else {
+                    if !matched {
+                        let mut row_b = 0usize;
+                        for (idx, col) in out_cols.iter_mut().enumerate() {
+                            let val = if idx < self.left_width {
+                                lcols[idx].get(left_idx)
+                            } else {
+                                Value::Null
+                            };
+                            row_b = row_b
+                                .saturating_add(rizzdb_core::query_memory::value_bytes(&val) + 8);
+                            if let Err(message) = col.try_push(&val) {
+                                done = true;
+                                return Some(Err(Error::InvalidQuery { message }));
+                            }
                         }
+                        out_rows += 1;
+                        out_bytes = out_bytes.saturating_add(row_b);
                     }
+                    left_idx += 1;
+                    right_idx = 0;
+                    matched = false;
                 }
             }
-            Some(Ok(ResultBatch::new(out_cols)))
         })))
     }
 }

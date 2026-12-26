@@ -1144,3 +1144,135 @@ fn intersect_and_except_spill_under_tight_memory() {
     }
     assert_no_query_spill_files(&vfs, "intersect_except_spill");
 }
+
+#[test]
+fn window_empty_frames_decorrelate_metering_and_correlated_left_join_bounds() {
+    let vfs = Arc::new(SimVfs::new(0x5a77));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+
+    // 1. Sliding invertible SUM/COUNT after an empty frame (`None`) must recompute correctly.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_empty (id INT PRIMARY KEY, s INT, e INT, v INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO win_empty VALUES \
+         (0, 0, 5, 10), (1, 10, 10, 10), (2, 0, 3, 10), \
+         (3, 0, 0, 10), (4, 0, 0, 10), (5, 0, 0, 10)",
+    )
+    .unwrap();
+    let got = query_rows(
+        &engine,
+        "SELECT id, \
+         SUM(v) OVER (ORDER BY id ROWS BETWEEN s FOLLOWING AND e FOLLOWING), \
+         COUNT(v) OVER (ORDER BY id ROWS BETWEEN s FOLLOWING AND e FOLLOWING) \
+         FROM win_empty ORDER BY id",
+    );
+    assert_eq!(
+        got[0],
+        vec![Value::Int32(0), Value::Int64(60), Value::Int64(6)]
+    );
+    assert_eq!(got[1], vec![Value::Int32(1), Value::Null, Value::Int64(0)]);
+    assert_eq!(
+        got[2],
+        vec![Value::Int32(2), Value::Int64(40), Value::Int64(4)],
+        "sliding invertible agg after empty frame must not drop rows 2..=5"
+    );
+
+    // 2. Spilled FIRST_VALUE / LAST_VALUE must return NULL on empty frames matching in-memory.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_nav (id INT PRIMARY KEY, amt INT, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "n".repeat(120);
+    let nav_vals: Vec<String> = (0..600_i64)
+        .map(|i| format!("({i}, {}, '{pad}-{i:04}')", i * 10 + 7))
+        .collect();
+    insert_chunked(&engine, "win_nav", &nav_vals);
+    let tight_pool = QueryMemoryPool::new(64 * 1024);
+    for sql in [
+        "SELECT id, FIRST_VALUE(amt) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 5 PRECEDING) FROM win_nav ORDER BY id",
+        "SELECT id, LAST_VALUE(amt) OVER (ORDER BY id ROWS BETWEEN 5 FOLLOWING AND UNBOUNDED FOLLOWING) FROM win_nav ORDER BY id",
+    ] {
+        let expected = query_rows(&engine, sql);
+        let (spilled, spill_bytes, _) = stream_under_pool(&engine, &tight_pool, sql);
+        assert_eq!(
+            spilled, expected,
+            "spilled nav empty-frame mismatch for `{sql}`"
+        );
+        assert!(spill_bytes > 0, "expected `{sql}` to spill");
+    }
+
+    // 3. Correlated `IN (SELECT ROW_NUMBER() OVER (...) WHERE t2.grp = t1.grp)` must not hoist
+    //    the correlated predicate out of the window function.
+    execute_sql(
+        &engine,
+        "CREATE TABLE t1 (id INT PRIMARY KEY, grp INT, k INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t2 (id INT PRIMARY KEY, grp INT, v INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t1 VALUES (1, 1, 1), (2, 2, 1), (3, 2, 3)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t2 VALUES (10, 1, 100), (11, 1, 200), (12, 2, 50)",
+    )
+    .unwrap();
+    let dec = query_rows(
+        &engine,
+        "SELECT id FROM t1 WHERE k IN (SELECT ROW_NUMBER() OVER (ORDER BY t2.v) FROM t2 WHERE t2.grp = t1.grp) ORDER BY id",
+    );
+    assert_eq!(dec, vec![vec![Value::Int32(1)], vec![Value::Int32(2)]]);
+
+    // 4. In-memory window evaluation must meter `vals` + `out` incrementally before allocating.
+    let tiny_pool = QueryMemoryPool::new(128 * 1024);
+    let prep_big =
+        prepare_sql("SELECT FIRST_VALUE(repeat('x', 40000)) OVER () FROM win_nav WHERE id < 20")
+            .unwrap();
+    let st = Arc::new(Statement::new().metered(Some(&tiny_pool)));
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep_big.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("oversized window args must reject under tight pool");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+
+    // 5. Invalid interval literals (`NaN`, `inf`, overflow HMS) must fail cleanly without panic.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ts_t (id INT PRIMARY KEY, ts TIMESTAMP)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO ts_t VALUES (1, TIMESTAMP '2026-01-01 00:00:00')",
+    )
+    .unwrap();
+    for bad in [
+        "NaN days",
+        "inf days",
+        "99999999999999999999999999999999:00",
+    ] {
+        let q = format!(
+            "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '{bad}' PRECEDING AND CURRENT ROW) FROM ts_t"
+        );
+        let ro = engine.begin_read_only();
+        let res = rizzdb_query::execute_sql_query(&ro, &q);
+        assert!(res.is_err(), "interval {bad:?} must be rejected cleanly");
+    }
+
+    assert_no_query_spill_files(&vfs, "window_empty_frames_decorrelate");
+}

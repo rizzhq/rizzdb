@@ -39,8 +39,8 @@ pub(crate) fn eval_partition_in_mem(
         | WindowFunc::DenseRank
         | WindowFunc::PercentRank
         | WindowFunc::CumeDist
-        | WindowFunc::Ntile => eval_ranking(call, rows, &peer_groups, &row_peer, env)?,
-        WindowFunc::Lag | WindowFunc::Lead => eval_lag_lead(call, rows, env)?,
+        | WindowFunc::Ntile => eval_ranking(call, rows, &peer_groups, &row_peer, env, held)?,
+        WindowFunc::Lag | WindowFunc::Lead => eval_lag_lead(call, rows, env, held)?,
         WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
             let def = default_frame(has_order);
             let frame = call.over.frame.as_ref().unwrap_or(&def);
@@ -54,6 +54,7 @@ pub(crate) fn eval_partition_in_mem(
                 &row_peer,
                 non_null,
                 env,
+                held,
             )?
         }
         WindowFunc::Agg(agg_func) => {
@@ -70,16 +71,18 @@ pub(crate) fn eval_partition_in_mem(
                 &row_peer,
                 non_null,
                 env,
+                held,
             )?
         }
     };
-    let bytes: usize = out
-        .iter()
-        .map(value_bytes)
-        .sum::<usize>()
-        .saturating_add(m * std::mem::size_of::<Value>());
-    held.grow(bytes)?;
+    let _ = m;
     Ok(out)
+}
+
+fn push_metered_value(out: &mut Vec<Value>, val: Value, held: &mut Reservation<'_>) -> Result<()> {
+    held.grow(value_bytes(&val).saturating_add(std::mem::size_of::<Value>()))?;
+    out.push(val);
+    Ok(())
 }
 
 fn eval_ranking(
@@ -88,9 +91,11 @@ fn eval_ranking(
     peer_groups: &[(usize, usize)],
     row_peer: &[usize],
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let m = rows.len();
-    let mut out = Vec::with_capacity(m);
+    held.grow(m.saturating_mul(std::mem::size_of::<Value>()))?;
+    let mut out = Vec::new();
     match call.func {
         WindowFunc::RowNumber => {
             for i in 0..m {
@@ -127,6 +132,9 @@ fn eval_ranking(
         }
         WindowFunc::Ntile => {
             for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
                 out.push(eval_ntile_row(&call.args[0], row, i, m, env)?);
             }
         }
@@ -165,15 +173,28 @@ fn eval_ntile_row(
     Ok(Value::Int64(bucket as i64))
 }
 
-fn eval_lag_lead(call: &WindowCall, rows: &[Vec<Value>], env: &Env<'_>) -> Result<Vec<Value>> {
+fn eval_lag_lead(
+    call: &WindowCall,
+    rows: &[Vec<Value>],
+    env: &Env<'_>,
+    held: &mut Reservation<'_>,
+) -> Result<Vec<Value>> {
     let m = rows.len();
     let is_lead = call.func == WindowFunc::Lead;
-    let mut vals = Vec::with_capacity(m);
-    for row in rows {
-        vals.push(expr::eval_row(&call.args[0], row, &[], env)?);
-    }
-    let mut out = Vec::with_capacity(m);
+    let mut vals_held = Reservation::new(env.rc);
+    let mut vals = Vec::new();
     for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let v = expr::eval_row(&call.args[0], row, &[], env)?;
+        push_metered_value(&mut vals, v, &mut vals_held)?;
+    }
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
         let offset_opt = if let Some(off_e) = call.args.get(1) {
             let ov = expr::eval_row(off_e, row, &[], env)?;
             if ov == Value::Null {
@@ -203,7 +224,7 @@ fn eval_lag_lead(call: &WindowCall, rows: &[Vec<Value>], env: &Env<'_>) -> Resul
                 }
             }
         };
-        out.push(val);
+        push_metered_value(&mut out, val, held)?;
     }
     Ok(out)
 }
@@ -218,13 +239,19 @@ fn eval_value_nav(
     row_peer: &[usize],
     non_null: NonNullRange,
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let m = rows.len();
-    let mut vals = Vec::with_capacity(m);
-    for row in rows {
-        vals.push(expr::eval_row(&call.args[0], row, &[], env)?);
+    let mut vals_held = Reservation::new(env.rc);
+    let mut vals = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        let v = expr::eval_row(&call.args[0], row, &[], env)?;
+        push_metered_value(&mut vals, v, &mut vals_held)?;
     }
-    let mut out = Vec::with_capacity(m);
+    let mut out = Vec::new();
     for i in 0..m {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
@@ -241,7 +268,7 @@ fn eval_value_nav(
             env,
         )?
         else {
-            out.push(Value::Null);
+            push_metered_value(&mut out, Value::Null, held)?;
             continue;
         };
         let v = match call.func {
@@ -250,7 +277,7 @@ fn eval_value_nav(
             WindowFunc::NthValue => eval_nth_value(&call.args[1], &rows[i], &vals, fs, fe, env)?,
             _ => unreachable!(),
         };
-        out.push(v);
+        push_metered_value(&mut out, v, held)?;
     }
     Ok(out)
 }
@@ -309,22 +336,30 @@ fn eval_agg(
     row_peer: &[usize],
     non_null: NonNullRange,
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let m = rows.len();
     let input_ty = call.args.first().and_then(TypedExpr::data_type);
     let is_star = call.args.is_empty();
-    let mut arg_vals = Vec::with_capacity(m);
+    let mut arg_held = Reservation::new(env.rc);
+    let mut arg_vals = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        arg_vals.push(eval_agg_arg(call, row, env)?);
+        let v = eval_agg_arg(call, row, env)?;
+        let bytes = v
+            .as_ref()
+            .map_or(0, value_bytes)
+            .saturating_add(std::mem::size_of::<Option<Value>>());
+        arg_held.grow(bytes)?;
+        arg_vals.push(v);
     }
 
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::UnboundedFollowing)
     {
-        return eval_agg_whole(agg_func, input_ty, is_star, &arg_vals, env);
+        return eval_agg_whole(agg_func, input_ty, is_star, &arg_vals, env, held);
     }
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::CurrentRow)
@@ -337,11 +372,14 @@ fn eval_agg(
             &arg_vals,
             peer_groups,
             env,
+            held,
         );
     }
 
     // Compute frame bounds once for sliding O(m) dispatch.
-    let mut bounds = Vec::with_capacity(m);
+    let mut bounds_held = Reservation::new(env.rc);
+    bounds_held.grow(m.saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))?;
+    let mut bounds = Vec::new();
     let mut monotonic = true;
     let mut prev_s = 0usize;
     let mut prev_e = 0usize;
@@ -374,14 +412,20 @@ fn eval_agg(
 
     if monotonic {
         if let Some(inv) = InvertibleAgg::try_new(agg_func, is_star, input_ty) {
-            return eval_agg_sliding_invertible(inv, &arg_vals, &bounds);
+            return eval_agg_sliding_invertible(inv, &arg_vals, &bounds, env, held);
         }
         if matches!(agg_func, AggFunc::Min | AggFunc::Max) {
-            return eval_agg_sliding_extremum(agg_func == AggFunc::Max, &arg_vals, &bounds, env);
+            return eval_agg_sliding_extremum(
+                agg_func == AggFunc::Max,
+                &arg_vals,
+                &bounds,
+                env,
+                held,
+            );
         }
     }
 
-    eval_agg_general(agg_func, input_ty, is_star, &arg_vals, &bounds, env)
+    eval_agg_general(agg_func, input_ty, is_star, &arg_vals, &bounds, env, held)
 }
 
 fn eval_agg_whole(
@@ -390,20 +434,29 @@ fn eval_agg_whole(
     is_star: bool,
     arg_vals: &[Option<Value>],
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
     let mut state = AggState::new(agg_func).with_input(input_ty);
-    for v in arg_vals.iter().flatten() {
-        if is_star {
-            state.push_star();
-        } else {
-            state.push(v.clone(), &mut agg_mem)?;
+    for (i, v) in arg_vals.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        if let Some(val) = v {
+            if is_star {
+                state.push_star();
+            } else {
+                state.push(val.clone(), &mut agg_mem)?;
+            }
         }
     }
     let res = state.finish()?;
+    let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
+    held.grow(per_row.saturating_mul(arg_vals.len()))?;
     Ok(vec![res; arg_vals.len()])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_agg_running(
     agg_func: AggFunc,
     input_ty: Option<rizzdb_core::DataType>,
@@ -412,12 +465,16 @@ fn eval_agg_running(
     arg_vals: &[Option<Value>],
     peer_groups: &[(usize, usize)],
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
     let mut state = AggState::new(agg_func).with_input(input_ty);
-    let mut out = Vec::with_capacity(arg_vals.len());
+    let mut out = Vec::new();
     if units == WindowFrameUnits::Rows {
-        for v in arg_vals {
+        for (i, v) in arg_vals.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             if let Some(val) = v {
                 if is_star {
                     state.push_star();
@@ -425,10 +482,11 @@ fn eval_agg_running(
                     state.push(val.clone(), &mut agg_mem)?;
                 }
             }
-            out.push(state.clone().finish()?);
+            push_metered_value(&mut out, state.clone().finish()?, held)?;
         }
     } else {
         for &(gs, ge) in peer_groups {
+            env.rc.check_cancel()?;
             for v in arg_vals[gs..ge].iter().flatten() {
                 if is_star {
                     state.push_star();
@@ -438,7 +496,7 @@ fn eval_agg_running(
             }
             let snap = state.clone().finish()?;
             for _ in gs..ge {
-                out.push(snap.clone());
+                push_metered_value(&mut out, snap.clone(), held)?;
             }
         }
     }
@@ -449,20 +507,36 @@ fn eval_agg_sliding_invertible(
     mut inv: InvertibleAgg,
     arg_vals: &[Option<Value>],
     bounds: &[Option<(usize, usize)>],
+    env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(bounds.len());
+    let mut out = Vec::new();
     let mut cur_s = 0usize;
     let mut cur_e_excl = 0usize;
-    for &b in bounds {
+    let mut active = false;
+    for (i, &b) in bounds.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
         let Some((fs, fe)) = b else {
             while cur_s < cur_e_excl {
                 inv.retract(arg_vals[cur_s].as_ref());
                 cur_s += 1;
             }
-            out.push(inv.finish()?);
+            active = false;
+            push_metered_value(&mut out, inv.finish()?, held)?;
             continue;
         };
         let target_e = fe + 1;
+        if !active || fs >= cur_e_excl {
+            while cur_s < cur_e_excl {
+                inv.retract(arg_vals[cur_s].as_ref());
+                cur_s += 1;
+            }
+            cur_s = fs;
+            cur_e_excl = fs;
+            active = true;
+        }
         while cur_e_excl < target_e {
             inv.push(arg_vals[cur_e_excl].as_ref());
             cur_e_excl += 1;
@@ -473,10 +547,7 @@ fn eval_agg_sliding_invertible(
             }
             cur_s += 1;
         }
-        if cur_e_excl < cur_s {
-            cur_e_excl = cur_s;
-        }
-        out.push(inv.finish()?);
+        push_metered_value(&mut out, inv.finish()?, held)?;
     }
     Ok(out)
 }
@@ -486,16 +557,17 @@ fn eval_agg_sliding_extremum(
     arg_vals: &[Option<Value>],
     bounds: &[Option<(usize, usize)>],
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut dq = MonotonicDeque::new(is_max, env.rc);
-    let mut out = Vec::with_capacity(bounds.len());
+    let mut out = Vec::new();
     let mut next_push = 0usize;
     for (i, &b) in bounds.iter().enumerate() {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
         let Some((fs, fe)) = b else {
-            out.push(Value::Null);
+            push_metered_value(&mut out, Value::Null, held)?;
             continue;
         };
         if next_push < fs {
@@ -506,7 +578,7 @@ fn eval_agg_sliding_extremum(
             next_push += 1;
         }
         dq.evict_before(fs);
-        out.push(dq.current());
+        push_metered_value(&mut out, dq.current(), held)?;
     }
     Ok(out)
 }
@@ -518,8 +590,9 @@ fn eval_agg_general(
     arg_vals: &[Option<Value>],
     bounds: &[Option<(usize, usize)>],
     env: &Env<'_>,
+    held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(bounds.len());
+    let mut out = Vec::new();
     for (i, &b) in bounds.iter().enumerate() {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
@@ -535,7 +608,7 @@ fn eval_agg_general(
                 }
             }
         }
-        out.push(state.finish()?);
+        push_metered_value(&mut out, state.finish()?, held)?;
     }
     Ok(out)
 }
@@ -851,27 +924,61 @@ fn eval_spilled_value_nav(
     if call.func == WindowFunc::FirstValue
         && matches!(frame.start, WindowFrameBound::UnboundedPreceding)
     {
-        let first = match reader.next_row()? {
-            Some(rec) => expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?,
-            None => return Ok(()),
+        let empty_prefix = match &frame.end {
+            WindowFrameBound::UnboundedFollowing | WindowFrameBound::CurrentRow => Some(0usize),
+            WindowFrameBound::Following(off_e) if frame.units == WindowFrameUnits::Rows => {
+                const_nonneg_int_offset(off_e, env)?.map(|_| 0usize)
+            }
+            WindowFrameBound::Preceding(off_e) if frame.units == WindowFrameUnits::Rows => {
+                const_nonneg_int_offset(off_e, env)?.map(|k| k.min(m))
+            }
+            _ => None,
         };
-        return emit_repeated_value(&first, m, env, out);
+        if let Some(empty_prefix) = empty_prefix {
+            let first = match reader.next_row()? {
+                Some(rec) => expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?,
+                None => return Ok(()),
+            };
+            emit_repeated_value(&Value::Null, empty_prefix, env, out)?;
+            return emit_repeated_value(&first, m.saturating_sub(empty_prefix), env, out);
+        }
     }
     if call.func == WindowFunc::LastValue
         && matches!(frame.end, WindowFrameBound::UnboundedFollowing)
     {
-        let mut last = Value::Null;
-        let mut i = 0usize;
-        while let Some(rec) = reader.next_row()? {
-            if i.is_multiple_of(256) {
-                env.rc.check_cancel()?;
+        let empty_suffix = match &frame.start {
+            WindowFrameBound::UnboundedPreceding | WindowFrameBound::CurrentRow => Some(0usize),
+            WindowFrameBound::Preceding(off_e) if frame.units == WindowFrameUnits::Rows => {
+                const_nonneg_int_offset(off_e, env)?.map(|_| 0usize)
             }
-            last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
-            i += 1;
+            WindowFrameBound::Following(off_e) if frame.units == WindowFrameUnits::Rows => {
+                const_nonneg_int_offset(off_e, env)?.map(|k| k.min(m))
+            }
+            _ => None,
+        };
+        if let Some(empty_suffix) = empty_suffix {
+            let mut last = Value::Null;
+            let mut i = 0usize;
+            while let Some(rec) = reader.next_row()? {
+                if i.is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
+                last = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+                i += 1;
+            }
+            emit_repeated_value(&last, m.saturating_sub(empty_suffix), env, out)?;
+            return emit_repeated_value(&Value::Null, empty_suffix, env, out);
         }
-        return emit_repeated_value(&last, m, env, out);
     }
-    if call.func == WindowFunc::LastValue && matches!(frame.end, WindowFrameBound::CurrentRow) {
+    if call.func == WindowFunc::LastValue
+        && matches!(frame.end, WindowFrameBound::CurrentRow)
+        && matches!(
+            frame.start,
+            WindowFrameBound::UnboundedPreceding
+                | WindowFrameBound::CurrentRow
+                | WindowFrameBound::Preceding(_)
+        )
+    {
         return eval_spilled_last_value_current(
             call,
             frame,
