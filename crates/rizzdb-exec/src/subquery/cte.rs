@@ -498,7 +498,17 @@ pub(crate) fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
 }
 
 pub(crate) fn for_each_expr(s: &BoundSelect, f: &mut dyn FnMut(&TypedExpr)) {
+    if let Some(BoundFrom::TableFunc { args, .. }) = &s.from {
+        for a in args {
+            f(a);
+        }
+    }
     for j in &s.joins {
+        if let BoundFrom::TableFunc { args, .. } = &j.right {
+            for a in args {
+                f(a);
+            }
+        }
         if j.kind != JoinKind::Inner
             && let Some(on) = &j.on
         {
@@ -533,7 +543,17 @@ pub(crate) fn for_each_expr(s: &BoundSelect, f: &mut dyn FnMut(&TypedExpr)) {
 }
 
 pub(crate) fn for_each_expr_mut(s: &mut BoundSelect, f: &mut dyn FnMut(&mut TypedExpr)) {
+    if let Some(BoundFrom::TableFunc { args, .. }) = &mut s.from {
+        for a in args {
+            f(a);
+        }
+    }
     for j in &mut s.joins {
+        if let BoundFrom::TableFunc { args, .. } = &mut j.right {
+            for a in args {
+                f(a);
+            }
+        }
         if let Some(on) = &mut j.on {
             f(on);
         }

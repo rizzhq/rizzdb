@@ -4637,6 +4637,8 @@ impl<'a> Parser<'a> {
     fn parse_window_clause(&mut self) -> Result<Vec<(String, SqlWindowSpec)>> {
         let mut windows = Vec::new();
         loop {
+            Limit::Windows.check(windows.len() + 1, || "WINDOW clause".into())?;
+            self.bump_nodes(1)?;
             let wname = self.parse_ident()?;
             self.expect_kw("AS")?;
             self.expect(&Token::LParen)?;
@@ -4779,7 +4781,10 @@ impl<'a> Parser<'a> {
             self.last_height = 1;
             SqlExpr::Literal(Value::text(&text))
         } else {
-            self.parse_concat()?
+            self.enter_depth()?;
+            let res = self.parse_concat();
+            self.depth -= 1;
+            res?
         };
         *max_h = (*max_h).max(self.last_height + 1);
         if self.eat_kw("PRECEDING") {

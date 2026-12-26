@@ -389,3 +389,87 @@ fn nested_in_subquery_with_uncorrelated_in_and_correlated_scalar_agg() {
         ]
     );
 }
+
+#[test]
+fn correlated_table_func_params_group_by_and_memo_soft_budget() {
+    let e = Engine::create(Arc::new(SimVfs::new(0x6d2)), EngineConfig::default()).expect("ok");
+    execute_sql(
+        &e,
+        "CREATE TABLE tf_t (id INT PRIMARY KEY, n INT, pad TEXT)",
+    )
+    .expect("ok");
+    execute_sql(
+        &e,
+        "INSERT INTO tf_t VALUES (4, 1, 'a'), (5, 3, 'b'), (6, 3, 'c')",
+    )
+    .expect("ok");
+
+    // 1. User `$1` inside correlated `TableFunc::args` must not collide with rewritten outer ref.
+    let prep = rizzdb_query::prepare_sql(
+        "SELECT s.id FROM tf_t s WHERE EXISTS (SELECT 1 FROM generate_series($1, s.n)) ORDER BY s.id",
+    )
+    .expect("prepare");
+    let SqlResult::Query(rs) = prep.execute(&e, &[Value::Int64(2)]).expect("exec") else {
+        panic!("expected query result");
+    };
+    let rows: Vec<Vec<Value>> = rs.rows().map(|r| r.to_vec()).collect();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int32(5)], vec![Value::Int32(6)]],
+        "user $1 in correlated TableFunc::args must not be overwritten by outer ref"
+    );
+
+    // 2. `GROUP BY` + `HAVING EXISTS (... FROM generate_series(1, s.n))` must carry and remap
+    // outer columns referenced in `TableFunc::args` without OOB panic or wrong slot reads.
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT s.n FROM tf_t s GROUP BY s.n \
+             HAVING EXISTS (SELECT 1 FROM generate_series(2, s.n)) ORDER BY s.n",
+        ),
+        vec![vec![Value::Int32(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT s.n, COUNT(*) FROM tf_t s GROUP BY s.n \
+             HAVING EXISTS (SELECT 1 FROM generate_series(2, s.n)) ORDER BY s.n",
+        ),
+        vec![vec![Value::Int32(3), Value::Int64(2)]]
+    );
+
+    // 3. Optional memoization in `Correlated::eval_row` must degrade gracefully under a tight
+    // `QueryMemoryPool` instead of failing a streaming query with `MemoryBudgetExceeded`.
+    execute_sql(&e, "CREATE TABLE memo_o (id INT PRIMARY KEY, k TEXT)").expect("ok");
+    execute_sql(&e, "CREATE TABLE memo_i (id INT PRIMARY KEY, k TEXT)").expect("ok");
+    let vals: Vec<String> = (1..=300)
+        .map(|k| format!("({k}, '{k:04}-{}')", "p".repeat(120)))
+        .collect();
+    execute_sql(
+        &e,
+        &format!("INSERT INTO memo_o VALUES {}", vals.join(", ")),
+    )
+    .expect("ok");
+    execute_sql(&e, "INSERT INTO memo_i VALUES (1, '0001-x')").expect("ok");
+    let pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    let st = Arc::new(rizzdb_query::Statement::new().metered(Some(&pool)));
+    let prep = rizzdb_query::prepare_sql(
+        "SELECT o.id FROM memo_o o \
+         WHERE EXISTS (SELECT 1 FROM memo_i i WHERE i.k <= o.k AND o.k <> '')",
+    )
+    .expect("prepare");
+    let ro = e.begin_read_only();
+    let mut count = 0usize;
+    st.run(&ro, || {
+        prep.stream_query(&ro, &[], |item| {
+            if let rizzdb_query::StreamItem::Batch(b) = item {
+                count += b.len();
+            }
+            Ok(())
+        })
+    })
+    .expect("streaming correlated Apply must not OOM on optional memo cache");
+    drop(ro);
+    assert!(count > 0);
+    assert_eq!(pool.used(), 0);
+}

@@ -721,6 +721,8 @@ fn collect_recursive_step<'a>(
         let mut new_seen = storage.create_spill_file().expect("spill support checked");
         let mut prev_cand: Option<Vec<Value>> = None;
         let mut batch_rows: Vec<Vec<Value>> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut batch_mem = Reservation::new(rc);
         while let Some(cand) = cand_it.next().transpose()? {
             rc.check_cancel()?;
             if prev_cand.as_ref().is_some_and(|p| rows_sql_eq(p, &cand)) {
@@ -739,10 +741,24 @@ fn collect_recursive_step<'a>(
             prev_cand = Some(cand.clone());
             if !already {
                 new_seen.append_row(&cand)?;
-                batch_rows.push(cand);
-                if batch_rows.len() >= OUT_BATCH_ROWS {
+                let rb = row_bytes(&cand);
+                if !batch_rows.is_empty()
+                    && (batch_rows.len() >= OUT_BATCH_ROWS
+                        || batch_bytes.saturating_add(rb) >= OUT_BATCH_BYTES)
+                {
                     out.push(&rows_to_batch(&batch_rows, &types))?;
                     batch_rows.clear();
+                    batch_bytes = 0;
+                    batch_mem.clear();
+                }
+                batch_mem.grow(rb)?;
+                batch_bytes = batch_bytes.saturating_add(rb);
+                batch_rows.push(cand);
+                if batch_rows.len() >= OUT_BATCH_ROWS || batch_bytes >= OUT_BATCH_BYTES {
+                    out.push(&rows_to_batch(&batch_rows, &types))?;
+                    batch_rows.clear();
+                    batch_bytes = 0;
+                    batch_mem.clear();
                 }
             }
         }
@@ -757,6 +773,8 @@ fn collect_recursive_step<'a>(
         }
         if !batch_rows.is_empty() {
             out.push(&rows_to_batch(&batch_rows, &types))?;
+            batch_rows.clear();
+            batch_mem.clear();
         }
         new_seen.finish_write()?;
         *seen_spill = Some(new_seen);

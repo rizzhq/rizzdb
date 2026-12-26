@@ -17,7 +17,7 @@ use crate::storage::Storage;
 use super::WindowCall;
 use super::frame::{
     NonNullRange, compute_peer_groups, const_nonneg_int_offset, const_signed_int_offset,
-    default_frame, frame_bounds, keys_equal,
+    default_frame, eval_nonneg_int_offset, eval_range_offset, frame_bounds, keys_equal,
 };
 use super::sliding::{InvertibleAgg, MonotonicDeque};
 
@@ -1073,13 +1073,28 @@ fn eval_spilled_last_value_current(
     env: &Env<'_>,
     out: &mut SpillFile,
 ) -> Result<()> {
+    let validate_start = |base: &[Value]| -> Result<()> {
+        if let WindowFrameBound::Preceding(off_e) = &frame.start {
+            match frame.units {
+                WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                    let _ = eval_nonneg_int_offset(off_e, base, env)?;
+                }
+                WindowFrameUnits::Range => {
+                    let _ = eval_range_offset(off_e, base, env)?;
+                }
+            }
+        }
+        Ok(())
+    };
     if frame.units == WindowFrameUnits::Rows {
         let mut i = 0usize;
         while let Some(rec) = reader.next_row()? {
             if i.is_multiple_of(256) {
                 env.rc.check_cancel()?;
             }
-            let v = expr::eval_row(&call.args[0], &rec[..base_width], &[], env)?;
+            let base = &rec[..base_width];
+            validate_start(base)?;
+            let v = expr::eval_row(&call.args[0], base, &[], env)?;
             out.append_row(&[v])?;
             i += 1;
         }
@@ -1093,6 +1108,7 @@ fn eval_spilled_last_value_current(
         env,
         &mut peer_last,
         |last, _i, base| {
+            validate_start(base)?;
             *last = expr::eval_row(&call.args[0], base, &[], env)?;
             Ok(())
         },
@@ -1237,7 +1253,9 @@ fn eval_spilled_agg(
             _ => None,
         };
         if let (Some(n_pre), Some(n_fol)) = (pre, fol) {
-            if let Some(inv) = InvertibleAgg::try_new(agg_func, is_star, input_ty) {
+            let is_volatile = call.args.iter().any(TypedExpr::is_volatile)
+                || call.filter.as_ref().is_some_and(TypedExpr::is_volatile);
+            if !is_volatile && let Some(inv) = InvertibleAgg::try_new(agg_func, is_star, input_ty) {
                 return eval_spilled_sliding_rows_inv(
                     call, inv, part_file, base_width, m, n_pre, n_fol, env, out,
                 );
