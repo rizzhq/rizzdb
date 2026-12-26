@@ -838,6 +838,7 @@ pub fn fuzz_fts_bytes(data: &[u8]) {
 }
 
 fn exercise_jbm_segment(reader: Arc<JsonBitmapSegmentReader>) {
+    let _ = reader.verify_all_blocks();
     let meta = reader.meta();
     let snap = JsonBitmapSnapshot {
         index: meta.index,
@@ -877,6 +878,41 @@ fn exercise_jbm_segment(reader: Arc<JsonBitmapSegmentReader>) {
         &all,
         &rizzdb_core::ctx::Unmetered { micros: 0 },
     );
+}
+
+fn patch_jbm_inner_block_crcs(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mem = rizzdb_core::MemoryManager::unlimited();
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    write_sim_file(&vfs, &name, &patched).ok()?;
+    for (is_base, min_ts) in [
+        (true, Timestamp::ZERO),
+        (false, Timestamp::new(1)),
+        (false, Timestamp::new(10)),
+    ] {
+        let seg_ref = seg_ref_from_footer(&patched, is_base, min_ts)?;
+        let expect = JsonSegmentExpect {
+            index: IndexId::new(1),
+            table: TableId::new(1),
+            column: ColumnId::new(1),
+            is_base,
+        };
+        if let Ok(reader) =
+            JsonBitmapSegmentReader::open_uncached(&vfs, &seg_ref, &expect, Arc::clone(&mem))
+        {
+            for b in reader
+                .meta()
+                .add_blocks
+                .iter()
+                .chain(&reader.meta().del_blocks)
+            {
+                patch_trailing_crc_range(&mut patched, b.offset, b.len.saturating_add(4));
+            }
+            return Some(patched);
+        }
+    }
+    Some(patched)
 }
 
 fn try_decode_jbm_seg(bytes: &[u8]) -> bool {
@@ -922,9 +958,44 @@ pub fn fuzz_jbm_bytes(data: &[u8]) {
         return;
     }
     let _ = try_decode_jbm_seg(data);
-    if let Some(patched) = patch_seg_envelope_crcs(data) {
+    if let Some(patched) = patch_jbm_inner_block_crcs(data) {
+        let _ = try_decode_jbm_seg(&patched);
+    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
         let _ = try_decode_jbm_seg(&patched);
     }
+}
+
+fn patch_idx_inner_block_crcs(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> Option<Vec<u8>> {
+    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mem = rizzdb_core::MemoryManager::unlimited();
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    write_sim_file(&vfs, &name, &patched).ok()?;
+    for expect in expects {
+        for (is_base, min_ts) in [(true, Timestamp::ZERO), (false, Timestamp::new(1))] {
+            let seg_ref = seg_ref_from_footer(&patched, is_base, min_ts)?;
+            if let Ok(reader) =
+                BitmapSegmentReader::open_uncached(&vfs, &seg_ref, expect, Arc::clone(&mem))
+            {
+                for p in &reader.meta().positions {
+                    for b in p.add_blocks.iter().chain(&p.del_blocks) {
+                        patch_trailing_crc_range(&mut patched, b.offset, b.len.saturating_add(4));
+                    }
+                    for level in &p.level_trees {
+                        for node in level {
+                            patch_trailing_crc_range(
+                                &mut patched,
+                                node.offset,
+                                node.len.saturating_add(4),
+                            );
+                        }
+                    }
+                }
+                return Some(patched);
+            }
+        }
+    }
+    Some(patched)
 }
 
 fn bitmap_seg_expects() -> [BitmapSegmentExpect; 2] {
@@ -1063,7 +1134,9 @@ pub fn fuzz_idx_bytes(data: &[u8]) {
     }
     let expects = bitmap_seg_expects();
     let _ = try_decode_bitmap_seg(data, &expects);
-    if let Some(patched) = patch_seg_envelope_crcs(data) {
+    if let Some(patched) = patch_idx_inner_block_crcs(data, &expects) {
+        let _ = try_decode_bitmap_seg(&patched, &expects);
+    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
         let _ = try_decode_bitmap_seg(&patched, &expects);
     }
 }

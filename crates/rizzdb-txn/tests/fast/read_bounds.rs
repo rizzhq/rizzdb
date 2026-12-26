@@ -508,3 +508,196 @@ fn key_range_columns_merge_row_cache_hits_with_fetched_rows() {
     let want: Vec<Value> = (1..=ROWS).map(Value::Int64).collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn seg_orch_resident_meta_read_bounds_verify_cancel_and_fuzz_crcs() {
+    use std::sync::atomic::AtomicBool;
+
+    use rizzdb_core::{BitmapColumn, Json, MemoryClass};
+    use rizzdb_index::facets::{FacetRequest, FacetSelect};
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::JsonBitmapPred;
+
+    let vfs = Arc::new(SimVfs::new(0x5e90));
+    let vfs_dyn: Arc<dyn Vfs> = Arc::clone(&vfs) as Arc<dyn Vfs>;
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        test: TestHooks {
+            work_batch: 32,
+            ..TestHooks::default()
+        },
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(vfs_dyn, cfg).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+
+    let (bm_ix, _) = e
+        .create_bitmap_index(
+            "ix_bm",
+            t,
+            &[BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .unwrap();
+    let (jbm_ix, _) = e
+        .create_json_bitmap_index("ix_jbm", t, ColumnId::new(2))
+        .unwrap();
+    let (_fts_ix, _) = e
+        .create_fulltext_index("ix_fts", t, vec![ColumnId::new(3)])
+        .unwrap();
+
+    let pad = "x".repeat(256);
+    let mut tx = e.begin();
+    for id in 1..=300_i64 {
+        let j = Json::parse(&format!(r#"{{"brand":"acme","pad":"{pad}_{id}"}}"#)).unwrap();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text("books"),
+                Value::Json(j),
+                Value::text(&format!("alpha {pad} doc{id}")),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint_flushing().unwrap();
+
+    // 1. BitmapFamily and JsonBitmapFamily must charge ResidentMeta > 0.
+    let res_meta = e.memory_manager().used(MemoryClass::ResidentMeta);
+    assert!(
+        res_meta > 0,
+        "expected ResidentMeta > 0 for loaded bitmap + json + fts segments"
+    );
+
+    // 2. `Txn::index_lookup` and `Txn::facet_candidates` enforce statement budget and cancel.
+    let ro = e.begin_read_only();
+    let _st = ro.enter_statement(account());
+    CAP.with(|c| c.set(4 * 1024));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+    let err = ro
+        .index_lookup(bm_ix, &Value::text("books"))
+        .expect_err("tight budget must reject index_lookup");
+    assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    let freq = FacetRequest {
+        table: t,
+        filters: vec![FacetSelect::new(bm_ix, 0, vec![Value::text("books")])],
+        selections: Vec::new(),
+        counts: Vec::new(),
+        rows: None,
+        rows_not: None,
+    };
+    let err = ro
+        .facet_candidates(
+            &freq,
+            &[ColumnId::new(0), ColumnId::new(1), ColumnId::new(3)],
+        )
+        .expect_err("tight budget must reject facet_candidates");
+    assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+    assert_eq!(HELD.with(Cell::get), 0);
+    CAP.with(|c| c.set(usize::MAX));
+
+    // Cancellation mid-lookup.
+    POLLS_LEFT.with(|p| p.set(1));
+    let err = ro
+        .index_lookup(bm_ix, &Value::text("books"))
+        .expect_err("cancel must abort index_lookup");
+    assert!(matches!(err, Error::QueryCancelled { .. }));
+    POLLS_LEFT.with(|p| p.set(usize::MAX));
+    drop(_st);
+    drop(ro);
+
+    // 3. `own_json_writes` and `own_fts_writes` enforce tight statement budget on uncommitted writes.
+    let mut wtx = e.begin();
+    for id in 301..=450_i64 {
+        let j = Json::parse(&format!(r#"{{"brand":"acme","pad":"{pad}_{id}"}}"#)).unwrap();
+        wtx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text("books"),
+                Value::Json(j),
+                Value::text(&format!("alpha {pad} doc{id}")),
+            ]),
+        )
+        .unwrap();
+    }
+    let _wst = wtx.enter_statement(account());
+    CAP.with(|c| c.set(4 * 1024));
+    let err = wtx
+        .json_bitmap_eval(
+            jbm_ix,
+            &[JsonBitmapPred::Values {
+                path: "brand",
+                values: &[Value::text("acme")],
+            }],
+        )
+        .expect_err("tight budget must reject own_json_writes");
+    assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+    assert_eq!(HELD.with(Cell::get), 0);
+
+    let err = wtx
+        .fts_search("ix_fts", "alpha", None, 10)
+        .expect_err("tight budget must reject own_fts_writes");
+    assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+    assert_eq!(HELD.with(Cell::get), 0);
+    CAP.with(|c| c.set(usize::MAX));
+    drop(_wst);
+    drop(wtx);
+
+    // 4. Online `verify_cancellable` cancels cleanly on pre-set cancel flag.
+    let cancel = AtomicBool::new(true);
+    let err = e
+        .verify_cancellable(rizzdb_txn::VerifyOptions::default(), Some(&cancel))
+        .expect_err("pre-cancelled verify must return QueryCancelled");
+    assert!(matches!(err, Error::QueryCancelled { .. }));
+
+    // 5. `fuzz_jbm_bytes` and `fuzz_idx_bytes` exercise inner-block CRC patching on real `.seg` files.
+    for name in vfs.list().unwrap() {
+        if name.ends_with(".seg") {
+            let rf = vfs.open_read(&name).unwrap();
+            let len = usize::try_from(rf.len().unwrap()).unwrap();
+            let mut bytes = rf.read_at(0, len).unwrap();
+            rizzdb_txn::testing::fuzz::fuzz_jbm_bytes(&bytes);
+            rizzdb_txn::testing::fuzz::fuzz_idx_bytes(&bytes);
+            if bytes.len() > 32 {
+                bytes[20] ^= 0xff;
+                rizzdb_txn::testing::fuzz::fuzz_jbm_bytes(&bytes);
+                rizzdb_txn::testing::fuzz::fuzz_idx_bytes(&bytes);
+            }
+        }
+    }
+}

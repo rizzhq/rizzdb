@@ -100,6 +100,21 @@ impl SegmentCache for BlockCacheAdapter {
     }
 }
 
+/// Cache-bypassing [`SegmentCache`] governed by `memory` and optional shared [`FilePool`] so
+/// spilled base builds and verification respect `LsmConfig::max_open_runs` without polluting
+/// `BlockCache` (`ADR-0106`, `ADR-0113`).
+pub(crate) fn uncached_segment_cache(
+    memory: Arc<rizzdb_core::MemoryManager>,
+    file_pool: Option<Arc<rizzdb_log::FilePool>>,
+) -> Arc<dyn SegmentCache> {
+    match file_pool {
+        Some(pool) => {
+            Arc::new(rizzdb_index::segment::cache::NoopSegmentCache::with_file_pool(memory, pool))
+        }
+        None => Arc::new(rizzdb_index::segment::cache::NoopSegmentCache::new(memory)),
+    }
+}
+
 /// Allocates one manifest-leased `FileId` for a new `.seg` file.
 pub(crate) fn alloc_segment_file_id(manifest: &EngineMutex<Checkpointer>) -> Result<FileId> {
     let (mut c, _rank) = lock_manifest(manifest);
@@ -159,9 +174,7 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
     fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef;
     fn reader_lower_ts(reader: &Self::Reader) -> Timestamp;
     fn reader_min_ts(reader: &Self::Reader) -> Timestamp;
-    fn reader_metadata_bytes(_reader: &Self::Reader) -> u64 {
-        0
-    }
+    fn reader_metadata_bytes(reader: &Self::Reader) -> u64;
     fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue);
 
     fn open_reader(
@@ -177,8 +190,10 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
         def: &IndexDef,
         spec: &Self::Spec,
         seg_ref: &IndexSegmentRef,
-        memory: Arc<rizzdb_core::MemoryManager>,
-    ) -> Result<Self::Reader>;
+        uncached: Arc<dyn SegmentCache>,
+    ) -> Result<Self::Reader> {
+        Self::open_reader(vfs, def, spec, seg_ref, uncached)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn flush_delta(

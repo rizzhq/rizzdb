@@ -18,7 +18,7 @@ use crate::{EngineInner, RepId};
 
 use super::{
     BuildState, LiveSegmentIndex, SegmentFamily, SegmentedIndexStore, alloc_segment_file_id,
-    remove_seg_file,
+    remove_seg_file, uncached_segment_cache,
 };
 
 /// Maximum number of intermediate temporary `.seg` files retained during a base build before
@@ -239,7 +239,7 @@ pub(crate) struct TempSegSpill<'a, F: SegmentFamily> {
     def: &'a IndexDef,
     spec: &'a F::Spec,
     at_ts: Timestamp,
-    memory: Arc<rizzdb_core::MemoryManager>,
+    uncached: Arc<dyn SegmentCache>,
     segs: Vec<(IndexSegmentRef, Arc<F::Reader>)>,
 }
 
@@ -250,17 +250,22 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         def: &'a IndexDef,
         spec: &'a F::Spec,
         at_ts: Timestamp,
-        memory: Arc<rizzdb_core::MemoryManager>,
+        cache: &Arc<dyn SegmentCache>,
     ) -> Self {
+        let uncached = uncached_segment_cache(cache.memory(), cache.file_pool());
         Self {
             vfs,
             manifest,
             def,
             spec,
             at_ts,
-            memory,
+            uncached,
             segs: Vec::new(),
         }
+    }
+
+    pub(crate) fn uncached_cache(&self) -> Arc<dyn SegmentCache> {
+        Arc::clone(&self.uncached)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -297,7 +302,7 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             self.def,
             self.spec,
             &seg_ref,
-            Arc::clone(&self.memory),
+            Arc::clone(&self.uncached),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
@@ -333,7 +338,7 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             self.def,
             self.spec,
             &merged_ref,
-            Arc::clone(&self.memory),
+            Arc::clone(&self.uncached),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {

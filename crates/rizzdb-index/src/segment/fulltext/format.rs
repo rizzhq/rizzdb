@@ -877,7 +877,8 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(b.block_off, b.block_len as usize)?;
-        let entries = decode_dict_block(&self.file_name, &raw, self.meta_offset)?;
+        let memory = self.cache.memory();
+        let entries = decode_dict_block(&self.file_name, &raw, self.meta_offset, &memory)?;
         if entries
             .first()
             .is_none_or(|e| e.term.as_ref() != b.first_term.as_ref())
@@ -1056,7 +1057,8 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(d.block_off, d.block_len as usize)?;
-        let blk = decode_doc_len_block(&self.file_name, &raw)?;
+        let memory = self.cache.memory();
+        let blk = decode_doc_len_block(&self.file_name, &raw, &memory)?;
         let (blk_first, blk_last) = match &blk {
             DocLenBlock::Dense {
                 first_doc_id,
@@ -1099,12 +1101,27 @@ impl FtsSegmentReader {
     ///
     /// `Error::CheckpointCorrupted` or `Error::Io` on any framing, checksum, or decode failure.
     pub fn verify_all_blocks(&self) -> Result<u64> {
+        self.verify_all_blocks_cancellable(&|| Ok(()))
+    }
+
+    /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each block and term entry.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Cancelled`, `Error::CheckpointCorrupted`, or `Error::Io`.
+    pub fn verify_all_blocks_cancellable(
+        &self,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
         for idx in 0..self.meta.doc_len_dir.len() {
+            check_cancel()?;
             let _ = self.read_doc_len_block_uncached(idx)?;
         }
         for bidx in 0..self.meta.dict_dir.len() {
+            check_cancel()?;
             let entries = self.read_dict_block_uncached(bidx)?;
             for entry in entries {
+                check_cancel()?;
                 let all_posting = self.read_all_posting_uncached(entry.all)?;
                 let _ = self.read_positions_uncached(entry.all)?;
                 if let Some(title_ref) = entry.title {
@@ -1202,7 +1219,12 @@ impl<'a> FtsBytesCursor<'a> {
     }
 }
 
-fn decode_dict_block(file_name: &str, raw: &[u8], meta_offset: u64) -> Result<Vec<FtsDictEntry>> {
+fn decode_dict_block(
+    file_name: &str,
+    raw: &[u8],
+    meta_offset: u64,
+    memory: &Arc<MemoryManager>,
+) -> Result<Vec<FtsDictEntry>> {
     if raw.len() < 6 {
         return Err(corrupted(file_name, "truncated fts dict block"));
     }
@@ -1218,7 +1240,13 @@ fn decode_dict_block(file_name: &str, raw: &[u8], meta_offset: u64) -> Result<Ve
     if entry_count == 0 || entry_count > DICT_BLOCK_TERMS {
         return Err(corrupted(file_name, "fts dict block entry_count invalid"));
     }
-    let mut entries: Vec<FtsDictEntry> = Vec::with_capacity(entry_count.min(DICT_BLOCK_TERMS));
+    let cap = entry_count.min(DICT_BLOCK_TERMS);
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let init_bytes = (cap.saturating_mul(std::mem::size_of::<FtsDictEntry>())) as u64;
+    if !guard.try_grow(init_bytes) {
+        return Err(guard.budget_exceeded_error(init_bytes));
+    }
+    let mut entries: Vec<FtsDictEntry> = Vec::with_capacity(cap);
     let mut prev_bytes: Vec<u8> = Vec::new();
     let check_range = |off: u64, len: u32| -> Result<()> {
         if off < 8
@@ -1246,6 +1274,10 @@ fn decode_dict_block(file_name: &str, raw: &[u8], meta_offset: u64) -> Result<Ve
             .checked_add(suff_len)
             .filter(|&e| e <= body_len)
             .ok_or_else(|| corrupted(file_name, "truncated term suffix"))?;
+        let term_len = shared.saturating_add(suff_len);
+        if term_len > 0 && !guard.try_grow(term_len as u64) {
+            return Err(guard.budget_exceeded_error(term_len as u64));
+        }
         prev_bytes.truncate(shared);
         prev_bytes.extend_from_slice(&body[cur.pos..suff_end]);
         cur.pos = suff_end;
@@ -1325,7 +1357,11 @@ fn decode_dict_block(file_name: &str, raw: &[u8], meta_offset: u64) -> Result<Ve
     Ok(entries)
 }
 
-pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
+pub(super) fn decode_doc_len_block(
+    file_name: &str,
+    raw: &[u8],
+    memory: &Arc<MemoryManager>,
+) -> Result<DocLenBlock> {
     if raw.len() < 9 {
         return Err(corrupted(file_name, "truncated fts doc_len block"));
     }
@@ -1337,6 +1373,7 @@ pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLen
     let body = &raw[..body_len];
     let kind = body[0];
     let mut pos = 1usize;
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
     match kind {
         0 => {
             if body_len < 1 + 8 + 4 + 2 {
@@ -1346,7 +1383,10 @@ pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLen
             pos += 8;
             let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
             pos += 4;
-            if count == 0 || first_doc_id.checked_add((count - 1) as u64).is_none() {
+            if count == 0
+                || count > DOC_LEN_BLOCK_DOCS
+                || first_doc_id.checked_add((count - 1) as u64).is_none()
+            {
                 return Err(corrupted(
                     file_name,
                     "dense doc_len range invalid or overflow",
@@ -1359,6 +1399,13 @@ pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLen
                 .filter(|&e| e <= body_len)
                 .ok_or_else(|| corrupted(file_name, "dense doc_len count out of bounds"))?;
             let _ = need;
+            let expected_sub = count.div_ceil(1 << WAND_BLOCK_SHIFT);
+            let alloc_bytes = count
+                .saturating_add(expected_sub)
+                .saturating_mul(std::mem::size_of::<u16>()) as u64;
+            if !guard.try_grow(alloc_bytes) {
+                return Err(guard.budget_exceeded_error(alloc_bytes));
+            }
             let mut lengths = Vec::with_capacity(count.min(body_len.saturating_sub(pos) / 2));
             for _ in 0..count {
                 lengths.push(u16::from_le_bytes(
@@ -1368,7 +1415,6 @@ pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLen
             }
             let n_sub = u16::from_le_bytes(body[pos..pos + 2].try_into().expect("2")) as usize;
             pos += 2;
-            let expected_sub = count.div_ceil(1 << WAND_BLOCK_SHIFT);
             if n_sub != expected_sub || pos + n_sub * 2 != body_len {
                 return Err(corrupted(file_name, "dense doc_len sub_min_dl mismatch"));
             }
@@ -1391,10 +1437,15 @@ pub(super) fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLen
             }
             let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
             pos += 4;
-            if count == 0 {
-                return Err(corrupted(file_name, "empty sparse doc_len block"));
+            if count == 0 || count > DOC_LEN_BLOCK_DOCS {
+                return Err(corrupted(file_name, "invalid sparse doc_len block count"));
             }
             let cap = count.min(body_len.saturating_sub(pos) / 3);
+            let alloc_bytes =
+                cap.saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<u16>()) as u64;
+            if !guard.try_grow(alloc_bytes) {
+                return Err(guard.budget_exceeded_error(alloc_bytes));
+            }
             let mut doc_ids = Vec::with_capacity(cap);
             let mut lengths = Vec::with_capacity(cap);
             let mut prev = 0u64;

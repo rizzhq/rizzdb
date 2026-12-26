@@ -127,13 +127,15 @@ impl Engine {
             for seg in entry.segments() {
                 known_ids.insert(seg.file.id);
                 if idx_def.is_some() {
-                    verify_index_segment_on_vfs(
+                    let _ = verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
                         entry.family,
                         seg,
                         idx_def,
                         tdef,
                         &overlay_memory,
+                        None,
+                        &|| Ok(()),
                         &mut report,
                     );
                 } else {
@@ -201,13 +203,15 @@ impl Engine {
                         .as_ref()
                         .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                         .cloned();
-                    verify_index_segment_on_vfs(
+                    let _ = verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
                         family,
                         &seg,
                         idx_def.as_ref(),
                         tdef.as_ref(),
                         &overlay_memory,
+                        Some(overlay.inner.lsm_env.files.pool()),
+                        &|| Ok(()),
                         &mut report,
                     );
                 }
@@ -292,13 +296,15 @@ impl Engine {
                     }
                 }
                 for (_, family, seg) in deferred_index_segs {
-                    verify_index_segment_on_vfs(
+                    let _ = verify_index_segment_on_vfs(
                         ro_vfs.as_ref(),
                         family,
                         &seg,
                         None,
                         None,
                         &overlay_memory,
+                        None,
+                        &|| Ok(()),
                         &mut report,
                     );
                 }
@@ -524,6 +530,7 @@ pub(super) fn verify_run_file_on_vfs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_index_segment_on_vfs(
     vfs: &dyn Vfs,
     family: IndexSegmentFamily,
@@ -531,10 +538,14 @@ pub(super) fn verify_index_segment_on_vfs(
     idx_def: Option<&IndexDef>,
     tdef: Option<&TableDef>,
     memory: &Arc<rizzdb_core::MemoryManager>,
+    file_pool: Option<&Arc<rizzdb_log::FilePool>>,
+    check_cancel: &dyn Fn() -> Result<()>,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
+    check_cancel()?;
     let name = file_name(seg.file.id, FileKind::IndexSegment);
     report.files_checked += 1;
+    let uncached = crate::seg_store::uncached_segment_cache(Arc::clone(memory), file_pool.cloned());
 
     let res: Result<u64> = match (family, idx_def) {
         (IndexSegmentFamily::Bitmap, Some(def)) => {
@@ -551,8 +562,8 @@ pub(super) fn verify_index_segment_on_vfs(
                     def: def.clone(),
                     positions,
                 };
-                BitmapSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
-                    .and_then(|r| r.verify_all_blocks())
+                BitmapSegmentReader::open(vfs, seg, &expect, uncached)
+                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)
             }
@@ -565,8 +576,8 @@ pub(super) fn verify_index_segment_on_vfs(
                     column,
                     is_base: seg.is_base,
                 };
-                JsonBitmapSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
-                    .and_then(|r| r.verify_all_blocks())
+                JsonBitmapSegmentReader::open(vfs, seg, &expect, uncached)
+                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)
             }
@@ -579,8 +590,8 @@ pub(super) fn verify_index_segment_on_vfs(
                     columns: columns.clone(),
                     is_base: seg.is_base,
                 };
-                FtsSegmentReader::open_uncached(vfs, seg, &expect, Arc::clone(memory))
-                    .and_then(|r| r.verify_all_blocks())
+                FtsSegmentReader::open(vfs, seg, &expect, uncached)
+                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             } else {
                 verify_seg_envelope_only_on_vfs(vfs, seg)
             }
@@ -592,6 +603,7 @@ pub(super) fn verify_index_segment_on_vfs(
         Ok(bytes) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
         }
+        Err(e @ Error::QueryCancelled { .. }) => return Err(e),
         Err(e) => {
             let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
                 VerifyFindingKind::FileMissing
@@ -605,6 +617,7 @@ pub(super) fn verify_index_segment_on_vfs(
             });
         }
     }
+    Ok(())
 }
 
 pub(super) fn verify_seg_envelope_only_on_vfs(
