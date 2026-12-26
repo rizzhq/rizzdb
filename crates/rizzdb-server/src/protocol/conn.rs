@@ -290,7 +290,6 @@ fn handle_post_startup(
         && !authenticate(
             stream,
             auth,
-            runtime.scram_verifier.as_deref(),
             runtime.tls_cert_hash.as_ref().map(|h| h.as_slice()),
             &startup_params,
             &runtime.shutdown,
@@ -366,7 +365,10 @@ fn handle_post_startup(
         pid,
     };
 
-    let gucs = match SessionGucs::try_from_startup(&startup_params) {
+    let gucs = match SessionGucs::try_from_startup_with_timeout(
+        &startup_params,
+        runtime.statement_timeout,
+    ) {
         Ok(g) => g,
         Err(err) => {
             let code = sqlstate(&err);
@@ -402,7 +404,7 @@ fn handle_post_startup(
         skip_until_sync: false,
         cancel_flag,
         shutdown: Arc::clone(&runtime.shutdown),
-        statement_timeout: runtime.statement_timeout,
+        max_statement_timeout: runtime.statement_timeout,
         frame_timeout,
         allow_maintenance: runtime.allow_maintenance,
         disconnect_tcp,

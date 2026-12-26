@@ -738,3 +738,144 @@ fn copy_stdin_and_pgwire_portal_n_vs_4n_drift_oracle() {
         "pgwire portal drift blind spot: ratio={p_ratio:.3}x < {MIN_RATIO:.2}x (delta_tracked={p_dt}, delta_actual={p_da})"
     );
 }
+
+#[test]
+fn copy_to_stdout_n_vs_4n_stays_bounded_and_metered() {
+    let measure_copy_out = |row_count: usize| -> (u64, u64, usize) {
+        let db = Database::in_memory_with(DatabaseConfig {
+            workers: 0,
+            query_memory_limit: Some(8 * 1024 * 1024),
+            ..Default::default()
+        })
+        .unwrap();
+        let mgr = db.engine_arc().memory_manager();
+        db.execute("CREATE TABLE export_t (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+            .unwrap();
+        let payload = "x".repeat(2_048);
+        let mut conn_load = db.connect();
+        conn_load.begin().unwrap();
+        for i in 0..row_count as i64 {
+            conn_load
+                .execute(&format!(
+                    "INSERT INTO export_t VALUES ({i}, '{payload}-{i}')"
+                ))
+                .unwrap();
+        }
+        conn_load.commit().unwrap();
+        drop(conn_load);
+
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                query_memory_limit: Some(8 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut conn = connect_pg(handle.local_addr());
+
+        ALLOC.reset_peak();
+        let base_live = ALLOC.live();
+        send_simple_query(
+            &mut conn,
+            "COPY export_t TO STDOUT (FORMAT csv, HEADER true)",
+        );
+        let mut total_bytes = 0usize;
+        let mut saw_copy_out = false;
+        let mut saw_copy_done = false;
+        while let Some((tag, body)) = read_frame(&mut conn) {
+            match tag {
+                b'H' => saw_copy_out = true,
+                b'd' => total_bytes += body.len(),
+                b'c' => saw_copy_done = true,
+                b'E' => panic!(
+                    "unexpected COPY TO STDOUT error: {:?}",
+                    extract_sqlstate(&body)
+                ),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(saw_copy_out && saw_copy_done);
+        let peak_actual = ALLOC.peak().saturating_sub(base_live) as u64;
+        let peak_tracked = mgr.snapshot().peak(MemoryClass::Query);
+
+        drop(conn);
+        handle.shutdown().unwrap();
+        assert_eq!(
+            mgr.used(MemoryClass::Query),
+            0,
+            "COPY TO STDOUT leaked Query bytes after disconnect"
+        );
+        (peak_actual, peak_tracked, total_bytes)
+    };
+
+    let _ = measure_copy_out(250);
+    let (a_n, t_n, bytes_n) = measure_copy_out(250);
+    let (a_4n, t_4n, bytes_4n) = measure_copy_out(1_000);
+    assert!(bytes_4n >= bytes_n * 3, "expected 4x streamed bytes");
+    eprintln!(
+        "[drift-oracle] copy_to_stdout: N=250 ({bytes_n} B) actual={a_n} tracked={t_n}, 4N=1000 ({bytes_4n} B) actual={a_4n} tracked={t_4n}"
+    );
+    // Streaming COPY TO STDOUT must stay O(1) bounded in memory across N -> 4N (well below total
+    // streamed payload size `bytes_4n` ~2 MiB and bounded growth from N to 4N).
+    assert!(
+        a_4n < bytes_4n as u64,
+        "COPY TO STDOUT peak live heap ({a_4n} B) grew to full output size ({bytes_4n} B)"
+    );
+    assert!(
+        a_4n <= a_n.saturating_mul(2).saturating_add(512 * 1024),
+        "COPY TO STDOUT peak heap drifted linearly across N->4N: N={a_n} B, 4N={a_4n} B"
+    );
+
+    // Tight query_memory_limit rejects an oversized COPY TO STDOUT row cleanly with 53200 and 0 leak.
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        query_memory_limit: Some(128 * 1024),
+        ..Default::default()
+    })
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+    db.execute("CREATE TABLE wide_out (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    let big = "z".repeat(200 * 1024);
+    db.insert_rows(
+        "wide_out",
+        vec![vec![rizzdb::Value::Int64(1), rizzdb::Value::text(&big)]],
+    )
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(128 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut conn = connect_pg(handle.local_addr());
+    send_simple_query(&mut conn, "COPY wide_out TO STDOUT");
+    let mut errs = Vec::new();
+    while let Some((tag, body)) = read_frame(&mut conn) {
+        if tag == b'E'
+            && let Some(code) = extract_sqlstate(&body)
+        {
+            errs.push(code);
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    assert!(
+        errs.iter().any(|c| c == "53200"),
+        "expected 53200 out_of_memory for oversized COPY TO STDOUT under tight pool, got {errs:?}"
+    );
+    drop(conn);
+    handle.shutdown().unwrap();
+    assert_eq!(
+        mgr.used(MemoryClass::Query),
+        0,
+        "rejected COPY TO STDOUT leaked Query bytes"
+    );
+}

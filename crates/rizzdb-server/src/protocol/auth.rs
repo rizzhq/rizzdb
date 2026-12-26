@@ -4,12 +4,12 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::scram::{ScramChallenge, ScramVerifier, constant_time_eq};
+use crate::RuntimeAuth;
+use crate::scram::{ScramChallenge, constant_time_eq};
 use crate::wire::{
     ClientStream, MAX_STARTUP_MESSAGE_LEN, try_read_message_poll, write_auth_cleartext,
     write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final, write_fatal,
 };
-use crate::{AuthConfig, AuthMethod};
 
 use super::session::DEFAULT_FRAME_AND_WRITE_TIMEOUT;
 
@@ -61,8 +61,7 @@ fn fail_auth(stream: &mut ClientStream, client_user: &str) -> io::Result<bool> {
 
 pub(super) fn authenticate(
     stream: &mut ClientStream,
-    auth: &AuthConfig,
-    scram_verifier: Option<&ScramVerifier>,
+    auth: &RuntimeAuth,
     tls_cert_hash: Option<&[u8]>,
     startup_params: &[(String, String)],
     shutdown: &AtomicBool,
@@ -73,16 +72,16 @@ pub(super) fn authenticate(
         .find(|(k, _)| k == "user")
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    let user_ok = auth
-        .user
-        .as_deref()
+    let expected_user = match auth {
+        RuntimeAuth::ScramSha256 { user, .. } | RuntimeAuth::Cleartext { user, .. } => {
+            user.as_deref()
+        }
+    };
+    let user_ok = expected_user
         .is_none_or(|expected| constant_time_eq(client_user.as_bytes(), expected.as_bytes()));
 
-    match auth.method {
-        AuthMethod::ScramSha256 => {
-            let Some(verifier) = scram_verifier else {
-                return fail_auth(stream, client_user);
-            };
+    match auth {
+        RuntimeAuth::ScramSha256 { verifier, .. } => {
             let active_cert_hash = if stream.is_tls() { tls_cert_hash } else { None };
             if active_cert_hash.is_some() {
                 write_auth_sasl(stream, &["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"])?;
@@ -125,7 +124,7 @@ pub(super) fn authenticate(
             write_auth_sasl_final(stream, server_final.as_bytes())?;
             Ok(true)
         }
-        AuthMethod::Cleartext => {
+        RuntimeAuth::Cleartext { password, .. } => {
             write_auth_cleartext(stream)?;
             stream.flush()?;
 
@@ -139,7 +138,7 @@ pub(super) fn authenticate(
             }
             let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
             let pw = &body[..end];
-            let pw_ok = constant_time_eq(pw, auth.password.as_bytes());
+            let pw_ok = constant_time_eq(pw, password.as_bytes());
             if user_ok & pw_ok {
                 return Ok(true);
             }

@@ -53,6 +53,7 @@ use rizzdb_core::ast;
 mod budget;
 pub use rizzdb_exec::cost;
 mod facets;
+mod guc_sql;
 mod kernels;
 mod reader;
 mod session;
@@ -66,6 +67,10 @@ pub use facets::{
     BitmapCond, FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets,
     facet_rows, facet_rows_after, facets,
 };
+pub use guc_sql::{
+    DiscardKind, GucSqlCommand, check_maintenance_allowed, parse_guc_sql_command,
+    validate_transaction_modes,
+};
 pub use reader::{Batches, Reader};
 pub use rizzdb_core::ast::{
     AccessPath, Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, InList, Order, Query,
@@ -78,10 +83,13 @@ pub use rizzdb_sql::scanner::{
     peek_leading_sql_keyword, scan_parenthesized_sql, split_sql_statements,
     strip_leading_sql_comments, strip_sql_comments,
 };
+pub use rizzdb_sql::{
+    quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
+    quote_sql_ident_if_needed, quote_sql_table_ref,
+};
 pub use session::{
     BeginOutcome, CommitOutcome, GucAction, GucValues, MAX_GUC_VALUE_BYTES, MAX_LOCK_WAIT_RETRIES,
     MAX_SAVEPOINT_NAME_BYTES, MAX_SAVEPOINTS_PER_TXN, SessionGucs, SqlSession, TxnBlockState,
-    validate_transaction_modes,
 };
 pub use sql::{
     CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator, Parsed,

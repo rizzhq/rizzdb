@@ -421,7 +421,6 @@ impl ScramVerifier {
 }
 
 /// Reads one DER TLV `(tag, value_slice, rest_slice)` from `input`.
-#[cfg(any(feature = "tls", test))]
 fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&first_len, rest) = rest.split_first()?;
@@ -445,7 +444,6 @@ fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Extracts the `signatureAlgorithm` OID bytes from an X.509 DER `Certificate`.
-#[cfg(any(feature = "tls", test))]
 fn x509_signature_algorithm_oid(cert_der: &[u8]) -> Option<&[u8]> {
     let (cert_tag, cert_body, _) = der_read_tlv(cert_der)?;
     if cert_tag != 0x30 {
@@ -468,7 +466,6 @@ fn x509_signature_algorithm_oid(cert_der: &[u8]) -> Option<&[u8]> {
 ///
 /// Returns `None` for certificates signed with SHA-384, SHA-512, Ed25519, or unknown algorithms
 /// so the server omits `SCRAM-SHA-256-PLUS` rather than advertising a mismatched binding hash.
-#[cfg(any(feature = "tls", test))]
 pub(crate) fn tls_server_end_point_hash(leaf_cert_der: &[u8]) -> Option<[u8; 32]> {
     // RFC 5929 §4.1: MD5 and SHA-1 signatures map to SHA-256; SHA-256 maps to SHA-256.
     const SHA256_COMPATIBLE_OIDS: &[&[u8]] = &[

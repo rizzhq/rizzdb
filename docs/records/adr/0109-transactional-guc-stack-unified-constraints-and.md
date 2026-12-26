@@ -3,7 +3,7 @@ id: ADR-0109
 title: "Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification"
 status: accepted
 created: 2026-12-23
-issues: [IS-ha3f]
+issues: [IS-ha3f, IS-2y3b]
 ---
 
 # ADR-0109 — Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification
@@ -52,3 +52,27 @@ RAII unwind guard.
   PostgreSQL 19 semantics over `pgwire`.
 - Explicit `public.<table>` references in SQL and `COPY` are immune to `search_path` shadowing.
 - Duplicate FK/DML code is eliminated (`-450+` lines of duplicate logic).
+
+## Amendments
+
+### 2026-12-26, IS-2y3b
+
+- Added `statement_timeout` (`GucKey::StatementTimeout`) to the 4-state transactional `GucStack`
+  in `SessionGucs` so `SET [LOCAL] statement_timeout`, `RESET`, savepoints, `COMMIT`, and
+  `ROLLBACK` follow PostgreSQL semantics identically across embedded `rizzdb::Connection` and
+  `rizzdb-server` (while `rizzdb-server`'s `SessionState::effective_statement_timeout()` caps the
+  effective deadline at `ServerConfig::statement_timeout`).
+- Consolidated `SET`/`RESET`/`SHOW`/`DISCARD` SQL parsing (`parse_guc_sql_command`) and uniform
+  `allow_maintenance` gating (`check_maintenance_allowed`, returning `Error::PermissionDenied` /
+  SQLSTATE `42501` for `CHECKPOINT`, `COMPACT`, and `VERIFY`) into `crates/rizzdb-query/src/guc_sql.rs`,
+  deleting the duplicated parser loops from `crates/rizzdb/src/lib.rs` and
+  `crates/rizzdb-server/src/protocol/control.rs`.
+- Exported canonical SQL identifier/qualified-name quoters from `rizzdb-sql` (`quote_sql_ident`,
+  `quote_sql_ident_if_needed`, `quote_qualified_ident`, `quote_qualified_ident_if_needed`,
+  `quote_sql_table_ref`, re-exported via `rizzdb-query`) and routed view deparsing (`ir.rs`),
+  `pg_catalog.rs` (`pg_get_indexdef`/`pg_get_constraintdef`, fixing hardcoded `public.`), and
+  `COPY` (`copy.rs`) through them (`ADR-0105`).
+- Replaced the `* 1000` synthetic OID stride ranges in `pg_catalog.rs` with disjoint 64-bit
+  tagged OIDs and wired `check_cancel()` into catalog view materialization and `SqlBinder`
+  (alongside `MAX_VIEW_EXPANSIONS = 64` and `MAX_BOUND_NODES = 32_768` caps against exponential
+  view-DAG expansion).

@@ -465,12 +465,11 @@ impl Database {
         Connection {
             sql: rizzdb_query::SqlSession::new(
                 Weak::clone(&engine),
-                rizzdb_query::SessionGucs::default(),
+                rizzdb_query::SessionGucs::default()
+                    .with_default_statement_timeout(self.statement_timeout),
             ),
             engine,
             query_pool: self.query_pool.clone(),
-            statement_timeout: self.statement_timeout,
-            default_statement_timeout: self.statement_timeout,
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -764,34 +763,28 @@ impl Database {
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
         let count = if !has_checks && !has_fks {
-            if all_live && !has_bounds {
-                let mut total = 0usize;
-                let mut iter = rows.into_iter();
-                let mut chunk = Vec::with_capacity(256);
-                loop {
-                    statement.check_now()?;
-                    chunk.clear();
-                    for vals in iter.by_ref().take(256) {
-                        chunk.push(rizzdb_core::Row::new(vals));
-                    }
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    total += tx.insert_batch(table_id, chunk.drain(..))?;
+            let mut total = 0usize;
+            let mut iter = rows.into_iter();
+            let mut chunk = Vec::with_capacity(256);
+            loop {
+                statement.check_now()?;
+                chunk.clear();
+                for vals in iter.by_ref().take(256) {
+                    let row = if all_live && !has_bounds {
+                        rizzdb_core::Row::new(vals)
+                    } else {
+                        let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
+                        def.apply_type_bounds(&mut full)?;
+                        rizzdb_core::Row::new(full)
+                    };
+                    chunk.push(row);
                 }
-                total
-            } else {
-                let mut mapped = Vec::new();
-                for (i, vals) in rows.into_iter().enumerate() {
-                    if i.is_multiple_of(256) {
-                        statement.check_now()?;
-                    }
-                    let mut full = expand_live_row(vals, all_live, &live_slots, total_slots)?;
-                    def.apply_type_bounds(&mut full)?;
-                    mapped.push(rizzdb_core::Row::new(full));
+                if chunk.is_empty() {
+                    break;
                 }
-                tx.insert_batch(table_id, mapped)?
+                total += tx.insert_batch(table_id, chunk.drain(..))?;
             }
+            total
         } else {
             self.insert_constrained_rows(&mut tx, table_id, &def, rows, statement.as_ref())?
         };
@@ -1085,8 +1078,6 @@ fn estimate_row_bytes(row: &rizzdb_core::Row) -> usize {
 pub struct Connection {
     engine: Weak<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
-    statement_timeout: Option<Duration>,
-    default_statement_timeout: Option<Duration>,
     sql: rizzdb_query::SqlSession,
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1115,33 +1106,6 @@ impl Connection {
         } else {
             rizzdb_query::GucAction::Set
         };
-        if param.eq_ignore_ascii_case("statement_timeout") {
-            let parsed = match value {
-                None => self.default_statement_timeout,
-                Some(v) => {
-                    let s = v.trim();
-                    let ms: u64 = if let Some(n) = s.strip_suffix("ms") {
-                        n.trim().parse().map_err(|_| Error::InvalidValue {
-                            message: format!("invalid statement_timeout {v:?}"),
-                        })?
-                    } else if let Some(n) = s.strip_suffix('s') {
-                        let secs: u64 = n.trim().parse().map_err(|_| Error::InvalidValue {
-                            message: format!("invalid statement_timeout {v:?}"),
-                        })?;
-                        secs.saturating_mul(1_000)
-                    } else {
-                        s.parse().map_err(|_| Error::InvalidValue {
-                            message: format!("invalid statement_timeout {v:?}"),
-                        })?
-                    };
-                    (ms > 0).then(|| Duration::from_millis(ms))
-                }
-            };
-            if !local || self.sql.is_explicit_block() {
-                self.statement_timeout = parsed;
-            }
-            return Ok(());
-        }
         if local && !self.sql.is_explicit_block() {
             // PostgreSQL treats SET LOCAL outside a transaction block as a validated no-op.
             let mut scratch = self.sql.gucs().clone();
@@ -1160,7 +1124,6 @@ impl Connection {
         match param {
             None => {
                 let _ = self.sql.gucs_mut().reset_all();
-                self.statement_timeout = self.default_statement_timeout;
                 Ok(())
             }
             Some(p) => self.set_guc(p, None, false),
@@ -1169,7 +1132,7 @@ impl Connection {
 
     /// Returns the current formatted value of GUC `param`.
     pub fn show_guc(&self, param: &str) -> Result<String> {
-        self.sql.gucs().show_param(param, self.statement_timeout)
+        self.sql.gucs().show_param(param)
     }
 
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
@@ -1181,7 +1144,7 @@ impl Connection {
             ))
             .with_seq_state(Arc::clone(self.sql.seq_state()));
         #[allow(clippy::disallowed_methods)]
-        if let Some(d) = self.statement_timeout {
+        if let Some(d) = self.sql.gucs().statement_timeout() {
             stmt = stmt.with_deadline(Some(std::time::Instant::now() + d));
         }
         Arc::new(stmt)
@@ -1277,7 +1240,7 @@ impl Connection {
         Ok(PreparedStatement {
             engine: Weak::clone(&self.engine),
             query_pool: self.query_pool.clone(),
-            statement_timeout: self.statement_timeout,
+            statement_timeout: self.sql.gucs().statement_timeout(),
             seq_state: Arc::clone(self.sql.seq_state()),
             inner: rizzdb_query::prepare_sql_with(sql, &self.statement())?,
         })
@@ -1292,7 +1255,9 @@ impl Connection {
         let pool = self.query_pool.clone();
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let deadline = self
-            .statement_timeout
+            .sql
+            .gucs()
+            .statement_timeout()
             .map(|d| std::time::Instant::now() + d);
         let (res, _stmt) =
             self.sql
@@ -1370,19 +1335,17 @@ impl Connection {
     }
 
     fn execute_guc_sql(&mut self, sql: &str) -> Result<SqlResult> {
-        let trimmed = rizzdb_query::strip_leading_sql_comments(sql)
-            .trim()
-            .trim_end_matches(';')
-            .trim();
-        let mut parts = trimmed.split_whitespace();
-        let kw = parts.next().unwrap_or("");
-        if kw.eq_ignore_ascii_case("SHOW") {
-            let what = trimmed[kw.len()..].trim();
-            if what.eq_ignore_ascii_case("ALL") {
+        let Some(cmd) = rizzdb_query::parse_guc_sql_command(sql)? else {
+            return Err(Error::InvalidQuery {
+                message: format!("invalid GUC command: {sql:?}"),
+            });
+        };
+        match cmd {
+            rizzdb_query::GucSqlCommand::ShowAll => {
                 let rows = self
                     .sql
                     .gucs()
-                    .show_all(self.statement_timeout)
+                    .show_all()
                     .into_iter()
                     .map(|(n, v, d)| vec![Value::text(n), Value::text(&v), Value::text(d)])
                     .collect();
@@ -1394,159 +1357,48 @@ impl Connection {
                     ],
                     rows,
                 );
-                return Ok(SqlResult::Query(rs));
+                Ok(SqlResult::Query(rs))
             }
-            let what_words: Vec<String> = what
-                .split_whitespace()
-                .map(str::to_ascii_uppercase)
-                .collect();
-            let canonical = if what_words == ["TIME", "ZONE"] {
-                "TimeZone"
-            } else if what_words == ["TRANSACTION", "ISOLATION", "LEVEL"] {
-                "transaction_isolation"
-            } else {
-                what
-            };
-            let val = self.show_guc(canonical)?;
-            let rs = ResultSet::from_rows(
-                vec![(canonical.to_ascii_lowercase(), DataType::Text)],
-                vec![vec![Value::text(&val)]],
-            );
-            return Ok(SqlResult::Query(rs));
-        }
-        if kw.eq_ignore_ascii_case("RESET") {
-            let what = trimmed[kw.len()..].trim();
-            let what_words: Vec<String> = what
-                .split_whitespace()
-                .map(str::to_ascii_uppercase)
-                .collect();
-            if what.eq_ignore_ascii_case("ALL") {
-                self.reset_guc(None)?;
-            } else if what_words == ["TIME", "ZONE"] {
-                self.reset_guc(Some("TimeZone"))?;
-            } else {
-                self.reset_guc(Some(what))?;
+            rizzdb_query::GucSqlCommand::Show(what) => {
+                let val = self.show_guc(&what)?;
+                let rs = ResultSet::from_rows(
+                    vec![(what.to_ascii_lowercase(), DataType::Text)],
+                    vec![vec![Value::text(&val)]],
+                );
+                Ok(SqlResult::Query(rs))
             }
-            return Ok(SqlResult::Ddl);
-        }
-        if kw.eq_ignore_ascii_case("DISCARD") {
-            let what = trimmed[kw.len()..].trim();
-            if what.eq_ignore_ascii_case("ALL") {
-                if self.in_transaction() {
-                    return Err(Error::InvalidQuery {
-                        message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
-                    });
+            rizzdb_query::GucSqlCommand::Reset(param) => {
+                self.reset_guc(param.as_deref())?;
+                Ok(SqlResult::Ddl)
+            }
+            rizzdb_query::GucSqlCommand::Set {
+                param,
+                value,
+                local,
+            } => {
+                self.set_guc(&param, value.as_deref(), local)?;
+                Ok(SqlResult::Ddl)
+            }
+            rizzdb_query::GucSqlCommand::Discard(kind) => match kind {
+                rizzdb_query::DiscardKind::All => {
+                    if self.in_transaction() {
+                        return Err(Error::InvalidQuery {
+                            message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
+                        });
+                    }
+                    let _ = self.sql.gucs_mut().reset_all();
+                    self.sql.reset_seq_state();
+                    Ok(SqlResult::Ddl)
                 }
-                let _ = self.sql.gucs_mut().reset_all();
-                self.statement_timeout = self.default_statement_timeout;
-                self.sql.reset_seq_state();
-            } else if what.eq_ignore_ascii_case("SEQUENCES") {
-                self.sql.reset_seq_state();
-            } else if !what.eq_ignore_ascii_case("PLANS") && !what.eq_ignore_ascii_case("TEMP") {
-                return Err(Error::InvalidQuery {
-                    message: format!("unsupported DISCARD target {what:?}"),
-                });
-            }
-            return Ok(SqlResult::Ddl);
+                rizzdb_query::DiscardKind::Sequences => {
+                    self.sql.reset_seq_state();
+                    Ok(SqlResult::Ddl)
+                }
+                rizzdb_query::DiscardKind::Plans | rizzdb_query::DiscardKind::Temp => {
+                    Ok(SqlResult::Ddl)
+                }
+            },
         }
-        // SET [SESSION | LOCAL] <param> (= | TO) <value | DEFAULT>
-        // Also accept SET TRANSACTION <modes>, SET SESSION CHARACTERISTICS AS TRANSACTION <modes>,
-        // SET [SESSION | LOCAL] TIME ZONE <value>, and SET [SESSION | LOCAL] NAMES <value>.
-        let mut rest = trimmed[kw.len()..].trim();
-        let words_upper: Vec<String> = rest
-            .split_whitespace()
-            .take(5)
-            .map(str::to_ascii_uppercase)
-            .collect();
-        if words_upper.first().map(String::as_str) == Some("TRANSACTION") {
-            let modes = rest["TRANSACTION".len()..].trim();
-            rizzdb_query::validate_transaction_modes(modes)?;
-            return Ok(SqlResult::Ddl);
-        }
-        if words_upper.get(0..4)
-            == Some(
-                &[
-                    "SESSION".to_owned(),
-                    "CHARACTERISTICS".to_owned(),
-                    "AS".to_owned(),
-                    "TRANSACTION".to_owned(),
-                ][..],
-            )
-        {
-            let mut rem = rest;
-            for tok in ["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"] {
-                rem = rem[tok.len()..].trim();
-            }
-            rizzdb_query::validate_transaction_modes(rem)?;
-            return Ok(SqlResult::Ddl);
-        }
-        let mut local = false;
-        if let Some(after) = rest.get(..5).filter(|s| s.eq_ignore_ascii_case("LOCAL"))
-            && rest
-                .as_bytes()
-                .get(after.len())
-                .is_some_and(u8::is_ascii_whitespace)
-        {
-            local = true;
-            rest = rest[5..].trim();
-        } else if let Some(after) = rest.get(..7).filter(|s| s.eq_ignore_ascii_case("SESSION"))
-            && rest
-                .as_bytes()
-                .get(after.len())
-                .is_some_and(u8::is_ascii_whitespace)
-        {
-            rest = rest[7..].trim();
-        }
-        let sub_words: Vec<String> = rest
-            .split_whitespace()
-            .take(3)
-            .map(str::to_ascii_uppercase)
-            .collect();
-        if sub_words.get(0..2) == Some(&["TIME".to_owned(), "ZONE".to_owned()][..]) {
-            let rem = rest["TIME".len()..].trim();
-            let raw_val = rem["ZONE".len()..].trim();
-            let val = if raw_val.eq_ignore_ascii_case("DEFAULT")
-                || raw_val.eq_ignore_ascii_case("LOCAL")
-            {
-                None
-            } else {
-                Some(raw_val.trim_matches('\''))
-            };
-            self.set_guc("TimeZone", val, local)?;
-            return Ok(SqlResult::Ddl);
-        }
-        if sub_words.first().map(String::as_str) == Some("NAMES") {
-            let raw_val = rest["NAMES".len()..].trim();
-            let val = if raw_val.eq_ignore_ascii_case("DEFAULT") {
-                None
-            } else {
-                Some(raw_val.trim_matches('\''))
-            };
-            self.set_guc("client_encoding", val, local)?;
-            return Ok(SqlResult::Ddl);
-        }
-        let (param, raw_val) = if let Some(eq) = rest.find('=') {
-            (rest[..eq].trim(), rest[eq + 1..].trim())
-        } else {
-            let mut split = rest.splitn(3, char::is_whitespace);
-            let p = split.next().unwrap_or("").trim();
-            let mid = split.next().unwrap_or("").trim();
-            let val = split.next().unwrap_or("").trim();
-            if mid.eq_ignore_ascii_case("TO") {
-                (p, val)
-            } else {
-                return Err(Error::InvalidQuery {
-                    message: format!("syntax error in SET command: {sql:?}"),
-                });
-            }
-        };
-        let val = if raw_val.eq_ignore_ascii_case("DEFAULT") {
-            None
-        } else {
-            Some(raw_val.trim_matches('\''))
-        };
-        self.set_guc(param, val, local)?;
-        Ok(SqlResult::Ddl)
     }
 
     /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
@@ -1913,6 +1765,28 @@ mod facade_guc_parity_tests {
             "expected InvalidParameterValue (22023), got {err:?}"
         );
 
+        // SET LOCAL statement_timeout must revert across COMMIT, ROLLBACK, and ROLLBACK TO SAVEPOINT.
+        conn.begin().unwrap();
+        conn.execute("SET statement_timeout = '900ms'").unwrap();
+        conn.execute("SET LOCAL statement_timeout = '150ms'")
+            .unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "150ms");
+        conn.commit().unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "900ms");
+
+        conn.begin().unwrap();
+        conn.execute("SAVEPOINT sp1").unwrap();
+        conn.execute("SET statement_timeout = '300ms'").unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "300ms");
+        conn.execute("ROLLBACK TO SAVEPOINT sp1").unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "900ms");
+        conn.execute("SET LOCAL statement_timeout = '120ms'")
+            .unwrap();
+        conn.execute("RELEASE SAVEPOINT sp1").unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "120ms");
+        conn.rollback().unwrap();
+        assert_eq!(conn.show_guc("statement_timeout").unwrap(), "900ms");
+
         // GUC statements inside an aborted transaction must fail with 25P02.
         conn.begin().unwrap();
         conn.sql.mark_error();
@@ -1922,5 +1796,61 @@ mod facade_guc_parity_tests {
             "expected aborted-transaction error (25P02), got {aborted_err:?}"
         );
         conn.rollback().unwrap();
+    }
+
+    #[test]
+    fn insert_rows_chunks_dropped_columns_and_type_bounds() {
+        let db = Database::in_memory_with(DatabaseConfig {
+            workers: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute(
+            "CREATE TABLE bounded (id BIGINT PRIMARY KEY, legacy TEXT, label VARCHAR(32) NOT NULL)",
+        )
+        .unwrap();
+        db.execute("ALTER TABLE bounded DROP COLUMN legacy")
+            .unwrap();
+
+        // Stream 1,500 rows (> 5 chunks of 256) via a lazy iterator so the non-all_live +
+        // has_bounds branch must process in bounded chunks rather than collecting all rows.
+        let yielded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let y_ref = std::sync::Arc::clone(&yielded);
+        let rows = (0..1_500i64).map(move |i| {
+            y_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vec![Value::Int64(i), Value::text(&format!("row-{i:04}"))]
+        });
+        let inserted = db.insert_rows("bounded", rows).unwrap();
+        assert_eq!(inserted, 1_500);
+        assert_eq!(yielded.load(std::sync::atomic::Ordering::Relaxed), 1_500);
+        let cnt = db.query("SELECT count(*) FROM bounded").unwrap();
+        assert_eq!(cnt.rows, vec![vec![Value::Int64(1_500)]]);
+
+        // Type bound failure at row 600 must stop chunked streaming early (well before row 10,000).
+        let seen_before_fail = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s_ref = std::sync::Arc::clone(&seen_before_fail);
+        let bad_rows = (2_000..12_000i64).map(move |i| {
+            s_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let label = if i == 2_600 {
+                "x".repeat(40)
+            } else {
+                format!("ok-{i}")
+            };
+            vec![Value::Int64(i), Value::text(&label)]
+        });
+        let err = db.insert_rows("bounded", bad_rows).unwrap_err();
+        assert!(
+            matches!(err, Error::StringDataRightTruncation { .. }),
+            "expected VARCHAR(32) bound violation, got {err:?}"
+        );
+        let pulled = seen_before_fail.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            pulled <= 768,
+            "expected chunked streaming to stop near failing row 600 (<= 768 pulled), got {pulled}"
+        );
+        // Atomic rollback leaves the previous 1,500 rows untouched.
+        let cnt2 = db.query("SELECT count(*) FROM bounded").unwrap();
+        assert_eq!(cnt2.rows, vec![vec![Value::Int64(1_500)]]);
+        db.close().unwrap();
     }
 }

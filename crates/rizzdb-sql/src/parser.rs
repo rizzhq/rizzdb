@@ -5322,7 +5322,7 @@ fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
 /// `ADR-0099`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
 /// (`JOIN (...) USING (id)`), `FETCH`, `INTO`, `LATERAL`, `TABLESAMPLE`, `ISNULL`/`NOTNULL`, and
 /// core reserved keywords from being swallowed as table aliases.
-fn is_reserved_table_alias(s: &str) -> bool {
+pub(crate) fn is_reserved_table_alias(s: &str) -> bool {
     const RESERVED_FOR_TABLE_ALIAS: &[&str] = &[
         "ALL",
         "ANALYSE",

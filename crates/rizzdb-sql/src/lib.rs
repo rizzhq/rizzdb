@@ -74,6 +74,11 @@ pub trait CatalogLookup {
     fn view_def(&self, _name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
         None
     }
+    /// Cooperative cancellation hook polled by [`SqlBinder`] during view expansion and binding.
+    fn check_cancel(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Resolves `name` schema-by-schema across both base tables and user views in `search_path`
     /// order so a view in an earlier schema shadows a table in a later schema.
     fn resolve_relation(&self, name: &str) -> Result<ResolvedRelation> {
@@ -102,6 +107,69 @@ pub trait CatalogLookup {
     /// `(schema, bare_name)` pair if it names a live sequence.
     fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
         None
+    }
+}
+
+/// Unconditionally double-quotes a SQL identifier, escaping embedded `"` as `""` (`ADR-0105`).
+#[must_use]
+pub fn quote_sql_ident(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 2);
+    out.push('"');
+    for ch in ident.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a SQL identifier using PostgreSQL `quote_identifier` rules: unquoted when non-empty,
+/// matching `[a-z_][a-z0-9_]*`, and not a reserved SQL keyword; otherwise double-quoted via
+/// [`quote_sql_ident`] (`ADR-0105`).
+#[must_use]
+pub fn quote_sql_ident_if_needed(ident: &str) -> String {
+    let bytes = ident.as_bytes();
+    let simple = bytes
+        .first()
+        .is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !parser::is_reserved_table_alias(ident);
+    if simple {
+        ident.to_owned()
+    } else {
+        quote_sql_ident(ident)
+    }
+}
+
+/// Formats an unconditionally double-quoted `schema.name` reference (`ADR-0105`).
+#[must_use]
+pub fn quote_qualified_ident(schema: &str, name: &str) -> String {
+    format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(name))
+}
+
+/// Formats a `schema.name` reference quoting each component only when needed per PostgreSQL
+/// `quote_identifier` rules (`ADR-0105`).
+#[must_use]
+pub fn quote_qualified_ident_if_needed(schema: &str, name: &str) -> String {
+    format!(
+        "{}.{}",
+        quote_sql_ident_if_needed(schema),
+        quote_sql_ident_if_needed(name)
+    )
+}
+
+/// Formats a canonical table name (`"tbl"` or `"schema.tbl"`) as unconditionally double-quoted SQL
+/// (`ADR-0105`).
+#[must_use]
+pub fn quote_sql_table_ref(raw: &str) -> String {
+    if let Some((schema, table)) = raw.split_once('.') {
+        quote_qualified_ident(schema, table)
+    } else {
+        quote_sql_ident(raw)
     }
 }
 
@@ -214,6 +282,7 @@ pub fn seed_corpus_sql() -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("checkpoint_stmt", "CHECKPOINT"),
         ("compact_table_stmt", "COMPACT TABLE items"),
+        ("view_dag_bomb", "SELECT * FROM v0"),
     ];
     queries
         .iter()
@@ -245,6 +314,7 @@ fn fuzz_sql_str(sql: &str) {
     struct FuzzCatalog {
         items: TableDef,
         orders: TableDef,
+        views: std::collections::HashMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
     }
 
     impl CatalogLookup for FuzzCatalog {
@@ -268,6 +338,10 @@ fn fuzz_sql_str(sql: &str) {
             } else {
                 Err(Error::UnknownTable { table })
             }
+        }
+
+        fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+            self.views.get(&name.to_ascii_lowercase()).cloned()
         }
     }
 
@@ -397,12 +471,166 @@ fn fuzz_sql_str(sql: &str) {
             evolution: Evolution::default(),
             constraints: Default::default(),
         };
-        FuzzCatalog { items, orders }
+        let mut views = std::collections::HashMap::new();
+        for level in 0..15u32 {
+            let name = format!("v{level}");
+            let next = format!("v{}", level + 1);
+            let sql = format!("SELECT a.id FROM {next} a JOIN {next} b ON a.id = b.id");
+            views.insert(
+                name.clone(),
+                std::sync::Arc::new(rizzdb_core::ViewDef {
+                    name,
+                    sql,
+                    columns: vec![("id".to_owned(), DataType::Int64)],
+                    deps: Vec::new(),
+                }),
+            );
+        }
+        views.insert(
+            "v15".to_owned(),
+            std::sync::Arc::new(rizzdb_core::ViewDef {
+                name: "v15".to_owned(),
+                sql: "SELECT id FROM items".to_owned(),
+                columns: vec![("id".to_owned(), DataType::Int64)],
+                deps: Vec::new(),
+            }),
+        );
+        FuzzCatalog {
+            items,
+            orders,
+            views,
+        }
     });
 
     if let Ok(parsed) = parse(sql) {
         let _ = describe::describe(cat, &parsed, &[]);
         let _ = describe::describe(cat, &parsed.with_param_count(8), &[]);
         let _ = bind(&parsed, cat, &[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::schema::{ColumnDef, Evolution, TableStorage};
+    use rizzdb_core::{ColumnId, DataType, Error};
+
+    #[test]
+    fn quote_helpers_handle_simple_reserved_mixed_and_embedded_quotes() {
+        assert_eq!(quote_sql_ident("users"), "\"users\"");
+        assert_eq!(quote_sql_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(quote_sql_ident_if_needed("users"), "users");
+        assert_eq!(quote_sql_ident_if_needed("user_id_1"), "user_id_1");
+        assert_eq!(quote_sql_ident_if_needed("MixedCase"), "\"MixedCase\"");
+        assert_eq!(quote_sql_ident_if_needed("select"), "\"select\"");
+        assert_eq!(quote_sql_ident_if_needed("has space"), "\"has space\"");
+        assert_eq!(quote_sql_ident_if_needed("a\"b"), "\"a\"\"b\"");
+        assert_eq!(
+            quote_qualified_ident_if_needed("public", "users"),
+            "public.users"
+        );
+        assert_eq!(
+            quote_qualified_ident_if_needed("My Schema", "order"),
+            "\"My Schema\".\"order\""
+        );
+        assert_eq!(quote_sql_table_ref("public.users"), "\"public\".\"users\"");
+        assert_eq!(quote_sql_table_ref("plain"), "\"plain\"");
+    }
+
+    #[test]
+    fn binder_rejects_exponential_view_dag_and_respects_cancellation() {
+        struct DagCatalog {
+            base: TableDef,
+            views: std::collections::HashMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
+        }
+        impl CatalogLookup for DagCatalog {
+            fn table_id(&self, name: &str) -> Result<TableId> {
+                if name.eq_ignore_ascii_case("base") {
+                    Ok(self.base.id)
+                } else {
+                    Err(Error::UnknownTableName {
+                        name: name.to_owned(),
+                    })
+                }
+            }
+            fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
+                if table == self.base.id {
+                    Ok(std::sync::Arc::new(self.base.clone()))
+                } else {
+                    Err(Error::UnknownTable { table })
+                }
+            }
+            fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+                self.views.get(&name.to_ascii_lowercase()).cloned()
+            }
+        }
+
+        let base = TableDef {
+            id: TableId::new(1),
+            name: "base".to_owned(),
+            columns: vec![ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: TableStorage::Lsm,
+            evolution: Evolution::default(),
+            constraints: Default::default(),
+        };
+        let mut views = std::collections::HashMap::new();
+        for level in 0..14u32 {
+            let name = format!("v{level}");
+            let next = format!("v{}", level + 1);
+            views.insert(
+                name.clone(),
+                std::sync::Arc::new(rizzdb_core::ViewDef {
+                    name,
+                    sql: format!("SELECT a.id FROM {next} a JOIN {next} b ON a.id = b.id"),
+                    columns: vec![("id".to_owned(), DataType::Int64)],
+                    deps: Vec::new(),
+                }),
+            );
+        }
+        views.insert(
+            "v14".to_owned(),
+            std::sync::Arc::new(rizzdb_core::ViewDef {
+                name: "v14".to_owned(),
+                sql: "SELECT id FROM base".to_owned(),
+                columns: vec![("id".to_owned(), DataType::Int64)],
+                deps: Vec::new(),
+            }),
+        );
+        let cat = DagCatalog { base, views };
+
+        let parsed = parse("SELECT * FROM v0").expect("parse");
+        let err = bind(&parsed, &cat, &[]).expect_err("exponential view DAG must fail");
+        assert!(
+            matches!(err, Error::InvalidQuery { ref message } if message.contains("view expansion limit")),
+            "expected view expansion limit error, got {err:?}"
+        );
+
+        struct Cancelled;
+        impl rizzdb_core::ctx::Resources for Cancelled {
+            fn check_cancel(&self) -> Result<()> {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".to_owned(),
+                })
+            }
+            fn reserve(&self, _bytes: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _bytes: usize) {}
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+        let stmt = crate::parser::parse_select_only("SELECT id FROM base").expect("select");
+        let mut binder = SqlBinder::new(&cat, BindMode::Strict).with_resources(&Cancelled);
+        let err = binder
+            .bind_select(&stmt, &mut [])
+            .expect_err("cancelled binder must abort");
+        assert!(matches!(err, Error::QueryCancelled { .. }), "got {err:?}");
     }
 }
