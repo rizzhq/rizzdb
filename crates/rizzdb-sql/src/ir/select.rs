@@ -577,7 +577,7 @@ fn verify_from_invariants(
         }
         BoundFrom::TableFunc { args, .. } => {
             for a in args {
-                verify_expr_invariants(a, None, outer_widths)?;
+                verify_expr_invariants(a, Some(0), outer_widths)?;
             }
             Ok(())
         }
@@ -605,8 +605,16 @@ fn verify_expr_invariants(
                 }
             } else {
                 let d = b.depth as usize;
-                if let Some(idx) = outer_widths.len().checked_sub(d)
-                    && let Some(w) = outer_widths[idx]
+                let Some(idx) = outer_widths.len().checked_sub(d) else {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "BoundSelect invariant violation: depth-{} exceeds outer scope stack len {}",
+                            b.depth,
+                            outer_widths.len()
+                        ),
+                    });
+                };
+                if let Some(w) = outer_widths[idx]
                     && b.slot.0 >= w
                 {
                     return Err(Error::InvalidQuery {

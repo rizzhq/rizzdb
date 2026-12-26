@@ -399,10 +399,9 @@ impl PlanBuilder<'_> {
                 *e = self.agg_slot(agg);
             }
             TypedExpr::Column(b) if b.depth == 0 => {
-                let pos = self
-                    .groups
-                    .iter()
-                    .position(|g| matches!(g, TypedExpr::Column(gb) if gb.slot == b.slot));
+                let pos = self.groups.iter().position(
+                    |g| matches!(g, TypedExpr::Column(gb) if gb.depth == 0 && gb.slot == b.slot),
+                );
                 match pos {
                     Some(i) => *e = self.slot(i, b.data_type),
                     None => {
@@ -420,11 +419,9 @@ impl PlanBuilder<'_> {
             | TypedExpr::ArraySubquery { subquery, .. } => {
                 // A subquery reads one row of its group: only grouped columns of it.
                 for b in subquery.outer_refs.iter().filter(|b| b.depth == 1) {
-                    if !self
-                        .groups
-                        .iter()
-                        .any(|g| matches!(g, TypedExpr::Column(gb) if gb.slot == b.slot))
-                    {
+                    if !self.groups.iter().any(|g| {
+                        matches!(g, TypedExpr::Column(gb) if gb.depth == 0 && gb.slot == b.slot)
+                    }) {
                         let name = self
                             .scope
                             .col_ref_for_slot(b.slot)

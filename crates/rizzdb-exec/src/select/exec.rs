@@ -584,7 +584,15 @@ impl SelectPlan {
         };
         let filter = match (&self.filter, &self.compiled.filter) {
             _ if !filter => None,
-            (Some(f), _) if self.with_params[0] => Some(compile(f)?),
+            (Some(f), _) if self.with_params[0] => {
+                let mut e = f.clone();
+                bind_params(&mut e, Some(params))?;
+                Some(Arc::new(
+                    crate::vector::compile_typed_filter(&e).ok_or_else(|| Error::InvalidQuery {
+                        message: "expression outside the evaluator".into(),
+                    })?,
+                ))
+            }
             (_, c) => c.clone(),
         };
         let mut outputs = Vec::with_capacity(self.outputs.len());

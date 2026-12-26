@@ -17,6 +17,13 @@ use rizzdb_sql::{
 pub(crate) fn decorrelate(s: &mut BoundSelect) {
     let mut next = 0;
     rewrite(s, &mut next);
+    if s.outer_refs.is_empty() {
+        debug_assert!(
+            s.verify_invariants().is_ok(),
+            "decorrelate violated BoundSelect invariants: {:?}",
+            s.verify_invariants()
+        );
+    }
 }
 
 fn rewrite(s: &mut BoundSelect, next: &mut usize) {
@@ -41,10 +48,12 @@ fn rewrite(s: &mut BoundSelect, next: &mut usize) {
     for c in parts {
         match semi_join(s, &c, *next) {
             Some(j)
-                if kept.is_empty()
-                    || j.on
-                        .as_ref()
-                        .is_none_or(crate::subquery::expr_is_pure_infallible) =>
+                if crate::subquery::from_is_pure_infallible(&j.right)
+                    && (kept.is_empty()
+                        || (kept.iter().all(crate::subquery::expr_is_pure_infallible)
+                            && j.on
+                                .as_ref()
+                                .is_none_or(crate::subquery::expr_is_pure_infallible))) =>
             {
                 *next += 1;
                 s.joins.push(j);
@@ -53,11 +62,6 @@ fn rewrite(s: &mut BoundSelect, next: &mut usize) {
         }
     }
     s.filter = rizzdb_sql::combine_typed_conjuncts(kept);
-    debug_assert!(
-        s.verify_invariants().is_ok(),
-        "decorrelate::rewrite violated BoundSelect invariants: {:?}",
-        s.verify_invariants()
-    );
 }
 
 fn nested(e: &mut TypedExpr, next: &mut usize) {

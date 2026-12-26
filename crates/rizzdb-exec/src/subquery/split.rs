@@ -254,16 +254,17 @@ pub(crate) fn split_correlated(
         };
         return split_join_prefix(s, columns, split_len);
     }
-    // Never hoist an `INNER JOIN`'s correlated/lazy `ON` predicate into outer `WHERE` past a
-    // subsequent `RIGHT` or `FULL` join (which NULL-pads the left side). Isolate the prefix
-    // before the earliest such `RIGHT`/`FULL` join into a derived subquery instead.
-    if let Some(rf_idx) = s.joins.iter().enumerate().position(|(idx, j)| {
-        matches!(j.kind, JoinKind::Right | JoinKind::Full)
-            && s.joins[..idx]
-                .iter()
-                .any(|p| p.kind == JoinKind::Inner && p.on.as_ref().is_some_and(needs_apply_eval))
+    // Never hoist an `INNER JOIN`'s correlated/lazy `ON` predicate into outer `WHERE` past any
+    // subsequent join (`RIGHT`/`FULL` NULL-pads the left side; `INNER`/`LEFT`/`SEMI`/`ANTI`
+    // can fan out volatile expressions or evaluate fallible `ON` predicates before the hoisted
+    // filter). Isolate the prefix through the earliest such `INNER JOIN` into a derived subquery
+    // instead.
+    if let Some(inner_idx) = s.joins.iter().enumerate().position(|(idx, j)| {
+        idx + 1 < s.joins.len()
+            && j.kind == JoinKind::Inner
+            && j.on.as_ref().is_some_and(needs_apply_eval)
     }) {
-        return split_join_prefix(s, columns, rf_idx);
+        return split_join_prefix(s, columns, inner_idx + 1);
     }
     let types = if s.from.is_none() && s.joins.is_empty() {
         Vec::new()
@@ -280,7 +281,7 @@ pub(crate) fn split_correlated(
     let mut inner = Vec::new();
     let mut outer = Vec::new();
     // Safe to hoist `INNER JOIN` correlated/lazy `ON` conjuncts to `WHERE` because no subsequent
-    // `RIGHT` or `FULL` join follows any such `INNER JOIN` (isolated above).
+    // join follows any such `INNER JOIN` (isolated above).
     for j in &mut s0.joins {
         if j.kind == JoinKind::Inner
             && j.on.as_ref().is_some_and(needs_apply_eval)
@@ -812,6 +813,18 @@ pub(crate) fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
                 && expr_is_pure_infallible(a)
                 && expr_is_pure_infallible(b)
         }
+        TypedExpr::Cast { expr, target } => {
+            matches!(
+                target,
+                rizzdb_core::CastTarget::Scalar {
+                    data_type,
+                    bound: None,
+                } if expr
+                    .expr_type()
+                    .as_data_type()
+                    .is_some_and(|src| src.is_lossless_cast_to(*data_type))
+            ) && expr_is_pure_infallible(expr)
+        }
         TypedExpr::Func { name, args, .. } => {
             let arg_types: Vec<Option<DataType>> =
                 args.iter().map(|a| a.expr_type().as_data_type()).collect();
@@ -822,28 +835,32 @@ pub(crate) fn expr_is_pure_infallible(e: &TypedExpr) -> bool {
     }
 }
 
-fn select_is_pure_infallible(q: &BoundSelect) -> bool {
+pub(crate) fn from_is_pure_infallible(f: &BoundFrom) -> bool {
+    match f {
+        BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => true,
+        BoundFrom::Subquery { query, .. } => select_is_pure_infallible(query),
+        BoundFrom::TableFunc { .. } => false,
+    }
+}
+
+pub(crate) fn select_is_pure_infallible(q: &BoundSelect) -> bool {
     if !q.ctes.is_empty()
         || !q.unions.is_empty()
         || !q.group_by.is_empty()
+        || !q.locking.is_empty()
         || q.having.is_some()
         || q.limit_expr.is_some()
         || q.offset_expr.is_some()
     {
         return false;
     }
-    let from_ok = |f: &BoundFrom| match f {
-        BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => true,
-        BoundFrom::Subquery { query, .. } => select_is_pure_infallible(query),
-        BoundFrom::TableFunc { .. } => false,
-    };
-    if q.from.as_ref().is_some_and(|f| !from_ok(f)) {
+    if q.from.as_ref().is_some_and(|f| !from_is_pure_infallible(f)) {
         return false;
     }
-    if q.joins
-        .iter()
-        .any(|j| !from_ok(&j.right) || j.on.as_ref().is_some_and(|e| !expr_is_pure_infallible(e)))
-    {
+    if q.joins.iter().any(|j| {
+        !from_is_pure_infallible(&j.right)
+            || j.on.as_ref().is_some_and(|e| !expr_is_pure_infallible(e))
+    }) {
         return false;
     }
     if q.filter

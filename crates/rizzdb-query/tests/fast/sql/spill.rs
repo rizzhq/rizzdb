@@ -3164,3 +3164,228 @@ fn combinatorial_window_spill_differential_oracle() {
         assert_no_query_spill_files(&vfs, "combinatorial_window_spill_differential_oracle");
     }
 }
+
+#[test]
+fn filter_null_bool_correlated_group_by_and_subquery_reorder_guards() {
+    for (label, suffix) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+        let vfs = Arc::new(SimVfs::new(4935 + u64::from(!suffix.is_empty())));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL, z INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE u (id INT PRIMARY KEY, k INT NOT NULL, z INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE empty_t (id INT PRIMARY KEY, x INT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE w (wid INT PRIMARY KEY, id INT NOT NULL, v INT NOT NULL){suffix}"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO t VALUES (1, 0, 0), (2, 0, 1)").unwrap();
+        execute_sql(&engine, "INSERT INTO u VALUES (1, 1, 0), (2, 999, 1)").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO w VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30)",
+        )
+        .unwrap();
+
+        // 1. Untyped-NULL predicates across WHERE / HAVING / JOIN ON and parameterized WHERE $1
+        //    must return 0 rows cleanly (no `unreachable!("post_filter must be Bool")` panic),
+        //    and a non-Bool runtime parameter must return `InvalidQuery` instead of panicking.
+        for sql in [
+            "SELECT id FROM t WHERE NULL",
+            "SELECT id FROM t WHERE COALESCE(NULL, NULL)",
+            "SELECT id FROM t WHERE CASE WHEN id > 0 THEN NULL END",
+            "SELECT id FROM t GROUP BY id HAVING NULL",
+            "SELECT t.id FROM t JOIN u ON NULL",
+        ] {
+            assert_eq!(
+                query_rows(&engine, sql),
+                Vec::<Vec<Value>>::new(),
+                "[{label}] expected 0 rows for `{sql}`"
+            );
+        }
+        let prep_param = prepare_sql("SELECT id FROM t WHERE $1").expect("prepare WHERE $1");
+        {
+            let ro = engine.begin_read_only();
+            let mut got = Vec::new();
+            prep_param
+                .stream_query(&ro, &[Value::Null], |item| {
+                    if let StreamItem::Batch(batch) = item {
+                        for r in 0..batch.len() {
+                            got.push(batch.columns().iter().map(|c| c.get(r)).collect::<Vec<_>>());
+                        }
+                    }
+                    Ok(())
+                })
+                .expect("WHERE $1 with NULL param must succeed");
+            assert!(got.is_empty(), "[{label}] WHERE $1=NULL must yield 0 rows");
+
+            let err = prep_param
+                .stream_query(&ro, &[Value::Int64(1)], |_| Ok(()))
+                .expect_err("WHERE $1 with Int64 param must return InvalidQuery");
+            assert!(
+                matches!(err, Error::InvalidQuery { .. }),
+                "[{label}] expected InvalidQuery for non-Bool WHERE $1, got {err:?}"
+            );
+        }
+
+        // 2. Correlated GROUP BY on outer column at slot 0 must NOT satisfy ungrouped inner slot 0.
+        let gb_err = execute_sql(
+            &engine,
+            "SELECT o.id, (SELECT i.id FROM u i GROUP BY o.id) FROM t o",
+        )
+        .expect_err("ungrouped local i.id must be rejected when grouping only by outer o.id");
+        assert!(
+            matches!(gb_err, Error::InvalidQuery { .. }),
+            "[{label}] expected InvalidQuery for correlated GROUP BY slot collision, got {gb_err:?}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT o.id, (SELECT MAX(i.id) FROM u i GROUP BY o.id) FROM t o ORDER BY o.id",
+            ),
+            vec![
+                vec![Value::Int32(1), Value::Int32(2)],
+                vec![Value::Int32(2), Value::Int32(2)],
+            ],
+            "[{label}] valid correlated GROUP BY with aggregate must succeed"
+        );
+
+        // 3. `decorrelate` must neither hoist a fallible inner filter ahead of outer filters /
+        //    empty outer tables nor suppress an earlier fallible outer filter.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM t WHERE t.x > 0 AND EXISTS (SELECT 1 FROM u WHERE 1 / u.z = 1 AND u.k = t.id)",
+            ),
+            Vec::<Vec<Value>>::new(),
+            "[{label}] decorrelate must not hoist fallible inner filter past outer WHERE"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM empty_t WHERE EXISTS (SELECT 1 FROM u WHERE 1 / u.z = 1 AND u.k = empty_t.id)",
+            ),
+            Vec::<Vec<Value>>::new(),
+            "[{label}] decorrelate must not hoist fallible inner filter on empty outer table"
+        );
+        let suppress_err = execute_sql(
+            &engine,
+            "SELECT id FROM t WHERE 1 / t.z = 1 AND EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.id = 2)",
+        )
+        .expect_err("decorrelate must not suppress earlier DivisionByZero in WHERE");
+        assert!(
+            matches!(suppress_err, Error::DivisionByZero),
+            "[{label}] expected DivisionByZero, got {suppress_err:?}"
+        );
+
+        // 4. `try_rewrite_uncorrelated_in_to_semi` under tight pool must never suppress an earlier
+        //    fallible WHERE conjunct (`1 / t.z = 1`), while still spilling pure-infallible queries.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE t_in (id INT PRIMARY KEY, x INT NOT NULL, z INT NOT NULL, tag TEXT NOT NULL){suffix}"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE big_u (id INT PRIMARY KEY, pad TEXT NOT NULL){suffix}"),
+        )
+        .unwrap();
+        let pad = "p".repeat(64);
+        let vals: Vec<String> = (1..=5000_i64)
+            .map(|i| format!("({i}, '{pad}_{i}')"))
+            .collect();
+        insert_chunked(&engine, "big_u", &vals);
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO t_in VALUES (1, 0, 0, 'nomatch'), (2, 0, 1, '{pad}_1')"),
+        )
+        .unwrap();
+
+        let tight_pool = QueryMemoryPool::new(384 * 1024);
+        let in_trap_sql = "SELECT id FROM t_in WHERE (1 / t_in.z = 1) AND (coalesce(t_in.tag, '') IN (SELECT pad FROM big_u))";
+        let big_err = execute_sql(&engine, in_trap_sql)
+            .expect_err("baseline IN query must raise DivisionByZero");
+        assert!(
+            matches!(big_err, Error::DivisionByZero),
+            "[{label}] expected baseline DivisionByZero, got {big_err:?}"
+        );
+        let prep_in_trap = prepare_sql(in_trap_sql).expect("prepare IN trap");
+        let st_trap = Arc::new(Statement::new().metered(Some(&tight_pool)));
+        let ro = engine.begin_read_only();
+        let tight_err = st_trap
+            .run(&ro, || prep_in_trap.stream_query(&ro, &[], |_| Ok(())))
+            .expect_err("tight-pool IN fallback must never silently suppress DivisionByZero");
+        drop(ro);
+        assert!(
+            matches!(
+                tight_err,
+                Error::DivisionByZero | Error::MemoryBudgetExceeded { .. }
+            ),
+            "[{label}] expected DivisionByZero or MemoryBudgetExceeded, got {tight_err:?}"
+        );
+        assert_eq!(tight_pool.used(), 0);
+
+        // Positive check: pure-infallible leading conjunct + large uncorrelated IN still spills
+        // cleanly via semi-join under the same tight pool.
+        let in_ok_sql = "SELECT id FROM t_in WHERE t_in.x >= 0 AND coalesce(t_in.tag, '') IN (SELECT pad FROM big_u) ORDER BY id";
+        let (in_ok_rows, sb, _) = stream_under_pool(&engine, &tight_pool, in_ok_sql);
+        assert_eq!(
+            in_ok_rows,
+            vec![vec![Value::Int32(2)]],
+            "[{label}] pure-infallible IN-to-semi spill must still succeed"
+        );
+        assert!(
+            sb > 0,
+            "[{label}] expected wide IN-to-semi fallback to spill under tight pool"
+        );
+        assert_eq!(tight_pool.used(), 0);
+
+        // 5. `split_correlated` must isolate an INNER JOIN with a correlated/lazy ON predicate
+        //    before any subsequent fan-out join so volatile expressions execute once, not once per
+        //    trailing join match.
+        execute_sql(&engine, "CREATE SEQUENCE split_inner_seq START 1").unwrap();
+        let split_rows = query_rows(
+            &engine,
+            "SELECT t.id, w.v \
+             FROM t \
+             INNER JOIN u ON (u.id = t.id AND (SELECT nextval('split_inner_seq')) = 1) \
+             LEFT JOIN w ON w.id = u.id \
+             ORDER BY w.v",
+        );
+        assert_eq!(
+            split_rows,
+            vec![
+                vec![Value::Int32(1), Value::Int32(10)],
+                vec![Value::Int32(1), Value::Int32(20)],
+                vec![Value::Int32(1), Value::Int32(30)],
+            ],
+            "[{label}] INNER JOIN volatile ON must evaluate before LEFT JOIN fan-out"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT nextval('split_inner_seq')"),
+            vec![vec![Value::Int64(3)]],
+            "[{label}] volatile ON predicate must execute once per INNER JOIN pair (2 pairs), not per fan-out row (4 rows)"
+        );
+
+        assert_no_query_spill_files(
+            &vfs,
+            "filter_null_bool_correlated_group_by_and_subquery_reorder_guards",
+        );
+    }
+}

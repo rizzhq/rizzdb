@@ -689,7 +689,14 @@ impl JoinPlan {
 /// `exprs` and-ed and compiled with `params` bound.
 pub(super) fn compile_all(exprs: Vec<TypedExpr>, params: &[Value]) -> Result<Option<CompiledExpr>> {
     match rizzdb_sql::combine_typed_conjuncts(exprs) {
-        Some(e) => compile(&e, Some(params)).map(Some),
+        Some(mut e) => {
+            select::bind_params(&mut e, Some(params))?;
+            crate::vector::compile_typed_filter(&e)
+                .map(Some)
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: "expression outside the evaluator".into(),
+                })
+        }
         None => Ok(None),
     }
 }

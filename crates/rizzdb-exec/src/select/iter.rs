@@ -100,17 +100,24 @@ pub(super) struct Compiled {
 impl Compiled {
     /// Compiles with each parameter `NULL`, or `None` when an expression has no compiled form.
     pub(super) fn new(filter: Option<&TypedExpr>, outputs: &[TypedExpr]) -> Result<Option<Self>> {
-        let compile = |e: &TypedExpr| -> Result<Option<Arc<CompiledExpr>>> {
+        let compile = |e: &TypedExpr, as_filter: bool| -> Result<Option<Arc<CompiledExpr>>> {
+            let run = |expr: &TypedExpr| {
+                if as_filter {
+                    crate::vector::compile_typed_filter(expr)
+                } else {
+                    compile_typed_expr(expr)
+                }
+            };
             if has_params(e) {
                 let mut e = e.clone();
                 bind_params(&mut e, None)?;
-                Ok(compile_typed_expr(&e).map(Arc::new))
+                Ok(run(&e).map(Arc::new))
             } else {
-                Ok(compile_typed_expr(e).map(Arc::new))
+                Ok(run(e).map(Arc::new))
             }
         };
         let filter = match filter {
-            Some(f) => match compile(f)? {
+            Some(f) => match compile(f, true)? {
                 Some(c) => Some(c),
                 None => return Ok(None),
             },
@@ -118,7 +125,7 @@ impl Compiled {
         };
         let mut out = Vec::with_capacity(outputs.len());
         for e in outputs {
-            match compile(e)? {
+            match compile(e, false)? {
                 Some(c) => out.push(c),
                 None => return Ok(None),
             }

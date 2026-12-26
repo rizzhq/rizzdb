@@ -273,16 +273,33 @@ pub(super) enum CompileSkip {
 pub fn compile_typed_expr(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
     compile_typed_expr_hint(expr, None)
         .ok()
-        .or_else(|| row_compiled(expr))
+        .or_else(|| row_compiled_with_hint(expr, None))
+}
+
+/// Single-authority compiler for boolean filter predicates (`WHERE`, `HAVING`, `JOIN ON`).
+///
+/// Passes `Some(DataType::Bool)` as the untyped-`NULL` hint so expressions with `ExprType::Unknown`
+/// (such as `WHERE NULL`, `WHERE COALESCE(NULL, NULL)`, `HAVING NULL`, or `CASE ... THEN NULL`)
+/// compile directly to `ColumnVec::Bool` instead of defaulting to `Int64`.
+pub fn compile_typed_filter(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
+    compile_typed_expr_hint(expr, Some(DataType::Bool))
+        .ok()
+        .or_else(|| row_compiled_with_hint(expr, Some(DataType::Bool)))
 }
 
 /// The per-row form of `expr`, for a bound expression over the batch's own columns only.
-pub(super) fn row_compiled(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
+fn row_compiled_with_hint(
+    expr: &rizzdb_sql::TypedExpr,
+    null_hint: Option<DataType>,
+) -> Option<CompiledExpr> {
     if !row_evaluable(expr) {
         return None;
     }
     Some(CompiledExpr::Row {
-        dt: expr.describe_data_type().unwrap_or(DataType::Int64),
+        dt: expr
+            .describe_data_type()
+            .or(null_hint)
+            .unwrap_or(DataType::Int64),
         expr: Box::new(expr.clone()),
     })
 }

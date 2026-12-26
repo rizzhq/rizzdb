@@ -2092,5 +2092,60 @@ mod tests {
             bq_bad.select.verify_invariants().is_err(),
             "depth-1 ref from derived FROM subquery into parent's own empty scope must fail"
         );
+
+        // A top-level query with a dangling depth-1 column ref must fail verify_invariants.
+        let parsed_top = parse("SELECT id FROM t").unwrap();
+        let BoundStatement::Query(mut bq_top) = bind(&parsed_top, &cat, &[]).unwrap() else {
+            panic!("expected Query");
+        };
+        bq_top.select.projections[0].expr = TypedExpr::Column(crate::ColumnBinding {
+            scope: crate::ScopeId(0),
+            slot: crate::SlotId(0),
+            depth: 1,
+            data_type: DataType::Int64,
+        });
+        assert!(
+            bq_top.select.verify_invariants().is_err(),
+            "dangling depth-1 ref in top-level query must fail verify_invariants"
+        );
+
+        // A TableFunc argument referencing depth-0 slot 0 must fail verify_invariants.
+        let parsed_tf = parse("SELECT id FROM t").unwrap();
+        let BoundStatement::Query(mut bq_tf) = bind(&parsed_tf, &cat, &[]).unwrap() else {
+            panic!("expected Query");
+        };
+        bq_tf.select.from = Some(crate::BoundFrom::TableFunc {
+            name: "generate_series".to_owned(),
+            args: vec![TypedExpr::Column(crate::ColumnBinding {
+                scope: crate::ScopeId(0),
+                slot: crate::SlotId(0),
+                depth: 0,
+                data_type: DataType::Int64,
+            })],
+            qualifier: "gs".to_owned(),
+            columns: vec![("generate_series".to_owned(), DataType::Int64)],
+            with_ordinality: false,
+        });
+        assert!(
+            bq_tf.select.verify_invariants().is_err(),
+            "depth-0 ref inside BoundFrom::TableFunc args must fail verify_invariants"
+        );
+
+        // Correlated GROUP BY on outer column (depth=1, slot=0) must NOT satisfy an ungrouped
+        // local column at the same slot (depth=0, slot=0).
+        let parsed_gb =
+            parse("SELECT o.id, (SELECT i.id FROM t i GROUP BY o.id) FROM t o").unwrap();
+        let BoundStatement::Query(bq_gb) = bind(&parsed_gb, &cat, &[]).unwrap() else {
+            panic!("expected Query");
+        };
+        let TypedExpr::ScalarSubquery { subquery, .. } = &bq_gb.select.projections[1].expr else {
+            panic!("expected ScalarSubquery");
+        };
+        let err = crate::grouping::AggregatePlan::from_bound(subquery)
+            .expect_err("ungrouped local i.id at slot 0 must not match outer o.id at depth 1");
+        assert!(
+            matches!(err, rizzdb_core::Error::InvalidQuery { .. }),
+            "expected InvalidQuery for ungrouped local column, got {err:?}"
+        );
     }
 }

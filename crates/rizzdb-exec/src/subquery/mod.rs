@@ -26,7 +26,7 @@ pub(crate) use apply::{Apply, CorrelatedLeftJoin};
 pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};
-pub(crate) use split::expr_is_pure_infallible;
+pub(crate) use split::{expr_is_pure_infallible, from_is_pure_infallible};
 pub(crate) use table_func::{TableFunc, table_func};
 
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
@@ -922,19 +922,22 @@ fn try_rewrite_uncorrelated_in_to_semi(
     let single_conjunct = parts.len() == 1;
     let mut out = select.clone();
     let mut kept = Vec::new();
+    let mut prior_infallible = true;
     let mut rewrote = false;
     for (idx, part) in parts.into_iter().enumerate() {
-        if let TypedExpr::InSubquery {
-            expr,
-            subquery,
-            negated: false,
-        } = &part
+        let mut rewritten_join = None;
+        if prior_infallible
+            && let TypedExpr::InSubquery {
+                expr,
+                subquery,
+                negated: false,
+            } = &part
             && subquery.outer_refs.is_empty()
             && !subquery.is_volatile()
             && subquery.locking.is_empty()
             && subquery.output_schema.len() == 1
             && !expr.is_volatile()
-            && (single_conjunct || self::split::expr_is_pure_infallible(expr))
+            && self::split::select_is_pure_infallible(subquery)
             && !crate::decorrelate::has_subquery(expr)
             && !crate::decorrelate::escapes(expr, 0)
         {
@@ -950,18 +953,24 @@ fn try_rewrite_uncorrelated_in_to_semi(
                 lhs: expr.clone(),
                 rhs: Box::new(rhs_col),
             });
-            out.joins.push(rizzdb_sql::BoundJoin {
-                kind: rizzdb_sql::JoinKind::Semi,
-                natural: false,
-                right: BoundFrom::Subquery {
-                    query: subquery.clone(),
-                    qualifier: format!("\u{0}insemi{idx}"),
-                    columns: subquery.output_schema.clone(),
-                },
-                on: Some(on),
-            });
+            if single_conjunct || self::split::expr_is_pure_infallible(&on) {
+                rewritten_join = Some(rizzdb_sql::BoundJoin {
+                    kind: rizzdb_sql::JoinKind::Semi,
+                    natural: false,
+                    right: BoundFrom::Subquery {
+                        query: subquery.clone(),
+                        qualifier: format!("\u{0}insemi{idx}"),
+                        columns: subquery.output_schema.clone(),
+                    },
+                    on: Some(on),
+                });
+            }
+        }
+        if let Some(join) = rewritten_join {
+            out.joins.push(join);
             rewrote = true;
         } else {
+            prior_infallible &= self::split::expr_is_pure_infallible(&part);
             kept.push(part);
         }
     }

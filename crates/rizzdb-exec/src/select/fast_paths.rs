@@ -892,24 +892,27 @@ impl SelectPlan {
             slot_map.insert(base_cols + proj_i, p1_cols.len() + j);
         }
 
-        let compile_p1 = |expr: &TypedExpr| -> Result<Arc<CompiledExpr>> {
+        let compile_p1 = |expr: &TypedExpr, as_filter: bool| -> Result<Arc<CompiledExpr>> {
             let mut e = expr.clone();
             remap_slot_map(&mut e, &slot_map);
             bind_params(&mut e, Some(env.params))?;
-            compile_typed_expr(&e)
-                .map(Arc::new)
-                .ok_or_else(|| Error::InvalidQuery {
-                    message: "expression outside the evaluator".into(),
-                })
+            let compiled = if as_filter {
+                crate::vector::compile_typed_filter(&e)
+            } else {
+                compile_typed_expr(&e)
+            };
+            compiled.map(Arc::new).ok_or_else(|| Error::InvalidQuery {
+                message: "expression outside the evaluator".into(),
+            })
         };
         let p1_filter = if !exact {
-            active_filter.map(compile_p1).transpose()?
+            active_filter.map(|f| compile_p1(f, true)).transpose()?
         } else {
             None
         };
         let mut p1_sort_exprs: Vec<Arc<CompiledExpr>> = Vec::with_capacity(self.sort.len());
         for &(out_pos, _) in &self.sort {
-            p1_sort_exprs.push(compile_p1(&self.outputs[out_pos])?);
+            p1_sort_exprs.push(compile_p1(&self.outputs[out_pos], false)?);
         }
 
         // Open Phase-1 batches over minimal columns (+ minimal JSON projections if needed).

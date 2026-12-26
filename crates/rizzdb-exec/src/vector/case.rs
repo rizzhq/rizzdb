@@ -486,7 +486,12 @@ pub(crate) fn filter_selection(
 ) -> Result<Option<Vec<usize>>> {
     let pred = eval_column(post_filter, batch, env)?;
     let ColumnVec::Bool(bits) = pred.data() else {
-        unreachable!("post_filter must be Bool");
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "filter condition must be boolean, found {:?}",
+                pred.data_type()
+            ),
+        });
     };
     let val = pred.validity();
     let n = batch.len();
