@@ -2964,6 +2964,85 @@ impl DataType {
         }
     }
 
+    /// Stage-1 widened `SUM` output type for `PreAggJoin` pushdown (`ADR-0026`, `ADR-0079`):
+    /// integers widen to `Decimal(38, 0)` and narrow `Decimal(p ≤ 18, s)` widens to
+    /// `Decimal(38, s)` so unmatched `fact` groups and cancelling Stage-2 groups cannot trigger
+    /// premature narrow overflow. Wide `Decimal(p > 18, s)` and non-integer/non-decimal types
+    /// return `None`.
+    pub fn pre_agg_widened_sum_type(self) -> Option<DataType> {
+        match self {
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: 0,
+            }),
+            DataType::Decimal { precision, scale } if precision <= MAX_NARROW_DECIMAL_PRECISION => {
+                Some(DataType::Decimal {
+                    precision: MAX_DECIMAL_PRECISION,
+                    scale,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this type is a wide `Decimal(p > 18, s)` that cannot widen further in Stage-1
+    /// pre-aggregation without risking premature 38-digit overflow (`ADR-0026`).
+    pub fn is_wide_decimal(self) -> bool {
+        matches!(
+            self,
+            DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION
+        )
+    }
+
+    /// Finalizes a accumulated `SUM` [`Value`] against this target output type (`ADR-0026`):
+    /// narrows widened integer sums to `Int64`, enforces `Decimal(18, s)` vs `Decimal(38, s)`
+    /// precision bounds with [`Error::NumericOverflow`], and widens integer accumulators to
+    /// `Decimal(38, 0)` when `self` is a scale-0 decimal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericOverflow`] if the finalized total does not fit `self`.
+    pub fn finish_sum_value(self, val: Value) -> Result<Value> {
+        if val == Value::Null {
+            return Ok(Value::Null);
+        }
+        match (self, val) {
+            (DataType::Int16 | DataType::Int32 | DataType::Int64, v) => match v.as_exact_i128() {
+                Some(exact) => self.sum_finish(exact),
+                None => Ok(v),
+            },
+            (DataType::Decimal { scale, .. }, Value::Decimal(d)) => {
+                let aligned = if d.scale() == scale {
+                    d
+                } else {
+                    d.rescale(scale).map_err(|_| Error::NumericOverflow)?
+                };
+                self.sum_finish(aligned.units())
+            }
+            (DataType::Decimal { scale: 0, .. }, v) if v.as_i64().is_some() => {
+                self.sum_finish(i128::from(v.as_i64().expect("integer value")))
+            }
+            (_, v) => Ok(v),
+        }
+    }
+
+    /// Extracts the exact scaled `i128` units from a Stage-1 widened `SUM` value for this target
+    /// output type (`Int64` or `Decimal(18, s)`), returning `None` if the value is incompatible
+    /// (`ADR-0026`).
+    pub fn widened_sum_units(self, val: &Value) -> Option<i128> {
+        match (self, val) {
+            (DataType::Int16 | DataType::Int32 | DataType::Int64, v) => v.as_exact_i128(),
+            (DataType::Decimal { scale, .. }, Value::Decimal(d)) => {
+                if d.scale() == scale {
+                    Some(d.units())
+                } else {
+                    d.rescale(scale).ok().map(Decimal::units)
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The `AVG` result (`Float64`) from the exact `i128` sum and the count: one conversion of
     /// the sum, divided once by `count` or, for `Decimal(_, s)`, by `count × 10^s` (computed
     /// exactly in `u128` when it fits, else in `f64`).

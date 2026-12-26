@@ -982,9 +982,19 @@ impl<'e> Txn<'e> {
 
         // Collect own-write rows and committed pre-images for any rows already buffered on `table`
         // so `self.state.indexes` tracks their unique tuples and `OldEntry` tombstones across future
-        // writes, savepoints, and commit (`ADR-0060`).
+        // writes, savepoints, and commit (`ADR-0060`). Resolve out-of-row blobs across *all* unique
+        // ordered indexes on `table` (existing + new) because `record_with_undo` below replaces the
+        // full per-row tuple list for every unique index on `table`.
         let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
-            let ix_cols = OrderedIx::new(&idx_def, &table_def);
+            let mut resolve_cols: Vec<ColumnId> =
+                OrderedIx::new(&idx_def, &table_def).columns().to_vec();
+            for existing in self.ordered_of(table)?.iter().filter(|ix| ix.unique) {
+                for &col in existing.columns() {
+                    if !resolve_cols.contains(&col) {
+                        resolve_cols.push(col);
+                    }
+                }
+            }
             let mut out = Vec::new();
             for ((_, rid), op) in self
                 .state
@@ -999,7 +1009,7 @@ impl<'e> Txn<'e> {
                 };
                 let resolved = crate::blobs::resolve_row_slots(
                     row,
-                    ix_cols.columns(),
+                    &resolve_cols,
                     self.engine.blob_reader.as_ref(),
                 )?;
                 out.push((*rid, resolved.into_owned()));

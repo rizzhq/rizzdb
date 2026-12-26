@@ -70,10 +70,13 @@ struct RefIndex {
     entries: BTreeSet<Key>,
     /// Its `T0`: commits above it carry its deltas.
     created: Timestamp,
+    /// Whether existing table versions have been backfilled into `entries`.
+    backfilled: bool,
 }
 
 impl RefIndex {
-    /// The tuple prefix row `row` holds.
+    /// The tuple prefix row `row` holds (caller must have resolved any out-of-row blobs on
+    /// `self.columns`, or use [`Self::prefix_of_resolved`]).
     fn prefix_of(&self, row: &Row) -> Key {
         let tuple: Vec<Value> = self
             .columns
@@ -81,6 +84,21 @@ impl RefIndex {
             .map(|c| row.slot(&self.def, *c).clone())
             .collect();
         Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes")
+    }
+
+    /// Resolves any out-of-row blob slots in `self.columns` via `blobs` and encodes the tuple
+    /// prefix row `row` holds.
+    fn prefix_of_resolved(
+        &self,
+        row: &Row,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<Key> {
+        if let Some(b) = blobs {
+            let resolved = crate::blobs::resolve_row_slots(row, &self.columns, b)?;
+            Ok(self.prefix_of(resolved.as_ref()))
+        } else {
+            Ok(self.prefix_of(row))
+        }
     }
 
     /// The entry row `row` holds as row `id`.
@@ -212,11 +230,23 @@ impl Versions {
             .get(&id)
             .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
+        let in_section = rizzdb_sync::locks::in_commit_section();
+        let has_index_blob = |r: Option<&Row>, cols: &[ColumnId]| {
+            r.is_some_and(|row| cols.iter().any(|c| row.blob_at(c.index()).is_some()))
+        };
+        let mut skipped: Vec<IndexId> = Vec::new();
         let expected: Vec<IndexDelta> = self
             .indexes
             .iter()
             .filter(|(_, idx)| idx.created < commit_ts)
             .filter_map(|(&index, idx)| {
+                if in_section
+                    && blobs.is_some()
+                    && (has_index_blob(live, &idx.columns) || has_index_blob(a.row, &idx.columns))
+                {
+                    skipped.push(index);
+                    return None;
+                }
                 let old = live.map(|r| match blobs {
                     Some(b) => {
                         let resolved = crate::blobs::resolve_row_slots(r, &idx.columns, b)
@@ -239,7 +269,7 @@ impl Versions {
         let mut got: Vec<IndexDelta> = a
             .index
             .iter()
-            .filter(|d| self.indexes.contains_key(&d.index))
+            .filter(|d| self.indexes.contains_key(&d.index) && !skipped.contains(&d.index))
             .cloned()
             .collect();
         // Compared as sets (both are in index-id order today).
@@ -339,6 +369,7 @@ impl Versions {
         ts: Timestamp,
         index: IndexId,
         prefix: &Key,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<(Option<(RowId, &Row)>, usize)> {
         let idx = self
             .indexes
@@ -359,11 +390,8 @@ impl Versions {
                 .try_into()
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
-            if let Some(row) = self
-                .rows
-                .get(&id)
-                .and_then(|chain| visible_in(chain, ts))
-                .filter(|row| idx.prefix_of(row) == *prefix)
+            if let Some(row) = self.rows.get(&id).and_then(|chain| visible_in(chain, ts))
+                && idx.prefix_of_resolved(row, blobs)? == *prefix
             {
                 return Ok((Some((id, row)), walked));
             }
@@ -456,6 +484,7 @@ impl RefAuthority {
                     cols,
                     entries: BTreeSet::new(),
                     created: created_at,
+                    backfilled: true,
                 },
             );
         }
@@ -526,7 +555,7 @@ impl RefAuthority {
             return false;
         }
         if let (Some(pk_id), Some(k)) = (self.def.primary_key_index, key.as_ref())
-            && v.index_owner(v.applied_through, pk_id, k)
+            && v.index_owner(v.applied_through, pk_id, k, self.blob_reader.0.as_deref())
                 .ok()
                 .is_some_and(|(o, _)| o.is_some())
         {
@@ -672,7 +701,7 @@ impl TableReader for RefAuthority {
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let (owner, walked) = v.index_owner(ts, index, prefix)?;
+        let (owner, walked) = v.index_owner(ts, index, prefix, self.blob_reader.0.as_deref())?;
         let owner = owner.map(|(id, row)| (id, row.clone()));
         v.work(walked);
         Ok(owner)
@@ -693,7 +722,8 @@ impl TableReader for RefAuthority {
             let mut v = self.locks.read(&self.versions, LockClass::Authority);
             let mut total_walked = 0usize;
             for (slot, prefix) in out_chunk.iter_mut().zip(prefix_chunk) {
-                let (owner, walked) = v.index_owner(ts, index, prefix)?;
+                let (owner, walked) =
+                    v.index_owner(ts, index, prefix, self.blob_reader.0.as_deref())?;
                 *slot = owner.map(|(id, _)| id);
                 total_walked = total_walked.saturating_add(walked);
             }
@@ -720,32 +750,32 @@ impl TableReader for RefAuthority {
         }
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
+        let blobs = self.blob_reader.0.as_deref();
         let mut walked = 0;
         let limit = max.max(1);
-        let mut visit = |entry: &Key| -> bool {
+        let mut visit = |entry: &Key| -> Result<bool> {
             if walked == limit {
                 chunk.more = true;
-                return false;
+                return Ok(false);
             }
             walked += 1;
             chunk.last = Some(entry.clone());
             if !range.contains(entry) {
-                return true;
+                return Ok(true);
             }
             let bytes = entry.as_bytes();
             let suffix: [u8; 8] = bytes[bytes.len() - 8..]
                 .try_into()
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
-            let holds = v
-                .rows
-                .get(&id)
-                .and_then(|chain| visible_in(chain, ts))
-                .is_some_and(|row| idx.prefix_of(row).as_bytes() == entry.index_prefix());
+            let holds = match v.rows.get(&id).and_then(|chain| visible_in(chain, ts)) {
+                Some(row) => idx.prefix_of_resolved(row, blobs)?.as_bytes() == entry.index_prefix(),
+                None => false,
+            };
             if holds {
                 chunk.entries.push((entry.clone(), id));
             }
-            true
+            Ok(true)
         };
         match dir {
             ScanDir::Forward => {
@@ -754,14 +784,14 @@ impl TableReader for RefAuthority {
                     None => range.lower.as_ref(),
                 };
                 for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
-                    if !visit(entry) {
+                    if !visit(entry)? {
                         break;
                     }
                 }
             }
             ScanDir::Reverse => {
                 let upper = match resume {
-                    Some(b) => std::ops::Bound::Excluded(b),
+                    Some(a) => std::ops::Bound::Excluded(a),
                     None => range.upper.as_ref(),
                 };
                 for entry in idx
@@ -769,7 +799,7 @@ impl TableReader for RefAuthority {
                     .range::<Key, _>((range.lower.as_ref(), upper))
                     .rev()
                 {
-                    if !visit(entry) {
+                    if !visit(entry)? {
                         break;
                     }
                 }
@@ -874,7 +904,10 @@ impl ChunkSource for RefAuthority {
             let id = RowId::new(u64::from_be_bytes(suffix));
             if let Some(version) = v.rows.get(&id).and_then(|chain| version_at(chain, ts))
                 && let Some(row) = &version.row
-                && idx.prefix_of(row).as_bytes() == entry.index_prefix()
+                && idx
+                    .prefix_of_resolved(row, self.blob_reader.0.as_deref())?
+                    .as_bytes()
+                    == entry.index_prefix()
             {
                 chunk.rows.push((id, version.commit_ts, row.clone()));
             }
@@ -930,19 +963,99 @@ impl ApplySink for RefAuthority {
             cols: def.ordered_index_columns(table),
             entries: BTreeSet::new(),
             created: ts,
+            backfilled: false,
         };
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
-        for (id, chain) in &v.rows {
-            for row in chain.iter().filter_map(|version| version.row.as_ref()) {
-                if let Some(b) = self.blob_reader.0.as_deref() {
-                    let resolved = crate::blobs::resolve_row_slots(row, &idx.columns, b)?;
-                    idx.entries.insert(idx.entry_of(resolved.as_ref(), *id));
-                } else {
-                    idx.entries.insert(idx.entry_of(row, *id));
+        let in_section = rizzdb_sync::locks::in_commit_section();
+        let has_blob_col = self.blob_reader.0.is_some()
+            && v.rows.values().any(|chain| {
+                chain
+                    .iter()
+                    .filter_map(|ver| ver.row.as_ref())
+                    .any(|row| idx.columns.iter().any(|c| row.blob_at(c.index()).is_some()))
+            });
+        // Never perform `.blb` I/O inside the commit section (`ADR-0003`): defer backfill to
+        // `backfill_index` (called by the build runner outside the commit section).
+        if !(in_section && has_blob_col) {
+            for (id, chain) in &v.rows {
+                for row in chain.iter().filter_map(|version| version.row.as_ref()) {
+                    if let Some(b) = self.blob_reader.0.as_deref() {
+                        let resolved = crate::blobs::resolve_row_slots(row, &idx.columns, b)?;
+                        idx.entries.insert(idx.entry_of(resolved.as_ref(), *id));
+                    } else {
+                        idx.entries.insert(idx.entry_of(row, *id));
+                    }
                 }
             }
+            idx.backfilled = true;
         }
         v.indexes.insert(def.id, idx);
+        Ok(())
+    }
+
+    fn index_backfilled(&self, index: IndexId) {
+        if let Some(idx) = self
+            .locks
+            .write(&self.versions, LockClass::Authority)
+            .indexes
+            .get_mut(&index)
+        {
+            idx.backfilled = true;
+        }
+    }
+
+    fn index_is_backfilled(&self, index: IndexId) -> bool {
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .indexes
+            .get(&index)
+            .is_some_and(|idx| idx.backfilled)
+    }
+
+    fn backfill_index(&self, index: IndexId) -> Result<()> {
+        let (def, columns, cols, rows) = {
+            let v = self.locks.read(&self.versions, LockClass::Authority);
+            let Some(idx) = v.indexes.get(&index) else {
+                return Ok(());
+            };
+            if idx.backfilled {
+                return Ok(());
+            }
+            let mut snapshot = Vec::new();
+            for (id, chain) in &v.rows {
+                for row in chain.iter().filter_map(|ver| ver.row.as_ref()) {
+                    snapshot.push((*id, row.clone()));
+                }
+            }
+            (
+                idx.def.clone(),
+                idx.columns.clone(),
+                idx.cols.clone(),
+                snapshot,
+            )
+        };
+        let scratch = RefIndex {
+            def,
+            columns,
+            cols,
+            entries: BTreeSet::new(),
+            created: Timestamp::ZERO,
+            backfilled: false,
+        };
+        let mut keys = Vec::with_capacity(rows.len());
+        for (id, row) in &rows {
+            if let Some(b) = self.blob_reader.0.as_deref() {
+                let resolved = crate::blobs::resolve_row_slots(row, &scratch.columns, b)?;
+                keys.push(scratch.entry_of(resolved.as_ref(), *id));
+            } else {
+                keys.push(scratch.entry_of(row, *id));
+            }
+        }
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
+        if let Some(idx) = v.indexes.get_mut(&index) {
+            idx.entries.extend(keys);
+            idx.backfilled = true;
+        }
         Ok(())
     }
 

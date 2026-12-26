@@ -731,6 +731,7 @@ impl crate::Txn<'_> {
                 limit.saturating_mul(4).clamp(64, 1024)
             };
             let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
+            let mut out_budget = rizzdb_core::ReadBudget::new(self.statement());
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
                 self.check_cancel()?;
@@ -822,9 +823,12 @@ impl crate::Txn<'_> {
                                 return Ok(out);
                             }
                             if predicate(&row) {
+                                out_budget
+                                    .grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
                                 out.push((id, row));
                             }
                         } else if predicate(&row) {
+                            out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
                             out.push((id, row));
                             if out.len() == limit {
                                 cutoff_tie = Some(ties(&ix, &key));
@@ -850,7 +854,8 @@ impl crate::Txn<'_> {
     /// sub-batches, skipping row-store fetches for clean committed rows when `dirty_if_exact` is
     /// `Some(dirty)` (bitmap prefilter covers the entire residual predicate; `ADR-0008`).
     /// Appends passing entries (up to `limit` plus any ties on `ties(key)`) into `accepted`,
-    /// updates `cutoff_tie`, and returns `true` once the scan can stop early.
+    /// charging each accepted entry to `budget`, updates `cutoff_tie`, and returns `true` once the
+    /// scan can stop early.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn filter_limit_accept_chunk(
         &self,
@@ -865,10 +870,18 @@ impl crate::Txn<'_> {
         ties: impl Fn(&Key) -> Vec<Value>,
         cutoff_tie: &mut Option<Vec<Value>>,
         accepted: &mut Vec<(Key, RowId, Option<Row>)>,
+        budget: &mut rizzdb_core::ReadBudget,
     ) -> rizzdb_core::Result<bool> {
         if entries.is_empty() {
             return Ok(false);
         }
+        let charge_entry = |entry: &(Key, RowId, Option<Row>),
+                            budget: &mut rizzdb_core::ReadBudget|
+         -> rizzdb_core::Result<()> {
+            budget.grow(crate::chunked::key_entries_bytes(std::slice::from_ref(
+                entry,
+            )))
+        };
         let mut iter = entries.into_iter().peekable();
         let mut sub_size = limit
             .saturating_sub(accepted.len())
@@ -876,10 +889,14 @@ impl crate::Txn<'_> {
             .clamp(32, 256);
         let mut sub: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         while iter.peek().is_some() {
+            self.check_cancel()?;
             if let Some(dirty) = dirty_if_exact
                 && dirty.is_empty()
             {
-                for (key, id, own) in iter {
+                for (step, (key, id, own)) in iter.enumerate() {
+                    if (step & 0x3ff) == 0 {
+                        self.check_cancel()?;
+                    }
                     if let Some(ref at) = *cutoff_tie
                         && ties(&key) != *at
                     {
@@ -898,14 +915,15 @@ impl crate::Txn<'_> {
                     };
                     if ok {
                         let reach_limit = cutoff_tie.is_none() && accepted.len() + 1 == limit;
-                        if reach_limit {
-                            if full_unique_key {
-                                accepted.push((key, id, own));
-                                return Ok(true);
-                            }
+                        if reach_limit && !full_unique_key {
                             *cutoff_tie = Some(ties(&key));
                         }
-                        accepted.push((key, id, own));
+                        let entry = (key, id, own);
+                        charge_entry(&entry, budget)?;
+                        accepted.push(entry);
+                        if reach_limit && full_unique_key {
+                            return Ok(true);
+                        }
                     }
                 }
                 return Ok(false);
@@ -972,14 +990,15 @@ impl crate::Txn<'_> {
                 };
                 if ok {
                     let reach_limit = cutoff_tie.is_none() && accepted.len() + 1 == limit;
-                    if reach_limit {
-                        if full_unique_key {
-                            accepted.push((key, id, own));
-                            return Ok(true);
-                        }
+                    if reach_limit && !full_unique_key {
                         *cutoff_tie = Some(ties(&key));
                     }
-                    accepted.push((key, id, own));
+                    let entry = (key, id, own);
+                    charge_entry(&entry, budget)?;
+                    accepted.push(entry);
+                    if reach_limit && full_unique_key {
+                        return Ok(true);
+                    }
                 }
             }
             let gained = accepted.len() - before_accepted;
@@ -1092,9 +1111,11 @@ impl crate::Txn<'_> {
                 limit.saturating_mul(4).clamp(64, 1024)
             };
             let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
+            let mut accepted_budget = rizzdb_core::ReadBudget::new(self.statement());
             let mut cutoff_tie: Option<Vec<Value>> = None;
             let mut total_walked = 0usize;
             loop {
+                self.check_cancel()?;
                 let (ix, mut entries) = if desc {
                     self.index_read_rev(i, &cur_range, Some(chunk_size))?
                 } else {
@@ -1130,6 +1151,7 @@ impl crate::Txn<'_> {
                     |k| ties(&ix, k),
                     &mut cutoff_tie,
                     &mut accepted,
+                    &mut accepted_budget,
                 )? {
                     done_after_chunk = true;
                 }

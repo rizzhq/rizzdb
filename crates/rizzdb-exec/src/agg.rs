@@ -113,13 +113,16 @@ impl AggState {
         Self(self.0.with_input(ty))
     }
 
-    /// Configures an integer `SUM` state to finalize as `Decimal(38, 0)` instead of narrowing
-    /// back to `Int64` (used by partial `AVG` pre-aggregation to preserve exact `i128` sums
-    /// without per-row casting).
+    /// Configures a `SUM` state to finalize against `out_type` (e.g. widened `Decimal(38, s)`
+    /// for Stage-1 pre-aggregation or `Decimal(18, s)` for narrow decimal sums so overflow
+    /// consistently returns `NumericOverflow`).
     #[must_use]
-    pub(crate) fn with_widened_int_sum(mut self, widen: bool) -> Self {
-        if let Kind::Sum { widen_int, .. } = &mut self.0 {
-            *widen_int = widen;
+    pub(crate) fn with_sum_output(mut self, out_type: Option<DataType>) -> Self {
+        if let Kind::Sum {
+            out_type: target, ..
+        } = &mut self.0
+        {
+            *target = out_type;
         }
         self
     }
@@ -193,8 +196,9 @@ enum Kind {
         /// Every input so far was `Int64`: the sum is `int8` and may pass `i64` only on the way
         /// (ADR-0058, amended).
         ints: bool,
-        /// When `true`, an integer sum finalizes as `Decimal(38, 0)` instead of checking `i64`.
-        widen_int: bool,
+        /// Optional target output type (`Decimal(38, s)` for widened Stage-1 pre-aggregation or
+        /// `Decimal(18, s)` / `Int64` for standard `SUM` finalization).
+        out_type: Option<DataType>,
     },
     Avg {
         distinct: Option<HashSet<SqlSetKey>>,
@@ -240,13 +244,13 @@ impl Kind {
                 distinct: None,
                 acc: None,
                 ints: true,
-                widen_int: false,
+                out_type: None,
             },
             AggFunc::SumDistinct => Self::Sum {
                 distinct: Some(HashSet::new()),
                 acc: None,
                 ints: true,
-                widen_int: false,
+                out_type: None,
             },
             AggFunc::Avg => Self::Avg {
                 distinct: None,
@@ -321,6 +325,9 @@ impl Kind {
     /// The aggregate over an argument of static type `ty` (`None`: unknown).
     fn with_input(mut self, ty: Option<DataType>) -> Self {
         match &mut self {
+            Self::Sum { out_type, .. } if out_type.is_none() => {
+                *out_type = ty.and_then(DataType::sum_type);
+            }
             Self::Avg { input, .. } => *input = ty,
             Self::ArrayAgg {
                 elem_is_array,
@@ -575,26 +582,23 @@ impl Kind {
             Self::CountDistinct(set) => {
                 Ok(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
             }
-            // An integer sum widens only on the way; its result is `int8` or an overflow,
-            // except when widened to `Decimal(38, 0)` for partial `AVG` pre-aggregation.
             Self::Sum {
-                acc: Some(acc),
-                ints: true,
-                widen_int: true,
+                acc,
+                ints,
+                out_type,
                 ..
-            } => match acc.as_i64() {
-                Some(x) => DataType::decimal(38, 0)
-                    .expect("valid decimal")
-                    .sum_finish(i128::from(x)),
-                None => Ok(acc),
-            },
-            Self::Sum {
-                acc: Some(acc),
-                ints: true,
-                widen_int: false,
-                ..
-            } => acc.finish_int_sum(),
-            Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),
+            } => {
+                let Some(acc) = acc else {
+                    return Ok(Value::Null);
+                };
+                if let Some(target) = out_type {
+                    return target.finish_sum_value(acc);
+                }
+                if ints {
+                    return acc.finish_int_sum();
+                }
+                Ok(acc)
+            }
             Self::Avg { acc, input, .. } => acc.finish(input),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
             Self::BoolAnd(acc) | Self::BoolOr(acc) => Ok(acc.map_or(Value::Null, Value::Bool)),
