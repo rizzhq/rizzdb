@@ -206,7 +206,6 @@ pub(crate) struct OpenedSegment {
     pub(crate) file_ref: FileRef,
     pub(crate) name: String,
     pub(crate) data_start: u64,
-    pub(crate) file_len: u64,
     pub(crate) footer: SegFooter,
 }
 
@@ -289,7 +288,6 @@ pub(crate) fn open_segment(
             file_ref: seg.file,
             name,
             data_start: magic_len,
-            file_len: actual_len,
             footer: SegFooter {
                 meta_offset,
                 row_count,
@@ -382,6 +380,31 @@ pub(crate) fn put_candidates(w: &mut Writer, bm: &Candidates) {
     }
 }
 
+/// Decodes `bm` from fixed-width framing via [`decode_validated_roaring_chunk`], absorbing every
+/// decoded chunk's [`MemoryGuard`] into `guard` so multi-entry blocks and metadata stay
+/// cumulatively bounded by `memory`.
+pub(crate) fn get_candidates_guarded(
+    r: &mut Reader<'_>,
+    file: &str,
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
+    guard: &mut rizzdb_core::MemoryGuard,
+) -> Result<Candidates> {
+    let count = r.u32().map_err(|e| decode_err(file, e))? as usize;
+    let mut out = Candidates::new();
+    let mut prev_hi: Option<u64> = None;
+    for _ in 0..count {
+        let hi = r.u64().map_err(|e| decode_err(file, e))?;
+        let len = r.u32().map_err(|e| decode_err(file, e))? as usize;
+        let bytes = r.bytes(len).map_err(|e| decode_err(file, e))?;
+        let chunk = decode_validated_roaring_chunk(file, bytes, &mut prev_hi, hi, memory, class)?;
+        let (bm, g) = chunk.into_parts();
+        guard.absorb(g);
+        out.push_chunk(hi, bm);
+    }
+    Ok(out)
+}
+
 /// Decodes `bm` from fixed-width framing via [`decode_validated_roaring_chunk`], holding all
 /// decoded [`TrackedRoaring`] guards concurrently so multi-chunk bitmaps stay bounded by `memory`.
 pub(crate) fn get_candidates(
@@ -390,21 +413,8 @@ pub(crate) fn get_candidates(
     memory: &Arc<MemoryManager>,
     class: MemoryClass,
 ) -> Result<Candidates> {
-    let count = r.u32().map_err(|e| decode_err(file, e))? as usize;
-    let mut decoded: Vec<(u64, TrackedRoaring)> = Vec::with_capacity(count.min(r.remaining() / 12));
-    let mut prev_hi: Option<u64> = None;
-    for _ in 0..count {
-        let hi = r.u64().map_err(|e| decode_err(file, e))?;
-        let len = r.u32().map_err(|e| decode_err(file, e))? as usize;
-        let bytes = r.bytes(len).map_err(|e| decode_err(file, e))?;
-        let chunk = decode_validated_roaring_chunk(file, bytes, &mut prev_hi, hi, memory, class)?;
-        decoded.push((hi, chunk));
-    }
-    let mut out = Candidates::new();
-    for (hi, chunk) in decoded {
-        out.push_chunk(hi, chunk.into_bitmap());
-    }
-    Ok(out)
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
+    get_candidates_guarded(r, file, memory, class, &mut guard)
 }
 
 /// Encodes `bm` in varint framing `(count: uvarint, [hi: uvarint64, len: uvarint, roaring_bytes]...)`
@@ -428,20 +438,20 @@ pub(crate) fn encode_candidates_varint(bm: &Candidates, out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes `bm` from varint framing via [`decode_validated_roaring_chunk`], enforcing the same
-/// ascending `hi`, `< 2^16`, and metered Roaring invariants as [`get_candidates`].
-pub(crate) fn decode_candidates_varint(
+/// Decodes `bm` from varint framing via [`decode_validated_roaring_chunk`], absorbing every
+/// decoded chunk's [`MemoryGuard`] into `guard` so multi-entry decodes stay cumulatively bounded.
+pub(crate) fn decode_candidates_varint_guarded(
     buf: &[u8],
     pos: &mut usize,
     file: &str,
     memory: &Arc<MemoryManager>,
     class: MemoryClass,
+    guard: &mut rizzdb_core::MemoryGuard,
 ) -> Result<Candidates> {
     let n_chunks = decode_uvarint(buf, pos)
         .ok_or_else(|| corrupted(file, "truncated candidates chunk count"))?
         as usize;
-    let mut decoded: Vec<(u64, TrackedRoaring)> =
-        Vec::with_capacity(n_chunks.min(buf.len().saturating_sub(*pos) / 4));
+    let mut out = Candidates::new();
     let mut prev_hi: Option<u64> = None;
     for _ in 0..n_chunks {
         let hi = decode_uvarint64(buf, pos)
@@ -462,13 +472,24 @@ pub(crate) fn decode_candidates_varint(
             class,
         )?;
         *pos = end_r;
-        decoded.push((hi, chunk));
-    }
-    let mut out = Candidates::new();
-    for (hi, chunk) in decoded {
-        out.push_chunk(hi, chunk.into_bitmap());
+        let (bm, g) = chunk.into_parts();
+        guard.absorb(g);
+        out.push_chunk(hi, bm);
     }
     Ok(out)
+}
+
+/// Decodes `bm` from varint framing via [`decode_validated_roaring_chunk`], enforcing the same
+/// ascending `hi`, `< 2^16`, and metered Roaring invariants as [`get_candidates`].
+pub(crate) fn decode_candidates_varint(
+    buf: &[u8],
+    pos: &mut usize,
+    file: &str,
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
+) -> Result<Candidates> {
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
+    decode_candidates_varint_guarded(buf, pos, file, memory, class, &mut guard)
 }
 
 /// Encodes a `dirty_by_ts` map using fixed-width [`put_candidates`] framing.
@@ -487,13 +508,15 @@ pub(crate) fn put_dirty_by_ts(
     Ok(())
 }
 
-/// Decodes a `dirty_by_ts` map, enforcing strictly ascending timestamps and metered bitmaps.
-pub(crate) fn get_dirty_by_ts(
+/// Decodes a `dirty_by_ts` map, enforcing strictly ascending timestamps and absorbing all
+/// decoded bitmaps into `guard`.
+pub(crate) fn get_dirty_by_ts_guarded(
     r: &mut Reader<'_>,
     file: &str,
     memory: &Arc<MemoryManager>,
     class: MemoryClass,
     reject_empty: bool,
+    guard: &mut rizzdb_core::MemoryGuard,
 ) -> Result<BTreeMap<Timestamp, Candidates>> {
     let dirty_count = r.u32().map_err(|e| decode_err(file, e))? as usize;
     let mut dirty_by_ts = BTreeMap::new();
@@ -506,7 +529,7 @@ pub(crate) fn get_dirty_by_ts(
             return Err(corrupted(file, "dirty timestamps not strictly ascending"));
         }
         prev_ts = Some(ts);
-        let bm = get_candidates(r, file, memory, class)?;
+        let bm = get_candidates_guarded(r, file, memory, class, guard)?;
         if reject_empty && bm.is_empty() {
             return Err(corrupted(file, "empty dirty bitmap in segment metadata"));
         }
@@ -532,7 +555,8 @@ pub(crate) fn encode_key_block_payload<K>(
     Ok((w.into_bytes(), entry_count))
 }
 
-/// Decodes and validates a `(K, Candidates)` data block payload against its directory summary.
+/// Decodes and validates a `(K, Candidates)` data block payload against its directory summary,
+/// holding a cumulative [`MemoryGuard`] across every decoded entry in the block.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_key_block_entries<K: Ord>(
     file: &str,
@@ -553,6 +577,7 @@ pub(crate) fn decode_key_block_entries<K: Ord>(
             format!("block entry count {count} differs from directory {expected_count}"),
         ));
     }
+    let mut block_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     let mut entries = Vec::with_capacity((count as usize).min(r.remaining() / 2));
     let mut row_sum = 0u64;
     for i in 0..count {
@@ -562,7 +587,7 @@ pub(crate) fn decode_key_block_entries<K: Ord>(
         {
             return Err(corrupted(file, "block keys not strictly ascending"));
         }
-        let bm = get_candidates(&mut r, file, memory, class)?;
+        let bm = get_candidates_guarded(&mut r, file, memory, class, &mut block_guard)?;
         if bm.is_empty() {
             return Err(corrupted(file, "empty bitmap entry in block"));
         }

@@ -445,117 +445,137 @@ fn columnar_scan_memory_bounds_hold_across_4x_row_scaling() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+fn run_derived_and_fts_base_build_workload(dir: &Path, storage: RowStorage, rows: usize) -> usize {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+
+    let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dir).unwrap());
+    let engine = Engine::create(vfs, tight_config(storage)).unwrap();
+    let (docs, _) = engine
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    // Populate high-cardinality strings, unique JSON values, and distinct FTS tokens across
+    // multiple clean runs so parallel base builds exercise per-shard budgeting, overflow splitting,
+    // `Value::heap_bytes()` key accounting, and temp `.seg` spilling under the 2 MiB budget.
+    let pad = "s".repeat(64);
+    for start in (0..rows).step_by(100) {
+        let mut tx = engine.begin();
+        let end = (start + 100).min(rows);
+        for i in start..end {
+            let id = i64::try_from(i).unwrap();
+            let json = rizzdb_core::Json::parse(&format!(
+                r#"{{"tier":"t{id}_{pad}","bucket":{},"tag":"k{id}"}}"#,
+                id % 25,
+            ))
+            .unwrap();
+            let body = format!(
+                "alpha{id} beta{} gamma{} commonword {}",
+                id % 97,
+                id % 53,
+                "token ".repeat(12)
+            );
+            tx.insert(
+                docs,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(&format!("cat_{id:06}_{pad}")),
+                    Value::Json(json),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        engine.lsm_freeze(docs).unwrap();
+        engine.lsm_flush(docs).unwrap();
+    }
+    engine.checkpoint().unwrap();
+
+    let region = Region::new(GLOBAL);
+    let mut peak = 0usize;
+    let (_bm, _) = engine
+        .create_index("docs_cat_bm", docs, ColumnId::new(1))
+        .unwrap();
+    peak = peak.max(live_bytes(&region));
+    let (_jbm, _) = engine
+        .create_json_bitmap_index("docs_meta_jbm", docs, ColumnId::new(2))
+        .unwrap();
+    peak = peak.max(live_bytes(&region));
+    let (_fts, _) = engine
+        .create_fulltext_index("docs_body_fts", docs, vec![ColumnId::new(3)])
+        .unwrap();
+    peak = peak.max(live_bytes(&region));
+
+    let maint_used = engine
+        .memory_manager()
+        .used(MemoryClass::MaintenanceRecovery);
+    assert_eq!(
+        maint_used, 0,
+        "[{storage:?}] MaintenanceRecovery reservation leaked after base builds: {maint_used}"
+    );
+    let hits = engine
+        .fts_search("docs_body_fts", "commonword", 10)
+        .unwrap();
+    assert_eq!(
+        hits.total_hits, rows as u64,
+        "[{storage:?}] expected all {rows} FTS docs"
+    );
+    engine.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    peak
+}
+
 #[test]
 fn derived_and_fts_base_build_memory_bounds_hold_under_tight_budget() {
     let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = workload_base_dir("derived-fts-build");
 
     for storage in [RowStorage::Lsm, RowStorage::Column] {
-        let dir = base.join(format!("{storage:?}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(&dir).unwrap());
-        let engine = Engine::create(vfs, tight_config(storage)).unwrap();
-        let (docs, _) = engine
-            .create_table(TableDefInput {
-                name: "docs".to_owned(),
-                columns: vec![
-                    ColumnDef {
-                        name: "id".to_owned(),
-                        data_type: DataType::Int64,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "cat".to_owned(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "meta".to_owned(),
-                        data_type: DataType::Json,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "body".to_owned(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                    },
-                ],
-                primary_key: vec![ColumnId::ZERO],
-            })
-            .unwrap();
-
-        // Populate enough distinct FTS tokens + JSON paths across multiple clean runs so parallel
-        // base builds exercise wave budgeting and temp `.seg` spilling under the 2 MiB budget.
-        for batch in 0..8i64 {
-            let mut tx = engine.begin();
-            for j in 0..100i64 {
-                let id = batch * 100 + j;
-                let json = rizzdb_core::Json::parse(&format!(
-                    r#"{{"tier":"t{}","bucket":{},"tag":"k{}"}}"#,
-                    id % 8,
-                    id % 25,
-                    id % 40
-                ))
-                .unwrap();
-                let body = format!(
-                    "alpha{id} beta{} gamma{} commonword {}",
-                    id % 97,
-                    id % 53,
-                    "token ".repeat(12)
-                );
-                tx.insert(
-                    docs,
-                    Row::new(vec![
-                        Value::Int64(id),
-                        Value::text(&format!("cat{}", id % 16)),
-                        Value::Json(json),
-                        Value::text(&body),
-                    ]),
-                )
-                .unwrap();
-            }
-            tx.commit().unwrap();
-            engine.lsm_freeze(docs).unwrap();
-            engine.lsm_flush(docs).unwrap();
-        }
-        engine.checkpoint().unwrap();
-
-        let region = Region::new(GLOBAL);
-        let mut peak = 0usize;
-        let (_bm, _) = engine
-            .create_index("docs_cat_bm", docs, ColumnId::new(1))
-            .unwrap();
-        peak = peak.max(live_bytes(&region));
-        let (_jbm, _) = engine
-            .create_json_bitmap_index("docs_meta_jbm", docs, ColumnId::new(2))
-            .unwrap();
-        peak = peak.max(live_bytes(&region));
-        let (_fts, _) = engine
-            .create_fulltext_index("docs_body_fts", docs, vec![ColumnId::new(3)])
-            .unwrap();
-        peak = peak.max(live_bytes(&region));
-
+        let peak_n = run_derived_and_fts_base_build_workload(
+            &base.join(format!("{storage:?}-n")),
+            storage,
+            400,
+        );
+        let peak_4n = run_derived_and_fts_base_build_workload(
+            &base.join(format!("{storage:?}-4n")),
+            storage,
+            1_600,
+        );
         assert!(
-            peak <= CEILING_BYTES,
-            "[{storage:?}] derived+FTS base build peak live heap {peak} exceeded ceiling {CEILING_BYTES}"
+            peak_4n <= CEILING_BYTES,
+            "[{storage:?}] derived+FTS 4*N peak live heap {peak_4n} exceeded ceiling {CEILING_BYTES} (N={peak_n})"
         );
-        let maint_used = engine
-            .memory_manager()
-            .used(MemoryClass::MaintenanceRecovery);
-        assert_eq!(
-            maint_used, 0,
-            "[{storage:?}] MaintenanceRecovery reservation leaked after base builds: {maint_used}"
+        let growth = peak_4n.saturating_sub(peak_n);
+        assert!(
+            growth <= MAX_GROWTH_BYTES,
+            "[{storage:?}] derived+FTS 4*N grew by {growth} bytes over N (N={peak_n}, 4*N={peak_4n}); expected O(1) bound"
         );
-        let hits = engine
-            .fts_search("docs_body_fts", "commonword", 10)
-            .unwrap();
-        assert_eq!(
-            hits.total_hits, 800,
-            "[{storage:?}] expected all 800 FTS docs"
-        );
-        engine.close().unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&base);

@@ -452,7 +452,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         FTable: Fn(TableId) -> Option<(Arc<dyn TableReader>, Option<LsmStorage>)>,
     {
         let mut recovered = Vec::new();
-        let never_closing = || false;
+        let never_closing: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
 
         for (idx_id, def) in live_indexes {
             let idx_id = *idx_id;
@@ -606,7 +606,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                     cache,
                     max_delta_bytes,
                     work_batch,
-                    &never_closing,
+                    Arc::clone(&never_closing),
                     None,
                 );
                 match F::build_base_segment(

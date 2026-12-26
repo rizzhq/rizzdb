@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Bands, ColumnId, DataType, IndexDef, IndexId, MemoryClass, MemoryManager, Result, TableId,
-    Timestamp, Value,
+    Bands, ColumnId, DataType, IndexDef, IndexId, MemoryClass, MemoryGuard, MemoryManager, Result,
+    TableId, Timestamp, Value,
 };
 use rizzdb_log::Vfs;
 use rizzdb_log::codec::{Reader, Writer, get_data_type, get_value, put_data_type, put_value};
@@ -36,8 +36,8 @@ use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_c
 pub use crate::segment::container::FOOTER_LEN;
 use crate::segment::container::{
     SegWriter, decode_err as seg_decode_err, decode_key_block_entries, encode_key_block_payload,
-    get_candidates, get_dirty_by_ts, get_key_block_dir, io_err, open_segment, put_candidates,
-    put_dirty_by_ts, read_crc_block,
+    get_candidates, get_candidates_guarded, get_dirty_by_ts_guarded, get_key_block_dir, io_err,
+    open_segment, put_candidates, put_dirty_by_ts, read_crc_block,
 };
 
 /// One indexed position's schema metadata stored inside a bitmap segment (`ADR-0083`).
@@ -1498,8 +1498,11 @@ fn decode_meta(
     if min_ts > max_ts {
         return Err(corrupted(file, "min_ts > max_ts in segment metadata"));
     }
-    let live_ins = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
-    let live_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let mut meta_guard = MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let live_ins =
+        get_candidates_guarded(&mut r, file, memory, MemoryClass::Query, &mut meta_guard)?;
+    let live_del =
+        get_candidates_guarded(&mut r, file, memory, MemoryClass::Query, &mut meta_guard)?;
     if is_base && !live_del.is_empty() {
         return Err(corrupted(file, "base segment has non-empty live_del"));
     }
@@ -1553,7 +1556,14 @@ fn decode_meta(
         if is_base && !del_blocks.is_empty() {
             return Err(corrupted(file, "base segment has non-empty del_blocks"));
         }
-        let dirty_by_ts = get_dirty_by_ts(&mut r, file, memory, MemoryClass::Query, true)?;
+        let dirty_by_ts = get_dirty_by_ts_guarded(
+            &mut r,
+            file,
+            memory,
+            MemoryClass::Query,
+            true,
+            &mut meta_guard,
+        )?;
         let level_trees = if version >= FORMAT_VERSION {
             let lt = get_level_trees(file, &mut r, &add_blocks, data_start, data_end)?;
             if !is_base && !lt.is_empty() {

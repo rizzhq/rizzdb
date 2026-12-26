@@ -409,6 +409,12 @@ impl TrackedRoaring {
     pub fn into_bitmap(self) -> RoaringBitmap {
         self.bitmap
     }
+
+    /// Consumes the wrapper and returns `(RoaringBitmap, MemoryGuard)` so callers can transfer
+    /// the reservation into a cumulative block or metadata [`MemoryGuard`] without releasing it.
+    pub fn into_parts(self) -> (RoaringBitmap, MemoryGuard) {
+        (self.bitmap, self.guard)
+    }
 }
 
 impl Deref for TrackedRoaring {

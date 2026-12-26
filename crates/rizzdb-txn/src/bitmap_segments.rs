@@ -480,54 +480,45 @@ impl SegmentFamily for BitmapFamily {
             if all_groups.is_empty() {
                 return Ok(None);
             }
-            let workers = executor.map_or(0, Executor::concurrent_workers);
-            let max_workers = if workers >= 1 {
-                (1 + workers).min(8)
-            } else {
-                1
-            };
             let pos_owned: Vec<BitmapColumn> = positions.to_vec();
-            let mut cursor_idx = 0usize;
-            while cursor_idx < all_groups.len() {
-                ctx.check_closing()?;
-                ctx.maybe_spill_concurrent_deltas()?;
-                let (wave_budget, _wave_guard) =
-                    ctx.reserve_build_wave(&consumer, max_spill_cap, MIN_BITMAP_BUILD_BYTES);
-                let budget_workers =
-                    (wave_budget / (MIN_BITMAP_BUILD_BYTES as usize)).clamp(1, max_workers);
-                let groups_per_wave = if wave_budget <= 256 * 1024 {
-                    (budget_workers * 2).max(1)
-                } else {
-                    (budget_workers * 16).max(16)
-                };
-                let end_idx = (cursor_idx + groups_per_wave).min(all_groups.len());
-                let wave = &all_groups[cursor_idx..end_idx];
-                cursor_idx = end_idx;
-
-                let num_shards = budget_workers.min(wave.len()).max(1);
-                let mut tasks = Vec::with_capacity(num_shards);
-                for s in 0..num_shards {
-                    let start = (s * wave.len()) / num_shards;
-                    let end = ((s + 1) * wave.len()) / num_shards;
-                    let slice = wave[start..end].to_vec();
+            crate::seg_store::run_clean_run_waves(
+                ctx,
+                &consumer,
+                executor,
+                def.id,
+                &all_groups,
+                max_spill_cap,
+                MIN_BITMAP_BUILD_BYTES,
+                |slice, per_shard_budget, closing| {
                     let slots = proj_slots.clone();
                     let pos_defs = pos_owned.clone();
-                    tasks.push(move || build_bitmap_shard_from_groups(&slice, &slots, &pos_defs));
-                }
-                let shards =
-                    crate::executor::run_parallel(executor, crate::TaskName::Build(def.id), tasks)?;
-                drop(_wave_guard);
-                let cur_cap = consumer
-                    .fair_budget(MIN_BITMAP_BUILD_BYTES)
-                    .min(max_spill_cap);
-                for shard in shards {
-                    acc.merge_from(shard);
-                    let est = acc.approx_bytes();
-                    if est >= cur_cap || !mem_guard.try_resize(est) {
-                        spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
+                    Box::new(move || {
+                        let (shard, consumed) = build_bitmap_shard_from_groups(
+                            &slice,
+                            &slots,
+                            &pos_defs,
+                            per_shard_budget,
+                            &*closing,
+                        )?;
+                        let est = shard.approx_bytes();
+                        Ok((shard, consumed, est))
+                    })
+                },
+                |shards, _is_final| {
+                    let cur_cap = consumer
+                        .fair_budget(MIN_BITMAP_BUILD_BYTES)
+                        .min(max_spill_cap);
+                    for shard in shards {
+                        ctx.check_closing()?;
+                        acc.merge_from(shard);
+                        let est = acc.approx_bytes();
+                        if est >= cur_cap || !mem_guard.try_resize(est) {
+                            spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
+                        }
                     }
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
 
         if !used_clean_runs {
@@ -661,11 +652,30 @@ impl BitmapBulkBuilder {
             .saturating_add((row_ids.len() as u64).saturating_mul(2));
     }
 
+    fn insert_single(&mut self, p_idx: usize, key: Value, rid: u64) {
+        let key_bytes = 64u64.saturating_add(key.heap_bytes() as u64);
+        match self.positions[p_idx].entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                e.get_mut().insert(rid);
+                self.approx_bytes = self.approx_bytes.saturating_add(2);
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let mut bm = Candidates::new();
+                bm.insert(rid);
+                e.insert(bm);
+                self.approx_bytes = self
+                    .approx_bytes
+                    .saturating_add(key_bytes.saturating_add(2));
+            }
+        }
+    }
+
     fn merge_entry(&mut self, p_idx: usize, key: Value, bm: Candidates) {
         if bm.is_empty() {
             return;
         }
         let added = bm.len();
+        let key_bytes = 64u64.saturating_add(key.heap_bytes() as u64);
         match self.positions[p_idx].entry(key) {
             std::collections::btree_map::Entry::Occupied(mut e) => {
                 e.get_mut().or_assign(&bm);
@@ -675,7 +685,7 @@ impl BitmapBulkBuilder {
                 e.insert(bm);
                 self.approx_bytes = self
                     .approx_bytes
-                    .saturating_add(64u64.saturating_add(added.saturating_mul(2)));
+                    .saturating_add(key_bytes.saturating_add(added.saturating_mul(2)));
             }
         }
     }
@@ -768,22 +778,16 @@ impl BitmapBulkBuilder {
                 } else {
                     for (j, &rid) in row_ids.iter().enumerate() {
                         let code = pos_def.code_of(&col.get(j));
-                        self.positions[p_idx].entry(code).or_default().insert(rid);
+                        self.insert_single(p_idx, code, rid);
                     }
-                    self.approx_bytes = self
-                        .approx_bytes
-                        .saturating_add((row_ids.len() as u64).saturating_mul(2));
                     return;
                 }
             }
             _ => {
                 for (j, &rid) in row_ids.iter().enumerate() {
                     let code = pos_def.code_of(&col.get(j));
-                    self.positions[p_idx].entry(code).or_default().insert(rid);
+                    self.insert_single(p_idx, code, rid);
                 }
-                self.approx_bytes = self
-                    .approx_bytes
-                    .saturating_add((row_ids.len() as u64).saturating_mul(2));
                 return;
             }
         }
@@ -856,34 +860,43 @@ fn build_bitmap_shard_from_groups(
     groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
     proj_slots: &[usize],
     positions: &[BitmapColumn],
-) -> Result<BitmapBulkBuilder> {
+    max_build_bytes: u64,
+    closing: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(BitmapBulkBuilder, usize)> {
     let mut builder = BitmapBulkBuilder::new(positions.len());
     let mut doc_ids_u32: Vec<u32> = Vec::new();
     let mut row_ids: Vec<u64> = Vec::new();
-    for (run, g_idx) in groups {
+    let mut consumed = 0usize;
+    for (idx, (run, g_idx)) in groups.iter().enumerate() {
+        if closing() {
+            return Err(Error::Closed);
+        }
         let dir = run.groups()?;
         let g = &dir[*g_idx];
         crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
-        if doc_ids_u32.is_empty() {
-            continue;
+        if !doc_ids_u32.is_empty() {
+            row_ids.clear();
+            row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
+            builder.add_live_rows(&row_ids);
+            for (p_idx, (&slot, pos_def)) in proj_slots.iter().zip(positions.iter()).enumerate() {
+                let chunk =
+                    run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+                let col =
+                    chunk
+                        .slot()
+                        .decode_all_column()
+                        .map_err(|reason| Error::StorageCorrupted {
+                            file: run.name().to_owned(),
+                            offset: 0,
+                            reason,
+                        })?;
+                builder.add_column_rows(p_idx, pos_def, &col, &row_ids);
+            }
         }
-        row_ids.clear();
-        row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
-        builder.add_live_rows(&row_ids);
-        for (p_idx, (&slot, pos_def)) in proj_slots.iter().zip(positions.iter()).enumerate() {
-            let chunk =
-                run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
-            let col =
-                chunk
-                    .slot()
-                    .decode_all_column()
-                    .map_err(|reason| Error::StorageCorrupted {
-                        file: run.name().to_owned(),
-                        offset: 0,
-                        reason,
-                    })?;
-            builder.add_column_rows(p_idx, pos_def, &col, &row_ids);
+        consumed = idx + 1;
+        if builder.approx_bytes() >= max_build_bytes {
+            break;
         }
     }
-    Ok(builder)
+    Ok((builder, consumed))
 }

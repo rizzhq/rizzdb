@@ -1054,6 +1054,12 @@ pub fn decode_posting64_blob(
         let doc_id = if i == 0 {
             delta
         } else {
+            if delta == 0 {
+                return Err(corrupted(
+                    file,
+                    "fts extra_tf doc_ids not strictly ascending",
+                ));
+            }
             prev_doc
                 .checked_add(delta)
                 .ok_or_else(|| corrupted(file, "fts extra_tf doc_id overflow"))?
@@ -1100,48 +1106,103 @@ pub(crate) fn encode_positions64_blob(pl: &PositionList64, out: &mut Vec<u8>) {
     out.extend_from_slice(&crc.to_le_bytes());
 }
 
-/// Decodes a CRC-32C-checked `PositionList64` blob.
-pub fn decode_positions64_blob(raw: &[u8]) -> Option<PositionList64> {
+/// Decodes a CRC-32C-checked `PositionList64` blob while charging decoded vector bytes to
+/// `memory` under `class`.
+pub fn decode_positions64_blob_metered(
+    file: &str,
+    raw: &[u8],
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
+) -> Result<PositionList64> {
     if raw.len() < 5 {
-        return None;
+        return Err(corrupted(file, "truncated fts positions blob"));
     }
     let body_len = raw.len() - 4;
-    let expected = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
+    let expected = u32::from_le_bytes(raw[body_len..].try_into().expect("4 bytes"));
     if crc32c(&raw[..body_len]) != expected {
-        return None;
+        return Err(corrupted(file, "fts positions blob crc mismatch"));
     }
     let body = &raw[..body_len];
     let mut pos = 0usize;
-    let n_docs = decode_uvarint(body, &mut pos)? as usize;
+    let n_docs = decode_uvarint(body, &mut pos)
+        .ok_or_else(|| corrupted(file, "truncated fts positions doc count"))?
+        as usize;
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     let cap_docs = n_docs.min(body.len().saturating_sub(pos) / 2);
+    let init_bytes = cap_docs
+        .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<u32>() * 2)
+        .saturating_add(std::mem::size_of::<u32>()) as u64;
+    if !guard.try_grow(init_bytes) {
+        return Err(guard.budget_exceeded_error(init_bytes));
+    }
     let mut doc_ids = Vec::with_capacity(cap_docs);
     let mut offsets = Vec::with_capacity(cap_docs + 1);
     let mut positions = Vec::with_capacity(cap_docs);
     offsets.push(0);
     let mut prev_doc = 0u64;
     for i in 0..n_docs {
-        let delta = decode_uvarint64(body, &mut pos)?;
+        let delta = decode_uvarint64(body, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts positions doc delta"))?;
         let doc_id = if i == 0 {
             delta
         } else {
-            prev_doc.checked_add(delta)?
+            if delta == 0 {
+                return Err(corrupted(
+                    file,
+                    "fts positions doc_ids not strictly ascending",
+                ));
+            }
+            prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| corrupted(file, "fts positions doc_id overflow"))?
         };
         prev_doc = doc_id;
-        let n_pos = decode_uvarint(body, &mut pos)? as usize;
+        let n_pos = decode_uvarint(body, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts positions count"))?
+            as usize;
+        if n_pos > body.len().saturating_sub(pos) {
+            return Err(corrupted(
+                file,
+                "fts positions count exceeds remaining bytes",
+            ));
+        }
+        let add_bytes = (n_pos as u64)
+            .saturating_mul(std::mem::size_of::<u32>() as u64)
+            .saturating_add((std::mem::size_of::<u64>() + std::mem::size_of::<u32>()) as u64);
+        let cur_need = (doc_ids.len() as u64 + 1)
+            .saturating_mul((std::mem::size_of::<u64>() + std::mem::size_of::<u32>()) as u64)
+            .saturating_add((positions.len() as u64).saturating_mul(4))
+            .saturating_add(add_bytes);
+        if cur_need > guard.bytes() {
+            let grow = cur_need - guard.bytes();
+            if !guard.try_grow(grow) {
+                return Err(guard.budget_exceeded_error(grow));
+            }
+        }
         let mut prev_p = 0u32;
         for j in 0..n_pos {
-            let pd = decode_uvarint(body, &mut pos)?;
-            let p = if j == 0 { pd } else { prev_p.checked_add(pd)? };
+            let pd = decode_uvarint(body, &mut pos)
+                .ok_or_else(|| corrupted(file, "truncated fts position delta"))?;
+            let p = if j == 0 {
+                pd
+            } else {
+                prev_p
+                    .checked_add(pd)
+                    .ok_or_else(|| corrupted(file, "fts position overflow"))?
+            };
             prev_p = p;
             positions.push(p);
         }
         doc_ids.push(doc_id);
-        offsets.push(u32::try_from(positions.len()).ok()?);
+        offsets.push(
+            u32::try_from(positions.len())
+                .map_err(|_| corrupted(file, "fts positions offset exceeds u32"))?,
+        );
     }
     if pos != body_len {
-        return None;
+        return Err(corrupted(file, "trailing bytes in fts positions blob"));
     }
-    Some(PositionList64 {
+    Ok(PositionList64 {
         doc_ids,
         offsets,
         positions,
@@ -1692,5 +1753,106 @@ mod tests {
             matches!(err, Error::MemoryBudgetExceeded { .. }),
             "expected MemoryBudgetExceeded, got {err:?}"
         );
+    }
+
+    #[test]
+    fn fts_decode_positions_metered_enforces_budget_and_ascending() {
+        let mut doc_ids = Vec::with_capacity(200);
+        let mut offsets = Vec::with_capacity(201);
+        let mut positions = Vec::with_capacity(800);
+        offsets.push(0);
+        for doc in 1..=200u64 {
+            doc_ids.push(doc);
+            positions.extend_from_slice(&[0, 3, 7, 15]);
+            offsets.push(positions.len() as u32);
+        }
+        let pl = PositionList64 {
+            doc_ids,
+            offsets,
+            positions,
+        };
+        let mut raw = Vec::new();
+        encode_positions64_blob(&pl, &mut raw);
+        let tiny = MemoryManager::new(16);
+        let err = decode_positions64_blob_metered("tight.seg", &raw, &tiny, MemoryClass::Query)
+            .expect_err("tight budget must reject positions decode");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+        let ok = decode_positions64_blob_metered(
+            "ok.seg",
+            &raw,
+            &MemoryManager::unlimited(),
+            MemoryClass::Query,
+        )
+        .expect("unlimited decode");
+        assert_eq!(ok.doc_ids.len(), 200);
+
+        // Craft duplicate doc_id (delta == 0 for i == 1).
+        let mut dup = Vec::new();
+        encode_uvarint(2, &mut dup); // n_docs = 2
+        encode_uvarint64(5, &mut dup); // doc 0 = 5
+        encode_uvarint(1, &mut dup); // 1 position
+        encode_uvarint(0, &mut dup);
+        encode_uvarint64(0, &mut dup); // doc 1 delta = 0 (invalid)
+        encode_uvarint(1, &mut dup);
+        encode_uvarint(1, &mut dup);
+        let crc = crc32c(&dup);
+        dup.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            decode_positions64_blob_metered(
+                "dup.seg",
+                &dup,
+                &MemoryManager::unlimited(),
+                MemoryClass::Query,
+            ),
+            Err(Error::CheckpointCorrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn fts_decode_doc_len_rejects_overflow_and_zero_count() {
+        // Dense block with first_doc_id = u64::MAX, count = 2 would wrap in FtsDocLenCursor.
+        let mut dense_overflow = Vec::new();
+        dense_overflow.push(0u8); // kind = dense
+        dense_overflow.extend_from_slice(&u64::MAX.to_le_bytes());
+        dense_overflow.extend_from_slice(&2u32.to_le_bytes());
+        dense_overflow.extend_from_slice(&10u16.to_le_bytes());
+        dense_overflow.extend_from_slice(&12u16.to_le_bytes());
+        let crc = crc32c(&dense_overflow);
+        dense_overflow.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            format::decode_doc_len_block("overflow.seg", &dense_overflow),
+            Err(Error::StorageCorrupted { .. })
+        ));
+
+        // Dense block with count = 0 must be rejected.
+        let mut dense_zero = Vec::new();
+        dense_zero.push(0u8);
+        dense_zero.extend_from_slice(&0u64.to_le_bytes());
+        dense_zero.extend_from_slice(&0u32.to_le_bytes());
+        dense_zero.extend_from_slice(&0u16.to_le_bytes());
+        let crc0 = crc32c(&dense_zero);
+        dense_zero.extend_from_slice(&crc0.to_le_bytes());
+        assert!(matches!(
+            format::decode_doc_len_block("zero.seg", &dense_zero),
+            Err(Error::StorageCorrupted { .. })
+        ));
+
+        // Sparse block with duplicate doc_id (delta == 0 for i == 1) must be rejected.
+        let mut sparse_dup = Vec::new();
+        sparse_dup.push(1u8); // kind = sparse
+        encode_uvarint(2, &mut sparse_dup);
+        encode_uvarint64(7, &mut sparse_dup);
+        sparse_dup.extend_from_slice(&5u16.to_le_bytes());
+        encode_uvarint64(0, &mut sparse_dup); // duplicate doc_id
+        sparse_dup.extend_from_slice(&6u16.to_le_bytes());
+        let crc_s = crc32c(&sparse_dup);
+        sparse_dup.extend_from_slice(&crc_s.to_le_bytes());
+        assert!(matches!(
+            format::decode_doc_len_block("sparse_dup.seg", &sparse_dup),
+            Err(Error::StorageCorrupted { .. })
+        ));
     }
 }

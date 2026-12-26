@@ -342,13 +342,16 @@ impl BitmapSnapshot {
 
     /// Computes exact clean counts per value at `pos` over clean row set `clean` (or all rows
     /// excluding `x` when `clean` is `None`), using signed `i64` accumulation across base +
-    /// deltas + frozen + active with zero bitmap cloning (`ADR-0083`).
+    /// deltas + frozen + active with zero bitmap cloning (`ADR-0083`), bounded by `rc`.
     pub fn clean_value_counts(
         &self,
         pos: usize,
         clean: Option<&DenseCandidates>,
         x: &Candidates,
+        rc: &dyn Resources,
     ) -> Result<BTreeMap<Value, usize>> {
+        rc.check_cancel()?;
+        let mut held = rizzdb_core::ctx::Reservation::new(rc);
         let count_cand = |bm: &Candidates| -> u64 {
             match clean {
                 Some(dc) => dc.and_len_candidates(bm),
@@ -365,10 +368,19 @@ impl BitmapSnapshot {
             let mut out = BTreeMap::new();
             if let Some(base) = &self.base {
                 for entry in base.blocks(pos, Polarity::Add) {
+                    rc.check_cancel()?;
                     let block = base.read_block(entry)?;
-                    for (v, bm) in &block.entries {
+                    for (i, (v, bm)) in block.entries.iter().enumerate() {
+                        if i.is_multiple_of(256) {
+                            rc.check_cancel()?;
+                        }
                         let n = count_cand(bm);
                         if n > 0 {
+                            if !out.contains_key(v) {
+                                held.grow(
+                                    rizzdb_core::query_memory::value_bytes(v).saturating_add(64),
+                                )?;
+                            }
                             out.insert(v.clone(), usize::try_from(n).expect("fits usize"));
                         }
                     }
@@ -378,6 +390,19 @@ impl BitmapSnapshot {
         }
 
         let mut acc: BTreeMap<Value, i64> = BTreeMap::new();
+        let add_acc = |acc: &mut BTreeMap<Value, i64>,
+                       held: &mut rizzdb_core::ctx::Reservation<'_>,
+                       v: &Value,
+                       delta: i64|
+         -> Result<()> {
+            if let Some(cur) = acc.get_mut(v) {
+                *cur += delta;
+            } else {
+                held.grow(rizzdb_core::query_memory::value_bytes(v).saturating_add(64))?;
+                acc.insert(v.clone(), delta);
+            }
+            Ok(())
+        };
         let count_pbm = |bm: &crate::pbitmap::PBitmap| -> u64 {
             match clean {
                 Some(dc) => dc.and_len(bm),
@@ -388,11 +413,15 @@ impl BitmapSnapshot {
 
         if let Some(base) = &self.base {
             for entry in base.blocks(pos, Polarity::Add) {
+                rc.check_cancel()?;
                 let block = base.read_block(entry)?;
-                for (v, bm) in &block.entries {
+                for (i, (v, bm)) in block.entries.iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
                     let n = count_cand(bm);
                     if n > 0 {
-                        *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                        add_acc(&mut acc, &mut held, v, i64::try_from(n).expect("fits i64"))?;
                     }
                 }
             }
@@ -400,50 +429,71 @@ impl BitmapSnapshot {
 
         for d in &self.deltas {
             for entry in d.blocks(pos, Polarity::Add) {
+                rc.check_cancel()?;
                 let block = d.read_block(entry)?;
-                for (v, bm) in &block.entries {
+                for (i, (v, bm)) in block.entries.iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
                     let n = count_cand(bm);
                     if n > 0 {
-                        *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                        add_acc(&mut acc, &mut held, v, i64::try_from(n).expect("fits i64"))?;
                     }
                 }
             }
             for entry in d.blocks(pos, Polarity::Del) {
+                rc.check_cancel()?;
                 let block = d.read_block(entry)?;
-                for (v, bm) in &block.entries {
+                for (i, (v, bm)) in block.entries.iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
                     let n = count_cand(bm);
                     if n > 0 {
-                        *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+                        add_acc(&mut acc, &mut held, v, -i64::try_from(n).expect("fits i64"))?;
                     }
                 }
             }
         }
 
         for f in &self.frozen {
-            for (v, bm) in f.positions[pos].add.iter() {
+            rc.check_cancel()?;
+            for (i, (v, bm)) in f.positions[pos].add.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    rc.check_cancel()?;
+                }
                 let n = count_pbm(bm);
                 if n > 0 {
-                    *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                    add_acc(&mut acc, &mut held, v, i64::try_from(n).expect("fits i64"))?;
                 }
             }
-            for (v, bm) in f.positions[pos].del.iter() {
+            for (i, (v, bm)) in f.positions[pos].del.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    rc.check_cancel()?;
+                }
                 let n = count_pbm(bm);
                 if n > 0 {
-                    *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+                    add_acc(&mut acc, &mut held, v, -i64::try_from(n).expect("fits i64"))?;
                 }
             }
         }
 
-        for (v, bm) in self.active.positions[pos].add.iter() {
+        for (i, (v, bm)) in self.active.positions[pos].add.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                rc.check_cancel()?;
+            }
             let n = count_pbm(bm);
             if n > 0 {
-                *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                add_acc(&mut acc, &mut held, v, i64::try_from(n).expect("fits i64"))?;
             }
         }
-        for (v, bm) in self.active.positions[pos].del.iter() {
+        for (i, (v, bm)) in self.active.positions[pos].del.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                rc.check_cancel()?;
+            }
             let n = count_pbm(bm);
             if n > 0 {
-                *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+                add_acc(&mut acc, &mut held, v, -i64::try_from(n).expect("fits i64"))?;
             }
         }
 
@@ -657,7 +707,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     for (c, key) in r.counts.iter().zip(&keys) {
         let clean = e_by_key[key].1.as_ref();
         let snap = &sets.roots[&c.index];
-        columns.push(snap.clean_value_counts(usize::from(c.position), clean, &x)?);
+        columns.push(snap.clean_value_counts(usize::from(c.position), clean, &x, res)?);
     }
 
     let mut matched = match e_all {

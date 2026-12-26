@@ -44,15 +44,25 @@ impl EngineInner {
     pub(super) fn verify_cross_structures_with_vfs(
         &self,
         ro: &Txn,
-        blob_vfs: &dyn Vfs,
+        _blob_vfs: &dyn Vfs,
         verified_blobs: &HashMap<FileId, FileRef>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
         report: &mut VerifyReport,
-    ) {
+    ) -> rizzdb_core::Result<()> {
+        let check_cancel = || -> rizzdb_core::Result<()> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Error::QueryCancelled {
+                    reason: "VERIFY cancelled".to_owned(),
+                });
+            }
+            Ok(())
+        };
         let read_ts = ro.snapshot.read_ts;
         let mut tables = ro.live_tables();
         tables.sort_by_key(|t| t.id);
 
         for table_def in &tables {
+            check_cancel()?;
             report.tables_checked += 1;
             let mut indexes = ro.indexes_of(table_def.id);
             indexes.sort_by_key(|d| d.id);
@@ -107,26 +117,25 @@ impl EngineInner {
             let mut table_row_count = 0u64;
             let scan_res = ro.scan_chunks_raw(table_def.id, |chunk: Vec<(RowId, Row)>| {
                 for (rid, raw_row) in chunk {
+                    if table_row_count.is_multiple_of(64) {
+                        check_cancel()?;
+                    }
                     table_row_count += 1;
-                    let raw_blob_failed = verify_row_blobs(
-                        table_def,
-                        rid,
-                        &raw_row,
-                        blob_vfs,
-                        verified_blobs,
-                        &self.lsm_env.memory,
-                        report,
-                    );
+                    // Validate blob registration/bounds first, then read and CRC-verify each
+                    // blob exactly once through the pooled `VfsBlobReader` inside `resolve_row`.
+                    let raw_blob_failed =
+                        verify_row_blob_bounds(table_def, rid, &raw_row, verified_blobs, report);
+                    if raw_blob_failed {
+                        continue;
+                    }
                     let row = match ro.resolve_row(raw_row) {
                         Ok(r) => r,
                         Err(e) => {
-                            if !raw_blob_failed {
-                                report.findings.push(VerifyFinding {
-                                    kind: VerifyFindingKind::BlobCorrupted,
-                                    target: table_def.name.clone(),
-                                    detail: format!("failed to resolve row {:?}: {e}", rid),
-                                });
-                            }
+                            report.findings.push(VerifyFinding {
+                                kind: VerifyFindingKind::BlobCorrupted,
+                                target: table_def.name.clone(),
+                                detail: format!("failed to resolve row {:?}: {e}", rid),
+                            });
                             continue;
                         }
                     };
@@ -151,11 +160,16 @@ impl EngineInner {
             });
 
             if let Err(e) = scan_res {
+                if matches!(e, Error::QueryCancelled { .. }) {
+                    return Err(e);
+                }
                 push_scan_error_finding(table_def, &e, report);
                 continue;
             }
 
+            check_cancel()?;
             verify_ordered_index_counts(ro, table_def, &ordered_ixs, table_row_count, report);
+            check_cancel()?;
             verify_bitmap_indexes(
                 ro,
                 table_def,
@@ -164,6 +178,7 @@ impl EngineInner {
                 table_row_count,
                 report,
             );
+            check_cancel()?;
             verify_json_bitmap_indexes(
                 ro,
                 table_def,
@@ -172,8 +187,10 @@ impl EngineInner {
                 table_row_count,
                 report,
             );
+            check_cancel()?;
             verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, report);
         }
+        Ok(())
     }
 }
 
@@ -213,19 +230,17 @@ fn collect_ordered_indexes<'a>(
         .collect()
 }
 
-/// Checks out-of-row `.blb` references BEFORE resolving the row (`ADR-0101`).
-#[allow(clippy::too_many_arguments)]
-fn verify_row_blobs(
+/// Checks out-of-row `.blb` registration & bounds BEFORE resolving the row via pooled
+/// `VfsBlobReader` (`ADR-0101`, `ADR-0106`).
+fn verify_row_blob_bounds(
     table_def: &TableDef,
     rid: RowId,
     raw_row: &Row,
-    blob_vfs: &dyn Vfs,
     verified_blobs: &HashMap<FileId, FileRef>,
-    memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
     report: &mut VerifyReport,
 ) -> bool {
     let mut raw_blob_failed = false;
-    for &(_, kind, bref) in raw_row.blobs() {
+    for &(_, _kind, bref) in raw_row.blobs() {
         let fid = FileId(bref.file_id);
         let bname = file_name(fid, FileKind::Blob);
         match verified_blobs.get(&fid) {
@@ -250,15 +265,6 @@ fn verify_row_blobs(
                             "table {} row {:?} blob ref offset={} len={} exceeds file len {}",
                             table_def.name, rid, bref.offset, bref.len, fref.len
                         ),
-                    });
-                } else if let Err(e) =
-                    rizzdb_log::blob::read_blob_metered(blob_vfs, kind, bref, memory)
-                {
-                    raw_blob_failed = true;
-                    report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::BlobCorrupted,
-                        target: bname,
-                        detail: e.to_string(),
                     });
                 }
             }
@@ -671,5 +677,83 @@ fn verify_fts_indexes(
                 Ok(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, Value};
+    use rizzdb_log::{SimVfs, Vfs};
+
+    use crate::{Engine, EngineConfig, Maintenance, VerifyOptions};
+
+    #[test]
+    fn verify_cross_structures_cancels_and_resolves_out_of_row_blobs_via_pool() {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0));
+        let cfg = EngineConfig {
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).expect("create engine");
+        let (tbl, _) = engine
+            .create_table(TableDefInput {
+                name: "blobs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "payload".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .expect("create table");
+        // Insert rows with large text values so out-of-row `.blb` storage is exercised.
+        let large_text = "b".repeat(80 * 1024);
+        let mut tx = engine.begin();
+        for i in 0..8i64 {
+            tx.insert(
+                tbl,
+                Row::new(vec![Value::Int64(i), Value::text(&large_text)]),
+            )
+            .expect("insert");
+        }
+        tx.commit().expect("commit").expect("committed");
+        engine.checkpoint_flushing().expect("checkpoint");
+
+        // Normal full verify must succeed with zero findings across out-of-row blobs.
+        let report = engine.verify(VerifyOptions::default()).expect("verify");
+        assert!(
+            report.findings.is_empty(),
+            "expected zero verify findings, got {:?}",
+            report.findings
+        );
+        assert_eq!(report.tables_checked, 1);
+
+        // Pre-set cancellation flag directly inside cross-structure verification.
+        let ro = engine.begin_read_only();
+        let cancel = AtomicBool::new(true);
+        let mut report2 = crate::VerifyReport::default();
+        let err = engine
+            .inner
+            .verify_cross_structures_with_vfs(
+                &ro,
+                engine.inner.vfs.as_ref(),
+                &std::collections::HashMap::new(),
+                Some(&cancel),
+                &mut report2,
+            )
+            .expect_err("cross-structure verify must honour cancellation");
+        assert!(matches!(err, Error::QueryCancelled { .. }));
+        drop(ro);
+        engine.close().expect("close");
     }
 }

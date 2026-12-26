@@ -87,7 +87,7 @@ pub(crate) struct CloseState {
     /// Set once on an unrecoverable durability/commit failure (Release); read with Acquire.
     poisoned: AtomicBool,
     /// Set once by `Engine::drop` (Release), before the barrier; read with Acquire.
-    closed: AtomicBool,
+    closed: std::sync::Arc<AtomicBool>,
     /// The storage gate: shared by entry points, exclusive only for the close's barrier.
     gate: RwLock<()>,
     /// **Test only:** outermost acquisitions of the shared side.
@@ -116,7 +116,7 @@ impl Default for CloseState {
     fn default() -> Self {
         Self {
             poisoned: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: std::sync::Arc::new(AtomicBool::new(false)),
             gate: RwLock::new(()),
             #[cfg(test)]
             outermost: std::sync::atomic::AtomicU64::new(0),
@@ -147,6 +147,11 @@ impl CloseState {
     /// Underlying poison flag for `PoisonOnUnwind` and `pipeline::Marks`.
     pub(crate) fn poison_flag(&self) -> &AtomicBool {
         &self.poisoned
+    }
+
+    /// Shared handle to the `closed` flag for `'static` background worker tasks.
+    pub(crate) fn closed_flag(&self) -> std::sync::Arc<AtomicBool> {
+        std::sync::Arc::clone(&self.closed)
     }
 
     /// Whether the engine was closed (Acquire).

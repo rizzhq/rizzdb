@@ -260,10 +260,11 @@ impl Engine {
 
                 if options.check_cross_structures {
                     let ro = overlay.inner.begin_read_only();
-                    overlay.inner.verify_cross_structures_with_vfs(
+                    let _ = overlay.inner.verify_cross_structures_with_vfs(
                         &ro,
                         ro_vfs.as_ref(),
                         &verified_blobs,
+                        None,
                         &mut report,
                     );
                 }
