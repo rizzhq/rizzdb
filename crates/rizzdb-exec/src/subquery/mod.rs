@@ -901,8 +901,14 @@ fn eval_with_subqueries<'a>(
     let mut empty_from_cache: Option<bool> = None;
     for sub in subs {
         env.rc.check_cancel()?;
-        let soft_in = matches!(sub.kind, Kind::In(false)) && select.from.is_some();
-        match sub.value_inner(env, storage, soft_in) {
+        let soft_in = matches!(sub.kind, Kind::In(false))
+            && select.from.is_some()
+            && storage.create_spill_file().is_some();
+        let eval_res = {
+            let _spec = soft_in.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            sub.value_inner(env, storage, soft_in)
+        };
+        match eval_res {
             Ok(SubEval::Done(v, set, res)) => {
                 values.push(v);
                 sets.push(set);
@@ -922,6 +928,13 @@ fn eval_with_subqueries<'a>(
                 values.push(v);
                 sets.push(set);
                 sub_held.push(res);
+            }
+            Err(e @ Error::MemoryBudgetExceeded { .. }) if soft_in => {
+                if let Some(semi_stmt) = try_rewrite_uncorrelated_in_to_semi(select, columns) {
+                    drop(sub_held);
+                    return Ok((semi_stmt, Vec::new()));
+                }
+                return Err(e);
             }
             Err(e @ Error::CardinalityViolation { .. })
                 if sub.skip_on_empty_from && select.from.is_some() =>

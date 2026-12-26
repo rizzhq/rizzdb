@@ -131,6 +131,14 @@ impl Resources for QueryCtxBudget {
     fn statement_micros(&self) -> i64 {
         self.statement.get().statement_micros()
     }
+
+    fn enter_speculative_raw(&self) {
+        self.statement.get().enter_speculative_raw();
+    }
+
+    fn exit_speculative_raw(&self) {
+        self.statement.get().exit_speculative_raw();
+    }
 }
 
 /// A statement's memory account, cancel state and statement time.
@@ -254,6 +262,14 @@ impl Resources for QueryCtx {
             _ => self.budget.statement.get().statement_micros(),
         })
     }
+
+    fn enter_speculative_raw(&self) {
+        self.budget.enter_speculative_raw();
+    }
+
+    fn exit_speculative_raw(&self) {
+        self.budget.exit_speculative_raw();
+    }
 }
 
 /// Non-latching [`Resources`] adapter for speculative pre-emit execution paths (such as
@@ -323,5 +339,13 @@ impl Resources for SoftResources<'_> {
 
     fn random_u64(&self) -> u64 {
         self.0.random_u64()
+    }
+
+    fn enter_speculative_raw(&self) {
+        self.0.enter_speculative_raw();
+    }
+
+    fn exit_speculative_raw(&self) {
+        self.0.exit_speculative_raw();
     }
 }

@@ -505,7 +505,8 @@ fn plan_top_n(
         let mut out = e.clone();
         let mut ok = true;
         remap_slots_checked(&mut out, &map_stage1_slot, &mut ok);
-        if !ok || !expr_safe_on_widened_sum(&out, stage1_widen) {
+        if !ok || !expr_is_stage1_infallible(&out) || !expr_safe_on_widened_sum(&out, stage1_widen)
+        {
             return None;
         }
         Some(out)

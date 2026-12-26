@@ -1462,3 +1462,70 @@ fn fts_zero_cache_retained_postings_and_segmented_bitmap_eval_enforce_bounds() {
         POLLS_LEFT.with(|p| p.set(usize::MAX));
     }
 }
+
+#[test]
+fn scan_range_filter_limit_columns_honors_prefilter_rows_exclusion_on_own_writes() {
+    use rizzdb_txn::{Candidates, Prefilter};
+
+    let (e, t, _) = engine("pf_own_writes", RowStorage::Lsm, false);
+    let mut tx = e.begin();
+    let r0 = tx
+        .insert(
+            t,
+            Row::new(vec![
+                Value::Int64(ROWS + 1),
+                Value::Int64(10),
+                Value::text("own0"),
+            ]),
+        )
+        .unwrap();
+    let _r1 = tx
+        .insert(
+            t,
+            Row::new(vec![
+                Value::Int64(ROWS + 2),
+                Value::Int64(20),
+                Value::text("own1"),
+            ]),
+        )
+        .unwrap();
+
+    // `Prefilter::Rows` already accounts for own writes: an empty set must return 0 rows, and a
+    // set containing only `r0` must exclude the uncommitted own write `r1`.
+    let empty = Candidates::new();
+    let b_empty = tx
+        .scan_range_filter_limit_columns(
+            t,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(Prefilter::Rows(&empty)),
+            true,
+            &[],
+            &[ColumnId::ZERO],
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(b_empty.len(), 0);
+
+    let mut only_r0 = Candidates::new();
+    only_r0.insert(r0.sequence);
+    let b_one = tx
+        .scan_range_filter_limit_columns(
+            t,
+            &KeyRange::all(),
+            false,
+            10,
+            &(0..1),
+            Some(Prefilter::Rows(&only_r0)),
+            true,
+            &[],
+            &[ColumnId::ZERO],
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(b_one.len(), 1);
+    assert_eq!(b_one.columns[0].get(0), Value::Int64(ROWS + 1));
+    tx.abort();
+}

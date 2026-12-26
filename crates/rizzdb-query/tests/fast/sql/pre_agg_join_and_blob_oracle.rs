@@ -509,9 +509,10 @@ fn pre_agg_join_stage2_oom_falls_back_without_latching_statement() {
         assert_eq!(expected.len(), 160);
 
         // Sweep tight pools right through the boundary where `PreAggJoin::should_use` and
-        // `prescan_dim` pass, then Stage-2 `match_dim_rows` / `run_reagg` crosses the budget and
-        // must fall back cleanly without latching `MemoryBudgetExceeded` on `Statement`.
-        for budget in [256 * 1024, 320 * 1024, 384 * 1024, 448 * 1024] {
+        // `prescan_dim` pass, then Stage-1 `fold_keyed` (`ReadBudget`) or Stage-2 `match_dim_rows`
+        // / `run_reagg` crosses the budget and must fall back cleanly without latching
+        // `MemoryBudgetExceeded` on `Statement`.
+        for budget in [192 * 1024, 256 * 1024, 320 * 1024, 384 * 1024, 448 * 1024] {
             let tight = QueryMemoryPool::with_manager(budget, mgr.clone());
             let got = run_stream(&tight);
             assert_eq!(
@@ -519,5 +520,96 @@ fn pre_agg_join_stage2_oom_falls_back_without_latching_statement() {
                 "[{storage:?}] tight budget {budget} result mismatch"
             );
         }
+
+        // Late-materialized Top-N on wide payload rows under tight query pool must also fall back
+        // via `SpeculativeGuard` without latching `Statement`.
+        let topn_sql = "SELECT id, note FROM t_dim ORDER BY id DESC LIMIT 120";
+        let topn_prep = prepare_sql(topn_sql).unwrap();
+        let run_topn = |pool: &Arc<QueryMemoryPool>| -> Vec<Vec<Value>> {
+            let st = Arc::new(Statement::new().metered(Some(pool)));
+            let ro = engine.begin_read_only();
+            let mut out = Vec::new();
+            st.run(&ro, || {
+                topn_prep.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(b) = item {
+                        for r in 0..b.len() {
+                            out.push(b.columns().iter().map(|c| c.get(r)).collect());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap_or_else(|e| panic!("[{storage:?}] topn pool={} failed: {e}", pool.limit()));
+            drop(ro);
+            assert_eq!(pool.used(), 0);
+            out
+        };
+        let topn_expected = run_topn(&gen_pool);
+        assert_eq!(topn_expected.len(), 120);
+        for budget in [64 * 1024, 128 * 1024] {
+            let tight = QueryMemoryPool::with_manager(budget, mgr.clone());
+            assert_eq!(run_topn(&tight), topn_expected);
+        }
     }
+}
+
+#[test]
+fn pre_agg_join_top_n_rejects_fallible_having_and_order_by_on_unmatched_fact_groups() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x7091)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE fact_tn (id BIGINT PRIMARY KEY, dim_id BIGINT NOT NULL, txt TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE dim_tn (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    // Matched dim_id = 1 has 2 rows and valid numeric text; dim_id = 2 has 3 rows.
+    // Unmatched dim_id = 999 has 1 row (`COUNT(*) - 1 == 0`) AND non-numeric text (`'not_a_num'`).
+    // If PreAggJoin::plan_top_n evaluates HAVING or ORDER BY in Stage 1 before joining `dim_tn`,
+    // `10 / (COUNT(*) - 1)` throws DivisionByZero and `CAST(MIN(f.txt) AS BIGINT)` throws InvalidValue.
+    execute_sql(&engine, "INSERT INTO dim_tn VALUES (1, 'one'), (2, 'two')").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO fact_tn VALUES \
+         (1, 1, '10'), (2, 1, '20'), \
+         (3, 2, '5'), (4, 2, '15'), (5, 2, '25'), \
+         (6, 999, 'not_a_num')",
+    )
+    .unwrap();
+
+    let having_res = query_result(
+        &engine,
+        "SELECT d.id, COUNT(*) AS c \
+         FROM fact_tn f INNER JOIN dim_tn d ON d.id = f.dim_id \
+         GROUP BY d.id \
+         HAVING 10 / (COUNT(*) - 1) > 0 \
+         ORDER BY d.id ASC LIMIT 5",
+    )
+    .unwrap();
+    assert_eq!(
+        having_res,
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(3)],
+        ]
+    );
+
+    let order_res = query_result(
+        &engine,
+        "SELECT d.id, MIN(f.txt) AS m \
+         FROM fact_tn f INNER JOIN dim_tn d ON d.id = f.dim_id \
+         GROUP BY d.id \
+         ORDER BY CAST(MIN(f.txt) AS BIGINT) ASC LIMIT 5",
+    )
+    .unwrap();
+    assert_eq!(
+        order_res,
+        vec![
+            vec![Value::Int64(1), Value::text("10")],
+            vec![Value::Int64(2), Value::text("15")],
+        ]
+    );
 }
