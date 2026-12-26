@@ -29,21 +29,3 @@ pub mod rep;
 pub mod segment;
 pub mod source;
 pub mod tracked_roaring;
-
-/// Strictly validates portable Roaring format bytes before delegating to
-/// [`RoaringBitmap::deserialize_from`].
-///
-/// `roaring 0.10.12` checks neither that container keys are strictly ascending/unique nor that
-/// run containers have `n_runs > 0`; malformed bitmaps passing `deserialize_from` can later panic
-/// in `serialize_into` or range/iteration helpers. This validator rejects empty run containers,
-/// overlapping/out-of-range runs, unsorted/duplicate container keys, mismatched offsets, and
-/// trailing bytes.
-pub(crate) fn validate_and_deserialize_roaring(
-    bytes: &[u8],
-) -> std::result::Result<RoaringBitmap, &'static str> {
-    let estimated = validate_roaring_and_estimate_heap(bytes)?;
-    if estimated == 0 {
-        return Ok(RoaringBitmap::new());
-    }
-    RoaringBitmap::deserialize_from(bytes).map_err(|_| "corrupt roaring bitmap")
-}

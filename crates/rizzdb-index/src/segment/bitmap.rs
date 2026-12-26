@@ -23,16 +23,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Bands, ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value,
+    Bands, ColumnId, DataType, IndexDef, IndexId, MemoryClass, MemoryManager, Result, TableId,
+    Timestamp, Value,
 };
+use rizzdb_log::Vfs;
 use rizzdb_log::codec::{Reader, Writer, get_data_type, get_value, put_data_type, put_value};
-use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
+use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, VfsFile, crc32c};
 
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
-use crate::validate_and_deserialize_roaring;
+pub use crate::segment::container::FOOTER_LEN;
+use crate::segment::container::{
+    SegWriter, decode_err as seg_decode_err, decode_key_block_entries, encode_key_block_payload,
+    get_candidates, get_dirty_by_ts, get_key_block_dir, io_err, open_segment, put_candidates,
+    put_dirty_by_ts, read_crc_block,
+};
 
 /// One indexed position's schema metadata stored inside a bitmap segment (`ADR-0083`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,14 +69,6 @@ impl PositionHeader {
     }
 }
 
-fn io_err(file: &str, message: impl Into<String>) -> Error {
-    Error::Io {
-        op: "write",
-        file: file.to_owned(),
-        message: message.into(),
-    }
-}
-
 /// Legacy format version 1 (no level-tree summary blocks; still readable).
 const FORMAT_VERSION_V1: u8 = 1;
 /// Current format version stored in the metadata section (adds optional level-tree summary blocks).
@@ -78,14 +76,8 @@ const FORMAT_VERSION: u8 = 2;
 /// Branching factor for hierarchical roaring-bitmap level-trees (`ADR-0083`, Meilisearch
 /// `FACET_GROUP_SIZE = 4`).
 pub const LEVEL_FANOUT: usize = 4;
-/// Footer size in bytes.
-pub const FOOTER_LEN: usize = 48;
-/// Footer magic at bytes `[40..44]` of the footer.
-const FOOTER_MAGIC: [u8; 4] = *b"RZSF";
 /// Target uncompressed payload bytes per [`BitmapBlock`].
 pub const TARGET_BLOCK_BYTES: usize = 32 * 1024;
-/// Buffer size before flushing to VFS during segment writes.
-const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Whether a block stream holds positive (`Add`) or negative (`Del`) signed-delta bitmaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,18 +255,13 @@ struct PendingLevelNode {
 /// Writer for one immutable bitmap `.seg` file.
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct BitmapSegmentWriter {
-    file: Box<dyn VfsFile>,
-    file_id: FileId,
-    name: String,
-    buf: Vec<u8>,
-    written: u64,
+    seg: SegWriter,
     total_blocks: u32,
     positions: Vec<PositionMeta>,
     current_pos: Option<(usize, Polarity)>,
     pending_entries: Vec<(Value, Candidates)>,
     pending_payload_est: usize,
     last_value_in_stream: Option<Value>,
-    sync_on_finish: bool,
     build_level_trees: bool,
     pending_levels: Vec<Option<PendingLevelNode>>,
 }
@@ -282,10 +269,7 @@ pub struct BitmapSegmentWriter {
 impl BitmapSegmentWriter {
     /// Creates `<file_id>.seg` and writes the 8-byte `RZSEG\0\0\x01` header.
     pub fn create(vfs: &dyn Vfs, file_id: FileId, positions: Vec<PositionHeader>) -> Result<Self> {
-        let name = file_name(file_id, FileKind::IndexSegment);
-        let file = vfs.create(&name)?;
-        let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
-        buf.extend_from_slice(&FileKind::IndexSegment.magic());
+        let seg = SegWriter::create(vfs, file_id, true)?;
         let pos_meta = positions
             .into_iter()
             .map(|header| PositionMeta {
@@ -299,18 +283,13 @@ impl BitmapSegmentWriter {
             })
             .collect();
         Ok(Self {
-            file,
-            file_id,
-            name,
-            buf,
-            written: FileKind::IndexSegment.magic().len() as u64,
+            seg,
             total_blocks: 0,
             positions: pos_meta,
             current_pos: None,
             pending_entries: Vec::new(),
             pending_payload_est: 0,
             last_value_in_stream: None,
-            sync_on_finish: true,
             build_level_trees: false,
             pending_levels: Vec::new(),
         })
@@ -319,7 +298,7 @@ impl BitmapSegmentWriter {
     /// Configures whether [`Self::finish`] calls `sync()` (set `false` only for temporary spill
     /// segments never registered in the manifest).
     pub fn with_sync(mut self, sync: bool) -> Self {
-        self.sync_on_finish = sync;
+        self.seg.set_sync(sync);
         self
     }
 
@@ -391,29 +370,14 @@ impl BitmapSegmentWriter {
 
         let first_value = entries[0].0.clone();
         let last_value = entries[entries.len() - 1].0.clone();
-        let entry_count = u32::try_from(entries.len())
-            .map_err(|_| io_err(&self.name, "bitmap block entry count exceeds u32"))?;
-        let mut row_sum = 0u64;
-
-        let mut w = Writer::new();
-        w.u32(entry_count);
-        for (v, bm) in &entries {
-            row_sum += bm.len();
-            put_value(&mut w, v);
-            put_candidates(&mut w, bm);
-        }
-        let payload = w.into_bytes();
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| io_err(&self.name, "bitmap block payload exceeds u32"))?;
-        let crc = crc32c(&payload);
-
-        let offset = self.written;
-        self.write_bytes(&payload)?;
-        self.write_bytes(&crc.to_le_bytes())?;
+        let row_sum: u64 = entries.iter().map(|(_, bm)| bm.len()).sum();
+        let (payload, entry_count) =
+            encode_key_block_payload(self.seg.name(), &entries, put_value)?;
+        let (offset, payload_len) = self.seg.write_crc_block(&payload)?;
         self.total_blocks = self
             .total_blocks
             .checked_add(1)
-            .ok_or_else(|| io_err(&self.name, "bitmap segment block count overflow"))?;
+            .ok_or_else(|| io_err(self.seg.name(), "bitmap segment block count overflow"))?;
 
         let dir_entry = BlockIndexEntry {
             offset,
@@ -426,7 +390,7 @@ impl BitmapSegmentWriter {
         match polarity {
             Polarity::Add => {
                 let block_idx = u32::try_from(self.positions[pos].add_blocks.len())
-                    .map_err(|_| io_err(&self.name, "bitmap block index exceeds u32"))?;
+                    .map_err(|_| io_err(self.seg.name(), "bitmap block index exceeds u32"))?;
                 self.positions[pos].add_blocks.push(dir_entry);
                 if self.build_level_trees {
                     let mut block_union = Candidates::new();
@@ -628,16 +592,11 @@ impl BitmapSegmentWriter {
         let mut w = Writer::new();
         put_candidates(&mut w, bitmap);
         let payload = w.into_bytes();
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| io_err(&self.name, "level node payload exceeds u32"))?;
-        let crc = crc32c(&payload);
-        let offset = self.written;
-        self.write_bytes(&payload)?;
-        self.write_bytes(&crc.to_le_bytes())?;
+        let (offset, payload_len) = self.seg.write_crc_block(&payload)?;
         self.total_blocks = self
             .total_blocks
             .checked_add(1)
-            .ok_or_else(|| io_err(&self.name, "bitmap segment block count overflow"))?;
+            .ok_or_else(|| io_err(self.seg.name(), "bitmap segment block count overflow"))?;
 
         let levels = &mut self.positions[pos].level_trees;
         if levels.len() <= level_idx {
@@ -707,30 +666,6 @@ impl BitmapSegmentWriter {
         Ok(())
     }
 
-    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if self.buf.len() + data.len() > WRITE_BUFFER_BYTES {
-            self.flush_buf()?;
-        }
-        if data.len() >= WRITE_BUFFER_BYTES {
-            self.file.append(data)?;
-        } else {
-            self.buf.extend_from_slice(data);
-        }
-        self.written = self
-            .written
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| io_err(&self.name, "file length overflow"))?;
-        Ok(())
-    }
-
-    fn flush_buf(&mut self) -> Result<()> {
-        if !self.buf.is_empty() {
-            self.file.append(&self.buf)?;
-            self.buf.clear();
-        }
-        Ok(())
-    }
-
     /// Finalizes metadata + 48-byte footer, syncs the file, and returns its [`IndexSegmentRef`].
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
@@ -766,9 +701,8 @@ impl BitmapSegmentWriter {
             }
         }
 
-        let meta_offset = self.written;
         let meta_bytes = encode_meta(
-            &self.name,
+            self.seg.name(),
             index,
             table,
             is_base,
@@ -780,40 +714,15 @@ impl BitmapSegmentWriter {
             &live_del,
             &self.positions,
         )?;
-        let meta_len = u32::try_from(meta_bytes.len())
-            .map_err(|_| io_err(&self.name, "bitmap segment metadata exceeds u32"))?;
-        let meta_crc = crc32c(&meta_bytes);
-        self.write_bytes(&meta_bytes)?;
-
-        let mut footer = [0u8; FOOTER_LEN];
-        footer[0..8].copy_from_slice(&meta_offset.to_le_bytes());
-        footer[8..12].copy_from_slice(&meta_len.to_le_bytes());
-        footer[12..16].copy_from_slice(&meta_crc.to_le_bytes());
-        footer[16..24].copy_from_slice(&row_count.to_le_bytes());
-        footer[24..32].copy_from_slice(&max_ts.get().to_le_bytes());
-        footer[32..36].copy_from_slice(&self.total_blocks.to_le_bytes());
-        footer[36..40].copy_from_slice(&0u32.to_le_bytes());
-        footer[40..44].copy_from_slice(&FOOTER_MAGIC);
-        let footer_crc = crc32c(&footer[..44]);
-        footer[44..48].copy_from_slice(&footer_crc.to_le_bytes());
-
-        self.write_bytes(&footer)?;
-        self.flush_buf()?;
-        if self.sync_on_finish {
-            self.file.sync()?;
-        }
-
-        Ok(IndexSegmentRef {
-            file: FileRef {
-                id: self.file_id,
-                len: self.written,
-                footer_crc,
-            },
+        self.seg.finish(
+            &meta_bytes,
             is_base,
             min_ts,
             max_ts,
             row_count,
-        })
+            self.total_blocks,
+            [0u8; 4],
+        )
     }
 }
 
@@ -873,13 +782,21 @@ impl BitmapSegmentReader {
         Self::open_inner(vfs, seg, expect, cache, true)
     }
 
-    /// Opens a segment bypassing `BlockCache` (for isolated background merges/compactions).
+    /// Opens a segment bypassing `BlockCache` (for isolated background merges/compactions) while
+    /// still metering Roaring bitmap decoding against `memory` (`ADR-0113`).
     pub fn open_uncached(
         vfs: &dyn Vfs,
         seg: &IndexSegmentRef,
         expect: &BitmapSegmentExpect,
+        memory: Arc<MemoryManager>,
     ) -> Result<Self> {
-        Self::open_inner(vfs, seg, expect, Arc::new(NoopSegmentCache), false)
+        Self::open_inner(
+            vfs,
+            seg,
+            expect,
+            Arc::new(NoopSegmentCache::new(memory)),
+            false,
+        )
     }
 
     fn open_inner(
@@ -889,75 +806,20 @@ impl BitmapSegmentReader {
         cache: Arc<dyn SegmentCache>,
         evict_on_drop: bool,
     ) -> Result<Self> {
-        let name = file_name(seg.file.id, FileKind::IndexSegment);
-        let file = vfs.open_read(&name)?;
-        let actual_len = file.len()?;
-        let magic_len = FileKind::IndexSegment.magic().len() as u64;
-        if actual_len != seg.file.len {
-            return Err(corrupted(
-                &name,
-                format!(
-                    "length {} differs from manifest {}",
-                    actual_len, seg.file.len
-                ),
-            ));
-        }
-        if actual_len < magic_len + FOOTER_LEN as u64 {
-            return Err(corrupted(
-                &name,
-                format!("truncated file ({actual_len} bytes)"),
-            ));
-        }
-        let header = file.read_at(0, magic_len as usize)?;
-        if header.as_slice() != FileKind::IndexSegment.magic() {
-            return Err(corrupted(&name, "bad header magic"));
-        }
-        let footer_offset = actual_len - FOOTER_LEN as u64;
-        let footer = file.read_at(footer_offset, FOOTER_LEN)?;
-        if footer[40..44] != FOOTER_MAGIC {
-            return Err(corrupted(&name, "bad footer magic"));
-        }
-        let stored_footer_crc = u32::from_le_bytes(footer[44..48].try_into().expect("4 bytes"));
-        let calc_footer_crc = crc32c(&footer[..44]);
-        if stored_footer_crc != calc_footer_crc {
-            return Err(corrupted(&name, "footer CRC mismatch"));
-        }
-        if stored_footer_crc != seg.file.footer_crc {
-            return Err(corrupted(
-                &name,
-                format!(
-                    "footer CRC {stored_footer_crc:#x} differs from manifest {:#x}",
-                    seg.file.footer_crc
-                ),
-            ));
-        }
-        let meta_offset = u64::from_le_bytes(footer[0..8].try_into().expect("8 bytes"));
-        let meta_len = u32::from_le_bytes(footer[8..12].try_into().expect("4 bytes"));
-        let meta_crc = u32::from_le_bytes(footer[12..16].try_into().expect("4 bytes"));
-        let footer_rows = u64::from_le_bytes(footer[16..24].try_into().expect("8 bytes"));
-        let footer_max_ts = Timestamp::new(u64::from_le_bytes(
-            footer[24..32].try_into().expect("8 bytes"),
-        ));
-        let footer_blocks = u32::from_le_bytes(footer[32..36].try_into().expect("4 bytes"));
-
-        if meta_offset < magic_len
-            || meta_offset
-                .checked_add(u64::from(meta_len))
-                .is_none_or(|end| end != footer_offset)
-        {
-            return Err(corrupted(&name, "invalid metadata offset/length in footer"));
-        }
-        let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
-        if crc32c(&meta_bytes) != meta_crc {
-            return Err(corrupted(&name, "metadata CRC mismatch"));
-        }
-        let meta = decode_meta(&meta_bytes, magic_len, meta_offset)
-            .map_err(|reason| corrupted(&name, reason))?;
+        let (opened, meta_bytes) = open_segment(vfs, seg, cache.as_ref())?;
+        let memory = cache.memory();
+        let meta = decode_meta(
+            &opened.name,
+            &meta_bytes,
+            opened.data_start,
+            opened.footer.meta_offset,
+            &memory,
+        )?;
 
         // Cross-check metadata against footer, manifest ref, and catalog definition.
         if meta.index != expect.def.id || meta.table != expect.def.table {
             return Err(corrupted(
-                &name,
+                &opened.name,
                 format!(
                     "index/table ({:?}, {:?}) differs from expected ({:?}, {:?})",
                     meta.index, meta.table, expect.def.id, expect.def.table
@@ -968,10 +830,13 @@ impl BitmapSegmentReader {
             || meta.min_ts != seg.min_ts
             || meta.max_ts != seg.max_ts
             || meta.row_count != seg.row_count
-            || meta.max_ts != footer_max_ts
-            || meta.row_count != footer_rows
+            || meta.max_ts != opened.footer.max_ts
+            || meta.row_count != opened.footer.row_count
         {
-            return Err(corrupted(&name, "metadata disagrees with footer/manifest"));
+            return Err(corrupted(
+                &opened.name,
+                "metadata disagrees with footer/manifest",
+            ));
         }
         let counted_blocks: usize = meta
             .positions
@@ -982,10 +847,13 @@ impl BitmapSegmentReader {
                     + p.level_trees.iter().map(Vec::len).sum::<usize>()
             })
             .sum();
-        if counted_blocks != footer_blocks as usize {
+        if counted_blocks != opened.footer.block_count as usize {
             return Err(corrupted(
-                &name,
-                format!("block count {counted_blocks} differs from footer {footer_blocks}"),
+                &opened.name,
+                format!(
+                    "block count {counted_blocks} differs from footer {}",
+                    opened.footer.block_count
+                ),
             ));
         }
         if meta.positions.len() != expect.positions.len()
@@ -995,19 +863,16 @@ impl BitmapSegmentReader {
                 .zip(&expect.positions)
                 .any(|(a, b)| a.header != *b)
         {
-            return Err(corrupted(&name, "segment positions differ from catalog"));
+            return Err(corrupted(
+                &opened.name,
+                "segment positions differ from catalog",
+            ));
         }
 
-        let seg_file = crate::segment::cache::SegmentFile::from_open(
-            cache.as_ref(),
-            seg.file.id,
-            seg.file.len,
-            file,
-        );
         Ok(Self {
-            file: Some(seg_file),
-            file_ref: seg.file,
-            name,
+            file: Some(opened.file),
+            file_ref: opened.file_ref,
+            name: opened.name,
             meta,
             cache,
             evict_on_drop,
@@ -1112,27 +977,25 @@ impl BitmapSegmentReader {
 
     /// Reads and verifies a data block directly from VFS without inserting into `BlockCache`.
     pub fn read_block_uncached(&self, entry: &BlockIndexEntry) -> Result<BitmapBlock> {
-        let raw_len = entry.len as usize + 4;
         let file = self
             .file
             .as_ref()
             .expect("segment reader file is live until Drop");
-        let raw = file.read_at(entry.offset, raw_len)?;
-        if raw.len() != raw_len {
-            return Err(corrupted(
-                &self.name,
-                format!("short block read at offset {}", entry.offset),
-            ));
-        }
-        let payload = &raw[..entry.len as usize];
-        let stored_crc = u32::from_le_bytes(raw[entry.len as usize..].try_into().expect("4 bytes"));
-        if crc32c(payload) != stored_crc {
-            return Err(corrupted(
-                &self.name,
-                format!("block CRC mismatch at offset {}", entry.offset),
-            ));
-        }
-        decode_bitmap_block(payload, entry).map_err(|reason| corrupted(&self.name, reason))
+        let payload = read_crc_block(file, &self.name, entry.offset, entry.len)?;
+        let memory = self.cache.memory();
+        let entries = decode_key_block_entries(
+            &self.name,
+            &payload,
+            entry.entry_count,
+            &entry.first_value,
+            &entry.last_value,
+            entry.row_sum,
+            &memory,
+            MemoryClass::Query,
+            |r| get_value(r).map_err(|e| seg_decode_err(&self.name, e)),
+        )?;
+        let charge = BitmapBlock::compute_charge(&entries);
+        Ok(BitmapBlock { entries, charge })
     }
 
     /// Reads and decodes a level-tree summary bitmap through the shared `BlockCache`.
@@ -1156,27 +1019,13 @@ impl BitmapSegmentReader {
 
     /// Reads and CRC-verifies a level-tree summary bitmap directly from VFS without caching.
     pub fn read_level_node_uncached(&self, entry: &LevelNodeEntry) -> Result<LevelNodeBitmap> {
-        let raw_len = entry.len as usize + 4;
         let file = self
             .file
             .as_ref()
             .expect("segment reader file is live until Drop");
-        let raw = file.read_at(entry.offset, raw_len)?;
-        if raw.len() != raw_len {
-            return Err(corrupted(
-                &self.name,
-                format!("short level node read at offset {}", entry.offset),
-            ));
-        }
-        let payload = &raw[..entry.len as usize];
-        let stored_crc = u32::from_le_bytes(raw[entry.len as usize..].try_into().expect("4 bytes"));
-        if crc32c(payload) != stored_crc {
-            return Err(corrupted(
-                &self.name,
-                format!("level node CRC mismatch at offset {}", entry.offset),
-            ));
-        }
-        decode_level_node(payload, entry).map_err(|reason| corrupted(&self.name, reason))
+        let payload = read_crc_block(file, &self.name, entry.offset, entry.len)?;
+        let memory = self.cache.memory();
+        decode_level_node(&self.name, &payload, entry, &memory)
     }
 
     /// Point lookup for a single `value` at `(pos, polarity)`. Returns `Ok(None)` if absent.
@@ -1423,116 +1272,28 @@ fn estimate_encoded_entry_bytes(value: &Value, bm: &Candidates) -> usize {
     val_bytes + 4 + bm_bytes
 }
 
-pub(crate) fn put_candidates(w: &mut Writer, bm: &Candidates) {
-    let count = u32::try_from(bm.chunk_count()).expect("chunk count fits u32");
-    w.u32(count);
-    let mut scratch = Vec::new();
-    for (hi, chunk) in bm.chunks() {
-        scratch.clear();
-        chunk
-            .serialize_into(&mut scratch)
-            .expect("Vec<u8> write cannot fail");
-        w.u64(hi);
-        w.len(scratch.len());
-        w.raw(&scratch);
-    }
-}
-
-pub(crate) fn get_candidates(r: &mut Reader<'_>) -> std::result::Result<Candidates, String> {
-    let count = r.u32().map_err(decode_err)?;
-    let mut out = Candidates::new();
-    let mut prev_hi: Option<u64> = None;
-    for _ in 0..count {
-        let hi = r.u64().map_err(decode_err)?;
-        if let Some(p) = prev_hi
-            && hi <= p
-        {
-            return Err("roaring chunk keys not strictly ascending".to_owned());
-        }
-        prev_hi = Some(hi);
-        let len = r.u32().map_err(decode_err)? as usize;
-        let bytes = r.bytes(len).map_err(decode_err)?;
-        let chunk = validate_and_deserialize_roaring(bytes)
-            .map_err(|reason| format!("invalid roaring chunk: {reason}"))?;
-        if chunk.is_empty() {
-            return Err("empty roaring chunk in segment".to_owned());
-        }
-        if chunk.max().is_some_and(|m| m >= 1 << 16) {
-            return Err("roaring chunk has value >= 2^16".to_owned());
-        }
-        out.push_chunk(hi, chunk);
-    }
-    Ok(out)
-}
-
-fn decode_err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
-}
-
-fn decode_bitmap_block(
-    payload: &[u8],
-    entry: &BlockIndexEntry,
-) -> std::result::Result<BitmapBlock, String> {
-    let mut r = Reader::new(payload);
-    let count = r.u32().map_err(decode_err)?;
-    if count != entry.entry_count || count == 0 {
-        return Err(format!(
-            "block entry count {count} differs from directory {}",
-            entry.entry_count
-        ));
-    }
-    let mut entries = Vec::with_capacity((count as usize).min(r.remaining() / 2));
-    let mut row_sum = 0u64;
-    for i in 0..count {
-        let val = get_value(&mut r).map_err(decode_err)?;
-        if let Some((prev, _)) = entries.last()
-            && &val <= prev
-        {
-            return Err("block values not strictly ascending".to_owned());
-        }
-        let bm = get_candidates(&mut r)?;
-        if bm.is_empty() {
-            return Err("empty bitmap entry in block".to_owned());
-        }
-        if i == 0 && val != entry.first_value {
-            return Err("block first value differs from directory".to_owned());
-        }
-        if i + 1 == count && val != entry.last_value {
-            return Err("block last value differs from directory".to_owned());
-        }
-        row_sum += bm.len();
-        entries.push((val, bm));
-    }
-    if r.remaining() != 0 {
-        return Err("trailing bytes in bitmap block".to_owned());
-    }
-    if row_sum != entry.row_sum {
-        return Err(format!(
-            "block row_sum {row_sum} differs from directory {}",
-            entry.row_sum
-        ));
-    }
-    let charge = BitmapBlock::compute_charge(&entries);
-    Ok(BitmapBlock { entries, charge })
-}
-
 fn decode_level_node(
+    file: &str,
     payload: &[u8],
     entry: &LevelNodeEntry,
-) -> std::result::Result<LevelNodeBitmap, String> {
+    memory: &Arc<MemoryManager>,
+) -> Result<LevelNodeBitmap> {
     let mut r = Reader::new(payload);
-    let bm = get_candidates(&mut r)?;
+    let bm = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
     if r.remaining() != 0 {
-        return Err("trailing bytes in level node block".to_owned());
+        return Err(corrupted(file, "trailing bytes in level node block"));
     }
     if bm.is_empty() {
-        return Err("empty bitmap in level node block".to_owned());
+        return Err(corrupted(file, "empty bitmap in level node block"));
     }
     if bm.len() != entry.row_count {
-        return Err(format!(
-            "level node row_count {} differs from directory {}",
-            bm.len(),
-            entry.row_count
+        return Err(corrupted(
+            file,
+            format!(
+                "level node row_count {} differs from directory {}",
+                bm.len(),
+                entry.row_count
+            ),
         ));
     }
     Ok(LevelNodeBitmap::new(bm))
@@ -1588,13 +1349,7 @@ fn encode_meta(
         w.u64(p.add_total_rows);
         put_block_dir(file, &mut w, &p.add_blocks)?;
         put_block_dir(file, &mut w, &p.del_blocks)?;
-        let dirty_count = u32::try_from(p.dirty_by_ts.len())
-            .map_err(|_| io_err(file, "dirty timestamp count exceeds u32"))?;
-        w.u32(dirty_count);
-        for (&ts, bm) in &p.dirty_by_ts {
-            w.u64(ts.get());
-            put_candidates(&mut w, bm);
-        }
+        put_dirty_by_ts(file, &mut w, &p.dirty_by_ts)?;
         put_level_trees(file, &mut w, &p.level_trees)?;
     }
     Ok(w.into_bytes())
@@ -1621,46 +1376,53 @@ fn put_level_trees(file: &str, w: &mut Writer, levels: &[Vec<LevelNodeEntry>]) -
 }
 
 fn get_level_trees(
+    file: &str,
     r: &mut Reader<'_>,
     add_blocks: &[BlockIndexEntry],
     data_start: u64,
     data_end: u64,
-) -> std::result::Result<Vec<Vec<LevelNodeEntry>>, String> {
-    let level_count = r.u8().map_err(decode_err)? as usize;
+) -> Result<Vec<Vec<LevelNodeEntry>>> {
+    let level_count = r.u8().map_err(|e| seg_decode_err(file, e))? as usize;
     let mut levels = Vec::with_capacity(level_count.min(r.remaining() / 4));
     for _ in 0..level_count {
-        let node_count = r.u32().map_err(decode_err)? as usize;
+        let node_count = r.u32().map_err(|e| seg_decode_err(file, e))? as usize;
         let mut nodes = Vec::with_capacity(node_count.min(1024));
         let mut prev_end: u32 = 0;
         for _ in 0..node_count {
-            let offset = r.u64().map_err(decode_err)?;
-            let len = r.u32().map_err(decode_err)?;
-            let block_start = r.u32().map_err(decode_err)?;
-            let block_end = r.u32().map_err(decode_err)?;
-            let first_value = get_value(r).map_err(decode_err)?;
-            let last_value = get_value(r).map_err(decode_err)?;
-            let row_count = r.u64().map_err(decode_err)?;
+            let offset = r.u64().map_err(|e| seg_decode_err(file, e))?;
+            let len = r.u32().map_err(|e| seg_decode_err(file, e))?;
+            let block_start = r.u32().map_err(|e| seg_decode_err(file, e))?;
+            let block_end = r.u32().map_err(|e| seg_decode_err(file, e))?;
+            let first_value = get_value(r).map_err(|e| seg_decode_err(file, e))?;
+            let last_value = get_value(r).map_err(|e| seg_decode_err(file, e))?;
+            let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
             if block_start >= block_end
                 || (block_end as usize) > add_blocks.len()
                 || row_count == 0
                 || first_value > last_value
             {
-                return Err("invalid level node directory entry".to_owned());
+                return Err(corrupted(file, "invalid level node directory entry"));
             }
             if !nodes.is_empty() && block_start < prev_end {
-                return Err("level node directory blocks overlap or unsorted".to_owned());
+                return Err(corrupted(
+                    file,
+                    "level node directory blocks overlap or unsorted",
+                ));
             }
             if first_value != add_blocks[block_start as usize].first_value
                 || last_value != add_blocks[block_end as usize - 1].last_value
             {
-                return Err("level node bounds disagree with leaf block directory".to_owned());
+                return Err(corrupted(
+                    file,
+                    "level node bounds disagree with leaf block directory",
+                ));
             }
             let block_end_off = offset
                 .checked_add(u64::from(len))
                 .and_then(|e| e.checked_add(4))
-                .ok_or_else(|| "level node offset overflow".to_owned())?;
+                .ok_or_else(|| corrupted(file, "level node offset overflow"))?;
             if offset < data_start || block_end_off > data_end {
-                return Err("level node out of data section bounds".to_owned());
+                return Err(corrupted(file, "level node out of data section bounds"));
             }
             prev_end = block_end;
             nodes.push(LevelNodeEntry {
@@ -1693,135 +1455,109 @@ fn put_block_dir(file: &str, w: &mut Writer, dir: &[BlockIndexEntry]) -> Result<
     Ok(())
 }
 
-fn get_block_dir(
-    r: &mut Reader<'_>,
-    data_start: u64,
-    data_end: u64,
-) -> std::result::Result<Vec<BlockIndexEntry>, String> {
-    let n = r.u32().map_err(decode_err)? as usize;
-    let mut dir = Vec::with_capacity(n.min(1024));
-    let mut prev_last: Option<Value> = None;
-    for _ in 0..n {
-        let offset = r.u64().map_err(decode_err)?;
-        let len = r.u32().map_err(decode_err)?;
-        let first_value = get_value(r).map_err(decode_err)?;
-        let last_value = get_value(r).map_err(decode_err)?;
-        let entry_count = r.u32().map_err(decode_err)?;
-        let row_sum = r.u64().map_err(decode_err)?;
-        if entry_count == 0 || first_value > last_value {
-            return Err("invalid block directory entry".to_owned());
-        }
-        if let Some(pl) = &prev_last
-            && &first_value <= pl
-        {
-            return Err("block directory values overlap or unsorted".to_owned());
-        }
-        let block_end = offset
-            .checked_add(u64::from(len))
-            .and_then(|e| e.checked_add(4))
-            .ok_or_else(|| "block offset overflow".to_owned())?;
-        if offset < data_start || block_end > data_end {
-            return Err("block out of data section bounds".to_owned());
-        }
-        prev_last = Some(last_value.clone());
-        dir.push(BlockIndexEntry {
-            offset,
-            len,
-            first_value,
-            last_value,
-            entry_count,
-            row_sum,
-        });
-    }
-    Ok(dir)
-}
-
 fn decode_meta(
+    file: &str,
     bytes: &[u8],
     data_start: u64,
     data_end: u64,
-) -> std::result::Result<BitmapSegmentMeta, String> {
+    memory: &Arc<MemoryManager>,
+) -> Result<BitmapSegmentMeta> {
     let mut r = Reader::new(bytes);
-    let version = r.u8().map_err(decode_err)?;
+    let version = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if version != FORMAT_VERSION_V1 && version != FORMAT_VERSION {
-        return Err(format!(
-            "unsupported bitmap segment format version {version}"
+        return Err(corrupted(
+            file,
+            format!("unsupported bitmap segment format version {version}"),
         ));
     }
-    let family = r.u8().map_err(decode_err)?;
+    let family = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if family != IndexSegmentFamily::Bitmap.tag() {
-        return Err(format!("expected bitmap segment family 1, got {family}"));
+        return Err(corrupted(
+            file,
+            format!("expected bitmap segment family 1, got {family}"),
+        ));
     }
-    let is_base = match r.u8().map_err(decode_err)? {
+    let is_base = match r.u8().map_err(|e| seg_decode_err(file, e))? {
         0 => false,
         1 => true,
-        other => return Err(format!("invalid is_base flag {other}")),
+        other => return Err(corrupted(file, format!("invalid is_base flag {other}"))),
     };
-    let flags = r.u8().map_err(decode_err)?;
+    let flags = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if flags != 0 {
-        return Err(format!("unsupported segment flags {flags}"));
+        return Err(corrupted(
+            file,
+            format!("unsupported segment flags {flags}"),
+        ));
     }
-    let index = IndexId::new(r.u32().map_err(decode_err)?);
-    let table = TableId::new(r.u32().map_err(decode_err)?);
-    let min_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let max_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let lower_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let row_count = r.u64().map_err(decode_err)?;
+    let index = IndexId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
+    let table = TableId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
+    let min_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let max_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let lower_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     if min_ts > max_ts {
-        return Err("min_ts > max_ts in segment metadata".to_owned());
+        return Err(corrupted(file, "min_ts > max_ts in segment metadata"));
     }
-    let live_ins = get_candidates(&mut r)?;
-    let live_del = get_candidates(&mut r)?;
+    let live_ins = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let live_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
     if is_base && !live_del.is_empty() {
-        return Err("base segment has non-empty live_del".to_owned());
+        return Err(corrupted(file, "base segment has non-empty live_del"));
     }
 
-    let pos_count = r.u8().map_err(decode_err)? as usize;
+    let pos_count = r.u8().map_err(|e| seg_decode_err(file, e))? as usize;
     if pos_count == 0 {
-        return Err("bitmap segment has zero positions".to_owned());
+        return Err(corrupted(file, "bitmap segment has zero positions"));
     }
     let mut positions = Vec::with_capacity(pos_count.min(r.remaining() / 8));
     for _ in 0..pos_count {
-        let column = ColumnId::new(r.u16().map_err(decode_err)?);
-        let data_type = get_data_type(&mut r).map_err(decode_err)?;
-        let band_count = r.u8().map_err(decode_err)? as usize;
+        let column = ColumnId::new(r.u16().map_err(|e| seg_decode_err(file, e))?);
+        let data_type = get_data_type(&mut r).map_err(|e| seg_decode_err(file, e))?;
+        let band_count = r.u8().map_err(|e| seg_decode_err(file, e))? as usize;
         let bands = if band_count == 0 {
             None
         } else {
             let mut bounds = Vec::with_capacity(band_count.min(r.remaining()));
             for _ in 0..band_count {
-                bounds.push(get_value(&mut r).map_err(decode_err)?);
+                bounds.push(get_value(&mut r).map_err(|e| seg_decode_err(file, e))?);
             }
-            Some(Bands::new(data_type, bounds).map_err(|e| e.to_string())?)
+            Some(Bands::new(data_type, bounds).map_err(|e| seg_decode_err(file, e))?)
         };
-        let add_distinct_values = r.u64().map_err(decode_err)?;
-        let add_total_rows = r.u64().map_err(decode_err)?;
-        let add_blocks = get_block_dir(&mut r, data_start, data_end)?;
-        let del_blocks = get_block_dir(&mut r, data_start, data_end)?;
+        let add_distinct_values = r.u64().map_err(|e| seg_decode_err(file, e))?;
+        let add_total_rows = r.u64().map_err(|e| seg_decode_err(file, e))?;
+        let parse_block_dir = |r: &mut Reader<'_>| {
+            get_key_block_dir(
+                r,
+                file,
+                data_start,
+                data_end,
+                |r| get_value(r).map_err(|e| seg_decode_err(file, e)),
+                |r, offset, len, first_value, last_value| {
+                    let entry_count = r.u32().map_err(|e| seg_decode_err(file, e))?;
+                    let row_sum = r.u64().map_err(|e| seg_decode_err(file, e))?;
+                    Ok((
+                        entry_count,
+                        BlockIndexEntry {
+                            offset,
+                            len,
+                            first_value,
+                            last_value,
+                            entry_count,
+                            row_sum,
+                        },
+                    ))
+                },
+            )
+        };
+        let add_blocks = parse_block_dir(&mut r)?;
+        let del_blocks = parse_block_dir(&mut r)?;
         if is_base && !del_blocks.is_empty() {
-            return Err("base segment has non-empty del_blocks".to_owned());
+            return Err(corrupted(file, "base segment has non-empty del_blocks"));
         }
-        let dirty_count = r.u32().map_err(decode_err)? as usize;
-        let mut dirty_by_ts = BTreeMap::new();
-        let mut prev_ts: Option<Timestamp> = None;
-        for _ in 0..dirty_count {
-            let ts = Timestamp::new(r.u64().map_err(decode_err)?);
-            if let Some(p) = prev_ts
-                && ts <= p
-            {
-                return Err("dirty timestamps not strictly ascending".to_owned());
-            }
-            prev_ts = Some(ts);
-            let bm = get_candidates(&mut r)?;
-            if bm.is_empty() {
-                return Err("empty dirty bitmap in segment metadata".to_owned());
-            }
-            dirty_by_ts.insert(ts, bm);
-        }
+        let dirty_by_ts = get_dirty_by_ts(&mut r, file, memory, MemoryClass::Query, true)?;
         let level_trees = if version >= FORMAT_VERSION {
-            let lt = get_level_trees(&mut r, &add_blocks, data_start, data_end)?;
+            let lt = get_level_trees(file, &mut r, &add_blocks, data_start, data_end)?;
             if !is_base && !lt.is_empty() {
-                return Err("delta segment has non-empty level_trees".to_owned());
+                return Err(corrupted(file, "delta segment has non-empty level_trees"));
             }
             lt
         } else {
@@ -1842,7 +1578,7 @@ fn decode_meta(
         });
     }
     if r.remaining() != 0 {
-        return Err("trailing bytes in segment metadata".to_owned());
+        return Err(corrupted(file, "trailing bytes in segment metadata"));
     }
     Ok(BitmapSegmentMeta {
         index,

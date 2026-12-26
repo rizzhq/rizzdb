@@ -637,10 +637,101 @@ fn seg_ref_from_footer(bytes: &[u8], is_base: bool, min_ts: Timestamp) -> Option
     })
 }
 
+fn patch_trailing_crc_range(buf: &mut [u8], off: u64, len: u32) {
+    let Ok(start) = usize::try_from(off) else {
+        return;
+    };
+    let len = len as usize;
+    if len < 5 {
+        return;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return;
+    };
+    if end > buf.len() {
+        return;
+    }
+    let body_end = end - 4;
+    let crc = crc32c(&buf[start..body_end]);
+    buf[body_end..end].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn patch_fts_inner_block_crcs(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mem = rizzdb_core::MemoryManager::unlimited();
+    let cols = vec![ColumnId::new(1), ColumnId::new(2)];
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    write_sim_file(&vfs, &name, &patched).ok()?;
+
+    // Open once to obtain validated `doc_len_dir` and `dict_dir`, patch their block CRCs, then
+    // decode the patched dict blocks to patch every referenced posting/title/position blob CRC.
+    let mut opened = None;
+    for (is_base, min_ts) in [
+        (true, Timestamp::ZERO),
+        (true, Timestamp::new(1)),
+        (false, Timestamp::new(1)),
+    ] {
+        let seg_ref = seg_ref_from_footer(&patched, is_base, min_ts)?;
+        let expect = FtsSegmentExpect {
+            index: IndexId::new(1),
+            table: TableId::new(1),
+            columns: cols.clone(),
+            is_base,
+        };
+        if let Ok(reader) =
+            FtsSegmentReader::open_uncached(&vfs, &seg_ref, &expect, Arc::clone(&mem))
+        {
+            opened = Some((reader, seg_ref, expect));
+            break;
+        }
+    }
+    let (reader, seg_ref, expect) = opened?;
+    for d in &reader.meta().doc_len_dir {
+        patch_trailing_crc_range(&mut patched, d.block_off, d.block_len);
+    }
+    for b in &reader.meta().dict_dir {
+        patch_trailing_crc_range(&mut patched, b.block_off, b.block_len);
+    }
+
+    let vfs2 = SimVfs::new(2);
+    if write_sim_file(&vfs2, &name, &patched).is_ok()
+        && let Ok(reader2) = FtsSegmentReader::open_uncached(&vfs2, &seg_ref, &expect, mem)
+    {
+        for bidx in 0..reader2.meta().dict_dir.len() {
+            if let Ok(entries) = reader2.read_dict_block_uncached(bidx) {
+                for e in entries {
+                    if let rizzdb_index::segment::fulltext::format::FtsAllRef::Range {
+                        offset,
+                        len,
+                        pos_offset,
+                        pos_len,
+                        ..
+                    } = e.all
+                    {
+                        patch_trailing_crc_range(&mut patched, offset, len);
+                        patch_trailing_crc_range(&mut patched, pos_offset, pos_len);
+                    }
+                    if let Some(rizzdb_index::segment::fulltext::format::FtsTitleRef::Range {
+                        offset,
+                        len,
+                        ..
+                    }) = e.title
+                    {
+                        patch_trailing_crc_range(&mut patched, offset, len);
+                    }
+                }
+            }
+        }
+    }
+    Some(patched)
+}
+
 fn exercise_fts_segment(reader: Arc<FtsSegmentReader>) {
     let meta = reader.meta();
     let _ = meta.doc_count_delta;
     let _ = meta.total_doc_len_delta;
+    let _ = reader.verify_all_blocks();
     let _ = reader.doc_len(0);
     let _ = reader.doc_len(1);
     let _ = reader.lookup_term("alpha");
@@ -673,6 +764,7 @@ fn exercise_fts_segment(reader: Arc<FtsSegmentReader>) {
 
 fn try_decode_fts_seg(bytes: &[u8]) -> bool {
     let vfs = SimVfs::new(1);
+    let mem = rizzdb_core::MemoryManager::unlimited();
     let name = file_name(FileId(1), FileKind::IndexSegment);
     if write_sim_file(&vfs, &name, bytes).is_err() {
         return false;
@@ -692,7 +784,9 @@ fn try_decode_fts_seg(bytes: &[u8]) -> bool {
             columns: cols.clone(),
             is_base,
         };
-        if let Ok(reader) = FtsSegmentReader::open_uncached(&vfs, &seg_ref, &expect) {
+        if let Ok(reader) =
+            FtsSegmentReader::open_uncached(&vfs, &seg_ref, &expect, Arc::clone(&mem))
+        {
             exercise_fts_segment(Arc::new(reader));
             return true;
         }
@@ -708,13 +802,27 @@ pub fn decode_fts_seg_seed(data: &[u8]) -> bool {
 /// Fuzzes full-text `.seg` (`RZSEG\0\0\x01`, `IndexSegmentFamily::Fulltext`) decoding plus
 /// dictionary block, 64-bit posting+TF blob, lazy positions blob, doc-length blocks, phrase
 /// search, prefix, Levenshtein-1 typo automaton, and Block-Max WAND Okapi BM25 evaluation over
-/// raw and CRC32C-recomputed inputs.
+/// raw and CRC32C-recomputed inputs (including inner block CRCs so mutations reach
+/// `decode_candidates_varint`).
 pub fn fuzz_fts_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_DECODER_BYTES {
         return;
     }
+    let mem = rizzdb_core::MemoryManager::unlimited();
+    let _ = rizzdb_index::segment::fulltext::decode_posting64_blob("fuzz.seg", data, &mem);
+    let _ = rizzdb_index::segment::fulltext::decode_positions64_blob(data);
+    if data.len() >= 5 {
+        let mut blob = data.to_vec();
+        let len = blob.len() as u32;
+        patch_trailing_crc_range(&mut blob, 0, len);
+        let _ = rizzdb_index::segment::fulltext::decode_posting64_blob("fuzz.seg", &blob, &mem);
+        let _ = rizzdb_index::segment::fulltext::decode_positions64_blob(&blob);
+    }
+
     let _ = try_decode_fts_seg(data);
-    if let Some(patched) = patch_seg_envelope_crcs(data) {
+    if let Some(patched) = patch_fts_inner_block_crcs(data) {
+        let _ = try_decode_fts_seg(&patched);
+    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
         let _ = try_decode_fts_seg(&patched);
     }
 }
@@ -745,13 +853,25 @@ fn exercise_jbm_segment(reader: Arc<JsonBitmapSegmentReader>) {
     let _ = snap.match_values(
         "brand",
         &[Value::text("acme"), Value::Int64(1), Value::float(1.0)],
+        &rizzdb_core::ctx::Unmetered { micros: 0 },
     );
-    let _ = snap.match_range("price", DataType::Int64, &all);
-    let _ = snap.match_range("tags", DataType::Text, &all);
+    let _ = snap.match_range(
+        "price",
+        DataType::Int64,
+        &all,
+        &rizzdb_core::ctx::Unmetered { micros: 0 },
+    );
+    let _ = snap.match_range(
+        "tags",
+        DataType::Text,
+        &all,
+        &rizzdb_core::ctx::Unmetered { micros: 0 },
+    );
 }
 
 fn try_decode_jbm_seg(bytes: &[u8]) -> bool {
     let vfs = SimVfs::new(1);
+    let mem = rizzdb_core::MemoryManager::unlimited();
     let name = file_name(FileId(1), FileKind::IndexSegment);
     if write_sim_file(&vfs, &name, bytes).is_err() {
         return false;
@@ -770,7 +890,9 @@ fn try_decode_jbm_seg(bytes: &[u8]) -> bool {
             column: ColumnId::new(1),
             is_base,
         };
-        if let Ok(reader) = JsonBitmapSegmentReader::open_uncached(&vfs, &seg_ref, &expect) {
+        if let Ok(reader) =
+            JsonBitmapSegmentReader::open_uncached(&vfs, &seg_ref, &expect, Arc::clone(&mem))
+        {
             exercise_jbm_segment(Arc::new(reader));
             return true;
         }
@@ -858,6 +980,7 @@ fn bitmap_seg_expects() -> [BitmapSegmentExpect; 2] {
 
 fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool {
     let vfs = SimVfs::new(1);
+    let mem = rizzdb_core::MemoryManager::unlimited();
     let name = file_name(FileId(1), FileKind::IndexSegment);
     if write_sim_file(&vfs, &name, bytes).is_err() {
         return false;
@@ -867,7 +990,9 @@ fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool 
             let Some(seg_ref) = seg_ref_from_footer(bytes, is_base, min_ts) else {
                 return false;
             };
-            if let Ok(reader) = BitmapSegmentReader::open_uncached(&vfs, &seg_ref, expect) {
+            if let Ok(reader) =
+                BitmapSegmentReader::open_uncached(&vfs, &seg_ref, expect, Arc::clone(&mem))
+            {
                 let reader = Arc::new(reader);
                 let meta = reader.meta();
                 let snap = BitmapSnapshot {

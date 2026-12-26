@@ -395,6 +395,7 @@ impl SegmentFamily for FtsFamily {
         def: &IndexDef,
         columns: &Self::Spec,
         seg_ref: &IndexSegmentRef,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Result<Self::Reader> {
         let expect = FtsSegmentExpect {
             index: def.id,
@@ -402,7 +403,7 @@ impl SegmentFamily for FtsFamily {
             columns: columns.clone(),
             is_base: seg_ref.is_base,
         };
-        FtsSegmentReader::open_uncached(vfs, seg_ref, &expect)
+        FtsSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
     }
 
     fn flush_delta(
@@ -582,7 +583,14 @@ impl SegmentFamily for FtsFamily {
             } else {
                 1
             };
-            let mut spill = DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts);
+            let mut spill = DisjointFtsSpill::new(
+                ctx.vfs,
+                ctx.manifest,
+                def,
+                columns,
+                at_ts,
+                ctx.cache.memory(),
+            );
             let mut cursor_idx = 0usize;
             let mut overflow_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
             let mut groups_per_worker: usize = 8;
@@ -679,7 +687,14 @@ impl SegmentFamily for FtsFamily {
         // General memory-bounded spilling scan (used for row-primary tables or non-clean L0 runs).
         let spill_cap = (ctx.max_delta_bytes.max(MIN_FTS_DELTA_BYTES)) as usize;
         let mut builder = FtsBulkBuilder64::new();
-        let mut spill = DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts);
+        let mut spill = DisjointFtsSpill::new(
+            ctx.vfs,
+            ctx.manifest,
+            def,
+            columns,
+            at_ts,
+            ctx.cache.memory(),
+        );
 
         let mut cursor = reader.scan(
             at_ts,
@@ -951,6 +966,7 @@ struct DisjointFtsSpill<'a> {
     def: &'a IndexDef,
     columns: &'a [ColumnId],
     at_ts: Timestamp,
+    memory: Arc<rizzdb_core::MemoryManager>,
     segs: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>,
 }
 
@@ -963,6 +979,7 @@ impl<'a> DisjointFtsSpill<'a> {
         def: &'a IndexDef,
         columns: &'a [ColumnId],
         at_ts: Timestamp,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Self {
         Self {
             vfs,
@@ -970,6 +987,7 @@ impl<'a> DisjointFtsSpill<'a> {
             def,
             columns,
             at_ts,
+            memory,
             segs: Vec::new(),
         }
     }
@@ -1005,6 +1023,7 @@ impl<'a> DisjointFtsSpill<'a> {
             self.def,
             &self.columns.to_vec(),
             &seg_ref,
+            Arc::clone(&self.memory),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
@@ -1053,6 +1072,7 @@ impl<'a> DisjointFtsSpill<'a> {
             self.def,
             &self.columns.to_vec(),
             &merged_ref,
+            Arc::clone(&self.memory),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {

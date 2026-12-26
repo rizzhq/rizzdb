@@ -214,6 +214,7 @@ impl SegmentFamily for JsonBitmapFamily {
         def: &IndexDef,
         &column: &Self::Spec,
         seg_ref: &IndexSegmentRef,
+        memory: Arc<rizzdb_core::MemoryManager>,
     ) -> Result<Self::Reader> {
         let expect = JsonSegmentExpect {
             index: def.id,
@@ -221,7 +222,7 @@ impl SegmentFamily for JsonBitmapFamily {
             column,
             is_base: seg_ref.is_base,
         };
-        JsonBitmapSegmentReader::open_uncached(vfs, seg_ref, &expect)
+        JsonBitmapSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
     }
 
     fn flush_delta(
@@ -348,7 +349,14 @@ impl SegmentFamily for JsonBitmapFamily {
     ) -> Result<Option<Arc<Self::Reader>>> {
         let spill_cap = ctx.max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
         let mut delta = JsonBitmapDelta::empty();
-        let mut spill = TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, &column, at_ts);
+        let mut spill = TempSegSpill::<Self>::new(
+            ctx.vfs,
+            ctx.manifest,
+            def,
+            &column,
+            at_ts,
+            ctx.cache.memory(),
+        );
 
         let used_shredded = build_json_from_shredded_runs(
             def.id,
@@ -930,16 +938,19 @@ impl crate::Txn<'_> {
             let (own_bm, own_map) = self.own_json_writes(table, col)?;
             let dirty = snap.dirty_after(read_ts);
 
+            let res = self.statement();
             let mut uncertain = Candidates::new();
             let mut acc: Option<Candidates> = None;
             for pred in preds {
                 let (h, u) = match pred {
-                    JsonBitmapPred::Values { path, values } => snap.match_values(path, values)?,
+                    JsonBitmapPred::Values { path, values } => {
+                        snap.match_values(path, values, res.get())?
+                    }
                     JsonBitmapPred::Range {
                         path,
                         target_type,
                         range,
-                    } => snap.match_range(path, *target_type, range)?,
+                    } => snap.match_range(path, *target_type, range, res.get())?,
                 };
                 uncertain.or_assign(&u);
                 acc = Some(match acc {
@@ -1007,17 +1018,18 @@ impl crate::Txn<'_> {
             let snap = self.load_covered_json_bitmap_snapshot(index, table, staged_dropped)?;
             let (own_bm, own_map) = self.own_json_writes(table, col)?;
             let dirty = snap.dirty_after(read_ts);
+            let res = self.statement();
 
             let mut uncertain = Candidates::new();
             let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
             for (path, ty, range) in ranges {
-                let (h, u) = snap.match_range(path, *ty, range)?;
+                let (h, u) = snap.match_range(path, *ty, range, res.get())?;
                 uncertain.or_assign(&u);
                 range_bms.push(h);
             }
             let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
             for (path, values) in selections {
-                let (h, u) = snap.match_values(path, values)?;
+                let (h, u) = snap.match_values(path, values, res.get())?;
                 uncertain.or_assign(&u);
                 sel_bms.push(h);
             }
@@ -1073,7 +1085,7 @@ impl crate::Txn<'_> {
                     BTreeMap::new()
                 } else {
                     let dense = DenseCandidates::new(&path_base);
-                    snap.clean_path_counts(path, &dense)?
+                    snap.clean_path_counts(path, &dense, res.get())?
                 };
                 count_maps.push(m);
             }
@@ -1168,17 +1180,18 @@ impl crate::Txn<'_> {
             }
             let (own_bm, own_map) = self.own_json_writes(table, col)?;
             let dirty = snap.dirty_after(read_ts);
+            let res = self.statement();
 
             let mut uncertain = Candidates::new();
             let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
             for (p, ty, range) in ranges {
-                let (h, u) = snap.match_range(p, *ty, range)?;
+                let (h, u) = snap.match_range(p, *ty, range, res.get())?;
                 uncertain.or_assign(&u);
                 range_bms.push(h);
             }
             let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
             for (p, values) in selections {
-                let (h, u) = snap.match_values(p, values)?;
+                let (h, u) = snap.match_values(p, values, res.get())?;
                 uncertain.or_assign(&u);
                 sel_bms.push(h);
             }
@@ -1219,7 +1232,7 @@ impl crate::Txn<'_> {
             let mut groups: BTreeMap<Value, usize> = BTreeMap::new();
             if clean_matched > 0 {
                 let dense = DenseCandidates::new(&clean_base);
-                let raw_counts = snap.clean_path_counts(path, &dense)?;
+                let raw_counts = snap.clean_path_counts(path, &dense, res.get())?;
                 let mut accounted = 0usize;
                 for (val, cnt) in raw_counts {
                     if cnt == 0 {

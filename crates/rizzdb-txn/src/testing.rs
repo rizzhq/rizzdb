@@ -1154,8 +1154,13 @@ pub fn check_derived_files_with(
                 let mut deltas = Vec::new();
                 for seg in entry.segments() {
                     let reader = std::sync::Arc::new(
-                        BitmapSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
-                            .map_err(|e| fail(format!("segment {}: {e}", seg.file.id.0)))?,
+                        BitmapSegmentReader::open_uncached(
+                            vfs.as_ref(),
+                            seg,
+                            &expect,
+                            rizzdb_core::MemoryManager::unlimited(),
+                        )
+                        .map_err(|e| fail(format!("segment {}: {e}", seg.file.id.0)))?,
                     );
                     if seg.is_base {
                         base = Some(reader);
@@ -1238,8 +1243,13 @@ pub fn check_derived_files_with(
                         column,
                         is_base: seg.is_base,
                     };
-                    JsonBitmapSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
-                        .map_err(|e| fail(format!("json segment {}: {e}", seg.file.id.0)))?;
+                    JsonBitmapSegmentReader::open_uncached(
+                        vfs.as_ref(),
+                        seg,
+                        &expect,
+                        rizzdb_core::MemoryManager::unlimited(),
+                    )
+                    .map_err(|e| fail(format!("json segment {}: {e}", seg.file.id.0)))?;
                 }
                 out.push((key, entry.replay_from, entry.segments().count()));
             }
@@ -1254,8 +1264,13 @@ pub fn check_derived_files_with(
                         columns: columns.clone(),
                         is_base: seg.is_base,
                     };
-                    FtsSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
-                        .map_err(|e| fail(format!("fts segment {}: {e}", seg.file.id.0)))?;
+                    FtsSegmentReader::open_uncached(
+                        vfs.as_ref(),
+                        seg,
+                        &expect,
+                        rizzdb_core::MemoryManager::unlimited(),
+                    )
+                    .map_err(|e| fail(format!("fts segment {}: {e}", seg.file.id.0)))?;
                 }
                 out.push((key, entry.replay_from, entry.segments().count()));
             }

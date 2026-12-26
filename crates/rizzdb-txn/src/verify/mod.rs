@@ -390,6 +390,7 @@ impl EngineInner {
                     seg,
                     idx_def.as_ref(),
                     tdef.as_ref(),
+                    &self.lsm_env.memory,
                     &mut report,
                 );
             }
@@ -538,6 +539,7 @@ impl EngineInner {
                         seg,
                         idx_def.as_ref(),
                         tdef.as_ref(),
+                        &self.lsm_env.memory,
                         &mut tmp,
                     );
                 }

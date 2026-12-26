@@ -3,7 +3,7 @@ id: ADR-0083
 title: "Derived indexes are manifest-registered segments with signed deltas"
 status: accepted
 created: 2026-12-15
-issues: [IS-jcnp, IS-kjhz, IS-wwe3, IS-hxy9, IS-vx20]
+issues: [IS-jcnp, IS-kjhz, IS-wwe3, IS-hxy9, IS-vx20, IS-hd59]
 ---
 
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
@@ -171,3 +171,25 @@ base segments:
   chronological signed-delta composition across `base + deltas + frozen + active` plus
   `dirty_after`), removing the legacy 256-value discrete range cap in `bitmap_conds` and routing
   contiguous `BANDS(...)` interior spans through the level tree.
+
+### 2026-12-25, IS-hd59
+
+All derived-index segment families (`Bitmap`, `JsonBitmap`, `Fulltext`, and future segment families)
+now share one container framing module (`rizzdb_index::segment::container`) and one metered,
+validated 64-bit `Candidates` Roaring codec:
+
+- **Single `.seg` container authority (`container.rs`):** `SegWriter` (64 KiB fixed array buffer),
+  `open_segment` (the sole `vfs.open_read` entry point in `rizzdb-index`, verifying header magic,
+  48-byte `RZSF` footer + manifest `footer_crc`, metadata CRC, and `FilePool` registration),
+  `read_crc_block`, and shared `key_block` / `dirty_by_ts` codecs replace the three divergent copies
+  across `bitmap.rs`, `json_bitmap.rs`, and `fulltext/{mod,format}.rs`.
+- **Single validated, metered Roaring decode (`ADR-0113`):** The unmetered
+  `validate_and_deserialize_roaring` helper and `Candidates::set_chunk_bytes` are deleted. Both
+  fixed-width (`get_candidates`) and varint (`decode_candidates_varint`) segment decoders route
+  through `decode_validated_roaring_chunk` (`validate_and_deserialize_roaring_metered` charged to
+  `MemoryClass::Query`), enforcing strictly ascending `hi` chunk keys, non-empty chunks, and
+  `chunk.max() < 2^16` uniformly across all segment families.
+- **Metered `SegmentCache` and `JsonBitmapSnapshot` evaluators:** `SegmentCache::memory()` exposes
+  the engine `Arc<MemoryManager>` for transient segment decoding, and `JsonBitmapSnapshot::match_values`,
+  `match_range`, and `clean_path_counts` enforce `&dyn Resources` (`check_cancel()` and RAII
+  `Reservation` accounting) throughout overlay and block scans.

@@ -215,21 +215,28 @@ impl BitmapDelta {
     }
 }
 
-/// Removes `row` from `old`: cancels an existing `add[old]` bit if present, else sets `del[old]`.
+/// Applies a single signed key mutation (`primary` gains `row`, cancelling `opposite` first).
 /// Returns the approximate heap-byte delta.
-fn apply_remove(pos: &mut DeltaPosition, old: &Value, row: u64) -> i64 {
-    if let Some(bm) = pos.add.get(old)
+fn apply_signed_key(
+    primary: &mut PMap<Value, PBitmap>,
+    primary_rows: &mut u64,
+    opposite: &mut PMap<Value, PBitmap>,
+    opposite_rows: &mut u64,
+    key: &Value,
+    row: u64,
+) -> i64 {
+    if let Some(bm) = opposite.get(key)
         && bm.contains(row)
     {
         let before = bm.approx_heap_bytes() as i64;
         let remove_entry = bm.len() == 1;
-        pos.add_rows -= 1;
+        *opposite_rows -= 1;
         if remove_entry {
-            pos.add.remove(old);
-            return -(before + value_heap_bytes(old) as i64 + 48);
+            opposite.remove(key);
+            return -(before + value_heap_bytes(key) as i64 + 48);
         }
         let mut after = before;
-        pos.add.update(old.clone(), |slot| {
+        opposite.update(key.clone(), |slot| {
             if let Some(b) = slot {
                 b.remove(row);
                 after = b.approx_heap_bytes() as i64;
@@ -239,78 +246,53 @@ fn apply_remove(pos: &mut DeltaPosition, old: &Value, row: u64) -> i64 {
         return after - before;
     }
 
-    // Not in `add[old]`: record in `del[old]`.
-    if let Some(bm) = pos.del.get(old) {
+    if let Some(bm) = primary.get(key) {
         if bm.contains(row) {
             return 0;
         }
         let before = bm.approx_heap_bytes() as i64;
         let mut after = before;
-        pos.del.update(old.clone(), |slot| {
+        primary.update(key.clone(), |slot| {
             if let Some(b) = slot {
                 b.insert(row);
                 after = b.approx_heap_bytes() as i64;
             }
             (None, ())
         });
-        pos.del_rows += 1;
+        *primary_rows += 1;
         after - before
     } else {
         let mut b = PBitmap::new();
         b.insert(row);
-        let added = b.approx_heap_bytes() as i64 + value_heap_bytes(old) as i64 + 48;
-        pos.del.insert(old.clone(), b);
-        pos.del_rows += 1;
+        let added = b.approx_heap_bytes() as i64 + value_heap_bytes(key) as i64 + 48;
+        primary.insert(key.clone(), b);
+        *primary_rows += 1;
         added
     }
 }
 
-/// Inserts `row` into `new`: cancels an existing `del[new]` bit if present, else sets `add[new]`.
-/// Returns the approximate heap-byte delta.
-fn apply_insert(pos: &mut DeltaPosition, new: &Value, row: u64) -> i64 {
-    if let Some(bm) = pos.del.get(new)
-        && bm.contains(row)
-    {
-        let before = bm.approx_heap_bytes() as i64;
-        let remove_entry = bm.len() == 1;
-        pos.del_rows -= 1;
-        if remove_entry {
-            pos.del.remove(new);
-            return -(before + value_heap_bytes(new) as i64 + 48);
-        }
-        let mut after = before;
-        pos.del.update(new.clone(), |slot| {
-            if let Some(b) = slot {
-                b.remove(row);
-                after = b.approx_heap_bytes() as i64;
-            }
-            (None, ())
-        });
-        return after - before;
-    }
+/// Removes `row` from `old`: cancels an existing `add[old]` bit if present, else sets `del[old]`.
+#[inline]
+fn apply_remove(pos: &mut DeltaPosition, old: &Value, row: u64) -> i64 {
+    apply_signed_key(
+        &mut pos.del,
+        &mut pos.del_rows,
+        &mut pos.add,
+        &mut pos.add_rows,
+        old,
+        row,
+    )
+}
 
-    // Not in `del[new]`: record in `add[new]`.
-    if let Some(bm) = pos.add.get(new) {
-        if bm.contains(row) {
-            return 0;
-        }
-        let before = bm.approx_heap_bytes() as i64;
-        let mut after = before;
-        pos.add.update(new.clone(), |slot| {
-            if let Some(b) = slot {
-                b.insert(row);
-                after = b.approx_heap_bytes() as i64;
-            }
-            (None, ())
-        });
-        pos.add_rows += 1;
-        after - before
-    } else {
-        let mut b = PBitmap::new();
-        b.insert(row);
-        let added = b.approx_heap_bytes() as i64 + value_heap_bytes(new) as i64 + 48;
-        pos.add.insert(new.clone(), b);
-        pos.add_rows += 1;
-        added
-    }
+/// Inserts `row` into `new`: cancels an existing `del[new]` bit if present, else sets `add[new]`.
+#[inline]
+fn apply_insert(pos: &mut DeltaPosition, new: &Value, row: u64) -> i64 {
+    apply_signed_key(
+        &mut pos.add,
+        &mut pos.add_rows,
+        &mut pos.del,
+        &mut pos.del_rows,
+        new,
+        row,
+    )
 }

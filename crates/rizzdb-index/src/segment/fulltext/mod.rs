@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rizzdb_core::Timestamp;
+use rizzdb_core::{MemoryClass, MemoryManager, Result, Timestamp};
 use rizzdb_log::crc32c;
+use rizzdb_log::files::corrupted;
 
 use crate::fts::tokenize::{FIELD_POS_GAP, MAX_TOKEN_BYTES, TokenizeScratch};
 use crate::fts::{
@@ -29,6 +30,7 @@ use crate::fts::{
 };
 use crate::pbitmap::{Candidates, PBitmap};
 use crate::pmap::PMap;
+use crate::segment::container::{decode_candidates_varint, encode_candidates_varint};
 
 pub mod eval;
 pub mod format;
@@ -1002,42 +1004,10 @@ impl FtsDelta {
     }
 }
 
-/// Encodes a 64-bit [`Candidates`] bitmap into `out` as `(chunk_count: uvarint, [hi: uvarint64,
-/// roaring_len: uvarint, roaring_bytes]...)` where each chunk holds `(seq >> 16, seq & 0xFFFF)`.
-pub(crate) fn encode_candidates(bm: &Candidates, out: &mut Vec<u8>) {
-    let chunks: Vec<(u64, &roaring::RoaringBitmap)> = bm.chunks().collect();
-    encode_uvarint(chunks.len() as u32, out);
-    let mut rbuf = Vec::new();
-    for (hi, rb) in chunks {
-        encode_uvarint64(hi, out);
-        rbuf.clear();
-        let _ = rb.serialize_into(&mut rbuf);
-        encode_uvarint(rbuf.len() as u32, out);
-        out.extend_from_slice(&rbuf);
-    }
-}
-
-/// Decodes a 64-bit [`Candidates`] bitmap from `buf[*pos..]`.
-pub(crate) fn decode_candidates(buf: &[u8], pos: &mut usize) -> Option<Candidates> {
-    let n_chunks = decode_uvarint(buf, pos)? as usize;
-    let mut out = Candidates::new();
-    for _ in 0..n_chunks {
-        let hi = decode_uvarint64(buf, pos)?;
-        let rlen = decode_uvarint(buf, pos)? as usize;
-        let end_r = pos.checked_add(rlen).filter(|&e| e <= buf.len())?;
-        let rb = crate::validate_and_deserialize_roaring(&buf[*pos..end_r]).ok()?;
-        *pos = end_r;
-        if !rb.is_empty() {
-            out.push_chunk(hi, rb);
-        }
-    }
-    Some(out)
-}
-
 /// Encodes a `PostingList64` payload + trailing 4-byte CRC-32C into `out`.
 pub(crate) fn encode_posting64_blob(pl: &PostingList64, out: &mut Vec<u8>) {
     let start = out.len();
-    encode_candidates(&pl.bm, out);
+    encode_candidates_varint(&pl.bm, out);
     encode_uvarint(pl.extra_tf.len() as u32, out);
     let mut prev_doc = 0u64;
     for (i, &(doc_id, tf)) in pl.extra_tf.iter().enumerate() {
@@ -1050,41 +1020,57 @@ pub(crate) fn encode_posting64_blob(pl: &PostingList64, out: &mut Vec<u8>) {
     out.extend_from_slice(&crc.to_le_bytes());
 }
 
-/// Decodes a CRC-32C-checked `PostingList64` blob.
-pub(crate) fn decode_posting64_blob(raw: &[u8]) -> Option<PostingList64> {
+/// Decodes a CRC-32C-checked `PostingList64` blob, validating chunk bounds and metering Roaring
+/// deserialization against `memory` (`ADR-0113`).
+pub fn decode_posting64_blob(
+    file: &str,
+    raw: &[u8],
+    memory: &Arc<MemoryManager>,
+) -> Result<PostingList64> {
     if raw.len() < 5 {
-        return None;
+        return Err(corrupted(file, "truncated fts posting blob"));
     }
     let body_len = raw.len() - 4;
-    let expected = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
+    let expected = u32::from_le_bytes(raw[body_len..].try_into().expect("4 bytes"));
     if crc32c(&raw[..body_len]) != expected {
-        return None;
+        return Err(corrupted(file, "fts posting blob CRC mismatch"));
     }
     let body = &raw[..body_len];
     let mut pos = 0usize;
-    let bm = decode_candidates(body, &mut pos)?;
-    let extra_n = decode_uvarint(body, &mut pos)? as usize;
+    let bm = decode_candidates_varint(body, &mut pos, file, memory, MemoryClass::Query)?;
+    let extra_n = decode_uvarint(body, &mut pos)
+        .ok_or_else(|| corrupted(file, "truncated fts extra_tf count"))? as usize;
     if extra_n > bm.len() as usize {
-        return None;
+        return Err(corrupted(
+            file,
+            "fts extra_tf count exceeds bitmap cardinality",
+        ));
     }
     let mut extra_tf = Vec::with_capacity(extra_n.min(body.len().saturating_sub(pos) / 2));
     let mut prev_doc = 0u64;
     for i in 0..extra_n {
-        let delta = decode_uvarint64(body, &mut pos)?;
+        let delta = decode_uvarint64(body, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts extra_tf doc delta"))?;
         let doc_id = if i == 0 {
             delta
         } else {
-            prev_doc.checked_add(delta)?
+            prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| corrupted(file, "fts extra_tf doc_id overflow"))?
         };
-        let tf_m2 = decode_uvarint(body, &mut pos)?;
-        let tf = u16::try_from(tf_m2.checked_add(2)?).ok()?;
+        let tf_m2 = decode_uvarint(body, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts extra_tf value"))?;
+        let tf = tf_m2
+            .checked_add(2)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| corrupted(file, "fts extra_tf overflow"))?;
         extra_tf.push((doc_id, tf));
         prev_doc = doc_id;
     }
     if pos != body_len {
-        return None;
+        return Err(corrupted(file, "trailing bytes in fts posting blob"));
     }
-    Some(PostingList64::from_parts(bm, extra_tf))
+    Ok(PostingList64::from_parts(bm, extra_tf))
 }
 
 /// Encodes a `PositionList64` payload + trailing 4-byte CRC-32C into `out`.
@@ -1115,7 +1101,7 @@ pub(crate) fn encode_positions64_blob(pl: &PositionList64, out: &mut Vec<u8>) {
 }
 
 /// Decodes a CRC-32C-checked `PositionList64` blob.
-pub(crate) fn decode_positions64_blob(raw: &[u8]) -> Option<PositionList64> {
+pub fn decode_positions64_blob(raw: &[u8]) -> Option<PositionList64> {
     if raw.len() < 5 {
         return None;
     }
@@ -1633,4 +1619,78 @@ impl FtsBulkBuilder64 {
 /// Convenience helper for preparing an [`FtsRowChange`] directly from `(title, body)` text.
 pub fn prepare_fts_doc(title: &str, body: &str, scratch: &mut FtsInsertScratch) -> PreparedFtsDoc {
     PreparedFtsDoc::from_text(title, body, scratch)
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use rizzdb_core::Error;
+
+    fn build_posting_blob_from_chunks(chunks: &[(u64, roaring::RoaringBitmap)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_uvarint(chunks.len() as u32, &mut out);
+        let mut rbuf = Vec::new();
+        for (hi, rb) in chunks {
+            encode_uvarint64(*hi, &mut out);
+            rbuf.clear();
+            rb.serialize_into(&mut rbuf).expect("serialize");
+            encode_uvarint(rbuf.len() as u32, &mut out);
+            out.extend_from_slice(&rbuf);
+        }
+        encode_uvarint(0, &mut out); // extra_tf count = 0
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fts_decode_posting_rejects_chunk_value_ge_65536() {
+        let mut bad = roaring::RoaringBitmap::new();
+        bad.insert(1 << 16);
+        let raw = build_posting_blob_from_chunks(&[(0, bad)]);
+        let mem = MemoryManager::unlimited();
+        let err = decode_posting64_blob("corrupt.seg", &raw, &mem)
+            .expect_err("chunk value >= 2^16 must be rejected without panic");
+        assert!(
+            matches!(err, Error::CheckpointCorrupted { .. }),
+            "expected CheckpointCorrupted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fts_decode_posting_rejects_unsorted_or_duplicate_hi() {
+        let mut c0 = roaring::RoaringBitmap::new();
+        c0.insert(1);
+        let mut c1 = roaring::RoaringBitmap::new();
+        c1.insert(2);
+        let mem = MemoryManager::unlimited();
+
+        let dup = build_posting_blob_from_chunks(&[(5, c0.clone()), (5, c1.clone())]);
+        assert!(matches!(
+            decode_posting64_blob("dup.seg", &dup, &mem),
+            Err(Error::CheckpointCorrupted { .. })
+        ));
+
+        let desc = build_posting_blob_from_chunks(&[(5, c0), (3, c1)]);
+        assert!(matches!(
+            decode_posting64_blob("desc.seg", &desc, &mem),
+            Err(Error::CheckpointCorrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn fts_decode_posting_enforces_memory_budget() {
+        let mut bm = roaring::RoaringBitmap::new();
+        for i in 0..2_000u32 {
+            bm.insert(i * 2);
+        }
+        let raw = build_posting_blob_from_chunks(&[(0, bm)]);
+        let tiny = MemoryManager::new(16);
+        let err = decode_posting64_blob("tight.seg", &raw, &tiny)
+            .expect_err("tight memory budget must reject roaring decode");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+    }
 }

@@ -17,22 +17,27 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Bound;
 use std::sync::Arc;
 
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{
-    Column, ColumnId, ColumnVec, DataType, Error, IndexId, Json, JsonScalarRef,
-    MAX_JSON_FLATTEN_DEPTH, Result, TableId, Timestamp, Value, ValueRange, coerce_shredded_scalar,
+    Column, ColumnId, ColumnVec, DataType, IndexId, Json, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH,
+    MemoryClass, MemoryManager, Result, TableId, Timestamp, Value, ValueRange,
+    coerce_shredded_scalar,
 };
+use rizzdb_log::Vfs;
 use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::codec::{Reader, Writer, get_value, put_value};
-use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
+use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, VfsFile, crc32c};
 
 use crate::pbitmap::{Candidates, DenseCandidates, PBitmap};
 use crate::pmap::PMap;
-use crate::segment::bitmap::{
-    FOOTER_LEN, Polarity, TARGET_BLOCK_BYTES, get_candidates, put_candidates, value_heap_bytes,
-};
+use crate::segment::bitmap::{Polarity, TARGET_BLOCK_BYTES, value_heap_bytes};
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
+use crate::segment::container::{
+    SegWriter, decode_err as seg_decode_err, decode_key_block_entries, encode_key_block_payload,
+    get_candidates, get_dirty_by_ts, get_key_block_dir, io_err, open_segment, put_candidates,
+    put_dirty_by_ts, read_crc_block,
+};
 
 /// Maximum UTF-8 byte length of a single indexed JSON dot-path.
 pub const MAX_JSON_BITMAP_PATH_LEN: usize = 256;
@@ -56,8 +61,6 @@ pub struct JsonBitmapStats {
 }
 
 const FORMAT_VERSION: u8 = 1;
-const FOOTER_MAGIC: [u8; 4] = *b"RZSF";
-const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 const TYPE_BOOL: u8 = 1 << 0;
 const TYPE_INT64: u8 = 1 << 1;
@@ -106,18 +109,6 @@ fn lower_exceeds_upper(lo: &Bound<Value>, hi: &Bound<Value>) -> bool {
         | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
         _ => false,
     }
-}
-
-fn io_err(file: &str, message: impl Into<String>) -> Error {
-    Error::Io {
-        op: "write",
-        file: file.to_owned(),
-        message: message.into(),
-    }
-}
-
-fn decode_err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
 }
 
 /// Sub-key within one JSON dot-path: `Overflow` sorts strictly before all `Scalar(Value)` entries
@@ -370,10 +361,15 @@ impl JsonBitmapDelta {
         }
     }
 
-    fn apply_key_add(&mut self, key: &JsonKey, row_id: u64) {
-        if self.del.get(key).is_some_and(|bm| bm.contains(row_id)) {
+    fn apply_key_signed(
+        primary: &mut PMap<JsonKey, PBitmap>,
+        opposite: &mut PMap<JsonKey, PBitmap>,
+        key: &JsonKey,
+        row_id: u64,
+    ) -> i64 {
+        if opposite.get(key).is_some_and(|bm| bm.contains(row_id)) {
             let mut removed_key = false;
-            self.del.update(key.clone(), |opt| {
+            opposite.update(key.clone(), |opt| {
                 let Some(bm) = opt else {
                     return (None, ());
                 };
@@ -390,12 +386,11 @@ impl JsonBitmapDelta {
             } else {
                 4
             };
-            self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-            return;
+            return -(freed as i64);
         }
         let mut new_key = false;
         let mut inserted = false;
-        self.add.update(key.clone(), |opt| {
+        primary.update(key.clone(), |opt| {
             let mut bm = match opt {
                 Some(b) => b.clone(),
                 None => {
@@ -407,53 +402,22 @@ impl JsonBitmapDelta {
             (Some(bm), ())
         });
         if new_key {
-            self.approx_bytes = self.approx_bytes.saturating_add(key.heap_bytes() + 64);
+            (key.heap_bytes() + 64) as i64
         } else if inserted {
-            self.approx_bytes = self.approx_bytes.saturating_add(4);
+            4
+        } else {
+            0
         }
     }
 
+    fn apply_key_add(&mut self, key: &JsonKey, row_id: u64) {
+        let d = Self::apply_key_signed(&mut self.add, &mut self.del, key, row_id);
+        self.adjust_approx_bytes(d);
+    }
+
     fn apply_key_del(&mut self, key: &JsonKey, row_id: u64) {
-        if self.add.get(key).is_some_and(|bm| bm.contains(row_id)) {
-            let mut removed_key = false;
-            self.add.update(key.clone(), |opt| {
-                let Some(bm) = opt else {
-                    return (None, ());
-                };
-                bm.remove(row_id);
-                if bm.is_empty() {
-                    removed_key = true;
-                    (None, ())
-                } else {
-                    (Some(bm.clone()), ())
-                }
-            });
-            let freed = if removed_key {
-                key.heap_bytes() + 64
-            } else {
-                4
-            };
-            self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-            return;
-        }
-        let mut new_key = false;
-        let mut inserted = false;
-        self.del.update(key.clone(), |opt| {
-            let mut bm = match opt {
-                Some(b) => b.clone(),
-                None => {
-                    new_key = true;
-                    PBitmap::new()
-                }
-            };
-            inserted = bm.insert(row_id);
-            (Some(bm), ())
-        });
-        if new_key {
-            self.approx_bytes = self.approx_bytes.saturating_add(key.heap_bytes() + 64);
-        } else if inserted {
-            self.approx_bytes = self.approx_bytes.saturating_add(4);
-        }
+        let d = Self::apply_key_signed(&mut self.del, &mut self.add, key, row_id);
+        self.adjust_approx_bytes(d);
     }
 
     fn record_dirty(&mut self, ts: Timestamp, row_id: u64) {
@@ -559,15 +523,19 @@ impl JsonBitmapDelta {
         true
     }
 
-    fn apply_signed_bitmap_add_batch(add: &mut PBitmap, del: &mut PBitmap, batch: &PBitmap) -> i64 {
+    fn apply_signed_bitmap_batch(
+        primary: &mut PBitmap,
+        opposite: &mut PBitmap,
+        batch: &PBitmap,
+    ) -> i64 {
         if batch.is_empty() {
             return 0;
         }
         let mut delta_bytes = 0i64;
-        let rem = if !del.is_empty() {
-            let cancel = del.and(batch);
+        let rem = if !opposite.is_empty() {
+            let cancel = opposite.and(batch);
             if !cancel.is_empty() {
-                *del = del.andnot(&cancel);
+                *opposite = opposite.andnot(&cancel);
                 delta_bytes -= (cancel.len() as i64) * 2;
                 batch.andnot(&cancel)
             } else {
@@ -577,36 +545,75 @@ impl JsonBitmapDelta {
             batch.clone()
         };
         if !rem.is_empty() {
-            let old_len = add.len();
-            *add = add.or(&rem);
-            delta_bytes += (add.len().saturating_sub(old_len) as i64) * 2;
+            let old_len = primary.len();
+            *primary = primary.or(&rem);
+            delta_bytes += (primary.len().saturating_sub(old_len) as i64) * 2;
         }
         delta_bytes
     }
 
-    fn apply_signed_bitmap_del_batch(add: &mut PBitmap, del: &mut PBitmap, batch: &PBitmap) -> i64 {
-        if batch.is_empty() {
-            return 0;
-        }
-        let mut delta_bytes = 0i64;
-        let rem = if !add.is_empty() {
-            let cancel = add.and(batch);
-            if !cancel.is_empty() {
-                *add = add.andnot(&cancel);
-                delta_bytes -= (cancel.len() as i64) * 2;
-                batch.andnot(&cancel)
-            } else {
-                batch.clone()
+    fn apply_key_batches_signed(
+        primary: &mut PMap<JsonKey, PBitmap>,
+        opposite: &mut PMap<JsonKey, PBitmap>,
+        batches: BTreeMap<&JsonKey, Vec<u64>>,
+    ) -> i64 {
+        let mut net_bytes = 0i64;
+        for (k, ids) in batches {
+            let mut bm_in = PBitmap::from_sorted(ids);
+            if opposite.get(k).is_some() {
+                let mut cancelled = PBitmap::new();
+                let mut removed_key = false;
+                opposite.update(k.clone(), |opt| {
+                    let Some(bm) = opt else {
+                        return (None, ());
+                    };
+                    let inter = bm.and(&bm_in);
+                    if inter.is_empty() {
+                        return (Some(bm.clone()), ());
+                    }
+                    let rem = bm.andnot(&inter);
+                    cancelled = inter;
+                    if rem.is_empty() {
+                        removed_key = true;
+                        (None, ())
+                    } else {
+                        (Some(rem), ())
+                    }
+                });
+                if removed_key {
+                    opposite.remove(k);
+                }
+                if !cancelled.is_empty() {
+                    let freed = if removed_key {
+                        k.heap_bytes() + 64 + cancelled.len().saturating_sub(1) * 4
+                    } else {
+                        cancelled.len() * 4
+                    };
+                    net_bytes = net_bytes.saturating_sub(freed as i64);
+                    bm_in = bm_in.andnot(&cancelled);
+                }
             }
-        } else {
-            batch.clone()
-        };
-        if !rem.is_empty() {
-            let old_len = del.len();
-            *del = del.or(&rem);
-            delta_bytes += (del.len().saturating_sub(old_len) as i64) * 2;
+            if !bm_in.is_empty() {
+                let mut added_bytes = 0u64;
+                primary.update(k.clone(), |opt| match opt {
+                    Some(existing) => {
+                        let old_len = existing.len();
+                        let merged = existing.or(&bm_in);
+                        added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
+                        (Some(merged), ())
+                    }
+                    None => {
+                        added_bytes = k
+                            .heap_bytes()
+                            .saturating_add(64)
+                            .saturating_add(bm_in.len().saturating_sub(1).saturating_mul(4));
+                        (Some(bm_in), ())
+                    }
+                });
+                net_bytes = net_bytes.saturating_add(added_bytes as i64);
+            }
         }
-        delta_bytes
+        net_bytes
     }
 
     /// Applies one prepared row change at `ts`, returning `true` if the row actually changed
@@ -674,11 +681,8 @@ impl JsonBitmapDelta {
             }
             if !live_add_ids.is_empty() {
                 let bm = PBitmap::from_sorted(live_add_ids);
-                let d = Self::apply_signed_bitmap_add_batch(
-                    &mut self.live_ins,
-                    &mut self.live_del,
-                    &bm,
-                );
+                let d =
+                    Self::apply_signed_bitmap_batch(&mut self.live_ins, &mut self.live_del, &bm);
                 self.adjust_approx_bytes(d);
             }
             if !live_del_ids.is_empty() {
@@ -697,7 +701,7 @@ impl JsonBitmapDelta {
             }
             if !ov_add_ids.is_empty() {
                 let bm = PBitmap::from_sorted(ov_add_ids);
-                let d = Self::apply_signed_bitmap_add_batch(
+                let d = Self::apply_signed_bitmap_batch(
                     &mut self.overflow_any_add,
                     &mut self.overflow_any_del,
                     &bm,
@@ -706,123 +710,17 @@ impl JsonBitmapDelta {
             }
             if !ov_del_ids.is_empty() {
                 let bm = PBitmap::from_sorted(ov_del_ids);
-                let d = Self::apply_signed_bitmap_del_batch(
-                    &mut self.overflow_any_add,
+                let d = Self::apply_signed_bitmap_batch(
                     &mut self.overflow_any_del,
+                    &mut self.overflow_any_add,
                     &bm,
                 );
                 self.adjust_approx_bytes(d);
             }
-            for (k, ids) in key_dels {
-                let mut del_bm = PBitmap::from_sorted(ids);
-                if self.add.get(k).is_some() {
-                    let mut cancelled = PBitmap::new();
-                    let mut removed_key = false;
-                    self.add.update(k.clone(), |opt| {
-                        let Some(bm) = opt else {
-                            return (None, ());
-                        };
-                        let inter = bm.and(&del_bm);
-                        if inter.is_empty() {
-                            return (Some(bm.clone()), ());
-                        }
-                        let rem = bm.andnot(&inter);
-                        cancelled = inter;
-                        if rem.is_empty() {
-                            removed_key = true;
-                            (None, ())
-                        } else {
-                            (Some(rem), ())
-                        }
-                    });
-                    if removed_key {
-                        self.add.remove(k);
-                    }
-                    if !cancelled.is_empty() {
-                        let freed = if removed_key {
-                            k.heap_bytes() + 64 + cancelled.len().saturating_sub(1) * 4
-                        } else {
-                            cancelled.len() * 4
-                        };
-                        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-                        del_bm = del_bm.andnot(&cancelled);
-                    }
-                }
-                if !del_bm.is_empty() {
-                    let mut added_bytes = 0u64;
-                    self.del.update(k.clone(), |opt| match opt {
-                        Some(existing) => {
-                            let old_len = existing.len();
-                            let merged = existing.or(&del_bm);
-                            added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
-                            (Some(merged), ())
-                        }
-                        None => {
-                            added_bytes = k
-                                .heap_bytes()
-                                .saturating_add(64)
-                                .saturating_add(del_bm.len().saturating_sub(1).saturating_mul(4));
-                            (Some(del_bm), ())
-                        }
-                    });
-                    self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
-                }
-            }
-            for (k, ids) in key_adds {
-                let mut add_bm = PBitmap::from_sorted(ids);
-                if self.del.get(k).is_some() {
-                    let mut cancelled = PBitmap::new();
-                    let mut removed_key = false;
-                    self.del.update(k.clone(), |opt| {
-                        let Some(bm) = opt else {
-                            return (None, ());
-                        };
-                        let inter = bm.and(&add_bm);
-                        if inter.is_empty() {
-                            return (Some(bm.clone()), ());
-                        }
-                        let rem = bm.andnot(&inter);
-                        cancelled = inter;
-                        if rem.is_empty() {
-                            removed_key = true;
-                            (None, ())
-                        } else {
-                            (Some(rem), ())
-                        }
-                    });
-                    if removed_key {
-                        self.del.remove(k);
-                    }
-                    if !cancelled.is_empty() {
-                        let freed = if removed_key {
-                            k.heap_bytes() + 64 + cancelled.len().saturating_sub(1) * 4
-                        } else {
-                            cancelled.len() * 4
-                        };
-                        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-                        add_bm = add_bm.andnot(&cancelled);
-                    }
-                }
-                if !add_bm.is_empty() {
-                    let mut added_bytes = 0u64;
-                    self.add.update(k.clone(), |opt| match opt {
-                        Some(existing) => {
-                            let old_len = existing.len();
-                            let merged = existing.or(&add_bm);
-                            added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
-                            (Some(merged), ())
-                        }
-                        None => {
-                            added_bytes = k
-                                .heap_bytes()
-                                .saturating_add(64)
-                                .saturating_add(add_bm.len().saturating_sub(1).saturating_mul(4));
-                            (Some(add_bm), ())
-                        }
-                    });
-                    self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
-                }
-            }
+            let d_del = Self::apply_key_batches_signed(&mut self.del, &mut self.add, key_dels);
+            self.adjust_approx_bytes(d_del);
+            let d_add = Self::apply_key_batches_signed(&mut self.add, &mut self.del, key_adds);
+            self.adjust_approx_bytes(d_add);
             if applied > 0 {
                 self.note_ts(ts);
                 self.record_dirty_bitmap(ts, PBitmap::from_sorted(dirty_ids));
@@ -1311,9 +1209,7 @@ pub struct JsonSegmentExpect {
 /// Streaming writer for one immutable JSON bitmap `.seg` file (`IndexSegmentFamily::JsonBitmap`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct JsonBitmapSegmentWriter {
-    vfs_file: Box<dyn VfsFile>,
-    file_id: FileId,
-    file_name: String,
+    seg: SegWriter,
     index: IndexId,
     table: TableId,
     column: ColumnId,
@@ -1321,8 +1217,6 @@ pub struct JsonBitmapSegmentWriter {
     min_ts: Timestamp,
     max_ts: Timestamp,
     lower_ts: Timestamp,
-    buf: Vec<u8>,
-    written: u64,
     add_blocks: Vec<JsonBlockDirEntry>,
     del_blocks: Vec<JsonBlockDirEntry>,
     in_del: bool,
@@ -1350,16 +1244,9 @@ impl JsonBitmapSegmentWriter {
         max_ts: Timestamp,
         lower_ts: Timestamp,
     ) -> Result<Self> {
-        let name = file_name(file_id, FileKind::IndexSegment);
-        let vfs_file = vfs.create(&name)?;
-        let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
-        let magic = FileKind::IndexSegment.magic();
-        buf.extend_from_slice(&magic);
-        let written = magic.len() as u64;
+        let seg = SegWriter::create(vfs, file_id, true)?;
         Ok(Self {
-            vfs_file,
-            file_id,
-            file_name: name,
+            seg,
             index,
             table,
             column,
@@ -1367,8 +1254,6 @@ impl JsonBitmapSegmentWriter {
             min_ts,
             max_ts,
             lower_ts,
-            buf,
-            written,
             add_blocks: Vec::new(),
             del_blocks: Vec::new(),
             in_del: false,
@@ -1381,28 +1266,6 @@ impl JsonBitmapSegmentWriter {
             last_add_path: None,
             distinct_scalar_values: 0,
         })
-    }
-
-    fn flush_buf(&mut self) -> Result<()> {
-        if !self.buf.is_empty() {
-            self.vfs_file.append(&self.buf)?;
-            self.buf.clear();
-        }
-        Ok(())
-    }
-
-    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if self.buf.len() + data.len() > WRITE_BUFFER_BYTES {
-            self.flush_buf()?;
-            if data.len() >= WRITE_BUFFER_BYTES {
-                self.vfs_file.append(data)?;
-                self.written += data.len() as u64;
-                return Ok(());
-            }
-        }
-        self.buf.extend_from_slice(data);
-        self.written += data.len() as u64;
-        Ok(())
     }
 
     /// Switches from writing `Polarity::Add` entries to `Polarity::Del` entries.
@@ -1461,22 +1324,9 @@ impl JsonBitmapSegmentWriter {
 
         let first_key = entries[0].0.clone();
         let last_key = entries[entries.len() - 1].0.clone();
-        let entry_count = u32::try_from(entries.len())
-            .map_err(|_| io_err(&self.file_name, "block entry count exceeds u32"))?;
-
-        let mut w = Writer::new();
-        w.u32(entry_count);
-        for (k, bm) in &entries {
-            put_json_key(&mut w, k);
-            put_candidates(&mut w, bm);
-        }
-        let payload = w.into_bytes();
-        let crc = crc32c(&payload);
-        let offset = self.written;
-        let len = u32::try_from(payload.len())
-            .map_err(|_| io_err(&self.file_name, "block payload exceeds u32"))?;
-        self.write_bytes(&payload)?;
-        self.write_bytes(&crc.to_le_bytes())?;
+        let (payload, entry_count) =
+            encode_key_block_payload(self.seg.name(), &entries, put_json_key)?;
+        let (offset, len) = self.seg.write_crc_block(&payload)?;
 
         let dir_entry = JsonBlockDirEntry {
             offset,
@@ -1509,9 +1359,8 @@ impl JsonBitmapSegmentWriter {
     ) -> Result<IndexSegmentRef> {
         self.flush_current_block()?;
 
-        let meta_offset = self.written;
         let meta_bytes = encode_json_meta(
-            &self.file_name,
+            self.seg.name(),
             self.index,
             self.table,
             self.column,
@@ -1530,43 +1379,18 @@ impl JsonBitmapSegmentWriter {
             &self.add_blocks,
             &self.del_blocks,
         )?;
-        let meta_len = u32::try_from(meta_bytes.len())
-            .map_err(|_| io_err(&self.file_name, "metadata exceeds u32"))?;
-        let meta_crc = crc32c(&meta_bytes);
-        self.write_bytes(&meta_bytes)?;
-
         let total_blocks = self.add_blocks.len().saturating_add(self.del_blocks.len());
         let block_count = u32::try_from(total_blocks)
-            .map_err(|_| io_err(&self.file_name, "block count exceeds u32"))?;
-
-        let mut footer = [0u8; FOOTER_LEN];
-        footer[0..8].copy_from_slice(&meta_offset.to_le_bytes());
-        footer[8..12].copy_from_slice(&meta_len.to_le_bytes());
-        footer[12..16].copy_from_slice(&meta_crc.to_le_bytes());
-        footer[16..24].copy_from_slice(&row_count.to_le_bytes());
-        footer[24..32].copy_from_slice(&self.max_ts.get().to_le_bytes());
-        footer[32..36].copy_from_slice(&block_count.to_le_bytes());
-        footer[36..40].copy_from_slice(&0u32.to_le_bytes());
-        footer[40..44].copy_from_slice(&FOOTER_MAGIC);
-        let footer_crc = crc32c(&footer[..44]);
-        footer[44..48].copy_from_slice(&footer_crc.to_le_bytes());
-        self.write_bytes(&footer)?;
-
-        self.flush_buf()?;
-        self.vfs_file.sync()?;
-        let file_len = self.written;
-
-        Ok(IndexSegmentRef {
-            file: FileRef {
-                id: self.file_id,
-                len: file_len,
-                footer_crc,
-            },
-            is_base: self.is_base,
-            min_ts: self.min_ts,
-            max_ts: self.max_ts,
+            .map_err(|_| io_err(self.seg.name(), "block count exceeds u32"))?;
+        self.seg.finish(
+            &meta_bytes,
+            self.is_base,
+            self.min_ts,
+            self.max_ts,
             row_count,
-        })
+            block_count,
+            [0u8; 4],
+        )
     }
 }
 
@@ -1627,119 +1451,70 @@ impl JsonBitmapSegmentReader {
         expect: &JsonSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let name = file_name(seg_ref.file.id, FileKind::IndexSegment);
-        let file = vfs.open_read(&name)?;
-        let actual_len = file.len()?;
-        let expected_magic = FileKind::IndexSegment.magic();
-        let magic_len = expected_magic.len() as u64;
-        if actual_len != seg_ref.file.len {
-            return Err(corrupted(
-                &name,
-                format!(
-                    "file length {actual_len} differs from manifest {}",
-                    seg_ref.file.len
-                ),
-            ));
-        }
-        if actual_len < magic_len + FOOTER_LEN as u64 {
-            return Err(corrupted(&name, "segment file truncated"));
-        }
-        let magic = file.read_at(0, magic_len as usize)?;
-        if magic.as_slice() != expected_magic.as_slice() {
-            return Err(corrupted(&name, "invalid segment magic"));
-        }
-
-        let footer_off = actual_len - FOOTER_LEN as u64;
-        let footer = file.read_at(footer_off, FOOTER_LEN)?;
-        if footer[40..44] != FOOTER_MAGIC {
-            return Err(corrupted(&name, "invalid segment footer magic"));
-        }
-        let expected_fcrc = u32::from_le_bytes(footer[44..48].try_into().expect("4"));
-        let actual_fcrc = crc32c(&footer[..44]);
-        if actual_fcrc != expected_fcrc {
-            return Err(corrupted(&name, "segment footer CRC mismatch"));
-        }
-        if expected_fcrc != seg_ref.file.footer_crc {
-            return Err(corrupted(
-                &name,
-                format!(
-                    "footer CRC {expected_fcrc:#x} differs from manifest {:#x}",
-                    seg_ref.file.footer_crc
-                ),
-            ));
-        }
-
-        let meta_offset = u64::from_le_bytes(footer[0..8].try_into().expect("8"));
-        let meta_len = u32::from_le_bytes(footer[8..12].try_into().expect("4"));
-        let meta_crc = u32::from_le_bytes(footer[12..16].try_into().expect("4"));
-        let footer_rows = u64::from_le_bytes(footer[16..24].try_into().expect("8"));
-        let footer_max_ts =
-            Timestamp::new(u64::from_le_bytes(footer[24..32].try_into().expect("8")));
-        let footer_blocks = u32::from_le_bytes(footer[32..36].try_into().expect("4"));
-
-        let meta_end = meta_offset
-            .checked_add(u64::from(meta_len))
-            .ok_or_else(|| corrupted(&name, "metadata offset overflow"))?;
-        if meta_offset < magic_len || meta_end != footer_off {
-            return Err(corrupted(&name, "metadata bounds invalid"));
-        }
-        let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
-        if crc32c(&meta_bytes) != meta_crc {
-            return Err(corrupted(&name, "metadata CRC mismatch"));
-        }
-        let meta = decode_json_meta(&meta_bytes, magic_len, meta_offset)
-            .map_err(|reason| corrupted(&name, reason))?;
+        let (opened, meta_bytes) = open_segment(vfs, seg_ref, cache.as_ref())?;
+        let memory = cache.memory();
+        let meta = decode_json_meta(
+            &opened.name,
+            &meta_bytes,
+            opened.data_start,
+            opened.footer.meta_offset,
+            &memory,
+        )?;
 
         if meta.index != expect.index || meta.table != expect.table || meta.column != expect.column
         {
-            return Err(corrupted(&name, "segment index/table/column mismatch"));
+            return Err(corrupted(
+                &opened.name,
+                "segment index/table/column mismatch",
+            ));
         }
         if meta.is_base != expect.is_base || meta.is_base != seg_ref.is_base {
-            return Err(corrupted(&name, "segment base flag mismatch"));
+            return Err(corrupted(&opened.name, "segment base flag mismatch"));
         }
         if meta.min_ts != seg_ref.min_ts || meta.max_ts != seg_ref.max_ts {
             return Err(corrupted(
-                &name,
+                &opened.name,
                 "segment timestamp range differs from manifest",
             ));
         }
-        if meta.row_count != seg_ref.row_count || meta.row_count != footer_rows {
+        if meta.row_count != seg_ref.row_count || meta.row_count != opened.footer.row_count {
             return Err(corrupted(
-                &name,
+                &opened.name,
                 "segment row_count differs from manifest/footer",
             ));
         }
-        if meta.max_ts != footer_max_ts {
-            return Err(corrupted(&name, "footer max_ts mismatch"));
+        if meta.max_ts != opened.footer.max_ts {
+            return Err(corrupted(&opened.name, "footer max_ts mismatch"));
         }
         let actual_blocks = meta.add_blocks.len() + meta.del_blocks.len();
-        if actual_blocks != footer_blocks as usize {
-            return Err(corrupted(&name, "footer block_count mismatch"));
+        if actual_blocks != opened.footer.block_count as usize {
+            return Err(corrupted(&opened.name, "footer block_count mismatch"));
         }
 
-        let seg_file = crate::segment::cache::SegmentFile::from_open(
-            cache.as_ref(),
-            seg_ref.file.id,
-            seg_ref.file.len,
-            file,
-        );
         Ok(Self {
-            file: Some(seg_file),
-            file_ref: seg_ref.file,
-            file_name: name,
+            file: Some(opened.file),
+            file_ref: opened.file_ref,
+            file_name: opened.name,
             meta,
             cache,
             retire_on_drop: std::sync::OnceLock::new(),
         })
     }
 
-    /// Opens without block caching (used for tests or one-shot verification).
+    /// Opens without block caching (used for tests or one-shot verification) while still metering
+    /// Roaring bitmap decoding against `memory` (`ADR-0113`).
     pub fn open_uncached(
         vfs: &dyn Vfs,
         seg_ref: &IndexSegmentRef,
         expect: &JsonSegmentExpect,
+        memory: Arc<MemoryManager>,
     ) -> Result<Self> {
-        Self::open(vfs, seg_ref, expect, Arc::new(NoopSegmentCache))
+        Self::open(
+            vfs,
+            seg_ref,
+            expect,
+            Arc::new(NoopSegmentCache::new(memory)),
+        )
     }
 
     /// Defers physical deletion of this `.seg` file until the last `Arc` drops and closes its VFS
@@ -1841,17 +1616,21 @@ impl JsonBitmapSegmentReader {
             .file
             .as_ref()
             .expect("reader handle open while referenced");
-        let total = entry.len as usize + 4;
-        let raw = file.read_at(entry.offset, total)?;
-        if raw.len() != total {
-            return Err(corrupted(&self.file_name, "truncated block"));
-        }
-        let payload = &raw[..entry.len as usize];
-        let expected_crc = u32::from_le_bytes(raw[entry.len as usize..].try_into().expect("4"));
-        if crc32c(payload) != expected_crc {
-            return Err(corrupted(&self.file_name, "block CRC-32C mismatch"));
-        }
-        decode_json_block(payload, entry).map_err(|reason| corrupted(&self.file_name, reason))
+        let payload = read_crc_block(file, &self.file_name, entry.offset, entry.len)?;
+        let memory = self.cache.memory();
+        let entries = decode_key_block_entries(
+            &self.file_name,
+            &payload,
+            entry.entry_count,
+            &entry.first_key,
+            &entry.last_key,
+            entry.row_sum,
+            &memory,
+            MemoryClass::Query,
+            |r| get_json_key(&self.file_name, r),
+        )?;
+        let charge = JsonBitmapBlock::compute_charge(&entries);
+        Ok(JsonBitmapBlock { entries, charge })
     }
 
     /// Point lookup of `key` in `polarity`, fetching at most one block via `BlockCache`.
@@ -2318,6 +2097,14 @@ impl JsonBitmapSnapshot {
         self.active.approx_bytes().saturating_add(frozen_b)
     }
 
+    /// Chronological iterator over all in-memory deltas (`frozen`, then `active`).
+    fn mem_deltas(&self) -> impl Iterator<Item = &JsonBitmapDelta> {
+        self.frozen
+            .iter()
+            .map(Arc::as_ref)
+            .chain(std::iter::once(&self.active))
+    }
+
     /// Exact set of rows modified strictly after `read_ts` (`ts > read_ts`).
     /// O(1) empty on the latest snapshot (`read_ts >= self.upper`).
     pub fn dirty_after(&self, read_ts: Timestamp) -> Candidates {
@@ -2331,10 +2118,9 @@ impl JsonBitmapSnapshot {
         for d in &self.deltas {
             d.accumulate_dirty_after(read_ts, &mut out);
         }
-        for f in &self.frozen {
-            f.accumulate_dirty_after(read_ts, &mut out);
+        for m in self.mem_deltas() {
+            m.accumulate_dirty_after(read_ts, &mut out);
         }
-        self.active.accumulate_dirty_after(read_ts, &mut out);
         out
     }
 
@@ -2349,12 +2135,10 @@ impl JsonBitmapSnapshot {
             live.and_not_assign(&d.meta().live_del);
             live.or_assign(&d.meta().live_ins);
         }
-        for f in &self.frozen {
-            live.and_not_assign_pbitmap(&f.live_del);
-            live.or_assign_pbitmap(&f.live_ins);
+        for m in self.mem_deltas() {
+            live.and_not_assign_pbitmap(&m.live_del);
+            live.or_assign_pbitmap(&m.live_ins);
         }
-        live.and_not_assign_pbitmap(&self.active.live_del);
-        live.or_assign_pbitmap(&self.active.live_ins);
         live
     }
 
@@ -2377,25 +2161,16 @@ impl JsonBitmapSnapshot {
                 ov.and_not_assign(&d.meta().live_del);
             }
         }
-        for f in &self.frozen {
-            if !ov.is_empty() && !f.overflow_any_del.is_empty() {
-                ov.and_not_assign_pbitmap(&f.overflow_any_del);
+        for m in self.mem_deltas() {
+            if !ov.is_empty() && !m.overflow_any_del.is_empty() {
+                ov.and_not_assign_pbitmap(&m.overflow_any_del);
             }
-            if !f.overflow_any_add.is_empty() {
-                ov.or_assign_pbitmap(&f.overflow_any_add);
+            if !m.overflow_any_add.is_empty() {
+                ov.or_assign_pbitmap(&m.overflow_any_add);
             }
-            if !ov.is_empty() && !f.live_del.is_empty() {
-                ov.and_not_assign_pbitmap(&f.live_del);
+            if !ov.is_empty() && !m.live_del.is_empty() {
+                ov.and_not_assign_pbitmap(&m.live_del);
             }
-        }
-        if !ov.is_empty() && !self.active.overflow_any_del.is_empty() {
-            ov.and_not_assign_pbitmap(&self.active.overflow_any_del);
-        }
-        if !self.active.overflow_any_add.is_empty() {
-            ov.or_assign_pbitmap(&self.active.overflow_any_add);
-        }
-        if !ov.is_empty() && !self.active.live_del.is_empty() {
-            ov.and_not_assign_pbitmap(&self.active.live_del);
         }
         ov
     }
@@ -2417,25 +2192,16 @@ impl JsonBitmapSnapshot {
                 bm.and_not_assign(&d.meta().live_del);
             }
         }
-        for f in &self.frozen {
-            if let Some(del) = f.del.get(key) {
+        for m in self.mem_deltas() {
+            if let Some(del) = m.del.get(key) {
                 bm.and_not_assign_pbitmap(del);
             }
-            if let Some(add) = f.add.get(key) {
+            if let Some(add) = m.add.get(key) {
                 bm.or_assign_pbitmap(add);
             }
-            if !f.live_del.is_empty() {
-                bm.and_not_assign_pbitmap(&f.live_del);
+            if !m.live_del.is_empty() {
+                bm.and_not_assign_pbitmap(&m.live_del);
             }
-        }
-        if let Some(del) = self.active.del.get(key) {
-            bm.and_not_assign_pbitmap(del);
-        }
-        if let Some(add) = self.active.add.get(key) {
-            bm.or_assign_pbitmap(add);
-        }
-        if !self.active.live_del.is_empty() {
-            bm.and_not_assign_pbitmap(&self.active.live_del);
         }
         Ok(bm)
     }
@@ -2455,13 +2221,10 @@ impl JsonBitmapSnapshot {
                 mask |= e.type_mask;
             }
         }
-        for f in &self.frozen {
-            for (k, _) in f.path_add_entries(path) {
+        for m in self.mem_deltas() {
+            for (k, _) in m.path_add_entries(path) {
                 mask |= k.type_bit();
             }
-        }
-        for (k, _) in self.active.path_add_entries(path) {
-            mask |= k.type_bit();
         }
         mask
     }
@@ -2521,46 +2284,26 @@ impl JsonBitmapSnapshot {
                 }
             }
         }
-        for f in &self.frozen {
-            if let Some(del) = f.del.get(&ov_key) {
+        for m in self.mem_deltas() {
+            if let Some(del) = m.del.get(&ov_key) {
                 path_ov.and_not_assign_pbitmap(del);
             }
-            if let Some(add) = f.add.get(&ov_key) {
+            if let Some(add) = m.add.get(&ov_key) {
                 path_ov.or_assign_pbitmap(add);
             }
-            if let Some(del) = f.del.get(key) {
+            if let Some(del) = m.del.get(key) {
                 bm.and_not_assign_pbitmap(del);
             }
-            if let Some(add) = f.add.get(key) {
+            if let Some(add) = m.add.get(key) {
                 bm.or_assign_pbitmap(add);
             }
-            if !f.live_del.is_empty() {
+            if !m.live_del.is_empty() {
                 if !path_ov.is_empty() {
-                    path_ov.and_not_assign_pbitmap(&f.live_del);
+                    path_ov.and_not_assign_pbitmap(&m.live_del);
                 }
                 if !bm.is_empty() {
-                    bm.and_not_assign_pbitmap(&f.live_del);
+                    bm.and_not_assign_pbitmap(&m.live_del);
                 }
-            }
-        }
-        if let Some(del) = self.active.del.get(&ov_key) {
-            path_ov.and_not_assign_pbitmap(del);
-        }
-        if let Some(add) = self.active.add.get(&ov_key) {
-            path_ov.or_assign_pbitmap(add);
-        }
-        if let Some(del) = self.active.del.get(key) {
-            bm.and_not_assign_pbitmap(del);
-        }
-        if let Some(add) = self.active.add.get(key) {
-            bm.or_assign_pbitmap(add);
-        }
-        if !self.active.live_del.is_empty() {
-            if !path_ov.is_empty() {
-                path_ov.and_not_assign_pbitmap(&self.active.live_del);
-            }
-            if !bm.is_empty() {
-                bm.and_not_assign_pbitmap(&self.active.live_del);
             }
         }
         if !path_ov.is_empty() {
@@ -2571,12 +2314,15 @@ impl JsonBitmapSnapshot {
 
     /// Collects exact effective bitmaps at `self.upper` for every scalar value of `path` matching
     /// `predicate`, applying `base -> deltas -> frozen -> active` chronologically per value so
-    /// deletions cancel cleanly.
+    /// deletions cancel cleanly. Polls `res.check_cancel()` and charges working-set growth to `res`.
     fn collect_matching_path_values(
         &self,
         path: &str,
+        res: &dyn Resources,
         predicate: impl Fn(&Value) -> bool,
     ) -> Result<Candidates> {
+        res.check_cancel()?;
+        let mut mem = Reservation::new(res);
         let has_overlays = !self.deltas.is_empty()
             || !self.frozen.is_empty()
             || !self.active.live_del.is_empty()
@@ -2584,14 +2330,24 @@ impl JsonBitmapSnapshot {
             || self.active.path_del_entries(path).next().is_some();
         if !has_overlays {
             let mut hits = Candidates::new();
+            let mut tracked_hits_bytes = 0u64;
             if let Some(b) = &self.base {
                 for entry in b.blocks_for_path(Polarity::Add, path) {
+                    res.check_cancel()?;
                     let block = b.read_block(entry)?;
                     for (k, bm) in block.entries_for_path(path) {
                         if let JsonSubKey::Scalar(v) = &k.sub
                             && predicate(v)
                         {
                             hits.or_assign(bm);
+                            let after = hits.heap_bytes();
+                            if after > tracked_hits_bytes {
+                                mem.grow(
+                                    usize::try_from(after - tracked_hits_bytes)
+                                        .unwrap_or(usize::MAX),
+                                )?;
+                                tracked_hits_bytes = after;
+                            }
                         }
                     }
                 }
@@ -2600,49 +2356,94 @@ impl JsonBitmapSnapshot {
         }
 
         let mut by_val: BTreeMap<Value, Candidates> = BTreeMap::new();
+        let entry_overhead = |v: &Value| -> usize {
+            std::mem::size_of::<(Value, Candidates)>()
+                .saturating_add(usize::try_from(value_heap_bytes(v)).unwrap_or(usize::MAX))
+                .saturating_add(64)
+        };
+        let add_candidates = |v: &Value,
+                              bm: &Candidates,
+                              by_val: &mut BTreeMap<Value, Candidates>,
+                              mem: &mut Reservation<'_>|
+         -> Result<()> {
+            if let Some(dst) = by_val.get_mut(v) {
+                let before = dst.heap_bytes();
+                dst.or_assign(bm);
+                let after = dst.heap_bytes();
+                if after > before {
+                    mem.grow(usize::try_from(after - before).unwrap_or(usize::MAX))?;
+                }
+            } else {
+                let bm_bytes = usize::try_from(bm.heap_bytes()).unwrap_or(usize::MAX);
+                mem.grow(entry_overhead(v).saturating_add(bm_bytes))?;
+                by_val.insert(v.clone(), bm.clone());
+            }
+            Ok(())
+        };
+        let add_pbitmap = |v: &Value,
+                           bm: &PBitmap,
+                           by_val: &mut BTreeMap<Value, Candidates>,
+                           mem: &mut Reservation<'_>|
+         -> Result<()> {
+            if let Some(dst) = by_val.get_mut(v) {
+                let before = dst.heap_bytes();
+                dst.or_assign_pbitmap(bm);
+                let after = dst.heap_bytes();
+                if after > before {
+                    mem.grow(usize::try_from(after - before).unwrap_or(usize::MAX))?;
+                }
+            } else {
+                let mut c = Candidates::new();
+                c.or_assign_pbitmap(bm);
+                let bm_bytes = usize::try_from(c.heap_bytes()).unwrap_or(usize::MAX);
+                mem.grow(entry_overhead(v).saturating_add(bm_bytes))?;
+                by_val.insert(v.clone(), c);
+            }
+            Ok(())
+        };
+
+        let apply_seg = |seg: &JsonBitmapSegmentReader,
+                         polarity: Polarity,
+                         by_val: &mut BTreeMap<Value, Candidates>,
+                         mem: &mut Reservation<'_>|
+         -> Result<()> {
+            for entry in seg.blocks_for_path(polarity, path) {
+                res.check_cancel()?;
+                let block = seg.read_block(entry)?;
+                for (k, bm) in block.entries_for_path(path) {
+                    if let JsonSubKey::Scalar(v) = &k.sub
+                        && predicate(v)
+                    {
+                        match polarity {
+                            Polarity::Add => add_candidates(v, bm, by_val, mem)?,
+                            Polarity::Del => {
+                                if let Some(dst) = by_val.get_mut(v) {
+                                    dst.and_not_assign(bm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
 
         if let Some(b) = &self.base {
-            for entry in b.blocks_for_path(Polarity::Add, path) {
-                let block = b.read_block(entry)?;
-                for (k, bm) in block.entries_for_path(path) {
-                    if let JsonSubKey::Scalar(v) = &k.sub
-                        && predicate(v)
-                    {
-                        by_val.entry(v.clone()).or_default().or_assign(bm);
-                    }
-                }
-            }
+            apply_seg(b, Polarity::Add, &mut by_val, &mut mem)?;
         }
         for d in &self.deltas {
-            for entry in d.blocks_for_path(Polarity::Del, path) {
-                let block = d.read_block(entry)?;
-                for (k, bm) in block.entries_for_path(path) {
-                    if let JsonSubKey::Scalar(v) = &k.sub
-                        && predicate(v)
-                        && let Some(dst) = by_val.get_mut(v)
-                    {
-                        dst.and_not_assign(bm);
-                    }
-                }
-            }
-            for entry in d.blocks_for_path(Polarity::Add, path) {
-                let block = d.read_block(entry)?;
-                for (k, bm) in block.entries_for_path(path) {
-                    if let JsonSubKey::Scalar(v) = &k.sub
-                        && predicate(v)
-                    {
-                        by_val.entry(v.clone()).or_default().or_assign(bm);
-                    }
-                }
-            }
+            res.check_cancel()?;
+            apply_seg(d, Polarity::Del, &mut by_val, &mut mem)?;
+            apply_seg(d, Polarity::Add, &mut by_val, &mut mem)?;
             if !d.meta().live_del.is_empty() {
                 for dst in by_val.values_mut() {
                     dst.and_not_assign(&d.meta().live_del);
                 }
             }
         }
-        for f in &self.frozen {
-            for (k, bm) in f.path_del_entries(path) {
+        for m in self.mem_deltas() {
+            res.check_cancel()?;
+            for (k, bm) in m.path_del_entries(path) {
                 if let JsonSubKey::Scalar(v) = &k.sub
                     && predicate(v)
                     && let Some(dst) = by_val.get_mut(v)
@@ -2650,42 +2451,28 @@ impl JsonBitmapSnapshot {
                     dst.and_not_assign_pbitmap(bm);
                 }
             }
-            for (k, bm) in f.path_add_entries(path) {
+            for (idx, (k, bm)) in m.path_add_entries(path).enumerate() {
+                if (idx & 0xFF) == 0 {
+                    res.check_cancel()?;
+                }
                 if let JsonSubKey::Scalar(v) = &k.sub
                     && predicate(v)
                 {
-                    by_val.entry(v.clone()).or_default().or_assign_pbitmap(bm);
+                    add_pbitmap(v, bm, &mut by_val, &mut mem)?;
                 }
             }
-            if !f.live_del.is_empty() {
+            if !m.live_del.is_empty() {
                 for dst in by_val.values_mut() {
-                    dst.and_not_assign_pbitmap(&f.live_del);
+                    dst.and_not_assign_pbitmap(&m.live_del);
                 }
-            }
-        }
-        for (k, bm) in self.active.path_del_entries(path) {
-            if let JsonSubKey::Scalar(v) = &k.sub
-                && predicate(v)
-                && let Some(dst) = by_val.get_mut(v)
-            {
-                dst.and_not_assign_pbitmap(bm);
-            }
-        }
-        for (k, bm) in self.active.path_add_entries(path) {
-            if let JsonSubKey::Scalar(v) = &k.sub
-                && predicate(v)
-            {
-                by_val.entry(v.clone()).or_default().or_assign_pbitmap(bm);
-            }
-        }
-        if !self.active.live_del.is_empty() {
-            for dst in by_val.values_mut() {
-                dst.and_not_assign_pbitmap(&self.active.live_del);
             }
         }
 
         let mut hits = Candidates::new();
-        for (_, bm) in by_val {
+        for (idx, (_, bm)) in by_val.into_iter().enumerate() {
+            if (idx & 0xFF) == 0 {
+                res.check_cancel()?;
+            }
             hits.or_assign(&bm);
         }
         Ok(hits)
@@ -2694,7 +2481,13 @@ impl JsonBitmapSnapshot {
     /// Returns `(exact_hits_at_upper, uncertain_overflow_docs_at_upper)` for documents where
     /// `path` equals any value in `values` (matching `JsonBitmapIndex::match_values` coercion
     /// rules exactly).
-    pub fn match_values(&self, path: &str, values: &[Value]) -> Result<(Candidates, Candidates)> {
+    pub fn match_values(
+        &self,
+        path: &str,
+        values: &[Value],
+        res: &dyn Resources,
+    ) -> Result<(Candidates, Candidates)> {
+        res.check_cancel()?;
         let path = normalize_json_path(path);
         if values.is_empty() {
             return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
@@ -2720,6 +2513,7 @@ impl JsonBitmapSnapshot {
         let mut need_float_i64_ranges: Vec<(i64, i64, rizzdb_core::F64)> = Vec::new();
 
         for v in values {
+            res.check_cancel()?;
             let key = JsonKey::scalar(path, v.clone());
             let bm = self.effective_key_at_upper(&key)?;
             match &mut hits {
@@ -2753,7 +2547,7 @@ impl JsonBitmapSnapshot {
 
         let mut hits = hits.unwrap_or_default();
         if !need_float_i64_ranges.is_empty() || !need_text_coercion.is_empty() {
-            let extra = self.collect_matching_path_values(path, |k| {
+            let extra = self.collect_matching_path_values(path, res, |k| {
                 if let Value::Int64(iv) = k
                     && need_float_i64_ranges.iter().any(|&(lo, hi, f)| {
                         *iv >= lo && *iv <= hi && rizzdb_core::i64_rounds_to_f64(*iv, f)
@@ -2782,7 +2576,9 @@ impl JsonBitmapSnapshot {
         path: &str,
         target_type: DataType,
         range: &ValueRange,
+        res: &dyn Resources,
     ) -> Result<(Candidates, Candidates)> {
+        res.check_cancel()?;
         let path = normalize_json_path(path);
         let type_mask = self.path_type_mask(path);
         if type_mask == 0 {
@@ -2815,7 +2611,7 @@ impl JsonBitmapSnapshot {
                 if lower_exceeds_upper(&lo, &hi) {
                     return Ok((Candidates::new(), uncertain));
                 }
-                let hits = self.collect_matching_path_values(path, |k| {
+                let hits = self.collect_matching_path_values(path, res, |k| {
                     matches!(k, Value::Int64(_)) && value_in_range(k, &lo, &hi)
                 })?;
                 Ok((hits, uncertain))
@@ -2827,6 +2623,7 @@ impl JsonBitmapSnapshot {
                 }
                 let mut hits = Candidates::new();
                 for b in [false, true] {
+                    res.check_cancel()?;
                     let v = Value::Bool(b);
                     if value_in_range(&v, &range.lower, &range.upper) {
                         let bm = self.effective_key_at_upper(&JsonKey::scalar(path, v))?;
@@ -2848,13 +2645,13 @@ impl JsonBitmapSnapshot {
                     if lower_exceeds_upper(&range.lower, &range.upper) {
                         return Ok((Candidates::new(), uncertain));
                     }
-                    let hits = self.collect_matching_path_values(path, |k| {
+                    let hits = self.collect_matching_path_values(path, res, |k| {
                         matches!(k, Value::Text(_)) && value_in_range(k, &range.lower, &range.upper)
                     })?;
                     Ok((hits, uncertain))
                 } else {
                     let uncertain = self.path_uncertain_at_upper(path)?;
-                    let hits = self.collect_matching_path_values(path, |k| {
+                    let hits = self.collect_matching_path_values(path, res, |k| {
                         let coerced = coerce_shredded_scalar(k, DataType::Text);
                         coerced != Value::Null
                             && value_in_range(&coerced, &range.lower, &range.upper)
@@ -2864,7 +2661,7 @@ impl JsonBitmapSnapshot {
             }
             DataType::Float64 => {
                 let uncertain = self.path_uncertain_at_upper(path)?;
-                let hits = self.collect_matching_path_values(path, |k| {
+                let hits = self.collect_matching_path_values(path, res, |k| {
                     let coerced = coerce_shredded_scalar(k, DataType::Float64);
                     coerced != Value::Null && value_in_range(&coerced, &range.lower, &range.upper)
                 })?;
@@ -2881,22 +2678,35 @@ impl JsonBitmapSnapshot {
         &self,
         path: &str,
         clean: &DenseCandidates,
+        res: &dyn Resources,
     ) -> Result<BTreeMap<Value, usize>> {
+        res.check_cancel()?;
+        let mut mem = Reservation::new(res);
         let path = normalize_json_path(path);
         let has_overlays = !self.deltas.is_empty()
             || !self.frozen.is_empty()
             || self.active.path_add_entries(path).next().is_some()
             || self.active.path_del_entries(path).next().is_some();
 
+        let entry_bytes = |v: &Value| -> usize {
+            std::mem::size_of::<(Value, i64)>()
+                .saturating_add(usize::try_from(value_heap_bytes(v)).unwrap_or(usize::MAX))
+                .saturating_add(64)
+        };
+
         if !has_overlays {
             let mut out = BTreeMap::new();
             if let Some(b) = &self.base {
                 for entry in b.blocks_for_path(Polarity::Add, path) {
+                    res.check_cancel()?;
                     let block = b.read_block(entry)?;
                     for (k, bm) in block.entries_for_path(path) {
                         if let JsonSubKey::Scalar(v) = &k.sub {
                             let n = clean.and_len_candidates(bm);
                             if n > 0 {
+                                if !out.contains_key(v) {
+                                    mem.grow(entry_bytes(v))?;
+                                }
                                 out.insert(v.clone(), usize::try_from(n).expect("fits usize"));
                             }
                         }
@@ -2907,83 +2717,100 @@ impl JsonBitmapSnapshot {
         }
 
         let mut acc: BTreeMap<Value, i64> = BTreeMap::new();
-        if let Some(b) = &self.base {
-            for entry in b.blocks_for_path(Polarity::Add, path) {
-                let block = b.read_block(entry)?;
+        let bump_count = |v: &Value,
+                          delta: i64,
+                          acc: &mut BTreeMap<Value, i64>,
+                          mem: &mut Reservation<'_>|
+         -> Result<()> {
+            if let Some(slot) = acc.get_mut(v) {
+                *slot += delta;
+            } else {
+                mem.grow(entry_bytes(v))?;
+                acc.insert(v.clone(), delta);
+            }
+            Ok(())
+        };
+
+        let apply_seg_counts = |seg: &JsonBitmapSegmentReader,
+                                polarity: Polarity,
+                                sign: i64,
+                                acc: &mut BTreeMap<Value, i64>,
+                                mem: &mut Reservation<'_>|
+         -> Result<()> {
+            for entry in seg.blocks_for_path(polarity, path) {
+                res.check_cancel()?;
+                let block = seg.read_block(entry)?;
                 for (k, bm) in block.entries_for_path(path) {
                     if let JsonSubKey::Scalar(v) = &k.sub {
                         let n = clean.and_len_candidates(bm);
                         if n > 0 {
-                            *acc.entry(v.clone()).or_default() +=
-                                i64::try_from(n).expect("fits i64");
+                            let delta = sign * i64::try_from(n).expect("fits i64");
+                            bump_count(v, delta, acc, mem)?;
                         }
                     }
                 }
             }
+            Ok(())
+        };
+
+        if let Some(b) = &self.base {
+            apply_seg_counts(b, Polarity::Add, 1, &mut acc, &mut mem)?;
         }
         for d in &self.deltas {
-            for entry in d.blocks_for_path(Polarity::Add, path) {
-                let block = d.read_block(entry)?;
-                for (k, bm) in block.entries_for_path(path) {
-                    if let JsonSubKey::Scalar(v) = &k.sub {
-                        let n = clean.and_len_candidates(bm);
-                        if n > 0 {
-                            *acc.entry(v.clone()).or_default() +=
-                                i64::try_from(n).expect("fits i64");
-                        }
-                    }
-                }
-            }
-            for entry in d.blocks_for_path(Polarity::Del, path) {
-                let block = d.read_block(entry)?;
-                for (k, bm) in block.entries_for_path(path) {
-                    if let JsonSubKey::Scalar(v) = &k.sub {
-                        let n = clean.and_len_candidates(bm);
-                        if n > 0 {
-                            *acc.entry(v.clone()).or_default() -=
-                                i64::try_from(n).expect("fits i64");
-                        }
-                    }
-                }
-            }
+            res.check_cancel()?;
+            apply_seg_counts(d, Polarity::Add, 1, &mut acc, &mut mem)?;
+            apply_seg_counts(d, Polarity::Del, -1, &mut acc, &mut mem)?;
         }
-        for f in &self.frozen {
-            for (k, bm) in f.path_add_entries(path) {
+        fn apply_mem_counts<'a>(
+            entries: impl Iterator<Item = (&'a JsonKey, &'a PBitmap)>,
+            sign: i64,
+            clean: &DenseCandidates,
+            res: &dyn Resources,
+            acc: &mut BTreeMap<Value, i64>,
+            mem: &mut Reservation<'_>,
+            bump: &impl Fn(&Value, i64, &mut BTreeMap<Value, i64>, &mut Reservation<'_>) -> Result<()>,
+        ) -> Result<()> {
+            for (idx, (k, bm)) in entries.enumerate() {
+                if (idx & 0xFF) == 0 {
+                    res.check_cancel()?;
+                }
                 if let JsonSubKey::Scalar(v) = &k.sub {
                     let n = clean.and_len(bm);
                     if n > 0 {
-                        *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                        let delta = sign * i64::try_from(n).expect("fits i64");
+                        bump(v, delta, acc, mem)?;
                     }
                 }
             }
-            for (k, bm) in f.path_del_entries(path) {
-                if let JsonSubKey::Scalar(v) = &k.sub {
-                    let n = clean.and_len(bm);
-                    if n > 0 {
-                        *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
-                    }
-                }
-            }
+            Ok(())
         }
-        for (k, bm) in self.active.path_add_entries(path) {
-            if let JsonSubKey::Scalar(v) = &k.sub {
-                let n = clean.and_len(bm);
-                if n > 0 {
-                    *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
-                }
-            }
-        }
-        for (k, bm) in self.active.path_del_entries(path) {
-            if let JsonSubKey::Scalar(v) = &k.sub {
-                let n = clean.and_len(bm);
-                if n > 0 {
-                    *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
-                }
-            }
+        for m in self.mem_deltas() {
+            res.check_cancel()?;
+            apply_mem_counts(
+                m.path_add_entries(path),
+                1,
+                clean,
+                res,
+                &mut acc,
+                &mut mem,
+                &bump_count,
+            )?;
+            apply_mem_counts(
+                m.path_del_entries(path),
+                -1,
+                clean,
+                res,
+                &mut acc,
+                &mut mem,
+                &bump_count,
+            )?;
         }
 
         let mut out = BTreeMap::new();
-        for (v, cnt) in acc {
+        for (idx, (v, cnt)) in acc.into_iter().enumerate() {
+            if (idx & 0xFF) == 0 {
+                res.check_cancel()?;
+            }
             debug_assert!(cnt >= 0, "negative signed json facet count {cnt} for {v:?}");
             if cnt > 0 {
                 out.insert(v, usize::try_from(cnt).expect("fits usize"));
@@ -3089,69 +2916,25 @@ fn put_json_key(w: &mut Writer, key: &JsonKey) {
     }
 }
 
-fn get_json_key(r: &mut Reader<'_>) -> std::result::Result<JsonKey, String> {
-    let plen = r.u32().map_err(decode_err)? as usize;
+fn get_json_key(file: &str, r: &mut Reader<'_>) -> Result<JsonKey> {
+    let plen = r.u32().map_err(|e| seg_decode_err(file, e))? as usize;
     if plen == 0 || plen > MAX_JSON_BITMAP_PATH_LEN {
-        return Err(format!("invalid json key path length {plen}"));
+        return Err(corrupted(
+            file,
+            format!("invalid json key path length {plen}"),
+        ));
     }
-    let pbytes = r.bytes(plen).map_err(decode_err)?;
+    let pbytes = r.bytes(plen).map_err(|e| seg_decode_err(file, e))?;
     let path = std::str::from_utf8(pbytes)
-        .map_err(|_| "invalid utf-8 json key path".to_owned())?
+        .map_err(|_| corrupted(file, "invalid utf-8 json key path"))?
         .to_owned();
-    let tag = r.u8().map_err(decode_err)?;
+    let tag = r.u8().map_err(|e| seg_decode_err(file, e))?;
     let sub = match tag {
         0 => JsonSubKey::Overflow,
-        1 => JsonSubKey::Scalar(get_value(r).map_err(decode_err)?),
-        other => return Err(format!("invalid json sub-key tag {other}")),
+        1 => JsonSubKey::Scalar(get_value(r).map_err(|e| seg_decode_err(file, e))?),
+        other => return Err(corrupted(file, format!("invalid json sub-key tag {other}"))),
     };
     Ok(JsonKey { path, sub })
-}
-
-fn decode_json_block(
-    payload: &[u8],
-    entry: &JsonBlockDirEntry,
-) -> std::result::Result<JsonBitmapBlock, String> {
-    let mut r = Reader::new(payload);
-    let count = r.u32().map_err(decode_err)?;
-    if count != entry.entry_count || count == 0 {
-        return Err(format!(
-            "json block entry count {count} differs from directory {}",
-            entry.entry_count
-        ));
-    }
-    let mut entries = Vec::with_capacity((count as usize).min(r.remaining() / 2));
-    let mut row_sum = 0u64;
-    for i in 0..count {
-        let key = get_json_key(&mut r)?;
-        if let Some((prev, _)) = entries.last()
-            && &key <= prev
-        {
-            return Err("json block keys not strictly ascending".to_owned());
-        }
-        let bm = get_candidates(&mut r)?;
-        if bm.is_empty() {
-            return Err("empty bitmap entry in json block".to_owned());
-        }
-        if i == 0 && key != entry.first_key {
-            return Err("json block first key differs from directory".to_owned());
-        }
-        if i + 1 == count && key != entry.last_key {
-            return Err("json block last key differs from directory".to_owned());
-        }
-        row_sum = row_sum.saturating_add(bm.len());
-        entries.push((key, bm));
-    }
-    if r.remaining() != 0 {
-        return Err("trailing bytes in json bitmap block".to_owned());
-    }
-    if row_sum != entry.row_sum {
-        return Err(format!(
-            "json block row_sum {row_sum} differs from directory {}",
-            entry.row_sum
-        ));
-    }
-    let charge = JsonBitmapBlock::compute_charge(&entries);
-    Ok(JsonBitmapBlock { entries, charge })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3193,13 +2976,7 @@ fn encode_json_meta(
     put_candidates(&mut w, live_del);
     put_candidates(&mut w, overflow_any_add);
     put_candidates(&mut w, overflow_any_del);
-    let dirty_count = u32::try_from(dirty_by_ts.len())
-        .map_err(|_| io_err(file, "dirty timestamp count exceeds u32"))?;
-    w.u32(dirty_count);
-    for (&ts, bm) in dirty_by_ts {
-        w.u64(ts.get());
-        put_candidates(&mut w, bm);
-    }
+    put_dirty_by_ts(file, &mut w, dirty_by_ts)?;
     put_json_block_dir(file, &mut w, add_blocks)?;
     put_json_block_dir(file, &mut w, del_blocks)?;
     Ok(w.into_bytes())
@@ -3221,110 +2998,93 @@ fn put_json_block_dir(file: &str, w: &mut Writer, dir: &[JsonBlockDirEntry]) -> 
     Ok(())
 }
 
-fn get_json_block_dir(
-    r: &mut Reader<'_>,
-    data_start: u64,
-    data_end: u64,
-) -> std::result::Result<Vec<JsonBlockDirEntry>, String> {
-    let n = r.u32().map_err(decode_err)? as usize;
-    let mut dir = Vec::with_capacity(n.min(1024));
-    let mut prev_last: Option<JsonKey> = None;
-    for _ in 0..n {
-        let offset = r.u64().map_err(decode_err)?;
-        let len = r.u32().map_err(decode_err)?;
-        let first_key = get_json_key(r)?;
-        let last_key = get_json_key(r)?;
-        let type_mask = r.u8().map_err(decode_err)?;
-        let entry_count = r.u32().map_err(decode_err)?;
-        let row_sum = r.u64().map_err(decode_err)?;
-        if entry_count == 0 || first_key > last_key {
-            return Err("invalid json block directory entry".to_owned());
-        }
-        if let Some(pl) = &prev_last
-            && &first_key <= pl
-        {
-            return Err("json block directory keys overlap or unsorted".to_owned());
-        }
-        let block_end = offset
-            .checked_add(u64::from(len))
-            .and_then(|e| e.checked_add(4))
-            .ok_or_else(|| "json block offset overflow".to_owned())?;
-        if offset < data_start || block_end > data_end {
-            return Err("json block out of data section bounds".to_owned());
-        }
-        prev_last = Some(last_key.clone());
-        dir.push(JsonBlockDirEntry {
-            offset,
-            len,
-            first_key,
-            last_key,
-            type_mask,
-            entry_count,
-            row_sum,
-        });
-    }
-    Ok(dir)
-}
-
 fn decode_json_meta(
+    file: &str,
     bytes: &[u8],
     data_start: u64,
     data_end: u64,
-) -> std::result::Result<JsonSegmentMeta, String> {
+    memory: &Arc<MemoryManager>,
+) -> Result<JsonSegmentMeta> {
     let mut r = Reader::new(bytes);
-    let version = r.u8().map_err(decode_err)?;
+    let version = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if version != FORMAT_VERSION {
-        return Err(format!(
-            "unsupported json bitmap segment format version {version}"
+        return Err(corrupted(
+            file,
+            format!("unsupported json bitmap segment format version {version}"),
         ));
     }
-    let family = r.u8().map_err(decode_err)?;
+    let family = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if family != IndexSegmentFamily::JsonBitmap.tag() {
-        return Err(format!("unexpected segment family tag {family}"));
+        return Err(corrupted(
+            file,
+            format!("unexpected segment family tag {family}"),
+        ));
     }
-    let is_base = match r.u8().map_err(decode_err)? {
+    let is_base = match r.u8().map_err(|e| seg_decode_err(file, e))? {
         0 => false,
         1 => true,
-        other => return Err(format!("invalid is_base byte {other}")),
+        other => return Err(corrupted(file, format!("invalid is_base byte {other}"))),
     };
-    let flags = r.u8().map_err(decode_err)?;
+    let flags = r.u8().map_err(|e| seg_decode_err(file, e))?;
     if flags != 0 {
-        return Err(format!("unknown json bitmap segment flags {flags}"));
+        return Err(corrupted(
+            file,
+            format!("unknown json bitmap segment flags {flags}"),
+        ));
     }
-    let index = IndexId::new(r.u32().map_err(decode_err)?);
-    let table = TableId::new(r.u32().map_err(decode_err)?);
-    let column = ColumnId::new(r.u16().map_err(decode_err)?);
-    let min_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let max_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let lower_ts = Timestamp::new(r.u64().map_err(decode_err)?);
-    let row_count = r.u64().map_err(decode_err)?;
-    let path_count = r.u64().map_err(decode_err)?;
-    let value_count = r.u64().map_err(decode_err)?;
-    let live_ins = get_candidates(&mut r)?;
-    let live_del = get_candidates(&mut r)?;
-    let overflow_any_add = get_candidates(&mut r)?;
-    let overflow_any_del = get_candidates(&mut r)?;
-    let dirty_count = r.u32().map_err(decode_err)? as usize;
-    let mut dirty_by_ts = BTreeMap::new();
-    let mut prev_ts: Option<Timestamp> = None;
-    for _ in 0..dirty_count {
-        let ts = Timestamp::new(r.u64().map_err(decode_err)?);
-        if let Some(pt) = prev_ts
-            && ts <= pt
-        {
-            return Err("dirty timestamps not strictly ascending".to_owned());
-        }
-        prev_ts = Some(ts);
-        let bm = get_candidates(&mut r)?;
-        dirty_by_ts.insert(ts, bm);
-    }
-    let add_blocks = get_json_block_dir(&mut r, data_start, data_end)?;
-    let del_blocks = get_json_block_dir(&mut r, data_start, data_end)?;
+    let index = IndexId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
+    let table = TableId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
+    let column = ColumnId::new(r.u16().map_err(|e| seg_decode_err(file, e))?);
+    let min_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let max_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let lower_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
+    let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
+    let path_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
+    let value_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
+    let live_ins = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let live_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let overflow_any_add = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let overflow_any_del = get_candidates(&mut r, file, memory, MemoryClass::Query)?;
+    let dirty_by_ts = get_dirty_by_ts(&mut r, file, memory, MemoryClass::Query, false)?;
+    let parse_block_dir = |r: &mut Reader<'_>| {
+        get_key_block_dir(
+            r,
+            file,
+            data_start,
+            data_end,
+            |r| get_json_key(file, r),
+            |r, offset, len, first_key, last_key| {
+                let type_mask = r.u8().map_err(|e| seg_decode_err(file, e))?;
+                let entry_count = r.u32().map_err(|e| seg_decode_err(file, e))?;
+                let row_sum = r.u64().map_err(|e| seg_decode_err(file, e))?;
+                Ok((
+                    entry_count,
+                    JsonBlockDirEntry {
+                        offset,
+                        len,
+                        first_key,
+                        last_key,
+                        type_mask,
+                        entry_count,
+                        row_sum,
+                    },
+                ))
+            },
+        )
+    };
+    let add_blocks = parse_block_dir(&mut r)?;
+    let del_blocks = parse_block_dir(&mut r)?;
     if is_base && (!del_blocks.is_empty() || !live_del.is_empty() || !overflow_any_del.is_empty()) {
-        return Err("base json bitmap segment must not have del streams".to_owned());
+        return Err(corrupted(
+            file,
+            "base json bitmap segment must not have del streams",
+        ));
     }
     if r.remaining() != 0 {
-        return Err("trailing bytes in json bitmap segment metadata".to_owned());
+        return Err(corrupted(
+            file,
+            "trailing bytes in json bitmap segment metadata",
+        ));
     }
     Ok(JsonSegmentMeta {
         index,
@@ -3350,11 +3110,75 @@ fn decode_json_meta(
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use rizzdb_core::Error;
+    use rizzdb_core::ctx::{Resources, Unmetered};
     use rizzdb_log::SimVfs;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    const UNMETERED: Unmetered = Unmetered { micros: 0 };
+
+    struct TestResources {
+        budget: usize,
+        used: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+
+    impl TestResources {
+        fn with_budget(budget: usize) -> Self {
+            Self {
+                budget,
+                used: AtomicUsize::new(0),
+                cancelled: AtomicBool::new(false),
+            }
+        }
+
+        fn cancelled() -> Self {
+            Self {
+                budget: usize::MAX,
+                used: AtomicUsize::new(0),
+                cancelled: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl Resources for TestResources {
+        fn check_cancel(&self) -> Result<()> {
+            if self.cancelled.load(AtomicOrdering::Relaxed) {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            self.check_cancel()?;
+            let prev = self.used.fetch_add(bytes, AtomicOrdering::Relaxed);
+            let next = prev.saturating_add(bytes);
+            if next > self.budget {
+                self.used.fetch_sub(bytes, AtomicOrdering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
 
     #[test]
     fn json_segment_unlimited_paths_64bit_rows_flush_merge_and_eval() {
         let vfs = SimVfs::new(42);
+        let mem = MemoryManager::unlimited();
         let index = IndexId::new(7);
         let table = TableId::new(1);
         let col = ColumnId::new(2);
@@ -3400,7 +3224,7 @@ mod tests {
             is_base: true,
         };
         let base_reader = Arc::new(
-            JsonBitmapSegmentReader::open_uncached(&vfs, &base_ref, &expect_base)
+            JsonBitmapSegmentReader::open_uncached(&vfs, &base_ref, &expect_base, Arc::clone(&mem))
                 .expect("open base"),
         );
         assert!(
@@ -3466,7 +3290,7 @@ mod tests {
             is_base: false,
         };
         let d1_reader = Arc::new(
-            JsonBitmapSegmentReader::open_uncached(&vfs, &d1_ref, &expect_delta)
+            JsonBitmapSegmentReader::open_uncached(&vfs, &d1_ref, &expect_delta, Arc::clone(&mem))
                 .expect("open delta"),
         );
 
@@ -3491,7 +3315,7 @@ mod tests {
 
         // Verify path > 256 (`p310`) is exact with zero overflow!
         let (hits_310, unc_310) = snap
-            .match_values("p310", &[Value::text("v310")])
+            .match_values("p310", &[Value::text("v310")], &UNMETERED)
             .expect("match p310");
         assert_eq!(hits_310.len(), 1);
         assert!(hits_310.contains(hi_base + 310));
@@ -3499,7 +3323,7 @@ mod tests {
 
         // Verify update cancelled old value and added new value, and float->i64 coercion works.
         let (hits_f, _) = snap
-            .match_values("num", &[Value::float(999.0)])
+            .match_values("num", &[Value::float(999.0)], &UNMETERED)
             .expect("match float 999.0");
         assert!(hits_f.contains(hi_base));
         assert_eq!(hits_f.len(), 1);
@@ -3507,7 +3331,9 @@ mod tests {
         // Verify signed i64 facet counts on `shared` across base + delta.
         let live = snap.live_rows_at_upper();
         let dense = DenseCandidates::new(&live);
-        let counts = snap.clean_path_counts("shared", &dense).expect("counts");
+        let counts = snap
+            .clean_path_counts("shared", &dense, &UNMETERED)
+            .expect("counts");
         assert_eq!(counts.get(&Value::text("even")), Some(&159));
         assert_eq!(counts.get(&Value::text("odd")), Some(&160));
 
@@ -3525,7 +3351,7 @@ mod tests {
         )
         .expect("merge into base");
         let merged_reader = Arc::new(
-            JsonBitmapSegmentReader::open_uncached(&vfs, &merged_ref, &expect_base)
+            JsonBitmapSegmentReader::open_uncached(&vfs, &merged_ref, &expect_base, mem)
                 .expect("open merged"),
         );
         assert!(merged_reader.meta().dirty_by_ts.is_empty());
@@ -3542,8 +3368,115 @@ mod tests {
         };
         assert_eq!(merged_snap.live_rows_at_upper(), live);
         let merged_counts = merged_snap
-            .clean_path_counts("shared", &dense)
+            .clean_path_counts("shared", &dense, &UNMETERED)
             .expect("merged counts");
         assert_eq!(merged_counts, counts);
+    }
+
+    #[test]
+    fn json_snapshot_enforces_resources_budget_and_cancellation() {
+        let vfs = SimVfs::new(99);
+        let mem = MemoryManager::unlimited();
+        let index = IndexId::new(11);
+        let table = TableId::new(2);
+        let col = ColumnId::new(3);
+
+        let mut d0 = JsonBitmapDelta::empty();
+        for i in 0..200u64 {
+            let doc = Json::parse(&format!(r#"{{"num":{i},"tag":"tag_{i:04}"}}"#)).expect("json");
+            d0.apply_row_change(
+                Timestamp::new(1),
+                &JsonRowChange {
+                    row_id: i,
+                    old: None,
+                    new: Some(PreparedJsonKeySet::from_json(Some(&doc))),
+                },
+            );
+        }
+        let base_ref = flush_json_delta_to_segment(
+            &vfs,
+            FileId(10),
+            index,
+            table,
+            col,
+            &d0,
+            true,
+            Timestamp::ZERO,
+            Timestamp::ZERO,
+        )
+        .expect("flush base");
+        let expect_base = JsonSegmentExpect {
+            index,
+            table,
+            column: col,
+            is_base: true,
+        };
+        // A tiny MemoryManager must reject roaring deserialization during segment open.
+        let tiny_mem = MemoryManager::new(16);
+        assert!(matches!(
+            JsonBitmapSegmentReader::open_uncached(&vfs, &base_ref, &expect_base, tiny_mem),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+
+        let base_reader = Arc::new(
+            JsonBitmapSegmentReader::open_uncached(&vfs, &base_ref, &expect_base, mem)
+                .expect("open base"),
+        );
+        let mut active = JsonBitmapDelta::empty();
+        let extra_doc = Json::parse(r#"{"num":201,"tag":"tag_0201"}"#).expect("json");
+        active.apply_row_change(
+            Timestamp::new(2),
+            &JsonRowChange {
+                row_id: 201,
+                old: None,
+                new: Some(PreparedJsonKeySet::from_json(Some(&extra_doc))),
+            },
+        );
+        let snap = JsonBitmapSnapshot {
+            index,
+            table,
+            column: col,
+            base: Some(base_reader),
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active,
+            lower: Timestamp::ZERO,
+            upper: Timestamp::new(2),
+        };
+        let live = snap.live_rows_at_upper();
+        let dense = DenseCandidates::new(&live);
+        let full_range = ValueRange {
+            column: col,
+            lower: Bound::Included(Value::Int64(0)),
+            upper: Bound::Included(Value::Int64(300)),
+        };
+
+        // Tight per-statement budget must reject both match_range and clean_path_counts cleanly.
+        let tight = TestResources::with_budget(512);
+        assert!(matches!(
+            snap.match_range("num", DataType::Int64, &full_range, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(AtomicOrdering::Relaxed), 0);
+        assert!(matches!(
+            snap.clean_path_counts("tag", &dense, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(AtomicOrdering::Relaxed), 0);
+
+        // Cancelled resources must abort match_values, match_range, and clean_path_counts.
+        let cancelled = TestResources::cancelled();
+        assert!(matches!(
+            snap.match_values("num", &[Value::Int64(5)], &cancelled),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            snap.match_range("num", DataType::Int64, &full_range, &cancelled),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            snap.clean_path_counts("tag", &dense, &cancelled),
+            Err(Error::QueryCancelled { .. })
+        ));
     }
 }

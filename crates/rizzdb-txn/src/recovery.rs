@@ -311,6 +311,7 @@ impl<'a> EngineReplay<'a> {
         let seg_cache: Arc<dyn SegmentCache> = Arc::new(BlockCacheAdapter::new(
             env.cache.clone(),
             env.files.pool().clone(),
+            env.memory.clone(),
         ));
         let max_delta_bytes =
             ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
