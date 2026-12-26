@@ -193,6 +193,10 @@ impl SegmentFamily for JsonBitmapFamily {
         reader.defer_retire(queue);
     }
 
+    fn reader_metadata_bytes(reader: &Self::Reader) -> u64 {
+        reader.meta().memory_bytes()
+    }
+
     fn open_reader(
         vfs: &dyn Vfs,
         def: &IndexDef,
@@ -207,22 +211,6 @@ impl SegmentFamily for JsonBitmapFamily {
             is_base: seg_ref.is_base,
         };
         JsonBitmapSegmentReader::open(vfs, seg_ref, &expect, cache)
-    }
-
-    fn open_reader_uncached(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        &column: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        memory: Arc<rizzdb_core::MemoryManager>,
-    ) -> Result<Self::Reader> {
-        let expect = JsonSegmentExpect {
-            index: def.id,
-            table: def.table,
-            column,
-            is_base: seg_ref.is_base,
-        };
-        JsonBitmapSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
     }
 
     fn flush_delta(
@@ -351,14 +339,8 @@ impl SegmentFamily for JsonBitmapFamily {
         let max_spill_cap = ctx.max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
         let (consumer, _initial_cap) = ctx.maintenance_budget(max_spill_cap, MIN_JSON_BUILD_BYTES);
         let mut delta = JsonBitmapDelta::empty();
-        let mut spill = TempSegSpill::<Self>::new(
-            ctx.vfs,
-            ctx.manifest,
-            def,
-            &column,
-            at_ts,
-            ctx.cache.memory(),
-        );
+        let mut spill =
+            TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, &column, at_ts, ctx.cache);
 
         let used_shredded = build_json_from_shredded_runs(
             def.id,
@@ -830,10 +812,17 @@ impl crate::Txn<'_> {
     ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let blob_reader = self.engine.blob_reader.as_ref();
-        let mut record = |id: RowId, op: &WriteOp| -> Result<()> {
+        let mut iter = self.state.overlay.table_iter(table)?;
+        let mut seen = 0usize;
+        while let Some((id, op)) = iter.next_entry()? {
+            if (seen & 0xff) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
             bm.insert(id.sequence);
-            let val = match op {
+            let val = match op.as_ref() {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                     let v = if let Some((kind, bref)) = row.blob_at(column.index()) {
                         blob_reader.read_blob(kind, bref)?
@@ -847,12 +836,12 @@ impl crate::Txn<'_> {
                 }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
+            let entry_bytes = 32usize.saturating_add(
+                val.as_ref()
+                    .map_or(0, rizzdb_core::query_memory::value_bytes),
+            );
+            budget.grow(entry_bytes)?;
             map.insert(id.sequence, val);
-            Ok(())
-        };
-        let mut iter = self.state.overlay.table_iter(table)?;
-        while let Some((id, op)) = iter.next_entry()? {
-            record(id, &op)?;
         }
         Ok((bm, map))
     }

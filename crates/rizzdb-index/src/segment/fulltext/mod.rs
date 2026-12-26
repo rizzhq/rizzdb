@@ -1838,8 +1838,9 @@ mod tests {
         dense_overflow.extend_from_slice(&12u16.to_le_bytes());
         let crc = crc32c(&dense_overflow);
         dense_overflow.extend_from_slice(&crc.to_le_bytes());
+        let mem = rizzdb_core::MemoryManager::unlimited();
         assert!(matches!(
-            format::decode_doc_len_block("overflow.seg", &dense_overflow),
+            format::decode_doc_len_block("overflow.seg", &dense_overflow, &mem),
             Err(Error::StorageCorrupted { .. })
         ));
 
@@ -1852,7 +1853,7 @@ mod tests {
         let crc0 = crc32c(&dense_zero);
         dense_zero.extend_from_slice(&crc0.to_le_bytes());
         assert!(matches!(
-            format::decode_doc_len_block("zero.seg", &dense_zero),
+            format::decode_doc_len_block("zero.seg", &dense_zero, &mem),
             Err(Error::StorageCorrupted { .. })
         ));
 
@@ -1867,7 +1868,7 @@ mod tests {
         let crc_s = crc32c(&sparse_dup);
         sparse_dup.extend_from_slice(&crc_s.to_le_bytes());
         assert!(matches!(
-            format::decode_doc_len_block("sparse_dup.seg", &sparse_dup),
+            format::decode_doc_len_block("sparse_dup.seg", &sparse_dup, &mem),
             Err(Error::StorageCorrupted { .. })
         ));
     }
@@ -1998,5 +1999,195 @@ mod tests {
         let mem = MemoryManager::unlimited();
         let decoded = decode_posting64_blob("ok.seg", &raw, &mem).expect("unlimited decode");
         assert_eq!(decoded.extra_tf.len(), 500);
+    }
+
+    #[test]
+    fn fts_dict_doc_len_metering_verify_cancel_and_eval_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use rizzdb_core::ctx::Resources;
+        use rizzdb_core::{ColumnId, IndexId, MemoryManager, TableId, Timestamp};
+        use rizzdb_log::SimVfs;
+        use rizzdb_log::files::FileId;
+
+        use crate::segment::cache::{NoopSegmentCache, SegmentCache};
+
+        struct BudgetRes {
+            budget: usize,
+            used: AtomicUsize,
+            cancelled: AtomicBool,
+        }
+        impl Resources for BudgetRes {
+            fn check_cancel(&self) -> Result<()> {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return Err(Error::QueryCancelled {
+                        reason: "test cancel".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+                let next = prev.saturating_add(bytes);
+                if next > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next,
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        // 1. `decode_doc_len_block` rejects count > DOC_LEN_BLOCK_DOCS (dense and sparse) and
+        //    enforces MemoryManager budget.
+        let unlimited = MemoryManager::unlimited();
+        let over = (DOC_LEN_BLOCK_DOCS as u32) + 1;
+        let mut dense_over = Vec::new();
+        dense_over.push(0u8);
+        dense_over.extend_from_slice(&0u64.to_le_bytes());
+        dense_over.extend_from_slice(&over.to_le_bytes());
+        let crc = crc32c(&dense_over);
+        dense_over.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            format::decode_doc_len_block("over.seg", &dense_over, &unlimited),
+            Err(Error::StorageCorrupted { .. })
+        ));
+
+        let mut sparse_over = Vec::new();
+        sparse_over.push(1u8);
+        sparse_over.extend_from_slice(&over.to_le_bytes());
+        let crc_s = crc32c(&sparse_over);
+        sparse_over.extend_from_slice(&crc_s.to_le_bytes());
+        assert!(matches!(
+            format::decode_doc_len_block("over_sparse.seg", &sparse_over, &unlimited),
+            Err(Error::StorageCorrupted { .. })
+        ));
+
+        // Valid dense block of 512 docs must fail under a tiny MemoryManager budget.
+        let mut dense_ok = Vec::new();
+        dense_ok.push(0u8);
+        dense_ok.extend_from_slice(&0u64.to_le_bytes());
+        dense_ok.extend_from_slice(&512u32.to_le_bytes());
+        for _ in 0..512 {
+            dense_ok.extend_from_slice(&5u16.to_le_bytes());
+        }
+        let n_sub = 512usize.div_ceil(1 << WAND_BLOCK_SHIFT) as u16;
+        dense_ok.extend_from_slice(&n_sub.to_le_bytes());
+        for _ in 0..n_sub {
+            dense_ok.extend_from_slice(&5u16.to_le_bytes());
+        }
+        let crc_ok = crc32c(&dense_ok);
+        dense_ok.extend_from_slice(&crc_ok.to_le_bytes());
+        let tiny = MemoryManager::new(256);
+        assert!(matches!(
+            format::decode_doc_len_block("tiny.seg", &dense_ok, &tiny),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+
+        // 2. Build a real FTS segment with many tied docs; test dict metering, verify cancel,
+        //    TopKState::ties metering, and overlay_corpus_stats cancellation.
+        let vfs = SimVfs::new(0x1337);
+        let idx = IndexId::new(1);
+        let tbl = TableId::new(1);
+        let cols = vec![ColumnId::new(1)];
+        let mut bulk = FtsBulkBuilder64::new();
+        for doc_id in 0..200u64 {
+            bulk.add_doc(doc_id, "", &format!("alpha term{doc_id:03}"));
+        }
+        let shard = bulk.into_sorted_shard();
+        let base_ref = format::write_fts_shards_to_segment(
+            &vfs,
+            FileId(1),
+            idx,
+            tbl,
+            &cols,
+            vec![shard],
+            true,
+            Timestamp::new(1),
+        )
+        .expect("write base");
+        let expect = format::FtsSegmentExpect {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            is_base: true,
+        };
+        let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+        let reader = Arc::new(
+            format::FtsSegmentReader::open(&vfs, &base_ref, &expect, Arc::clone(&cache))
+                .expect("open"),
+        );
+
+        // `verify_all_blocks_cancellable` aborts immediately on cancel.
+        let err = reader
+            .verify_all_blocks_cancellable(&|| {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".into(),
+                })
+            })
+            .expect_err("verify must cancel");
+        assert!(matches!(err, Error::QueryCancelled { .. }));
+
+        // `read_dict_block_uncached` fails under tight MemoryManager budget.
+        let tiny_reader = format::FtsSegmentReader::open_uncached(
+            &vfs,
+            &base_ref,
+            &expect,
+            MemoryManager::new(256),
+        );
+        if let Ok(r) = tiny_reader {
+            assert!(matches!(
+                r.read_dict_block_uncached(0),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ));
+        }
+
+        // `TopKState::ties` metered against Resources: 200 identical-score docs for "alpha" with
+        // limit=1 + include_ties=true must reject under a 128-byte budget and release cleanly.
+        let snap = eval::FtsSnapshot {
+            index: idx,
+            table: tbl,
+            columns: cols,
+            base: Some(Arc::clone(&reader)),
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: FtsDelta::empty(),
+            lower: Timestamp::ZERO,
+            upper: Timestamp::new(1),
+        };
+        let tight_res = BudgetRes {
+            budget: 128,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        };
+        let err = snap
+            .search_top_k_with_ties("alpha", None, 1, &tight_res)
+            .expect_err("200 tied docs must exceed 128B TopKState budget");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(tight_res.used.load(Ordering::Relaxed), 0);
+
+        // `overlay_corpus_stats` honors cooperative cancellation.
+        let mut aff = Candidates::new();
+        for doc_id in 0..200u64 {
+            aff.insert(doc_id);
+        }
+        let cancel_res = BudgetRes {
+            budget: 1024 * 1024,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(true),
+        };
+        let err = snap
+            .search_with_overlay("alpha", None, 10, &aff, &FtsDelta::empty(), &cancel_res)
+            .expect_err("cancelled overlay search must fail");
+        assert!(matches!(err, Error::QueryCancelled { .. }));
     }
 }

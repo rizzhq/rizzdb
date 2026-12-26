@@ -493,21 +493,49 @@ impl Txn<'_> {
                     row: row.as_deref(),
                 })
                 .collect();
-            let ids = facet_candidates_segmented(&plan, &sets, r, &own);
+            let ids = facet_candidates_segmented(&plan, &sets, r, &own, self.statement().get())?;
             // Bits are a superset: a candidate not visible at `read_ts` is skipped.
-            let committed = self
-                .reader_of(r.table)
-                .multi_get(
-                    self.snapshot.read_ts,
-                    &ids,
-                    Projection::Columns {
-                        def: &table,
-                        columns,
-                    },
-                    crate::table::ReadCache::Fill,
-                )?
-                .into_batch()
-                .expect("a projected read");
+            let authority = self.reader_of(r.table);
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let mut out: Option<Batch> = None;
+            let chunk_len = self.engine.work_batch().max(1);
+            for part in ids.chunks(chunk_len) {
+                self.check_cancel()?;
+                budget.grow(0)?;
+                let batch = authority
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        part,
+                        Projection::Columns {
+                            def: &table,
+                            columns,
+                        },
+                        crate::table::ReadCache::Fill,
+                    )?
+                    .into_batch()
+                    .expect("a projected read");
+                let bytes = rizzdb_core::query_memory::batch_bytes(&batch);
+                if bytes > 0 {
+                    budget.grow(bytes)?;
+                }
+                match &mut out {
+                    None => out = Some(batch),
+                    Some(dst) => {
+                        let n = batch.row_ids.len();
+                        dst.row_ids.extend_from_slice(&batch.row_ids);
+                        for (col, src) in dst.columns.iter_mut().zip(&batch.columns) {
+                            col.append(src, 0..n);
+                        }
+                    }
+                }
+            }
+            let committed = out.unwrap_or_else(|| Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(table.columns[c.index()].data_type))
+                    .collect(),
+            });
             let own = images(&own);
             self.count_index_scan(ids.len(), 0, 0);
             merge_batch(
@@ -539,9 +567,16 @@ impl Txn<'_> {
                     row: row.as_deref(),
                 })
                 .collect();
-            let mut ids = facet_candidates_segmented(&plan, &sets, r, &own);
+            let mut ids =
+                facet_candidates_segmented(&plan, &sets, r, &own, self.statement().get())?;
             let own_live = images(&own);
             if !own_live.is_empty() {
+                let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+                budget.grow(
+                    ids.len()
+                        .saturating_add(own_live.len())
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
                 ids.reserve(own_live.len());
                 for (id, _) in own_live {
                     ids.push(id);

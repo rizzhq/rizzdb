@@ -480,8 +480,10 @@ impl EngineInner {
                     idx_def.as_ref(),
                     tdef.as_ref(),
                     &self.lsm_env.memory,
+                    Some(self.lsm_env.files.pool()),
+                    &check_cancel,
                     &mut report,
-                );
+                )?;
             }
         }
 
@@ -623,13 +625,15 @@ impl EngineInner {
                         .as_ref()
                         .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                         .cloned();
-                    verify_index_segment_on_vfs(
+                    let _ = verify_index_segment_on_vfs(
                         self.vfs.as_ref(),
                         *family,
                         seg,
                         idx_def.as_ref(),
                         tdef.as_ref(),
                         &self.lsm_env.memory,
+                        Some(self.lsm_env.files.pool()),
+                        &|| Ok(()),
                         &mut tmp,
                     );
                 }

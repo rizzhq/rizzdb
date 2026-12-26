@@ -231,6 +231,35 @@ pub struct BitmapSegmentMeta {
     pub positions: Vec<PositionMeta>,
 }
 
+impl BitmapSegmentMeta {
+    /// Approximate resident heap memory of this segment's metadata in bytes (`ADR-0088`).
+    pub fn memory_bytes(&self) -> u64 {
+        let mut bytes = std::mem::size_of::<Self>() as u64
+            + self.live_ins.heap_bytes()
+            + self.live_del.heap_bytes();
+        for p in &self.positions {
+            bytes += std::mem::size_of::<PositionMeta>() as u64;
+            for b in p.add_blocks.iter().chain(&p.del_blocks) {
+                bytes += std::mem::size_of::<BlockIndexEntry>() as u64
+                    + value_heap_bytes(&b.first_value)
+                    + value_heap_bytes(&b.last_value);
+            }
+            for level in &p.level_trees {
+                bytes += std::mem::size_of::<Vec<LevelNodeEntry>>() as u64;
+                for node in level {
+                    bytes += std::mem::size_of::<LevelNodeEntry>() as u64
+                        + value_heap_bytes(&node.first_value)
+                        + value_heap_bytes(&node.last_value);
+                }
+            }
+            for bm in p.dirty_by_ts.values() {
+                bytes += 48 + bm.heap_bytes();
+            }
+        }
+        bytes
+    }
+}
+
 /// Expected identity and schema passed to [`BitmapSegmentReader::open`].
 #[derive(Clone, Debug)]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
@@ -943,12 +972,26 @@ impl BitmapSegmentReader {
     ///
     /// `Error::CheckpointCorrupted` or `Error::Io` on any block checksum or decode failure.
     pub fn verify_all_blocks(&self) -> Result<u64> {
+        self.verify_all_blocks_cancellable(&|| Ok(()))
+    }
+
+    /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each block and level node.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Cancelled`, `Error::CheckpointCorrupted`, or `Error::Io`.
+    pub fn verify_all_blocks_cancellable(
+        &self,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
         for p in &self.meta.positions {
             for entry in p.add_blocks.iter().chain(&p.del_blocks) {
+                check_cancel()?;
                 let _ = self.read_block_uncached(entry)?;
             }
             for level in &p.level_trees {
                 for node in level {
+                    check_cancel()?;
                     let _ = self.read_level_node_uncached(node)?;
                 }
             }

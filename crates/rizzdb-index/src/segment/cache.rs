@@ -123,18 +123,33 @@ pub fn insert_cached<T: Send + Sync + 'static>(
     cache.insert_any(file, offset, part, value, charge);
 }
 
-/// A cache that never stores anything (used by uncached compaction/merge streams and unit tests),
-/// while still metering decoded Roaring bitmaps against `memory` (`ADR-0113`).
+/// A cache that never stores anything (used by uncached compaction/merge streams, verification, and
+/// unit tests), while still metering decoded Roaring bitmaps against `memory` (`ADR-0113`) and
+/// optionally sharing the engine's [`FilePool`] (`ADR-0106`).
 #[derive(Debug)]
 pub struct NoopSegmentCache {
     memory: Arc<MemoryManager>,
+    file_pool: Option<Arc<FilePool>>,
 }
 
 impl NoopSegmentCache {
     /// Creates an uncached segment adapter governed by `memory`.
     #[must_use]
     pub fn new(memory: Arc<MemoryManager>) -> Self {
-        Self { memory }
+        Self {
+            memory,
+            file_pool: None,
+        }
+    }
+
+    /// Creates an uncached segment adapter governed by `memory` and borrowing OS handles from
+    /// `file_pool` so sequential builds and verification respect `LsmConfig::max_open_runs`.
+    #[must_use]
+    pub fn with_file_pool(memory: Arc<MemoryManager>, file_pool: Arc<FilePool>) -> Self {
+        Self {
+            memory,
+            file_pool: Some(file_pool),
+        }
     }
 
     /// Creates an unbounded uncached adapter for standalone unit tests.
@@ -143,6 +158,7 @@ impl NoopSegmentCache {
     pub fn unlimited() -> Self {
         Self {
             memory: MemoryManager::unlimited(),
+            file_pool: None,
         }
     }
 }
@@ -171,5 +187,9 @@ impl SegmentCache for NoopSegmentCache {
 
     fn memory(&self) -> Arc<MemoryManager> {
         Arc::clone(&self.memory)
+    }
+
+    fn file_pool(&self) -> Option<Arc<FilePool>> {
+        self.file_pool.clone()
     }
 }

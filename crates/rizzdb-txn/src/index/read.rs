@@ -222,14 +222,24 @@ impl Txn<'_> {
         value: &Value,
         authority: &dyn TableReader,
     ) -> Result<Vec<RowId>> {
+        self.check_cancel()?;
         let (bits, dirty_set) = captured.lookup_pos0(value, self.snapshot.read_ts)?;
         if bits.is_empty() {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
         }
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0).min(4096));
         let mut dirty = Vec::new();
-        for seq in bits.iter() {
+        let mut pending_bytes = 0usize;
+        for (idx, seq) in bits.iter().enumerate() {
+            if (idx & 0xfff) == 0 {
+                self.check_cancel()?;
+                if pending_bytes > 0 {
+                    budget.grow(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+            }
             let id = RowId::new(seq);
             if self.state.overlay.contains(def.table, id)? {
                 continue;
@@ -237,8 +247,13 @@ impl Txn<'_> {
             let is_dirty = dirty_set.contains(seq);
             if is_dirty {
                 dirty.push(id);
+                pending_bytes = pending_bytes.saturating_add(std::mem::size_of::<RowId>());
             }
             candidates.push((id, is_dirty));
+            pending_bytes = pending_bytes.saturating_add(std::mem::size_of::<(RowId, bool)>());
+        }
+        if pending_bytes > 0 {
+            budget.grow(pending_bytes)?;
         }
         let matching = self.dirty_matches(authority, def, &dirty, value)?;
         let rechecked = dirty.len();
@@ -257,7 +272,7 @@ impl Txn<'_> {
     }
 
     /// Of the dirty candidates `ids` (ascending), those whose committed row holds `value` in
-    /// the indexed column at `read_ts`: one `multi_get` of that column, conformed to
+    /// the indexed column at `read_ts`: bounded-chunk `multi_get`s of that column, conformed to
     /// the snapshot's definition (`Row::slot`).
     fn dirty_matches(
         &self,
@@ -270,25 +285,36 @@ impl Txn<'_> {
             return Ok(Vec::new());
         }
         let table = self.table_def_unguarded(def.table)?;
-        let fetched = authority.multi_get(
-            self.snapshot.read_ts,
-            ids,
-            Projection::Columns {
-                def: &table,
-                columns: &[def.bitmap_column().expect(BITMAP).column],
-            },
-            crate::table::ReadCache::Fill,
-        )?;
-        let batch = fetched.into_batch().expect("a projected read");
-        // Compared by code (band) at the position.
+        let col_id = def.bitmap_column().expect(BITMAP).column;
         let position = def.bitmap_positions().first().expect(BITMAP);
-        Ok(batch
-            .row_ids
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| position.code_of(&batch.columns[0].get(*j)) == *value)
-            .map(|(_, id)| *id)
-            .collect())
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut matched = Vec::new();
+        let chunk_len = self.engine.work_batch().max(1);
+        for part in ids.chunks(chunk_len) {
+            self.check_cancel()?;
+            budget.grow(0)?;
+            let fetched = authority.multi_get(
+                self.snapshot.read_ts,
+                part,
+                Projection::Columns {
+                    def: &table,
+                    columns: &[col_id],
+                },
+                crate::table::ReadCache::Fill,
+            )?;
+            let batch = fetched.into_batch().expect("a projected read");
+            let mut added = 0usize;
+            for (j, id) in batch.row_ids.iter().enumerate() {
+                if position.code_of(&batch.columns[0].get(j)) == *value {
+                    matched.push(*id);
+                    added = added.saturating_add(std::mem::size_of::<RowId>());
+                }
+            }
+            if added > 0 {
+                budget.grow(added)?;
+            }
+        }
+        Ok(matched)
     }
 
     pub(crate) fn count_index_scan(
@@ -317,9 +343,15 @@ impl Txn<'_> {
         let table = def.table;
         let table_def = self.table_def(table)?;
         let position = def.bitmap_positions().first().expect(BITMAP);
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut iter = self.state.overlay.table_iter(table)?;
         let mut out = Vec::new();
+        let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {
+            if (seen & 0xff) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
             let row = match op {
                 std::borrow::Cow::Borrowed(
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
@@ -331,6 +363,7 @@ impl Txn<'_> {
             };
             let slot_val = self.resolve_slot(row.as_ref(), &table_def, position.column)?;
             if position.code_of(slot_val.as_ref()) == *value {
+                budget.grow(rizzdb_core::query_memory::row_entry_bytes(row.as_ref()))?;
                 out.push((id, row));
             }
         }
@@ -353,20 +386,30 @@ impl Txn<'_> {
         let authority = self.reader_of(def.table);
         let conform = self.conformer(def.table)?;
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
-        // One `multi_get` of the exact ids; each must be visible.
-        let fetched = authority
-            .multi_get(ts, &ids, Projection::Rows, crate::table::ReadCache::Fill)?
-            .into_rows();
-        if let Some(missing) = first_missing(&ids, fetched.iter().map(|(id, _, _)| *id)) {
-            return Err(self.missing_index_row(missing).expect_err("never a row"));
-        }
-        let mut committed: Vec<(RowId, Row)> = Vec::with_capacity(fetched.len());
-        for (id, _, row) in fetched {
-            committed.push((id, self.resolve_row(conform.row(row))?));
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut committed: Vec<(RowId, Row)> = Vec::with_capacity(ids.len().min(4096));
+        let chunk_len = self.engine.work_batch().max(1);
+        for part in ids.chunks(chunk_len) {
+            self.check_cancel()?;
+            budget.grow(0)?;
+            let fetched = authority
+                .multi_get(ts, part, Projection::Rows, crate::table::ReadCache::Fill)?
+                .into_rows();
+            if let Some(missing) = first_missing(part, fetched.iter().map(|(id, _, _)| *id)) {
+                return Err(self.missing_index_row(missing).expect_err("never a row"));
+            }
+            for (id, _, row) in fetched {
+                let resolved = self.resolve_row(conform.row(row))?;
+                budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                committed.push((id, resolved));
+            }
         }
         let mut own_resolved = Vec::new();
         for (id, r) in self.own_matches(&def, value)? {
-            own_resolved.push((id, self.resolve_row(r.into_owned())?));
+            self.check_cancel()?;
+            let resolved = self.resolve_row(r.into_owned())?;
+            budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+            own_resolved.push((id, resolved));
         }
         Ok(merge_by_id(committed, own_resolved.into_iter()))
     }

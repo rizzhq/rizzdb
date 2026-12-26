@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rizzdb_core::ctx::Resources;
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{ColumnId, IndexId, Result, TableId, Timestamp};
 
 use crate::fts::automaton::{Lev1Automaton, for_each_edit_distance_one};
@@ -97,7 +97,12 @@ struct LayerPlan<'a> {
 }
 
 impl<'a> LayerPlan<'a> {
-    fn build(snap: &'a FtsSnapshot, overlay: Option<(&Candidates, &'a FtsDelta)>) -> Self {
+    fn build(
+        snap: &'a FtsSnapshot,
+        overlay: Option<(&Candidates, &'a FtsDelta)>,
+        res: &dyn Resources,
+        held: &mut Reservation<'_>,
+    ) -> Result<Self> {
         let mut layers: Vec<Layer<'a>> = Vec::new();
         if let Some(b) = &snap.base {
             layers.push(Layer::Seg(b.as_ref()));
@@ -119,11 +124,11 @@ impl<'a> LayerPlan<'a> {
             && let Layer::Seg(b) = layers[0]
             && b.meta().is_base
         {
-            return Self {
+            return Ok(Self {
                 layers,
                 masks: vec![Candidates::new()],
                 single_clean_base: Some(b),
-            };
+            });
         }
 
         let base_layers = layers.len();
@@ -137,11 +142,16 @@ impl<'a> LayerPlan<'a> {
         let mut masks = vec![Candidates::new(); n];
         let mut running = Candidates::new();
         for i in (0..n).rev() {
+            res.check_cancel()?;
             if i < base_layers
                 && i + 1 == base_layers
                 && let Some((affected, _)) = overlay
             {
                 running.or_assign(affected);
+            }
+            let mask_bytes = usize::try_from(running.heap_bytes()).unwrap_or(usize::MAX);
+            if mask_bytes > 0 {
+                held.grow(mask_bytes)?;
             }
             masks[i] = running.clone();
             match layers[i] {
@@ -155,14 +165,19 @@ impl<'a> LayerPlan<'a> {
                 }
             }
         }
-        Self {
+        Ok(Self {
             layers,
             masks,
             single_clean_base: None,
-        }
+        })
     }
 
-    fn resolve_exact(&self, term: &str, need_title: bool) -> Result<Option<PostingPair64>> {
+    fn resolve_exact(
+        &self,
+        term: &str,
+        need_title: bool,
+        held: &mut Reservation<'_>,
+    ) -> Result<Option<PostingPair64>> {
         if let Some(b) = self.single_clean_base {
             let Some(entry) = b.lookup_term(term)? else {
                 return Ok(None);
@@ -180,19 +195,24 @@ impl<'a> LayerPlan<'a> {
         }
 
         let mut acc: Option<PostingPair64> = None;
+        let mut acc_charged = 0usize;
         for (layer, mask) in self.layers.iter().zip(self.masks.iter()) {
-            let pair = match layer {
+            let (pair, fresh_bytes) = match layer {
                 Layer::Seg(s) => {
                     let Some(entry) = s.lookup_term(term)? else {
                         continue;
                     };
                     let raw_all = s.read_all_posting(entry.all)?;
+                    let mut fresh = 0usize;
                     let filtered_all = if mask.is_empty() {
                         raw_all
                     } else {
                         let Some(sub) = raw_all.subtract_docs(mask) else {
                             continue;
                         };
+                        fresh = fresh.saturating_add(
+                            usize::try_from(sub.approx_bytes()).unwrap_or(usize::MAX),
+                        );
                         Arc::new(sub)
                     };
                     let filtered_title = if need_title {
@@ -202,7 +222,13 @@ impl<'a> LayerPlan<'a> {
                                 if mask.is_empty() {
                                     Some(raw_t)
                                 } else {
-                                    raw_t.subtract_docs(mask).map(Arc::new)
+                                    raw_t.subtract_docs(mask).map(|sub| {
+                                        fresh = fresh.saturating_add(
+                                            usize::try_from(sub.approx_bytes())
+                                                .unwrap_or(usize::MAX),
+                                        );
+                                        Arc::new(sub)
+                                    })
                                 }
                             }
                             None => None,
@@ -210,7 +236,7 @@ impl<'a> LayerPlan<'a> {
                     } else {
                         None
                     };
-                    (filtered_all, filtered_title)
+                    ((filtered_all, filtered_title), fresh)
                 }
                 Layer::Delta(d) => {
                     let key: Arc<str> = Arc::from(term);
@@ -226,6 +252,8 @@ impl<'a> LayerPlan<'a> {
                         };
                         sub
                     };
+                    let mut fresh =
+                        usize::try_from(filtered_all.approx_bytes()).unwrap_or(usize::MAX);
                     let filtered_title = if need_title {
                         td.to_title_posting().and_then(|tp| {
                             if mask.is_empty() {
@@ -237,11 +265,25 @@ impl<'a> LayerPlan<'a> {
                     } else {
                         None
                     };
-                    (Arc::new(filtered_all), filtered_title.map(Arc::new))
+                    if let Some(ref ft) = filtered_title {
+                        fresh = fresh.saturating_add(
+                            usize::try_from(ft.approx_bytes()).unwrap_or(usize::MAX),
+                        );
+                    }
+                    (
+                        (Arc::new(filtered_all), filtered_title.map(Arc::new)),
+                        fresh,
+                    )
                 }
             };
             acc = Some(match acc {
-                None => pair,
+                None => {
+                    if fresh_bytes > 0 {
+                        held.grow(fresh_bytes)?;
+                        acc_charged = fresh_bytes;
+                    }
+                    pair
+                }
                 Some((a_all, a_title)) => {
                     let merged_all = Arc::new(a_all.merge_disjoint(&pair.0));
                     let merged_title = match (a_title, pair.1) {
@@ -249,6 +291,18 @@ impl<'a> LayerPlan<'a> {
                         (Some(t), None) | (None, Some(t)) => Some(t),
                         (Some(t1), Some(t2)) => Some(Arc::new(t1.merge_disjoint(&t2))),
                     };
+                    let new_bytes = usize::try_from(
+                        merged_all
+                            .approx_bytes()
+                            .saturating_add(merged_title.as_ref().map_or(0, |t| t.approx_bytes())),
+                    )
+                    .unwrap_or(usize::MAX);
+                    if new_bytes > acc_charged {
+                        held.grow(new_bytes - acc_charged)?;
+                    } else {
+                        held.shrink(acc_charged - new_bytes);
+                    }
+                    acc_charged = new_bytes;
                     (merged_all, merged_title)
                 }
             });
@@ -256,15 +310,25 @@ impl<'a> LayerPlan<'a> {
         Ok(acc)
     }
 
-    fn resolve_positions(&self, term: &str) -> Result<Option<Arc<PositionList64>>> {
+    fn resolve_positions(
+        &self,
+        term: &str,
+        held: &mut Reservation<'_>,
+    ) -> Result<Option<Arc<PositionList64>>> {
         if let Some(b) = self.single_clean_base {
             let Some(entry) = b.lookup_term(term)? else {
                 return Ok(None);
             };
-            return Ok(Some(b.read_positions(entry.all)?));
+            let pl = b.read_positions(entry.all)?;
+            let bytes = usize::try_from(pl.approx_bytes()).unwrap_or(usize::MAX);
+            if bytes > 0 {
+                held.grow(bytes)?;
+            }
+            return Ok(Some(pl));
         }
 
         let mut acc: Option<Arc<PositionList64>> = None;
+        let mut acc_charged = 0usize;
         for (layer, mask) in self.layers.iter().zip(self.masks.iter()) {
             let part = match layer {
                 Layer::Seg(s) => {
@@ -300,8 +364,25 @@ impl<'a> LayerPlan<'a> {
                 }
             };
             acc = Some(match acc {
-                None => part,
-                Some(prev) => Arc::new(PositionList64::merge_disjoint(&prev, &part)),
+                None => {
+                    let bytes = usize::try_from(part.approx_bytes()).unwrap_or(usize::MAX);
+                    if bytes > 0 {
+                        held.grow(bytes)?;
+                        acc_charged = bytes;
+                    }
+                    part
+                }
+                Some(prev) => {
+                    let merged = Arc::new(PositionList64::merge_disjoint(&prev, &part));
+                    let new_bytes = usize::try_from(merged.approx_bytes()).unwrap_or(usize::MAX);
+                    if new_bytes > acc_charged {
+                        held.grow(new_bytes - acc_charged)?;
+                    } else {
+                        held.shrink(acc_charged - new_bytes);
+                    }
+                    acc_charged = new_bytes;
+                    merged
+                }
             });
         }
         Ok(acc)
@@ -313,6 +394,7 @@ impl<'a> LayerPlan<'a> {
         skip_exact: bool,
         need_title: bool,
         res: &dyn Resources,
+        held: &mut Reservation<'_>,
     ) -> Result<Vec<(String, PostingPair64)>> {
         if prefix.is_empty() {
             return Ok(Vec::new());
@@ -435,7 +517,7 @@ impl<'a> LayerPlan<'a> {
                 break;
             }
             res.check_cancel()?;
-            if let Some(pair) = self.resolve_exact(&term, need_title)? {
+            if let Some(pair) = self.resolve_exact(&term, need_title, held)? {
                 out.push((term, pair));
             }
         }
@@ -447,6 +529,7 @@ impl<'a> LayerPlan<'a> {
         tok: &str,
         need_title: bool,
         res: &dyn Resources,
+        held: &mut Reservation<'_>,
     ) -> Result<Vec<(String, PostingPair64)>> {
         if let Some(s) = self.single_clean_base
             && tok.len() <= 30
@@ -633,7 +716,7 @@ impl<'a> LayerPlan<'a> {
                 break;
             }
             res.check_cancel()?;
-            if let Some(pair) = self.resolve_exact(&term, need_title)? {
+            if let Some(pair) = self.resolve_exact(&term, need_title, held)? {
                 out.push((term, pair));
             }
         }
@@ -802,8 +885,7 @@ impl FtsSnapshot {
 
     /// Looks up the live document length of `doc_id` at `self.upper` (`None` if deleted/absent).
     pub fn doc_len_at_upper(&self, doc_id: u64) -> Result<Option<u16>> {
-        let plan = LayerPlan::build(self, None);
-        plan.doc_len(doc_id)
+        Ok(self.doc_lens_at_upper_sorted(&[doc_id])?[0])
     }
 
     /// Batched lookup of live document lengths at `self.upper` for strictly ascending `doc_ids`.
@@ -883,12 +965,17 @@ impl FtsSnapshot {
         &self,
         affected: &Candidates,
         overlay: &FtsDelta,
+        res: &dyn Resources,
     ) -> Result<(u64, u64)> {
         let mut eff_docs = self.doc_count();
         let mut eff_total_len = self.total_doc_len();
         if !affected.is_empty() {
-            let plan = LayerPlan::build(self, None);
-            for doc_id in affected.iter() {
+            let mut stats_held = Reservation::new(res);
+            let plan = LayerPlan::build(self, None, res, &mut stats_held)?;
+            for (idx, doc_id) in affected.iter().enumerate() {
+                if (idx & 0xff) == 0 {
+                    res.check_cancel()?;
+                }
                 if let Some(old_dl) = plan.doc_len(doc_id)?
                     && old_dl > 0
                 {
@@ -1033,14 +1120,15 @@ impl FtsSnapshot {
             return Ok(empty());
         }
         let (doc_count, total_doc_len) = match overlay {
-            Some((aff, ov)) => self.overlay_corpus_stats(aff, ov)?,
+            Some((aff, ov)) => self.overlay_corpus_stats(aff, ov, res)?,
             None => (self.doc_count(), self.total_doc_len()),
         };
         if doc_count == 0 {
             return Ok(empty());
         }
 
-        let plan = LayerPlan::build(self, overlay);
+        let mut held = Reservation::new(res);
+        let plan = LayerPlan::build(self, overlay, res, &mut held)?;
         let need_title = limit > 0;
         let mut resolved: Vec<ResolvedToken64> =
             Vec::with_capacity(parsed.free_tokens.len() + parsed.phrases.len() * 2);
@@ -1048,19 +1136,24 @@ impl FtsSnapshot {
 
         for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
             res.check_cancel()?;
-            let exact = plan.resolve_exact(tok.as_str(), need_title)?;
+            let exact = plan.resolve_exact(tok.as_str(), need_title, &mut held)?;
             let mut expanded = Vec::new();
             if !*exact_only {
                 let should_prefix = *explicit_prefix || exact.is_none();
                 if should_prefix {
-                    let prefix_hits =
-                        plan.resolve_prefix(tok.as_str(), exact.is_some(), need_title, res)?;
+                    let prefix_hits = plan.resolve_prefix(
+                        tok.as_str(),
+                        exact.is_some(),
+                        need_title,
+                        res,
+                        &mut held,
+                    )?;
                     for (_, (post, title_post)) in prefix_hits {
                         expanded.push((post, title_post, PREFIX_BOOST));
                     }
                 }
                 if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
-                    let typos = plan.collect_typos(tok.as_str(), need_title, res)?;
+                    let typos = plan.collect_typos(tok.as_str(), need_title, res, &mut held)?;
                     if !typos.is_empty() {
                         used_typo_fallback = true;
                         for (_, (post, title_post)) in typos {
@@ -1069,7 +1162,7 @@ impl FtsSnapshot {
                     }
                 }
             }
-            let Some(rt) = build_resolved_token64(exact, expanded) else {
+            let Some(rt) = build_resolved_token64(exact, expanded, &mut held)? else {
                 return Ok(empty());
             };
             resolved.push(rt);
@@ -1078,10 +1171,10 @@ impl FtsSnapshot {
         for phrase in &parsed.phrases {
             for term in phrase {
                 res.check_cancel()?;
-                let Some(exact) = plan.resolve_exact(term.as_str(), need_title)? else {
+                let Some(exact) = plan.resolve_exact(term.as_str(), need_title, &mut held)? else {
                     return Ok(empty());
                 };
-                let Some(rt) = build_resolved_token64(Some(exact), Vec::new()) else {
+                let Some(rt) = build_resolved_token64(Some(exact), Vec::new(), &mut held)? else {
                     return Ok(empty());
                 };
                 resolved.push(rt);
@@ -1119,9 +1212,21 @@ impl FtsSnapshot {
         } else {
             MatchedSet::Owned(intersect_resolved64(&resolved, res)?)
         };
+        if matches!(matched_set, MatchedSet::Owned(_)) {
+            let mb = usize::try_from(matched_set.as_ref().heap_bytes()).unwrap_or(usize::MAX);
+            if mb > 0 {
+                held.grow(mb)?;
+            }
+        }
 
         if !parsed.phrases.is_empty() && !matched_set.as_ref().is_empty() {
-            let filtered = filter_phrases64(&plan, matched_set.into_owned(), &parsed.phrases, res)?;
+            let filtered = filter_phrases64(
+                &plan,
+                matched_set.into_owned(),
+                &parsed.phrases,
+                res,
+                &mut held,
+            )?;
             matched_set = MatchedSet::Owned(filtered);
         }
 
@@ -1166,18 +1271,21 @@ impl FtsSnapshot {
 fn build_resolved_token64(
     exact: Option<PostingPair64>,
     expanded: Vec<(Arc<PostingList64>, Option<Arc<PostingList64>>, f32)>,
-) -> Option<ResolvedToken64> {
+    held: &mut Reservation<'_>,
+) -> Result<Option<ResolvedToken64>> {
     if expanded.is_empty() {
-        let (all, title) = exact?;
+        let Some((all, title)) = exact else {
+            return Ok(None);
+        };
         if all.bm.is_empty() {
-            return None;
+            return Ok(None);
         }
         let bitmap = Arc::clone(&all.bm);
-        return Some(ResolvedToken64 {
+        return Ok(Some(ResolvedToken64 {
             bitmap,
             exact: Some((all, title)),
             expanded,
-        });
+        }));
     }
     let mut union_bm = match &exact {
         Some((all, _)) => all.bm.as_ref().clone(),
@@ -1187,13 +1295,17 @@ fn build_resolved_token64(
         union_bm.or_assign(p.bm.as_ref());
     }
     if union_bm.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(ResolvedToken64 {
+    let bytes = usize::try_from(union_bm.heap_bytes()).unwrap_or(usize::MAX);
+    if bytes > 0 {
+        held.grow(bytes)?;
+    }
+    Ok(Some(ResolvedToken64 {
         bitmap: Arc::new(union_bm),
         exact,
         expanded,
-    })
+    }))
 }
 
 fn intersect_resolved64(resolved: &[ResolvedToken64], res: &dyn Resources) -> Result<Candidates> {
@@ -1243,6 +1355,7 @@ fn filter_phrases64(
     mut matched: Candidates,
     phrases: &[Vec<String>],
     res: &dyn Resources,
+    held: &mut Reservation<'_>,
 ) -> Result<Candidates> {
     let mut pos_cache: HashMap<&str, Arc<PositionList64>> = HashMap::new();
     for phrase in phrases {
@@ -1251,7 +1364,7 @@ fn filter_phrases64(
         }
         for term in phrase {
             if !pos_cache.contains_key(term.as_str()) {
-                let Some(pl) = plan.resolve_positions(term.as_str())? else {
+                let Some(pl) = plan.resolve_positions(term.as_str(), held)? else {
                     return Ok(Candidates::new());
                 };
                 pos_cache.insert(term.as_str(), pl);
@@ -1527,24 +1640,46 @@ fn lookup_tf_in_slice64(slice: &[(u64, u16)], doc_id: u64) -> u16 {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
-struct TopKState {
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
+struct TopKState<'a> {
     heap: BinaryHeap<ScoredDoc64>,
     ties: Vec<ScoredDoc64>,
+    ties_bytes: usize,
     tie_score_bits: u32,
     limit: usize,
     include_ties: bool,
+    held: Reservation<'a>,
 }
 
-impl TopKState {
-    fn new(limit: usize, include_ties: bool) -> Self {
+impl<'a> TopKState<'a> {
+    fn new(limit: usize, include_ties: bool, res: &'a dyn Resources) -> Self {
         Self {
             heap: BinaryHeap::with_capacity(limit.min(1024).saturating_add(1)),
             ties: Vec::new(),
+            ties_bytes: 0,
             tie_score_bits: 0,
             limit,
             include_ties,
+            held: Reservation::new(res),
         }
+    }
+
+    #[inline]
+    fn clear_ties(&mut self) {
+        if !self.ties.is_empty() {
+            self.ties.clear();
+            self.held.shrink(self.ties_bytes);
+            self.ties_bytes = 0;
+        }
+    }
+
+    #[inline]
+    fn push_tie(&mut self, item: ScoredDoc64) -> Result<()> {
+        let delta = std::mem::size_of::<ScoredDoc64>();
+        self.held.grow(delta)?;
+        self.ties_bytes = self.ties_bytes.saturating_add(delta);
+        self.ties.push(item);
+        Ok(())
     }
 
     #[inline]
@@ -1577,14 +1712,15 @@ impl TopKState {
     /// Inserts `(doc_id, score)` if competitive; returns `true` if heap size or floor score may
     /// have changed (so cached `dl_cap` should be recomputed).
     #[inline]
-    fn push(&mut self, doc_id: u64, score: f32) -> bool {
+    fn push(&mut self, doc_id: u64, score: f32) -> Result<bool> {
         if self.heap.len() < self.limit {
+            self.held.grow(std::mem::size_of::<ScoredDoc64>())?;
             self.heap.push(ScoredDoc64 { score, doc_id });
             if self.include_ties && self.heap.len() == self.limit {
                 self.tie_score_bits = self.heap.peek().expect("non-empty").score.to_bits();
-                self.ties.clear();
+                self.clear_ties();
             }
-            return true;
+            return Ok(true);
         }
         let worst = *self.heap.peek().expect("heap full");
         let cmp = score
@@ -1597,25 +1733,25 @@ impl TopKState {
                 let new_floor = self.heap.peek().expect("heap full").score.to_bits();
                 if new_floor == popped.score.to_bits() {
                     if self.tie_score_bits != new_floor {
-                        self.ties.clear();
+                        self.clear_ties();
                         self.tie_score_bits = new_floor;
                     }
-                    self.ties.push(popped);
+                    self.push_tie(popped)?;
                 } else {
-                    self.ties.clear();
+                    self.clear_ties();
                     self.tie_score_bits = new_floor;
                 }
             }
-            true
+            Ok(true)
         } else {
             if self.include_ties && score.to_bits() == worst.score.to_bits() {
                 if self.tie_score_bits != worst.score.to_bits() {
-                    self.ties.clear();
+                    self.clear_ties();
                     self.tie_score_bits = worst.score.to_bits();
                 }
-                self.ties.push(ScoredDoc64 { score, doc_id });
+                self.push_tie(ScoredDoc64 { score, doc_id })?;
             }
-            false
+            Ok(false)
         }
     }
 
@@ -1650,7 +1786,7 @@ fn score_single_tier64(
     avgdl: f32,
     base: &FtsSegmentReader,
     global_min_dl: u16,
-    top: &mut TopKState,
+    top: &mut TopKState<'_>,
     res: &dyn Resources,
 ) -> Result<()> {
     if tier_bm.is_empty() {
@@ -1783,7 +1919,7 @@ fn score_single_tier64(
                             let dl = lengths[srel].max(1);
                             if !top.is_full() || dl <= eff_cap {
                                 let score = bm25_term(idf, tf_weight, dl, avgdl);
-                                if top.push(sd, score)
+                                if top.push(sd, score)?
                                     && let Some(floor) = top.floor()
                                 {
                                     dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
@@ -1826,7 +1962,7 @@ fn score_single_tier64(
                         let dl = blk.get(d).unwrap_or(1).max(1);
                         if !top.is_full() || dl <= dl_cap {
                             let score = bm25_term(idf, tf_weight, dl, avgdl);
-                            if top.push(d, score)
+                            if top.push(d, score)?
                                 && let Some(floor) = top.floor()
                             {
                                 dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
@@ -1855,7 +1991,7 @@ fn score_exact_high_tf64(
     mult: f32,
     avgdl: f32,
     base: &FtsSegmentReader,
-    top: &mut TopKState,
+    top: &mut TopKState<'_>,
     res: &dyn Resources,
 ) -> Result<()> {
     let extra = all_pl.extra_tf.as_slice();
@@ -1929,7 +2065,7 @@ fn score_exact_high_tf64(
             };
             let dl = blk.get(doc_id).unwrap_or(1).max(1);
             let score = bm25_term(idf, weighted_tf(tf_all, tf_title) * mult, dl, avgdl);
-            top.push(doc_id, score);
+            top.push(doc_id, score)?;
         }
         idx = end;
     }
@@ -1951,9 +2087,9 @@ fn score_single_token64(
     let df = rt.bitmap.len() as f32;
     let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0);
     let gmin = base.meta().global_min_dl.max(1);
-    let mut top = TopKState::new(limit, include_ties);
+    let mut top = TopKState::new(limit, include_ties, res);
 
-    let can_tier_compete = |top: &TopKState, tf_weight: f32| -> bool {
+    let can_tier_compete = |top: &TopKState<'_>, tf_weight: f32| -> bool {
         let Some(floor) = top.floor() else {
             return true;
         };
@@ -2247,7 +2383,7 @@ fn score_multi_on_base64(
     scorers: &[TokenScorer64<'_>],
     avgdl: f32,
     base: &FtsSegmentReader,
-    top: &mut TopKState,
+    top: &mut TopKState<'_>,
     res: &dyn Resources,
 ) -> Result<()> {
     let dir = &base.meta().doc_len_dir;
@@ -2422,7 +2558,7 @@ fn score_multi_on_base64(
                                 let dl = lengths[srel].max(1);
                                 if !top.is_full() || dl <= eff_cap {
                                     let score = eval_dl(dl);
-                                    if top.push(sd, score)
+                                    if top.push(sd, score)?
                                         && let Some(floor) = top.floor()
                                     {
                                         dl_cap = compute_dl_cap(floor.score);
@@ -2460,7 +2596,7 @@ fn score_multi_on_base64(
                             let dl = blk.get(d).unwrap_or(1).max(1);
                             if !top.is_full() || dl <= dl_cap {
                                 let score = eval_dl(dl);
-                                if top.push(d, score)
+                                if top.push(d, score)?
                                     && let Some(floor) = top.floor()
                                 {
                                     dl_cap = compute_dl_cap(floor.score);
@@ -2656,7 +2792,7 @@ fn score_multi_on_base64(
                                     score += s.score_doc(sd, norm);
                                 }
                             }
-                            top.push(sd, score);
+                            top.push(sd, score)?;
                             sub_lo = iter.next();
                         }
                     }
@@ -2680,7 +2816,7 @@ fn score_multi_on_base64(
                         for s in scorers {
                             score += s.score_doc(d, norm);
                         }
-                        top.push(d, score);
+                        top.push(d, score)?;
                         cur_lo = iter.next();
                     }
                 }
@@ -2726,7 +2862,7 @@ fn score_top_k64(
             .iter()
             .map(|rt| TokenScorer64::new(rt, n_docs))
             .collect();
-        let mut top = TopKState::new(limit, include_ties);
+        let mut top = TopKState::new(limit, include_ties, res);
         score_multi_on_base64(matched, &scorers, avgdl, base, &mut top, res)?;
         return Ok(top.finish());
     }
@@ -2735,7 +2871,7 @@ fn score_top_k64(
         .iter()
         .map(|rt| TokenScorer64::new(rt, n_docs))
         .collect();
-    let mut top = TopKState::new(limit, include_ties);
+    let mut top = TopKState::new(limit, include_ties, res);
 
     // General multi-layer / overlay path with global-min upper-bound short-circuiting.
     let global_min = plan.global_min_dl();
@@ -2760,7 +2896,7 @@ fn score_top_k64(
         for s in &scorers {
             score += s.score_doc(doc_id, norm);
         }
-        top.push(doc_id, score);
+        top.push(doc_id, score)?;
     }
 
     Ok(top.finish())

@@ -390,22 +390,6 @@ impl SegmentFamily for FtsFamily {
         FtsSegmentReader::open(vfs, seg_ref, &expect, cache)
     }
 
-    fn open_reader_uncached(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        columns: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        memory: Arc<rizzdb_core::MemoryManager>,
-    ) -> Result<Self::Reader> {
-        let expect = FtsSegmentExpect {
-            index: def.id,
-            table: def.table,
-            columns: columns.clone(),
-            is_base: seg_ref.is_base,
-        };
-        FtsSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
-    }
-
     fn flush_delta(
         vfs: &dyn Vfs,
         file_id: FileId,
@@ -582,14 +566,8 @@ impl SegmentFamily for FtsFamily {
             if remaining.is_empty() {
                 return Ok(None);
             }
-            let mut spill = DisjointFtsSpill::new(
-                ctx.vfs,
-                ctx.manifest,
-                def,
-                columns,
-                at_ts,
-                ctx.cache.memory(),
-            );
+            let mut spill =
+                DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
             let mut single_final: Option<ScatteredFtsShard64> = None;
             crate::seg_store::run_clean_run_waves(
                 ctx,
@@ -658,14 +636,8 @@ impl SegmentFamily for FtsFamily {
             ctx.cache.memory(),
             rizzdb_core::MemoryClass::MaintenanceRecovery,
         );
-        let mut spill = DisjointFtsSpill::new(
-            ctx.vfs,
-            ctx.manifest,
-            def,
-            columns,
-            at_ts,
-            ctx.cache.memory(),
-        );
+        let mut spill =
+            DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
 
         let mut cursor = reader.scan(
             at_ts,
@@ -942,7 +914,7 @@ struct DisjointFtsSpill<'a> {
     def: &'a IndexDef,
     columns: &'a [ColumnId],
     at_ts: Timestamp,
-    memory: Arc<rizzdb_core::MemoryManager>,
+    uncached: Arc<dyn SegmentCache>,
     segs: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>,
 }
 
@@ -955,15 +927,16 @@ impl<'a> DisjointFtsSpill<'a> {
         def: &'a IndexDef,
         columns: &'a [ColumnId],
         at_ts: Timestamp,
-        memory: Arc<rizzdb_core::MemoryManager>,
+        cache: &Arc<dyn SegmentCache>,
     ) -> Self {
+        let uncached = crate::seg_store::uncached_segment_cache(cache.memory(), cache.file_pool());
         Self {
             vfs,
             manifest,
             def,
             columns,
             at_ts,
-            memory,
+            uncached,
             segs: Vec::new(),
         }
     }
@@ -999,7 +972,7 @@ impl<'a> DisjointFtsSpill<'a> {
             self.def,
             &self.columns.to_vec(),
             &seg_ref,
-            Arc::clone(&self.memory),
+            Arc::clone(&self.uncached),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
@@ -1048,7 +1021,7 @@ impl<'a> DisjointFtsSpill<'a> {
             self.def,
             &self.columns.to_vec(),
             &merged_ref,
-            Arc::clone(&self.memory),
+            Arc::clone(&self.uncached),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
@@ -1298,19 +1271,27 @@ impl crate::Txn<'_> {
     fn own_fts_writes(&self, table: TableId) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        let mut record = |id: RowId, op: &WriteOp| {
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut iter = self.state.overlay.table_iter(table)?;
+        let mut seen = 0usize;
+        while let Some((id, op)) = iter.next_entry()? {
+            if (seen & 0xff) == 0 {
+                self.check_cancel()?;
+            }
+            seen += 1;
             bm.insert(id.sequence);
-            let row = match op {
+            let row = match op.as_ref() {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
                     Some(r.clone())
                 }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
+            let entry_bytes = 32usize.saturating_add(
+                row.as_ref()
+                    .map_or(0, rizzdb_core::query_memory::row_entry_bytes),
+            );
+            budget.grow(entry_bytes)?;
             map.insert(id.sequence, row);
-        };
-        let mut iter = self.state.overlay.table_iter(table)?;
-        while let Some((id, op)) = iter.next_entry()? {
-            record(id, &op);
         }
         Ok((bm, map))
     }

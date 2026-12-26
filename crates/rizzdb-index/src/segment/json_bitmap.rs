@@ -1195,6 +1195,26 @@ pub struct JsonSegmentMeta {
     pub del_blocks: Vec<JsonBlockDirEntry>,
 }
 
+impl JsonSegmentMeta {
+    /// Approximate resident heap memory of this segment's metadata in bytes (`ADR-0088`).
+    pub fn memory_bytes(&self) -> u64 {
+        let mut bytes = std::mem::size_of::<Self>() as u64
+            + self.live_ins.heap_bytes()
+            + self.live_del.heap_bytes()
+            + self.overflow_any_add.heap_bytes()
+            + self.overflow_any_del.heap_bytes();
+        for b in self.add_blocks.iter().chain(&self.del_blocks) {
+            bytes += std::mem::size_of::<JsonBlockDirEntry>() as u64
+                + b.first_key.heap_bytes()
+                + b.last_key.heap_bytes();
+        }
+        for bm in self.dirty_by_ts.values() {
+            bytes += 48 + bm.heap_bytes();
+        }
+        bytes
+    }
+}
+
 /// Expected identity & metadata cross-checked on [`JsonBitmapSegmentReader::open`].
 #[derive(Clone, Copy, Debug)]
 pub struct JsonSegmentExpect {
@@ -1565,7 +1585,20 @@ impl JsonBitmapSegmentReader {
     ///
     /// `Error::CheckpointCorrupted` or `Error::Io` on any block checksum or decode failure.
     pub fn verify_all_blocks(&self) -> Result<u64> {
+        self.verify_all_blocks_cancellable(&|| Ok(()))
+    }
+
+    /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each data block.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Cancelled`, `Error::CheckpointCorrupted`, or `Error::Io`.
+    pub fn verify_all_blocks_cancellable(
+        &self,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
         for entry in self.meta.add_blocks.iter().chain(&self.meta.del_blocks) {
+            check_cancel()?;
             let _ = self.read_block_uncached(entry)?;
         }
         Ok(self.file_ref.len)
@@ -1908,8 +1941,54 @@ pub fn merge_json_bitmap_segments(
         }
     }
 
-    // Two-stream k-way merge: for each source `i`, track both its `Add` stream (`2*i`) and its
-    // `Del` stream (`2*i + 1`) so every key's chronological signed history is folded in one pass!
+    let mut w = JsonBitmapSegmentWriter::create(
+        vfs, file_id, index, table, column, into_base, min_ts, max_ts, lower_ts,
+    )?;
+
+    // Two-pass O(1)-RAM k-way merge (matching `segment/merge.rs`): pass 1 streams `Add` entries
+    // and notes whether any non-empty `Del` entries exist; pass 2 (delta-only, when needed)
+    // re-streams the sources to emit `Del` entries without buffering them in RAM.
+    let mut has_any_del = false;
+    stream_merged_json_entries(&sources, into_base, |cur_key, acc_add, acc_del| {
+        if !acc_add.is_empty() {
+            w.push(cur_key, acc_add)?;
+        }
+        if !into_base && !acc_del.is_empty() {
+            has_any_del = true;
+        }
+        Ok(())
+    })?;
+
+    if !into_base && has_any_del {
+        w.begin_del_stream()?;
+        stream_merged_json_entries(&sources, into_base, |cur_key, _acc_add, acc_del| {
+            if !acc_del.is_empty() {
+                w.push(cur_key, acc_del)?;
+            }
+            Ok(())
+        })?;
+    }
+
+    let row_count = if into_base {
+        live_ins.len()
+    } else {
+        delta_row_entries.max(live_ins.len() + live_del.len())
+    };
+    w.finish(
+        row_count,
+        &live_ins,
+        &live_del,
+        &overflow_any_add,
+        &overflow_any_del,
+        &dirty_by_ts,
+    )
+}
+
+fn stream_merged_json_entries(
+    sources: &[&JsonBitmapSegmentReader],
+    into_base: bool,
+    mut emit: impl FnMut(JsonKey, Candidates, Candidates) -> Result<()>,
+) -> Result<()> {
     let mut cursors: Vec<RawStreamCursor<'_>> = Vec::with_capacity(sources.len() * 2);
     let mut heads: Vec<Option<(JsonKey, Candidates)>> = Vec::with_capacity(sources.len() * 2);
     let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
@@ -1938,14 +2017,6 @@ pub fn merge_json_bitmap_segments(
         heads.push(h_del);
     }
 
-    let mut w = JsonBitmapSegmentWriter::create(
-        vfs, file_id, index, table, column, into_base, min_ts, max_ts, lower_ts,
-    )?;
-    // When merging into a delta, `Del` entries are buffered lazily into a small vector or written
-    // in a second pass? Since a delta merge only happens when total delta rows <= 2% of base, we
-    // keep `del_out` bounded (or do a tiny 2nd pass); to keep memory strictly O(1) even on large
-    // delta merges, only collect `del_out` when `!into_base`!
-    let mut del_out: Vec<(JsonKey, Candidates)> = Vec::new();
     let mut per_source_add: Vec<Option<Candidates>> = vec![None; sources.len()];
     let mut per_source_del: Vec<Option<Candidates>> = vec![None; sources.len()];
 
@@ -2006,34 +2077,9 @@ pub fn merge_json_bitmap_segments(
             }
         }
 
-        if !acc_add.is_empty() {
-            w.push(cur_key.clone(), acc_add)?;
-        }
-        if !into_base && !acc_del.is_empty() {
-            del_out.push((cur_key, acc_del));
-        }
+        emit(cur_key, acc_add, acc_del)?;
     }
-
-    if !into_base && !del_out.is_empty() {
-        w.begin_del_stream()?;
-        for (k, bm) in del_out {
-            w.push(k, bm)?;
-        }
-    }
-
-    let row_count = if into_base {
-        live_ins.len()
-    } else {
-        delta_row_entries.max(live_ins.len() + live_del.len())
-    };
-    w.finish(
-        row_count,
-        &live_ins,
-        &live_del,
-        &overflow_any_add,
-        &overflow_any_del,
-        &dirty_by_ts,
-    )
+    Ok(())
 }
 
 /// Wait-free immutable snapshot of one segmented JSON path bitmap index (`ADR-0083`).

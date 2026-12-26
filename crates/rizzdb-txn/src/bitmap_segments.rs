@@ -243,6 +243,10 @@ impl SegmentFamily for BitmapFamily {
         reader.defer_retire(queue);
     }
 
+    fn reader_metadata_bytes(reader: &Self::Reader) -> u64 {
+        reader.meta().memory_bytes()
+    }
+
     fn open_reader(
         vfs: &dyn Vfs,
         def: &IndexDef,
@@ -255,20 +259,6 @@ impl SegmentFamily for BitmapFamily {
             positions: spec.clone(),
         };
         BitmapSegmentReader::open(vfs, seg_ref, &expect, cache)
-    }
-
-    fn open_reader_uncached(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        memory: Arc<rizzdb_core::MemoryManager>,
-    ) -> Result<Self::Reader> {
-        let expect = BitmapSegmentExpect {
-            def: def.clone(),
-            positions: spec.clone(),
-        };
-        BitmapSegmentReader::open_uncached(vfs, seg_ref, &expect, memory)
     }
 
     fn flush_delta(
@@ -419,7 +409,7 @@ impl SegmentFamily for BitmapFamily {
         let proj_cols: Vec<ColumnId> = positions.iter().map(|p| p.column).collect();
         let proj_slots: Vec<usize> = proj_cols.iter().map(|c| c.index()).collect();
         let mut spill =
-            TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts, ctx.cache.memory());
+            TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, spec, at_ts, ctx.cache);
         let mut acc = BitmapBulkBuilder::new(spec.len());
         const MIN_BITMAP_BUILD_BYTES: u64 = 64 * 1024;
         let max_spill_cap = ctx.max_delta_bytes.max(MIN_BITMAP_BUILD_BYTES);
@@ -454,7 +444,7 @@ impl SegmentFamily for BitmapFamily {
                 def,
                 spec,
                 &seg_ref,
-                ctx.cache.memory(),
+                spill.uncached_cache(),
             ) {
                 Ok(r) => Arc::new(r),
                 Err(e) => {

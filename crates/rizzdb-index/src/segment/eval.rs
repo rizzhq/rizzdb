@@ -900,7 +900,7 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
             }
         }
     }
-    let ids: Vec<RowId> = exact.iter().map(RowId::new).collect();
+    let ids = collect_row_ids_metered(&exact, res)?;
     let own: Vec<(RowId, &Row)> = own
         .iter()
         .filter_map(|own| match own.row {
@@ -923,13 +923,16 @@ pub fn facet_candidates_segmented(
     sets: &SegmentFacetSets<'_>,
     r: &FacetRequest,
     own: &[OwnRow<'_>],
-) -> Vec<RowId> {
+    res: &dyn Resources,
+) -> Result<Vec<RowId>> {
+    res.check_cancel()?;
     let reach = match sets.reach(r) {
         Some(reach) => reach,
         None => {
             let first = *plan.positions.keys().next().expect("at least one position");
             let mut all = sets.roots[&first.index].live_rows_at_upper();
             for c in plan.positions.keys() {
+                res.check_cancel()?;
                 all.or_assign(
                     &sets.roots[&c.index].dirty_after(usize::from(c.position), sets.read_ts),
                 );
@@ -938,7 +941,25 @@ pub fn facet_candidates_segmented(
         }
     };
     let w = own_set(own);
-    reach.and_not(&w).iter().map(RowId::new).collect()
+    let committed = reach.and_not(&w);
+    collect_row_ids_metered(&committed, res)
+}
+
+fn collect_row_ids_metered(bm: &Candidates, res: &dyn Resources) -> Result<Vec<RowId>> {
+    let n = usize::try_from(bm.len()).unwrap_or(usize::MAX);
+    let bytes = n.saturating_mul(std::mem::size_of::<RowId>());
+    let mut held = rizzdb_core::ctx::Reservation::new(res);
+    if bytes > 0 {
+        held.grow(bytes)?;
+    }
+    let mut ids = Vec::with_capacity(n.min(4096));
+    for (idx, seq) in bm.iter().enumerate() {
+        if (idx & 0xfff) == 0 {
+            res.check_cancel()?;
+        }
+        ids.push(RowId::new(seq));
+    }
+    Ok(ids)
 }
 
 /// Plan-time estimate for `Txn::bitmap_estimate` over segmented bitmap indexes.
