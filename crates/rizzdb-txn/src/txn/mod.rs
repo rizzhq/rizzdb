@@ -1172,16 +1172,33 @@ impl<'e> Txn<'e> {
             )?;
             self.clear_delete_preimages();
             self.state.writes_bytes = 31;
-            // Drop Write/OwnKey undo entries above `top` (now backed by truncated spill runs),
-            // keeping KeyRefAdded and Ddl entries intact.
-            let tail = self.state.undo.split_off(top.undo_len);
-            for entry in tail {
+            // All savepoints are pinned to spill runs: drop every Write/OwnKey undo entry
+            // (including cancelled keyless insert+delete pairs between earlier pinned savepoints)
+            // while keeping KeyRefAdded and Ddl entries intact.
+            let mut new_undo = Vec::with_capacity(self.state.undo.len());
+            let mut next_sp = 0usize;
+            for (old_idx, entry) in self.state.undo.drain(..).enumerate() {
+                while next_sp < self.state.savepoints.len()
+                    && self.state.savepoints[next_sp].undo_len == old_idx
+                {
+                    let mark = &mut self.state.savepoints[next_sp];
+                    mark.undo_len = new_undo.len();
+                    mark.undo_bytes = 0;
+                    next_sp += 1;
+                }
                 match entry {
                     UndoEntry::Write { .. } | UndoEntry::OwnKey { .. } => {}
-                    other => self.state.undo.push(other),
+                    other => new_undo.push(other),
                 }
             }
-            self.state.undo_bytes = top.undo_bytes;
+            while next_sp < self.state.savepoints.len() {
+                let mark = &mut self.state.savepoints[next_sp];
+                mark.undo_len = new_undo.len();
+                mark.undo_bytes = 0;
+                next_sp += 1;
+            }
+            self.state.undo = new_undo;
+            self.state.undo_bytes = 0;
             return Ok(());
         }
 
@@ -1331,27 +1348,22 @@ impl<'e> Txn<'e> {
         self.clear_delete_preimages();
         self.state.writes_bytes = 31;
 
-        let strip_from = if first_unpinned > 0 {
-            self.state.savepoints[first_unpinned - 1].undo_len
-        } else {
-            0
-        };
         let mut new_undo = Vec::with_capacity(self.state.undo.len());
-        new_undo.extend(self.state.undo.drain(..strip_from));
-        let mut next_sp = first_unpinned;
-        for (offset, entry) in self.state.undo.drain(..).enumerate() {
-            let old_idx = strip_from + offset;
+        let mut next_sp = 0usize;
+        for (old_idx, entry) in self.state.undo.drain(..).enumerate() {
             while next_sp < self.state.savepoints.len()
                 && self.state.savepoints[next_sp].undo_len == old_idx
             {
                 let mark = &mut self.state.savepoints[next_sp];
-                let (wr, kr) = new_marks[next_sp - first_unpinned];
                 mark.undo_len = new_undo.len();
                 mark.undo_bytes = 0;
-                mark.writes_bytes = 31;
-                mark.spilled_write_runs = wr;
-                mark.spilled_key_runs = kr;
-                mark.pinned_to_spill = true;
+                if next_sp >= first_unpinned {
+                    let (wr, kr) = new_marks[next_sp - first_unpinned];
+                    mark.writes_bytes = 31;
+                    mark.spilled_write_runs = wr;
+                    mark.spilled_key_runs = kr;
+                    mark.pinned_to_spill = true;
+                }
                 next_sp += 1;
             }
             match entry {
@@ -1361,13 +1373,15 @@ impl<'e> Txn<'e> {
         }
         while next_sp < self.state.savepoints.len() {
             let mark = &mut self.state.savepoints[next_sp];
-            let (wr, kr) = new_marks[next_sp - first_unpinned];
             mark.undo_len = new_undo.len();
             mark.undo_bytes = 0;
-            mark.writes_bytes = 31;
-            mark.spilled_write_runs = wr;
-            mark.spilled_key_runs = kr;
-            mark.pinned_to_spill = true;
+            if next_sp >= first_unpinned {
+                let (wr, kr) = new_marks[next_sp - first_unpinned];
+                mark.writes_bytes = 31;
+                mark.spilled_write_runs = wr;
+                mark.spilled_key_runs = kr;
+                mark.pinned_to_spill = true;
+            }
             next_sp += 1;
         }
         self.state.undo = new_undo;
@@ -2918,5 +2932,61 @@ mod unit_tests {
             tx.facets_by_scan_unguarded(bm_id),
             Err(Error::QueryCancelled { .. })
         ));
+    }
+
+    #[test]
+    fn keyless_savepoint_spill_strips_cancelled_write_undo_and_keeps_undo_bytes_exact() {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(rizzdb_log::SimVfs::new(0));
+        let cfg = EngineConfig {
+            write_set_spill_bytes: 64 << 10,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).expect("create");
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "keyless_sp".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "payload".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                }],
+                primary_key: vec![],
+            })
+            .expect("create keyless table");
+
+        let mut tx = engine.begin();
+        let sp0 = tx.savepoint();
+        // Keep payload below the 4 KiB out-of-row blob threshold so writes stay inline in the
+        // overlay and trigger `spill_with_savepoints` past `write_set_spill_bytes = 64 KiB`.
+        let big = "x".repeat(3 * 1024);
+        let id = tx.insert(t, Row::new(vec![Value::text(&big)])).unwrap();
+        tx.delete(t, id).unwrap();
+        // Overlay is now empty, so `sp1` is pinned_to_spill while `undo` still holds the big
+        // insert+delete entries.
+        let sp1 = tx.savepoint();
+        let _small = tx.insert(t, Row::new(vec![Value::text("keep")])).unwrap();
+        let sp2 = tx.savepoint();
+        // Trigger `spill_with_savepoints` with inline writes under `sp2`.
+        for _ in 0..30 {
+            tx.insert(t, Row::new(vec![Value::text(&big)])).unwrap();
+        }
+        assert!(
+            tx.state.overlay.is_spilled(),
+            "expected write overlay to have spilled"
+        );
+        // After spill, the cancelled 3 KiB `prev: Some(Insert(big))` between sp0 and sp1 must be
+        // stripped so `undo` only holds post-spill `Write { prev: None }` entries (< 2 KiB).
+        assert!(
+            tx.state.undo_bytes < 2 * 1024,
+            "pinned savepoint spill must strip cancelled Write entries: len={}, undo_bytes={}",
+            tx.state.undo.len(),
+            tx.state.undo_bytes
+        );
+        tx.rollback_to(sp2);
+        assert_eq!(tx.scan(t).unwrap().len(), 1);
+        tx.rollback_to(sp1);
+        assert_eq!(tx.scan(t).unwrap().len(), 0);
+        tx.rollback_to(sp0);
+        assert_eq!(tx.scan(t).unwrap().len(), 0);
     }
 }

@@ -150,7 +150,7 @@ fn execute_simple_statement(
                 .map(|d| Instant::now() + d);
             return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
-        let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
+        let res = execute_control(state, runtime, &cmd, &[], is_multi, is_multi)?;
         #[allow(clippy::disallowed_methods)]
         let deadline = state
             .effective_statement_timeout()

@@ -2091,10 +2091,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             };
             match arr {
                 Value::Array(a) => a.subscript(&[idx]),
-                Value::Text(raw) => {
-                    let (_parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
-                    rizzdb_core::array::array_subscript_1d(&raw, DataType::Text, idx)
-                }
+                Value::Text(raw) => eval_array_subscript_text(rc, &raw, DataType::Text, idx),
                 _ => Ok(Value::Null),
             }
         }
@@ -2103,6 +2100,18 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
         )),
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
+}
+
+/// Evaluates `raw[idx]` on a text-encoded PostgreSQL array using metered, cancellable parsing
+/// (single parse via [`parse_pg_array_metered`]).
+pub(crate) fn eval_array_subscript_text(
+    rc: &dyn Resources,
+    raw: &str,
+    elem_dt: DataType,
+    idx: i32,
+) -> Result<Value> {
+    let (parsed, _guard) = parse_pg_array_metered(rc, raw)?;
+    parsed.subscript_1d(elem_dt, idx)
 }
 
 /// Evaluates `ARRAY_POSITION(arr, target [, start])` using typed SQL equality when `elem_dt` is

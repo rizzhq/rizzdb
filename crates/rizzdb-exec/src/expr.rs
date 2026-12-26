@@ -338,7 +338,7 @@ pub fn eval_row(
                             .and_then(DataType::array_elem)
                             .or_else(|| ty.as_data_type())
                             .unwrap_or(DataType::Text);
-                        rizzdb_core::array::array_subscript_1d(raw, elem_dt, idx)
+                        crate::funcs::eval_array_subscript_text(env.rc, raw, elem_dt, idx)
                     }
                     _ => Ok(Value::Null),
                 };

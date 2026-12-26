@@ -1515,3 +1515,62 @@ fn run_explicit_txn_mixed_ddl_never_commits_prior_dml(layout: &str, with_clause:
     obs.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn implicit_txn_set_reset_reverts_on_abort_simple_and_extended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let mut w = WireClient::connect(handle.local_addr());
+
+    let show_app = |c: &mut WireClient| -> String {
+        let (msgs, status) = c.simple_query("SHOW application_name");
+        assert_eq!(status, b'I');
+        let rows = data_rows(&msgs);
+        String::from_utf8(rows[0][0].clone().expect("non-null")).expect("utf8")
+    };
+
+    let (_, status) = w.simple_query("SET application_name = 'base_app'");
+    assert_eq!(status, b'I');
+    assert_eq!(show_app(&mut w), "base_app");
+
+    // 1. Simple Query multi-statement implicit txn: `SET` followed by error must revert `SET`.
+    let (msgs, status) = w.simple_query("SET application_name = 'leaked_simple'; SELECT 1 / 0;");
+    assert_eq!(status, b'I');
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22012"));
+    assert_eq!(show_app(&mut w), "base_app");
+
+    // 2. Simple Query multi-statement implicit txn: `RESET` followed by error must revert `RESET`.
+    let (msgs, status) = w.simple_query("RESET application_name; SELECT 1 / 0;");
+    assert_eq!(status, b'I');
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22012"));
+    assert_eq!(show_app(&mut w), "base_app");
+
+    // 3. Extended Query pipeline: `SET` followed by error before `Sync` must revert `SET`.
+    w.send_exec_unnamed("SET application_name = 'leaked_ext'");
+    w.send_exec_unnamed("SELECT 1 / 0");
+    w.send_sync();
+    let (msgs, status) = w.read_until_ready();
+    assert_eq!(status, b'I');
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22012"));
+    assert_eq!(show_app(&mut w), "base_app");
+
+    // 4. Extended Query pipeline: `RESET` followed by error before `Sync` must revert `RESET`.
+    w.send_exec_unnamed("RESET application_name");
+    w.send_exec_unnamed("SELECT 1 / 0");
+    w.send_sync();
+    let (msgs, status) = w.read_until_ready();
+    assert_eq!(status, b'I');
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22012"));
+    assert_eq!(show_app(&mut w), "base_app");
+
+    w.terminate();
+    handle.shutdown().expect("shutdown");
+}

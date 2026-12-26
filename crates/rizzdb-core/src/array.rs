@@ -661,22 +661,29 @@ pub fn array_subscripts(raw: &str, dim: i32, reverse: bool) -> Result<Vec<i32>> 
     Ok(out)
 }
 
+impl PgArray {
+    /// Evaluates 1-dimensional subscript `self[idx]` on a parsed 1D array, returning
+    /// `Ok(Value::Null)` if multi-dimensional or out of bounds (matching PostgreSQL).
+    pub fn subscript_1d(&self, elem_dt: DataType, idx: i32) -> Result<Value> {
+        if self.dims.len() != 1 {
+            return Ok(Value::Null);
+        }
+        let lb = self.lower_bounds[0];
+        let rel = i64::from(idx) - i64::from(lb);
+        if rel < 0 || (rel as usize) >= self.elems.len() {
+            return Ok(Value::Null);
+        }
+        match &self.elems[rel as usize] {
+            None => Ok(Value::Null),
+            Some(s) => parse_array_elem(elem_dt, s),
+        }
+    }
+}
+
 /// Evaluates 1-dimensional subscript `arr[idx]` on a 1D array, returning `Ok(Value::Null)` if out
 /// of bounds (matching PostgreSQL) or the typed element value.
 pub fn array_subscript_1d(raw: &str, elem_dt: DataType, idx: i32) -> Result<Value> {
-    let arr = parse_pg_array(raw)?;
-    if arr.dims.len() != 1 {
-        return Ok(Value::Null);
-    }
-    let lb = arr.lower_bounds[0];
-    let rel = i64::from(idx) - i64::from(lb);
-    if rel < 0 || (rel as usize) >= arr.elems.len() {
-        return Ok(Value::Null);
-    }
-    match &arr.elems[rel as usize] {
-        None => Ok(Value::Null),
-        Some(s) => parse_array_elem(elem_dt, s),
-    }
+    parse_pg_array(raw)?.subscript_1d(elem_dt, idx)
 }
 
 #[cfg(test)]
