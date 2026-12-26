@@ -1435,3 +1435,98 @@ fn pg_array_text_subscript_is_metered_and_late_top_n_fts_streams_lazily() {
     assert_eq!(fts_pool.used(), 0);
     assert_no_query_spill_files(&vfs, "late_top_n_fts_lazy_stream");
 }
+
+#[test]
+fn exec_core_kernel_preagg_topn_and_dml_fk_are_metered() {
+    let vfs = Arc::new(SimVfs::new(4922));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. Dense integer-key `Kernel` aggregation with wide key span (0..50_000) and multiple SUMs
+    // must charge `Meter` and spill under a tight 2 MiB `QueryMemoryPool` instead of allocating
+    // > 20 MiB unmetered dense lane arrays.
+    execute_sql(
+        &engine,
+        "CREATE TABLE k_agg (k INT NOT NULL, c1 INT NOT NULL, c2 INT NOT NULL, c3 INT NOT NULL, c4 INT NOT NULL)",
+    )
+    .unwrap();
+    let k_vals: Vec<String> = (0..1000_i64)
+        .map(|i| {
+            let k = if i == 999 { 50_000 } else { i * 50 };
+            format!("({k}, {i}, {}, {}, {})", i + 1, i + 2, i + 3)
+        })
+        .collect();
+    insert_chunked(&engine, "k_agg", &k_vals);
+
+    let k_sql = "SELECT k, SUM(c1), SUM(c2), SUM(c3), SUM(c4) FROM k_agg GROUP BY k ORDER BY k";
+    let k_expected = query_rows(&engine, k_sql);
+    let k_pool = QueryMemoryPool::new(512 * 1024);
+    let (k_got, _, _) = stream_under_pool(&engine, &k_pool, k_sql);
+    assert_eq!(k_got, k_expected);
+    assert_eq!(k_pool.used(), 0);
+
+    // 2. `PreAggJoin::run_top_n` on a single-dimension star query with wide dimension text
+    // columns must stream Stage-2 lazily and honor a tight `QueryMemoryPool` instead of
+    // eagerly collecting all `LIMIT 200` wide rows unmetered.
+    execute_sql(
+        &engine,
+        "CREATE TABLE dim_wide (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE fact_wide (id INT PRIMARY KEY, dim_id INT NOT NULL, v INT NOT NULL)",
+    )
+    .unwrap();
+    let wide = "w".repeat(16 * 1024);
+    let d_vals: Vec<String> = (1..=120_i64)
+        .map(|i| format!("({i}, '{wide}_{i}')"))
+        .collect();
+    insert_chunked(&engine, "dim_wide", &d_vals);
+    let f_vals: Vec<String> = (1..=600_i64)
+        .map(|i| format!("({i}, {}, {i})", ((i - 1) % 120) + 1))
+        .collect();
+    insert_chunked(&engine, "fact_wide", &f_vals);
+
+    let topn_sql = "SELECT d.id, d.payload, SUM(f.v) AS s \
+                    FROM fact_wide f JOIN dim_wide d ON d.id = f.dim_id \
+                    GROUP BY d.id, d.payload \
+                    ORDER BY s DESC LIMIT 100";
+    let topn_expected = query_rows(&engine, topn_sql);
+    // 100 × 16 KiB = ~1.6 MiB total result; streaming one adaptive chunk at a time fits inside a
+    // 1 MiB pool while eager Stage-2 collection would exceed it.
+    let topn_pool = QueryMemoryPool::new(1024 * 1024);
+    let (topn_got, _, _) = stream_under_pool(&engine, &topn_pool, topn_sql);
+    assert_eq!(topn_got, topn_expected);
+    assert_eq!(topn_pool.used(), 0);
+
+    // 3. `Update::run` on an FK-referenced parent table must meter `changed_rows` against
+    // `QueryMemoryPool` and fail cleanly with `MemoryBudgetExceeded` under a tiny pool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fk_par (id INT PRIMARY KEY, u INT UNIQUE NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE fk_ch (id INT PRIMARY KEY, pid INT REFERENCES fk_par(u))",
+    )
+    .unwrap();
+    let pad = "p".repeat(8 * 1024);
+    let p_vals: Vec<String> = (1..=40_i64)
+        .map(|i| format!("({i}, {i}, '{pad}')"))
+        .collect();
+    insert_chunked(&engine, "fk_par", &p_vals);
+
+    let dml_pool = QueryMemoryPool::new(128 * 1024);
+    let prep_upd = prepare_sql("UPDATE fk_par SET u = u + 1000").expect("prepare parent update");
+    let st = Arc::new(Statement::new().metered(Some(&dml_pool)));
+    let err = prep_upd
+        .execute_with(&engine, &[], &st)
+        .expect_err("wide parent UPDATE must enforce QueryMemoryPool on changed_rows");
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert_eq!(dml_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "exec_core_kernel_preagg_topn_and_dml_fk_are_metered");
+}

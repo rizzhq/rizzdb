@@ -2783,6 +2783,8 @@ pub struct Kernel {
     spill: Vec<Vec<i128>>,
     /// Rows folded since the slots were last re-based (the re-base's amortization).
     since_rebase: u64,
+    /// Bytes currently charged to `Aggregator`'s [`crate::meter::Meter`].
+    charged_bytes: usize,
 }
 
 /// What [`Kernel::fold`] leaves to its caller.
@@ -2807,9 +2809,28 @@ pub struct SlotTotals {
 }
 
 impl Kernel {
+    #[inline]
+    fn alloc_bytes(slots: usize, summed: usize) -> usize {
+        let per_slot = (LANES * std::mem::size_of::<u64>()).saturating_add(summed.saturating_mul(
+            (LANES * std::mem::size_of::<i64>()).saturating_add(std::mem::size_of::<i128>()),
+        ));
+        slots.saturating_mul(per_slot)
+    }
+
+    /// Bytes currently charged to the owning `Meter`.
+    #[inline]
+    #[must_use]
+    pub const fn charged_bytes(&self) -> usize {
+        self.charged_bytes
+    }
+
     /// A kernel for `summed` aggregates with sums, grouping by one key if `grouped`.
-    pub fn new(grouped: bool, summed: usize) -> Self {
+    pub fn new(mem: &crate::meter::Meter<'_>, grouped: bool, summed: usize) -> Self {
         let slots = usize::from(!grouped);
+        let bytes = Self::alloc_bytes(slots, summed);
+        if bytes > 0 {
+            mem.charge(bytes);
+        }
         Self {
             grouped,
             base: 0,
@@ -2818,6 +2839,7 @@ impl Kernel {
             sums: vec![vec![0; slots * LANES]; summed],
             spill: vec![vec![0; slots]; summed],
             since_rebase: 0,
+            charged_bytes: bytes,
         }
     }
 
@@ -2835,11 +2857,25 @@ impl Kernel {
     }
 
     /// New, empty slots for the keys `lo..=hi` (at most [`MAX_SPAN`] values; the slots must
-    /// have been taken).
-    pub fn rebase(&mut self, lo: i64, hi: i64) {
+    /// have been taken). Returns `false` without allocating if `mem` refuses the budget.
+    pub fn rebase(&mut self, mem: &crate::meter::Meter<'_>, lo: i64, hi: i64) -> bool {
         let slots = usize::try_from(i128::from(hi) - i128::from(lo) + 1).expect("a span");
         assert!(slots <= MAX_SPAN, "a re-base within the span bound");
         debug_assert!(self.counts.iter().all(|c| *c == 0), "slots taken first");
+        self.counts = Vec::new();
+        for s in &mut self.sums {
+            *s = Vec::new();
+        }
+        for s in &mut self.spill {
+            *s = Vec::new();
+        }
+        mem.release(self.charged_bytes);
+        self.charged_bytes = 0;
+        self.slots = 0;
+        let new_bytes = Self::alloc_bytes(slots, self.sums.len());
+        if !mem.try_charge(new_bytes) {
+            return false;
+        }
         self.base = lo;
         self.slots = slots;
         self.counts = vec![0; slots * LANES];
@@ -2850,6 +2886,8 @@ impl Kernel {
             *s = vec![0; slots];
         }
         self.since_rebase = 0;
+        self.charged_bytes = new_bytes;
+        true
     }
 
     /// Folds rows `from..len` of a batch: `keys` (the group column's values, when grouped)
@@ -2860,6 +2898,7 @@ impl Kernel {
     /// the slots), is [`Step::Rest`]; otherwise [`Step::Rebase`] (review of A9, 1).
     pub fn fold(
         &mut self,
+        mem: &crate::meter::Meter<'_>,
         keys: Option<&[i64]>,
         inputs: &[&[i64]],
         len: usize,
@@ -2925,8 +2964,8 @@ impl Kernel {
             if too_sparse || (wide_jump && batch_span_within_max(&keys[stop..]).is_none()) {
                 return Step::Rest { from: stop };
             }
-            if !self.grow(key) {
-                if self.since_rebase < self.slots as u64 {
+            if !self.grow(mem, key) {
+                if mem.is_refused() || self.since_rebase < self.slots as u64 {
                     return Step::Rest { from: stop };
                 }
                 return match batch_span_within_max(&keys[stop..]) {
@@ -2958,8 +2997,8 @@ impl Kernel {
     }
 
     /// Widens the slots to cover `key` (doubling, at most [`MAX_SPAN`] values); `false` if the
-    /// span would exceed it.
-    fn grow(&mut self, key: i64) -> bool {
+    /// span would exceed it or `mem` refuses the growth budget.
+    fn grow(&mut self, mem: &crate::meter::Meter<'_>, key: i64) -> bool {
         let (lo, hi) = if self.slots == 0 {
             (i128::from(key), i128::from(key))
         } else {
@@ -2983,6 +3022,14 @@ impl Kernel {
         let new_lo = new_lo.min(lo);
         let slots = usize::try_from(new_hi - new_lo + 1).expect("at most MAX_SPAN");
         let old = self.slots;
+        let new_bytes = Self::alloc_bytes(slots, self.sums.len());
+        let delta = new_bytes.saturating_sub(self.charged_bytes);
+        // Each `Vec` is reallocated one at a time while copying from the old buffer, so transient
+        // peak above `new_bytes` is at most one `old * LANES * 8` lane buffer.
+        let copy_peak = old.saturating_mul(LANES * std::mem::size_of::<u64>());
+        if !mem.try_charge(delta.saturating_add(copy_peak)) {
+            return false;
+        }
         let shift = if old == 0 {
             0
         } else {
@@ -3004,6 +3051,8 @@ impl Kernel {
             n[shift..shift + old].copy_from_slice(&s[..old]);
             *s = n;
         }
+        mem.release(copy_peak);
+        self.charged_bytes = new_bytes;
         self.base = i64::try_from(new_lo).expect("within i64");
         self.slots = slots;
         // Every slot's key is an `i64` (`totals` rebuilds keys as `base + slot`).
