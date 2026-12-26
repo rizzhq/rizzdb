@@ -1,0 +1,1004 @@
+//! Expression, cast, function, aggregate, window, and subquery binding.
+
+use super::*;
+
+impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
+    /// Binds `expr` against `scope` with optional parameter type inference.
+    pub(crate) fn bind_expr(
+        &mut self,
+        expr: &SqlExpr,
+        scope: &BindScope,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        self.scope_stack.push(scope.clone());
+        let res = self.bind_expr_inner(expr, params);
+        self.scope_stack.pop();
+        res
+    }
+
+    /// [`Self::bind_expr`] against a scope lent for the call instead of copied.
+    pub(crate) fn bind_expr_lent(
+        &mut self,
+        expr: &SqlExpr,
+        scope: &mut BindScope,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let id = scope.scope_id;
+        self.next_scope_id = self.next_scope_id.max(id.0.wrapping_add(1));
+        self.scope_stack
+            .push(std::mem::replace(scope, BindScope::new(id)));
+        let res = self.bind_expr_inner(expr, params);
+        *scope = self.scope_stack.pop().expect("the lent scope is on top");
+        res
+    }
+
+    pub(super) fn bind_expr_inner(
+        &mut self,
+        expr: &SqlExpr,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        self.check_bind_budget()?;
+        Ok(match expr {
+            SqlExpr::Column(col) => self.bind_column(col, params)?,
+            SqlExpr::Literal(v) => TypedExpr::Literal(v.clone(), ExprType::of_value(v)),
+            SqlExpr::Param(idx) => {
+                let ty = idx
+                    .checked_sub(1)
+                    .and_then(|i| params.get(i).copied().flatten())
+                    .map_or(ExprType::Unknown, ExprType::Known);
+                TypedExpr::Param { index: *idx, ty }
+            }
+            SqlExpr::Cast { expr, target } => self.bind_cast_expr(expr, target, params)?,
+            SqlExpr::Neg(inner) => {
+                let bound = self.bind_expr_inner(inner, params)?;
+                let ty = bound.expr_type();
+                TypedExpr::Neg {
+                    expr: Box::new(bound),
+                    ty,
+                }
+            }
+            SqlExpr::BinOp(op, a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                propagate_binary_param_types(&mut lhs, &mut rhs, params);
+                let ty = TypedExpr::infer_binop_type(*op, lhs.expr_type(), rhs.expr_type());
+                TypedExpr::BinOp {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    ty,
+                }
+            }
+            SqlExpr::Cmp(op, a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                propagate_binary_param_types(&mut lhs, &mut rhs, params);
+                coerce_untyped_cmp_pair(&mut lhs, &mut rhs)?;
+                check_comparable_pair(&lhs, &rhs, &format!("{op:?}"))?;
+                TypedExpr::Cmp {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }
+            }
+            SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                param_as(&mut lhs, DataType::Bool, params);
+                param_as(&mut rhs, DataType::Bool, params);
+                if matches!(expr, SqlExpr::And(..)) {
+                    TypedExpr::And(Box::new(lhs), Box::new(rhs))
+                } else {
+                    TypedExpr::Or(Box::new(lhs), Box::new(rhs))
+                }
+            }
+            SqlExpr::Not(a) => {
+                let mut inner = self.bind_expr_inner(a, params)?;
+                param_as(&mut inner, DataType::Bool, params);
+                TypedExpr::Not(Box::new(inner))
+            }
+            SqlExpr::IsNull(a) => TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?)),
+            SqlExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => self.bind_like_expr(expr, pattern, *negated, params)?,
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
+            SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
+            SqlExpr::Agg {
+                func,
+                arg,
+                delim,
+                filter,
+                order_by,
+            } => self.bind_agg_expr(
+                *func,
+                arg.as_deref(),
+                delim.as_deref(),
+                filter.as_deref(),
+                order_by.as_deref().map(Vec::as_slice),
+                params,
+            )?,
+            SqlExpr::Window(w) => self.bind_window_expr(
+                &w.func_name,
+                w.distinct,
+                &w.args,
+                w.filter.as_deref(),
+                &w.over,
+                params,
+            )?,
+            SqlExpr::Exists { subquery, negated } => {
+                self.bind_exists_expr(subquery, *negated, params)?
+            }
+            SqlExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => self.bind_in_subquery_expr(expr, subquery, *negated, params)?,
+            SqlExpr::ScalarSubquery(subquery) => {
+                self.bind_scalar_subquery_expr(subquery, params)?
+            }
+            SqlExpr::ArraySubquery(subquery) => self.bind_array_subquery_expr(subquery, params)?,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_cast_expr(
+        &mut self,
+        expr: &SqlExpr,
+        target: &CastTarget,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let inner = self.bind_expr_inner(expr, params)?;
+        if let TypedExpr::Param { index, .. } = &inner {
+            set_param(params, *index, target.output_data_type());
+        }
+        if !matches!(inner, TypedExpr::Literal(Value::Null, _))
+            && let Some(from) = inner.data_type()
+            && !DataType::can_cast_to(from, target)
+        {
+            return Err(invalid(format!(
+                "cannot cast type {} to {}",
+                from.pg_type_name(),
+                target.display_sql()
+            )));
+        }
+        Ok(TypedExpr::Cast {
+            expr: Box::new(inner),
+            target: target.clone(),
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_like_expr(
+        &mut self,
+        expr: &SqlExpr,
+        pattern: &SqlExpr,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut lhs = self.bind_expr_inner(expr, params)?;
+        let mut pat = self.bind_expr_inner(pattern, params)?;
+        param_as(&mut lhs, DataType::Text, params);
+        param_as(&mut pat, DataType::Text, params);
+        check_text_operand(&lhs, "LIKE")?;
+        check_text_operand(&pat, "LIKE")?;
+        Ok(TypedExpr::Like {
+            expr: Box::new(lhs),
+            pattern: Box::new(pat),
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_case_expr(
+        &mut self,
+        operand: Option<&SqlExpr>,
+        branches: &[(SqlExpr, SqlExpr)],
+        else_expr: Option<&SqlExpr>,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut bound_op = operand
+            .map(|e| self.bind_expr_inner(e, params))
+            .transpose()?;
+        let mut bound_branches = Vec::with_capacity(branches.len());
+        for (w, t) in branches {
+            let mut bw = self.bind_expr_inner(w, params)?;
+            match &mut bound_op {
+                Some(op) => {
+                    propagate_binary_param_types(op, &mut bw, params);
+                    coerce_untyped_cmp_pair(op, &mut bw)?;
+                }
+                None => {
+                    param_as(&mut bw, DataType::Bool, params);
+                    if self.mode == BindMode::Strict
+                        && let ExprType::Known(dt) = bw.expr_type()
+                        && dt != DataType::Bool
+                    {
+                        return Err(invalid(format!(
+                            "CASE WHEN condition must be boolean, found {:?}",
+                            Some(dt)
+                        )));
+                    }
+                }
+            }
+            let bt = self.bind_expr_inner(t, params)?;
+            bound_branches.push((bw, bt));
+        }
+        let mut bound_else = else_expr
+            .map(|e| self.bind_expr_inner(e, params))
+            .transpose()?;
+        params_as_common(
+            bound_branches
+                .iter_mut()
+                .map(|(_, t)| t)
+                .chain(bound_else.as_mut())
+                .collect(),
+            params,
+        );
+        check_branch_types(
+            "CASE",
+            bound_branches
+                .iter()
+                .map(|(_, t)| t)
+                .chain(bound_else.as_ref()),
+        )?;
+        let ty = ExprType::fold_common(
+            bound_branches
+                .iter()
+                .map(|(_, t)| t.expr_type())
+                .chain(bound_else.as_ref().map(TypedExpr::expr_type)),
+        );
+        Ok(TypedExpr::Case {
+            operand: bound_op.map(Box::new),
+            branches: bound_branches,
+            else_expr: bound_else.map(Box::new),
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_func_expr(
+        &mut self,
+        name: &str,
+        args: &[SqlExpr],
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut bound_args: Vec<TypedExpr> = args
+            .iter()
+            .map(|a| self.bind_expr_inner(a, params))
+            .collect::<Result<_>>()?;
+        infer_func_params(name, &mut bound_args, params);
+        coerce_untyped_func_cmp_literals(name, &mut bound_args)?;
+        if matches!(name, "NEXTVAL" | "CURRVAL" | "SETVAL")
+            && self.capturing_view()
+            && let Some(seq_name) = extract_sequence_arg_name(bound_args.first())
+        {
+            self.record_dep(ViewDep::Sequence { name: seq_name });
+        }
+        if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
+            check_branch_types(name, &bound_args)?;
+        }
+        if matches!(name, "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM") && bound_args.len() == 2 {
+            check_comparable_pair(&bound_args[0], &bound_args[1], name)?;
+        }
+        if matches!(name, "PG_IN_LIST" | "PG_BETWEEN") && bound_args.len() >= 2 {
+            for rhs in &bound_args[1..] {
+                check_comparable_pair(&bound_args[0], rhs, name)?;
+            }
+        }
+        if matches!(
+            name,
+            "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE" | "PG_REGEX_MATCH" | "PG_REGEX_IMATCH"
+        ) && bound_args.len() >= 2
+        {
+            check_text_operand(&bound_args[0], name)?;
+            check_text_operand(&bound_args[1], name)?;
+        }
+        if matches!(name, "LOWER" | "UPPER") && bound_args.len() == 1 {
+            check_text_operand(&bound_args[0], name)?;
+        }
+        if name == "PG_ARRAY" && !bound_args.is_empty() {
+            params_as_common(bound_args.iter_mut().collect(), params);
+            check_branch_types("ARRAY", &bound_args)?;
+            let common = rizzdb_core::select_common_type_opt(
+                bound_args
+                    .iter()
+                    .filter(|e| !is_untyped_text_literal(e))
+                    .filter_map(TypedExpr::data_type)
+                    .map(Some),
+            );
+            if let Some(dt) = common
+                && dt != DataType::Text
+            {
+                for a in &mut bound_args {
+                    coerce_untyped_literal_to(a, dt)?;
+                }
+            }
+        }
+        if name == "CONCAT_OP" && bound_args.len() == 2 {
+            let ldt = bound_args[0].data_type();
+            let rdt = bound_args[1].data_type();
+            let l_arr = ldt.and_then(DataType::array_elem);
+            let r_arr = rdt.and_then(DataType::array_elem);
+            if l_arr.is_some() || r_arr.is_some() {
+                let effective = match (l_arr, r_arr) {
+                    (Some(e1), Some(e2)) => {
+                        if e1.common_type(e2).is_none() {
+                            return Err(invalid(format!(
+                                "operator does not exist: {} || {}",
+                                ldt.expect("arr").pg_type_name(),
+                                rdt.expect("arr").pg_type_name()
+                            )));
+                        }
+                        "ARRAY_CAT"
+                    }
+                    (Some(e), None) => {
+                        if is_untyped_text_literal(&bound_args[1]) {
+                            coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+                            param_as(&mut bound_args[1], e, params);
+                        } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
+                            && let Some(s) = bound_args[1].data_type()
+                        {
+                            if e.common_type(s).is_none() {
+                                return Err(invalid(format!(
+                                    "operator does not exist: {} || {}",
+                                    ldt.expect("arr").pg_type_name(),
+                                    s.pg_type_name()
+                                )));
+                            }
+                            narrow_int_literal_to_elem(&mut bound_args[1], e);
+                        }
+                        "ARRAY_APPEND"
+                    }
+                    (None, Some(e)) => {
+                        if is_untyped_text_literal(&bound_args[0]) {
+                            coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+                            param_as(&mut bound_args[0], e, params);
+                        } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
+                            && let Some(s) = bound_args[0].data_type()
+                        {
+                            if e.common_type(s).is_none() {
+                                return Err(invalid(format!(
+                                    "operator does not exist: {} || {}",
+                                    s.pg_type_name(),
+                                    rdt.expect("arr").pg_type_name()
+                                )));
+                            }
+                            narrow_int_literal_to_elem(&mut bound_args[0], e);
+                        }
+                        "ARRAY_PREPEND"
+                    }
+                    (None, None) => unreachable!(),
+                };
+                let ty = TypedExpr::infer_func_type(effective, &bound_args);
+                return Ok(TypedExpr::Func {
+                    name: effective.to_owned(),
+                    args: bound_args,
+                    ty,
+                });
+            }
+        }
+        if name == "ARRAY_APPEND" && bound_args.len() == 2 {
+            if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
+                if is_untyped_text_literal(&bound_args[1]) {
+                    coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[1].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "ARRAY_APPEND types {} and {} cannot be matched",
+                            e.pg_type_name(),
+                            s.pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[1], e);
+                }
+            }
+        } else if name == "ARRAY_PREPEND" && bound_args.len() == 2 {
+            if let Some(e) = bound_args[1].data_type().and_then(DataType::array_elem) {
+                if is_untyped_text_literal(&bound_args[0]) {
+                    coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[0].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "ARRAY_PREPEND types {} and {} cannot be matched",
+                            s.pg_type_name(),
+                            e.pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[0], e);
+                }
+            }
+        } else if name == "ARRAY_CAT"
+            && bound_args.len() == 2
+            && let (Some(e1), Some(e2)) = (
+                bound_args[0].data_type().and_then(DataType::array_elem),
+                bound_args[1].data_type().and_then(DataType::array_elem),
+            )
+            && e1.common_type(e2).is_none()
+        {
+            return Err(invalid(format!(
+                "ARRAY_CAT types {} and {} cannot be matched",
+                e1.pg_type_name(),
+                e2.pg_type_name()
+            )));
+        }
+        let ty = TypedExpr::infer_func_type(name, &bound_args);
+        Ok(TypedExpr::Func {
+            name: name.to_owned(),
+            args: bound_args,
+            ty,
+        })
+    }
+
+    /// Binds a `WHERE` / `HAVING` / `JOIN ON` condition, which must be boolean (or `NULL`).
+    pub(super) fn bind_condition(
+        &mut self,
+        expr: &SqlExpr,
+        clause: &str,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound = self.bind_expr_inner(expr, params)?;
+        if self.mode == BindMode::Strict
+            && let ExprType::Known(dt) = bound.expr_type()
+            && dt != DataType::Bool
+        {
+            return Err(invalid(format!(
+                "{clause} condition must be boolean, found {:?}",
+                Some(dt)
+            )));
+        }
+        Ok(bound)
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_agg_expr(
+        &mut self,
+        func: AggFunc,
+        arg: Option<&SqlExpr>,
+        delim: Option<&SqlExpr>,
+        filter: Option<&SqlExpr>,
+        order_by: Option<&[(SqlExpr, Order)]>,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr)
+            && let Some(ref mut a) = bound_arg
+        {
+            param_as(a, DataType::Bool, params);
+            if self.mode == BindMode::Strict
+                && let ExprType::Known(dt) = a.expr_type()
+                && dt != DataType::Bool
+            {
+                return Err(invalid(format!(
+                    "{} requires boolean argument, found {dt:?}",
+                    func.name()
+                )));
+            }
+        }
+        let bound_delim = delim
+            .map(|d| {
+                let mut bd = self.bind_expr_inner(d, params)?;
+                param_as(&mut bd, DataType::Text, params);
+                Ok::<_, Error>(bd)
+            })
+            .transpose()?;
+        let bound_filter = filter
+            .map(|f| self.bind_condition(f, "FILTER", params))
+            .transpose()?;
+        let bound_order = match order_by {
+            Some(obs) if !obs.is_empty() => {
+                let mut out = Vec::with_capacity(obs.len());
+                for (oe, ord) in obs {
+                    let be = self.bind_expr_inner(oe, params)?;
+                    out.push(BoundWindowOrder {
+                        expr: be,
+                        order: *ord,
+                    });
+                }
+                Some(Box::new(out))
+            }
+            _ => None,
+        };
+        let ty = agg_output_type(
+            func,
+            bound_arg.as_ref().and_then(TypedExpr::describe_data_type),
+        );
+        Ok(TypedExpr::Agg {
+            func,
+            arg: bound_arg.map(Box::new),
+            delim: bound_delim.map(Box::new),
+            filter: bound_filter.map(Box::new),
+            order_by: bound_order,
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_window_expr(
+        &mut self,
+        func_name: &str,
+        distinct: bool,
+        args: &[SqlExpr],
+        filter: Option<&SqlExpr>,
+        over: &SqlWindowOver,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        if self.in_window && self.mode == BindMode::Strict {
+            return Err(invalid("window function calls cannot be nested"));
+        }
+        let win_func = match func_name {
+            "ROW_NUMBER" => WindowFunc::RowNumber,
+            "RANK" => WindowFunc::Rank,
+            "DENSE_RANK" => WindowFunc::DenseRank,
+            "PERCENT_RANK" => WindowFunc::PercentRank,
+            "CUME_DIST" => WindowFunc::CumeDist,
+            "NTILE" => WindowFunc::Ntile,
+            "LAG" => WindowFunc::Lag,
+            "LEAD" => WindowFunc::Lead,
+            "FIRST_VALUE" => WindowFunc::FirstValue,
+            "LAST_VALUE" => WindowFunc::LastValue,
+            "NTH_VALUE" => WindowFunc::NthValue,
+            "COUNT" => WindowFunc::Agg(if distinct {
+                AggFunc::CountDistinct
+            } else {
+                AggFunc::Count
+            }),
+            "SUM" => WindowFunc::Agg(if distinct {
+                AggFunc::SumDistinct
+            } else {
+                AggFunc::Sum
+            }),
+            "AVG" => WindowFunc::Agg(if distinct {
+                AggFunc::AvgDistinct
+            } else {
+                AggFunc::Avg
+            }),
+            "MIN" => WindowFunc::Agg(if distinct {
+                AggFunc::Min.distinct()
+            } else {
+                AggFunc::Min
+            }),
+            "MAX" => WindowFunc::Agg(if distinct {
+                AggFunc::Max.distinct()
+            } else {
+                AggFunc::Max
+            }),
+            other => {
+                return Err(invalid(format!(
+                    "function {other} cannot be used as a window function"
+                )));
+            }
+        };
+        if !matches!(win_func, WindowFunc::Agg(_)) {
+            if distinct {
+                return Err(invalid(format!(
+                    "DISTINCT is not supported on window function {func_name}"
+                )));
+            }
+            if filter.is_some() {
+                return Err(invalid(format!(
+                    "FILTER is not implemented for non-aggregate window function {func_name}"
+                )));
+            }
+        }
+        match win_func {
+            WindowFunc::RowNumber
+            | WindowFunc::Rank
+            | WindowFunc::DenseRank
+            | WindowFunc::PercentRank
+            | WindowFunc::CumeDist => {
+                if !args.is_empty() {
+                    return Err(invalid(format!("{func_name}() takes 0 arguments")));
+                }
+            }
+            WindowFunc::Ntile | WindowFunc::FirstValue | WindowFunc::LastValue => {
+                if args.len() != 1 {
+                    return Err(invalid(format!("{func_name}() takes 1 argument")));
+                }
+            }
+            WindowFunc::NthValue => {
+                if args.len() != 2 {
+                    return Err(invalid("NTH_VALUE() takes 2 arguments"));
+                }
+            }
+            WindowFunc::Lag | WindowFunc::Lead => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err(invalid(format!("{func_name}() takes 1 to 3 arguments")));
+                }
+            }
+            WindowFunc::Agg(AggFunc::Count) => {
+                if args.len() > 1 {
+                    return Err(invalid("COUNT() takes 0 or 1 arguments"));
+                }
+            }
+            WindowFunc::Agg(_) => {
+                if args.len() != 1 {
+                    return Err(invalid(format!("{func_name}() takes 1 argument")));
+                }
+            }
+        }
+
+        let prev_in_window = self.in_window;
+        self.in_window = true;
+        let bound_res = (|| -> Result<TypedExpr> {
+            let mut bound_args = Vec::with_capacity(args.len());
+            for a in args {
+                bound_args.push(self.bind_expr_inner(a, params)?);
+            }
+            if matches!(win_func, WindowFunc::Ntile)
+                && let Some(a0) = bound_args.first_mut()
+            {
+                param_as(a0, DataType::Int64, params);
+            }
+            if matches!(win_func, WindowFunc::NthValue)
+                && let Some(a1) = bound_args.get_mut(1)
+            {
+                param_as(a1, DataType::Int64, params);
+            }
+            if matches!(win_func, WindowFunc::Lag | WindowFunc::Lead) {
+                if let Some(a1) = bound_args.get_mut(1) {
+                    param_as(a1, DataType::Int64, params);
+                }
+                if bound_args.len() == 3 {
+                    let (left, right) = bound_args.split_at_mut(2);
+                    propagate_binary_param_types(&mut left[0], &mut right[0], params);
+                }
+            }
+            let bound_filter = filter
+                .map(|f| self.bind_condition(f, "FILTER", params))
+                .transpose()?;
+            let resolved = self.resolve_window_over(over)?;
+            let mut partition_by = Vec::with_capacity(resolved.partition_by.len());
+            for p in &resolved.partition_by {
+                partition_by.push(self.bind_expr_inner(p, params)?);
+            }
+            let mut order_by = Vec::with_capacity(resolved.order_by.len());
+            for (oe, ord) in &resolved.order_by {
+                let be = self.bind_expr_inner(oe, params)?;
+                if self.mode == BindMode::Strict
+                    && be.describe_data_type().is_some_and(|dt| !dt.is_orderable())
+                {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+                order_by.push(BoundWindowOrder {
+                    expr: be,
+                    order: *ord,
+                });
+            }
+            let frame = resolved
+                .frame
+                .as_ref()
+                .map(|f| self.bind_window_frame(f, &order_by, params))
+                .transpose()?;
+            let ty = match win_func {
+                WindowFunc::RowNumber
+                | WindowFunc::Rank
+                | WindowFunc::DenseRank
+                | WindowFunc::Ntile => ExprType::Known(DataType::Int64),
+                WindowFunc::PercentRank | WindowFunc::CumeDist => {
+                    ExprType::Known(DataType::Float64)
+                }
+                WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+                    bound_args[0].expr_type()
+                }
+                WindowFunc::Lag | WindowFunc::Lead => {
+                    if let Some(def) = bound_args.get(2) {
+                        rizzdb_core::select_common_type_opt([
+                            bound_args[0].describe_data_type(),
+                            def.describe_data_type(),
+                        ])
+                        .map_or(bound_args[0].expr_type(), ExprType::Known)
+                    } else {
+                        bound_args[0].expr_type()
+                    }
+                }
+                WindowFunc::Agg(f) => ExprType::Known(agg_output_type(
+                    f,
+                    bound_args.first().and_then(TypedExpr::describe_data_type),
+                )),
+            };
+            Ok(TypedExpr::Window {
+                func: win_func,
+                args: bound_args,
+                filter: bound_filter.map(Box::new),
+                over: Box::new(BoundWindowSpec {
+                    partition_by,
+                    order_by,
+                    frame,
+                }),
+                ty,
+            })
+        })();
+        self.in_window = prev_in_window;
+        bound_res
+    }
+
+    pub(super) fn resolve_window_over(&self, over: &SqlWindowOver) -> Result<SqlWindowSpec> {
+        let mut visiting = std::collections::HashSet::new();
+        match over {
+            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut visiting),
+            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut visiting),
+        }
+    }
+
+    pub(super) fn resolve_named_window<'b>(
+        &'b self,
+        name: &'b str,
+        visiting: &mut std::collections::HashSet<&'b str>,
+    ) -> Result<SqlWindowSpec> {
+        if !visiting.insert(name) {
+            return Err(invalid(format!(
+                "circular reference in WINDOW definition {name:?}"
+            )));
+        }
+        crate::Limit::Windows.check(visiting.len(), || "WINDOW inheritance".into())?;
+        let Some(spec) = self.window_defs.get(name) else {
+            visiting.remove(name);
+            return Err(invalid(format!("window {name:?} does not exist")));
+        };
+        let res = self.merge_window_spec(spec, visiting);
+        visiting.remove(name);
+        res
+    }
+
+    pub(super) fn merge_window_spec<'b>(
+        &'b self,
+        spec: &'b SqlWindowSpec,
+        visiting: &mut std::collections::HashSet<&'b str>,
+    ) -> Result<SqlWindowSpec> {
+        let Some(base_name) = &spec.base_window else {
+            return Ok(spec.clone());
+        };
+        let base = self.resolve_named_window(base_name, visiting)?;
+        if base.frame.is_some() {
+            return Err(invalid(format!(
+                "cannot copy window {base_name:?} because it has a frame clause"
+            )));
+        }
+        if !spec.partition_by.is_empty() {
+            return Err(invalid(format!(
+                "cannot override PARTITION BY clause of window {base_name:?}"
+            )));
+        }
+        if !base.order_by.is_empty() && !spec.order_by.is_empty() {
+            return Err(invalid(format!(
+                "cannot override ORDER BY clause of window {base_name:?}"
+            )));
+        }
+        Ok(SqlWindowSpec {
+            base_window: None,
+            partition_by: base.partition_by,
+            order_by: if spec.order_by.is_empty() {
+                base.order_by
+            } else {
+                spec.order_by.clone()
+            },
+            frame: spec.frame.clone(),
+        })
+    }
+
+    pub(super) fn bind_window_frame(
+        &mut self,
+        frame: &SqlWindowFrame,
+        order_by: &[BoundWindowOrder],
+        params: &mut [Option<DataType>],
+    ) -> Result<WindowFrame> {
+        let mut bind_bound = |b: &SqlWindowFrameBound| -> Result<WindowFrameBound> {
+            Ok(match b {
+                SqlWindowFrameBound::UnboundedPreceding => WindowFrameBound::UnboundedPreceding,
+                SqlWindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
+                SqlWindowFrameBound::UnboundedFollowing => WindowFrameBound::UnboundedFollowing,
+                SqlWindowFrameBound::Preceding(e) => {
+                    let mut be = self.bind_expr_inner(e, params)?;
+                    if matches!(
+                        frame.units,
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups
+                    ) {
+                        param_as(&mut be, DataType::Int64, params);
+                    } else if order_by
+                        .first()
+                        .and_then(|o| o.expr.describe_data_type())
+                        .is_some_and(DataType::is_temporal)
+                    {
+                        param_as(&mut be, DataType::Text, params);
+                    } else if let Some(ord_dt) =
+                        order_by.first().and_then(|o| o.expr.describe_data_type())
+                    {
+                        param_as(&mut be, ord_dt, params);
+                    }
+                    WindowFrameBound::Preceding(Box::new(be))
+                }
+                SqlWindowFrameBound::Following(e) => {
+                    let mut be = self.bind_expr_inner(e, params)?;
+                    if matches!(
+                        frame.units,
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups
+                    ) {
+                        param_as(&mut be, DataType::Int64, params);
+                    } else if order_by
+                        .first()
+                        .and_then(|o| o.expr.describe_data_type())
+                        .is_some_and(DataType::is_temporal)
+                    {
+                        param_as(&mut be, DataType::Text, params);
+                    } else if let Some(ord_dt) =
+                        order_by.first().and_then(|o| o.expr.describe_data_type())
+                    {
+                        param_as(&mut be, ord_dt, params);
+                    }
+                    WindowFrameBound::Following(Box::new(be))
+                }
+            })
+        };
+        let start = bind_bound(&frame.start)?;
+        let end = bind_bound(&frame.end)?;
+        if matches!(start, WindowFrameBound::UnboundedFollowing) {
+            return Err(invalid("frame start cannot be UNBOUNDED FOLLOWING"));
+        }
+        if matches!(end, WindowFrameBound::UnboundedPreceding) {
+            return Err(invalid("frame end cannot be UNBOUNDED PRECEDING"));
+        }
+        if matches!(
+            (&start, &end),
+            (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_))
+                | (
+                    WindowFrameBound::Following(_),
+                    WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+                )
+        ) {
+            return Err(invalid(
+                "frame starting from FOLLOWING or CURRENT ROW cannot end before start",
+            ));
+        }
+        let has_offset = matches!(
+            start,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ) || matches!(
+            end,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        );
+        if has_offset && frame.units == WindowFrameUnits::Range && order_by.len() != 1 {
+            return Err(invalid(
+                "RANGE with offset PRECEDING/FOLLOWING requires precisely one ORDER BY column",
+            ));
+        }
+        if frame.units == WindowFrameUnits::Groups && order_by.is_empty() {
+            return Err(invalid("GROUPS mode requires an ORDER BY clause"));
+        }
+        Ok(WindowFrame {
+            units: frame.units,
+            start,
+            end,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_exists_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        Ok(TypedExpr::Exists {
+            subquery: bound_sub,
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_in_subquery_expr(
+        &mut self,
+        expr: &SqlExpr,
+        subquery: &SelectStmt,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut lhs = self.bind_expr_inner(expr, params)?;
+        let mut bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
+        if bound_select_col_type(&bound_sub, 0).is_none()
+            && let Some(ldt) = lhs.data_type()
+        {
+            propagate_union_col_type(&mut bound_sub, 0, ldt, params)?;
+            if let Some((_, dt)) = bound_sub.output_schema.first_mut() {
+                *dt = ldt;
+            }
+        }
+        if let Some((_, sub_dt)) = bound_sub.output_schema.first() {
+            if let TypedExpr::Param { index, ty } = &mut lhs {
+                set_param(params, *index, *sub_dt);
+                if *ty == ExprType::Unknown {
+                    *ty = ExprType::Known(*sub_dt);
+                }
+            } else {
+                coerce_untyped_literal_to(&mut lhs, *sub_dt)?;
+            }
+            if !matches!(lhs, TypedExpr::Literal(Value::Null, _))
+                && let (Some(ldt), Some(rdt)) =
+                    (lhs.data_type(), bound_select_col_type(&bound_sub, 0))
+                && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
+            {
+                return Err(invalid(format!(
+                    "operator does not exist: {} IN {}",
+                    ldt.pg_type_name(),
+                    rdt.pg_type_name()
+                )));
+            }
+        }
+        Ok(TypedExpr::InSubquery {
+            expr: Box::new(lhs),
+            subquery: bound_sub,
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_scalar_subquery_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
+        let ty = bound_sub
+            .output_schema
+            .first()
+            .map_or(ExprType::Unknown, |(_, dt)| ExprType::Known(*dt));
+        Ok(TypedExpr::ScalarSubquery {
+            subquery: bound_sub,
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_array_subquery_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(crate::coercion::TypeCoercer::coerce_select(
+            self.bind_select(subquery, params)?,
+        ));
+        if bound_sub.output_schema.len() != 1 {
+            return Err(invalid(format!(
+                "subquery must return only one column (returned {})",
+                bound_sub.output_schema.len()
+            )));
+        }
+        let ty = bound_sub
+            .output_schema
+            .first()
+            .and_then(|(_, dt)| DataType::array_of(*dt))
+            .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text));
+        Ok(TypedExpr::ArraySubquery {
+            subquery: bound_sub,
+            ty,
+        })
+    }
+}

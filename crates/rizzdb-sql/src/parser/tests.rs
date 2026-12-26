@@ -1,0 +1,236 @@
+use super::{CreateIndex, Statement, Utility, parse_sql};
+
+#[test]
+fn parses_checkpoint_and_compact_statements() {
+    assert_eq!(
+        parse_sql("CHECKPOINT").unwrap(),
+        Statement::Utility(Utility::Checkpoint)
+    );
+    assert_eq!(
+        parse_sql("checkpoint;").unwrap(),
+        Statement::Utility(Utility::Checkpoint)
+    );
+    assert_eq!(
+        parse_sql("COMPACT TABLE items").unwrap(),
+        Statement::Utility(Utility::CompactTable {
+            table: "items".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_sql("compact items;").unwrap(),
+        Statement::Utility(Utility::CompactTable {
+            table: "items".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_sql(r#"COMPACT TABLE "my items""#).unwrap(),
+        Statement::Utility(Utility::CompactTable {
+            table: "my items".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_sql(r#"COMPACT "table""#).unwrap(),
+        Statement::Utility(Utility::CompactTable {
+            table: "table".to_owned(),
+        })
+    );
+
+    assert!(parse_sql("CHECKPOINT now").is_err());
+    assert!(parse_sql("COMPACT").is_err());
+    assert!(parse_sql("COMPACT TABLE").is_err());
+    assert!(parse_sql("COMPACT TABLE a b").is_err());
+
+    // `checkpoint` and `compact` remain unreserved as column/table/alias identifiers (ADR-0054).
+    assert!(matches!(
+        parse_sql("SELECT checkpoint, compact FROM checkpoint AS compact").unwrap(),
+        Statement::Select(_)
+    ));
+}
+
+#[test]
+fn parses_fulltext_index_syntax_and_rejects_conflicts() {
+    let using_fts =
+        parse_sql("CREATE INDEX idx_fts ON products USING FULLTEXT (name, brand)").unwrap();
+    let shorthand = parse_sql("CREATE FULLTEXT INDEX idx_fts ON products (name, brand)").unwrap();
+    assert_eq!(using_fts, shorthand);
+    assert!(matches!(
+        using_fts,
+        Statement::Utility(Utility::CreateIndex(CreateIndex {
+            fulltext: true,
+            bitmap: false,
+            unique: false,
+            if_not_exists: false,
+            ..
+        }))
+    ));
+
+    let using_fts_ine =
+        parse_sql("CREATE INDEX IF NOT EXISTS idx_fts ON products USING FULLTEXT (name)").unwrap();
+    let shorthand_ine =
+        parse_sql("CREATE FULLTEXT INDEX IF NOT EXISTS idx_fts ON products (name)").unwrap();
+    assert_eq!(using_fts_ine, shorthand_ine);
+
+    assert!(parse_sql("CREATE FULLTEXT INDEX idx_bad ON products USING BITMAP (name)").is_err());
+    assert!(parse_sql("CREATE FULLTEXT INDEX idx_bad ON products USING ORDERED (name)").is_err());
+    assert!(parse_sql("CREATE UNIQUE INDEX idx_bad ON products USING FULLTEXT (name)").is_err());
+    assert!(parse_sql("CREATE UNIQUE FULLTEXT INDEX idx_bad ON products (name)").is_err());
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // explicit 1 MiB thread stack guards debug frame size
+fn max_expr_depth_fits_in_small_debug_stack() {
+    let handle = std::thread::Builder::new()
+        .name("parser-stack-guard".to_owned())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let nested_expr = format!(
+                "{}1{}",
+                "(".repeat(crate::limits::MAX_EXPR_DEPTH - 1),
+                ")".repeat(crate::limits::MAX_EXPR_DEPTH - 1),
+            );
+            assert!(super::parse_sql_expr(&nested_expr).is_ok());
+
+            let nested_select = format!(
+                "SELECT {}1{}",
+                "(".repeat(crate::limits::MAX_EXPR_DEPTH - 2),
+                ")".repeat(crate::limits::MAX_EXPR_DEPTH - 2),
+            );
+            assert!(parse_sql(&nested_select).is_ok());
+
+            let too_deep = format!(
+                "SELECT {}1{}",
+                "(".repeat(crate::limits::MAX_EXPR_DEPTH),
+                ")".repeat(crate::limits::MAX_EXPR_DEPTH),
+            );
+            assert!(parse_sql(&too_deep).is_err());
+        })
+        .expect("spawn bounded-stack parser thread");
+    handle
+        .join()
+        .expect("parser thread must not overflow 1 MiB stack");
+}
+
+#[test]
+fn nested_is_true_between_in_and_any_do_not_blow_up_ast() {
+    // 1. Nested `IS TRUE` depth 28 (would have been 2^28 nodes with lhs cloning).
+    let mut s = "true".to_owned();
+    for _ in 0..28 {
+        s = format!("({s} IS TRUE)");
+    }
+    assert!(parse_sql(&format!("SELECT {s}")).is_ok());
+
+    // 2. Nested `BETWEEN`, `IN (...)`, and `= ANY(ARRAY[...])` depth 24.
+    let mut b = "1".to_owned();
+    for _ in 0..24 {
+        b = format!("({b} BETWEEN 0 AND 2)");
+    }
+    assert!(parse_sql(&format!("SELECT {b}")).is_ok());
+
+    let mut in_expr = "1".to_owned();
+    for _ in 0..24 {
+        in_expr = format!("({in_expr} IN (1, 2, 3))");
+    }
+    assert!(parse_sql(&format!("SELECT {in_expr}")).is_ok());
+
+    let mut any_expr = "1".to_owned();
+    for _ in 0..24 {
+        any_expr = format!("({any_expr} = ANY(ARRAY[1, 2, 3]))");
+    }
+    assert!(parse_sql(&format!("SELECT {any_expr}")).is_ok());
+
+    // 3. Leaf columns still expand to Cmp/And/Or for index pushdown.
+    let Statement::Select(sel) = parse_sql("SELECT * FROM t WHERE a BETWEEN 1 AND 10").unwrap()
+    else {
+        panic!("expected select");
+    };
+    assert!(matches!(sel.filter, Some(super::SqlExpr::And(_, _))));
+
+    let Statement::Select(sel) = parse_sql("SELECT * FROM t WHERE a IN (1, 2, 3)").unwrap() else {
+        panic!("expected select");
+    };
+    assert!(matches!(sel.filter, Some(super::SqlExpr::Or(_, _))));
+
+    // 4. Exceeding MAX_AST_NODES returns a clean error instead of unbounded allocation.
+    let mut big_or = String::from("SELECT * FROM t WHERE 1 = 1");
+    for _ in 0..(crate::limits::MAX_AST_NODES / 2 + 100) {
+        big_or.push_str(" OR 1 = 1");
+    }
+    let err = parse_sql(&big_or).unwrap_err();
+    assert!(
+        err.to_string().contains("maximum complexity"),
+        "unexpected error: {err}"
+    );
+
+    // 5. Exceeding MAX_TOKENS is rejected cleanly in the lexer before allocating a huge Vec.
+    let too_many_tokens = "(".repeat(crate::limits::MAX_TOKENS + 16);
+    let err = parse_sql(&too_many_tokens).unwrap_err();
+    assert!(
+        err.to_string().contains("maximum token limit"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn bulk_insert_values_flat_literals_and_limits() {
+    // 1. 5,000 rows x 16 flat scalar columns (80,000 cells, ~175k tokens) parses cleanly
+    // without exhausting Limit::AstNodes, preserving exact literal/decimal/default ASTs.
+    let mut bulk = String::from("INSERT INTO facts VALUES ");
+    for i in 0..5_000 {
+        if i > 0 {
+            bulk.push_str(", ");
+        }
+        bulk.push_str(&format!(
+                "({i}, -1, 100, 3, 1700000000, 42000, 5, 0.25, true, 'paid', 'tag-1', 'lbl', NULL, -9.5, DEFAULT, $1)"
+            ));
+    }
+    let Statement::Insert {
+        source: super::InsertSource::Values(rows),
+        ..
+    } = parse_sql(&bulk).expect("5000x16 flat INSERT VALUES must parse")
+    else {
+        panic!("expected INSERT VALUES");
+    };
+    assert_eq!(rows.len(), 5_000);
+    assert_eq!(rows[0].len(), 16);
+    assert!(matches!(
+        rows[0][0],
+        super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Int32(0)))
+    ));
+    assert!(matches!(
+        rows[0][1],
+        super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Int32(-1)))
+    ));
+    assert!(matches!(rows[0][7], super::InsertValue::DecimalText(_)));
+    assert!(matches!(
+        rows[0][12],
+        super::InsertValue::Expr(super::SqlExpr::Literal(rizzdb_core::Value::Null))
+    ));
+    assert!(matches!(rows[0][13], super::InsertValue::DecimalText(ref s) if s == "-9.5"));
+    assert!(matches!(rows[0][14], super::InsertValue::Default));
+    assert!(matches!(
+        rows[0][15],
+        super::InsertValue::Expr(super::SqlExpr::Param(1))
+    ));
+
+    // 2. Compound expressions inside VALUES still count toward Limit::AstNodes.
+    let mut complex = String::from("INSERT INTO t VALUES ");
+    for i in 0..(crate::limits::MAX_AST_NODES / 4 + 100) {
+        if i > 0 {
+            complex.push_str(", ");
+        }
+        complex.push_str("(1 + 2)");
+    }
+    let err = parse_sql(&complex).unwrap_err();
+    assert!(
+        err.to_string().contains("maximum complexity"),
+        "unexpected error: {err}"
+    );
+
+    // 3. VALUES rows exceeding Limit::Columns fail cleanly.
+    let wide_row = vec!["1"; crate::limits::MAX_COLUMNS + 1].join(", ");
+    let err = parse_sql(&format!("INSERT INTO t VALUES ({wide_row})")).unwrap_err();
+    assert!(
+        err.to_string().contains("maximum column limit"),
+        "unexpected error: {err}"
+    );
+}

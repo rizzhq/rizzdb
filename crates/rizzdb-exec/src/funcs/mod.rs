@@ -1,0 +1,220 @@
+//! Scalar SQL functions, string/math/JSON/array helpers, and pattern matching (`ADR-0062`).
+
+use std::cmp::Ordering;
+
+mod array;
+mod core_str;
+mod helpers;
+mod math_pg;
+#[cfg(test)]
+mod tests;
+
+use rizzdb_core::ctx::{Reservation, Resources};
+use rizzdb_core::{DataType, Error, Result, Value};
+
+pub use self::array::format_pg_array_values;
+pub(crate) use self::array::{
+    build_multidim_array, build_pg_array_values, eval_array_position, eval_array_subscript_text,
+    infer_array_elem_type,
+};
+pub use self::helpers::format_pg_array_element;
+pub(crate) use self::helpers::parse_pg_array_metered;
+
+#[inline(never)]
+pub(super) fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}
+
+pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
+    rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type()
+}
+
+/// Type-checked SQL comparison: `NULL` is `Ok(None)`, incompatible types are an error, and
+/// decimals of different scales compare exactly (ADR-0026).
+pub(super) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
+    a.sql_cmp_mixed(b)
+}
+
+/// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
+/// arguments lazily, is the evaluator's).
+pub const SCALAR_FUNCTIONS: [&str; 108] = [
+    "ABS",
+    "ARRAY_APPEND",
+    "ARRAY_CAT",
+    "ARRAY_LENGTH",
+    "ARRAY_LOWER",
+    "ARRAY_NDIMS",
+    "ARRAY_POSITION",
+    "ARRAY_PREPEND",
+    "ARRAY_TO_STRING",
+    "ARRAY_UPPER",
+    "BTRIM",
+    "CARDINALITY",
+    "CEIL",
+    "CEILING",
+    "CHARACTER_LENGTH",
+    "CHAR_LENGTH",
+    "COL_DESCRIPTION",
+    "CONCAT",
+    "CONCAT_OP",
+    "CONCAT_WS",
+    "CURRENT_DATABASE",
+    "CURRENT_DATE",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "CURRENT_SETTING",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DATE_PART",
+    "DATE_TRUNC",
+    "EXP",
+    "EXTRACT",
+    "FLOOR",
+    "FORMAT_TYPE",
+    "GEN_RANDOM_UUID",
+    "GREATEST",
+    "IS_DISTINCT_FROM",
+    "IS_NOT_DISTINCT_FROM",
+    "JSONB_BUILD_OBJECT",
+    "JSON_BOOL",
+    "JSON_BUILD_OBJECT",
+    "JSON_EXTRACT",
+    "JSON_FIELD",
+    "JSON_FIELD_TEXT",
+    "JSON_FLOAT",
+    "JSON_INT",
+    "JSON_TEXT",
+    "LEAST",
+    "LEFT",
+    "LENGTH",
+    "LN",
+    "LOWER",
+    "LTRIM",
+    "MOD",
+    "NOW",
+    "NULLIF",
+    "OBJ_DESCRIPTION",
+    "OCTET_LENGTH",
+    "PG_ANY_EQ",
+    "PG_ARRAY",
+    "PG_ARRAY_INDEX",
+    "PG_ARRAY_SUBQUERY",
+    "PG_BACKEND_PID",
+    "PG_BETWEEN",
+    "PG_CMP_ALL_ARRAY",
+    "PG_CMP_ALL_LIST",
+    "PG_CMP_ANY_ARRAY",
+    "PG_CMP_ANY_LIST",
+    "PG_COLLATION_IS_VISIBLE",
+    "PG_ENCODING_TO_CHAR",
+    "PG_GET_EXPR",
+    "PG_GET_SERIAL_SEQUENCE",
+    "PG_GET_STATISTICSOBJDEF_COLUMNS",
+    "PG_GET_TRIGGERDEF",
+    "PG_GET_USERBYID",
+    "PG_ILIKE_ESCAPE",
+    "PG_IN_LIST",
+    "PG_IS_FALSE",
+    "PG_IS_NOT_FALSE",
+    "PG_IS_NOT_TRUE",
+    "PG_IS_TRUE",
+    "PG_LIKE_ESCAPE",
+    "PG_PARTITION_ROOT",
+    "PG_REGEX_IMATCH",
+    "PG_REGEX_MATCH",
+    "PG_RELATION_IS_PUBLISHABLE",
+    "PG_TABLE_IS_VISIBLE",
+    "PG_TYPEOF",
+    "PG_TYPE_IS_VISIBLE",
+    "POSITION",
+    "POW",
+    "POWER",
+    "QUOTE_IDENT",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
+    "ROUND",
+    "RTRIM",
+    "SESSION_USER",
+    "SQRT",
+    "STRING_TO_ARRAY",
+    "STRPOS",
+    "SUBSTR",
+    "SUBSTRING",
+    "TO_REGTYPE",
+    "TRIM",
+    "UPPER",
+    "VERSION",
+];
+
+/// Whether [`eval_scalar`] implements `name`.
+#[must_use]
+pub fn is_scalar(name: &str) -> bool {
+    SCALAR_FUNCTIONS.binary_search(&name).is_ok()
+}
+
+/// The functions that read the system catalog: the old engine evaluates them itself, and the
+/// new engine leaves a statement calling one uncovered until system tables are its scan
+/// sources.
+pub const CATALOG_FUNCTIONS: [&str; 14] = [
+    "PG_GET_CONSTRAINTDEF",
+    "PG_GET_INDEXDEF",
+    "PG_REGCLASS",
+    "TO_REGCLASS",
+    "TO_REGNAMESPACE",
+    "PG_PARTITION_ANCESTORS",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "PG_TABLE_IS_VISIBLE",
+    "PG_GET_SERIAL_SEQUENCE",
+    "NEXTVAL",
+    "CURRVAL",
+    "SETVAL",
+    "LASTVAL",
+];
+
+/// Evaluates the scalar function `name` on argument values: one implementation per function
+/// for both engines. Memory, cancellation and the statement time come from `rc` (ADR-0080).
+///
+/// # Errors
+///
+/// The function's SQL error, `MemoryBudgetExceeded` or the cancel reason.
+pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Value> {
+    if let Some(res) = core_str::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = math_pg::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = array::try_eval(name, args, rc) {
+        return res;
+    }
+    match name {
+        "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
+            "aggregate function STRING_AGG is not allowed in this clause",
+        )),
+        _ => Err(invalid(format!("unknown scalar function {name:?}"))),
+    }
+}
+
+/// Hard ceiling on a single dynamically constructed scalar string/array/JSON result.
+pub const MAX_SCALAR_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Checks cancellation, enforces both the active [`QueryMemoryPool`] and the per-value
+/// hard ceiling before allocating a dynamically constructed scalar string/buffer, and returns
+/// a guard that refunds transient bytes once the intermediate buffer is dropped.
+pub(super) fn reserve_scalar_bytes(rc: &dyn Resources, bytes: usize) -> Result<Reservation<'_>> {
+    rc.check_cancel()?;
+    let mut guard = Reservation::new(rc);
+    guard.grow(bytes)?;
+    if bytes > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: bytes,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
+    }
+    Ok(guard)
+}

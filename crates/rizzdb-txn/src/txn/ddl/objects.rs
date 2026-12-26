@@ -1,0 +1,1143 @@
+//! Transactional view, schema, sequence, and `TRUNCATE TABLE` DDL.
+
+use super::*;
+
+impl<'e> Txn<'e> {
+    /// Stages `CREATE [OR REPLACE] VIEW` inside this transaction (`ADR-0060`).
+    pub fn create_view(&mut self, def: rizzdb_core::ViewDef, or_replace: bool) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        if def.name.is_empty() || def.sql.trim().is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "view name and SQL definition must be non-empty".to_owned(),
+            });
+        }
+        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        if !self.schema_exists(schema) {
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{schema}\" does not exist"),
+            });
+        }
+        if self.table_unguarded(&def.name).is_ok() || self.sequence_def(&def.name).is_some() {
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        if !or_replace && self.view(&def.name).is_some() {
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_view(crate::catalog::ViewEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(def.name.to_ascii_lowercase()),
+            def: Some(Arc::new(def.clone())),
+        });
+        s.ops.push(CatalogChange::CreateView(def));
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `DROP VIEW [IF EXISTS]` inside this transaction (`ADR-0060`).
+    /// Returns `true` if a view was dropped, `false` if `if_exists` was set and no view existed.
+    pub fn drop_view(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        if self.view(name).is_none() {
+            if self.table_unguarded(name).is_ok() {
+                return Err(Error::InvalidQuery {
+                    message: format!("\"{name}\" is not a view"),
+                });
+            }
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_view(crate::catalog::ViewEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(name.to_ascii_lowercase()),
+            def: None,
+        });
+        s.ops.push(CatalogChange::DropView {
+            name: name.to_owned(),
+        });
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `CREATE SCHEMA [IF NOT EXISTS]` inside this transaction.
+    pub fn create_schema(&mut self, name: &str, if_not_exists: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        let lower = name.to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "schema name must be non-empty".to_owned(),
+            });
+        }
+        if lower.starts_with("pg_") || lower == "information_schema" {
+            return Err(Error::InvalidQuery {
+                message: format!("unacceptable schema name \"{name}\": reserved prefix"),
+            });
+        }
+        if self.schema_exists(&lower) {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{name}\" already exists"),
+            });
+        }
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(lower.as_str()),
+            live: true,
+        });
+        s.ops.push(CatalogChange::CreateSchema { name: lower });
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `DROP SCHEMA [IF EXISTS] <name> [CASCADE | RESTRICT]` inside this transaction
+    /// (`ADR-0099`).
+    pub fn drop_schema(&mut self, name: &str, if_exists: bool, cascade: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "public" | "pg_catalog" | "information_schema"
+        ) || lower.starts_with("pg_")
+        {
+            return Err(Error::InvalidQuery {
+                message: format!("cannot drop system schema \"{name}\""),
+            });
+        }
+        if !self.schema_exists(&lower) {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{name}\" does not exist"),
+            });
+        }
+        let tables_in_schema: Vec<TableId> = self
+            .live_tables()
+            .into_iter()
+            .filter(|t| {
+                rizzdb_core::split_schema_name(&t.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|t| t.id)
+            .collect();
+        let views_in_schema: Vec<String> = self
+            .live_views()
+            .into_iter()
+            .filter(|v| {
+                rizzdb_core::split_schema_name(&v.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|v| v.name.clone())
+            .collect();
+        let seqs_in_schema: Vec<String> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|sq| {
+                rizzdb_core::split_schema_name(&sq.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|sq| sq.name.clone())
+            .collect();
+        if !cascade
+            && (!tables_in_schema.is_empty()
+                || !views_in_schema.is_empty()
+                || !seqs_in_schema.is_empty())
+        {
+            return Err(Error::DependentObjectsStillExist {
+                message: format!(
+                    "cannot drop schema \"{name}\" because other objects depend on it; use DROP SCHEMA ... CASCADE"
+                ),
+            });
+        }
+        let sp = self.savepoint();
+        let res = (|| -> Result<bool> {
+            // Collect all views in this schema plus cross-schema views depending on any
+            // view, table, or sequence in this schema.
+            let mut seed_views = views_in_schema;
+            for &tid in &tables_in_schema {
+                seed_views.extend(self.dependent_views_for_table(tid, None));
+            }
+            for sq in &seqs_in_schema {
+                seed_views.extend(self.dependent_views_for_sequence(sq));
+            }
+            let all_dep_views = self.transitive_dependent_views(seed_views);
+            for v in all_dep_views.into_iter().rev() {
+                let _ = self.drop_view(&v, true)?;
+            }
+            // Drop every table in the schema with CASCADE so incoming FKs from other schemas are
+            // removed atomically.
+            for tid in tables_in_schema {
+                self.drop_table_with_options(tid, true)?;
+            }
+            for sq in seqs_in_schema {
+                let _ = self.drop_sequence_with_options(&sq, true, true)?;
+            }
+            let record_undo = !self.state.savepoints.is_empty();
+            let read_ts = self.snapshot.read_ts;
+            self.check_staged_ddl_op_limit()?;
+            let _ = self.ensure_staged_ddl()?;
+            let mark = record_undo.then(|| self.capture_ddl_mark());
+            let s = self
+                .state
+                .staged_ddl
+                .as_deref_mut()
+                .expect("staged initialized");
+            let next_ver = s.version.next();
+            s.version = next_ver;
+            s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(lower.as_str()),
+                live: false,
+            });
+            s.ops.push(CatalogChange::DropSchema { name: lower });
+            if let Some(m) = mark {
+                self.state.undo.push(UndoEntry::Ddl(m));
+            }
+            Ok(true)
+        })();
+        match res {
+            Ok(dropped) => {
+                self.release_savepoint(sp);
+                Ok(dropped)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Stages `CREATE SEQUENCE [IF NOT EXISTS]` inside this transaction.
+    pub fn create_sequence(
+        &mut self,
+        def: rizzdb_core::SequenceDef,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        def.validate()?;
+        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        if !self.schema_exists(schema) {
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{schema}\" does not exist"),
+            });
+        }
+        if self.sequence_def(&def.name).is_some()
+            || self.table_unguarded(&def.name).is_ok()
+            || self.view(&def.name).is_some()
+        {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(def.name.to_ascii_lowercase()),
+                def: Some(Arc::new(def.clone())),
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::CreateSequence(def));
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `ALTER SEQUENCE` inside this transaction.
+    pub fn alter_sequence(&mut self, def: rizzdb_core::SequenceDef) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        def.validate()?;
+        if self.sequence_def(&def.name).is_none() {
+            return Err(Error::UnknownTableName {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        let key_lower = def.name.to_ascii_lowercase();
+        if let Ok(mut guard) = s.staged_seq_overrides.lock()
+            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(m) = mark.as_mut()
+        {
+            m.removed_seq_overrides.push((key_lower.clone(), prev));
+        }
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(key_lower),
+                def: Some(Arc::new(def.clone())),
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::AlterSequence(def));
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `DROP SEQUENCE [IF EXISTS]` (`RESTRICT`) inside this transaction.
+    pub fn drop_sequence(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+        self.drop_sequence_with_options(name, if_exists, false)
+    }
+
+    /// Stages `DROP SEQUENCE [IF EXISTS] ... [CASCADE | RESTRICT]` inside this transaction
+    /// (`ADR-0099`).
+    ///
+    /// Internal sequences backing a live `GENERATED ... AS IDENTITY` column cannot be dropped
+    /// directly even with `CASCADE`. For `SERIAL`/standalone sequences, `RESTRICT` fails with
+    /// `2BP01` if any live table column owns the sequence or references it in its `DEFAULT`
+    /// expression, or if any live view depends on it; `CASCADE` clears referencing column defaults
+    /// and drops transitive dependent views atomically.
+    pub fn drop_sequence_with_options(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        let Some(seq_def) = self.sequence_def(name) else {
+            if self.table_unguarded(name).is_ok() || self.view(name).is_some() {
+                return Err(Error::InvalidQuery {
+                    message: format!("\"{name}\" is not a sequence"),
+                });
+            }
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        };
+        let canonical = seq_def.name.clone();
+        // Read-only check: identity ownership, SERIAL ownership, column DEFAULT refs, and views.
+        let live_tables = self.live_tables();
+        let mut owned_live_col: Option<(String, String)> = None;
+        let mut default_refs: Vec<(TableId, ColumnId, String, String)> = Vec::new();
+        for t in &live_tables {
+            for (cid, col) in t.live_columns() {
+                if seq_def.is_owned_by(t.id, cid, &t.name, &col.name) {
+                    if seq_def.identity.is_some() {
+                        return Err(Error::DependentObjectsStillExist {
+                            message: format!(
+                                "cannot drop sequence \"{canonical}\" because column \"{}\" of table \"{}\" requires it",
+                                col.name, t.name
+                            ),
+                        });
+                    }
+                    owned_live_col = Some((t.name.clone(), col.name.clone()));
+                }
+                if let Some(expr) = t.constraints.default_exprs.get(&cid)
+                    && default_expr_references_sequence(expr, &canonical)
+                {
+                    default_refs.push((t.id, cid, t.name.clone(), col.name.clone()));
+                }
+            }
+        }
+        let dep_views =
+            self.transitive_dependent_views(self.dependent_views_for_sequence(&canonical));
+        if !cascade {
+            if let Some((tname, cname)) = &owned_live_col {
+                return Err(Error::DependentObjectsStillExist {
+                    message: format!(
+                        "cannot drop sequence \"{canonical}\" because column \"{cname}\" of table \"{tname}\" depends on it; use DROP SEQUENCE ... CASCADE"
+                    ),
+                });
+            }
+            if let Some((_, _, tname, cname)) = default_refs.first() {
+                return Err(Error::DependentObjectsStillExist {
+                    message: format!(
+                        "cannot drop sequence \"{canonical}\" because default value for column \"{cname}\" of table \"{tname}\" depends on it; use DROP SEQUENCE ... CASCADE"
+                    ),
+                });
+            }
+            if let Some(vname) = dep_views.first() {
+                return Err(Error::DependentObjectsStillExist {
+                    message: format!(
+                        "cannot drop sequence \"{canonical}\" because view \"{vname}\" depends on it; use DROP SEQUENCE ... CASCADE"
+                    ),
+                });
+            }
+        }
+        let sp = self.savepoint();
+        let res = (|| -> Result<bool> {
+            if cascade {
+                for vname in dep_views.into_iter().rev() {
+                    let _ = self.drop_view(&vname, true)?;
+                }
+                for (tid, cid, _, _) in default_refs {
+                    let _ = self
+                        .stage_alter_table(tid, SchemaChange::DropColumnDefault { column: cid })?;
+                }
+            }
+            self.drop_sequence_raw(&canonical)?;
+            Ok(true)
+        })();
+        match res {
+            Ok(dropped) => {
+                self.release_savepoint(sp);
+                Ok(dropped)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Unconditionally stages dropping an existing sequence (used by `drop_sequence_with_options`
+    /// after dependency handling and by `drop_column` when dropping an owning column).
+    pub(super) fn drop_sequence_raw(&mut self, name: &str) -> Result<()> {
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        let key_lower = name.to_ascii_lowercase();
+        if let Ok(mut guard) = s.staged_seq_overrides.lock()
+            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(m) = mark.as_mut()
+        {
+            m.removed_seq_overrides.push((key_lower.clone(), prev));
+        }
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(key_lower),
+                def: None,
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::DropSequence {
+            name: name.to_owned(),
+        });
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Resets every sequence owned by `table_name` back to `(start_value, is_called = false)`
+    /// for `TRUNCATE ... RESTART IDENTITY`.
+    pub fn restart_owned_sequences(&mut self, table_name: &str) -> Result<()> {
+        if let Ok(tid) = self.table(table_name) {
+            return self.restart_owned_sequences_for_table(tid);
+        }
+        let owned: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|seq| {
+                seq.owned_by
+                    .as_ref()
+                    .is_some_and(|(tbl, _)| tbl.eq_ignore_ascii_case(table_name))
+            })
+            .map(|seq| {
+                let mut reset = (*seq).clone();
+                reset.last_value = reset.start_value;
+                reset.is_called = false;
+                reset
+            })
+            .collect();
+        for seq in owned {
+            self.alter_sequence(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Resets every sequence owned by `table` back to `(start_value, is_called = false)`
+    /// for `TRUNCATE ... RESTART IDENTITY` (`ADR-0099`).
+    pub fn restart_owned_sequences_for_table(&mut self, table: TableId) -> Result<()> {
+        let table_name = self.table_def(table)?.name.clone();
+        let owned: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|seq| seq.is_owned_by_table(table, &table_name))
+            .map(|seq| {
+                let mut reset = (*seq).clone();
+                reset.last_value = reset.start_value;
+                reset.is_called = false;
+                reset
+            })
+            .collect();
+        for seq in owned {
+            self.alter_sequence(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Stages metadata-level `TRUNCATE TABLE` (`RESTRICT`) inside this transaction (`ADR-0060`):
+    /// atomically drops `table` and its live indexes, creates an empty replacement table with
+    /// compacted live columns, and remaps dependent view/sequence IDs (`ADR-0099`). Returns the
+    /// replacement [`TableId`].
+    pub fn truncate_table(&mut self, table: TableId) -> Result<TableId> {
+        let pairs = self.truncate_tables(&[table], false)?;
+        Ok(pairs[0].1)
+    }
+
+    /// Stages metadata-level `TRUNCATE TABLE ... [CASCADE | RESTRICT]` inside this transaction
+    /// (`ADR-0060`, `ADR-0099`).
+    ///
+    /// With `cascade == false`, refuses with `ForeignKeyViolation` if any live table outside
+    /// `targets` holds an FK referencing any table in `targets`. With `cascade == true`, computes
+    /// the full transitive FK closure and atomically truncates every table in the closure,
+    /// remapping closure-internal FKs, persisted `ViewDef.deps`, and `SequenceDef.owned_by_id` to
+    /// the replacement `(TableId, ColumnId)` pairs.
+    ///
+    /// Returns `(old_table_id, new_table_id)` pairs for every truncated table in the closure.
+    pub fn truncate_tables(
+        &mut self,
+        targets: &[TableId],
+        cascade: bool,
+    ) -> Result<Vec<(TableId, TableId)>> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
+        let sp = self.savepoint();
+        match self.truncate_tables_inner(targets, cascade) {
+            Ok(pairs) => {
+                self.release_savepoint(sp);
+                Ok(pairs)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) fn truncate_tables_inner(
+        &mut self,
+        targets: &[TableId],
+        cascade: bool,
+    ) -> Result<Vec<(TableId, TableId)>> {
+        self.writable()?;
+        self.enter()?;
+        // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
+        struct TruncatePlan {
+            old_table: TableId,
+            old_name: String,
+            old_indexes: Vec<IndexDef>,
+            new_def: TableDef,
+            new_indexes: Vec<IndexDef>,
+            slot_map: HashMap<ColumnId, ColumnId>,
+        }
+
+        let (plans, next_table_after, next_index_after) = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let all_live = store.catalog.live_tables(ver);
+
+            // Deduplicate targets and verify all exist.
+            let mut closure: Vec<TableId> = Vec::new();
+            let mut closure_set: std::collections::HashSet<TableId> =
+                std::collections::HashSet::new();
+            for &t in targets {
+                let _ = store.catalog.table_def(ver, t)?;
+                if closure_set.insert(t) {
+                    closure.push(t);
+                }
+            }
+            if cascade {
+                // Transitive FK closure: add every live table holding an FK to any table in `closure`.
+                let mut i = 0usize;
+                while i < closure.len() {
+                    let parent = closure[i];
+                    i += 1;
+                    for other in &all_live {
+                        if !closure_set.contains(&other.id)
+                            && other
+                                .constraints
+                                .foreign_keys
+                                .iter()
+                                .any(|fk| fk.parent_table == parent)
+                        {
+                            closure_set.insert(other.id);
+                            closure.push(other.id);
+                        }
+                    }
+                }
+            } else {
+                for other in &all_live {
+                    if closure_set.contains(&other.id) {
+                        continue;
+                    }
+                    if let Some(fk) = other
+                        .constraints
+                        .foreign_keys
+                        .iter()
+                        .find(|fk| closure_set.contains(&fk.parent_table))
+                    {
+                        return Err(Error::ForeignKeyViolation {
+                            table: other.name.clone(),
+                            constraint: fk
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                        });
+                    }
+                }
+            }
+
+            // Pre-allocate replacement TableIds and column slot maps for every table in closure
+            // so FKs between truncated tables can remap both ends atomically.
+            let mut next_tid = self.state.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .tables
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                },
+                |s| s.next_table_id,
+            );
+            let mut next_idx = self.state.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .indexes
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0) as usize
+                },
+                |s| s.next_index_id as usize,
+            );
+
+            let mut old_defs: Vec<TableDef> = Vec::with_capacity(closure.len());
+            let mut new_tids: HashMap<TableId, TableId> = HashMap::with_capacity(closure.len());
+            let mut slot_maps: HashMap<TableId, HashMap<ColumnId, ColumnId>> =
+                HashMap::with_capacity(closure.len());
+            let mut new_cols_by_table: HashMap<TableId, Vec<ColumnDef>> =
+                HashMap::with_capacity(closure.len());
+
+            for &old_tid in &closure {
+                let old_def = store.catalog.table_def(ver, old_tid)?.clone();
+                let mut slot_map: HashMap<ColumnId, ColumnId> = HashMap::new();
+                let mut new_columns: Vec<ColumnDef> = Vec::new();
+                for (old_cid, col_def) in old_def.live_columns() {
+                    let new_cid =
+                        ColumnId::new(u16::try_from(new_columns.len()).map_err(|_| {
+                            Error::InvalidSchema {
+                                message: "too many columns".to_owned(),
+                            }
+                        })?);
+                    slot_map.insert(old_cid, new_cid);
+                    new_columns.push(col_def.clone());
+                }
+                let new_table_id = TableId::new(next_tid);
+                next_tid = next_tid
+                    .checked_add(1)
+                    .ok_or_else(|| Error::InvalidSchema {
+                        message: "too many tables".to_owned(),
+                    })?;
+                new_tids.insert(old_tid, new_table_id);
+                slot_maps.insert(old_tid, slot_map);
+                new_cols_by_table.insert(old_tid, new_columns);
+                old_defs.push(old_def);
+            }
+
+            let mut plans: Vec<TruncatePlan> = Vec::with_capacity(old_defs.len());
+            for old_def in old_defs {
+                let old_tid = old_def.id;
+                let new_table_id = new_tids[&old_tid];
+                let slot_map = &slot_maps[&old_tid];
+                let remap = |c: ColumnId| -> ColumnId {
+                    *slot_map
+                        .get(&c)
+                        .expect("live table key/index references live column")
+                };
+                let old_idx_ids = store.catalog.live_indexes_of(ver, old_tid);
+                let old_idx_defs: Vec<IndexDef> = old_idx_ids
+                    .iter()
+                    .map(|&id| {
+                        store
+                            .catalog
+                            .index_def(ver, id)
+                            .expect("live index exists")
+                            .clone()
+                    })
+                    .collect();
+                let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|&c| remap(c)).collect();
+                let mut new_default_exprs = std::collections::BTreeMap::new();
+                for (&old_cid, expr_sql) in &old_def.constraints.default_exprs {
+                    if let Some(&new_cid) = slot_map.get(&old_cid) {
+                        new_default_exprs.insert(new_cid, expr_sql.clone());
+                    }
+                }
+                for (&old_cid, default_val) in &old_def.evolution.defaults {
+                    if *default_val != Value::Null
+                        && let Some(&new_cid) = slot_map.get(&old_cid)
+                    {
+                        new_default_exprs
+                            .entry(new_cid)
+                            .or_insert_with(|| default_val.to_sql_literal());
+                    }
+                }
+                let new_foreign_keys = old_def
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| {
+                        let columns = fk.columns.iter().map(|&c| remap(c)).collect();
+                        let (parent_table, parent_columns) = if let Some(&new_parent) =
+                            new_tids.get(&fk.parent_table)
+                        {
+                            let pmap = &slot_maps[&fk.parent_table];
+                            (
+                                new_parent,
+                                fk.parent_columns
+                                    .iter()
+                                    .map(|&c| {
+                                        *pmap.get(&c).expect("FK parent column is a live column")
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            (fk.parent_table, fk.parent_columns.clone())
+                        };
+                        rizzdb_core::ForeignKeyConstraint {
+                            name: fk.name.clone(),
+                            columns,
+                            parent_table,
+                            parent_columns,
+                            on_delete: fk.on_delete,
+                            on_update: fk.on_update,
+                        }
+                    })
+                    .collect();
+                let mut new_type_bounds = std::collections::BTreeMap::new();
+                for (&old_cid, &bound) in &old_def.constraints.type_bounds {
+                    if let Some(&new_cid) = slot_map.get(&old_cid) {
+                        new_type_bounds.insert(new_cid, bound);
+                    }
+                }
+                let new_constraints = TableConstraints {
+                    default_exprs: new_default_exprs,
+                    checks: old_def.constraints.checks.clone(),
+                    foreign_keys: new_foreign_keys,
+                    type_bounds: new_type_bounds,
+                };
+                let live_old_idxs: Vec<&IndexDef> = old_idx_defs
+                    .iter()
+                    .filter(|idx| store.catalog.index_failed(ver, idx.id).is_none())
+                    .collect();
+                let ordered_old_idxs: Vec<&IndexDef> =
+                    if let Some(old_pk_id) = old_def.primary_key_index {
+                        let mut v = Vec::with_capacity(live_old_idxs.len());
+                        if let Some(&pk_ix) = live_old_idxs.iter().find(|ix| ix.id == old_pk_id) {
+                            v.push(pk_ix);
+                        }
+                        v.extend(live_old_idxs.into_iter().filter(|ix| ix.id != old_pk_id));
+                        v
+                    } else {
+                        live_old_idxs
+                    };
+                let base_idx = next_idx;
+                let new_pk_index_id = if new_pk.is_empty() {
+                    None
+                } else {
+                    Some(IndexId::new(u32::try_from(base_idx).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?))
+                };
+                let new_columns = new_cols_by_table.remove(&old_tid).expect("columns built");
+                let new_def = TableDef {
+                    id: new_table_id,
+                    name: old_def.name.clone(),
+                    columns: new_columns,
+                    primary_key: new_pk,
+                    primary_key_index: new_pk_index_id,
+                    storage: old_def.storage,
+                    evolution: Default::default(),
+                    constraints: new_constraints,
+                };
+                new_def.validate()?;
+
+                let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(ordered_old_idxs.len());
+                for old_idx in ordered_old_idxs {
+                    let offset = new_idx_defs.len();
+                    let new_idx_id =
+                        IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
+                            Error::InvalidSchema {
+                                message: "too many indexes".to_owned(),
+                            }
+                        })?);
+                    let kind = match &old_idx.kind {
+                        IndexKind::Bitmap { columns } => IndexKind::Bitmap {
+                            columns: columns
+                                .iter()
+                                .map(|bc| rizzdb_core::BitmapColumn {
+                                    column: remap(bc.column),
+                                    bands: bc.bands.clone(),
+                                })
+                                .collect(),
+                        },
+                        IndexKind::Ordered {
+                            columns,
+                            desc,
+                            unique,
+                        } => IndexKind::Ordered {
+                            columns: columns.iter().map(|&c| remap(c)).collect(),
+                            desc: desc.clone(),
+                            unique: *unique,
+                        },
+                        IndexKind::Fulltext { columns } => IndexKind::Fulltext {
+                            columns: columns.iter().map(|&c| remap(c)).collect(),
+                        },
+                        IndexKind::JsonBitmap { column } => IndexKind::JsonBitmap {
+                            column: remap(*column),
+                        },
+                    };
+                    let new_idx = IndexDef {
+                        id: new_idx_id,
+                        name: old_idx.name.clone(),
+                        table: new_table_id,
+                        kind,
+                    };
+                    new_idx.validate(&new_def)?;
+                    new_idx_defs.push(new_idx);
+                }
+                next_idx += new_idx_defs.len();
+                plans.push(TruncatePlan {
+                    old_table: old_tid,
+                    old_name: old_def.name.clone(),
+                    old_indexes: old_idx_defs,
+                    new_def,
+                    new_indexes: new_idx_defs,
+                    slot_map: slot_map.clone(),
+                });
+            }
+            (
+                plans,
+                next_tid,
+                u32::try_from(next_idx).map_err(|_| Error::InvalidSchema {
+                    message: "too many indexes".to_owned(),
+                })?,
+            )
+        };
+
+        // Discard any uncommitted writes / own_keys / indexes buffered for each truncated table.
+        for plan in &plans {
+            let old_tid = plan.old_table;
+            let table_rows: Vec<(RowId, Option<Key>)> = {
+                let def = self.def_of(old_tid)?.clone();
+                self.state
+                    .overlay
+                    .unspilled_writes()
+                    .range((old_tid, RowId::new(0))..)
+                    .take_while(|((wt, _), _)| *wt == old_tid)
+                    .map(|((_, rid), op)| {
+                        let key = match op {
+                            WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
+                                def.key_of(r)
+                            }
+                            WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                        };
+                        (*rid, key)
+                    })
+                    .collect()
+            };
+            for (rid, key) in table_rows {
+                self.remove_write_and_own_key(old_tid, rid, key.as_ref())?;
+                self.state.indexes.forget_with_undo(
+                    old_tid,
+                    rid,
+                    !self.state.savepoints.is_empty(),
+                );
+            }
+        }
+
+        // Build ephemeral tables before staging catalog ops.
+        let mut ephemerals: Vec<Arc<Table>> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let ephemeral = Arc::new(Table::new(
+                plan.new_def.id,
+                Arc::new(crate::table::EphemeralTable::new(
+                    &plan.new_def,
+                    self.snapshot.read_ts,
+                )),
+                None,
+            ));
+            for idx_def in &plan.new_indexes {
+                if idx_def.is_ordered() {
+                    ephemeral
+                        .sink
+                        .index_added(idx_def, &plan.new_def, self.snapshot.read_ts)?;
+                    ephemeral.sink.index_backfilled(idx_def.id);
+                    ephemeral.sink.set_index_complete(idx_def.id);
+                }
+            }
+            ephemerals.push(ephemeral);
+        }
+
+        let pairs: Vec<(TableId, TableId)> =
+            plans.iter().map(|p| (p.old_table, p.new_def.id)).collect();
+        let remap_lookup: HashMap<TableId, (TableId, HashMap<ColumnId, ColumnId>, String)> = plans
+            .iter()
+            .map(|p| {
+                (
+                    p.old_table,
+                    (p.new_def.id, p.slot_map.clone(), p.old_name.clone()),
+                )
+            })
+            .collect();
+
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        {
+            let s = self
+                .state
+                .staged_ddl
+                .as_deref_mut()
+                .expect("staged initialized");
+            let next_ver = s.version.next();
+            s.version = next_ver;
+            s.next_table_id = next_table_after;
+            s.next_index_id = next_index_after;
+
+            // Drop all old indexes and old tables first.
+            for plan in &plans {
+                for old_idx in &plan.old_indexes {
+                    s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        change: Lifecycle::DropIndex(old_idx.id),
+                    });
+                    s.ops.push(CatalogChange::DropIndex { index: old_idx.id });
+                }
+                s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    change: Lifecycle::DropTable(plan.old_table),
+                });
+                s.ops.push(CatalogChange::DropTable {
+                    table: plan.old_table,
+                });
+            }
+
+            // Create all replacement tables and indexes.
+            for (plan, ephemeral) in plans.into_iter().zip(ephemerals) {
+                let new_table_id = plan.new_def.id;
+                s.created_tables.insert(new_table_id);
+                if let Some(m) = mark.as_mut() {
+                    m.added_created_tables.push(new_table_id);
+                }
+                s.overlay.add_table(
+                    CatalogEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        def: std::sync::Arc::new(plan.new_def.clone()),
+                    },
+                    ephemeral,
+                );
+                let mut new_indexes_iter = plan.new_indexes.into_iter();
+                if plan.new_def.primary_key_index.is_some() {
+                    let pk_idx = new_indexes_iter
+                        .next()
+                        .expect("keyed table remaps its primary key index first");
+                    let pk_idx_id = pk_idx.id;
+                    s.overlay.catalog.add_index(IndexEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        def: pk_idx.clone(),
+                    });
+                    s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        change: Lifecycle::IndexReady(pk_idx_id),
+                    });
+                    s.ops.push(CatalogChange::CreateTableWithIndexes {
+                        table: plan.new_def,
+                        indexes: vec![pk_idx],
+                    });
+                } else {
+                    s.ops.push(CatalogChange::CreateTable(plan.new_def));
+                }
+                for new_idx in new_indexes_iter {
+                    let new_idx_id = new_idx.id;
+                    let is_ordered = new_idx.is_ordered();
+                    s.overlay.catalog.add_index(IndexEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        def: new_idx.clone(),
+                    });
+                    s.ops.push(CatalogChange::CreateIndex(new_idx));
+                    if is_ordered {
+                        s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: read_ts,
+                            version: next_ver,
+                            change: Lifecycle::IndexReady(new_idx_id),
+                        });
+                        s.ops.push(CatalogChange::IndexReady { index: new_idx_id });
+                    }
+                }
+            }
+        }
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+
+        // Remap persisted ViewDef.deps referencing any truncated (old_tid, old_cid) to
+        // (new_tid, new_cid) so view dependency tracking survives TRUNCATE (ADR-0099).
+        let views_to_remap: Vec<rizzdb_core::ViewDef> = self
+            .live_views()
+            .into_iter()
+            .filter_map(|v| {
+                let mut changed = false;
+                let mut updated = (*v).clone();
+                for dep in &mut updated.deps {
+                    if let rizzdb_core::ViewDep::Table {
+                        table_id,
+                        column_id,
+                    } = dep
+                        && let Some((new_tid, smap, _)) = remap_lookup.get(table_id)
+                    {
+                        *table_id = *new_tid;
+                        if let Some(cid) = column_id
+                            && let Some(&new_cid) = smap.get(cid)
+                        {
+                            *cid = new_cid;
+                        }
+                        changed = true;
+                    }
+                }
+                changed.then_some(updated)
+            })
+            .collect();
+        for updated_view in views_to_remap {
+            self.create_view(updated_view, true)?;
+        }
+
+        // Remap persisted SequenceDef.owned_by_id referencing any truncated (old_tid, old_cid)
+        // to (new_tid, new_cid) (ADR-0099).
+        let seqs_to_remap: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter_map(|seq| {
+                if let Some((old_tid, old_cid)) = seq.owned_by_id
+                    && let Some((new_tid, smap, _)) = remap_lookup.get(&old_tid)
+                {
+                    let mut updated = (*seq).clone();
+                    updated.owned_by_id = smap.get(&old_cid).map(|&new_cid| (*new_tid, new_cid));
+                    return Some(updated);
+                }
+                None
+            })
+            .collect();
+        for updated_seq in seqs_to_remap {
+            self.alter_sequence(updated_seq)?;
+        }
+
+        Ok(pairs)
+    }
+}
