@@ -77,6 +77,7 @@ impl BlockBloom {
 /// - `err1_mask`: bit `j` (`0..=L`) is set iff prefix can reach `q[..j]` using 1 edit
 /// - `trans_pos`: if `< L - 1`, we just consumed `q[trans_pos + 1]` from exact state `trans_pos`
 ///   and will reach `(trans_pos + 2, 1 edit)` on next byte `q[trans_pos]` (`u8::MAX` = none)
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lev1State {
     exact_pos: u8,
@@ -85,10 +86,12 @@ pub(crate) struct Lev1State {
 }
 
 /// Zero-dependency Damerau-Levenshtein distance-1 automaton over normalized ASCII query bytes.
+#[allow(dead_code)]
 pub(crate) struct Lev1Automaton<'a> {
     query: &'a [u8],
 }
 
+#[allow(dead_code)]
 impl<'a> Lev1Automaton<'a> {
     /// Creates an automaton for `query` (returns `None` if `query.len() > 30`).
     #[inline]
@@ -284,6 +287,53 @@ where
             && !visit(s)
         {
             return;
+        }
+    }
+}
+
+/// Returns `true` iff `a` and `b` are within Damerau-Levenshtein edit distance `<= 1` over
+/// Unicode scalar values (handling arbitrary token lengths and non-ASCII text without allocation).
+pub(crate) fn is_damerau_lev1_chars(a: &str, b: &str) -> bool {
+    // At most one UTF-8 scalar (<= 4 bytes) can differ in length.
+    if a.len().abs_diff(b.len()) > 4 {
+        return false;
+    }
+    let mut ca = a.chars();
+    let mut cb = b.chars();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return false,
+            (Some(_), None) => return ca.next().is_none(),
+            (None, Some(_)) => return cb.next().is_none(),
+            (Some(x), Some(y)) => {
+                let ra = ca.as_str();
+                let rb = cb.as_str();
+                // 1. Substitution: remaining suffixes match identically.
+                if ra == rb {
+                    return true;
+                }
+                // 2. Deletion from `a` (skip `x`): `ra` equals `y` + `rb`.
+                if let Some(rest_a) = ra.strip_prefix(y)
+                    && rest_a == rb
+                {
+                    return true;
+                }
+                // 3. Insertion into `a` (skip `y`): `rb` equals `x` + `ra`.
+                if let Some(rest_b) = rb.strip_prefix(x)
+                    && rest_b == ra
+                {
+                    return true;
+                }
+                // 4. Adjacent transposition: `ra` starts with `y`, `rb` starts with `x`, rest equal.
+                if let Some(rest_a) = ra.strip_prefix(y)
+                    && let Some(rest_b) = rb.strip_prefix(x)
+                    && rest_a == rest_b
+                {
+                    return true;
+                }
+                return false;
+            }
         }
     }
 }

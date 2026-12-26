@@ -464,7 +464,9 @@ impl Txn<'_> {
         columns: &[ColumnId],
         json_projs: &[rizzdb_core::JsonPathProj],
     ) -> Result<Batch> {
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         if columns.is_empty() && json_projs.is_empty() {
+            budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
             return Ok(Batch {
                 row_ids: ids.to_vec(),
                 columns: Vec::new(),
@@ -478,7 +480,6 @@ impl Txn<'_> {
         // Projected `multi_get`s of at most a work batch each (the storage may decode only
         // `columns` and shredded `json_projs`), polling cancellation and charging the query's
         // memory pool between them.
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut out: Option<Batch> = None;
         for part in ids.chunks(self.engine.work_batch().max(1)) {
             budget.grow(0)?;
@@ -493,10 +494,10 @@ impl Txn<'_> {
             if let Some(missing) = first_missing(part, batch.row_ids.iter().copied()) {
                 return Err(self.missing_index_row(missing).expect_err("never a row"));
             }
+            budget.grow(rizzdb_core::query_memory::batch_bytes(&batch))?;
             match &mut out {
                 None => out = Some(batch),
                 Some(dst) => {
-                    budget.grow(rizzdb_core::query_memory::batch_bytes(&batch))?;
                     let n = batch.row_ids.len();
                     dst.row_ids.extend_from_slice(&batch.row_ids);
                     for (col, src) in dst.columns.iter_mut().zip(&batch.columns) {
@@ -569,19 +570,30 @@ impl Txn<'_> {
                     columns: empty_cols(),
                 });
             }
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>() * 2))?;
             let mut sorted: Vec<RowId> = ids.to_vec();
             sorted.sort_unstable();
             sorted.dedup();
-            let mut committed_ids = Vec::with_capacity(sorted.len());
+            let mut committed_ids = Vec::with_capacity(sorted.len().min(4096));
             let mut own_buf: Vec<(RowId, std::borrow::Cow<'_, Row>)> = Vec::new();
-            for id in sorted {
+            for (idx, id) in sorted.into_iter().enumerate() {
+                if (idx & 0xff) == 0 {
+                    self.check_cancel()?;
+                }
                 match self.state.overlay.get(table, id)? {
                     Some(std::borrow::Cow::Borrowed(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
-                    )) => own_buf.push((id, std::borrow::Cow::Borrowed(row))),
+                    )) => {
+                        budget.grow(32)?;
+                        own_buf.push((id, std::borrow::Cow::Borrowed(row)));
+                    }
                     Some(std::borrow::Cow::Owned(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
-                    )) => own_buf.push((id, std::borrow::Cow::Owned(row))),
+                    )) => {
+                        budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
+                        own_buf.push((id, std::borrow::Cow::Owned(row)));
+                    }
                     Some(_) => {}
                     None => committed_ids.push(id),
                 }
@@ -592,24 +604,49 @@ impl Txn<'_> {
                     columns: empty_cols(),
                 }
             } else {
-                self.reader_of(table).multi_get_columns_with_json(
-                    self.snapshot.read_ts,
-                    &committed_ids,
-                    &def,
-                    columns,
-                    json_projs,
-                    crate::table::ReadCache::Fill,
-                )?
+                let reader = self.reader_of(table);
+                let chunk_len = self.engine.work_batch().max(1);
+                let mut acc: Option<Batch> = None;
+                for part in committed_ids.chunks(chunk_len) {
+                    budget.grow(0)?;
+                    let batch = reader.multi_get_columns_with_json(
+                        self.snapshot.read_ts,
+                        part,
+                        &def,
+                        columns,
+                        json_projs,
+                        crate::table::ReadCache::Fill,
+                    )?;
+                    budget.grow(rizzdb_core::query_memory::batch_bytes(&batch))?;
+                    match &mut acc {
+                        None => acc = Some(batch),
+                        Some(dst) => {
+                            let n = batch.row_ids.len();
+                            dst.row_ids.extend_from_slice(&batch.row_ids);
+                            for (col, src) in dst.columns.iter_mut().zip(&batch.columns) {
+                                col.append(src, 0..n);
+                            }
+                        }
+                    }
+                }
+                acc.unwrap_or_else(|| Batch {
+                    row_ids: Vec::new(),
+                    columns: empty_cols(),
+                })
             };
             let own: Vec<(RowId, &Row)> = own_buf.iter().map(|(id, r)| (*id, r.as_ref())).collect();
-            merge_batch_with_json(
+            let merged = merge_batch_with_json(
                 committed,
                 &own,
                 &def,
                 columns,
                 json_projs,
                 self.engine.blob_reader.as_ref(),
-            )
+            )?;
+            if !own.is_empty() {
+                budget.grow(rizzdb_core::query_memory::batch_bytes(&merged))?;
+            }
+            Ok(merged)
         })
     }
 
@@ -641,13 +678,16 @@ impl Txn<'_> {
         let reader = self.engine.blob_reader.as_ref();
         // Stream overlaid rows in bounded chunks with cancellation, resolving out-of-row blobs
         // only on the indexed column for non-matching rows and full rows only on matches.
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut matched = Vec::new();
         self.scan_chunks_raw_unguarded(def.table, |chunk| {
             for (rid, row) in chunk {
                 let slot_val =
                     crate::blobs::resolve_slot_cow(&row, &table_def, position.column, reader)?;
                 if position.code_of(slot_val.as_ref()) == *value {
-                    matched.push((rid, self.resolve_row(row)?));
+                    let resolved = self.resolve_row(row)?;
+                    budget.grow(rizzdb_core::query_memory::row_entry_bytes(&resolved))?;
+                    matched.push((rid, resolved));
                 }
             }
             Ok(true)

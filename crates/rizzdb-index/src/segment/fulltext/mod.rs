@@ -2190,4 +2190,215 @@ mod tests {
             .expect_err("cancelled overlay search must fail");
         assert!(matches!(err, Error::QueryCancelled { .. }));
     }
+
+    #[test]
+    fn fts_meta_budget_long_non_ascii_typos_and_search_bounds() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use rizzdb_core::ctx::Resources;
+        use rizzdb_core::{ColumnId, Error, IndexId, TableId};
+        use rizzdb_log::SimVfs;
+        use rizzdb_log::files::FileId;
+
+        use crate::segment::cache::{NoopSegmentCache, SegmentCache};
+
+        struct BudgetRes {
+            budget: usize,
+            used: AtomicUsize,
+            cancelled: AtomicBool,
+        }
+        impl Resources for BudgetRes {
+            fn check_cancel(&self) -> rizzdb_core::Result<()> {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return Err(Error::QueryCancelled {
+                        reason: "cancelled".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+                let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                if next > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next,
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let vfs = SimVfs::new(0x4242);
+        let idx = IndexId::new(2);
+        let tbl = TableId::new(2);
+        let cols = vec![ColumnId::new(1)];
+
+        // Base segment: long (>30B) ASCII token, non-ASCII UTF-8 token, and 20 typo variants
+        // `term00`..`term19` (`term` + 2 digits, 1-edit from `term1a`? Use `cat00`..`cat19` vs `cat0`?
+        // Easier: 20 single-char substitutions of `alpha`: `blpha`..`ulpha` are all edit distance 1 from `zlpha`!).
+        let mut base_bulk = FtsBulkBuilder64::new();
+        base_bulk.add_doc(1, "", "supercalifragilisticexpialidocious quick brown fox");
+        base_bulk.add_doc(2, "", "cafélatte espresso");
+        for i in 0..10u8 {
+            let lead = (b'a' + i) as char;
+            base_bulk.add_doc(
+                10 + u64::from(i),
+                "",
+                &format!("{lead}lpha quick brown fox"),
+            );
+        }
+        let base_ref = format::write_fts_shards_to_segment(
+            &vfs,
+            FileId(10),
+            idx,
+            tbl,
+            &cols,
+            vec![base_bulk.into_sorted_shard()],
+            true,
+            Timestamp::new(1),
+        )
+        .expect("write base");
+
+        let expect = format::FtsSegmentExpect {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            is_base: true,
+        };
+
+        // 1. `open_segment` + `decode_meta` enforces MemoryManager Query budget.
+        let err = format::FtsSegmentReader::open_uncached(
+            &vfs,
+            &base_ref,
+            &expect,
+            MemoryManager::new(64),
+        )
+        .expect_err("segment open with 64B budget must reject oversized metadata");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+
+        let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+        let base_reader = Arc::new(
+            format::FtsSegmentReader::open(&vfs, &base_ref, &expect, Arc::clone(&cache))
+                .expect("open base"),
+        );
+
+        // Delta layer with additional 1-edit variants (`klpha`..`tlpha`) plus another non-ASCII term.
+        let mut active = FtsDelta::empty();
+        let mut scratch = FtsInsertScratch::default();
+        for i in 10..20u8 {
+            let lead = (b'a' + i) as char;
+            let body = format!("{lead}lpha quick brown fox");
+            let doc = PreparedFtsDoc::from_text("", &body, &mut scratch);
+            active.apply_row_change(
+                Timestamp::new(2),
+                &FtsRowChange {
+                    row_id: 10 + u64::from(i),
+                    old_doc_len: None,
+                    new_doc: Some(doc),
+                },
+            );
+        }
+        let doc3 = PreparedFtsDoc::from_text("", "naïveté", &mut scratch);
+        active.apply_row_change(
+            Timestamp::new(2),
+            &FtsRowChange {
+                row_id: 3,
+                old_doc_len: None,
+                new_doc: Some(doc3),
+            },
+        );
+
+        let snap = eval::FtsSnapshot {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            base: Some(Arc::clone(&base_reader)),
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active,
+            lower: Timestamp::ZERO,
+            upper: Timestamp::new(2),
+        };
+
+        let ok_res = BudgetRes {
+            budget: 8 * 1024 * 1024,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        };
+
+        // 2a. Long (>30B) ASCII 1-edit typo fallback matches doc 1.
+        let long_hit = snap
+            .search("supercalifragilisticexpialidociouz", None, 10, &ok_res)
+            .expect("long typo search");
+        assert!(long_hit.used_typo_fallback);
+        assert_eq!(long_hit.total_hits, 1);
+        assert!(long_hit.matched.contains(1));
+
+        // 2b. Non-ASCII UTF-8 1-char typo fallback matches across both Seg (doc 2) and Delta (doc 3).
+        let utf8_seg = snap
+            .search("cafélatta", None, 10, &ok_res)
+            .expect("non-ascii seg typo");
+        assert!(utf8_seg.used_typo_fallback);
+        assert_eq!(utf8_seg.total_hits, 1);
+        assert!(utf8_seg.matched.contains(2));
+
+        let utf8_delta = snap
+            .search("naïvetá", None, 10, &ok_res)
+            .expect("non-ascii delta typo");
+        assert!(utf8_delta.used_typo_fallback);
+        assert_eq!(utf8_delta.total_hits, 1);
+        assert!(utf8_delta.matched.contains(3));
+
+        // 2c. Multi-layer ASCII typo selection (`zlpha` matches 20 terms `alpha`..`tlpha`, capped at
+        // MAX_TYPO_EXPANSIONS=16) deterministically picks the lexicographically smallest 16 (`alpha`..`plpha`).
+        let multi_typo = snap
+            .search("zlpha", None, 32, &ok_res)
+            .expect("multi-layer typo");
+        assert!(multi_typo.used_typo_fallback);
+        assert_eq!(multi_typo.total_hits, 16);
+        for i in 0..16u64 {
+            assert!(
+                multi_typo.matched.contains(10 + i),
+                "expected lexicographically smallest typo doc {}",
+                10 + i
+            );
+        }
+        for i in 16..20u64 {
+            assert!(
+                !multi_typo.matched.contains(10 + i),
+                "unexpected doc {} beyond top-16 lexicographic cap",
+                10 + i
+            );
+        }
+        assert_eq!(ok_res.used.load(Ordering::Relaxed), 0);
+
+        // 3. Phrase query and search reject cleanly under tiny budget and honor cancellation.
+        let tiny_res = BudgetRes {
+            budget: 32,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        };
+        let err = snap
+            .search("\"quick brown fox\"", None, 10, &tiny_res)
+            .expect_err("tiny budget must reject phrase search");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(tiny_res.used.load(Ordering::Relaxed), 0);
+
+        let cancel_res = BudgetRes {
+            budget: 8 * 1024 * 1024,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(true),
+        };
+        let err = snap
+            .search("zlpha", None, 10, &cancel_res)
+            .expect_err("cancelled typo search must abort");
+        assert!(matches!(err, Error::QueryCancelled { .. }));
+    }
 }

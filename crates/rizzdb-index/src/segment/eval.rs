@@ -687,6 +687,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
 ) -> Result<FacetCounts> {
     let w = own_set(own);
     let x = sets.dirty(w.clone());
+    let mut held = rizzdb_core::ctx::Reservation::new(res);
 
     let keys: Vec<Option<ColumnId>> = r
         .counts
@@ -695,11 +696,19 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
         .collect();
     let mut e_by_key: BTreeMap<Option<ColumnId>, (Set, Option<DenseCandidates>)> = BTreeMap::new();
     for key in keys.iter().copied().chain(std::iter::once(None)) {
-        e_by_key.entry(key).or_insert_with(|| {
+        if let std::collections::btree_map::Entry::Vacant(vac) = e_by_key.entry(key) {
+            res.check_cancel()?;
             let e = sets.e(key);
-            let clean = e.as_ref().map(|e| DenseCandidates::new(&e.and_not(&x)));
-            (e, clean)
-        });
+            let clean = match &e {
+                Some(e) => {
+                    let clean_set = e.and_not(&x);
+                    held.grow(DenseCandidates::estimated_bytes(&clean_set))?;
+                    Some(DenseCandidates::new(&clean_set))
+                }
+                None => None,
+            };
+            vac.insert((e, clean));
+        }
     }
 
     let e_all = &e_by_key[&None].0;
@@ -707,7 +716,13 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     for (c, key) in r.counts.iter().zip(&keys) {
         let clean = e_by_key[key].1.as_ref();
         let snap = &sets.roots[&c.index];
-        columns.push(snap.clean_value_counts(usize::from(c.position), clean, &x, res)?);
+        let col_map = snap.clean_value_counts(usize::from(c.position), clean, &x, res)?;
+        let map_bytes = col_map
+            .keys()
+            .map(|v| rizzdb_core::query_memory::value_bytes(v).saturating_add(48))
+            .fold(0usize, usize::saturating_add);
+        held.grow(map_bytes)?;
+        columns.push(col_map);
     }
 
     let mut matched = match e_all {
@@ -734,11 +749,11 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
 
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
     let mut matched_extra = 0_u64;
-    let mut evaluate = |get: &dyn Fn(ColumnId) -> Value| {
+    let mut evaluate = |get: &dyn Fn(ColumnId) -> Value| -> Result<()> {
         let code = |c: IndexColumn| plan.code(c, &get(plan.column(c)));
         let meets = |s: &FacetSelect| s.matches(&code(s.at()));
         if !r.filters.iter().all(meets) {
-            return;
+            return Ok(());
         }
         let failed: Vec<IndexColumn> = r
             .selections
@@ -751,9 +766,21 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
         }
         for (k, c) in r.counts.iter().enumerate() {
             if failed.iter().all(|f| f == c) {
-                *columns[k].entry(code(*c)).or_default() += 1;
+                let key_val = code(*c);
+                match columns[k].entry(key_val) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        *occ.get_mut() += 1;
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        let entry_bytes =
+                            rizzdb_core::query_memory::value_bytes(vac.key()).saturating_add(48);
+                        held.grow(entry_bytes)?;
+                        vac.insert(1);
+                    }
+                }
             }
         }
+        Ok(())
     };
 
     const RECHECK_CHUNK: usize = 4_096;
@@ -772,12 +799,18 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
             rows_fetched = rows_fetched.saturating_add(chunk.len());
             let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
             for j in 0..batch.row_ids.len() {
-                evaluate(&|c| batch.columns[at(c)].get(j));
+                if (j & 0x3f) == 0 {
+                    res.check_cancel()?;
+                }
+                evaluate(&|c| batch.columns[at(c)].get(j))?;
             }
         }
     }
 
-    for own in own {
+    for (idx, own) in own.iter().enumerate() {
+        if (idx & 0x3f) == 0 {
+            res.check_cancel()?;
+        }
         if let Some(row) = own.row
             && r.rows
                 .as_ref()
@@ -786,7 +819,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
                 .as_ref()
                 .is_none_or(|not| !not.contains(own.id.sequence))
         {
-            evaluate(&|c| row.slot(table, c).clone());
+            evaluate(&|c| row.slot(table, c).clone())?;
         }
     }
 

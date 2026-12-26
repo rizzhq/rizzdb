@@ -703,7 +703,7 @@ impl FtsSegmentReader {
         expect: &FtsSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes) = open_segment(vfs, seg_ref, cache.as_ref())?;
+        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg_ref, cache.as_ref())?;
         if opened.footer.flags[0] != IndexSegmentFamily::Fulltext as u8 {
             return Err(corrupted(
                 &opened.name,
@@ -1602,6 +1602,10 @@ fn decode_meta(
         {
             return Err(corrupted(file_name, "doc_len block out of bounds"));
         }
+        let entry_bytes = std::mem::size_of::<DocLenBlockRef>() as u64;
+        if !meta_guard.try_grow(entry_bytes) {
+            return Err(meta_guard.budget_exceeded_error(entry_bytes));
+        }
         doc_len_dir.push(DocLenBlockRef {
             first_doc_id,
             last_doc_id,
@@ -1655,6 +1659,11 @@ fn decode_meta(
         let mut bloom_bytes = [0u8; BLOCK_BLOOM_BYTES];
         bloom_bytes.copy_from_slice(&buf[cur.pos..bend]);
         cur.pos = bend;
+        let entry_bytes =
+            (std::mem::size_of::<FtsSparseBlockRef>().saturating_add(first_term.len())) as u64;
+        if !meta_guard.try_grow(entry_bytes) {
+            return Err(meta_guard.budget_exceeded_error(entry_bytes));
+        }
         dict_dir.push(FtsSparseBlockRef {
             first_term: Box::from(first_term),
             block_off,

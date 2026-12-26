@@ -130,6 +130,7 @@ impl EngineInner {
                     }
                     let row = match ro.resolve_row(raw_row) {
                         Ok(r) => r,
+                        Err(e) if is_verify_abort_err(&e) => return Err(e),
                         Err(e) => {
                             report.findings.push(VerifyFinding {
                                 kind: VerifyFindingKind::BlobCorrupted,
@@ -146,7 +147,7 @@ impl EngineInner {
                             detail: format!("row {:?} failed schema validation: {e}", rid),
                         });
                     }
-                    verify_row_ordered_indexes(ro, table_def, rid, &row, &ordered_ixs, report);
+                    verify_row_ordered_indexes(ro, table_def, rid, &row, &ordered_ixs, report)?;
                     sample_row_derived_indexes(
                         table_def,
                         &row,
@@ -160,7 +161,7 @@ impl EngineInner {
             });
 
             if let Err(e) = scan_res {
-                if matches!(e, Error::QueryCancelled { .. }) {
+                if is_verify_abort_err(&e) {
                     return Err(e);
                 }
                 push_scan_error_finding(table_def, &e, report);
@@ -210,6 +211,13 @@ fn check_verify_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> rizzdb
         });
     }
     Ok(())
+}
+
+fn is_verify_abort_err(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::QueryCancelled { .. } | Error::MemoryBudgetExceeded { .. }
+    )
 }
 
 fn collect_ordered_indexes<'a>(
@@ -299,7 +307,7 @@ fn verify_row_ordered_indexes(
     row: &Row,
     ordered_ixs: &[OrderedIndexInfo<'_>],
     report: &mut VerifyReport,
-) {
+) -> rizzdb_core::Result<()> {
     for (ix, key_cols, unique) in ordered_ixs {
         let IndexKind::Ordered { columns, .. } = &ix.kind else {
             continue;
@@ -328,6 +336,7 @@ fn verify_row_ordered_indexes(
                             });
                         }
                     }
+                    Err(e) if is_verify_abort_err(&e) => return Err(e),
                     Err(e) => report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::IndexMismatch,
                         target: format!("{}.{}", table_def.name, ix.name),
@@ -359,6 +368,7 @@ fn verify_row_ordered_indexes(
                     target: format!("{}.{}", table_def.name, ix.name),
                     detail: format!("unique index count for row {:?} is {cnt}, expected 1", rid),
                 }),
+                Err(e) if is_verify_abort_err(&e) => return Err(e),
                 Err(e) => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
                     target: format!("{}.{}", table_def.name, ix.name),
@@ -368,6 +378,7 @@ fn verify_row_ordered_indexes(
             }
         }
     }
+    Ok(())
 }
 
 fn sample_row_derived_indexes(
@@ -482,7 +493,7 @@ fn verify_ordered_index_counts(
                     "ordered index entry count {got} != table row count {table_row_count}"
                 ),
             }),
-            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+            Err(e) if is_verify_abort_err(&e) => return Err(e),
             Err(e) => report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
@@ -518,7 +529,7 @@ fn verify_bitmap_indexes(
         let snap = match ro.bitmap_capture(ix, true) {
             Ok(s) => s,
             Err(Error::NotCovered { .. }) => continue,
-            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+            Err(e) if is_verify_abort_err(&e) => return Err(e),
             Err(e) => {
                 report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
@@ -564,7 +575,7 @@ fn verify_bitmap_indexes(
                     Ok(crate::table::Fetched::Rows(rows)) => {
                         total += rows.len() as u64;
                     }
-                    Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                    Err(e) if is_verify_abort_err(&e) => return Err(e),
                     Err(e) => {
                         dirty_err = Some(e);
                         break;
@@ -612,7 +623,7 @@ fn verify_bitmap_indexes(
                     ),
                 }),
                 Err(Error::NotCovered { .. }) => break,
-                Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                Err(e) if is_verify_abort_err(&e) => return Err(e),
                 Err(e) => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
                     target: format!("{}.{}", table_def.name, ix.name),
@@ -682,7 +693,7 @@ fn verify_json_bitmap_indexes(
             }
             Ok(true)
         }) {
-            if matches!(e, Error::QueryCancelled { .. }) {
+            if is_verify_abort_err(&e) {
                 return Err(e);
             }
             json_eval_scan_ok = false;
@@ -711,7 +722,7 @@ fn verify_json_bitmap_indexes(
                 }
             }
             Err(Error::NotCovered { .. }) => continue,
-            Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+            Err(e) if is_verify_abort_err(&e) => return Err(e),
             Err(e) => report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
@@ -736,7 +747,7 @@ fn verify_json_bitmap_indexes(
                         ),
                     }),
                     Err(Error::NotCovered { .. }) => break,
-                    Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                    Err(e) if is_verify_abort_err(&e) => return Err(e),
                     Err(e) => report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::IndexMismatch,
                         target: format!("{}.{}", table_def.name, ix.name),
@@ -772,7 +783,7 @@ fn verify_fts_indexes(
                     ),
                 }),
                 Err(Error::NotCovered { .. }) => break,
-                Err(e @ Error::QueryCancelled { .. }) => return Err(e),
+                Err(e) if is_verify_abort_err(&e) => return Err(e),
                 Err(e) => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,
                     target: format!("{}.{}", table_def.name, ix.name),
@@ -1003,6 +1014,132 @@ mod tests {
         assert_eq!(tight.used.load(Ordering::Relaxed), 0);
         drop(_guard);
         drop(pinned);
+        engine.close().expect("close");
+    }
+
+    #[test]
+    fn verify_cross_structures_propagates_memory_budget_exceeded() {
+        use rizzdb_core::ctx::{Resources, SharedResources};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TinyRes {
+            budget: usize,
+            used: AtomicUsize,
+        }
+        impl Resources for TinyRes {
+            fn check_cancel(&self) -> rizzdb_core::Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+                let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                if next > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next,
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0x55));
+        let cfg = EngineConfig {
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).expect("create engine");
+        let (tbl, _) = engine
+            .create_table(TableDefInput {
+                name: "items".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "doc".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .expect("create table");
+        engine
+            .create_ordered_index("ix_cat", tbl, vec![ColumnId::new(1)], false)
+            .expect("create ordered");
+        engine
+            .create_bitmap_index(
+                "ix_bm",
+                tbl,
+                &[rizzdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: None,
+                }],
+            )
+            .expect("create bitmap");
+        engine
+            .create_json_bitmap_index("ix_jbm", tbl, ColumnId::new(2))
+            .expect("create json bitmap");
+
+        let mut tx = engine.begin();
+        for i in 0..64i64 {
+            let j = rizzdb_core::Json::parse(&format!(r#"{{"tag":"t{}"}}"#, i % 8)).expect("json");
+            tx.insert(
+                tbl,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("cat_{}", i % 8)),
+                    Value::Json(j),
+                ]),
+            )
+            .expect("insert");
+        }
+        tx.commit().expect("commit").expect("committed");
+        engine.checkpoint_flushing().expect("checkpoint");
+
+        let ro = engine.begin_read_only();
+        let tiny = Arc::new(TinyRes {
+            budget: 32,
+            used: AtomicUsize::new(0),
+        });
+        let _guard = ro.enter_statement(SharedResources::new(tiny.clone()));
+        let mut report = crate::VerifyReport::default();
+        let err = engine
+            .inner
+            .verify_cross_structures_with_vfs(
+                &ro,
+                engine.inner.vfs.as_ref(),
+                &std::collections::HashMap::new(),
+                None,
+                &mut report,
+            )
+            .expect_err("tiny budget must abort cross-verification with MemoryBudgetExceeded");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+        assert!(
+            report.findings.is_empty(),
+            "resource exhaustion must not record false corruption findings: {:?}",
+            report.findings
+        );
+        assert_eq!(tiny.used.load(Ordering::Relaxed), 0);
+        drop(_guard);
+        drop(ro);
         engine.close().expect("close");
     }
 }

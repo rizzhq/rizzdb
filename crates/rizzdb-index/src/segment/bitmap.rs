@@ -835,7 +835,7 @@ impl BitmapSegmentReader {
         cache: Arc<dyn SegmentCache>,
         evict_on_drop: bool,
     ) -> Result<Self> {
-        let (opened, meta_bytes) = open_segment(vfs, seg, cache.as_ref())?;
+        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg, cache.as_ref())?;
         let memory = cache.memory();
         let meta = decode_meta(
             &opened.name,
@@ -1570,12 +1570,13 @@ fn decode_meta(
         };
         let add_distinct_values = r.u64().map_err(|e| seg_decode_err(file, e))?;
         let add_total_rows = r.u64().map_err(|e| seg_decode_err(file, e))?;
-        let parse_block_dir = |r: &mut Reader<'_>| {
+        let parse_block_dir = |r: &mut Reader<'_>, guard: &mut MemoryGuard| {
             get_key_block_dir(
                 r,
                 file,
                 data_start,
                 data_end,
+                guard,
                 |r| get_value(r).map_err(|e| seg_decode_err(file, e)),
                 |r, offset, len, first_value, last_value| {
                     let entry_count = r.u32().map_err(|e| seg_decode_err(file, e))?;
@@ -1592,10 +1593,15 @@ fn decode_meta(
                         },
                     ))
                 },
+                |e: &BlockIndexEntry| {
+                    (std::mem::size_of::<BlockIndexEntry>()
+                        .saturating_add(e.first_value.heap_bytes())
+                        .saturating_add(e.last_value.heap_bytes())) as u64
+                },
             )
         };
-        let add_blocks = parse_block_dir(&mut r)?;
-        let del_blocks = parse_block_dir(&mut r)?;
+        let add_blocks = parse_block_dir(&mut r, &mut meta_guard)?;
+        let del_blocks = parse_block_dir(&mut r, &mut meta_guard)?;
         if is_base && !del_blocks.is_empty() {
             return Err(corrupted(file, "base segment has non-empty del_blocks"));
         }
@@ -1611,6 +1617,18 @@ fn decode_meta(
             let lt = get_level_trees(file, &mut r, &add_blocks, data_start, data_end)?;
             if !is_base && !lt.is_empty() {
                 return Err(corrupted(file, "delta segment has non-empty level_trees"));
+            }
+            let lt_bytes: u64 = lt
+                .iter()
+                .flat_map(|lvl| lvl.iter())
+                .map(|n| {
+                    (std::mem::size_of::<LevelNodeEntry>()
+                        .saturating_add(n.first_value.heap_bytes())
+                        .saturating_add(n.last_value.heap_bytes())) as u64
+                })
+                .fold(0u64, u64::saturating_add);
+            if lt_bytes > 0 && !meta_guard.try_grow(lt_bytes) {
+                return Err(meta_guard.budget_exceeded_error(lt_bytes));
             }
             lt
         } else {
