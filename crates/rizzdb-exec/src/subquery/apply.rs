@@ -14,19 +14,28 @@ use crate::select;
 use crate::storage::Storage;
 
 use super::cte::{for_each_expr_mut, subquery_mut, subquery_of};
-use super::split::{
-    correlated_type, guard_condition, has_correlated, is_apply_subquery, pull_correlated,
-};
+use super::split::{correlated_type, has_correlated, is_apply_subquery, pull_correlated};
 use super::{Kind, Statement, Sub, plan};
 
 /// Subqueries that read outer columns (or guarded/volatile uncorrelated subqueries), run once per
 /// distinct outer value (unless volatile): their outer columns are parameters after the
-/// statement's own.
+/// statement's own. Pulled volatile guard expressions run once per row alongside them so short-
+/// circuit conditions are never evaluated twice.
 #[derive(Clone, Debug)]
 // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Apply {
     pub(crate) input: Option<Box<Statement>>,
-    pub(crate) subs: Vec<Correlated>,
+    pub(crate) steps: Vec<ApplyStep>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ApplyStep {
+    Sub(Correlated),
+    Expr {
+        expr: TypedExpr,
+        guard: Option<TypedExpr>,
+        data_type: DataType,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +47,34 @@ pub(crate) struct Correlated {
     pub(crate) guard: Option<TypedExpr>,
     pub(crate) lhs: Option<TypedExpr>,
     pub(crate) volatile: bool,
+}
+
+fn guarded_volatile_expr(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
+    match e {
+        TypedExpr::Case {
+            operand: None,
+            branches,
+            else_expr: None,
+            ..
+        } if branches.len() == 1
+            && !has_correlated(&branches[0].0)
+            && !has_correlated(&branches[0].1)
+            && subquery_of(&branches[0].1).is_none()
+            && !crate::decorrelate::has_subquery(&branches[0].0)
+            && !crate::decorrelate::has_subquery(&branches[0].1)
+            && branches[0].1.is_volatile() =>
+        {
+            Some((Some(&branches[0].0), &branches[0].1))
+        }
+        e if !has_correlated(e)
+            && subquery_of(e).is_none()
+            && !crate::decorrelate::has_subquery(e)
+            && e.is_volatile() =>
+        {
+            Some((None, e))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
@@ -68,12 +105,15 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
             .enumerate()
             .all(|(i, p)| match &p.expr {
                 TypedExpr::Column(b) => i < width && b.depth == 0 && b.slot.0 == i,
-                e => i >= width && guarded(e).is_some(),
+                e => i >= width && (guarded(e).is_some() || guarded_volatile_expr(e).is_some()),
             })
+        && s.projections[width..]
+            .iter()
+            .any(|p| guarded(&p.expr).is_some())
 }
 
 /// `s` as an apply when it is its `FROM` columns followed by correlated (or guarded/volatile)
-/// subqueries and nothing else.
+/// subqueries (and any pulled volatile guard expressions) and nothing else.
 pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
     if s.filter.as_ref().is_some_and(has_correlated)
         || !s.group_by.is_empty()
@@ -102,12 +142,26 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
             _ => return None,
         }
     }
-    let mut subs = Vec::new();
+    let mut steps = Vec::new();
+    let mut has_sub = false;
     for p in &s.projections[width..] {
-        let (guard, e) = guarded(&p.expr)?;
-        let mut c = correlated_of(e)?;
-        c.guard = guard.cloned();
-        subs.push(c);
+        if let Some((guard, e)) = guarded(&p.expr) {
+            let mut c = correlated_of(e)?;
+            c.guard = guard.cloned();
+            steps.push(ApplyStep::Sub(c));
+            has_sub = true;
+        } else if let Some((guard, e)) = guarded_volatile_expr(&p.expr) {
+            steps.push(ApplyStep::Expr {
+                expr: e.clone(),
+                guard: guard.cloned(),
+                data_type: p.data_type,
+            });
+        } else {
+            return None;
+        }
+    }
+    if !has_sub {
+        return None;
     }
     let input = if width == 0 && s.from.is_none() && s.joins.is_empty() && s.filter.is_none() {
         None
@@ -122,7 +176,7 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
             .collect();
         Some(Box::new(plan(&base, &columns)?))
     };
-    Some(Apply { input, subs })
+    Some(Apply { input, steps })
 }
 
 /// A pulled subquery: `e` itself (correlated or volatile), or `CASE WHEN <guard> THEN <subquery> END`.
@@ -172,10 +226,10 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
             crate::select::walk(expr, |n| {
                 outer |= matches!(n, TypedExpr::Column(b) if b.depth > 0);
             });
-            if outer {
+            if outer || crate::decorrelate::has_subquery(expr) {
                 return None;
             }
-            Some(guard_condition(expr)?)
+            Some(expr.as_ref().clone())
         }
         _ => None,
     };
@@ -192,6 +246,7 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
             kind,
             plan: Box::new(plan(body, &body_columns)?),
             column: sub_column,
+            skip_on_empty_from: false,
         },
         outer,
         own_params,
@@ -298,18 +353,103 @@ pub(crate) enum Memo {
     In(TypedExpr),
 }
 
+fn expr_calls_any(e: &TypedExpr, names: &[&str]) -> bool {
+    let mut found = false;
+    crate::select::walk(e, |n| {
+        if let TypedExpr::Func { name, .. } = n {
+            found |= names.iter().any(|w| name.eq_ignore_ascii_case(w));
+        }
+    });
+    found
+}
+
+impl ApplyStep {
+    fn data_type(&self) -> DataType {
+        match self {
+            Self::Sub(c) => c.sub_type(),
+            Self::Expr { data_type, .. } => *data_type,
+        }
+    }
+
+    fn calls(&self, names: &[&str]) -> bool {
+        match self {
+            Self::Sub(c) => {
+                c.sub.plan.calls(names)
+                    || c.lhs.as_ref().is_some_and(|e| expr_calls_any(e, names))
+                    || c.guard.as_ref().is_some_and(|g| expr_calls_any(g, names))
+            }
+            Self::Expr { expr, guard, .. } => {
+                expr_calls_any(expr, names)
+                    || guard.as_ref().is_some_and(|g| expr_calls_any(g, names))
+            }
+        }
+    }
+
+    fn number_scans(&mut self, next: &mut usize) {
+        if let Self::Sub(c) = self {
+            c.sub.plan.number_scans(next);
+        }
+    }
+
+    fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
+        match self {
+            Self::Sub(c) => c.sub.plan.tables(),
+            Self::Expr { .. } => Box::new(std::iter::empty()),
+        }
+    }
+
+    fn eval_row(
+        &self,
+        memo: &mut HashMap<Vec<Value>, Memo>,
+        row: &[Value],
+        env: Env<'_>,
+        storage: &dyn Storage,
+        held: &mut rizzdb_core::ctx::Reservation<'_>,
+    ) -> Result<Value> {
+        match self {
+            Self::Sub(c) => c.eval_row(memo, row, env, storage, held),
+            Self::Expr { expr, guard, .. } => {
+                if let Some(g) = guard {
+                    let taken = crate::expr::eval_row(g, row, &[], &env)?;
+                    if !crate::expr::expect_bool_condition(taken, "CASE WHEN")? {
+                        return Ok(Value::Null);
+                    }
+                }
+                crate::expr::eval_row(expr, row, &[], &env)
+            }
+        }
+    }
+}
+
+fn explain_steps(
+    steps: &[ApplyStep],
+    env: &Env<'_>,
+    storage: &dyn Storage,
+    out: &mut crate::explain::Lines,
+) -> Result<()> {
+    let mut sub_idx = 0usize;
+    for s in steps {
+        if let ApplyStep::Sub(c) = s {
+            out.push(format!("SubPlan #{sub_idx}"));
+            sub_idx += 1;
+            out.nest(|o| c.sub.plan.explain(env, storage, None, o))?;
+        }
+    }
+    Ok(())
+}
+
 impl Apply {
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         self.input.as_deref().is_some_and(|i| i.calls(names))
-            || self.subs.iter().any(|c| c.sub.plan.calls(names))
+            || self.steps.iter().any(|s| s.calls(names))
     }
 
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         if let Some(input) = &mut self.input {
             input.number_scans(next);
         }
-        for c in &mut self.subs {
-            c.sub.plan.number_scans(next);
+        for s in &mut self.steps {
+            s.number_scans(next);
         }
     }
 
@@ -324,7 +464,7 @@ impl Apply {
             Some(input) => input.tables(),
             None => Box::new(std::iter::empty()),
         };
-        Box::new(input_tables.chain(self.subs.iter().flat_map(|c| c.sub.plan.tables())))
+        Box::new(input_tables.chain(self.steps.iter().flat_map(ApplyStep::tables)))
     }
 
     pub(crate) fn explain(
@@ -333,16 +473,17 @@ impl Apply {
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        out.push(format!("CorrelatedApply subs={}", self.subs.len()));
+        let sub_count = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s, ApplyStep::Sub(_)))
+            .count();
+        out.push(format!("CorrelatedApply subs={sub_count}"));
         out.nest(|o| {
             if let Some(input) = &self.input {
                 input.explain(env, storage, None, o)?;
             }
-            for (i, c) in self.subs.iter().enumerate() {
-                o.push(format!("SubPlan #{i}"));
-                o.nest(|o| c.sub.plan.explain(env, storage, None, o))?;
-            }
-            Ok(())
+            explain_steps(&self.steps, env, storage, o)
         })
     }
 
@@ -351,15 +492,15 @@ impl Apply {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
+        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.steps.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let Some(input) = &self.input else {
             // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily.
-            let mut cols: Vec<Column> = Vec::with_capacity(self.subs.len());
-            for (c, memo) in self.subs.iter().zip(memo.iter_mut()) {
+            let mut cols: Vec<Column> = Vec::with_capacity(self.steps.len());
+            for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
                 let row: Vec<Value> = cols.iter().map(|col| col.get(0)).collect();
-                let v = c.eval_row(memo, &row, env, storage, &mut held)?;
-                let mut out = Column::with_capacity(c.sub_type(), 1);
+                let v = s.eval_row(memo, &row, env, storage, &mut held)?;
+                let mut out = Column::with_capacity(s.data_type(), 1);
                 out.try_push(&v)
                     .map_err(|message| Error::InvalidQuery { message })?;
                 cols.push(out);
@@ -371,13 +512,13 @@ impl Apply {
             let b = b?;
             let n = b.len();
             let mut cols = b.into_columns();
-            // Each subquery's column joins the row as soon as it is computed: a later one's
-            // guard may read it (a `CASE` branch under a condition that is a subquery).
-            for (c, memo) in self.subs.iter().zip(memo.iter_mut()) {
-                let mut out = Column::with_capacity(c.sub_type(), n);
+            // Each step's column joins the row as soon as it is computed: a later one's
+            // guard may read it (a `CASE` branch under a subquery or volatile condition).
+            for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
+                let mut out = Column::with_capacity(s.data_type(), n);
                 for i in 0..n {
                     let row: Vec<Value> = cols.iter().map(|col| col.get(i)).collect();
-                    let v = c.eval_row(memo, &row, env, storage, &mut held)?;
+                    let v = s.eval_row(memo, &row, env, storage, &mut held)?;
                     out.try_push(&v)
                         .map_err(|message| Error::InvalidQuery { message })?;
                 }
@@ -474,7 +615,7 @@ pub(crate) struct CorrelatedLeftJoin {
     right: Box<Statement>,
     plain_on: Vec<TypedExpr>,
     corr_on: Vec<TypedExpr>,
-    subs: Vec<Correlated>,
+    steps: Vec<ApplyStep>,
     types: Vec<DataType>,
     left_width: usize,
     right_width: usize,
@@ -581,12 +722,21 @@ pub(crate) fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> 
     if !ok || pulled.is_empty() {
         return None;
     }
-    let mut subs = Vec::with_capacity(pulled.len());
-    for (e, _) in &pulled {
-        let (guard, inner) = guarded(e)?;
-        let mut c = correlated_of(inner)?;
-        c.guard = guard.cloned();
-        subs.push(c);
+    let mut steps = Vec::with_capacity(pulled.len());
+    for (e, data_type) in &pulled {
+        if let Some((guard, inner)) = guarded(e) {
+            let mut c = correlated_of(inner)?;
+            c.guard = guard.cloned();
+            steps.push(ApplyStep::Sub(c));
+        } else if let Some((guard, inner)) = guarded_volatile_expr(e) {
+            steps.push(ApplyStep::Expr {
+                expr: inner.clone(),
+                guard: guard.cloned(),
+                data_type: *data_type,
+            });
+        } else {
+            return None;
+        }
     }
     let mut types = left_types;
     types.extend(right_types);
@@ -595,7 +745,7 @@ pub(crate) fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> 
         right,
         plain_on,
         corr_on,
-        subs,
+        steps,
         types,
         left_width,
         right_width,
@@ -606,7 +756,7 @@ impl CorrelatedLeftJoin {
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         self.left.calls(names)
             || self.right.calls(names)
-            || self.subs.iter().any(|c| c.sub.plan.calls(names))
+            || self.steps.iter().any(|s| s.calls(names))
             || self
                 .plain_on
                 .iter()
@@ -617,8 +767,8 @@ impl CorrelatedLeftJoin {
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         self.left.number_scans(next);
         self.right.number_scans(next);
-        for c in &mut self.subs {
-            c.sub.plan.number_scans(next);
+        for s in &mut self.steps {
+            s.number_scans(next);
         }
     }
 
@@ -631,7 +781,7 @@ impl CorrelatedLeftJoin {
             self.left
                 .tables()
                 .chain(self.right.tables())
-                .chain(self.subs.iter().flat_map(|c| c.sub.plan.tables())),
+                .chain(self.steps.iter().flat_map(ApplyStep::tables)),
         )
     }
 
@@ -641,15 +791,16 @@ impl CorrelatedLeftJoin {
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        out.push(format!("CorrelatedLeftJoin subs={}", self.subs.len()));
+        let sub_count = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s, ApplyStep::Sub(_)))
+            .count();
+        out.push(format!("CorrelatedLeftJoin subs={sub_count}"));
         out.nest(|o| {
             self.left.explain(env, storage, None, o)?;
             self.right.explain(env, storage, None, o)?;
-            for (i, c) in self.subs.iter().enumerate() {
-                o.push(format!("SubPlan #{i}"));
-                o.nest(|o| c.sub.plan.explain(env, storage, None, o))?;
-            }
-            Ok(())
+            explain_steps(&self.steps, env, storage, o)
         })
     }
 
@@ -666,7 +817,7 @@ impl CorrelatedLeftJoin {
         let (right_spool, _right_held) = right_builder.finish_spool()?;
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut left_iter = self.left.run(env, storage)?;
-        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
+        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.steps.len()];
         let mut done = false;
         let mut cur_batch: Option<ResultBatch> = None;
         let mut left_idx = 0usize;
@@ -675,7 +826,7 @@ impl CorrelatedLeftJoin {
         let mut right_idx = 0usize;
         let mut matched = false;
         let mut combined =
-            Vec::with_capacity((self.left_width + self.right_width + self.subs.len()).min(4096));
+            Vec::with_capacity((self.left_width + self.right_width + self.steps.len()).min(4096));
         Ok(Box::new(std::iter::from_fn(move || {
             let _keep_right = &_right_held;
             if done {
@@ -814,8 +965,8 @@ impl CorrelatedLeftJoin {
                 if !plain_ok {
                     continue;
                 }
-                for (c, m) in self.subs.iter().zip(memo.iter_mut()) {
-                    match c.eval_row(m, &combined, env, storage, &mut held) {
+                for (s, m) in self.steps.iter().zip(memo.iter_mut()) {
+                    match s.eval_row(m, &combined, env, storage, &mut held) {
                         Ok(v) => combined.push(v),
                         Err(e) => {
                             done = true;

@@ -14,8 +14,32 @@ use super::WindowCall;
 use super::frame::{NonNullRange, compute_peer_groups, default_frame, frame_bounds};
 use super::sliding::{InvertibleAgg, MonotonicDeque};
 
+fn soft_grow(held: &mut Reservation<'_>, bytes: usize) -> Result<()> {
+    if bytes == 0 || held.try_grow(bytes)? {
+        Ok(())
+    } else {
+        Err(Error::MemoryBudgetExceeded {
+            used: held.bytes().saturating_add(bytes),
+            budget: held.bytes(),
+        })
+    }
+}
+
+struct SoftCharge<'a, 'b>(&'a mut Reservation<'b>);
+
+impl crate::agg::Charge for SoftCharge<'_, '_> {
+    fn metered(&self) -> bool {
+        self.0.resources().metered()
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        soft_grow(self.0, bytes)
+    }
+}
+
 /// Evaluates `call` over one contiguous in-memory sorted partition, writing outputs into `out`
-/// and charging newly allocated value bytes to `held`.
+/// and charging newly allocated value bytes to `held` using soft (non-latching) reservations so
+/// the caller can fall back to `eval_partition_spilled` on `MemoryBudgetExceeded`.
 pub(crate) fn eval_partition_in_mem(
     call: &WindowCall,
     rows: &[Vec<Value>],
@@ -30,7 +54,7 @@ pub(crate) fn eval_partition_in_mem(
         let est = m
             .saturating_mul(std::mem::size_of::<usize>())
             .saturating_add(m.saturating_mul(std::mem::size_of::<(usize, usize)>()));
-        peer_held.grow(est)?;
+        soft_grow(&mut peer_held, est)?;
     }
     let (peer_groups, row_peer) = compute_peer_groups(o_keys, has_order);
     let actual_peer_bytes = row_peer
@@ -91,7 +115,10 @@ pub(crate) fn eval_partition_in_mem(
 }
 
 fn push_metered_value(out: &mut Vec<Value>, val: Value, held: &mut Reservation<'_>) -> Result<()> {
-    held.grow(value_bytes(&val).saturating_add(std::mem::size_of::<Value>()))?;
+    soft_grow(
+        held,
+        value_bytes(&val).saturating_add(std::mem::size_of::<Value>()),
+    )?;
     out.push(val);
     Ok(())
 }
@@ -105,7 +132,7 @@ fn eval_ranking(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let m = rows.len();
-    held.grow(m.saturating_mul(std::mem::size_of::<Value>()))?;
+    soft_grow(held, m.saturating_mul(std::mem::size_of::<Value>()))?;
     let mut out = Vec::new();
     match call.func {
         WindowFunc::RowNumber => {
@@ -367,7 +394,7 @@ fn eval_agg(
             .as_ref()
             .map_or(0, value_bytes)
             .saturating_add(std::mem::size_of::<Option<Value>>());
-        arg_held.grow(bytes)?;
+        soft_grow(&mut arg_held, bytes)?;
         arg_vals.push(v);
     }
 
@@ -393,7 +420,10 @@ fn eval_agg(
 
     // Compute frame bounds once for sliding O(m) dispatch.
     let mut bounds_held = Reservation::new(env.rc);
-    bounds_held.grow(m.saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))?;
+    soft_grow(
+        &mut bounds_held,
+        m.saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()),
+    )?;
     let mut bounds = Vec::new();
     let mut monotonic = true;
     let mut prev_s = 0usize;
@@ -452,6 +482,7 @@ fn eval_agg_whole(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
+    let mut agg_charge = SoftCharge(&mut agg_mem);
     let mut state = AggState::new(agg_func).with_input(input_ty);
     for (i, v) in arg_vals.iter().enumerate() {
         if i.is_multiple_of(256) {
@@ -461,13 +492,13 @@ fn eval_agg_whole(
             if is_star {
                 state.push_star();
             } else {
-                state.push(val.clone(), &mut agg_mem)?;
+                state.push(val.clone(), &mut agg_charge)?;
             }
         }
     }
     let res = state.finish()?;
     let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
-    held.grow(per_row.saturating_mul(arg_vals.len()))?;
+    soft_grow(held, per_row.saturating_mul(arg_vals.len()))?;
     Ok(vec![res; arg_vals.len()])
 }
 
@@ -483,6 +514,7 @@ fn eval_agg_running(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
+    let mut agg_charge = SoftCharge(&mut agg_mem);
     let mut state = AggState::new(agg_func).with_input(input_ty);
     let mut out = Vec::new();
     if units == WindowFrameUnits::Rows {
@@ -494,7 +526,7 @@ fn eval_agg_running(
                 if is_star {
                     state.push_star();
                 } else {
-                    state.push(val.clone(), &mut agg_mem)?;
+                    state.push(val.clone(), &mut agg_charge)?;
                 }
             }
             push_metered_value(&mut out, state.clone().finish()?, held)?;
@@ -506,7 +538,7 @@ fn eval_agg_running(
                 if is_star {
                     state.push_star();
                 } else {
-                    state.push(v.clone(), &mut agg_mem)?;
+                    state.push(v.clone(), &mut agg_charge)?;
                 }
             }
             let snap = state.clone().finish()?;
@@ -574,7 +606,7 @@ fn eval_agg_sliding_extremum(
     env: &Env<'_>,
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
-    let mut dq = MonotonicDeque::new(is_max, env.rc);
+    let mut dq = MonotonicDeque::new_soft(is_max, env.rc);
     let mut out = Vec::new();
     let mut next_push = 0usize;
     for (i, &b) in bounds.iter().enumerate() {
@@ -614,12 +646,13 @@ fn eval_agg_general(
         }
         let mut state = AggState::new(agg_func).with_input(input_ty);
         let mut row_mem = Reservation::new(env.rc);
+        let mut row_charge = SoftCharge(&mut row_mem);
         if let Some((fs, fe)) = b {
             for v in arg_vals[fs..=fe].iter().flatten() {
                 if is_star {
                     state.push_star();
                 } else {
-                    state.push(v.clone(), &mut row_mem)?;
+                    state.push(v.clone(), &mut row_charge)?;
                 }
             }
         }

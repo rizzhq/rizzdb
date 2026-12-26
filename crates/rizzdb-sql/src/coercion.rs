@@ -140,12 +140,18 @@ impl TypeCoercer {
             BoundFrom::Subquery {
                 query,
                 qualifier,
-                columns,
-            } => BoundFrom::Subquery {
-                query: Box::new(Self::coerce_select(*query)),
-                qualifier,
-                columns,
-            },
+                mut columns,
+            } => {
+                let query = Box::new(Self::coerce_select(*query));
+                for (dst, src) in columns.iter_mut().zip(&query.output_schema) {
+                    dst.1 = src.1;
+                }
+                BoundFrom::Subquery {
+                    query,
+                    qualifier,
+                    columns,
+                }
+            }
             BoundFrom::TableFunc {
                 name,
                 args,

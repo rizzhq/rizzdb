@@ -1763,3 +1763,263 @@ fn exec_subq_decimal_range_lazy_subqueries_decorrelate_and_spill_fixes() {
         "exec_subq_decimal_range_lazy_subqueries_decorrelate_and_spill_fixes",
     );
 }
+
+#[test]
+fn exec_subq_and_sql_r4_fixes() {
+    let vfs = Arc::new(SimVfs::new(4925));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+    // 1. Multi-IN spill (2+ uncorrelated `IN (SELECT ...)` conjuncts) must not panic on slot OOB.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_mid (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "p".repeat(64);
+    let w_vals: Vec<String> = (1..=6000_i64)
+        .map(|i| format!("({i}, '{pad}_{i:04}')"))
+        .collect();
+    insert_chunked(&engine, "win_mid", &w_vals);
+    let multi_in_sql = "SELECT id FROM win_mid WHERE pad IN (SELECT pad FROM win_mid) AND pad IN (SELECT pad FROM win_mid) ORDER BY id LIMIT 20";
+    let multi_in_expected = query_rows(&engine, multi_in_sql);
+    let multi_in_pool = QueryMemoryPool::new(384 * 1024);
+    let (multi_in_got, multi_in_spill, _) =
+        stream_under_pool(&engine, &multi_in_pool, multi_in_sql);
+    assert_eq!(multi_in_got, multi_in_expected);
+    assert!(
+        multi_in_spill > 0,
+        "expected multi-IN query to spill via Semi-join"
+    );
+    assert_eq!(multi_in_pool.used(), 0);
+
+    // 2. Ungrouped aggregate on empty table must NOT swallow scalar subquery CardinalityViolation.
+    execute_sql(&engine, "CREATE TABLE empty_t (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE two_rows (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO two_rows VALUES (1), (2)").unwrap();
+    let err = execute_sql(
+        &engine,
+        "SELECT count(*), (SELECT id FROM two_rows) FROM empty_t",
+    )
+    .expect_err("ungrouped aggregate over empty table must raise CardinalityViolation");
+    assert!(
+        matches!(err, Error::CardinalityViolation { .. }),
+        "expected CardinalityViolation, got {err:?}"
+    );
+    assert!(
+        query_rows(&engine, "SELECT (SELECT id FROM two_rows) FROM empty_t").is_empty(),
+        "non-aggregate query on empty table still yields 0 rows"
+    );
+
+    // 3. Window PartitionSpool::InMem -> eval_partition_in_mem -> Spilled fallback under Statement.
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_inmem (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let w_pad = "w".repeat(128);
+    let im_vals: Vec<String> = (1..=800_i64)
+        .map(|i| format!("({i}, '{w_pad}_{i:04}')"))
+        .collect();
+    insert_chunked(&engine, "win_inmem", &im_vals);
+    let im_sql = "SELECT id, LAG(pad) OVER (ORDER BY id), LEAD(pad) OVER (ORDER BY id), FIRST_VALUE(pad) OVER (ORDER BY id), LAST_VALUE(pad) OVER (ORDER BY id) FROM win_inmem ORDER BY id LIMIT 10";
+    let im_expected = query_rows(&engine, im_sql);
+    let im_pool = QueryMemoryPool::new(512 * 1024);
+    let (im_got, im_spill, _) = stream_under_pool(&engine, &im_pool, im_sql);
+    assert_eq!(im_got, im_expected);
+    assert!(
+        im_spill > 0,
+        "expected eval_partition_in_mem soft reservation to trigger spilled window fallback"
+    );
+    assert_eq!(im_pool.used(), 0);
+
+    // 4. decorrelate::semi_join volatile LHS & correlated LHS subquery.
+    execute_sql(&engine, "CREATE SEQUENCE s_semi").unwrap();
+    execute_sql(&engine, "CREATE TABLE a (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE b (id INT PRIMARY KEY, k INT, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE c (id INT PRIMARY KEY, z INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO a VALUES (1, 10), (2, 10), (3, 10)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO b VALUES (1, 10, 1), (2, 10, 2), (3, 10, 99)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO c VALUES (1, 1), (2, 2), (3, 5)").unwrap();
+    let semi_vol = query_rows(
+        &engine,
+        "SELECT id FROM a WHERE nextval('s_semi') IN (SELECT x FROM b WHERE b.k = a.k) ORDER BY id",
+    );
+    assert_eq!(semi_vol, vec![vec![Value::Int32(1)], vec![Value::Int32(2)]]);
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('s_semi')"),
+        vec![vec![Value::Int64(4)]],
+        "volatile IN LHS must be evaluated exactly once per outer row"
+    );
+    let semi_corr_lhs = query_rows(
+        &engine,
+        "SELECT id FROM a WHERE (SELECT c.z FROM c WHERE c.id = a.id) IN (SELECT b.x FROM b WHERE b.k = a.k) ORDER BY id",
+    );
+    assert_eq!(
+        semi_corr_lhs,
+        vec![vec![Value::Int32(1)], vec![Value::Int32(2)]]
+    );
+
+    // 5. Lazy uncorrelated subqueries outside aggregates in GROUP BY / HAVING.
+    let grp_case = query_rows(
+        &engine,
+        "SELECT k, CASE WHEN count(*) > 0 THEN (SELECT max(x) FROM b) ELSE 0 END FROM a GROUP BY k ORDER BY k",
+    );
+    assert_eq!(grp_case, vec![vec![Value::Int32(10), Value::Int32(99)]]);
+    let grp_hav = query_rows(
+        &engine,
+        "SELECT k FROM a GROUP BY k HAVING count(*) > 0 AND (SELECT count(*) FROM b) > 0 ORDER BY k",
+    );
+    assert_eq!(grp_hav, vec![vec![Value::Int32(10)]]);
+
+    // 6. Volatile short-circuit guards must evaluate exactly once per row.
+    execute_sql(&engine, "CREATE SEQUENCE s_coal").unwrap();
+    let coal_vol = query_rows(
+        &engine,
+        "SELECT COALESCE(nextval('s_coal'), (SELECT id FROM two_rows WHERE id = a.id)) FROM a ORDER BY a.id",
+    );
+    assert_eq!(
+        coal_vol,
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)]
+        ]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('s_coal')"),
+        vec![vec![Value::Int64(4)]],
+        "COALESCE volatile arg must evaluate once per row"
+    );
+    execute_sql(&engine, "CREATE SEQUENCE s_case").unwrap();
+    let case_vol = query_rows(
+        &engine,
+        "SELECT CASE WHEN nextval('s_case') % 2 = 1 THEN (SELECT max(id) FROM two_rows WHERE id >= 1) ELSE 0 END FROM a ORDER BY a.id",
+    );
+    assert_eq!(
+        case_vol,
+        vec![
+            vec![Value::Int32(2)],
+            vec![Value::Int32(0)],
+            vec![Value::Int32(2)],
+        ]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('s_case')"),
+        vec![vec![Value::Int64(4)]],
+        "CASE volatile condition must evaluate once per row and match between Apply guard and outer CASE"
+    );
+
+    // 7. Derived tables & CTEs expose post-coercion output_schema.
+    let num_sub = query_rows(
+        &engine,
+        "SELECT sub.x FROM (SELECT '1.5'::NUMERIC AS x) sub",
+    );
+    assert_eq!(num_sub.len(), 1);
+    assert!(
+        matches!(num_sub[0][0], Value::Decimal(d) if d.to_string().starts_with("1.5")),
+        "expected 1.5 decimal from derived table, got {:?}",
+        num_sub[0][0]
+    );
+    let case_sub = query_rows(
+        &engine,
+        "SELECT sub.v + 1 FROM (SELECT CASE WHEN true THEN '1' ELSE 2 END AS v) sub",
+    );
+    assert_eq!(case_sub, vec![vec![Value::Int32(2)]]);
+    let date_sub = query_rows(
+        &engine,
+        "SELECT sub.v FROM (SELECT CASE WHEN true THEN '2024-01-01' ELSE DATE '2024-01-02' END AS v) sub",
+    );
+    assert_eq!(date_sub.len(), 1);
+    assert!(matches!(date_sub[0][0], Value::Date(_)));
+    let cte_coal = query_rows(
+        &engine,
+        "WITH c AS (SELECT COALESCE('1', 2) AS v) SELECT v + 10 FROM c",
+    );
+    assert_eq!(cte_coal, vec![vec![Value::Int32(11)]]);
+    execute_sql(&engine, "CREATE TABLE nj1 (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE nj2 (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO nj1 VALUES (1)").unwrap();
+    execute_sql(&engine, "INSERT INTO nj2 VALUES (2)").unwrap();
+    let nj_rows = query_rows(
+        &engine,
+        "SELECT id FROM (SELECT * FROM nj1 NATURAL FULL JOIN nj2) sub ORDER BY id",
+    );
+    assert_eq!(nj_rows, vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]);
+
+    // 8. DecimalLiteral target-type validation in UPDATE SET & ON CONFLICT DO UPDATE SET.
+    execute_sql(
+        &engine,
+        "CREATE TABLE empty_dt (id INT PRIMARY KEY, d DATE, s TEXT)",
+    )
+    .unwrap();
+    assert!(
+        execute_sql(&engine, "UPDATE empty_dt SET d = 1.5").is_err(),
+        "UPDATE date = 1.5 must fail at bind time"
+    );
+    assert!(
+        execute_sql(&engine, "UPDATE empty_dt SET s = 1.5").is_err(),
+        "UPDATE text = 1.5 must fail at bind time"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "INSERT INTO empty_dt VALUES (1, DATE '2024-01-01', 'a') ON CONFLICT (id) DO UPDATE SET d = 1.5"
+        )
+        .is_err(),
+        "ON CONFLICT DO UPDATE date = 1.5 must fail at bind time"
+    );
+
+    // 9. IN (SELECT ...) enforces comparability check while allowing untyped NULL.
+    assert!(
+        execute_sql(&engine, "SELECT 1 IN (SELECT 'hello')").is_err(),
+        "1 IN (SELECT 'hello') must fail at bind time"
+    );
+    assert!(
+        execute_sql(&engine, "SELECT DATE '2024-01-01' IN (SELECT 1)").is_err(),
+        "DATE IN (SELECT 1) must fail at bind time"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT 1 IN (SELECT NULL)"),
+        vec![vec![Value::Null]]
+    );
+
+    // 10. RETURNING subqueries observe the pre-statement snapshot in INSERT/UPDATE/DELETE.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ret_t (id INT PRIMARY KEY, v INT NOT NULL)",
+    )
+    .unwrap();
+    let ins_ret = query_rows(
+        &engine,
+        "INSERT INTO ret_t VALUES (1, 10), (2, 20) RETURNING id, (SELECT count(*) FROM ret_t)",
+    );
+    assert_eq!(
+        ins_ret,
+        vec![
+            vec![Value::Int32(1), Value::Int64(0)],
+            vec![Value::Int32(2), Value::Int64(0)]
+        ]
+    );
+    let upd_ret = query_rows(
+        &engine,
+        "UPDATE ret_t SET v = v + 100 RETURNING id, v, (SELECT sum(v) FROM ret_t)",
+    );
+    assert_eq!(
+        upd_ret,
+        vec![
+            vec![Value::Int32(1), Value::Int32(110), Value::Int64(30)],
+            vec![Value::Int32(2), Value::Int32(120), Value::Int64(30)]
+        ]
+    );
+    let del_ret = query_rows(
+        &engine,
+        "DELETE FROM ret_t WHERE id = 1 RETURNING id, (SELECT count(*) FROM ret_t)",
+    );
+    assert_eq!(del_ret, vec![vec![Value::Int32(1), Value::Int64(2)]]);
+
+    assert_no_query_spill_files(&vfs, "exec_subq_and_sql_r4_fixes");
+}

@@ -53,44 +53,91 @@ pub(crate) fn plain(s: &BoundSelect) -> bool {
     ok
 }
 
+fn for_each_uncorrelated_with_scope(
+    s: &mut BoundSelect,
+    f: &mut dyn FnMut(&mut TypedExpr, bool) -> Result<()>,
+) -> Result<()> {
+    let ungrouped_agg = s.group_by.is_empty() && crate::aggregate::aggregates(s);
+    if let Some(BoundFrom::TableFunc { args, .. }) = &mut s.from {
+        for a in args {
+            uncorrelated_in(a, false, false, f)?;
+        }
+    }
+    for j in &mut s.joins {
+        if let BoundFrom::TableFunc { args, .. } = &mut j.right {
+            for a in args {
+                uncorrelated_in(a, false, false, f)?;
+            }
+        }
+        if let Some(on) = &mut j.on {
+            uncorrelated_in(on, true, false, f)?;
+        }
+    }
+    if let Some(fl) = &mut s.filter {
+        uncorrelated_in(fl, true, false, f)?;
+    }
+    for g in &mut s.group_by {
+        uncorrelated_in(g, true, false, f)?;
+    }
+    if let Some(h) = &mut s.having {
+        uncorrelated_in(h, !ungrouped_agg, ungrouped_agg, f)?;
+    }
+    for p in &mut s.projections {
+        uncorrelated_in(&mut p.expr, !ungrouped_agg, ungrouped_agg, f)?;
+    }
+    for o in &mut s.order_by {
+        if let rizzdb_sql::BoundOrderTarget::Expr(e) = &mut o.target {
+            uncorrelated_in(e, !ungrouped_agg, ungrouped_agg, f)?;
+        }
+    }
+    if let Some(l) = &mut s.limit_expr {
+        uncorrelated_in(l, false, false, f)?;
+    }
+    if let Some(o) = &mut s.offset_expr {
+        uncorrelated_in(o, false, false, f)?;
+    }
+    Ok(())
+}
+
 fn for_each_uncorrelated(
     s: &mut BoundSelect,
     f: &mut dyn FnMut(&mut TypedExpr) -> Result<()>,
 ) -> Result<()> {
-    let mut err: Option<Error> = None;
-    for_each_expr_mut(s, &mut |e| {
-        if err.is_none()
-            && let Err(e) = uncorrelated_in(e, f)
-        {
-            err = Some(e);
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    for_each_uncorrelated_with_scope(s, &mut |e, _| f(e))
 }
 
 fn uncorrelated_in(
     e: &mut TypedExpr,
-    f: &mut dyn FnMut(&mut TypedExpr) -> Result<()>,
+    skip_on_empty_from: bool,
+    skip_inside_agg: bool,
+    f: &mut dyn FnMut(&mut TypedExpr, bool) -> Result<()>,
 ) -> Result<()> {
     if let TypedExpr::InSubquery { expr, subquery, .. } = e
         && subquery.outer_refs.is_empty()
     {
-        uncorrelated_in(expr, f)?;
-        return f(e);
+        uncorrelated_in(expr, skip_on_empty_from, skip_inside_agg, f)?;
+        return f(e, skip_on_empty_from);
     }
     if let Some(sub) = subquery_of(e) {
         if sub.outer_refs.is_empty() {
-            return f(e);
+            return f(e, skip_on_empty_from);
         }
         return Ok(());
     }
+    let child_skip = if skip_inside_agg
+        && match e {
+            TypedExpr::Agg { .. } => true,
+            TypedExpr::Func { name, .. } => rizzdb_sql::grouping::is_agg_func(name),
+            _ => false,
+        } {
+        true
+    } else {
+        skip_on_empty_from
+    };
     let mut err: Option<Error> = None;
     e.for_each_child_mut(|c| {
         if err.is_none()
-            && let Err(e) = uncorrelated_in(c, f)
+            && let Err(e) = uncorrelated_in(c, child_skip, skip_inside_agg, f)
         {
             err = Some(e);
         }
@@ -114,6 +161,7 @@ pub(crate) struct Sub {
     pub(crate) kind: Kind,
     pub(crate) plan: Box<Statement>,
     pub(crate) column: DataType,
+    pub(crate) skip_on_empty_from: bool,
 }
 
 /// A materialized or recursive CTE planned for execution inside [`Statement::WithCtes`].
@@ -253,8 +301,8 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     let mut select = s.clone();
     let mut subs = Vec::new();
     let mut ok = true;
-    let _ = for_each_uncorrelated(&mut select, &mut |e| {
-        match sub_of(e) {
+    let _ = for_each_uncorrelated_with_scope(&mut select, &mut |e, skip_on_empty_from| {
+        match sub_of(e, skip_on_empty_from) {
             Some(sub) => subs.push(sub),
             None => ok = false,
         }
@@ -280,7 +328,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     })
 }
 
-fn sub_of(e: &TypedExpr) -> Option<Sub> {
+fn sub_of(e: &TypedExpr, skip_on_empty_from: bool) -> Option<Sub> {
     let (kind, q) = match e {
         TypedExpr::ScalarSubquery { subquery, ty } => (Kind::Scalar(*ty), subquery),
         TypedExpr::Exists { subquery, negated } => (Kind::Exists(*negated), subquery),
@@ -300,6 +348,7 @@ fn sub_of(e: &TypedExpr) -> Option<Sub> {
         kind,
         plan: Box::new(plan(q, &columns)?),
         column,
+        skip_on_empty_from,
     })
 }
 
@@ -781,7 +830,9 @@ fn try_rewrite_uncorrelated_in_to_semi(
     columns: &[(String, DataType)],
 ) -> Option<Statement> {
     let filter = select.filter.as_ref()?;
-    let mut next_slot = crate::decorrelate::slot_types(select)?.len();
+    // `JoinKind::Semi` does not append columns to the output slot table, so every rewritten
+    // semi-join addresses its right-hand side at the same `rhs_slot`.
+    let rhs_slot = crate::decorrelate::slot_types(select)?.len();
     let mut parts = Vec::new();
     crate::decorrelate::conjuncts(filter.clone(), &mut parts);
     let mut out = select.clone();
@@ -797,20 +848,22 @@ fn try_rewrite_uncorrelated_in_to_semi(
             && !subquery.is_volatile()
             && subquery.locking.is_empty()
             && subquery.output_schema.len() == 1
+            && !expr.is_volatile()
+            && !crate::decorrelate::has_subquery(expr)
+            && !crate::decorrelate::escapes(expr, 0)
         {
             let col_dt = subquery.output_schema[0].1;
             let rhs_col = TypedExpr::Column(rizzdb_sql::ColumnBinding {
                 scope: rizzdb_sql::ScopeId(0),
-                slot: rizzdb_sql::SlotId(next_slot),
+                slot: rizzdb_sql::SlotId(rhs_slot),
                 depth: 0,
                 data_type: col_dt,
             });
-            next_slot += 1;
-            let on = TypedExpr::Cmp {
+            let on = rizzdb_sql::TypeCoercer::coerce_expr(TypedExpr::Cmp {
                 op: rizzdb_core::ast::CmpOp::Eq,
                 lhs: expr.clone(),
                 rhs: Box::new(rhs_col),
-            };
+            });
             out.joins.push(rizzdb_sql::BoundJoin {
                 kind: rizzdb_sql::JoinKind::Semi,
                 natural: false,
@@ -869,7 +922,9 @@ fn eval_with_subqueries<'a>(
                 sets.push(set);
                 sub_held.push(res);
             }
-            Err(e @ Error::CardinalityViolation { .. }) if select.from.is_some() => {
+            Err(e @ Error::CardinalityViolation { .. })
+                if sub.skip_on_empty_from && select.from.is_some() =>
+            {
                 let empty = match empty_from_cache {
                     Some(v) => v,
                     None => {

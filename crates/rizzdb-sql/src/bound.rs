@@ -726,10 +726,12 @@ fn update_clauses(
                 })
             }
             SqlUpdateExpr::DecimalLiteral(text) => {
-                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                let v = match ty.parse_decimal_literal(text)? {
                     Some(v) => v,
-                    None => finite_float(text)?,
-                })
+                    None => finite_float(text)?.coerce_numeric_literal(ty)?,
+                };
+                check_assign_literal(id, ty, &v)?;
+                BoundAssign::Literal(v)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
@@ -894,10 +896,12 @@ fn bind_insert(
                         vals.push(match v {
                             InsertValue::Default => BoundAssign::Default(None),
                             InsertValue::DecimalText(text) => {
-                                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                                let v = match ty.parse_decimal_literal(text)? {
                                     Some(v) => v,
                                     None => finite_float(text)?.coerce_numeric_literal(ty)?,
-                                })
+                                };
+                                check_assign_literal(*id, ty, &v)?;
+                                BoundAssign::Literal(v)
                             }
                             InsertValue::Expr(SqlExpr::Literal(Value::Text(text)))
                                 if ty != DataType::Text =>
@@ -1107,10 +1111,12 @@ fn bind_on_conflict(
                 })
             }
             SqlUpdateExpr::DecimalLiteral(text) => {
-                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                let v = match ty.parse_decimal_literal(text)? {
                     Some(v) => v,
-                    None => finite_float(text)?,
-                })
+                    None => finite_float(text)?.coerce_numeric_literal(ty)?,
+                };
+                check_assign_literal(id, ty, &v)?;
+                BoundAssign::Literal(v)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)

@@ -114,6 +114,7 @@ impl InvertibleAgg {
 /// metering queued values and backing ring capacity against the statement [`Reservation`].
 pub(crate) struct MonotonicDeque<'a> {
     is_max: bool,
+    soft: bool,
     // mem-bounded: queued values and ring capacity are reserved in `held` before growth
     deque: VecDeque<(usize, Value)>,
     cap_bytes: usize,
@@ -124,6 +125,17 @@ impl<'a> MonotonicDeque<'a> {
     pub(crate) fn new(is_max: bool, rc: &'a dyn Resources) -> Self {
         Self {
             is_max,
+            soft: false,
+            deque: VecDeque::new(),
+            cap_bytes: 0,
+            held: Reservation::new(rc),
+        }
+    }
+
+    pub(crate) fn new_soft(is_max: bool, rc: &'a dyn Resources) -> Self {
+        Self {
+            is_max,
+            soft: true,
             deque: VecDeque::new(),
             cap_bytes: 0,
             held: Reservation::new(rc),
@@ -132,6 +144,24 @@ impl<'a> MonotonicDeque<'a> {
 
     fn slot_bytes() -> usize {
         std::mem::size_of::<(usize, Value)>()
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.soft {
+            if self.held.try_grow(bytes)? {
+                Ok(())
+            } else {
+                Err(Error::MemoryBudgetExceeded {
+                    used: self.held.bytes().saturating_add(bytes),
+                    budget: self.held.bytes(),
+                })
+            }
+        } else {
+            self.held.grow(bytes)
+        }
     }
 
     /// Pushes `(idx, val)` (ignoring `None` / `Value::Null`), popping dominated entries from the
@@ -169,7 +199,7 @@ impl<'a> MonotonicDeque<'a> {
             self.cap_bytes
         };
         let cap_delta = next_cap_b.saturating_sub(self.cap_bytes);
-        self.held.grow(val_b.saturating_add(cap_delta))?;
+        self.reserve(val_b.saturating_add(cap_delta))?;
         self.cap_bytes = self.cap_bytes.saturating_add(cap_delta);
         self.deque.push_back((idx, v.clone()));
         let actual_cap_b = self.deque.capacity().saturating_mul(Self::slot_bytes());
@@ -178,7 +208,7 @@ impl<'a> MonotonicDeque<'a> {
             self.cap_bytes = actual_cap_b;
         } else if actual_cap_b > self.cap_bytes {
             let extra = actual_cap_b - self.cap_bytes;
-            self.held.grow(extra)?;
+            self.reserve(extra)?;
             self.cap_bytes = actual_cap_b;
         }
         Ok(())
