@@ -85,14 +85,14 @@ pub(crate) fn plan_from_parts(
     plan_from_parts_with_widened(s, groups, aggs, &[])
 }
 
-/// Like [`plan_from_parts`], with per-aggregate `widen_int_sums` flags requesting that an
-/// integer `SUM` finalize directly to `Decimal(38, 0)` without per-row casting or premature
-/// `i64` overflow checks (used by `PreAggJoin` Stage-1 `AVG` decomposition).
+/// Like [`plan_from_parts`], with per-aggregate `widen_sums` target types requesting that
+/// integer or narrow-decimal `SUM` finalize to `Decimal(38, s)` without per-row casting or
+/// premature narrow overflow checks (used by `PreAggJoin` Stage-1 pushdown).
 pub(crate) fn plan_from_parts_with_widened(
     s: &BoundSelect,
     groups: Vec<TypedExpr>,
     aggs: Vec<PlanAgg>,
-    widen_int_sums: &[bool],
+    widen_sums: &[Option<DataType>],
 ) -> Option<Aggregate> {
     let mut inputs = groups.clone();
     let mut args = Vec::with_capacity(aggs.len());
@@ -174,16 +174,15 @@ pub(crate) fn plan_from_parts_with_widened(
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let input = select::plan_rows(&inner, &columns)?;
-    let wide_dec = DataType::decimal(38, 0).expect("valid decimal");
     let types: Vec<DataType> = groups
         .iter()
         .map(|g| g.describe_data_type().unwrap_or(DataType::Int64))
         .chain(aggs.iter().enumerate().map(|(i, a)| {
-            if widen_int_sums.get(i).copied().unwrap_or(false) {
-                wide_dec
-            } else {
-                a.data_type()
-            }
+            widen_sums
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| a.data_type())
         }))
         .collect();
     let kernel = kernel_query(&columns, groups.len(), &aggs, &args, &types);
@@ -233,7 +232,6 @@ fn kernel_query(
     if inputs[..groups].iter().any(|(_, t)| *t == DataType::Json) {
         return None;
     }
-    let wide_dec = DataType::decimal(38, 0).expect("valid decimal");
     let mut bound = Vec::with_capacity(aggs.len());
     for ((a, arg_pos), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
         if arg_pos.filter.is_some() || !arg_pos.order.is_empty() {
@@ -265,9 +263,9 @@ fn kernel_query(
             },
             Some(i) => {
                 let input = inputs[i].1;
-                let widened_int_sum =
-                    *func == AggFunc::Sum && input.is_integer() && *ty == wide_dec;
-                if !widened_int_sum && func.output_type(input) != Some(*ty) {
+                let widened_sum =
+                    *func == AggFunc::Sum && input.pre_agg_widened_sum_type() == Some(*ty);
+                if !widened_sum && func.output_type(input) != Some(*ty) {
                     return None;
                 }
                 BoundAgg {
@@ -790,27 +788,22 @@ impl Aggregate {
         Ok(KernelOutcome::Done(out.into_iter().collect(), held))
     }
 
-    /// Creates fresh [`AggState`]s for one group, widening integer `SUM` outputs when `self.types`
-    /// requests `Decimal(38, 0)` (partial `AVG` pre-aggregation).
+    /// Creates fresh [`AggState`]s for one group, configuring each `SUM` state with its planned
+    /// output type (widened `Decimal(38, s)` or narrow `Decimal(18, s)` / `Int64`).
     fn make_agg_states(&self) -> Vec<AggState> {
         self.aggs
             .iter()
             .enumerate()
             .map(|(i, a)| {
                 let st = AggState::for_plan(a);
-                if self.types[self.groups + i].is_decimal()
-                    && matches!(
-                        a,
-                        PlanAgg::Std(
-                            rizzdb_core::ast::AggFunc::Sum
-                                | rizzdb_core::ast::AggFunc::SumDistinct,
-                            Some(arg),
-                            _,
-                            _
-                        ) if arg.data_type().is_some_and(DataType::is_integer)
+                if matches!(
+                    a,
+                    PlanAgg::Std(
+                        rizzdb_core::ast::AggFunc::Sum | rizzdb_core::ast::AggFunc::SumDistinct,
+                        ..
                     )
-                {
-                    st.with_widened_int_sum(true)
+                ) {
+                    st.with_sum_output(Some(self.types[self.groups + i]))
                 } else {
                     st
                 }
@@ -825,19 +818,14 @@ impl Aggregate {
             .enumerate()
             .map(|(i, a)| {
                 let st = AggState::for_plan_non_distinct(a);
-                if self.types[self.groups + i].is_decimal()
-                    && matches!(
-                        a,
-                        PlanAgg::Std(
-                            rizzdb_core::ast::AggFunc::Sum
-                                | rizzdb_core::ast::AggFunc::SumDistinct,
-                            Some(arg),
-                            _,
-                            _
-                        ) if arg.data_type().is_some_and(DataType::is_integer)
+                if matches!(
+                    a,
+                    PlanAgg::Std(
+                        rizzdb_core::ast::AggFunc::Sum | rizzdb_core::ast::AggFunc::SumDistinct,
+                        ..
                     )
-                {
-                    st.with_widened_int_sum(true)
+                ) {
+                    st.with_sum_output(Some(self.types[self.groups + i]))
                 } else {
                     st
                 }

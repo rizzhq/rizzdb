@@ -1782,6 +1782,7 @@ impl<'e> Txn<'e> {
                 limit.saturating_mul(4).clamp(64, 1024)
             };
             let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
+            let mut accepted_budget = rizzdb_core::ReadBudget::new(self.statement());
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
                 self.check_cancel()?;
@@ -1820,6 +1821,7 @@ impl<'e> Txn<'e> {
                     ties,
                     &mut cutoff_tie,
                     &mut accepted,
+                    &mut accepted_budget,
                 )? {
                     done_after_chunk = true;
                 }

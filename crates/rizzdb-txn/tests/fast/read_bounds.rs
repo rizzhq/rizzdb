@@ -1152,3 +1152,135 @@ fn seg_orch_and_index_fmt_bounds_and_cancel_regression() {
         tx.abort();
     }
 }
+
+#[test]
+fn filter_limit_scans_enforce_read_budget_and_cancellation() {
+    for (name, storage, column) in cases() {
+        let (e, t, ix) = engine("items_fl", storage, column);
+        let tx = e.begin_read_only();
+        let _statement = tx.enter_statement(account());
+        let expected_tie = usize::try_from(ROWS / 2).unwrap();
+
+        type FlRead = (
+            &'static str,
+            usize,
+            fn(&Txn, TableId, IndexId) -> Result<usize>,
+        );
+        let reads: [FlRead; 4] = [
+            (
+                "index_range_filter_limit(tie)",
+                expected_tie,
+                |tx, _, ix| {
+                    tx.index_range_filter_limit(
+                        ix,
+                        &KeyRange::all(),
+                        false,
+                        1,
+                        &(0..1),
+                        None,
+                        &[],
+                        |_| true,
+                    )
+                    .map(|r| r.len())
+                },
+            ),
+            (
+                "index_range_filter_limit_columns_bounded(empty_out,tie)",
+                expected_tie,
+                |tx, _, ix| {
+                    tx.index_range_filter_limit_columns_bounded(
+                        ix,
+                        &KeyRange::all(),
+                        false,
+                        1,
+                        &(0..1),
+                        None,
+                        false,
+                        None,
+                        &[],
+                        &[],
+                        |_| true,
+                    )
+                    .map(|b| b.unwrap().len())
+                },
+            ),
+            (
+                "index_range_filter_limit_columns_bounded(projected,tie)",
+                expected_tie,
+                |tx, _, ix| {
+                    tx.index_range_filter_limit_columns_bounded(
+                        ix,
+                        &KeyRange::all(),
+                        false,
+                        1,
+                        &(0..1),
+                        None,
+                        false,
+                        None,
+                        &[],
+                        &COLS,
+                        |_| true,
+                    )
+                    .map(|b| b.unwrap().len())
+                },
+            ),
+            (
+                "scan_range_filter_limit_columns(empty_out)",
+                usize::try_from(ROWS).unwrap(),
+                |tx, t, _| {
+                    tx.scan_range_filter_limit_columns(
+                        t,
+                        &KeyRange::all(),
+                        false,
+                        usize::try_from(ROWS).unwrap(),
+                        &(0..1),
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        |_| true,
+                    )
+                    .map(|b| b.len())
+                },
+            ),
+        ];
+
+        for (label, want, run) in reads {
+            CAP.with(|c| c.set(usize::MAX));
+            POLLS_LEFT.with(|p| p.set(usize::MAX));
+            PEAK.with(|p| p.set(0));
+            assert_eq!(run(&tx, t, ix).unwrap(), want, "{name} {label}");
+            assert_eq!(HELD.with(Cell::get), 0, "{name} {label}: refunded on ok");
+            assert!(PEAK.with(Cell::get) > 16 * 1024, "{name} {label}: metered");
+
+            // Tight budget cap must fail with MemoryBudgetExceeded and refund to zero.
+            CAP.with(|c| c.set(8 * 1024));
+            PEAK.with(|p| p.set(0));
+            let err = run(&tx, t, ix);
+            CAP.with(|c| c.set(usize::MAX));
+            assert!(
+                matches!(err, Err(Error::MemoryBudgetExceeded { .. })),
+                "{name} {label}: expected MemoryBudgetExceeded under 8 KiB cap, got {err:?}"
+            );
+            assert_eq!(HELD.with(Cell::get), 0, "{name} {label}: refunded on oom");
+            assert!(
+                PEAK.with(Cell::get) <= 8 * 1024,
+                "{name} {label}: cap respected"
+            );
+
+            // Cooperative cancellation must trip mid-scan.
+            POLLS_LEFT.with(|p| p.set(2));
+            let cancelled = run(&tx, t, ix);
+            POLLS_LEFT.with(|p| p.set(usize::MAX));
+            assert!(
+                matches!(cancelled, Err(Error::QueryCancelled { .. })),
+                "{name} {label}: expected QueryCancelled, got {cancelled:?}"
+            );
+            assert_eq!(
+                HELD.with(Cell::get),
+                0,
+                "{name} {label}: refunded on cancel"
+            );
+        }
+    }
+}

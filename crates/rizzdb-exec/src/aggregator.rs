@@ -2409,7 +2409,7 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
+                        AggFunc::Sum if out_type.is_decimal() => {
                             let mut col = Column::with_capacity(out_type, n);
                             for s in &slots {
                                 col.push(&out_type.sum_finish(s.sum)?);
@@ -2489,7 +2489,7 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
+                        AggFunc::Sum if out_type.is_decimal() => {
                             let si = summed;
                             summed += 1;
                             let mut col = Column::with_capacity(out_type, n);
@@ -2593,7 +2593,7 @@ impl<'q> Aggregator<'q> {
                                 .collect(),
                             vec![true; n],
                         ),
-                        AggFunc::Sum if agg.input.is_integer() && out_type.is_decimal() => {
+                        AggFunc::Sum if out_type.is_decimal() => {
                             let si = summed;
                             summed += 1;
                             let mut col = Column::with_capacity(out_type, n);
@@ -2715,7 +2715,11 @@ impl<'q> Aggregator<'q> {
                                         let sum = s
                                             .exact_i128()
                                             .ok_or(rizzdb_core::Error::NumericOverflow)?;
-                                        agg.input.sum_finish(sum)?
+                                        if out_type.is_decimal() {
+                                            out_type.sum_finish(sum)?
+                                        } else {
+                                            agg.input.sum_finish(sum)?
+                                        }
                                     });
                                 }
                                 col

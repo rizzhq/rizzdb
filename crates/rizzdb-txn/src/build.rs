@@ -535,7 +535,7 @@ impl EngineInner {
         let storage = self.storage_of(job.table);
         // A backfilled tree (or a storage whose indexes are complete when added) goes on at
         // the flag (unique) or `IndexReady`.
-        let backfilled = {
+        let mut backfilled = {
             let store = self.catalog_snapshot();
             store
                 .tables
@@ -544,6 +544,19 @@ impl EngineInner {
                 .sink
                 .index_is_backfilled(job.index)
         };
+        if !backfilled && storage.is_none() && matches!(job.phase, Phase::Start) {
+            let sink = {
+                let store = self.catalog_snapshot();
+                store
+                    .tables
+                    .get(&job.table)
+                    .ok_or(Error::UnknownTable { table: job.table })?
+                    .sink
+                    .clone()
+            };
+            sink.backfill_index(job.index)?;
+            backfilled = true;
+        }
         if backfilled && matches!(job.phase, Phase::Start) {
             job.phase = if job.unique {
                 Phase::Flag

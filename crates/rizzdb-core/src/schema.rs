@@ -1669,6 +1669,12 @@ impl Row {
         if def.is_dropped(c) {
             return &NULL;
         }
+        debug_assert!(
+            self.blob_at(c.index()).is_none(),
+            "Row::slot called on unresolved out-of-row blob slot {} (table '{}')",
+            c.index(),
+            def.name
+        );
         self.values
             .get(c.index())
             .unwrap_or_else(|| def.default_of(c))

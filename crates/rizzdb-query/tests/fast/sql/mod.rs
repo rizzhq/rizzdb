@@ -18,6 +18,7 @@ mod json_facets;
 mod keyless;
 mod ordered_index;
 mod pk_pushdown;
+mod pre_agg_join_and_blob_oracle;
 mod scope_limits;
 mod scope_table;
 mod spill;

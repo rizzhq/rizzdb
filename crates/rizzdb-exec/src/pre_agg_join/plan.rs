@@ -169,31 +169,34 @@ pub(super) fn try_plan_star(
     }
     let all_pks_covered = pk_group_positions.iter().all(|v| !v.is_empty());
 
-    // Check aggregates: every expression in every aggregate must reference only `fact` slots.
+    // Check aggregates: every expression in every aggregate must reference only `fact` slots and
+    // must not be a fallible aggregate (`STRING_AGG`/`ARRAY_AGG` or wide `Decimal(p > 18, s)`
+    // `SUM`/`AVG`) that could fail on unmatched `fact` rows before joining dimensions.
     for agg in &ap.aggs {
-        if !agg_refs_only_fact(agg, &in_fact) {
+        if !agg_refs_only_fact(agg, &in_fact) || !agg_is_stage1_safe(agg, all_pks_covered) {
             return None;
         }
     }
 
     // Build Stage-1 aggregates and optional Stage-2 algebraic combiners (including AVG -> (SUM, COUNT)).
-    let (stage1_aggs, stage1_widen, reagg) = if all_pks_covered {
+    let (stage1_aggs, stage1_widen, narrow_sums, reagg) = if all_pks_covered {
         let remapped: Vec<PlanAgg> = ap.aggs.iter().map(|a| remap_agg(a, fact_base)).collect();
-        let s1_widen: Vec<bool> = ap
-            .aggs
-            .iter()
-            .map(|a| {
-                matches!(
-                    a,
-                    PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _)
-                        if arg.data_type().is_some_and(DataType::is_integer)
-                )
-            })
-            .collect();
-        (remapped, s1_widen, None)
+        let mut s1_widen: Vec<Option<DataType>> = Vec::with_capacity(ap.aggs.len());
+        let mut narrow: Vec<Option<DataType>> = Vec::with_capacity(ap.aggs.len());
+        for a in &ap.aggs {
+            let widened = match a {
+                PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _) => {
+                    arg.data_type().and_then(DataType::pre_agg_widened_sum_type)
+                }
+                _ => None,
+            };
+            narrow.push(widened.map(|_| a.data_type()));
+            s1_widen.push(widened);
+        }
+        (remapped, s1_widen, narrow, None)
     } else {
         let mut s1: Vec<PlanAgg> = Vec::with_capacity(ap.aggs.len());
-        let mut s1_widen: Vec<bool> = Vec::with_capacity(ap.aggs.len());
+        let mut s1_widen: Vec<Option<DataType>> = Vec::with_capacity(ap.aggs.len());
         let mut s2: Vec<Stage2Agg> = Vec::with_capacity(ap.aggs.len());
         for agg in &ap.aggs {
             match agg {
@@ -201,10 +204,10 @@ pub(super) fn try_plan_star(
                     let input_type = arg.data_type();
                     let shifted_arg = shift_slots(arg.clone(), fact_base);
                     let shifted_flt = flt.clone().map(|e| shift_slots(e, fact_base));
-                    // Accumulate integer inputs natively in `i128` (`Aggregator` / `AggState`)
-                    // and widen only at per-group finalization to `Decimal(38, 0)`, avoiding
-                    // per-row casting while preventing premature `i64` overflow.
-                    let widen_sum = input_type.is_some_and(DataType::is_integer);
+                    // Accumulate integer and narrow-decimal inputs natively in `i128` and widen
+                    // at Stage-1 finalization to `Decimal(38, s)`, avoiding per-row casting while
+                    // preventing premature `i64` or 18-digit decimal overflow.
+                    let widened = input_type.and_then(DataType::pre_agg_widened_sum_type);
                     let sum_col = s1.len();
                     s1.push(PlanAgg::Std(
                         AggFunc::Sum,
@@ -212,7 +215,7 @@ pub(super) fn try_plan_star(
                         shifted_flt.clone(),
                         Vec::new(),
                     ));
-                    s1_widen.push(widen_sum);
+                    s1_widen.push(widened);
                     let count_col = s1.len();
                     s1.push(PlanAgg::Std(
                         AggFunc::Count,
@@ -220,7 +223,7 @@ pub(super) fn try_plan_star(
                         shifted_flt,
                         Vec::new(),
                     ));
-                    s1_widen.push(false);
+                    s1_widen.push(None);
                     s2.push(Stage2Agg::Avg {
                         sum_col,
                         count_col,
@@ -228,18 +231,26 @@ pub(super) fn try_plan_star(
                     });
                 }
                 PlanAgg::Std(AggFunc::Sum, Some(arg), _, obs)
-                    if obs.is_empty() && arg.data_type().is_some_and(DataType::is_integer) =>
+                    if obs.is_empty()
+                        && arg
+                            .data_type()
+                            .and_then(DataType::pre_agg_widened_sum_type)
+                            .is_some() =>
                 {
+                    let widened = arg.data_type().and_then(DataType::pre_agg_widened_sum_type);
                     let stage1_col = s1.len();
                     s1.push(remap_agg(agg, fact_base));
-                    s1_widen.push(true);
-                    s2.push(Stage2Agg::SumWidenedInt { stage1_col });
+                    s1_widen.push(widened);
+                    s2.push(Stage2Agg::SumWidened {
+                        stage1_col,
+                        target: agg.data_type(),
+                    });
                 }
                 other => {
                     let combiner = stage2_combiner(other)?;
                     let stage1_col = s1.len();
                     s1.push(remap_agg(other, fact_base));
-                    s1_widen.push(false);
+                    s1_widen.push(None);
                     s2.push(Stage2Agg::Combine {
                         func: combiner,
                         stage1_col,
@@ -247,7 +258,7 @@ pub(super) fn try_plan_star(
                 }
             }
         }
-        (s1, s1_widen, Some(s2))
+        (s1, s1_widen, Vec::new(), Some(s2))
     };
 
     // Collect needed columns per dimension (always placing `pk_col` at local slot 0).
@@ -411,11 +422,6 @@ pub(super) fn try_plan_star(
     } else {
         None
     };
-    let narrow_int_sums = if reagg.is_none() {
-        stage1_widen
-    } else {
-        Vec::new()
-    };
 
     Some(PreAggJoin {
         fact_agg,
@@ -425,8 +431,36 @@ pub(super) fn try_plan_star(
         out_types: out_types.to_vec(),
         top_n,
         reagg,
-        narrow_int_sums,
+        narrow_sums,
     })
+}
+
+/// Whether `agg` cannot fail on unmatched `fact` rows during Stage-1 pre-aggregation (`ADR-0079`):
+/// rejects `STRING_AGG`/`ARRAY_AGG` (string-cap or dimensionality errors on unmatched rows),
+/// wide `Decimal(p > 18, s)` `SUM`/`SUM DISTINCT` (cannot widen past 38 digits in Stage 1), and
+/// wide-decimal `AVG` when Stage-2 re-aggregation decomposes `AVG` into Stage-1 `SUM` + `COUNT`.
+fn agg_is_stage1_safe(agg: &PlanAgg, all_pks_covered: bool) -> bool {
+    match agg {
+        PlanAgg::StringAgg { .. } => false,
+        PlanAgg::Std(
+            AggFunc::StringAgg
+            | AggFunc::StringAggDistinct
+            | AggFunc::ArrayAgg
+            | AggFunc::ArrayAggDistinct,
+            ..,
+        ) => false,
+        PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _)
+            if arg.data_type().is_some_and(DataType::is_wide_decimal) =>
+        {
+            false
+        }
+        PlanAgg::Std(AggFunc::Avg, Some(arg), _, _)
+            if !all_pks_covered && arg.data_type().is_some_and(DataType::is_wide_decimal) =>
+        {
+            false
+        }
+        _ => true,
+    }
 }
 
 /// Returns the Stage-2 algebraic combiner for a non-`DISTINCT`, unordered aggregate when Stage 1
@@ -447,7 +481,7 @@ fn plan_top_n(
     s: &BoundSelect,
     ap: &AggregatePlan,
     pk_group_positions: &[usize],
-    stage1_widen: &[bool],
+    stage1_widen: &[Option<DataType>],
 ) -> Option<TopNPlan> {
     let limit = s.limit?;
     if s.distinct || s.limit_expr.is_some() || s.offset_expr.is_some() || ap.order_by.is_empty() {
@@ -496,10 +530,11 @@ fn plan_top_n(
 }
 
 /// Whether `e` (in Stage-1 slot space `[0 = fk, 1.. = aggs]`) produces identical results when
-/// widened integer `SUM` columns carry `Decimal(38, 0)` instead of `Int64`.
-fn expr_safe_on_widened_sum(e: &TypedExpr, stage1_widen: &[bool]) -> bool {
-    let is_widened =
-        |slot: usize| -> bool { slot > 0 && stage1_widen.get(slot - 1).copied().unwrap_or(false) };
+/// widened `SUM` columns carry `Decimal(38, s)` instead of `Int64` / `Decimal(18, s)`.
+fn expr_safe_on_widened_sum(e: &TypedExpr, stage1_widen: &[Option<DataType>]) -> bool {
+    let is_widened = |slot: usize| -> bool {
+        slot > 0 && stage1_widen.get(slot - 1).is_some_and(Option::is_some)
+    };
     let mut refs_widened = false;
     walk(e, |n| {
         if let TypedExpr::Column(b) = n

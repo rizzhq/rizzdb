@@ -645,6 +645,13 @@ pub trait ApplySink: Send + Sync {
         let _ = index;
     }
 
+    /// Backfills ordered index `index` for an in-memory storage outside the commit section
+    /// (`ADR-0003`), resolving any out-of-row blobs before inserting index entries.
+    fn backfill_index(&self, index: IndexId) -> Result<()> {
+        let _ = index;
+        Ok(())
+    }
+
     /// Whether ordered index `index`'s tree is `Backfilled` (ADR-0030 decision 3).
     fn index_is_backfilled(&self, index: IndexId) -> bool {
         let _ = index;
