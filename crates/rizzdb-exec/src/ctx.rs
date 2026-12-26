@@ -255,3 +255,73 @@ impl Resources for QueryCtx {
         })
     }
 }
+
+/// Non-latching [`Resources`] adapter for speculative pre-emit execution paths (such as
+/// `PreAggJoin` before falling back to Grace hash join + spilled `HashAggregate`).
+///
+/// Routes [`Resources::reserve`] through [`Resources::try_reserve`] so hitting the memory budget
+/// returns `Err(Error::MemoryBudgetExceeded)` without latching `exceeded` on the underlying
+/// `Statement`, allowing the caller to drop speculative reservations and execute a spilling plan
+/// on the same statement (`ADR-0080`).
+pub(crate) struct SoftResources<'a>(pub(crate) &'a dyn Resources);
+
+impl Resources for SoftResources<'_> {
+    fn check_cancel(&self) -> Result<()> {
+        self.0.check_cancel()
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        if self.0.try_reserve(bytes)? {
+            Ok(())
+        } else {
+            Err(Error::MemoryBudgetExceeded {
+                used: bytes,
+                budget: self.0.remaining_bytes().unwrap_or(0),
+            })
+        }
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        self.0.try_reserve(bytes)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.release(bytes);
+    }
+
+    fn metered(&self) -> bool {
+        self.0.metered()
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        self.0.remaining_bytes()
+    }
+
+    fn observe_scan_batch(&self, bytes: usize) {
+        self.0.observe_scan_batch(bytes);
+    }
+
+    fn scan_batch_headroom(&self) -> usize {
+        self.0.scan_batch_headroom()
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.0.statement()
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        self.0.tracked_resources()
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.0.as_any()
+    }
+
+    fn statement_micros(&self) -> i64 {
+        self.0.statement_micros()
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.0.random_u64()
+    }
+}

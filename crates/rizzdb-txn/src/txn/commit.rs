@@ -1733,6 +1733,11 @@ pub(super) fn pk_index_delta(
 
 /// Computes the `ConflictTable` prune budget scaled up under `ResidentMeta` memory pressure
 /// (`ADR-0019`, `ADR-0014`), shared across normal, chunked, and DDL commits.
+///
+/// Under `ResidentMeta` / `ConflictTable` pressure (for example between background GC ticks or
+/// under `Maintenance::Manual`), also refreshes `conflict_horizon` with an O(1) non-expiring
+/// peek of the oldest active read-write snapshot pin so aggressive pruning actually reclaims
+/// obsolete entries rather than spinning against a stale horizon.
 pub(super) fn pressure_scaled_prune_budget(engine: &crate::EngineInner, recorded: usize) -> usize {
     let base_batch = engine.config.test_conflict_prune_batch();
     let resident_share = engine
@@ -1740,14 +1745,25 @@ pub(super) fn pressure_scaled_prune_budget(engine: &crate::EngineInner, recorded
         .memory
         .share(rizzdb_core::MemoryClass::ResidentMeta);
     let conflict_bytes = engine.lsm_env.counters.conflict_bytes();
-    let batch = if conflict_bytes > resident_share {
-        base_batch.saturating_mul(16)
-    } else if conflict_bytes > resident_share / 2
+    let over_half = conflict_bytes > resident_share / 2
         || engine
             .lsm_env
             .memory
-            .is_over_share(rizzdb_core::MemoryClass::ResidentMeta)
-    {
+            .is_over_share(rizzdb_core::MemoryClass::ResidentMeta);
+    if over_half && conflict_bytes > 0 {
+        let conflict = engine
+            .snapshots
+            .registry
+            .current_horizons(&engine.commit.visible_ts)
+            .conflict;
+        engine
+            .snapshots
+            .conflict_horizon
+            .fetch_max(conflict.get(), std::sync::atomic::Ordering::Release);
+    }
+    let batch = if conflict_bytes > resident_share {
+        base_batch.saturating_mul(16)
+    } else if over_half {
         base_batch.saturating_mul(4)
     } else {
         base_batch

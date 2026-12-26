@@ -1058,9 +1058,9 @@ enum RowsOutcome<'a> {
     Spill,
 }
 
-struct SoftCharge<'a, 'b> {
-    held: &'b mut Reservation<'a>,
-    hit: bool,
+pub(crate) struct SoftCharge<'a, 'b> {
+    pub(crate) held: &'b mut Reservation<'a>,
+    pub(crate) hit: bool,
 }
 
 impl crate::agg::Charge for SoftCharge<'_, '_> {
