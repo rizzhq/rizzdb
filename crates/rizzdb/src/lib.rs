@@ -809,7 +809,7 @@ impl Database {
         let columns: Vec<(String, DataType)> = live.iter().map(|(_, meta)| meta.clone()).collect();
         let mut scores = Vec::with_capacity(hits.rows.len());
         let mut raw_rows = Vec::with_capacity(hits.rows.len());
-        let mut est_bytes = 0usize;
+        let mut _mem_guards = Vec::new();
         for (score, row) in hits.rows {
             scores.push(score);
             let vals = row.values();
@@ -817,24 +817,15 @@ impl Database {
                 .iter()
                 .map(|&(slot, _)| vals.get(slot).cloned().unwrap_or(Value::Null))
                 .collect();
-            est_bytes = est_bytes.saturating_add(
-                projected
-                    .iter()
-                    .map(|v| match v {
-                        Value::Text(s) => s.len() + 32,
-                        Value::Bytes(b) => b.len() + 32,
-                        Value::Json(j) => j.as_str().len() + 32,
-                        _ => 24,
-                    })
-                    .sum::<usize>(),
-            );
+            let row_bytes: usize = projected
+                .iter()
+                .map(|v| std::mem::size_of::<Value>().saturating_add(v.heap_bytes()))
+                .sum();
+            if let Some(pool) = self.query_pool.as_ref() {
+                _mem_guards.push(pool.reserve(row_bytes)?);
+            }
             raw_rows.push(projected);
         }
-        let _mem = if let Some(pool) = self.query_pool.as_ref() {
-            Some(pool.reserve(est_bytes)?)
-        } else {
-            None
-        };
         Ok(FtsRows {
             total_hits: hits.total_hits,
             used_typo_fallback: hits.used_typo_fallback,
@@ -1060,12 +1051,7 @@ impl PreparedStatement {
 fn estimate_row_bytes(row: &rizzdb_core::Row) -> usize {
     let mut total = std::mem::size_of::<rizzdb_core::Row>() + std::mem::size_of_val(row.values());
     for v in row.values() {
-        match v {
-            Value::Text(s) => total = total.saturating_add(s.len()),
-            Value::Json(j) => total = total.saturating_add(j.as_str().len()),
-            Value::Bytes(b) => total = total.saturating_add(b.len()),
-            _ => {}
-        }
+        total = total.saturating_add(v.heap_bytes());
     }
     total
 }

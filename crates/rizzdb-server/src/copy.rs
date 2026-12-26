@@ -956,9 +956,10 @@ pub(crate) fn handle_copy_to_stdout(
                 .map(|c| rizzdb_query::quote_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
             format!(
                 "SELECT {projection} FROM {}",
-                rizzdb_query::quote_sql_table_ref(&def.name)
+                rizzdb_query::quote_qualified_ident(schema, bare)
             )
         }
     };
@@ -1616,13 +1617,7 @@ impl Iterator for CopyWireIter<'_> {
 }
 
 pub(crate) fn estimate_value_bytes(val: &Value) -> usize {
-    std::mem::size_of::<Value>()
-        + match val {
-            Value::Text(s) => s.len(),
-            Value::Bytes(b) => b.len(),
-            Value::Json(j) => j.as_str().len(),
-            _ => 0,
-        }
+    std::mem::size_of::<Value>().saturating_add(val.heap_bytes())
 }
 
 fn estimate_row_bytes(row: &Row) -> usize {

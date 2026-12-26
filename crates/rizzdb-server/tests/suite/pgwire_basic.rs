@@ -5643,6 +5643,71 @@ fn embedded_and_pgwire_guc_transactions_and_catalog_quoting_parity() {
         dup_check.rows
     );
 
+    // 4. TIMESTAMPTZ assignment/array parsing returns Value::Timestamptz cleanly.
+    let tz_arr = pg.query("SELECT '{2026-01-01 00:00:00+00}'::TIMESTAMPTZ[]");
+    assert!(tz_arr.errors.is_empty(), "TIMESTAMPTZ[] failed: {tz_arr:?}");
+    assert_eq!(
+        tz_arr.rows,
+        vec![vec![Some("{\"2026-01-01 00:00:00+00\"}".to_owned())]]
+    );
+
+    // 5. COPY public.<table> TO STDOUT must not be shadowed by search_path.
+    assert!(pg.query("CREATE SCHEMA s_shadow").errors.is_empty());
+    assert!(
+        pg.query("CREATE TABLE public.copy_pub (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        pg.query("INSERT INTO public.copy_pub VALUES (1, 'from_public')")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        pg.query("CREATE TABLE s_shadow.copy_pub (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        pg.query("INSERT INTO s_shadow.copy_pub VALUES (2, 'from_shadow')")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        pg.query("SET search_path = 's_shadow, public'")
+            .errors
+            .is_empty()
+    );
+    let copy_shadowed = pg.query("COPY public.copy_pub TO STDOUT");
+    assert!(copy_shadowed.errors.is_empty(), "{copy_shadowed:?}");
+    assert_eq!(
+        String::from_utf8(copy_shadowed.copy_data).unwrap(),
+        "1\tfrom_public\n",
+        "COPY public.t TO STDOUT must export public.t even when search_path shadows public"
+    );
+    assert!(pg.query("SET search_path = ''").errors.is_empty());
+    let copy_empty_sp = pg.query("COPY public.copy_pub TO STDOUT");
+    assert!(copy_empty_sp.errors.is_empty(), "{copy_empty_sp:?}");
+    assert_eq!(
+        String::from_utf8(copy_empty_sp.copy_data).unwrap(),
+        "1\tfrom_public\n",
+        "COPY public.t TO STDOUT must succeed under empty search_path"
+    );
+    assert!(pg.query("RESET search_path").errors.is_empty());
+
+    // 6. Value::Array heap bytes are metered by copy::estimate_value_bytes (prevents Bind OOM bypass).
+    let big_arr = rizzdb::Value::Array(
+        rizzdb_core::ArrayVal::parse_pg_text(
+            rizzdb_core::ArrayElemType::Text,
+            &format!("{{{}}}", vec!["x".repeat(1024); 32].join(",")),
+        )
+        .unwrap(),
+    );
+    assert!(
+        big_arr.heap_bytes() >= 32 * 1024,
+        "Value::Array::heap_bytes must report backing bytes"
+    );
+
     pg.terminate();
     handle.shutdown().unwrap();
     db_emb.close().unwrap();

@@ -3305,7 +3305,7 @@ impl DataType {
             DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
             DataType::Bytes => Self::parse_pg_bytea(text),
             DataType::Timestamp => TimestampMicros::parse_pg(text).map(Value::Timestamp),
-            DataType::Timestamptz => TimestampMicros::parse_pg_tz(text).map(Value::Timestamp),
+            DataType::Timestamptz => TimestampMicros::parse_pg_tz(text).map(Value::Timestamptz),
             DataType::Uuid => parse_uuid_bytes(text).map(Value::Uuid),
             _ => self.parse_value(text),
         }
