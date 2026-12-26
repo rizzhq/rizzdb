@@ -303,26 +303,51 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 &bound_args[0],
                 TypedExpr::Literal(Value::Text(op), _) if !matches!(&**op, "=" | "<>" | "!=")
             );
-            if let Some(DataType::Array(elem)) = bound_args[2].data_type() {
-                let elem_dt = elem.to_data_type();
-                if let Some(lhs_dt) = bound_args[1].data_type()
-                    && !matches!(
-                        bound_args[1],
-                        TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
-                    )
-                {
-                    if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt).is_none() {
-                        return Err(invalid(format!(
-                            "operator does not exist: {} {name} {}[]",
-                            lhs_dt.pg_type_name(),
-                            elem_dt.pg_type_name()
-                        )));
-                    }
-                    if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
-                        return Err(invalid("Json supports only = and <>"));
+            match bound_args[2].data_type() {
+                Some(DataType::Array(elem)) => {
+                    let elem_dt = elem.to_data_type();
+                    if let Some(lhs_dt) = bound_args[1].data_type()
+                        && !matches!(
+                            bound_args[1],
+                            TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
+                        )
+                    {
+                        if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt)
+                            .is_none()
+                        {
+                            return Err(invalid(format!(
+                                "operator does not exist: {} {name} {}[]",
+                                lhs_dt.pg_type_name(),
+                                elem_dt.pg_type_name()
+                            )));
+                        }
+                        if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
+                            return Err(invalid("Json supports only = and <>"));
+                        }
                     }
                 }
+                Some(DataType::Text) | None => {}
+                Some(other) if self.mode == BindMode::Strict => {
+                    return Err(invalid(format!(
+                        "op ANY/ALL (array) requires array on right side, found {}",
+                        other.pg_type_name()
+                    )));
+                }
+                Some(_) => {}
             }
+        }
+        if matches!(
+            name,
+            "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE"
+        ) && bound_args.len() == 1
+            && self.mode == BindMode::Strict
+            && let ExprType::Known(dt) = bound_args[0].expr_type()
+            && dt != DataType::Bool
+        {
+            return Err(invalid(format!(
+                "argument of IS TRUE/FALSE must be type boolean, not type {}",
+                dt.pg_type_name()
+            )));
         }
         if matches!(
             name,

@@ -763,4 +763,34 @@ fn exec_subq_r7_probe_having_defer_short_circuit_and_in_lhs_oracle() {
         ),
         vec![vec![Value::Int32(2)]]
     );
+
+    // 6. Grouped short-circuit `CASE` and `AND` branches alongside correlated subqueries must not
+    // hoist fallible expressions (`100 / g`) unconditionally into `agg.projections`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, \
+                    CASE WHEN g <> 0 THEN 100 / g \
+                         ELSE (SELECT MAX(x) FROM t t2 WHERE t2.g = t.g) \
+                    END \
+             FROM t GROUP BY g ORDER BY g"
+        ),
+        vec![
+            vec![Value::Int32(0), Value::Int32(0)],
+            vec![Value::Int32(2), Value::Int32(50)],
+            vec![Value::Int32(4), Value::Int32(25)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, (g <> 0 AND 100 / g > 30 AND EXISTS (SELECT 1 FROM t t2 WHERE t2.g = t.g)) \
+             FROM t GROUP BY g ORDER BY g"
+        ),
+        vec![
+            vec![Value::Int32(0), Value::Bool(false)],
+            vec![Value::Int32(2), Value::Bool(true)],
+            vec![Value::Int32(4), Value::Bool(false)],
+        ]
+    );
 }

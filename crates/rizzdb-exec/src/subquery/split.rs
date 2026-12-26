@@ -721,7 +721,7 @@ fn rebind_group_expr<F>(
         }
         let is_agg_leaf = matches!(e, TypedExpr::Agg { .. })
             || matches!(e, TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name));
-        if !defer_post_agg || is_agg_leaf || agg.group_by.contains(e) {
+        if (!defer_post_agg && !in_guard) || is_agg_leaf || agg.group_by.contains(e) {
             let Some(dt) = e.data_type() else {
                 *ok = false;
                 return;

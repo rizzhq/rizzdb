@@ -118,6 +118,7 @@ impl EngineInner {
             let mut samples =
                 TableCrossSamples::new(bitmap_ixs.len(), json_ixs.len(), fts_ixs.len());
             let mut table_row_count = 0u64;
+            let mut skipped_rows = 0u64;
             let scan_res = ro.scan_chunks_raw(table_def.id, |chunk: Vec<(RowId, Row)>| {
                 for (rid, raw_row) in chunk {
                     if table_row_count.is_multiple_of(64) {
@@ -129,6 +130,7 @@ impl EngineInner {
                     let raw_blob_failed =
                         verify_row_blob_bounds(table_def, rid, &raw_row, verified_blobs, report);
                     if raw_blob_failed {
+                        skipped_rows += 1;
                         continue;
                     }
                     let row = match ro.resolve_row(raw_row) {
@@ -141,6 +143,7 @@ impl EngineInner {
                                 table_def.name.clone(),
                                 format_args!("failed to resolve row {rid:?}"),
                             )?;
+                            skipped_rows += 1;
                             continue;
                         }
                     };
@@ -178,16 +181,18 @@ impl EngineInner {
                 cancel,
                 report,
             )?;
-            check_cancel()?;
-            verify_bitmap_indexes(
-                ro,
-                table_def,
-                &bitmap_ixs,
-                &samples.bitmap,
-                table_row_count,
-                cancel,
-                report,
-            )?;
+            if skipped_rows == 0 {
+                check_cancel()?;
+                verify_bitmap_indexes(
+                    ro,
+                    table_def,
+                    &bitmap_ixs,
+                    &samples.bitmap,
+                    table_row_count,
+                    cancel,
+                    report,
+                )?;
+            }
             check_cancel()?;
             verify_json_bitmap_indexes(
                 ro,
@@ -198,8 +203,10 @@ impl EngineInner {
                 cancel,
                 report,
             )?;
-            check_cancel()?;
-            verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, cancel, report)?;
+            if skipped_rows == 0 {
+                check_cancel()?;
+                verify_fts_indexes(ro, table_def, &fts_ixs, &samples.fts, cancel, report)?;
+            }
         }
         Ok(())
     }

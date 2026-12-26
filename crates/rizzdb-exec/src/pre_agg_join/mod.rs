@@ -25,8 +25,13 @@
 //!    - PK-preserving streaming: probe dimensions per Stage-1 batch and stream results.
 
 mod plan;
+mod stage2;
 
 use self::plan::{from_width, split_and, try_plan_star};
+use self::stage2::{
+    StreamingDimLookup, TopNStage2Iter, TopNStage2Source, estimate_batch_bytes,
+    extract_non_null_fk_rows, prescan_dim, push_non_null_fk_batch, stream_reagg_groups,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,7 +50,7 @@ use crate::aggregate::{Aggregate, SoftCharge};
 use crate::expr::{Env, eval_row};
 use crate::select::OUT_BATCH_ROWS;
 use crate::spill::RunSorter;
-use crate::storage::{ScanFilters, Storage};
+use crate::storage::Storage;
 
 /// Maximum `offset + limit` for unconditional Top-N late PK lookup.
 const TOPN_LATE_LOOKUP_MAX_KEEP: usize = 4_096;
@@ -428,14 +433,13 @@ impl PreAggJoin {
             );
         }
         let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
-        Ok(Some(Box::new(StreamingDimLookup {
-            plan: self,
-            prescanned,
-            _prescan_held: prescan_held,
-            env,
-            storage,
-            inner: iter,
-        })))
+        let has_unprescanned = prescanned.iter().any(Option::is_none);
+        let mut lookup =
+            StreamingDimLookup::new(self, prescanned, prescan_held, env, storage, iter);
+        if has_unprescanned {
+            lookup.prime_first_batch()?;
+        }
+        Ok(Some(Box::new(lookup)))
     }
 
     /// Stage-2 dimension lookup followed by algebraic re-aggregation (including `AVG` from
@@ -468,6 +472,7 @@ impl PreAggJoin {
         };
 
         let mut max_batch_bytes = 0usize;
+        let mut observed_dim_row_bytes = 0usize;
         let stage1_iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
         for batch in stage1_iter {
             env.rc.check_cancel()?;
@@ -478,7 +483,13 @@ impl PreAggJoin {
                 continue;
             }
             let stage1_cols = batch.columns().len();
-            let matched = self.match_dim_rows(&rows, prescanned, &match_env, storage)?;
+            let matched = self.match_dim_rows(
+                &rows,
+                prescanned,
+                &mut observed_dim_row_bytes,
+                &match_env,
+                storage,
+            )?;
             if matched.is_empty() {
                 continue;
             }
@@ -748,7 +759,7 @@ impl PreAggJoin {
                 env,
                 storage,
                 TopNStage2Source::Spilled(sorted),
-            );
+            )?;
             return Ok(Some(Box::new(iter)));
         }
 
@@ -772,7 +783,7 @@ impl PreAggJoin {
                     env,
                     storage,
                     TopNStage2Source::Spilled(s.finish()?),
-                );
+                )?;
                 return Ok(Some(Box::new(iter)));
             }
             let fk_valid = batch.columns()[0].validity();
@@ -798,7 +809,7 @@ impl PreAggJoin {
                     start: 0,
                     sort_specs,
                 },
-            );
+            )?;
             return Ok(Some(Box::new(iter)));
         }
         let total: usize = buffered.iter().map(ResultBatch::len).sum();
@@ -816,7 +827,7 @@ impl PreAggJoin {
                 env,
                 storage,
                 TopNStage2Source::Spilled(s.finish()?),
-            );
+            )?;
             return Ok(Some(Box::new(iter)));
         }
         let mut indices: Vec<(u32, u32)> = Vec::with_capacity(total.min(1 << 16));
@@ -840,17 +851,18 @@ impl PreAggJoin {
                 start: 0,
                 sort_specs,
             },
-        );
+        )?;
         Ok(Some(Box::new(iter)))
     }
 
     /// Probes every dimension for `rows` (using pre-scanned in-memory maps when present, or
     /// batched `Storage::pk_points` otherwise) and returns `(evaluated_group_values, row_index)`
     /// for every row matching all dimensions.
-    fn match_dim_rows(
+    fn match_dim_rows<R: AsRef<[Value]>>(
         &self,
-        rows: &[Vec<Value>],
+        rows: &[R],
         prescanned: &[Option<DimMap>],
+        observed_dim_row_bytes: &mut usize,
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Vec<(Vec<Value>, usize)>> {
@@ -863,16 +875,18 @@ impl PreAggJoin {
                 continue;
             }
             env.rc.check_cancel()?;
-            let fks: Vec<Value> = rows.iter().map(|r| r[j].clone()).collect();
+            let fks: Vec<Value> = rows.iter().map(|r| r.as_ref()[j].clone()).collect();
             let dim_batch = storage.pk_points(dim.table, &fks, &dim.cols)?;
             if dim_batch.row_ids.is_empty() {
                 return Ok(Vec::new());
             }
             let dim_len = dim_batch.row_ids.len();
+            let raw_dim_bytes = columns_bytes(&dim_batch.columns, dim_len);
+            let avg_dim_row = raw_dim_bytes / dim_len.max(1);
+            *observed_dim_row_bytes = (*observed_dim_row_bytes).max(avg_dim_row);
             let dim_batch_bytes = if env.rc.metered() {
-                let b = columns_bytes(&dim_batch.columns, dim_len);
-                held.grow(b)?;
-                b
+                held.grow(raw_dim_bytes)?;
+                raw_dim_bytes
             } else {
                 0
             };
@@ -911,6 +925,7 @@ impl PreAggJoin {
         let mut combined_dim_row: Vec<Value> = Vec::with_capacity(total_dim_cols.min(4096));
         let mut out = Vec::with_capacity(rows.len().min(OUT_BATCH_ROWS));
         'row: for (ri, row) in rows.iter().enumerate() {
+            let row = row.as_ref();
             combined_dim_row.clear();
             for j in 0..dcount {
                 let map = prescanned[j]
@@ -941,16 +956,19 @@ impl PreAggJoin {
     /// Probes dimensions for `rows` (where `row[0..dcount]` are the FKs and
     /// `row[dcount..stage1_cols]` are the aggregates) and builds a `ResultBatch` of
     /// `[groups..., aggs...]`, stopping after `max_emit` rows if set.
-    fn probe_dim_rows(
+    #[allow(clippy::too_many_arguments)]
+    fn probe_dim_rows<R: AsRef<[Value]>>(
         &self,
-        rows: &[Vec<Value>],
+        rows: &[R],
         stage1_cols: usize,
         prescanned: &[Option<DimMap>],
         max_emit: Option<usize>,
+        observed_dim_row_bytes: &mut usize,
         env: &Env<'_>,
         storage: &dyn Storage,
     ) -> Result<Option<ResultBatch>> {
-        let matched = self.match_dim_rows(rows, prescanned, env, storage)?;
+        let matched =
+            self.match_dim_rows(rows, prescanned, observed_dim_row_bytes, env, storage)?;
         if matched.is_empty() {
             return Ok(None);
         }
@@ -964,7 +982,7 @@ impl PreAggJoin {
             .collect();
         let mut out_held = Reservation::new(env.rc);
         for (gvals, ri) in matched.into_iter().take(take) {
-            let row = &rows[ri];
+            let row = rows[ri].as_ref();
             if env.rc.metered() {
                 let row_b: usize = gvals
                     .iter()
@@ -992,481 +1010,6 @@ impl PreAggJoin {
             }
         }
         Ok(Some(ResultBatch::new(out_cols)))
-    }
-
-    /// Streaming Stage-2 lookup for one Stage-1 `ResultBatch` (non-Top-N, PK-preserving path).
-    fn probe_dim_batch(
-        &self,
-        batch: &ResultBatch,
-        prescanned: &[Option<DimMap>],
-        env: &Env<'_>,
-        storage: &dyn Storage,
-    ) -> Result<Option<ResultBatch>> {
-        let rows = extract_non_null_fk_rows(batch, self.dims.len());
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let stage1_cols = batch.columns().len();
-        self.probe_dim_rows(&rows, stage1_cols, prescanned, None, env, storage)
-    }
-}
-
-/// Streams Stage-2 re-aggregation groups in `OUT_BATCH_ROWS` batches while keeping the group-table
-/// [`Reservation`] alive until the final batch is emitted or the iterator is dropped (`ADR-0088`).
-fn stream_reagg_groups<'a>(
-    out_types: &'a [DataType],
-    gcount: usize,
-    rc: &'a dyn rizzdb_core::ctx::Resources,
-    groups: Vec<(Vec<Value>, Vec<ReaggState>)>,
-    held: Reservation<'a>,
-) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
-    let mut iter = groups.into_iter();
-    Box::new(std::iter::from_fn(move || {
-        let _keep_held = &held;
-        let mut cols: Vec<Column> = out_types
-            .iter()
-            .map(|t| Column::with_capacity(*t, OUT_BATCH_ROWS))
-            .collect();
-        let mut count = 0usize;
-        for (key, states) in iter.by_ref().take(OUT_BATCH_ROWS) {
-            if let Err(e) = rc.check_cancel() {
-                return Some(Err(e));
-            }
-            for (i, gv) in key.into_iter().enumerate() {
-                if let Err(message) = cols[i].try_push(&gv) {
-                    return Some(Err(Error::InvalidQuery { message }));
-                }
-            }
-            for (j, st) in states.into_iter().enumerate() {
-                let v = match st.finish() {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-                if let Err(message) = cols[gcount + j].try_push(&v) {
-                    return Some(Err(Error::InvalidQuery { message }));
-                }
-            }
-            count += 1;
-        }
-        if count == 0 {
-            None
-        } else {
-            Some(Ok(ResultBatch::new(cols)))
-        }
-    }))
-}
-
-/// Scans a small/filtered dimension table once into an in-memory `HashMap<pk, dim_row>`.
-/// Returns `Ok(None)` when `can_spill` is true and the dimension exceeds half the remaining
-/// query budget or available headroom, leaving budget for Stage 1 and Stage 2.
-fn prescan_dim(
-    dim: &DimJoin,
-    env: &Env<'_>,
-    storage: &dyn Storage,
-    held: &mut Reservation<'_>,
-    can_spill: bool,
-) -> Result<Option<DimMap>> {
-    let empty_filters = ScanFilters::default();
-    let mut map: DimMap = HashMap::new();
-    let metered = env.rc.metered();
-    let dim_cap = if metered && can_spill {
-        env.rc.remaining_bytes().map(|rem| rem / 2)
-    } else {
-        None
-    };
-    let soft_rc = crate::ctx::SoftResources(env.rc);
-    let flt_env = if can_spill {
-        Env {
-            rc: &soft_rc,
-            ..*env
-        }
-    } else {
-        *env
-    };
-    let mut dim_bytes = 0usize;
-    for batch in storage.scan(dim.table, &dim.cols, &empty_filters)? {
-        env.rc.check_cancel()?;
-        let batch = batch?;
-        let n = batch.row_ids.len();
-        let batch_bytes = columns_bytes(&batch.columns, n);
-        let headroom = batch_bytes
-            .max(env.rc.scan_batch_headroom())
-            .max(32 * 1024)
-            .saturating_add(8192);
-        for r in 0..n {
-            let mut row = Vec::with_capacity(dim.cols.len());
-            for c in &batch.columns {
-                row.push(c.get(r));
-            }
-            if row[0] == Value::Null {
-                continue;
-            }
-            if let Some(flt) = &dim.filter {
-                let v = eval_row(flt, &row, &[], &flt_env)?;
-                if !matches!(v, Value::Bool(true)) {
-                    continue;
-                }
-            }
-            if metered {
-                let rb: usize = row.iter().map(value_bytes).sum();
-                let bytes = REAGG_GROUP_BYTES + rb + value_bytes(&row[0]);
-                if can_spill {
-                    if dim_cap.is_some_and(|cap| dim_bytes.saturating_add(bytes) > cap)
-                        || env
-                            .rc
-                            .remaining_bytes()
-                            .is_some_and(|rem| rem < bytes.saturating_add(headroom))
-                        || !held.try_grow(bytes)?
-                    {
-                        return Ok(None);
-                    }
-                    dim_bytes = dim_bytes.saturating_add(bytes);
-                } else {
-                    held.grow(bytes)?;
-                }
-            }
-            map.insert(SqlSetKey(row[0].clone()), row);
-        }
-    }
-    Ok(Some(map))
-}
-
-/// Extracts Stage-1 rows whose `0..dcount` foreign-key columns are all non-NULL.
-fn extract_non_null_fk_rows(batch: &ResultBatch, dcount: usize) -> Vec<Vec<Value>> {
-    let len = batch.len();
-    if len == 0 {
-        return Vec::new();
-    }
-    let stage1_cols = batch.columns().len();
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(len);
-    'row: for r in 0..len {
-        let mut row = Vec::with_capacity(stage1_cols);
-        for c in &batch.columns()[..dcount] {
-            let fk = c.get(r);
-            if fk == Value::Null {
-                continue 'row;
-            }
-            row.push(fk);
-        }
-        for c in &batch.columns()[dcount..] {
-            row.push(c.get(r));
-        }
-        rows.push(row);
-    }
-    rows
-}
-
-/// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-struct StreamingDimLookup<'a> {
-    plan: &'a PreAggJoin,
-    prescanned: Vec<Option<DimMap>>,
-    _prescan_held: Reservation<'a>,
-    env: Env<'a>,
-    storage: &'a dyn Storage,
-    inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
-}
-
-impl Iterator for StreamingDimLookup<'_> {
-    type Item = Result<ResultBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Err(e) = self.env.rc.check_cancel() {
-                return Some(Err(e));
-            }
-            let batch = match self.inner.next()? {
-                Ok(b) => b,
-                Err(e) => return Some(Err(e)),
-            };
-            match self
-                .plan
-                .probe_dim_batch(&batch, &self.prescanned, &self.env, self.storage)
-            {
-                Ok(Some(out)) => return Some(Ok(out)),
-                Ok(None) => {}
-                Err(e) => return Some(Err(e)),
-            }
-        }
-    }
-}
-
-fn estimate_batch_bytes(batch: &ResultBatch) -> usize {
-    let len = batch.len();
-    columns_bytes(batch.columns(), len).saturating_add(len * 8)
-}
-
-fn push_non_null_fk_batch(sorter: &mut RunSorter<'_>, batch: &ResultBatch) -> Result<()> {
-    let fk_valid = batch.columns()[0].validity();
-    if fk_valid.iter().all(|&v| v) {
-        return sorter.push_batch(batch);
-    }
-    let keep: Vec<usize> = fk_valid
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| v.then_some(i))
-        .collect();
-    if keep.is_empty() {
-        return Ok(());
-    }
-    let filtered = ResultBatch::new(batch.columns().iter().map(|c| c.gather(&keep)).collect());
-    sorter.push_batch(&filtered)
-}
-
-fn cmp_values_order(a: &Value, b: &Value, order: Order) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => {
-            if order.nulls_first() {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        }
-        (_, Value::Null) => {
-            if order.nulls_first() {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Less
-            }
-        }
-        _ => {
-            let o = a.cmp(b);
-            if order.is_desc() { o.reverse() } else { o }
-        }
-    }
-}
-
-const TOPN_STAGE2_BATCH_BYTES: usize = 256 * 1024;
-
-enum TopNStage2Source<'a> {
-    Spilled(crate::spill::SortedRowIter<'a>),
-    SingleBatch {
-        batch: ResultBatch,
-        _held: Reservation<'a>,
-        indices: Vec<u32>,
-        start: usize,
-        sort_specs: Vec<(usize, Order)>,
-    },
-    MultiBatch {
-        buffered: Vec<ResultBatch>,
-        _held: Reservation<'a>,
-        indices: Vec<(u32, u32)>,
-        start: usize,
-        sort_specs: Vec<(usize, Order)>,
-    },
-}
-
-struct TopNStage2Iter<'a> {
-    plan: &'a PreAggJoin,
-    stage1_cols: usize,
-    keep: usize,
-    emitted: usize,
-    chunk_size: usize,
-    env: Env<'a>,
-    storage: &'a dyn Storage,
-    source: TopNStage2Source<'a>,
-    cur_batch_held: Reservation<'a>,
-    done: bool,
-}
-
-impl<'a> TopNStage2Iter<'a> {
-    fn new(
-        plan: &'a PreAggJoin,
-        stage1_cols: usize,
-        keep: usize,
-        env: Env<'a>,
-        storage: &'a dyn Storage,
-        source: TopNStage2Source<'a>,
-    ) -> Self {
-        let chunk_size = keep.clamp(1, 16);
-        Self {
-            plan,
-            stage1_cols,
-            keep,
-            emitted: 0,
-            chunk_size,
-            env,
-            storage,
-            source,
-            cur_batch_held: Reservation::new(env.rc),
-            done: false,
-        }
-    }
-
-    fn fill_chunk(&mut self, chunk: &mut Vec<Vec<Value>>) -> Result<bool> {
-        chunk.clear();
-        let target = self.chunk_size;
-        let stage1_cols = self.stage1_cols;
-        match &mut self.source {
-            TopNStage2Source::Spilled(sorted) => {
-                for _ in 0..target {
-                    match sorted.next() {
-                        Some(Ok(row)) => chunk.push(row),
-                        Some(Err(e)) => return Err(e),
-                        None => {
-                            self.done = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            TopNStage2Source::SingleBatch {
-                batch,
-                indices,
-                start,
-                sort_specs,
-                ..
-            } => {
-                if *start >= indices.len() {
-                    self.done = true;
-                    return Ok(false);
-                }
-                let cols = batch.columns();
-                let take = target.min(indices.len() - *start);
-                let end = *start + take;
-                let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
-                    for &(c, ord) in sort_specs.iter() {
-                        let o =
-                            crate::kernels::cmp_slots_order(&cols[c], a as usize, b as usize, ord);
-                        if o != std::cmp::Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    a.cmp(&b)
-                };
-                if end < indices.len() {
-                    indices[*start..].select_nth_unstable_by(take - 1, cmp);
-                }
-                indices[*start..end].sort_unstable_by(cmp);
-                for &idx in &indices[*start..end] {
-                    let r = idx as usize;
-                    chunk.push(cols[..stage1_cols].iter().map(|c| c.get(r)).collect());
-                }
-                *start = end;
-                if *start >= indices.len() {
-                    self.done = true;
-                }
-            }
-            TopNStage2Source::MultiBatch {
-                buffered,
-                indices,
-                start,
-                sort_specs,
-                ..
-            } => {
-                if *start >= indices.len() {
-                    self.done = true;
-                    return Ok(false);
-                }
-                let take = target.min(indices.len() - *start);
-                let end = *start + take;
-                let cmp = |&(ba, ra): &(u32, u32), &(bb, rb): &(u32, u32)| -> std::cmp::Ordering {
-                    for &(c, ord) in sort_specs.iter() {
-                        let o = if ba == bb {
-                            crate::kernels::cmp_slots_order(
-                                &buffered[ba as usize].columns()[c],
-                                ra as usize,
-                                rb as usize,
-                                ord,
-                            )
-                        } else {
-                            let va = buffered[ba as usize].columns()[c].get(ra as usize);
-                            let vb = buffered[bb as usize].columns()[c].get(rb as usize);
-                            cmp_values_order(&va, &vb, ord)
-                        };
-                        if o != std::cmp::Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    (ba, ra).cmp(&(bb, rb))
-                };
-                if end < indices.len() {
-                    indices[*start..].select_nth_unstable_by(take - 1, cmp);
-                }
-                indices[*start..end].sort_unstable_by(cmp);
-                for &(bi, ri) in &indices[*start..end] {
-                    let cols = buffered[bi as usize].columns();
-                    chunk.push(
-                        cols[..stage1_cols]
-                            .iter()
-                            .map(|c| c.get(ri as usize))
-                            .collect(),
-                    );
-                }
-                *start = end;
-                if *start >= indices.len() {
-                    self.done = true;
-                }
-            }
-        }
-        Ok(!chunk.is_empty())
-    }
-}
-
-impl Iterator for TopNStage2Iter<'_> {
-    type Item = Result<ResultBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.cur_batch_held = Reservation::new(self.env.rc);
-        let no_prescan: [Option<DimMap>; 1] = [None];
-        let mut chunk = Vec::with_capacity(self.chunk_size.min(256));
-        while self.emitted < self.keep {
-            if let Err(e) = self.env.rc.check_cancel() {
-                self.done = true;
-                return Some(Err(e));
-            }
-            if self.done {
-                return None;
-            }
-            match self.fill_chunk(&mut chunk) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            }
-            let need = self.keep - self.emitted;
-            match self.plan.probe_dim_rows(
-                &chunk,
-                self.stage1_cols,
-                &no_prescan,
-                Some(need),
-                &self.env,
-                self.storage,
-            ) {
-                Ok(Some(rb)) => {
-                    self.emitted += rb.len();
-                    let batch_bytes = estimate_batch_bytes(&rb);
-                    if self.env.rc.metered()
-                        && let Err(e) = self.cur_batch_held.grow(batch_bytes)
-                    {
-                        self.done = true;
-                        return Some(Err(e));
-                    }
-                    let avg_row = batch_bytes / rb.len().max(1);
-                    let mut cap = TOPN_STAGE2_BATCH_BYTES
-                        .checked_div(avg_row.max(1))
-                        .unwrap_or(OUT_BATCH_ROWS)
-                        .clamp(1, OUT_BATCH_ROWS);
-                    if let Some(rem) = self.env.rc.remaining_bytes() {
-                        let mem_cap = (rem / 4) / avg_row.max(1);
-                        cap = cap.min(mem_cap.max(1));
-                    }
-                    self.chunk_size = (self.chunk_size.saturating_mul(2)).min(cap).max(1);
-                    return Some(Ok(rb));
-                }
-                Ok(None) => {
-                    self.chunk_size = (self.chunk_size.saturating_mul(2)).min(OUT_BATCH_ROWS);
-                }
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            }
-        }
-        None
     }
 }
 

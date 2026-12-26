@@ -574,34 +574,65 @@ pub(super) struct Groups<K> {
     pub(super) map: HashMap<K, u32, Fx>,
     pub(super) start: rizzdb_core::TrackedVec<usize>,
     pub(super) rows: rizzdb_core::TrackedVec<usize>,
+    /// Bytes reserved in the owning `Build`'s `Reservation` for `map` buckets + key heap storage.
+    pub(super) map_bytes: usize,
 }
 
 impl<K: std::hash::Hash + Eq> Groups<K> {
-    /// Groups the rows `0..len` by `key` (`None`: the row has no key).
+    /// Groups the rows `0..len` by `key` (`None`: the row has no key), reserving `HashMap` bucket
+    /// capacity and per-key heap bytes against `held` *before* allocating.
     pub(super) fn new(
         env: &Env<'_>,
         len: usize,
+        held: &mut Reservation<'_>,
+        mut extra_key_bytes: impl FnMut(&K) -> usize,
         mut key: impl FnMut(usize) -> Option<K>,
     ) -> Result<Self> {
         let res = env.rc.tracked_resources();
-        let mut map: HashMap<K, u32, Fx> = HashMap::with_capacity_and_hasher(len, Fx::default());
         let mut group = rizzdb_core::TrackedVec::new_query(res.clone());
         group.try_resize(len, u32::MAX)?;
         let mut counts: rizzdb_core::TrackedVec<usize> =
             rizzdb_core::TrackedVec::new_query(res.clone());
+        let mut map: HashMap<K, u32, Fx> = HashMap::with_hasher(Fx::default());
+        let entry_bytes = std::mem::size_of::<K>().saturating_add(8);
+        let mut cap_bytes = 0usize;
+        let mut heap_bytes = 0usize;
         for (i, g) in group.iter_mut().enumerate() {
             if i & 0xfff == 0 {
                 env.rc.check_cancel()?;
             }
             if let Some(k) = key(i) {
-                let next = u32::try_from(counts.len()).expect("fewer groups than rows");
-                let id = *map.entry(k).or_insert(next);
-                if id == next {
-                    counts.try_push(0)?;
+                if let Some(&existing) = map.get(&k) {
+                    counts[existing as usize] += 1;
+                    *g = existing;
+                    continue;
                 }
-                counts[id as usize] += 1;
-                *g = id;
+                let next = u32::try_from(counts.len()).expect("fewer groups than rows");
+                if map.len() >= map.capacity() {
+                    let next_cap = map.capacity().max(4).saturating_mul(2);
+                    let next_cap_bytes = next_cap.saturating_mul(entry_bytes);
+                    if next_cap_bytes > cap_bytes {
+                        held.grow(next_cap_bytes - cap_bytes)?;
+                        cap_bytes = next_cap_bytes;
+                    }
+                }
+                let extra = extra_key_bytes(&k);
+                if extra > 0 {
+                    held.grow(extra)?;
+                    heap_bytes = heap_bytes.saturating_add(extra);
+                }
+                map.insert(k, next);
+                counts.try_push(1)?;
+                *g = next;
             }
+        }
+        let actual_cap_bytes = map.capacity().saturating_mul(entry_bytes);
+        if actual_cap_bytes > cap_bytes {
+            held.grow(actual_cap_bytes - cap_bytes)?;
+            cap_bytes = actual_cap_bytes;
+        } else if cap_bytes > actual_cap_bytes {
+            held.shrink(cap_bytes - actual_cap_bytes);
+            cap_bytes = actual_cap_bytes;
         }
         let mut start = rizzdb_core::TrackedVec::try_with_capacity_query(
             counts.len().saturating_add(1),
@@ -623,7 +654,12 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
                 fill[g as usize] += 1;
             }
         }
-        Ok(Self { map, start, rows })
+        Ok(Self {
+            map,
+            start,
+            rows,
+            map_bytes: cap_bytes.saturating_add(heap_bytes),
+        })
     }
 
     pub(super) fn get<Q>(&self, k: &Q) -> &[usize]
@@ -635,11 +671,6 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
             Some(&g) => &self.rows[self.start[g as usize]..self.start[g as usize + 1]],
             None => &[],
         }
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        // `start` and `rows` are `TrackedVec<usize>` and already accounted to `env.rc`.
-        self.map.len() * (std::mem::size_of::<K>() + 8)
     }
 }
 
@@ -659,7 +690,12 @@ pub(super) enum KeyTable {
 }
 
 impl KeyTable {
-    pub(super) fn new(env: &Env<'_>, keys: &[&Column], len: usize) -> Result<Self> {
+    pub(super) fn new(
+        env: &Env<'_>,
+        keys: &[&Column],
+        len: usize,
+        held: &mut Reservation<'_>,
+    ) -> Result<Self> {
         let res = env.rc.tracked_resources();
         if keys.is_empty() {
             let mut all = rizzdb_core::TrackedVec::try_with_capacity_query(len, res)?;
@@ -671,20 +707,38 @@ impl KeyTable {
         if let [key] = keys
             && key.data_type().is_integer()
         {
-            let groups = Groups::new(env, len, |i| i64_at(key, i))?;
-            return Ok(Self::dense(&groups, res)?.unwrap_or(Self::I64(groups)));
-        }
-        Ok(Self::Values(Groups::new(env, len, |i| {
-            let mut key = Vec::with_capacity(keys.len());
-            for col in keys {
-                let v = col.get(i);
-                if v == Value::Null {
-                    return None;
-                }
-                key.push(SqlSetKey(v));
+            let groups = Groups::new(env, len, held, |_| 0, |i| i64_at(key, i))?;
+            if let Some(dense) = Self::dense(&groups, res)? {
+                held.shrink(groups.map_bytes);
+                return Ok(dense);
             }
-            Some(key)
-        })?))
+            return Ok(Self::I64(groups));
+        }
+        Ok(Self::Values(Groups::new(
+            env,
+            len,
+            held,
+            |k: &Vec<SqlSetKey>| {
+                k.capacity()
+                    .saturating_mul(std::mem::size_of::<SqlSetKey>())
+                    .saturating_add(
+                        k.iter()
+                            .map(|v| rizzdb_core::query_memory::value_bytes(&v.0))
+                            .sum::<usize>(),
+                    )
+            },
+            |i| {
+                let mut key = Vec::with_capacity(keys.len());
+                for col in keys {
+                    let v = col.get(i);
+                    if v == Value::Null {
+                        return None;
+                    }
+                    key.push(SqlSetKey(v));
+                }
+                Some(key)
+            },
+        )?))
     }
 
     pub(super) fn dense(
@@ -716,15 +770,6 @@ impl KeyTable {
             rows[idx] = groups.rows[groups.start[g as usize]];
         }
         Ok(Some(Self::Dense { lo, rows }))
-    }
-
-    /// Bytes beyond the build columns and `TrackedVec` buffers already accounted via `env.rc`.
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::All(_) | Self::Dense { .. } => 0,
-            Self::I64(g) => g.bytes(),
-            Self::Values(g) => g.bytes(),
-        }
     }
 
     /// The build rows of `i64` key `k`.
@@ -847,6 +892,7 @@ impl Build {
         cols: Vec<Column>,
         len: usize,
         keys: &[JoinKey],
+        held: &mut Reservation<'_>,
     ) -> Result<(Vec<Column>, KeyTable)> {
         if keys.iter().all(|k| matches!(k, JoinKey::Slot(_))) {
             let key_cols: Vec<&Column> = keys
@@ -856,13 +902,13 @@ impl Build {
                     JoinKey::Expr(_) => unreachable!(),
                 })
                 .collect();
-            let table = KeyTable::new(env, &key_cols, len)?;
+            let table = KeyTable::new(env, &key_cols, len, held)?;
             return Ok((cols, table));
         }
         let rb = ResultBatch::new(cols);
         let key_cols = eval_join_keys(keys, &rb, env)?;
         let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
-        let table = KeyTable::new(env, &key_refs, len)?;
+        let table = KeyTable::new(env, &key_refs, len, held)?;
         drop(key_cols);
         Ok((rb.into_columns(), table))
     }
@@ -876,8 +922,7 @@ impl Build {
     ) -> Result<Self> {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
-        let (cols, table) = Self::build_table(env, cols, len, keys)?;
-        held.grow(table.bytes())?;
+        let (cols, table) = Self::build_table(env, cols, len, keys, held)?;
         Ok(Self { cols, len, table })
     }
 
@@ -891,14 +936,15 @@ impl Build {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
         let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
-        let (cols, table) = match Self::build_table(env, cols, len, keys) {
+        let before = held.bytes();
+        let (cols, table) = match Self::build_table(env, cols, len, keys, held) {
             Ok(v) => v,
-            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) => return Ok(None),
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {
+                held.shrink(held.bytes().saturating_sub(before));
+                return Ok(None);
+            }
             Err(err) => return Err(err),
         };
-        if !held.try_grow(table.bytes())? {
-            return Ok(None);
-        }
         Ok(Some(Self { cols, len, table }))
     }
 }

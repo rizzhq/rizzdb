@@ -27,7 +27,8 @@ fn table_scope(reader: &impl CatalogLookup, name: &str) -> Result<BindScope> {
     let tid = reader.table_id(name)?;
     let def = reader.table_def(tid)?;
     let mut scope = BindScope::new(crate::ScopeId(0));
-    scope.push_item(Some(def.name.clone()), table_cols(&def))?;
+    let qualifier = rizzdb_core::split_schema_name(&def.name).1.to_owned();
+    scope.push_item(Some(qualifier), table_cols(&def))?;
     Ok(scope)
 }
 

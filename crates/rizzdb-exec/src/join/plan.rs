@@ -500,15 +500,28 @@ impl JoinPlan {
             held: Reservation::new(env.rc),
             spilled_stream: None,
         };
+        let can_spill = storage.create_spill_file().is_some();
         if let Some((order, want)) = &self.window
             && self.window_keys(&steps)
         {
             joined.window = Some((order.as_slice(), *want));
-            joined.steps = steps;
-            joined.fill_window()?;
-            return Ok(joined);
+            joined.steps = std::mem::take(&mut steps);
+            let win_res = {
+                let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+                joined.fill_window()
+            };
+            match win_res {
+                Ok(()) => return Ok(joined),
+                Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) if can_spill => {
+                    steps = std::mem::take(&mut joined.steps);
+                    joined.window = None;
+                    joined.buf.clear();
+                    joined.pending.clear();
+                    joined.held = Reservation::new(env.rc);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let can_spill = storage.create_spill_file().is_some();
         let leaves: Vec<&Leaf> = joined.order.iter().map(|&l| &self.leaves[l]).collect();
         let mut step_probe_types: Vec<Vec<DataType>> = Vec::with_capacity(steps.len());
         let mut cur_probe_types = leaves[0].carried_types();

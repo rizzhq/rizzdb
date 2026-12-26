@@ -1780,28 +1780,40 @@ fn final_blind_audit_p0_regressions() {
         assert!(st.peak_charged() <= 64 * 1024);
         assert_eq!(tight_pool.used(), 0);
     }
-    // Non-spilling ordered LIMIT PK-lookup join (`fill_window`) must still reject the 800 KiB
-    // lookup batch with MemoryBudgetExceeded even though `WHERE p.flag = 1` discards all rows.
-    let err_window = {
-        let st = tight_pool.statement();
-        let tx = engine.begin();
-        st.run(&tx, || {
-            execute_sql_query(
-                &tx,
-                "SELECT o.id, p.payload FROM pj_orders o \
-                 INNER JOIN pj_products p ON o.prod_id = p.id \
-                 WHERE p.flag = 1 ORDER BY o.id LIMIT 1000",
-            )
-        })
-    };
-    assert!(
-        matches!(
-            err_window,
-            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+    // Ordered LIMIT PK-lookup join (`fill_window`) also runs inside `SpeculativeGuard` and falls
+    // back cleanly to `GraceJoinStep` when the lookup batch exceeds the 64 KiB pool, both when
+    // post-fetch filters discard all rows and when rows match.
+    for (sql, want_rows) in [
+        (
+            "SELECT o.id, p.payload FROM pj_orders o \
+             INNER JOIN pj_products p ON o.prod_id = p.id \
+             WHERE p.flag = 1 ORDER BY o.id LIMIT 1000",
+            0usize,
         ),
-        "ordered LIMIT PK-lookup join must honor QueryMemoryPool, got {err_window:?}"
-    );
-    assert_eq!(tight_pool.used(), 0);
+        (
+            "SELECT o.id, p.payload FROM pj_orders o \
+             INNER JOIN pj_products p ON o.prod_id = p.id \
+             WHERE p.flag = 0 ORDER BY o.id LIMIT 10",
+            10usize,
+        ),
+    ] {
+        let st = tight_pool.statement();
+        let res = {
+            let tx = engine.begin();
+            st.run(&tx, || execute_sql_query(&tx, sql))
+        }
+        .unwrap_or_else(|e| {
+            panic!("64 KiB ordered LIMIT PK-lookup join should fall back to GraceJoinStep: {e:?}")
+        });
+        assert_eq!(res.row_count(), want_rows, "row count mismatch for `{sql}`");
+        if want_rows > 0 {
+            let got_ids: Vec<Value> = res.to_rows().into_iter().map(|r| r[0].clone()).collect();
+            let want_ids: Vec<Value> = (1..=10_i64).map(Value::Int64).collect();
+            assert_eq!(got_ids, want_ids, "ordered LIMIT ids mismatch");
+        }
+        assert!(st.peak_charged() <= 64 * 1024);
+        assert_eq!(tight_pool.used(), 0);
+    }
 
     // 7. Repeated FTS query tokens deduplicate and stay fast & bounded.
     execute_sql(
