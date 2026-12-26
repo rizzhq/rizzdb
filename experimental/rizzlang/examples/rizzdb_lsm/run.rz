@@ -1,0 +1,209 @@
+//! Simplified `rizzdb-lsm` Run format & buffered `io_uring` batch reads in pruned RizzLang.
+//!
+//! Design fixes over the initial draft:
+//! - Exact 64-byte `RunFooter` (`block_count: le<u32>`, verified by `const assert!`), and Format 4
+//!   `header_crc` at bytes 28..32 of `RunHeader`.
+//! - `validate_footer` enforces `file_len >= 96` (header + footer), `footer_crc`, `file_id`,
+//!   and section offset/length bounds.
+//! - Buffered `io_uring` (NOT unaligned `O_DIRECT` on 32 B headers / variable 10 B–4 KiB LZ4 blocks).
+//! - Stack-only `linear IoBatch<MAX_BATCH>` primitive:
+//!   * Pre-reserves ALL buffers and FD leases BEFORE submitting a single SQE (no wasted IOPS on OOM).
+//!   * Reaps CQEs **out of order** (zero head-of-line blocking).
+//!   * No `linear` values inside `FixedVec`, `Iterator`, `for`, or `.map_err` closures, and no
+//!     self-referential `&lease` borrow!
+
+#![forbid(effect_panic)]
+#![forbid(recursion)]
+
+use core::crc::crc32c;
+use core::io::{CancelToken, FileId, FilePool, IoBatch, IoErr, Vfs};
+use core::mem::{MemoryArbitrator, OutOfMemory, PoolClass, SlabBuf};
+
+pub const RUN_MAGIC:      [u8; 8] = *b"RZRUN\0\0\x01";
+pub const FOOTER_MAGIC:   [u8; 4] = *b"RZRF";
+pub const MIN_RUN_BYTES:  u64     = 32 + 64; // header + footer
+pub const MAX_BATCH_CAP:  usize   = 64;      // bounded stack frame size
+
+#[layout(packed, size = 32, align = 1)]
+#[bytemuck_safe]
+pub struct RunHeader {
+    pub magic:      [u8; 8],
+    pub file_id:    le<u64>,
+    pub tree:       u8, // 1 = row, 3 = ordered index
+    pub format:     u8, // 0 = raw, 2 = column row groups, 3 = prefix+LZ4, 4 = delta+LZ4
+    pub _pad0:      [u8; 2],
+    pub table_id:   le<u32>,
+    pub index_id:   le<u32>,
+    pub header_crc: le<u32>, // Format 4 CRC-32C of bytes 0..28 (0 on formats 0/2/3)
+}
+const _: () = assert!(size_of::<RunHeader>() == 32);
+
+#[layout(packed, size = 64, align = 1)]
+#[bytemuck_safe]
+pub struct RunFooter {
+    pub index_off:   le<u64>,
+    pub index_len:   le<u32>,
+    pub filter_off:  le<u64>,
+    pub filter_len:  le<u32>,
+    pub dir_len:     le<u32>, // 0 unless format == 2
+    pub props_off:   le<u64>,
+    pub props_len:   le<u32>,
+    pub meta_crc:    le<u32>,
+    pub block_count: le<u32>,
+    pub file_id:     le<u64>,
+    pub magic:       [u8; 4],
+    pub footer_crc:  le<u32>,
+}
+const _: () = assert!(size_of::<RunFooter>() == 64);
+
+pub enum RunErr {
+    Io(IoErr),
+    OutOfMemory,
+    Cancelled,
+    Corrupted { file_id: FileId, offset: u64, check: &'static str },
+}
+
+/// Validates a 64-byte footer in-place without allocating.
+pub fn validate_footer(
+    file_id: FileId,
+    file_len: u64,
+    expected_footer_crc: Option<u32>,
+    bytes: &[u8; 64],
+) -> Result<&RunFooter, RunErr> {
+    if file_len < MIN_RUN_BYTES {
+        return Err(RunErr::Corrupted {
+            file_id,
+            offset: 0,
+            check: "file shorter than header + footer",
+        });
+    }
+    let footer_off = file_len - 64; // proven >= 32
+    let footer = RunFooter::view(bytes);
+
+    if footer.magic != FOOTER_MAGIC {
+        return Err(RunErr::Corrupted { file_id, offset: footer_off, check: "footer magic" });
+    }
+    let stored_crc = footer.footer_crc.get();
+    if crc32c(&bytes[0..60]) != stored_crc {
+        return Err(RunErr::Corrupted { file_id, offset: footer_off, check: "footer crc32c" });
+    }
+    if let Some(manifest_crc) = expected_footer_crc {
+        if stored_crc != manifest_crc {
+            return Err(RunErr::Corrupted { file_id, offset: footer_off, check: "manifest crc mismatch" });
+        }
+    }
+    if footer.file_id.get() != file_id.raw() {
+        return Err(RunErr::Corrupted { file_id, offset: footer_off, check: "footer file_id" });
+    }
+    // Verify meta sections stay within `[32 .. footer_off]`.
+    let idx_end = footer.index_off.get() +? (footer.index_len.get() as u64);
+    let flt_end = footer.filter_off.get() +? (footer.filter_len.get() as u64);
+    let prp_end = footer.props_off.get() +? (footer.props_len.get() as u64);
+    match (idx_end, flt_end, prp_end) {
+        (Some(ie), Some(fe), Some(pe))
+            if ie <= footer_off && fe <= footer_off && pe <= footer_off => Ok(footer),
+        _ => Err(RunErr::Corrupted { file_id, offset: footer_off, check: "meta section out of bounds" }),
+    }
+}
+
+pub struct BlockReadReq {
+    pub file_id: FileId,
+    pub offset:  u64,
+    pub len:     u32 where self >= 8 && self <= 4 * 1024 * 1024,
+}
+
+/// Batched buffered `io_uring` read across multiple `.run` files with out-of-order CQE reaping.
+///
+/// Key properties:
+/// - `IoBatch<MAX_BATCH_CAP>` is a stack-only `linear` runtime primitive: it owns both the
+///   leased FDs and submitted `SlabBuf`s internally, eliminating self-referential borrows and
+///   linear-in-`Vec` / `.map_err` problems.
+/// - Phase 1 pre-reserves ALL buffers and FD leases before submitting any SQE to the kernel.
+/// - Phase 2 reaps completions in kernel completion order (no head-of-line blocking) and
+///   guarantees every in-flight op is cancelled-and-drained before returning on error/cancel.
+pub fn read_many_blocks(
+    requests: &[BlockReadReq] where requests.len() <= MAX_BATCH_CAP,
+    pool: &FilePool,
+    on_block: &mut impl FnMut(usize, SlabBuf) -> Result<(), RunErr>,
+) -> Result<(), RunErr>
+    with io: Vfs, arb: MemoryArbitrator, cancel: CancelToken
+{
+    if cancel.is_cancelled() {
+        return Err(RunErr::Cancelled);
+    }
+
+    // Stack-only linear batch: cannot be dropped without calling `abort_unsubmitted` or `drain_all`.
+    let mut batch: linear IoBatch<MAX_BATCH_CAP> = IoBatch::new(pool, arb);
+
+    // Phase 1: Stage leases + pre-reserved buffers (zero kernel SQEs submitted yet).
+    let mut i: usize = 0;
+    while i < requests.len() {
+        let req = &requests[i];
+        match batch.try_stage_read(i, req.file_id, req.offset, req.len as usize) {
+            Ok(()) => { i += 1; }
+            Err(StageErr::Io(e)) => {
+                batch.abort_unsubmitted(); // releases all staged leases & slabs
+                return Err(RunErr::Io(e));
+            }
+            Err(StageErr::OutOfMemory) => {
+                batch.abort_unsubmitted();
+                return Err(RunErr::OutOfMemory);
+            }
+        }
+    }
+
+    // Phase 2: Submit the whole wave in one syscall and reap CQEs out of order.
+    let mut first_err: Option<RunErr> = None;
+    batch.submit_and_drain_unordered(|req_idx, res_len, buf| {
+        if first_err.is_some() || cancel.is_cancelled() {
+            if first_err.is_none() {
+                first_err = Some(RunErr::Cancelled);
+            }
+            arb.release_buf(buf);
+            return DrainAction::CancelRemaining;
+        }
+
+        let req = &requests[req_idx];
+        let expected_len = req.len as usize;
+        match res_len {
+            Err(e) => {
+                arb.release_buf(buf);
+                first_err = Some(RunErr::Io(e));
+                DrainAction::CancelRemaining
+            }
+            Ok(n) if n != expected_len || buf.len() != expected_len => {
+                arb.release_buf(buf);
+                first_err = Some(RunErr::Corrupted {
+                    file_id: req.file_id,
+                    offset: req.offset,
+                    check: "short block read",
+                });
+                DrainAction::CancelRemaining
+            }
+            Ok(_) => {
+                let slice = buf.as_bytes();
+                let split = slice.len() - 4; // proven: slice.len() == expected_len >= 8
+                let stored = le::<u32>::view(&slice[split..]).get();
+                if crc32c(&slice[..split]) != stored {
+                    arb.release_buf(buf);
+                    first_err = Some(RunErr::Corrupted {
+                        file_id: req.file_id,
+                        offset: req.offset,
+                        check: "block crc32c",
+                    });
+                    DrainAction::CancelRemaining
+                } else if let Err(e) = on_block(req_idx, buf) {
+                    first_err = Some(e);
+                    DrainAction::CancelRemaining
+                } else {
+                    DrainAction::Continue
+                }
+            }
+        }
+    });
+
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

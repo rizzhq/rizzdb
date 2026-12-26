@@ -1,0 +1,237 @@
+//! Simplified `rizzdb-lsm` BlockCache in pruned RizzLang.
+//!
+//! Design fixes over the initial draft:
+//! - 128 KiB slabs (works down to 16 MiB embedded DB budgets) + explicit large-object tier
+//!   for payloads > `MAX_INLINE_BYTES` (rejects > `shard_cap` up front without evicting cache).
+//! - Two-level slot indirection (`EntryId -> EntryLoc`): relocating a live object updates one
+//!   indirection slot in O(1); external keys/IDs never go stale.
+//! - Pull-based lock-free `MemoryArbitrator` watermark: `arb` NEVER calls back into `BlockCache`
+//!   under lock (zero AB-BA or self-deadlock).
+//! - `resident_bytes()` includes BOTH data slabs and metadata slabs (`index` + `slots`).
+//! - Eviction skips pinned entries (never `break`s on one pinned entry); compaction is strictly
+//!   byte-budgeted outside per-entry eviction loops; no `into_owned_pin()` escape hatch.
+//! - Proper 3-field shard hash mixing `file_id`, `offset`, and `part`.
+
+#![forbid(effect_panic)]
+#![forbid(recursion)]
+
+use core::mem::{MemoryArbitrator, OutOfMemory, PoolClass, Slab, SLAB_BYTES};
+use core::sync::Mutex;
+
+pub const DEFAULT_SHARDS: usize = 16;
+pub const MAX_INLINE_BYTES: usize = SLAB_BYTES / 2; // 64 KiB in 128 KiB slabs
+pub const COMPACT_BUDGET_BYTES: usize = 256 * 1024; // bounded copy work per compact step
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    pub file_id: u64,
+    pub offset:  u64,
+    pub part:    u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EntryTag {
+    RawBlock     = 0,
+    CheckedChunk = 1,
+    BloomFilter  = 2,
+    RunIndex     = 3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EntryId(u32);
+
+/// Two-level indirection target: updated in O(1) when `compact_step` moves bytes between slabs.
+enum StorageLoc {
+    Inline { slab_idx: u32, offset: u32, len: u32 },
+    Large  { buf: LargeSlabBuf }, // backed by `MemoryArbitrator` large-object bytes
+}
+
+struct EntrySlot {
+    key:  CacheKey,
+    tag:  EntryTag,
+    loc:  StorageLoc,
+    prev: Option<EntryId>,
+    next: Option<EntryId>,
+}
+
+struct Shard {
+    /// Metadata collections backed by slabs from `PoolClass::Cache` (included in `resident_bytes`).
+    index:      SlabHashMap<CacheKey, EntryId>,
+    slots:      SlabSlotVec<EntrySlot>,
+    slabs:      SlabVec<DataSlab>, // each 128 KiB with atomic `pin_count` + `live_bytes`
+    lru_head:   Option<EntryId>,
+    lru_tail:   Option<EntryId>,
+    large_bytes: u64,
+}
+
+impl Shard {
+    /// Exact physical bytes held by this shard: data slabs + metadata slabs + large objects.
+    #[inline]
+    pub fn resident_bytes(&self) -> u64 {
+        let data_bytes = (self.slabs.len() as u64) *| (SLAB_BYTES as u64);
+        let meta_bytes = self.index.slab_bytes() +| self.slots.slab_bytes();
+        data_bytes +| meta_bytes +| self.large_bytes
+    }
+
+    /// Reads an entry via a short-lived lexical callback (`PinRef` never escapes the shard lock,
+    /// so slow I/O or network backpressure can never pin a 128 KiB slab indefinitely).
+    pub fn get_with<R>(&mut self, key: CacheKey, f: impl FnOnce(EntryTag, &[u8]) -> R) -> Option<R> {
+        let id = self.index.get(&key)?;
+        self.touch_mru(id);
+        let slot = &self.slots[id];
+        let tag = slot.tag;
+        match &slot.loc {
+            StorageLoc::Inline { slab_idx, offset, len } => {
+                let bytes = self.slabs[*slab_idx as usize].slice(*offset, *len);
+                Some(f(tag, bytes))
+            }
+            StorageLoc::Large { buf } => Some(f(tag, buf.as_bytes())),
+        }
+    }
+
+    /// Inserts or replaces an entry while respecting `arb.cache_shard_target()`.
+    /// On any metadata allocation error, cleanly rolls back the payload allocation (zero leaks).
+    pub fn insert(
+        &mut self,
+        key: CacheKey,
+        tag: EntryTag,
+        payload: &[u8],
+    ) -> Result<(), CacheSkip>
+        with arb: MemoryArbitrator
+    {
+        let shard_cap = arb.cache_shard_target_bytes();
+        let needed = payload.len() as u64;
+        if needed > shard_cap || needed == 0 {
+            return Err(CacheSkip::TooLarge);
+        }
+
+        // Replace existing key cleanly so duplicate keys never orphan slab bytes.
+        if let Some(old_id) = self.index.remove(&key) {
+            self.free_entry(old_id);
+        }
+
+        // Pull-based pressure response: shrink before allocating if over lock-free watermark.
+        self.shrink_to_target(shard_cap);
+
+        let loc = if payload.len() <= MAX_INLINE_BYTES {
+            self.alloc_inline(payload, shard_cap)?
+        } else {
+            let buf = arb
+                .try_alloc_large(PoolClass::Cache, payload)
+                .map_err(|_: OutOfMemory| CacheSkip::BudgetFull)?;
+            self.large_bytes = self.large_bytes +| (buf.len() as u64);
+            StorageLoc::Large { buf }
+        };
+
+        // Allocate metadata slot + index entry; roll back `loc` on OOM so nothing leaks.
+        let id = match self.slots.try_insert(EntrySlot {
+            key,
+            tag,
+            loc,
+            prev: None,
+            next: None,
+        }) {
+            Ok(id) => id,
+            Err((entry, _oom)) => {
+                self.release_loc(entry.loc);
+                return Err(CacheSkip::MetadataFull);
+            }
+        };
+
+        if self.index.try_insert(key, id).is_err() {
+            let entry = self.slots.remove(id);
+            self.release_loc(entry.loc);
+            return Err(CacheSkip::MetadataFull);
+        }
+
+        self.link_mru(id);
+        Ok(())
+    }
+
+    /// Evicts cold unpinned entries (skipping pinned slabs, never `break`ing on the first pin),
+    /// then runs one byte-budgeted compaction pass and returns empty 128 KiB slabs to `arb`.
+    pub fn shrink_to_target(&mut self, target_bytes: u64)
+        with arb: MemoryArbitrator
+    {
+        let mut cursor = self.lru_head;
+        while self.resident_bytes() > target_bytes {
+            let Some(id) = cursor else {
+                break;
+            };
+            cursor = self.slots[id].next; // advance BEFORE possible removal -> skips pinned slots
+
+            if self.is_entry_pinned(id) {
+                continue;
+            }
+            let key = self.slots[id].key;
+            self.index.remove(&key);
+            self.free_entry(id);
+            self.return_empty_slabs();
+        }
+
+        // One bounded compaction step outside the per-entry loop (capped at COMPACT_BUDGET_BYTES).
+        if self.resident_bytes() > target_bytes {
+            self.compact_step(COMPACT_BUDGET_BYTES);
+            self.return_empty_slabs();
+        }
+    }
+
+    /// Moves live entries out of the sparsest unpinned slab into dense slabs, updating each
+    /// entry's `EntrySlot.loc` in O(1) — zero stale handles, bounded worst-case latency.
+    fn compact_step(&mut self, max_copy_bytes: usize) {
+        let mut copied: usize = 0;
+        let Some(src_idx) = self.find_sparsest_unpinned_slab() else {
+            return;
+        };
+        // Iterate only live entries in `src_idx`, relocate up to `max_copy_bytes`, update slot.
+        let mut i = 0usize;
+        while i < self.slabs[src_idx].live_entry_count() && copied < max_copy_bytes {
+            let id = self.slabs[src_idx].live_entry_at(i);
+            let len = self.entry_len(id);
+            if copied +| len > max_copy_bytes && copied > 0 {
+                break;
+            }
+            if let Some((dst_idx, dst_off)) = self.relocate_entry_bytes(src_idx, id) {
+                self.slots[id].loc = StorageLoc::Inline {
+                    slab_idx: dst_idx as u32,
+                    offset: dst_off,
+                    len: len as u32,
+                };
+                copied = copied +| len;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+    }
+}
+
+pub struct BlockCache {
+    shards: [Mutex<Shard>; DEFAULT_SHARDS],
+}
+
+impl BlockCache {
+    /// Mixes all three key fields (`file_id`, `offset`, `part`) so blocks of one file spread
+    /// uniformly across all shards.
+    #[inline]
+    pub fn shard_idx(key: CacheKey) -> usize where return < DEFAULT_SHARDS {
+        let mut h = key.file_id *% 0x517c_c1b7_2722_0a95;
+        h = (h ^ key.offset) *% 0x9e37_79b9_7f4a_7c15;
+        h = (h ^ (key.part as u64)) *% 0xbf58_476d_1ce4_e5b9;
+        ((h >> 60) as usize) & (DEFAULT_SHARDS - 1)
+    }
+
+    /// Non-nested opportunistic shrink called by maintenance or query pressure *outside* any
+    /// other lock: checks lock-free `arb.cache_shard_target_bytes()` and returns freed slabs.
+    pub fn poll_shrink(&self) with arb: MemoryArbitrator {
+        let target = arb.cache_shard_target_bytes();
+        for shard in &self.shards {
+            if let Some(mut guard) = shard.try_lock() {
+                if guard.resident_bytes() > target {
+                    guard.shrink_to_target(target);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,256 @@
+//! Simplified `rizzdb-lsm` FlushJob in pruned RizzLang.
+//!
+//! Design fixes over the initial draft:
+//! - Compares FULL key bytes (`last_key: PoolBytes`) instead of `last_key_hash` — eliminates
+//!   silent data loss on hash collisions.
+//! - Handles entries larger than `FLUSH_BLOCK_BYTES` via an explicit oversized-block path
+//!   instead of silently dropping them.
+//! - Uses explicit saturating `+|` counters (`entries_written`, `entries_dropped`), `MAX_BLOCK_ENTRIES = 1_024`,
+//!   and explicit `io.sync_dir()` before reporting `StepOutcome::Done`.
+//! - Stack-only `linear FailedFlush` (retires partial `.run` files with an explicit index loop,
+//!   never storing linear values in `Iterator` or `Option`).
+//! - `should_keep_version` is a pure function suitable for offline `kani`/Verus verification.
+
+#![forbid(effect_panic)]
+#![forbid(recursion)]
+
+use core::io::{FileId, IoErr, Vfs};
+use core::mem::{MemoryArbitrator, OutOfMemory, PoolClass, PoolVec, SlabBuf};
+
+pub const MAX_BLOCK_ENTRIES: usize = 1_024;
+pub const FLUSH_BLOCK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Timestamp(pub u64);
+
+/// Pure MVCC memtable drop rule (offline verification target for `kani`/Verus).
+///
+/// Precondition (maintained by sorted memtable iteration): entries for a given key arrive in
+/// strictly descending `entry_ts` order, with `already_kept_at_or_below` reset to `false` on
+/// every key boundary.
+#[inline]
+pub const fn should_keep_version(
+    entry_ts: Timestamp,
+    horizon: Timestamp,
+    already_kept_at_or_below: bool,
+) -> (bool, bool) {
+    if entry_ts.0 > horizon.0 {
+        (true, already_kept_at_or_below)
+    } else if !already_kept_at_or_below {
+        (true, true)
+    } else {
+        (false, true)
+    }
+}
+
+pub enum FlushErr {
+    Io(IoErr),
+    OutOfMemory,
+}
+
+/// Stack-only linear handle owning partial on-disk `.run` files from a failed or aborted flush.
+/// The compiler rejects any exit path that fails to call `retire(self)`.
+pub linear struct FailedFlush {
+    created_files: PoolVec<FileId>,
+}
+
+impl FailedFlush {
+    /// Explicitly deletes every partial output file created before failure and frees the list.
+    pub fn retire(self) -> Result<(), IoErr>
+        with io: Vfs, arb: MemoryArbitrator
+    {
+        let mut first_err: Option<IoErr> = None;
+        let mut i: usize = 0;
+        while i < self.created_files.len() {
+            let file_id = self.created_files[i];
+            if let Err(e) = io.delete_if_exists(file_id) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            i += 1;
+        }
+        arb.free_vec(self.created_files);
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Move-based typestate flush job: no `failed: bool` flag, no `failed_earlier` runtime error.
+pub linear struct FlushJob {
+    table_id:         u32,
+    horizon:          Timestamp,
+    cursor:           MemCursor,
+    active_writer:    Option<RunWriter>, // affine handle; explicitly closed in `abort`/`finish`
+    created_files:    PoolVec<FileId>,
+    block_buf:        SlabBuf,           // single pre-reserved 64 KiB slab reused across blocks
+    last_key:         PoolVec<u8>,       // exact previous key bytes (zero hash-collision risk)
+    has_last_key:     bool,
+    kept_at_or_below: bool,
+    entries_written:  u64,
+    entries_dropped:  u64,
+}
+
+pub linear enum StepOutcome {
+    Continue(linear FlushJob),
+    Done(FlushOutput),
+    Failed { err: FlushErr, failed: linear FailedFlush },
+}
+
+pub struct FlushOutput {
+    pub files:           PoolVec<FileId>,
+    pub entries_written: u64,
+    pub entries_dropped: u64,
+}
+
+impl FlushJob {
+    pub fn start(
+        table_id: u32,
+        version_horizon: Timestamp,
+        freeze_ts: Timestamp,
+        cursor: MemCursor,
+    ) -> Result<linear Self, OutOfMemory>
+        with arb: MemoryArbitrator
+    {
+        let block_buf = arb.try_alloc_slab_buf(PoolClass::WriteBuffer, FLUSH_BLOCK_BYTES)?;
+        let created_files = match arb.try_alloc_vec::<FileId>(PoolClass::WriteBuffer, 4) {
+            Ok(v) => v,
+            Err(e) => {
+                arb.release_buf(block_buf);
+                return Err(e);
+            }
+        };
+        let last_key = match arb.try_alloc_vec::<u8>(PoolClass::WriteBuffer, 256) {
+            Ok(v) => v,
+            Err(e) => {
+                arb.free_vec(created_files);
+                arb.release_buf(block_buf);
+                return Err(e);
+            }
+        };
+
+        let horizon = if version_horizon < freeze_ts { version_horizon } else { freeze_ts };
+        Ok(Self {
+            table_id,
+            horizon,
+            cursor,
+            active_writer: None,
+            created_files,
+            block_buf,
+            last_key,
+            has_last_key: false,
+            kept_at_or_below: false,
+            entries_written: 0,
+            entries_dropped: 0,
+        })
+    }
+
+    pub fn step(mut self) -> linear StepOutcome
+        with io: Vfs, arb: MemoryArbitrator
+    {
+        let mut read_this_step: usize = 0;
+
+        while read_this_step < MAX_BLOCK_ENTRIES {
+            let Some(entry) = self.cursor.next() else {
+                return self.finish_and_sync();
+            };
+            read_this_step += 1;
+
+            // Exact byte equality on key boundary (never hash-only!).
+            let same_key = self.has_last_key && self.last_key.as_slice() == entry.key;
+            if !same_key {
+                if let Err(_) = self.last_key.try_replace_from_slice(entry.key) {
+                    return self.into_failed(FlushErr::OutOfMemory);
+                }
+                self.has_last_key = true;
+                self.kept_at_or_below = false;
+            }
+
+            let (keep, next_kept) =
+                should_keep_version(entry.ts, self.horizon, self.kept_at_or_below);
+            self.kept_at_or_below = next_kept;
+
+            if !keep {
+                self.entries_dropped = self.entries_dropped +| 1;
+                continue;
+            }
+
+            // Ensure writer is open and registered in `self.created_files` BEFORE writing bytes.
+            if let Err(err) = self.ensure_writer_open() {
+                return self.into_failed(err);
+            }
+
+            // Fast path: fits in the pre-reserved 64 KiB `block_buf`.
+            if self.block_buf.try_append_entry(&entry) {
+                self.entries_written = self.entries_written +| 1;
+                continue;
+            }
+
+            // Flush current buffered block first if non-empty.
+            if !self.block_buf.is_empty() {
+                if let Err(err) = self.flush_block_to_writer() {
+                    return self.into_failed(err);
+                }
+            }
+
+            // Retry into empty `block_buf`; if single entry exceeds 64 KiB, stream oversized block.
+            if !self.block_buf.try_append_entry(&entry) {
+                if let Err(err) = self.write_oversized_single_entry_block(&entry) {
+                    return self.into_failed(err);
+                }
+            }
+            self.entries_written = self.entries_written +| 1;
+            return StepOutcome::Continue(self);
+        }
+
+        StepOutcome::Continue(self)
+    }
+
+    fn finish_and_sync(mut self) -> linear StepOutcome
+        with io: Vfs, arb: MemoryArbitrator
+    {
+        if !self.block_buf.is_empty() {
+            if let Err(err) = self.flush_block_to_writer() {
+                return self.into_failed(err);
+            }
+        }
+        if let Some(writer) = self.active_writer.take() {
+            if let Err(e) = writer.finish_and_fsync() {
+                return self.into_failed(FlushErr::Io(e));
+            }
+        }
+        // Directory fsync ensures newly created `.run` entries survive power loss.
+        if !self.created_files.is_empty() {
+            if let Err(e) = io.sync_dir() {
+                return self.into_failed(FlushErr::Io(e));
+            }
+        }
+        arb.release_buf(self.block_buf);
+        arb.free_vec(self.last_key);
+        StepOutcome::Done(FlushOutput {
+            files: self.created_files,
+            entries_written: self.entries_written,
+            entries_dropped: self.entries_dropped,
+        })
+    }
+
+    pub fn abort(mut self) -> linear FailedFlush
+        with arb: MemoryArbitrator
+    {
+        if let Some(writer) = self.active_writer.take() {
+            let _ = writer.close_unsynced();
+        }
+        arb.release_buf(self.block_buf);
+        arb.free_vec(self.last_key);
+        FailedFlush { created_files: self.created_files }
+    }
+
+    fn into_failed(self, err: FlushErr) -> linear StepOutcome
+        with arb: MemoryArbitrator
+    {
+        let failed = self.abort();
+        StepOutcome::Failed { err, failed }
+    }
+}

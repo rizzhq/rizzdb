@@ -1,0 +1,161 @@
+//! Simplified `rizzdb-lsm` BloomFilter in pruned RizzLang.
+//!
+//! Design fixes over the initial draft:
+//! - Honest, fast scalar double-hashing (removed fake SIMD that fell back to scalar `% bits`).
+//! - Decidable linear range refinements ONLY (`ProbeCount`, `BitCount`, `body.len() % 8 == 0`,
+//!   `w < words.len()`): compiles in milliseconds with zero Z3 solver brittleness.
+//! - Removed unprovable `ghost_contains` on untrusted disk bytes; functional no-false-negative
+//!   proof lives in an offline `kani`/Verus harness on `OwnedBloom::build`.
+//! - Fixed-point integer `probes_for(bpk)` (`ln(2) ≈ 693 / 1000`) — no `f64` rounding/casts.
+//! - Explicit `PoolId` carried by `OwnedBloom` so memory always returns to the owning engine pool.
+
+#![forbid(effect_panic)]
+#![forbid(recursion)]
+
+use core::mem::{MemoryPool, OutOfMemory, PoolBox, PoolId};
+
+pub const MAX_PROBES: u8 = 30;
+
+/// Decidable range refinements checked at compile time.
+pub type ProbeCount = u8  where self >= 1 && self <= MAX_PROBES;
+pub type BitCount   = u64 where self >= 64 && self % 64 == 0;
+
+/// Exact 9-byte on-disk header (little-endian, alignment 1).
+#[layout(packed, size = 9, align = 1)]
+#[bytemuck_safe]
+pub struct BloomHeader {
+    pub k:    u8,
+    pub bits: le<u64>,
+}
+const _: () = assert!(size_of::<BloomHeader>() == 9);
+
+/// Fixed-point integer approximation of `clamp(round(bits_per_key * ln(2)), 1, 30)` (7 at 10).
+/// Zero floating-point casts, zero platform rounding differences.
+#[inline]
+pub const fn probes_for(bits_per_key: u32) -> ProbeCount {
+    let scaled = ((bits_per_key as u64) *| 693 +| 500) / 1000;
+    if scaled < 1 {
+        1
+    } else if scaled > (MAX_PROBES as u64) {
+        MAX_PROBES
+    } else {
+        scaled as u8 // proven in 1..=30 by branch guards
+    }
+}
+
+pub enum BloomDecodeErr {
+    Truncated,
+    InvalidProbeCount(u8),
+    InvalidBitCount(u64),
+    TooFewBitsForKeys { bits: u64, distinct_keys: u64 },
+    LengthMismatch { expected_bytes: u64, actual_bytes: usize },
+}
+
+/// Zero-copy borrowed view directly over cached slab bytes — zero decode allocation.
+pub struct BloomView<'a> {
+    k:     ProbeCount,
+    bits:  BitCount,
+    words: &'a [le<u64>],
+    invariant(self.words.len() as u64 == self.bits / 64),
+}
+
+impl<'a> BloomView<'a> {
+    /// Total, panic-free, zero-copy view validator.
+    pub fn view(bytes: &'a [u8], distinct_keys: u64) -> Result<Self, BloomDecodeErr> {
+        let (hdr_bytes, body) = bytes.split_at_checked(9).ok_or(BloomDecodeErr::Truncated)?;
+        let hdr = BloomHeader::view(hdr_bytes);
+
+        let k: ProbeCount = hdr.k
+            .refine(|v| v >= 1 && v <= MAX_PROBES)
+            .ok_or(BloomDecodeErr::InvalidProbeCount(hdr.k))?;
+
+        let bits_raw = hdr.bits.get();
+        let bits: BitCount = bits_raw
+            .refine(|v| v >= 64 && v % 64 == 0)
+            .ok_or(BloomDecodeErr::InvalidBitCount(bits_raw))?;
+
+        if bits < distinct_keys {
+            return Err(BloomDecodeErr::TooFewBitsForKeys { bits, distinct_keys });
+        }
+
+        let expected = bits / 8;
+        if (body.len() as u64) != expected {
+            return Err(BloomDecodeErr::LengthMismatch {
+                expected_bytes: expected,
+                actual_bytes: body.len(),
+            });
+        }
+
+        // `body.len() == bits / 8` with `bits % 64 == 0` => `body.len() % 8 == 0` (proven).
+        let words: &'a [le<u64>] = le::<u64>::slice_from_bytes_proven(body);
+        Ok(Self { k, bits, words })
+    }
+
+    /// Scalar double-hashing probe: every `self.words[w]` access is statically proven in-bounds
+    /// (`b < self.bits` => `b / 64 < self.bits / 64 == self.words.len()`), emitting zero
+    /// runtime bounds checks and zero panics.
+    #[inline]
+    pub fn may_contain(&self, hash: u64) -> bool {
+        let h1 = hash & 0xFFFF_FFFF;
+        let h2 = (hash >> 32) | 1;
+        let bits = self.bits;
+
+        let mut i: u64 = 0;
+        let k = self.k as u64;
+        while i < k {
+            let b = (h1 +% (i *% h2)) % bits; // proven: 0 <= b < self.bits
+            let w = (b / 64) as usize;        // proven: w < self.words.len()
+            if (self.words[w].get() & (1u64 << (b % 64))) == 0 {
+                return false;
+            }
+            i += 1; // proven: i < k <= 30 -> no overflow
+        }
+        true
+    }
+}
+
+/// Owned Bloom filter carrying explicit `PoolId` (supports large-object tier for > 64 KiB filters).
+pub struct OwnedBloom {
+    pool_id: PoolId,
+    k:       ProbeCount,
+    bits:    BitCount,
+    words:   PoolBox<[le<u64>]>,
+    invariant(self.words.len() as u64 == self.bits / 64),
+}
+
+impl OwnedBloom {
+    pub fn build(hashes: &[u64], bits_per_key: u32) -> Result<Self, OutOfMemory>
+        with alloc: MemoryPool
+    {
+        let bpk = bits_per_key.max(1);
+        let wanted = (hashes.len() as u64) *| (bpk as u64);
+        let word_count_u64 = wanted.div_ceil(64).max(1);
+        let word_count = usize::try_from(word_count_u64).map_err(|_| OutOfMemory)?;
+        let bits: BitCount = (word_count_u64 *? 64)
+            .ok_or(OutOfMemory)?
+            .refine_proven();
+
+        let k = probes_for(bpk);
+        let mut words = alloc.try_alloc_zeroed_slice::<le<u64>>(word_count)?;
+
+        for &h in hashes {
+            let h1 = h & 0xFFFF_FFFF;
+            let h2 = (h >> 32) | 1;
+            let mut i: u64 = 0;
+            while i < (k as u64) {
+                let b = (h1 +% (i *% h2)) % bits;
+                let w = (b / 64) as usize; // proven: w < word_count
+                let prev = words[w].get();
+                words[w] = le::new(prev | (1u64 << (b % 64)));
+                i += 1;
+            }
+        }
+
+        Ok(Self { pool_id: alloc.id(), k, bits, words })
+    }
+
+    pub fn release(self) with alloc: MemoryPool {
+        debug_assert!(self.pool_id == alloc.id());
+        alloc.free_box(self.words);
+    }
+}

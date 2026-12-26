@@ -13,6 +13,10 @@ production `rizzdb` library or `rizzdb-server` binary**:
   per data run) and the benchmark against the resident index ([ADR-0083](../docs/records/adr/0083-derived-indexes-are-manifest-registered-segments.md)).
 - **[`rizzdb-http`](rizzdb-http/)** — Minimal zero-dependency HTTP/1.1 transport shared by the experimental
   services and legacy embedded demo.
+- **[`rizzlang`](rizzlang/README.md)** — Focused database-language design study (pruned Rust subset
+  for OOM-free bounded memory, static capabilities, stack-only linear guards, and zero-copy wire
+  layouts), simplified `rizzdb-lsm` `.rz` port, and runnable Phase-B [`slab-cache`](rizzlang/slab-cache/)
+  prototype benchmarking 128 KiB relocatable slabs and lock-free RAM handover against `BlockCache`.
 
 ## Quality & CI Policy
 
