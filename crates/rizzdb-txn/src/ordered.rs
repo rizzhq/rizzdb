@@ -241,10 +241,8 @@ impl crate::Txn<'_> {
                     _ => keep.clone(),
                 };
                 let part = self.index_keep_read(i, range, &range_keep)?;
-                if cfg!(debug_assertions) {
-                    // Debug recheck of every committed row against its index entry.
-                    drop(self.index_rows(i, table, part.clone())?);
-                }
+                #[cfg(debug_assertions)]
+                self.debug_recheck_index_entries(i, table, &part)?;
                 budget.grow(crate::chunked::key_entries_bytes(&part))?;
                 read.extend(part);
             }
@@ -496,8 +494,9 @@ impl crate::Txn<'_> {
             } else {
                 self.index_read(i, range, Some(1))?
             };
-            if cfg!(debug_assertions) && !entries.is_empty() {
-                drop(self.index_rows(i, table, entries.clone())?);
+            #[cfg(debug_assertions)]
+            if !entries.is_empty() {
+                self.debug_recheck_index_entries(i, table, &entries)?;
             }
             let Some((key, _, _)) = entries.into_iter().next() else {
                 return Ok(None);
@@ -711,8 +710,11 @@ impl crate::Txn<'_> {
             return Ok(Vec::new());
         }
         self.guarded(Some(table), || {
-            let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
-            if let Some(ref c) = allowed
+            let allowed = prefilter
+                .map(|s| self.bitmap_prefilter(s))
+                .transpose()?
+                .flatten();
+            if let Some((ref c, _)) = allowed
                 && c.is_empty()
                 && !self.has_writes_for_table(table)
             {
@@ -752,7 +754,7 @@ impl crate::Txn<'_> {
                     entries.truncate(pos);
                     done_after_chunk = true;
                 }
-                if let Some(ref c) = allowed {
+                if let Some((ref c, _)) = allowed {
                     entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
                 }
                 // With the predicate's columns named, a chunk's committed rows are read in two
@@ -1085,15 +1087,18 @@ impl crate::Txn<'_> {
                 return Ok(Some(empty_batch()));
             }
             let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
-            let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
-            if let Some((ref c, _)) = allowed
+            let allowed = prefilter
+                .map(|p| self.prefilter_rows(p))
+                .transpose()?
+                .flatten();
+            if let Some((ref c, _, _)) = allowed
                 && c.is_empty()
                 && (rows_includes_own || !self.has_writes_for_table(table))
             {
                 return Ok(Some(empty_batch()));
             }
             let dirty_if_exact = if prefilter_exact {
-                allowed.as_ref().and_then(|(_, d)| d.as_ref())
+                allowed.as_ref().and_then(|(_, d, _)| d.as_ref())
             } else {
                 None
             };
@@ -1134,7 +1139,7 @@ impl crate::Txn<'_> {
                     entries.truncate(pos);
                     done_after_chunk = true;
                 }
-                if let Some((ref c, _)) = allowed {
+                if let Some((ref c, _, _)) = allowed {
                     entries.retain(|(_, id, own)| {
                         (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
                     });
@@ -1381,17 +1386,25 @@ impl crate::Txn<'_> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let (ix, read) = self.index_read(i, range, limit)?;
-            read.into_iter()
-                .map(|(key, id, _)| match ix.decode(&key) {
-                    Some((tuple, _)) => Ok((tuple, id)),
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let mut out = Vec::with_capacity(read.len());
+            for (key, id, _) in read {
+                self.check_cancel()?;
+                let Some((tuple, _)) = ix.decode(&key) else {
                     // A stored entry that is not one of the index's is corruption, not a panic.
-                    None => Err(rizzdb_core::Error::StorageCorrupted {
+                    return Err(rizzdb_core::Error::StorageCorrupted {
                         file: format!("table {table}"),
                         offset: 0,
                         reason: format!("index {i}: entry {key:?} is not one of its entries"),
-                    }),
-                })
-                .collect()
+                    });
+                };
+                budget.grow(
+                    rizzdb_core::query_memory::values_bytes(&tuple)
+                        .saturating_add(std::mem::size_of::<(Vec<Value>, RowId)>()),
+                )?;
+                out.push((tuple, id));
+            }
+            Ok(out)
         })
     }
 
@@ -1477,6 +1490,7 @@ impl crate::Txn<'_> {
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut after: Option<Key> = None;
         loop {
+            self.check_cancel()?;
             budget.grow(chunk_ids_bytes(batch))?;
             let chunk = match reader.index_entries(
                 self.snapshot.read_ts,
@@ -1505,6 +1519,7 @@ impl crate::Txn<'_> {
             after = chunk.last;
         }
         self.for_each_table_write(table, |id, op| {
+            self.check_cancel()?;
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
@@ -1769,25 +1784,36 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         #[cfg(feature = "testing")]
         self.engine.run_index_read_probe();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut ids: Vec<RowId> = read
             .iter()
             .filter(|(_, _, own)| own.is_none())
             .map(|(_, id, _)| *id)
             .collect();
+        budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
         ids.sort_unstable();
         let conform = self.conformer(table)?;
-        let fetched: HashMap<RowId, Row> = self
-            .reader_of(table)
-            .multi_get(
-                self.snapshot.read_ts,
-                &ids,
-                crate::table::Projection::Rows,
-                crate::table::ReadCache::Fill,
-            )?
-            .into_rows()
-            .into_iter()
-            .map(|(id, _, row)| (id, conform.row(row)))
-            .collect();
+        let reader = self.reader_of(table);
+        let batch = self.engine.work_batch();
+        let mut fetched: HashMap<RowId, Row> = HashMap::new();
+        for chunk_ids in ids.chunks(batch.max(1)) {
+            self.check_cancel()?;
+            for (id, _, row) in reader
+                .multi_get(
+                    self.snapshot.read_ts,
+                    chunk_ids,
+                    crate::table::Projection::Rows,
+                    crate::table::ReadCache::Fill,
+                )?
+                .into_rows()
+            {
+                let conformed = conform.row(row);
+                budget.grow(
+                    rizzdb_core::query_memory::row_entry_bytes(&conformed).saturating_add(32),
+                )?;
+                fetched.insert(id, conformed);
+            }
+        }
         if cfg!(debug_assertions) {
             let def = self
                 .catalog_view()
@@ -1815,14 +1841,79 @@ impl crate::Txn<'_> {
                 }
             }
         }
-        read.into_iter()
-            .map(|(_, id, own)| match own {
-                Some(row) => Ok((id, self.resolve_row(row)?)),
+        let mut out = Vec::with_capacity(read.len());
+        for (_, id, own) in read {
+            self.check_cancel()?;
+            let resolved = match own {
+                Some(row) => self.resolve_row(row)?,
                 None => match fetched.get(&id) {
-                    Some(row) => Ok((id, self.resolve_row(row.clone())?)),
-                    None => self.missing_index_row(id).map(|row| (id, row)),
+                    Some(row) => self.resolve_row(row.clone())?,
+                    None => self.missing_index_row(id)?,
                 },
-            })
-            .collect()
+            };
+            budget.grow(
+                rizzdb_core::query_memory::row_entry_bytes(&resolved)
+                    .saturating_add(std::mem::size_of::<(RowId, Row)>()),
+            )?;
+            out.push((id, resolved));
+        }
+        Ok(out)
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_recheck_index_entries(
+        &self,
+        i: IndexId,
+        table: TableId,
+        read: &[(Key, RowId, Option<Row>)],
+    ) -> rizzdb_core::Result<()> {
+        let mut ids: Vec<RowId> = read
+            .iter()
+            .filter(|(_, _, own)| own.is_none())
+            .map(|(_, id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        let conform = self.conformer(table)?;
+        let def = self
+            .catalog_view()
+            .catalog
+            .index_def(self.effective_catalog_version(), i)?;
+        let table_def = self.def_of(table)?;
+        let ix = OrderedIx::new(def, table_def);
+        let fetched: HashMap<RowId, Row> = self
+            .reader_of(table)
+            .multi_get(
+                self.snapshot.read_ts,
+                &ids,
+                crate::table::Projection::Rows,
+                crate::table::ReadCache::Fill,
+            )?
+            .into_rows()
+            .into_iter()
+            .map(|(id, _, row)| (id, conform.row(row)))
+            .collect();
+        for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
+            let Some(row) = fetched.get(id) else {
+                let _ = self.missing_index_row(*id)?;
+                continue;
+            };
+            let resolved = crate::blobs::resolve_row_slots(
+                row,
+                ix.columns(),
+                self.engine.blob_reader.as_ref(),
+            )?;
+            if ix.entry(table_def, resolved.as_ref(), *id) != *key {
+                self.pin.check_live()?;
+                panic!(
+                    "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \
+                     row at {} has another entry",
+                    self.snapshot.read_ts
+                );
+            }
+        }
+        Ok(())
     }
 }

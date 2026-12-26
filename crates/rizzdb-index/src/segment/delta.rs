@@ -174,7 +174,7 @@ impl BitmapDelta {
         for (p, dirty) in dirty_per_pos.into_iter().enumerate() {
             if !dirty.is_empty() {
                 let pos = &mut self.positions[p];
-                let added_bytes = dirty.approx_heap_bytes() as u64 + 64;
+                let added_bytes = dirty.approx_heap_bytes() as u64 + 48;
                 if let Some(existing) = pos.dirty_by_ts.get(&commit_ts) {
                     let merged = existing.or(&dirty);
                     let old_b = existing.approx_heap_bytes() as u64;

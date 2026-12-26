@@ -262,6 +262,91 @@ impl ScrubState {
     }
 }
 
+/// Outcome of file-level `.blb` verification, distinguishing transient I/O errors from missing
+/// or corrupted blob files so cross-structure verification never fabricates `BlobMissing` after
+/// an `IoError` (`ADR-0101`).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum VerifiedBlob {
+    Ok(FileRef),
+    IoError,
+}
+
+struct VerifyResources {
+    memory: std::sync::Arc<rizzdb_core::MemoryManager>,
+    guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl rizzdb_core::ctx::Resources for VerifyResources {
+    fn check_cancel(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(Error::QueryCancelled {
+                reason: "verify cancelled".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.check_cancel()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.try_grow(bytes as u64) {
+            return Err(g.budget_exceeded_error(bytes as u64));
+        }
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.shrink(bytes as u64);
+        }
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        let cap = self
+            .memory
+            .fair_budget(rizzdb_core::MemoryClass::MaintenanceRecovery, 0);
+        let used = self
+            .memory
+            .used(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
+    }
+
+    fn statement_micros(&self) -> i64 {
+        0
+    }
+}
+
+/// Enters a `MaintenanceRecovery`-budgeted statement context on `txn` for online or offline
+/// cross-structure verification (`ADR-0101`).
+pub(super) fn enter_verify_statement(
+    txn: &crate::Txn<'_>,
+    memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> crate::StatementGuard {
+    let mem = std::sync::Arc::clone(memory);
+    let guard = rizzdb_core::MemoryGuard::empty(
+        std::sync::Arc::clone(&mem),
+        rizzdb_core::MemoryClass::MaintenanceRecovery,
+    );
+    txn.enter_statement(rizzdb_core::ctx::SharedResources::new(std::sync::Arc::new(
+        VerifyResources {
+            memory: mem,
+            // lock: leaf mutex protecting only this verification's local MemoryGuard
+            guard: std::sync::Mutex::new(guard),
+            cancel,
+        },
+    )))
+}
+
 impl EngineInner {
     /// Returns a snapshot of background scrubbing metrics.
     pub(crate) fn scrub_metrics(&self) -> ScrubMetrics {
@@ -309,60 +394,6 @@ impl EngineInner {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
-        struct VerifyResources {
-            memory: std::sync::Arc<rizzdb_core::MemoryManager>,
-            guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
-            cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        }
-
-        impl rizzdb_core::ctx::Resources for VerifyResources {
-            fn check_cancel(&self) -> Result<()> {
-                if self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
-                {
-                    return Err(Error::QueryCancelled {
-                        reason: "verify cancelled".to_owned(),
-                    });
-                }
-                Ok(())
-            }
-
-            fn reserve(&self, bytes: usize) -> Result<()> {
-                self.check_cancel()?;
-                if bytes == 0 {
-                    return Ok(());
-                }
-                let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.try_grow(bytes as u64) {
-                    return Err(g.budget_exceeded_error(bytes as u64));
-                }
-                Ok(())
-            }
-
-            fn release(&self, bytes: usize) {
-                if bytes > 0 {
-                    let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                    g.shrink(bytes as u64);
-                }
-            }
-
-            fn remaining_bytes(&self) -> Option<usize> {
-                let cap = self
-                    .memory
-                    .fair_budget(rizzdb_core::MemoryClass::MaintenanceRecovery, 0);
-                let used = self
-                    .memory
-                    .used(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
-            }
-
-            fn statement_micros(&self) -> i64 {
-                0
-            }
-        }
-
         let check_cancel = || -> Result<()> {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(Error::QueryCancelled {
@@ -388,24 +419,12 @@ impl EngineInner {
         // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
         // verification and cross-structure verification inspect one consistent snapshot
         // (`ADR-0101`).
-        let mut ro = options
+        let ro = options
             .check_cross_structures
             .then(|| self.begin_read_only());
-        let _ro_stmt_guard = ro.as_mut().map(|txn| {
-            let mem = std::sync::Arc::clone(&self.lsm_env.memory);
-            let guard = rizzdb_core::MemoryGuard::empty(
-                std::sync::Arc::clone(&mem),
-                rizzdb_core::MemoryClass::MaintenanceRecovery,
-            );
-            txn.enter_statement(rizzdb_core::ctx::SharedResources::new(std::sync::Arc::new(
-                VerifyResources {
-                    memory: mem,
-                    // lock: leaf mutex protecting only this verification's local MemoryGuard
-                    guard: std::sync::Mutex::new(guard),
-                    cancel: cancel_arc,
-                },
-            )))
-        });
+        let _ro_stmt_guard = ro
+            .as_ref()
+            .map(|txn| enter_verify_statement(txn, &self.lsm_env.memory, cancel_arc));
         let mut report = VerifyReport {
             manifest_n: held.n,
             ..VerifyReport::default()
@@ -417,11 +436,10 @@ impl EngineInner {
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
         let cat_snap = self.catalog_snapshot();
-        let latest_ver = cat_snap.catalog.latest_catalog_version();
 
         // Track every known file id and verified blob file sizes for orphan & row-ref checks.
         let mut known_ids: HashSet<FileId> = HashSet::new();
-        let mut verified_blobs: HashMap<FileId, FileRef> = HashMap::new();
+        let mut verified_blobs: HashMap<FileId, VerifiedBlob> = HashMap::new();
 
         // 2. Verify all manifest-referenced files + committed uncheckpointed `.blb` files.
         // 2a. System file (.sys).
@@ -489,10 +507,10 @@ impl EngineInner {
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
         for (&idx_id, entry) in &held.index_segments {
             check_cancel()?;
-            let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
+            let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
             let tdef = idx_def
                 .as_ref()
-                .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
                 .cloned();
             for seg in entry.segments() {
                 check_cancel()?;

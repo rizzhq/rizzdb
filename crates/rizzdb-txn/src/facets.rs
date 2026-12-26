@@ -439,8 +439,8 @@ impl Txn<'_> {
     pub(crate) fn bitmap_prefilter(
         &self,
         s: &BitmapScan,
-    ) -> Option<rizzdb_index::pbitmap::Candidates> {
-        self.bitmap_prefilter_with_dirty(s).map(|(c, _)| c)
+    ) -> Result<Option<(rizzdb_index::pbitmap::Candidates, rizzdb_core::ReadBudget)>> {
+        Ok(self.bitmap_prefilter_with_dirty(s)?.map(|(c, _, b)| (c, b)))
     }
 
     /// Like [`Txn::bitmap_prefilter`], also returning the union of dirty rows across every
@@ -448,36 +448,67 @@ impl Txn<'_> {
     /// at this snapshot (`ADR-0008`) and need no row-store recheck for `s`.
     /// The rows `p` lets an ordered read take, and of those the ones whose committed version
     /// the bitmap indexes may not describe (`None`: not known, so every row is fetched).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn prefilter_rows<'p>(
         &self,
         p: Prefilter<'p>,
-    ) -> Option<(
-        std::borrow::Cow<'p, rizzdb_index::pbitmap::Candidates>,
-        Option<rizzdb_index::pbitmap::Candidates>,
-    )> {
+    ) -> Result<
+        Option<(
+            std::borrow::Cow<'p, rizzdb_index::pbitmap::Candidates>,
+            Option<rizzdb_index::pbitmap::Candidates>,
+            Option<rizzdb_core::ReadBudget>,
+        )>,
+    > {
         match p {
-            Prefilter::Bitmap(s) => self
-                .bitmap_prefilter_with_dirty(s)
-                .map(|(c, d)| (std::borrow::Cow::Owned(c), Some(d))),
-            Prefilter::Rows(c) => Some((
+            Prefilter::Bitmap(s) => Ok(self
+                .bitmap_prefilter_with_dirty(s)?
+                .map(|(c, d, b)| (std::borrow::Cow::Owned(c), Some(d), Some(b)))),
+            Prefilter::Rows(c) => Ok(Some((
                 std::borrow::Cow::Borrowed(c),
                 Some(rizzdb_index::pbitmap::Candidates::new()),
-            )),
+                None,
+            ))),
         }
     }
 
     pub(crate) fn bitmap_prefilter_with_dirty(
         &self,
         s: &BitmapScan,
-    ) -> Option<(
-        rizzdb_index::pbitmap::Candidates,
-        rizzdb_index::pbitmap::Candidates,
-    )> {
+    ) -> Result<
+        Option<(
+            rizzdb_index::pbitmap::Candidates,
+            rizzdb_index::pbitmap::Candidates,
+            rizzdb_core::ReadBudget,
+        )>,
+    > {
         let r = s.as_request();
-        let (_, plan) = self.facet_plan(&r).ok()?;
+        let (_, plan) = match self.facet_plan(&r) {
+            Ok(p) => p,
+            Err(
+                rizzdb_core::Error::NotCovered { .. } | rizzdb_core::Error::UnknownIndex { .. },
+            ) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         let stmt = self.statement();
-        let sets = self.facet_sets(&plan, &r, false, stmt.get()).ok()?;
-        sets.into_filter_candidates_and_dirty()
+        let sets = match self.facet_sets(&plan, &r, false, stmt.get()) {
+            Ok(s) => s,
+            Err(
+                rizzdb_core::Error::NotCovered { .. } | rizzdb_core::Error::UnknownIndex { .. },
+            ) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let Some((c, d, held)) = sets.into_filter_candidates_and_dirty(stmt.get())? else {
+            return Ok(None);
+        };
+        let bytes = c.approx_bytes().saturating_add(d.approx_bytes());
+        drop(held);
+        let mut budget = rizzdb_core::ReadBudget::new(stmt);
+        budget.grow(bytes)?;
+        Ok(Some((c, d, budget)))
     }
 
     /// Returns the `Fetch` facet path's candidates: the visible rows of `⋃_c E_c ∪ E_all`

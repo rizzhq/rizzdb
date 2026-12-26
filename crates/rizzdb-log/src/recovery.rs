@@ -88,10 +88,13 @@ pub struct RecoveryReport {
     /// Representations loaded from their persisted files and attached at open. Filled by the
     /// engine.
     pub derived_loaded: Vec<RepKey>,
-    /// Representations rebuilt through the handover after open, with the reason:
-    /// "rebuild-required", "created in the tail", "file check", "replay panic" or "settle
-    /// read error". Filled by the engine.
+    /// Representations rebuilt through the handover after open, with a human-readable diagnostic
+    /// reason. Filled by the engine.
     pub derived_rebuilt: Vec<(RepKey, String)>,
+    /// Typed cause for each entry in [`Self::derived_rebuilt`] so callers (such as offline
+    /// verification) distinguish I/O failures, corruption, and normal rebuilds without parsing
+    /// diagnostic strings (`ADR-0101`).
+    pub derived_rebuild_kinds: Vec<(RepKey, DerivedRebuildKind)>,
     /// Bytes of segment and index files read by the loads.
     pub derived_bytes_read: u64,
     /// Bytes of segment and index files written by the re-persist.
@@ -102,6 +105,17 @@ pub struct RecoveryReport {
     pub load_nanos: u64,
     /// Time spent settling loaded dirty sets, in nanoseconds.
     pub settle_nanos: u64,
+}
+
+/// Typed cause of a derived-index rebuild during recovery (`ADR-0101`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedRebuildKind {
+    /// Persisted segment file was missing or corrupted on disk.
+    Corrupted,
+    /// Reading a persisted segment failed with an underlying VFS I/O error.
+    IoError,
+    /// Non-error rebuild (loading disabled, missing manifest entry, or created in WAL tail).
+    Normal,
 }
 
 /// What a stop-before recovery lost.

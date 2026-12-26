@@ -357,13 +357,42 @@ impl TrackedRoaring {
     ///
     /// Returns [`Error::MemoryBudgetExceeded`] if the updated bitmap exceeds the budget.
     pub fn try_insert_range(&mut self, range: impl std::ops::RangeBounds<u32>) -> Result<u64> {
-        let added = self.bitmap.insert_range(range);
-        if added > 0 {
-            let next = roaring_heap_bytes(&self.bitmap);
-            if !self.guard.try_resize(next) {
-                let delta = next.saturating_sub(self.guard.bytes());
-                return Err(self.guard.budget_exceeded_error(delta));
+        let lo = match range.start_bound() {
+            std::ops::Bound::Included(&s) => s,
+            std::ops::Bound::Excluded(&s) => match s.checked_add(1) {
+                Some(v) => v,
+                None => return Ok(0),
+            },
+            std::ops::Bound::Unbounded => 0,
+        };
+        let hi = match range.end_bound() {
+            std::ops::Bound::Included(&e) => e,
+            std::ops::Bound::Excluded(&e) => match e.checked_sub(1) {
+                Some(v) => v,
+                None => return Ok(0),
+            },
+            std::ops::Bound::Unbounded => u32::MAX,
+        };
+        if lo > hi {
+            return Ok(0);
+        }
+        let mut newly_added = RoaringBitmap::new();
+        newly_added.insert_range(lo..=hi);
+        newly_added -= &self.bitmap;
+        let added = newly_added.len();
+        if added == 0 {
+            return Ok(0);
+        }
+        self.bitmap |= &newly_added;
+        let next = roaring_heap_bytes(&self.bitmap);
+        if !self.guard.try_resize(next) {
+            let delta = next.saturating_sub(self.guard.bytes());
+            self.bitmap -= &newly_added;
+            let restored = roaring_heap_bytes(&self.bitmap);
+            if restored < self.guard.bytes() {
+                self.guard.shrink(self.guard.bytes() - restored);
             }
+            return Err(self.guard.budget_exceeded_error(delta));
         }
         Ok(added)
     }

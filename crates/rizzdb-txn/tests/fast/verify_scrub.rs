@@ -1134,3 +1134,125 @@ fn verify_online_accepts_checkpointed_cross_segment_chunked_commit_after_wal_cle
         corrupt.findings
     );
 }
+
+#[test]
+fn verify_online_and_offline_classify_transient_blob_and_seg_io_errors_without_false_corruption() {
+    let vfs = SimVfs::new(0x50B0_6001);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        inline_value_threshold: 48,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+    let _ = engine
+        .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+        .unwrap();
+    let _ = engine
+        .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+        .unwrap();
+    let _ = engine
+        .create_fulltext_index("docs_ft", tid, vec![ColumnId::new(2), ColumnId::new(3)])
+        .unwrap();
+    {
+        let mut tx = engine.begin();
+        for id in 1..=12i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text("alpha"),
+                    Value::text(&format!("blob doc {id} {}", "payload ".repeat(24))),
+                    Value::Json(Json::parse(r#"{"tier":"alpha","rank":1}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint_flushing().unwrap();
+
+    let files = vfs.list().unwrap();
+    let blob_name = files
+        .iter()
+        .find(|n| n.ends_with(".blb"))
+        .expect("expected out-of-row .blb file")
+        .clone();
+    let seg_name = files
+        .iter()
+        .find(|n| n.ends_with(".seg"))
+        .expect("expected persisted .seg file")
+        .clone();
+
+    // 1. Online verify with transient I/O error on `.blb`: must emit `IoError`, never false
+    // `BlobMissing` or `BlobCorrupted`.
+    vfs.fail_reads_matching(&blob_name);
+    let online_blob = engine.verify(VerifyOptions::default()).unwrap();
+    vfs.clear_faults();
+    assert!(
+        online_blob
+            .findings
+            .iter()
+            .any(|f| f.kind == VerifyFindingKind::IoError && f.target == blob_name),
+        "online verify must classify blob read I/O failure as IoError, got {:?}",
+        online_blob.findings
+    );
+    assert!(
+        !online_blob.findings.iter().any(|f| matches!(
+            f.kind,
+            VerifyFindingKind::BlobMissing | VerifyFindingKind::BlobCorrupted
+        )),
+        "online verify must not emit false BlobMissing/BlobCorrupted on transient IoError: {:?}",
+        online_blob.findings
+    );
+
+    engine.close().unwrap();
+
+    // 2. Offline verify with transient I/O error on `.blb`: must emit `IoError`, never false
+    // `BlobMissing`.
+    vfs.fail_reads_matching(&blob_name);
+    let offline_blob =
+        Engine::verify_offline(Arc::new(vfs.clone()), cfg.clone(), VerifyOptions::default())
+            .unwrap();
+    vfs.clear_faults();
+    assert!(
+        offline_blob
+            .findings
+            .iter()
+            .any(|f| f.kind == VerifyFindingKind::IoError && f.target == blob_name),
+        "offline verify must classify blob read I/O failure as IoError, got {:?}",
+        offline_blob.findings
+    );
+    assert!(
+        !offline_blob.findings.iter().any(|f| matches!(
+            f.kind,
+            VerifyFindingKind::BlobMissing | VerifyFindingKind::BlobCorrupted
+        )),
+        "offline verify must not emit false BlobMissing/BlobCorrupted on transient IoError: {:?}",
+        offline_blob.findings
+    );
+
+    // 3. Offline verify with transient I/O error on `.seg`: must emit `IoError` (including typed
+    // recovery rebuild classification), never false `FileCorrupted`.
+    vfs.fail_reads_matching(&seg_name);
+    let offline_seg =
+        Engine::verify_offline(Arc::new(vfs.clone()), cfg, VerifyOptions::default()).unwrap();
+    vfs.clear_faults();
+    assert!(
+        offline_seg
+            .findings
+            .iter()
+            .any(|f| f.kind == VerifyFindingKind::IoError),
+        "offline verify must classify segment read I/O failure as IoError, got {:?}",
+        offline_seg.findings
+    );
+    assert!(
+        !offline_seg
+            .findings
+            .iter()
+            .any(|f| f.kind == VerifyFindingKind::FileCorrupted),
+        "offline verify must not misclassify transient segment IoError as FileCorrupted: {:?}",
+        offline_seg.findings
+    );
+}

@@ -667,10 +667,27 @@ impl<'p, 'r> SegmentFacetSets<'p, 'r> {
             res.check_cancel()?;
             let first = plan.positions.keys().next().expect("at least one position");
             let mut visible = roots[&first.index].live_rows_at_upper();
+            let mut vis_bytes = visible.approx_bytes();
+            held.grow(vis_bytes)?;
             for c in plan.positions.keys() {
                 res.check_cancel()?;
                 let d = roots[&c.index].dirty_after(usize::from(c.position), read_ts);
+                let d_bytes = d.approx_bytes();
+                if d_bytes > 0 {
+                    held.grow(d_bytes)?;
+                }
                 visible.or_assign(&d);
+                drop(d);
+                if d_bytes > 0 {
+                    held.shrink(d_bytes);
+                }
+                let next_vis = visible.approx_bytes();
+                if next_vis > vis_bytes {
+                    held.grow(next_vis - vis_bytes)?;
+                } else if vis_bytes > next_vis {
+                    held.shrink(vis_bytes - next_vis);
+                }
+                vis_bytes = next_vis;
             }
             let visible = match &r.rows {
                 Some(rows) => rows.and(&visible),
@@ -680,8 +697,13 @@ impl<'p, 'r> SegmentFacetSets<'p, 'r> {
                 Some(not) => visible.and_not(not),
                 None => visible,
             };
-            f_bytes = out.approx_bytes();
-            held.grow(f_bytes)?;
+            let out_bytes = out.approx_bytes();
+            if out_bytes > vis_bytes {
+                held.grow(out_bytes - vis_bytes)?;
+            } else if vis_bytes > out_bytes {
+                held.shrink(vis_bytes - out_bytes);
+            }
+            f_bytes = out_bytes;
             Some(out)
         } else {
             None
@@ -722,19 +744,85 @@ impl<'p, 'r> SegmentFacetSets<'p, 'r> {
         self.f
     }
 
-    /// Consumes the precomputed sets and returns `(candidates, dirty)`.
-    pub fn into_filter_candidates_and_dirty(self) -> Option<(Candidates, Candidates)> {
-        let dirty = self.dirty(Candidates::new());
-        self.f.map(|f| (f, dirty))
+    /// Consumes the precomputed sets and returns `(candidates, dirty, reservation)` so the
+    /// returned bitmaps remain metered until dropped (`ADR-0080`).
+    pub fn into_filter_candidates_and_dirty(
+        self,
+        res: &'r dyn Resources,
+    ) -> Result<Option<(Candidates, Candidates, Reservation<'r>)>> {
+        let Self {
+            plan,
+            roots,
+            read_ts,
+            f,
+            selections,
+            _held: mut held,
+        } = self;
+        let Some(f) = f else {
+            return Ok(None);
+        };
+        drop(selections);
+        let f_bytes = f.approx_bytes();
+        let cur = held.bytes();
+        if f_bytes > cur {
+            held.grow(f_bytes - cur)?;
+        } else if cur > f_bytes {
+            held.shrink(cur - f_bytes);
+        }
+        let dirty =
+            Self::dirty_metered_parts(plan, &roots, read_ts, Candidates::new(), res, &mut held)?;
+        let target = f.approx_bytes().saturating_add(dirty.approx_bytes());
+        let cur = held.bytes();
+        if target > cur {
+            held.grow(target - cur)?;
+        } else if cur > target {
+            held.shrink(cur - target);
+        }
+        Ok(Some((f, dirty, held)))
     }
 
-    /// `base ∪ ⋃ D(read_ts)` across every involved position.
-    fn dirty(&self, mut base: Candidates) -> Candidates {
-        for c in self.plan.positions.keys() {
-            let d = self.roots[&c.index].dirty_after(usize::from(c.position), self.read_ts);
+    /// `base ∪ ⋃ D(read_ts)` across every involved position, checking cancellation and metering
+    /// growth against `held`.
+    fn dirty_metered(
+        &self,
+        base: Candidates,
+        res: &dyn Resources,
+        held: &mut Reservation<'_>,
+    ) -> Result<Candidates> {
+        Self::dirty_metered_parts(self.plan, &self.roots, self.read_ts, base, res, held)
+    }
+
+    fn dirty_metered_parts(
+        plan: &FacetPlan,
+        roots: &SegmentFacetRoots,
+        read_ts: Timestamp,
+        mut base: Candidates,
+        res: &dyn Resources,
+        held: &mut Reservation<'_>,
+    ) -> Result<Candidates> {
+        let mut base_bytes = base.approx_bytes();
+        held.grow(base_bytes)?;
+        for c in plan.positions.keys() {
+            res.check_cancel()?;
+            let d = roots[&c.index].dirty_after(usize::from(c.position), read_ts);
+            let d_bytes = d.approx_bytes();
+            if d_bytes > 0 {
+                held.grow(d_bytes)?;
+            }
             base.or_assign(&d);
+            drop(d);
+            if d_bytes > 0 {
+                held.shrink(d_bytes);
+            }
+            let next_bytes = base.approx_bytes();
+            if next_bytes > base_bytes {
+                held.grow(next_bytes - base_bytes)?;
+            } else if base_bytes > next_bytes {
+                held.shrink(base_bytes - next_bytes);
+            }
+            base_bytes = next_bytes;
         }
-        base
+        Ok(base)
     }
 
     fn e_key(&self, column: ColumnId) -> Option<ColumnId> {
@@ -751,14 +839,45 @@ impl<'p, 'r> SegmentFacetSets<'p, 'r> {
             .fold(self.f.clone(), |e, (_, s)| and_set(e, s))
     }
 
-    fn reach(&self, r: &FacetRequest) -> Set {
-        r.counts
+    fn reach(
+        &self,
+        r: &FacetRequest,
+        res: &dyn Resources,
+        held: &mut Reservation<'_>,
+    ) -> Result<Set> {
+        let mut acc = Candidates::new();
+        let mut acc_bytes = 0usize;
+        for skip in r
+            .counts
             .iter()
             .map(|c| Some(self.plan.column(*c)))
             .chain(std::iter::once(None))
-            .try_fold(Candidates::new(), |acc, skip| {
-                self.e(skip).map(|e| acc.or(&e))
-            })
+        {
+            res.check_cancel()?;
+            let Some(e) = self.e(skip) else {
+                if acc_bytes > 0 {
+                    held.shrink(acc_bytes);
+                }
+                return Ok(None);
+            };
+            let e_bytes = e.approx_bytes();
+            if e_bytes > 0 {
+                held.grow(e_bytes)?;
+            }
+            acc.or_assign(&e);
+            drop(e);
+            if e_bytes > 0 {
+                held.shrink(e_bytes);
+            }
+            let next_bytes = acc.approx_bytes();
+            if next_bytes > acc_bytes {
+                held.grow(next_bytes - acc_bytes)?;
+            } else if acc_bytes > next_bytes {
+                held.shrink(acc_bytes - next_bytes);
+            }
+            acc_bytes = next_bytes;
+        }
+        Ok(Some(acc))
     }
 }
 
@@ -786,8 +905,7 @@ pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     let mut held = rizzdb_core::ctx::Reservation::new(res);
     let w = own_set(own);
     held.grow(w.approx_bytes())?;
-    let x = sets.dirty(w.clone());
-    held.grow(x.approx_bytes())?;
+    let x = sets.dirty_metered(w.clone(), res, &mut held)?;
 
     let keys: Vec<Option<ColumnId>> = r
         .counts
@@ -962,9 +1080,7 @@ pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
     };
     let mut held = Reservation::new(res);
     held.grow(e_all.approx_bytes())?;
-    res.check_cancel()?;
-    let x = sets.dirty(Candidates::new());
-    held.grow(x.approx_bytes())?;
+    let x = sets.dirty_metered(Candidates::new(), res, &mut held)?;
     let mut matched = e_all.and_not(&x);
     let mut matched_bytes = matched.approx_bytes();
     held.grow(matched_bytes)?;
@@ -1024,9 +1140,7 @@ pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
     held.grow(c.approx_bytes())?;
     let w = own_set(own);
     held.grow(w.approx_bytes())?;
-    res.check_cancel()?;
-    let d = sets.dirty(Candidates::new());
-    held.grow(d.approx_bytes())?;
+    let d = sets.dirty_metered(Candidates::new(), res, &mut held)?;
     let committed = c.and_not(&w);
     let committed_len = committed.len();
     held.grow(committed.approx_bytes())?;
@@ -1109,22 +1223,48 @@ pub fn facet_candidates_segmented(
     res: &dyn Resources,
 ) -> Result<Vec<RowId>> {
     res.check_cancel()?;
-    let reach = match sets.reach(r) {
+    let mut held = Reservation::new(res);
+    let reach = match sets.reach(r, res, &mut held)? {
         Some(reach) => reach,
         None => {
             let first = *plan.positions.keys().next().expect("at least one position");
             let mut all = sets.roots[&first.index].live_rows_at_upper();
+            let mut all_bytes = all.approx_bytes();
+            held.grow(all_bytes)?;
             for c in plan.positions.keys() {
                 res.check_cancel()?;
-                all.or_assign(
-                    &sets.roots[&c.index].dirty_after(usize::from(c.position), sets.read_ts),
-                );
+                let d = sets.roots[&c.index].dirty_after(usize::from(c.position), sets.read_ts);
+                let d_bytes = d.approx_bytes();
+                if d_bytes > 0 {
+                    held.grow(d_bytes)?;
+                }
+                all.or_assign(&d);
+                drop(d);
+                if d_bytes > 0 {
+                    held.shrink(d_bytes);
+                }
+                let next_bytes = all.approx_bytes();
+                if next_bytes > all_bytes {
+                    held.grow(next_bytes - all_bytes)?;
+                } else if all_bytes > next_bytes {
+                    held.shrink(all_bytes - next_bytes);
+                }
+                all_bytes = next_bytes;
             }
             all
         }
     };
     let w = own_set(own);
+    let w_bytes = w.approx_bytes();
+    held.grow(w_bytes)?;
     let committed = reach.and_not(&w);
+    let committed_bytes = committed.approx_bytes();
+    held.grow(committed_bytes)?;
+    drop(reach);
+    drop(w);
+    if held.bytes() > committed_bytes {
+        held.shrink(held.bytes() - committed_bytes);
+    }
     collect_row_ids_metered(&committed, res)
 }
 
