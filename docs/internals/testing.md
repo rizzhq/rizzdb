@@ -134,3 +134,7 @@ defaults to `debug = 0`). Targeted scripts: `(cd web && npm run check)`, `script
 4. **Use `shuttle` for engine concurrency** and `loom` (with `LoomVfs`, never `SimVfs`) for small
    lock-free state machines.
 5. **Keep `scripts/tests/` fast and in-process** (call `module.main(argv)` with mocks).
+6. **Keep push-CI and `--pre-nightly` `nextest` steps unified under `--workspace`:** filter with
+   `-E 'package(...) & ...'` instead of `-p <crate>` (which drops `rizzdb-server`'s `rustix`
+   features and forces Cargo to recompile workspace crates), and keep any new no-dev binary inside
+   the single `build runtime bins` step (enforced by `scripts/tests/check_closeout_test.py`).

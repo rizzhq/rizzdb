@@ -577,6 +577,163 @@ class CheckCloseoutTests(unittest.TestCase):
         _, cmd, _ = mod.steps(lsm_tiny_only=True, cargo_profile="dev")[0]
         self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
 
+    def test_nextest_steps_unify_workspace_features_and_targets(self) -> None:
+        import re
+
+        def test_targets(cmd: list[str]) -> set[str]:
+            return {cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "--test"}
+
+        # Every non-archive `cargo nextest run` in `--pre-push` and `--pre-nightly` must use
+        # `--workspace` (never `-p`/`--exclude`) so Cargo keeps one unified feature graph.
+        for mode_name, plan in (
+            ("pre-push", mod.steps(pre_push=True, base_env={})),
+            ("pre-nightly", mod.steps(pre_nightly=True)),
+        ):
+            nextest_steps = [
+                (label, cmd)
+                for label, cmd, _ in plan
+                if cmd[:3] == ["cargo", "nextest", "run"] and "--archive-file" not in cmd
+            ]
+            self.assertTrue(nextest_steps, mode_name)
+            for label, cmd in nextest_steps:
+                self.assertIn("--workspace", cmd, f"{mode_name} {label} must use --workspace")
+                for bad in ("-p", "--package", "--exclude"):
+                    self.assertNotIn(
+                        bad,
+                        cmd,
+                        f"{mode_name} {label} must not use {bad} (causes feature-unification rebuilds)",
+                    )
+            if mode_name == "pre-push":
+                primary_label, primary_cmd = nextest_steps[0]
+                primary_targets = test_targets(primary_cmd)
+                for label, cmd in nextest_steps[1:]:
+                    extra = test_targets(cmd) - primary_targets
+                    self.assertEqual(
+                        extra,
+                        set(),
+                        f"{label} builds targets {extra} not already built by {primary_label}",
+                    )
+                    for flag in ("--lib", "--bins"):
+                        if flag in cmd:
+                            self.assertIn(flag, primary_cmd, f"{label} uses {flag}")
+
+        # Push CI `fast` job must uphold the exact same `--workspace` nextest invariant.
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        fast_job = ci.split("\n  fast:\n", 1)[1].split("\n  cfg-checks:\n", 1)[0]
+        fast_norm = fast_job.replace("\n          ", " ")
+        ci_nextest_lines = re.findall(r"cargo nextest run[^\n]*", fast_norm)
+        self.assertGreaterEqual(len(ci_nextest_lines), 5)
+        for line in ci_nextest_lines:
+            tokens = line.split()
+            self.assertIn("--workspace", tokens, line)
+            for bad in ("-p", "--package", "--exclude"):
+                self.assertNotIn(bad, tokens, line)
+
+    def test_pre_push_single_no_dev_build_and_compat_reuses_server_bin(self) -> None:
+        for build_only in (False, True):
+            plan = mod.steps(pre_push=True, build_only=build_only, base_env={})
+            builds = [
+                label
+                for label, cmd, _ in plan
+                if cmd[:2] == ["cargo", "build"] and label != "build xtask"
+            ]
+            self.assertEqual(
+                len(builds),
+                1,
+                f"expected a single unified no-dev cargo build (build_only={build_only}), got {builds}",
+            )
+        for no_build in (False, True):
+            by_label = {
+                label: cmd
+                for label, cmd, _ in mod.steps(pre_push=True, no_build=no_build, base_env={})
+            }
+            self.assertIn(
+                "--server-bin",
+                by_label["compat smoke"],
+                f"compat smoke must reuse prebuilt rizzdb-server (no_build={no_build})",
+            )
+
+    def test_parallel_wave_safety_invariants_across_modes(self) -> None:
+        def cargo_target_dir(cmd: list[str], env: dict[str, str]) -> str | None:
+            if not cmd or cmd[0] != "cargo" or (len(cmd) > 1 and cmd[1] == "fmt"):
+                return None
+            if "CARGO_TARGET_DIR" in env:
+                return env["CARGO_TARGET_DIR"]
+            if "--manifest-path" in cmd:
+                manifest = Path(cmd[cmd.index("--manifest-path") + 1])
+                return str(manifest.parent / "target")
+            return "target"
+
+        plans = (
+            ("pre-push", mod.steps(pre_push=True, base_env={})),
+            ("pre-push --build-only", mod.steps(pre_push=True, build_only=True, base_env={})),
+            ("pre-push --no-build", mod.steps(pre_push=True, no_build=True, base_env={})),
+            ("full", mod.steps(base_env={})),
+        )
+        for mode_name, plan in plans:
+            for wave, _ in mod.execution_waves(plan):
+                if len(wave) <= 1:
+                    continue
+                target_dirs: list[tuple[str, str]] = []
+                for _, (label, cmd, env) in wave:
+                    # `[profile.ci]` enforces strict 1s/5s timeouts and must never share CPU.
+                    if cmd[:2] == ["cargo", "nextest"] and "--profile" in cmd:
+                        profile = cmd[cmd.index("--profile") + 1]
+                        self.assertNotEqual(
+                            profile, "ci", f"{mode_name}: {label} must not run in a parallel wave"
+                        )
+                    tdir = cargo_target_dir(cmd, env)
+                    if tdir is not None:
+                        target_dirs.append((label, tdir))
+                seen: dict[str, str] = {}
+                for label, tdir in target_dirs:
+                    self.assertNotIn(
+                        tdir,
+                        seen,
+                        f"{mode_name}: {label} and {seen.get(tdir)} contend on target dir {tdir}",
+                    )
+                    seen[tdir] = label
+
+        # Every declared parallel group must match real consecutive steps in `--pre-push`.
+        pre_push_plan = mod.steps(pre_push=True, base_env={})
+        pre_push_labels = {label for label, _, _ in pre_push_plan}
+        pre_push_wave_sets = [
+            frozenset(s[0] for _, s in w) for w, _ in mod.execution_waves(pre_push_plan)
+        ]
+        for members, _ in mod.PARALLEL_GROUPS:
+            self.assertTrue(
+                members.issubset(pre_push_labels),
+                f"stale PARALLEL_GROUPS labels: {members - pre_push_labels}",
+            )
+            self.assertIn(
+                members,
+                pre_push_wave_sets,
+                f"PARALLEL_GROUPS entry {sorted(members)} is not consecutive in pre_push_steps()",
+            )
+
+    def test_ci_rust_cache_covers_every_checked_workspace(self) -> None:
+        import re
+
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        fast_job = ci.split("\n  fast:\n", 1)[1].split("\n  cfg-checks:\n", 1)[0]
+        checked_dirs = {
+            str(Path(m).parent)
+            for m in re.findall(r"--manifest-path\s+([^\s]+Cargo\.toml)", fast_job)
+        }
+        self.assertIn("experimental", checked_dirs)
+        cache_match = re.search(
+            r"Swatinem/rust-cache@[^\n]+\n\s+with:\n\s+workspaces:\s*\|\n((?:\s+[^\n]+\n)+)",
+            fast_job,
+        )
+        self.assertIsNotNone(cache_match, "ci.yml fast job rust-cache must declare workspaces:")
+        assert cache_match is not None
+        cached = {line.strip() for line in cache_match.group(1).splitlines() if line.strip()}
+        self.assertIn(".", cached)
+        for ws in sorted(checked_dirs):
+            self.assertIn(
+                ws, cached, f"checked workspace {ws!r} missing from rust-cache workspaces"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

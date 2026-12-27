@@ -319,15 +319,19 @@ class BenchSmokeTests(unittest.TestCase):
                 mod.measure = real
 
     def test_quick_sql_plan_and_shared_aa_items_db(self) -> None:
+        self.assertTrue(mod.SCALES["quick"].get("sql_quick"))
+        self.assertFalse(mod.SCALES["full"].get("sql_quick"))
+        plans = sorted(mod.SUITE.glob("*.json"))
+        self.assertTrue(plans)
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            for name in ("read.json", "dml.json"):
-                quick = mod.quick_sql_plan(mod.SUITE / name, work)
+            for plan_path in plans:
+                quick = mod.quick_sql_plan(plan_path, work)
                 data = json.loads(quick.read_text(encoding="utf-8"))
-                self.assertEqual((data["warmups"], data["repeats"]), (0, 1))
+                self.assertEqual((data["warmups"], data["repeats"]), (0, 1), plan_path.name)
                 for q in data["queries"]:
-                    self.assertEqual(q.get("warmups", 0), 0)
-                    self.assertEqual(q.get("repeats", 1), 1)
+                    self.assertEqual(q.get("warmups", 0), 0, q["name"])
+                    self.assertEqual(q.get("repeats", 1), 1, q["name"])
             loads: list[Path] = []
             real_load = mod.load_items
             real_round = mod.round_once
