@@ -231,30 +231,37 @@ impl<'a> Lint<'a> {
         let fixture = self.fixture("dispatch", &["dispatch/types.rs"], &|s| {
             dispatch_uses(s, &CODEC_FNS)
         })?;
-        let codec = self.root.join("crates/rizzdb-log/src/codec.rs");
+        let codec_dir = self.root.join("crates/rizzdb-log/src/codec");
         let types_dir = self.root.join("crates/rizzdb-core/src/types");
         let skip = [
             self.root.join("crates/rizzdb-core/src/value.rs"),
             self.root.join("crates/rizzdb-core/src/array_val.rs"),
-            codec.clone(),
         ];
         let bench = self.root.join("crates/rizzdb-bench");
+        let all_srcs = crate_srcs(self.root)?;
         let paths = self.non_empty(
             "dispatch",
-            files(&crate_srcs(self.root)?, &|p| {
+            files(&all_srcs, &|p| {
                 is_production_name(p)
                     && !p.starts_with(&bench)
                     && !p.starts_with(&types_dir)
+                    && !p.starts_with(&codec_dir)
                     && !skip.iter().any(|s| s == p)
+            })?,
+        )?;
+        let codec_paths = self.non_empty(
+            "dispatch(codec)",
+            files(&all_srcs, &|p| {
+                is_production_name(p) && p.starts_with(&codec_dir)
             })?,
         )?;
         let message =
             "Decimal, Date or Timestamp variants named outside the dispatch point (ADR-0026)";
         self.scan(&paths, message, &|s| dispatch_uses(s, &[]))?;
-        self.scan(&[codec], message, &|s| dispatch_uses(s, &CODEC_FNS))?;
+        self.scan(&codec_paths, message, &|s| dispatch_uses(s, &CODEC_FNS))?;
         println!(
             "check-disallowed: type dispatch ok ({} files; fixture: {fixture} flagged)",
-            paths.len() + 1
+            paths.len() + codec_paths.len()
         );
         Ok(())
     }
