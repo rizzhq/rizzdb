@@ -1443,13 +1443,24 @@ impl crate::Txn<'_> {
                     {
                         return Ok(None);
                     }
+                    let prefix =
+                        tuple
+                            .get(..tie)
+                            .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
+                                file: format!("index {i}"),
+                                offset: 0,
+                                reason: format!(
+                                    "decoded index tuple length {} < tie prefix length {tie}",
+                                    tuple.len()
+                                ),
+                            })?;
                     match &cut {
-                        Some(at) if tuple[..tie] != at[..] => return Ok(Some(out)),
+                        Some(at) if prefix != at.as_slice() => return Ok(Some(out)),
                         Some(_) if !within => {}
                         Some(_) => out.push((tuple, *id)),
                         None => {
                             if out.len() + 1 == limit {
-                                cut = Some(tuple[..tie].to_vec());
+                                cut = Some(prefix.to_vec());
                             }
                             out.push((tuple, *id));
                         }

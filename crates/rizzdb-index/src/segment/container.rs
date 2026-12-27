@@ -217,6 +217,35 @@ pub(crate) fn open_segment(
     seg: &IndexSegmentRef,
     cache: &dyn SegmentCache,
 ) -> Result<(OpenedSegment, Vec<u8>, rizzdb_core::MemoryGuard)> {
+    let (file, name, data_start, footer, meta_bytes, raw_meta_guard) =
+        validate_segment_envelope(vfs, seg, &cache.memory())?;
+    let seg_file = SegmentFile::from_open(cache, seg.file.id, seg.file.len, file);
+    Ok((
+        OpenedSegment {
+            file: seg_file,
+            file_ref: seg.file,
+            name,
+            data_start,
+            footer,
+        },
+        meta_bytes,
+        raw_meta_guard,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_segment_envelope(
+    vfs: &dyn Vfs,
+    seg: &IndexSegmentRef,
+    memory: &std::sync::Arc<MemoryManager>,
+) -> Result<(
+    Box<dyn rizzdb_log::VfsReadFile>,
+    String,
+    u64,
+    SegFooter,
+    Vec<u8>,
+    rizzdb_core::MemoryGuard,
+)> {
     let name = file_name(seg.file.id, FileKind::IndexSegment);
     let file = vfs.open_read(&name)?;
     let actual_len = file.len()?;
@@ -276,32 +305,43 @@ pub(crate) fn open_segment(
     {
         return Err(corrupted(&name, "invalid metadata offset/length in footer"));
     }
-    let raw_meta_guard = cache
-        .memory()
-        .reserve_hard(MemoryClass::Query, u64::from(meta_len))?;
+    let raw_meta_guard = memory.reserve_hard(MemoryClass::Query, u64::from(meta_len))?;
     let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
     if meta_bytes.len() != meta_len as usize || crc32c(&meta_bytes) != meta_crc {
         return Err(corrupted(&name, "metadata CRC mismatch"));
     }
 
-    let seg_file = SegmentFile::from_open(cache, seg.file.id, seg.file.len, file);
     Ok((
-        OpenedSegment {
-            file: seg_file,
-            file_ref: seg.file,
-            name,
-            data_start: magic_len,
-            footer: SegFooter {
-                meta_offset,
-                row_count,
-                max_ts,
-                block_count,
-                flags,
-            },
+        file,
+        name,
+        magic_len,
+        SegFooter {
+            meta_offset,
+            row_count,
+            max_ts,
+            block_count,
+            flags,
         },
         meta_bytes,
         raw_meta_guard,
     ))
+}
+
+/// Validates a `.seg` file's full container envelope (length, header magic, 48-byte `RZSF`
+/// footer, footer CRC, manifest `footer_crc`, and metadata bounds + CRC) without decoding
+/// family-specific payloads or touching `FilePool` (`ADR-0083`, `ADR-0101`).
+///
+/// # Errors
+///
+/// `Error::CheckpointCorrupted` on any envelope or CRC mismatch, `Error::MemoryBudgetExceeded`
+/// if metadata exceeds the memory budget, or VFS I/O errors.
+pub fn verify_segment_envelope(
+    vfs: &dyn Vfs,
+    seg: &IndexSegmentRef,
+    cache: &dyn SegmentCache,
+) -> Result<u64> {
+    let _ = validate_segment_envelope(vfs, seg, &cache.memory())?;
+    Ok(seg.file.len)
 }
 
 /// Reads a `[payload (len bytes) || crc32c (4 bytes)]` block from `file` into a [`MeteredBuf`]

@@ -615,16 +615,35 @@ impl RunHandle {
     ///
     /// `Error::StorageCorrupted` or `Error::Io` on any checksum, framing, or structural failure.
     pub fn verify_all_blocks(&self) -> Result<u64> {
+        self.verify_all_blocks_cancellable(&|| Ok(()))
+    }
+
+    /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each metadata block,
+    /// column chunk, or data block so engine close or caller cancellation aborts promptly
+    /// (`ADR-0101`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_all_blocks`], plus any error returned by `check_cancel`.
+    pub fn verify_all_blocks_cancellable(
+        &self,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        check_cancel()?;
         let index = self.load_index_as(false)?;
+        check_cancel()?;
         let _filter = self.load_filter_as(false)?;
         if self.meta.grouped {
+            check_cancel()?;
             let dir = self.load_dir_with_index(false, Some(&index))?;
             for g in 0..dir.len() {
+                check_cancel()?;
                 let m = &dir[g];
                 for ci in 0..m.chunk_lens.len() {
                     if m.chunk_lens[ci] == 0 {
                         continue;
                     }
+                    check_cancel()?;
                     let cid = match ci {
                         0 => ChunkId::Sequences,
                         1 => ChunkId::Timestamps,
@@ -636,7 +655,8 @@ impl RunHandle {
             }
         } else {
             for b in 0..self.meta.block_count {
-                let _ = self.read_block(b)?;
+                check_cancel()?;
+                let _ = self.read_block_as_with(b, false, &index, None)?;
             }
         }
         Ok(self.run.file.len)

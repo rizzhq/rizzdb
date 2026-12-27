@@ -399,7 +399,7 @@ fn shape_with_json(
                 }
                 for (p_idx, p) in json_projs.iter().enumerate() {
                     let v = resolve_slot_opt(row, def, p.column, blobs, &mut budget)?;
-                    let extracted = p.eval(&v).unwrap_or(rizzdb_core::Value::Null);
+                    let extracted = p.eval(&v)?;
                     out[columns.len() + p_idx].push(&extracted);
                 }
             }

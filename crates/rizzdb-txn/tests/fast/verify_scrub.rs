@@ -2135,3 +2135,642 @@ fn verify_online_concurrent_ordered_drop_index_and_maintenance_pin() {
         engine.close_shared().unwrap();
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // spawns concurrent close thread during active verify/scrub
+fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
+    use rizzdb_core::Error;
+    use rizzdb_log::blob::verify_blob_file_full_cancellable;
+    use rizzdb_log::files::{FileKind, file_name};
+    use rizzdb_log::manifest::TableComponent;
+    use rizzdb_log::wal::{
+        list_segments, verify_wal_segment_file_cancellable, verify_wal_segments_cancellable,
+    };
+    use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
+    use rizzdb_lsm::colblock::BlockFormat;
+    use rizzdb_lsm::{RunHandle, Tree};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct TargetHook {
+        suffix: &'static str,
+        reads: AtomicUsize,
+        trigger_at: AtomicUsize,
+        cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        paused: AtomicBool,
+    }
+
+    impl TargetHook {
+        fn new(suffix: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                suffix,
+                reads: AtomicUsize::new(0),
+                trigger_at: AtomicUsize::new(usize::MAX),
+                cancel_flag: Mutex::new(None),
+                entered_tx: Mutex::new(None),
+                release_rx: Mutex::new(None),
+                paused: AtomicBool::new(false),
+            })
+        }
+
+        fn reset_count(&self) {
+            self.reads.store(0, Ordering::Release);
+            self.trigger_at.store(usize::MAX, Ordering::Release);
+            *self.cancel_flag.lock().unwrap() = None;
+            *self.entered_tx.lock().unwrap() = None;
+            *self.release_rx.lock().unwrap() = None;
+            self.paused.store(false, Ordering::Release);
+        }
+
+        fn arm_cancel(&self, at: usize, flag: Arc<AtomicBool>) {
+            self.reset_count();
+            *self.cancel_flag.lock().unwrap() = Some(flag);
+            self.trigger_at.store(at, Ordering::Release);
+        }
+
+        fn arm_pause(
+            &self,
+            at: usize,
+            entered_tx: mpsc::Sender<()>,
+            release_rx: mpsc::Receiver<()>,
+        ) {
+            self.reset_count();
+            *self.entered_tx.lock().unwrap() = Some(entered_tx);
+            *self.release_rx.lock().unwrap() = Some(release_rx);
+            self.trigger_at.store(at, Ordering::Release);
+        }
+
+        fn on_read(&self) {
+            let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
+            if n >= self.trigger_at.load(Ordering::Acquire) {
+                if let Some(flag) = self.cancel_flag.lock().unwrap().as_ref() {
+                    flag.store(true, Ordering::Release);
+                }
+                if !self.paused.swap(true, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+        }
+    }
+
+    struct HookedReadFile {
+        inner: Box<dyn VfsReadFile>,
+        hook: Option<Arc<TargetHook>>,
+    }
+
+    impl VfsReadFile for HookedReadFile {
+        fn len(&self) -> rizzdb_core::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> rizzdb_core::Result<Vec<u8>> {
+            if let Some(h) = &self.hook {
+                h.on_read();
+            }
+            self.inner.read_at(offset, len)
+        }
+    }
+
+    struct HookedVfs {
+        inner: SimVfs,
+        hooks: Vec<Arc<TargetHook>>,
+    }
+
+    impl Vfs for HookedVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn VfsReadFile>> {
+            let inner = self.inner.open_read(name)?;
+            let hook = self
+                .hooks
+                .iter()
+                .find(|h| name.ends_with(h.suffix))
+                .cloned();
+            Ok(Box::new(HookedReadFile { inner, hook }))
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn VfsLock>> {
+            self.inner.lock()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
+        let run_hook = TargetHook::new(".run");
+        let blob_hook = TargetHook::new(".blb");
+        let wal_hook = TargetHook::new(".log");
+        let sim = SimVfs::new(0x50B0_9100 + u64::from(matches!(storage, RowStorage::Column)));
+        let vfs = Arc::new(HookedVfs {
+            inner: sim.clone(),
+            hooks: vec![run_hook.clone(), blob_hook.clone(), wal_hook.clone()],
+        });
+        let cfg = EngineConfig {
+            row_storage: storage,
+            inline_value_threshold: 64,
+            maintenance: Maintenance::Manual,
+            durable: DurableConfig {
+                segment_size: 4 * 1024,
+                preallocate: false,
+                ..DurableConfig::default()
+            },
+            lsm: LsmConfig {
+                block_bytes: 4 * 1024,
+                ..LsmConfig::tiny()
+            },
+            scrub: ScrubConfig {
+                enabled: false,
+                max_files_per_step: 64,
+                interval: Duration::ZERO,
+                bytes_per_sec: 0,
+            },
+            ..EngineConfig::default()
+        };
+        let engine = Arc::new(Engine::create(vfs.clone(), cfg.clone()).unwrap());
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+
+        // Populate enough rows to produce multi-block `.run`, multi-chunk `.blb`, and multi-frame
+        // / multi-segment `.wal` files.
+        for batch in 0..4i64 {
+            let mut tx = engine.begin();
+            for j in 0..16i64 {
+                let id = batch * 16 + j;
+                let big = if id % 4 == 0 {
+                    format!("blob-{id}-{}", "B".repeat(72 * 1024))
+                } else {
+                    format!("row-{id}-{}", "R".repeat(512))
+                };
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text(&format!("cat{}", id % 8)),
+                        Value::text(&big),
+                        Value::Json(Json::parse(&format!(r#"{{"id":{id}}}"#)).unwrap()),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        for _ in 0..32 {
+            let _ = engine.maintain_storage();
+            let _ = engine.maintain();
+        }
+        engine.checkpoint_flushing().unwrap();
+
+        // Add post-checkpoint inline commits across multiple WAL segments (keeping values <=
+        // `inline_value_threshold` so payloads stay in `.log` rather than spilling to `.blb`).
+        for k in 0..200i64 {
+            let mut tx = engine.begin();
+            let pad = "W".repeat(48);
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(1000 + k),
+                    Value::text("wal"),
+                    Value::text(&pad),
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // 1. Direct unit-level per-block/chunk/frame cooperative cancellation checks.
+        let plan = rizzdb_log::recovery::plan(&(Arc::new(sim.clone()) as Arc<dyn Vfs>)).unwrap();
+        let row_run = match plan.manifest.tables.get(&tid) {
+            Some(TableComponent::Lsm(lsm)) => lsm
+                .rows
+                .levels
+                .iter()
+                .flatten()
+                .next()
+                .cloned()
+                .expect("at least one .run file"),
+            other => panic!("[{label}] expected LSM table, got {other:?}"),
+        };
+        let row_format = if matches!(storage, RowStorage::Column) {
+            let tdef = &plan.history.meta_at(plan.history.last_ts()).tables[&tid].def;
+            BlockFormat::Columns(Arc::from(
+                tdef.columns
+                    .iter()
+                    .map(|c| rizzdb_lsm::colblock::ColumnSpec {
+                        data_type: c.data_type,
+                        nullable: c.nullable,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            BlockFormat::Entries
+        };
+        let handle = RunHandle::open_format(&sim, &row_run, Tree::Rows, tid, &row_format).unwrap();
+        let run_calls = AtomicUsize::new(0);
+        let run_err = handle
+            .verify_all_blocks_cancellable(&|| {
+                if run_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
+                    Err(Error::QueryCancelled {
+                        reason: "test run cancel".to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(run_err, Error::QueryCancelled { .. }),
+            "[{label}] expected QueryCancelled from run verify, got {run_err:?}"
+        );
+        assert_eq!(run_calls.load(Ordering::Acquire), 3);
+
+        let blob_ref = plan
+            .manifest
+            .blobs
+            .values()
+            .next()
+            .expect("at least one .blb file")
+            .file;
+        let blob_calls = AtomicUsize::new(0);
+        let blob_err = verify_blob_file_full_cancellable(&sim, blob_ref, &|| {
+            if blob_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
+                Err(Error::QueryCancelled {
+                    reason: "test blob cancel".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(blob_err, Error::QueryCancelled { .. }),
+            "[{label}] expected QueryCancelled from blob verify, got {blob_err:?}"
+        );
+        assert_eq!(blob_calls.load(Ordering::Acquire), 3);
+
+        let wal_segs = list_segments(&sim).unwrap();
+        assert!(!wal_segs.is_empty(), "[{label}] expected WAL segments");
+        let wal_calls = AtomicUsize::new(0);
+        let wal_err =
+            verify_wal_segments_cancellable(&sim, plan.manifest.min_replay_from(), false, &|| {
+                if wal_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
+                    Err(Error::QueryCancelled {
+                        reason: "test wal segments cancel".to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(wal_err, Error::QueryCancelled { .. }),
+            "[{label}] expected QueryCancelled from verify_wal_segments, got {wal_err:?}"
+        );
+        assert_eq!(wal_calls.load(Ordering::Acquire), 3);
+
+        let seg_name = &wal_segs.last().unwrap().1;
+        let seg_calls = AtomicUsize::new(0);
+        let seg_err = verify_wal_segment_file_cancellable(&sim, seg_name, true, &|| {
+            if seg_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
+                Err(Error::QueryCancelled {
+                    reason: "test wal file cancel".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(seg_err, Error::QueryCancelled { .. }),
+            "[{label}] expected QueryCancelled from verify_wal_segment_file, got {seg_err:?}"
+        );
+        assert_eq!(seg_calls.load(Ordering::Acquire), 3);
+
+        // 2. Measure full baseline read counts for `.run`, `.blb`, `.wal` during `verify()`.
+        for h in [&run_hook, &blob_hook, &wal_hook] {
+            h.reset_count();
+        }
+        let baseline_opts = VerifyOptions {
+            check_cross_structures: false,
+            check_orphans: false,
+        };
+        let clean = engine.verify(baseline_opts).unwrap();
+        assert!(
+            clean.is_ok(),
+            "[{label}] baseline verify failed: {:?}",
+            clean.findings
+        );
+        let full_run_reads = run_hook.reads.load(Ordering::Acquire);
+        let full_blob_reads = blob_hook.reads.load(Ordering::Acquire);
+        let full_wal_reads = wal_hook.reads.load(Ordering::Acquire);
+        assert!(
+            full_run_reads > 4 && full_blob_reads > 4 && full_wal_reads > 4,
+            "[{label}] expected multi-read files (run={full_run_reads}, blb={full_blob_reads}, wal={full_wal_reads})"
+        );
+
+        // 3. Interrupt `verify_cancellable` mid-file on `.run`, `.blb`, and `.wal` and assert
+        //    strictly fewer VFS reads than the uncancelled baseline.
+        for (target_name, hook, full_reads) in [
+            (".run", &run_hook, full_run_reads),
+            (".blb", &blob_hook, full_blob_reads),
+            (".wal", &wal_hook, full_wal_reads),
+        ] {
+            for h in [&run_hook, &blob_hook, &wal_hook] {
+                h.reset_count();
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            hook.arm_cancel(2, Arc::clone(&cancel));
+            let err = engine
+                .verify_cancellable(baseline_opts, Some(cancel.as_ref()))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::QueryCancelled { .. }),
+                "[{label}/{target_name}] expected QueryCancelled, got {err:?}"
+            );
+            let observed = hook.reads.load(Ordering::Acquire);
+            assert!(
+                observed < full_reads,
+                "[{label}/{target_name}] expected mid-file abort ({observed} < {full_reads})"
+            );
+        }
+
+        // 4. Interrupt `scrub_step()` via concurrent `Engine::close_shared()` mid-file on `.blb`
+        //    and confirm it aborts cooperatively with `Error::Closed` rather than hanging or
+        //    reporting corruption.
+        for h in [&run_hook, &blob_hook, &wal_hook] {
+            h.reset_count();
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        blob_hook.arm_pause(2, entered_tx, release_rx);
+
+        let scrub_engine = Arc::clone(&engine);
+        let scrub_handle = std::thread::spawn(move || scrub_engine.scrub_step());
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("scrub_step should enter .blb verification");
+
+        let close_engine = Arc::clone(&engine);
+        let close_handle = std::thread::spawn(move || close_engine.close_shared());
+        // Wait briefly until `is_closed()` is visible, then release the paused VFS read.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !engine.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            engine.is_closed(),
+            "[{label}] close_shared must flip close flag"
+        );
+        release_tx.send(()).unwrap();
+
+        let scrub_res = scrub_handle.join().unwrap();
+        assert!(
+            matches!(scrub_res, Err(Error::Closed)),
+            "[{label}] scrub_step must abort cooperatively with Error::Closed, got {scrub_res:?}"
+        );
+        close_handle.join().unwrap().unwrap();
+        let _ = file_name(blob_ref.id, FileKind::Blob);
+    }
+}
+
+#[test]
+fn verify_seg_envelope_checks_footer_crc_and_rejects_family_mismatch() {
+    use rizzdb_core::{BitmapColumn, IndexId};
+    use rizzdb_log::checkpoint::manifest_name;
+    use rizzdb_log::files::{FileKind, file_name};
+    use rizzdb_log::manifest::{IndexSegmentFamily, ManifestV2};
+
+    let (vfs, cfg) = {
+        let vfs = SimVfs::new(0x50B0_9201);
+        let cfg = EngineConfig {
+            row_storage: RowStorage::Column,
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        let (bm_id, _) = engine
+            .create_bitmap_index(
+                "docs_cat_bm",
+                tid,
+                &[BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: None,
+                }],
+            )
+            .unwrap();
+        for i in 0..32i64 {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("c{}", i % 4)),
+                    Value::text("body"),
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..16 {
+            let _ = engine.maintain();
+            let _ = engine.maintain_storage();
+        }
+        engine.checkpoint_flushing().unwrap();
+        let _ = engine.wait_index_ready(bm_id, Duration::from_secs(2));
+        engine.close().unwrap();
+        (vfs, cfg)
+    };
+
+    let rewrite_manifest = |target_vfs: &SimVfs, mutate: &mut dyn FnMut(&mut ManifestV2)| {
+        let plan =
+            rizzdb_log::recovery::plan(&(Arc::new(target_vfs.clone()) as Arc<dyn Vfs>)).unwrap();
+        let mut m = plan.manifest.clone();
+        mutate(&mut m);
+        let name = manifest_name(m.n);
+        let bytes = m.encode(0x1234_5678).unwrap();
+        target_vfs.remove(&name).unwrap();
+        let mut f = target_vfs.create(&name).unwrap();
+        f.append(&bytes).unwrap();
+        f.sync().unwrap();
+        target_vfs.sync_dir().unwrap();
+    };
+
+    // 1. Manifest segment family disagrees with catalog IndexKind -> FileCorrupted finding.
+    {
+        let mismatch_vfs = vfs.crash(0x50B0_9202);
+        rewrite_manifest(&mismatch_vfs, &mut |m| {
+            let entry = m
+                .index_segments
+                .values_mut()
+                .next()
+                .expect("bitmap segment entry in manifest");
+            assert_eq!(entry.family, IndexSegmentFamily::Bitmap);
+            entry.family = IndexSegmentFamily::Fulltext;
+        });
+        let report = Engine::verify_offline(
+            Arc::new(mismatch_vfs),
+            cfg.clone(),
+            VerifyOptions {
+                check_cross_structures: false,
+                check_orphans: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            report.findings.iter().any(|f| {
+                f.kind == VerifyFindingKind::FileCorrupted
+                    && f.detail.contains("disagrees with catalog index kind")
+            }),
+            "expected family mismatch FileCorrupted finding, got: {:?}",
+            report.findings
+        );
+    }
+
+    // 2. Envelope-only fallback (no catalog IndexDef) must still verify `footer_crc` against
+    //    manifest and catch tail corruption.
+    {
+        use rizzdb_log::files::FileId;
+        let env_vfs = vfs.crash(0x50B0_9203);
+        let copy_fid = FileId(9999);
+        let seg_file = file_name(copy_fid, FileKind::IndexSegment);
+        let mut orig_seg_name = String::new();
+        rewrite_manifest(&env_vfs, &mut |m| {
+            let mut extra = m
+                .index_segments
+                .values()
+                .next()
+                .cloned()
+                .expect("bitmap segment entry in manifest");
+            orig_seg_name = file_name(
+                extra.segments().next().expect("segment ref").file.id,
+                FileKind::IndexSegment,
+            );
+            extra.index = IndexId::new(9999);
+            if let Some(base) = extra.base.as_mut() {
+                base.file.id = copy_fid;
+            } else if let Some(first) = extra.deltas.first_mut() {
+                first.file.id = copy_fid;
+            }
+            // Add alongside existing catalog index so manifest validation succeeds while
+            // IndexId(9999) takes the envelope-only (`idx_def == None`) path.
+            m.next_file_id = FileId(10_000);
+            m.index_segments.insert(IndexId::new(9999), extra);
+        });
+        let orig_bytes = env_vfs.durable_content(&orig_seg_name).unwrap();
+        let mut f = env_vfs.create(&seg_file).unwrap();
+        f.append(&orig_bytes).unwrap();
+        f.sync().unwrap();
+        env_vfs.sync_dir().unwrap();
+        assert!(env_vfs.corrupt_synced_bit(&seg_file, orig_bytes.len() - 1, 0));
+
+        let report = Engine::verify_offline(
+            Arc::new(env_vfs),
+            cfg,
+            VerifyOptions {
+                check_cross_structures: false,
+                check_orphans: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            report.findings.iter().any(|f| {
+                f.kind == VerifyFindingKind::FileCorrupted
+                    && f.target == seg_file
+                    && f.detail.contains("footer CRC")
+            }),
+            "envelope-only .seg verify must catch footer_crc corruption, got: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn batch_stream_json_projection_accounts_extracted_bytes() {
+    use rizzdb_core::JsonPathProj;
+
+    let vfs = SimVfs::new(0x50B0_9301);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs), cfg).unwrap();
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+
+    let mut tx = engine.begin();
+    // 16 rows * 512 KiB = 8 MiB > CHUNK_BYTES (4 MiB), while 16 < FIRST_BATCH_ROWS so batches
+    // only split if extracted JSON projection bytes are accounted into `current_bytes`.
+    let payload = "X".repeat(512 * 1024);
+    for i in 0..16i64 {
+        let doc = format!(r#"{{"payload":"{payload}"}}"#);
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::text("c"),
+                Value::text("b"),
+                Value::Json(Json::parse(&doc).unwrap()),
+            ]),
+        )
+        .unwrap();
+    }
+    let proj = [JsonPathProj {
+        column: ColumnId::new(3),
+        path: "payload".to_owned(),
+        target_type: DataType::Text,
+    }];
+    let cols = [ColumnId::new(0)];
+    let mut stream = tx
+        .table_columns_json(tid, &cols, &[], &[], &[], &proj)
+        .unwrap();
+    let mut batches = 0usize;
+    let mut total_rows = 0usize;
+    for res in stream.by_ref() {
+        let b = res.unwrap();
+        batches += 1;
+        total_rows += b.row_ids.len();
+    }
+    assert_eq!(total_rows, 16);
+    assert!(
+        batches > 1,
+        "16 rows x 512 KiB extracted JSON projections must split across CHUNK_BYTES, got {batches}"
+    );
+    drop(stream);
+    drop(tx);
+    engine.close().unwrap();
+}

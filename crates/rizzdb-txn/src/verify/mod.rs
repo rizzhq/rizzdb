@@ -22,7 +22,7 @@ use rizzdb_log::RecoveryReport;
 use rizzdb_log::checkpoint::FileHold;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name, parse_file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, TableComponent};
-use rizzdb_log::wal::{list_segments, verify_wal_segment_file};
+use rizzdb_log::wal::{list_segments, verify_wal_segment_file_cancellable};
 use rizzdb_lsm::Tree;
 use rizzdb_lsm::colblock::BlockFormat;
 
@@ -501,6 +501,7 @@ impl EngineInner {
         }
 
         // 2b. Table files (.tbl full-state or LSM .run files).
+        let check_ctx = || ctx.check();
         for (&tid, comp) in &held.tables {
             ctx.check()?;
             match comp {
@@ -528,6 +529,7 @@ impl EngineInner {
                             Tree::Rows,
                             run,
                             &row_format,
+                            &check_ctx,
                             &mut report,
                         )?;
                     }
@@ -541,6 +543,7 @@ impl EngineInner {
                                 Tree::Index(ix_entry.index),
                                 run,
                                 &BlockFormat::Entries,
+                                &check_ctx,
                                 &mut report,
                             )?;
                         }
@@ -557,7 +560,6 @@ impl EngineInner {
         }
 
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
-        let check_ctx = || ctx.check();
         for (&idx_id, entry) in &held.index_segments {
             ctx.check()?;
             let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
@@ -595,6 +597,7 @@ impl EngineInner {
                 self.vfs.as_ref(),
                 fid,
                 fref,
+                &check_ctx,
                 &mut verified_blobs,
                 &mut report,
             )?;
@@ -688,6 +691,7 @@ impl EngineInner {
         let cat_snap = self.catalog_snapshot();
         let mut step_report = ScrubReport::default();
 
+        let check_close = || self.close.check();
         for target in batch {
             self.close.check()?;
             let mut tmp = VerifyReport::default();
@@ -714,6 +718,7 @@ impl EngineInner {
                         *tree,
                         run,
                         &format,
+                        &check_close,
                         &mut tmp,
                     )?;
                 }
@@ -731,7 +736,7 @@ impl EngineInner {
                         tdef.as_ref(),
                         &self.lsm_env.memory,
                         Some(self.lsm_env.files.pool()),
-                        &|| self.close.check(),
+                        &check_close,
                         &mut tmp,
                     )?;
                 }
@@ -741,13 +746,19 @@ impl EngineInner {
                         self.vfs.as_ref(),
                         fref.id,
                         *fref,
+                        &check_close,
                         &mut ignored,
                         &mut tmp,
                     )?;
                 }
                 ScrubTarget::WalSegment(name) => {
                     tmp.files_checked += 1;
-                    match verify_wal_segment_file(self.vfs.as_ref(), name, false) {
+                    match verify_wal_segment_file_cancellable(
+                        self.vfs.as_ref(),
+                        name,
+                        false,
+                        &check_close,
+                    ) {
                         Ok(bytes) => tmp.bytes_checked += bytes,
                         Err(e) => match classify_verify_err(e) {
                             VerifyErrorClass::Abort(abort) => return Err(abort),

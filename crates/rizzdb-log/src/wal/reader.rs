@@ -111,10 +111,27 @@ pub fn verify_wal_segments(
     after: Timestamp,
     require_clean_tail: bool,
 ) -> Result<(u64, u64)> {
+    verify_wal_segments_cancellable(vfs, after, require_clean_tail, &|| Ok(()))
+}
+
+/// Like [`verify_wal_segments`], polling `check_cancel` before each WAL segment and frame so
+/// engine close or caller cancellation aborts promptly (`ADR-0101`).
+///
+/// # Errors
+///
+/// As [`verify_wal_segments`], plus any error returned by `check_cancel`.
+pub fn verify_wal_segments_cancellable(
+    vfs: &dyn Vfs,
+    after: Timestamp,
+    require_clean_tail: bool,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
+    check_cancel()?;
     let all = list_segments(vfs)?;
-    let mut reader = WalReader::new(vfs, after)?;
+    let mut reader = WalReader::new(vfs, after)?.with_cancel(check_cancel);
     let mut seen_segments: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     while reader.next_entry()?.is_some() {
+        check_cancel()?;
         if let Some(name) = reader.last_segment_name() {
             seen_segments.insert(name.to_owned());
         }
@@ -135,6 +152,7 @@ pub fn verify_wal_segments(
     let mut bytes_checked = 0u64;
     let mut segments_checked = 0u64;
     for (_, name) in all {
+        check_cancel()?;
         if seen_segments.contains(&name) {
             segments_checked += 1;
             if let Ok(rf) = vfs.open_read(&name) {
@@ -148,6 +166,22 @@ pub fn verify_wal_segments(
 /// Verifies a single WAL segment file's header and frame checksums in bounded memory
 /// (`WAL_READ_WINDOW`), returning the segment's byte length.
 pub fn verify_wal_segment_file(vfs: &dyn Vfs, name: &str, allow_torn_tail: bool) -> Result<u64> {
+    verify_wal_segment_file_cancellable(vfs, name, allow_torn_tail, &|| Ok(()))
+}
+
+/// Like [`verify_wal_segment_file`], polling `check_cancel` before each WAL frame so engine
+/// close or caller cancellation aborts promptly (`ADR-0101`).
+///
+/// # Errors
+///
+/// As [`verify_wal_segment_file`], plus any error returned by `check_cancel`.
+pub fn verify_wal_segment_file_cancellable(
+    vfs: &dyn Vfs,
+    name: &str,
+    allow_torn_tail: bool,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<u64> {
+    check_cancel()?;
     let Some(name_ts) = parse_segment_name(name) else {
         return Err(Error::WalCorrupted {
             file: name.to_owned(),
@@ -203,8 +237,9 @@ pub fn verify_wal_segment_file(vfs: &dyn Vfs, name: &str, allow_torn_tail: bool)
     };
     let mut pos = HEADER_LEN as u64;
     while pos < file_len {
+        check_cancel()?;
         let starts_zero = win.with(|w| Ok(w.slice_at(pos, 1)?.first() == Some(&0)))?;
-        if starts_zero && win.with(|w| w.all_zero_from(pos))? {
+        if starts_zero && win.with(|w| w.all_zero_from_cancellable(pos, check_cancel))? {
             break;
         }
         let next_pos = win.with(|w| {
@@ -301,6 +336,8 @@ pub struct WalReader<'a> {
     /// Highest `TxnId` observed in any valid WAL frame (including uncommitted chunks and aborts,
     /// `ADR-0081`), so recovery never reuses a transaction id whose orphan chunks remain on disk.
     max_seen_txn_id: Option<TxnId>,
+    /// Optional cooperative cancellation callback polled before each segment and frame (`ADR-0101`).
+    check_cancel: Option<&'a dyn Fn() -> Result<()>>,
 }
 
 impl<'a> WalReader<'a> {
@@ -344,7 +381,23 @@ impl<'a> WalReader<'a> {
             last_segment: None,
             chunk_index: HashMap::new(),
             max_seen_txn_id: None,
+            check_cancel: None,
         })
+    }
+
+    /// Attaches a cooperative cancellation callback polled before every segment and frame
+    /// (`ADR-0101`).
+    #[must_use]
+    pub fn with_cancel(mut self, check_cancel: &'a dyn Fn() -> Result<()>) -> Self {
+        self.check_cancel = Some(check_cancel);
+        self
+    }
+
+    fn poll_cancel(&self) -> Result<()> {
+        if let Some(cb) = self.check_cancel {
+            cb()?;
+        }
+        Ok(())
     }
 
     fn record_txn_id(slot: &mut Option<TxnId>, txn_id: TxnId) {
@@ -591,8 +644,10 @@ impl<'a> WalReader<'a> {
         };
         let mut pos = HEADER_LEN as u64;
         while pos < win.file_len {
+            self.poll_cancel()?;
             let starts_zero = win.with(|w| Ok(w.slice_at(pos, 1)?.first() == Some(&0)))?;
-            if starts_zero && win.with(|w| w.all_zero_from(pos))? {
+            let cancel = self.check_cancel.unwrap_or(&|| Ok(()));
+            if starts_zero && win.with(|w| w.all_zero_from_cancellable(pos, cancel))? {
                 break;
             }
             enum CoveredFrame {
@@ -695,6 +750,7 @@ impl<'a> WalReader<'a> {
     fn open_next_segment(&mut self) -> Result<OpenSegmentOutcome> {
         let after = self.after;
         while self.next < self.segments.len() {
+            self.poll_cancel()?;
             let i = self.next;
             self.next += 1;
             let last = i + 1 == self.segments.len();
@@ -734,7 +790,8 @@ impl<'a> WalReader<'a> {
                 ));
             }
             let Some(header) = header else {
-                if last && win.with(|w| torn_header_window(&head, w))? {
+                let cancel = self.check_cancel.unwrap_or(&|| Ok(()));
+                if last && win.with(|w| torn_header_window(&head, w, cancel))? {
                     let discarded_tail_bytes = head
                         .iter()
                         .rposition(|&b| b != 0)
@@ -762,15 +819,20 @@ impl<'a> WalReader<'a> {
     }
 
     fn step_active_frame(&mut self) -> Result<FrameStep> {
+        self.poll_cancel()?;
         if let Some(entry) = self.pending.take() {
             self.expected = entry.record.commit_ts().next();
             return Ok(FrameStep::Entry(entry));
         }
         let after = self.after;
+        let check_cancel = self.check_cancel;
         let Some(seg) = self.active.as_mut() else {
             return Err(corrupted_at("", 0, "missing active WAL segment"));
         };
         loop {
+            if let Some(cb) = check_cancel {
+                cb()?;
+            }
             if seg.pos >= seg.win.file_len {
                 if !seg.last && seg.seg_next <= after {
                     return Err(corrupted_at(
@@ -796,7 +858,8 @@ impl<'a> WalReader<'a> {
                 let first = w.slice_at(pos, 1)?;
                 Ok(first.first() == Some(&0))
             })?;
-            if starts_with_zero && seg.win.with(|w| w.all_zero_from(pos))? {
+            let cancel = check_cancel.unwrap_or(&|| Ok(()));
+            if starts_with_zero && seg.win.with(|w| w.all_zero_from_cancellable(pos, cancel))? {
                 if !last && seg.seg_next <= after {
                     return Err(corrupted_at(
                         &name,
@@ -1013,10 +1076,11 @@ impl<'a> WalReader<'a> {
                 },
                 DecodedFrame::Invalid => {
                     let last_ts = Timestamp::new(seg.seg_next.get().saturating_sub(1));
+                    let cancel = check_cancel.unwrap_or(&|| Ok(()));
                     if last
                         && let Some((lost, discarded_tail_bytes)) = seg
                             .win
-                            .with(|w| torn_group_window(&name, w, pos, last_ts, &header))?
+                            .with(|w| torn_group_window(&name, w, pos, last_ts, &header, cancel))?
                     {
                         return Ok(FrameStep::SegmentDone {
                             torn_tail: true,

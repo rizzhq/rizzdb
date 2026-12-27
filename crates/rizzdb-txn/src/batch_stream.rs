@@ -425,7 +425,10 @@ impl<'t> BatchStream<'t> {
         let base = self.columns.len();
         for (p_idx, jp) in self.json_projs.iter().enumerate() {
             let v = self.txn.resolve_slot(row, self.def, jp.column)?;
-            let extracted = jp.eval(&v).unwrap_or(rizzdb_core::Value::Null);
+            let extracted = jp.eval(&v)?;
+            self.current_bytes = self
+                .current_bytes
+                .saturating_add(rizzdb_core::query_memory::value_bytes(&extracted));
             self.current.columns[base + p_idx].push(&extracted);
         }
         self.full_check();

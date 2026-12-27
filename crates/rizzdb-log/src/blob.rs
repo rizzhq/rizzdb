@@ -354,6 +354,21 @@ pub fn validate_blob_file(vfs: &dyn Vfs, expected: FileRef) -> Result<BlobFooter
 ///
 /// `Error::CheckpointCorrupted` or VFS I/O errors if missing, truncated, or any byte is corrupt.
 pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFooter, u64)> {
+    verify_blob_file_full_cancellable(vfs, expected, &|| Ok(()))
+}
+
+/// Like [`verify_blob_file_full`], polling `check_cancel` before each blob record and chunk so
+/// engine close or caller cancellation aborts promptly (`ADR-0101`).
+///
+/// # Errors
+///
+/// As [`verify_blob_file_full`], plus any error returned by `check_cancel`.
+pub fn verify_blob_file_full_cancellable(
+    vfs: &dyn Vfs,
+    expected: FileRef,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<(BlobFooter, u64)> {
+    check_cancel()?;
     let footer = validate_blob_file(vfs, expected)?;
     let name = file_name(expected.id, FileKind::Blob);
     let rf = vfs.open_read(&name)?;
@@ -366,6 +381,7 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
     let mut chunk_buf: Vec<u8> = Vec::new();
 
     while pos < footer_at {
+        check_cancel()?;
         let rec_end = pos
             .checked_add(BLOB_RECORD_HEADER_LEN as u64)
             .ok_or_else(|| corrupt(&name, pos, "blob record header overflow"))?;
@@ -408,6 +424,7 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
         let mut running_payload_crc = 0u32;
         let mut read_payload_len = 0u64;
         for _ in 0..chunk_count {
+            check_cancel()?;
             let chdr_end = pos
                 .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
                 .ok_or_else(|| corrupt(&name, pos, "chunk header overflow"))?;

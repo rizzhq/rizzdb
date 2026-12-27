@@ -540,8 +540,17 @@ impl<'f> SegmentWindow<'f> {
         Ok(&self.buf[..got])
     }
 
-    pub(super) fn all_zero_from(&mut self, mut pos: u64) -> Result<bool> {
+    pub(super) fn all_zero_from(&mut self, pos: u64) -> Result<bool> {
+        self.all_zero_from_cancellable(pos, &|| Ok(()))
+    }
+
+    pub(super) fn all_zero_from_cancellable(
+        &mut self,
+        mut pos: u64,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
         while pos < self.file_len {
+            check_cancel()?;
             if let Some(rel) = pos
                 .checked_sub(self.buf_offset)
                 .and_then(|d| usize::try_from(d).ok())
@@ -797,7 +806,9 @@ pub(super) fn torn_group_window(
     pos: u64,
     last_ts: Timestamp,
     header: &SegmentHeader,
+    check_cancel: &dyn Fn() -> Result<()>,
 ) -> Result<Option<(u64, u64)>> {
+    check_cancel()?;
     let file_len = win.file_len;
     let torn = last_ts.next();
     let torn_is_chunk_or_abort = if pos + (FRAME_HEADER as u64) + 2 <= file_len {
@@ -815,7 +826,12 @@ pub(super) fn torn_group_window(
     };
     let mut lost = 0u64;
     let mut at = pos + 1;
+    let mut steps = 0u32;
     while at + (MIN_PLAUSIBLE_FRAME as u64) <= file_len {
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(4096) {
+            check_cancel()?;
+        }
         let mut h = [0u8; MIN_PLAUSIBLE_FRAME];
         {
             let slice = win.slice_at(at, MIN_PLAUSIBLE_FRAME)?;
@@ -831,6 +847,7 @@ pub(super) fn torn_group_window(
         {
             let zeros = win.buf[rel..].iter().take_while(|&&b| b == 0).count();
             at += zeros.saturating_sub(3).max(1) as u64;
+            check_cancel()?;
             continue;
         }
         if !plausible_frame_head(&h, file_len - at, last_ts) {
@@ -873,6 +890,7 @@ pub(super) fn torn_group_window(
         let frame_end = at.saturating_add((FRAME_HEADER + plen) as u64);
         last_nonzero_end = last_nonzero_end.max(frame_end);
         at = frame_end;
+        check_cancel()?;
     }
     if at < file_len {
         let rem = usize::try_from(file_len - at).unwrap_or(MIN_PLAUSIBLE_FRAME);
@@ -895,13 +913,17 @@ pub(super) fn torn_header(data: &[u8]) -> bool {
         .is_none_or(|rest| rest.iter().all(|b| *b == 0))
 }
 
-pub(super) fn torn_header_window(head: &[u8], win: &mut SegmentWindow<'_>) -> Result<bool> {
+pub(super) fn torn_header_window(
+    head: &[u8],
+    win: &mut SegmentWindow<'_>,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
     let area = if head.get(7) == Some(&1) {
         16
     } else {
         HEADER_LEN as u64
     };
-    win.all_zero_from(area)
+    win.all_zero_from_cancellable(area, check_cancel)
 }
 
 pub(super) fn corrupted_at(file: &str, offset: u64, reason: impl Into<String>) -> Error {

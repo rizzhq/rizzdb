@@ -8,11 +8,14 @@ use rizzdb_core::{Error, IndexDef, IndexId, IndexKind, Result, TableDef, TableId
 use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
 use rizzdb_index::segment::fulltext::{FtsSegmentExpect, FtsSegmentReader};
 use rizzdb_index::segment::json_bitmap::{JsonBitmapSegmentReader, JsonSegmentExpect};
-use rizzdb_log::blob::verify_blob_file_full;
+use rizzdb_index::segment::verify_segment_envelope;
+use rizzdb_log::blob::verify_blob_file_full_cancellable;
 use rizzdb_log::checkpoint::manifest_name;
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name, open_small_file, parse_file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, MAX_MANIFEST_LEN, ManifestV2, TableComponent};
-use rizzdb_log::wal::{list_segments, verify_wal_segment_file, verify_wal_segments};
+use rizzdb_log::wal::{
+    list_segments, verify_wal_segment_file_cancellable, verify_wal_segments_cancellable,
+};
 use rizzdb_log::{ReadOnlyOverlayVfs, Vfs};
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{RunHandle, Tree};
@@ -113,6 +116,7 @@ impl Engine {
                                 Tree::Index(ix_entry.index),
                                 run,
                                 &BlockFormat::Entries,
+                                &|| Ok(()),
                                 &mut report,
                             )?;
                         }
@@ -157,6 +161,7 @@ impl Engine {
                 ro_vfs.as_ref(),
                 fid,
                 entry.file,
+                &|| Ok(()),
                 &mut verified_blobs,
                 &mut report,
             )?;
@@ -201,6 +206,7 @@ impl Engine {
                             Tree::Rows,
                             run,
                             &row_format,
+                            &|| Ok(()),
                             &mut report,
                         )?;
                     }
@@ -232,6 +238,7 @@ impl Engine {
                             ro_vfs.as_ref(),
                             fid,
                             e.file,
+                            &|| Ok(()),
                             &mut verified_blobs,
                             &mut report,
                         )?;
@@ -320,6 +327,7 @@ impl Engine {
                                 Tree::Rows,
                                 run,
                                 &row_format,
+                                &|| Ok(()),
                                 &mut report,
                             )?;
                         }
@@ -593,12 +601,14 @@ pub(super) fn verify_run_file_on_vfs(
     tree: Tree,
     run: &rizzdb_log::manifest::RunRef,
     format: &BlockFormat,
+    check_cancel: &dyn Fn() -> Result<()>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    check_cancel()?;
     let name = file_name(run.file.id, FileKind::Run);
     report.files_checked += 1;
     let res = RunHandle::open_format(vfs, run, tree, table, format)
-        .and_then(|handle| handle.verify_all_blocks());
+        .and_then(|handle| handle.verify_all_blocks_cancellable(check_cancel));
     match res {
         Ok(bytes) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
@@ -633,8 +643,8 @@ pub(super) fn verify_index_segment_on_vfs(
     let uncached = crate::seg_store::uncached_segment_cache(Arc::clone(memory), file_pool.cloned());
 
     let res: Result<u64> = match (family, idx_def) {
-        (IndexSegmentFamily::Bitmap, Some(def)) => {
-            if let (IndexKind::Bitmap { columns }, Some(tdef)) = (&def.kind, tdef) {
+        (IndexSegmentFamily::Bitmap, Some(def)) => match (&def.kind, tdef) {
+            (IndexKind::Bitmap { columns }, Some(tdef)) => {
                 let positions: Vec<PositionHeader> = columns
                     .iter()
                     .map(|c| PositionHeader {
@@ -649,26 +659,41 @@ pub(super) fn verify_index_segment_on_vfs(
                 };
                 BitmapSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
-            } else {
-                verify_seg_envelope_only_on_vfs(vfs, seg)
             }
-        }
-        (IndexSegmentFamily::JsonBitmap, Some(def)) => {
-            if let IndexKind::JsonBitmap { column } = def.kind {
+            (IndexKind::Bitmap { .. }, None) => Err(Error::CheckpointCorrupted {
+                file: name.clone(),
+                reason: format!(
+                    "manifest bitmap index {} references missing table {}",
+                    def.id, def.table
+                ),
+            }),
+            (other, _) => Err(Error::CheckpointCorrupted {
+                file: name.clone(),
+                reason: format!(
+                    "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
+                ),
+            }),
+        },
+        (IndexSegmentFamily::JsonBitmap, Some(def)) => match &def.kind {
+            IndexKind::JsonBitmap { column } => {
                 let expect = JsonSegmentExpect {
                     index: def.id,
                     table: def.table,
-                    column,
+                    column: *column,
                     is_base: seg.is_base,
                 };
                 JsonBitmapSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
-            } else {
-                verify_seg_envelope_only_on_vfs(vfs, seg)
             }
-        }
-        (IndexSegmentFamily::Fulltext, Some(def)) => {
-            if let IndexKind::Fulltext { columns } = &def.kind {
+            other => Err(Error::CheckpointCorrupted {
+                file: name.clone(),
+                reason: format!(
+                    "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
+                ),
+            }),
+        },
+        (IndexSegmentFamily::Fulltext, Some(def)) => match &def.kind {
+            IndexKind::Fulltext { columns } => {
                 let expect = FtsSegmentExpect {
                     index: def.id,
                     table: def.table,
@@ -677,11 +702,15 @@ pub(super) fn verify_index_segment_on_vfs(
                 };
                 FtsSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
-            } else {
-                verify_seg_envelope_only_on_vfs(vfs, seg)
             }
-        }
-        (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg),
+            other => Err(Error::CheckpointCorrupted {
+                file: name.clone(),
+                reason: format!(
+                    "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
+                ),
+            }),
+        },
+        (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg, uncached.as_ref()),
     };
 
     match res {
@@ -703,37 +732,24 @@ pub(super) fn verify_index_segment_on_vfs(
 pub(super) fn verify_seg_envelope_only_on_vfs(
     vfs: &dyn Vfs,
     seg: &rizzdb_log::manifest::IndexSegmentRef,
+    cache: &dyn rizzdb_index::segment::cache::SegmentCache,
 ) -> Result<u64> {
-    let name = file_name(seg.file.id, FileKind::IndexSegment);
-    let rf = vfs.open_read(&name)?;
-    let len = rf.len()?;
-    if len != seg.file.len || len < 16 {
-        return Err(Error::CheckpointCorrupted {
-            file: name,
-            reason: format!("segment length {len} != manifest {}", seg.file.len),
-        });
-    }
-    let magic = rf.read_at(0, 8)?;
-    if magic != FileKind::IndexSegment.magic() {
-        return Err(Error::CheckpointCorrupted {
-            file: name,
-            reason: "segment magic mismatch".to_owned(),
-        });
-    }
-    Ok(len)
+    verify_segment_envelope(vfs, seg, cache)
 }
 
 pub(super) fn verify_blob_file_on_vfs(
     vfs: &dyn Vfs,
     fid: FileId,
     fref: FileRef,
+    check_cancel: &dyn Fn() -> Result<()>,
     verified_blobs: &mut HashMap<FileId, VerifiedBlob>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    check_cancel()?;
     report.files_checked += 1;
     report.blobs_checked += 1;
     let name = file_name(fid, FileKind::Blob);
-    match verify_blob_file_full(vfs, fref) {
+    match verify_blob_file_full_cancellable(vfs, fref, check_cancel) {
         Ok((_, bytes)) => {
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
             verified_blobs.insert(fid, VerifiedBlob::Ok(fref));
@@ -779,8 +795,9 @@ pub(super) fn verify_wal_on_vfs(
     ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    let check_ctx = || ctx.check();
     ctx.check()?;
-    match verify_wal_segments(vfs, replay_from, require_clean_tail) {
+    match verify_wal_segments_cancellable(vfs, replay_from, require_clean_tail, &check_ctx) {
         Ok((segs, bytes)) => {
             report.wal_segments_checked += segs;
             report.bytes_checked = report.bytes_checked.saturating_add(bytes);
@@ -822,7 +839,9 @@ pub(super) fn verify_wal_on_vfs(
                 continue;
             }
             let allow_torn_tail = !require_clean_tail && is_last;
-            if let Err(e) = verify_wal_segment_file(vfs, name, allow_torn_tail) {
+            if let Err(e) =
+                verify_wal_segment_file_cancellable(vfs, name, allow_torn_tail, &check_ctx)
+            {
                 match classify_verify_err(e) {
                     VerifyErrorClass::Abort(abort) => return Err(abort),
                     VerifyErrorClass::Io(err) => {

@@ -23,7 +23,7 @@ pub mod fulltext;
 pub mod json_bitmap;
 pub mod merge;
 
-pub use container::KeyBitmapBlock;
+pub use container::{KeyBitmapBlock, verify_segment_envelope};
 
 /// Snapshot of metadata fields for a [`SegmentDelta`].
 #[derive(Clone, Copy, Debug)]

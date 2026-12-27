@@ -11,7 +11,8 @@ use segment::{SegmentClass, classify};
 
 pub use reader::{
     ChunkLoc, WalEntry, WalReader, WalScan, WalSegment, read_chunk, read_wal,
-    verify_wal_segment_file, verify_wal_segments,
+    verify_wal_segment_file, verify_wal_segment_file_cancellable, verify_wal_segments,
+    verify_wal_segments_cancellable,
 };
 pub use segment::{
     SegmentList, WAL_READ_WINDOW, frames_end, list_segments, parse_segment_name, segment_name,
