@@ -32,12 +32,14 @@ use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 
 use crate::pbitmap::Candidates;
-use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
-pub use crate::segment::container::FOOTER_LEN;
+use crate::segment::cache::{NoopSegmentCache, SegmentCache};
+pub use crate::segment::container::{FOOTER_LEN, KeyBitmapBlock};
 use crate::segment::container::{
-    SegWriter, decode_err as seg_decode_err, decode_key_block_entries, encode_key_block_payload,
-    get_candidates, get_candidates_guarded, get_dirty_by_ts_guarded, get_key_block_dir, io_err,
-    open_segment, put_candidates, put_dirty_by_ts, read_crc_block,
+    SegWriter, decode_err as seg_decode_err, encode_key_block_payload, get_candidates,
+    get_candidates_guarded, get_dirty_by_ts_guarded, get_key_block_dir, get_or_load_cached,
+    get_seg_meta_header, get_seg_meta_ts_range, io_err, lookup_key_in_dir, open_segment,
+    put_candidates, put_dirty_by_ts, put_key_block_dir, put_seg_meta_header, put_seg_meta_ts_range,
+    read_crc_block, read_key_block_uncached, verify_seg_ref_matches,
 };
 
 /// One indexed position's schema metadata stored inside a bitmap segment (`ADR-0083`).
@@ -89,32 +91,12 @@ pub enum Polarity {
 }
 
 /// One cached decoded data block of a bitmap segment: sorted `(Value, Candidates)` pairs.
-#[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-pub struct BitmapBlock {
-    /// Strictly ascending values with non-empty bitmaps.
-    pub entries: Vec<(Value, Candidates)>,
-    /// Fixed decoded heap charge in bytes for `BlockCache` accounting.
-    pub charge: u64,
-}
+pub type BitmapBlock = KeyBitmapBlock<Value>;
 
 impl BitmapBlock {
     /// Computes the decoded heap charge of `entries` for `BlockCache` accounting.
     pub fn compute_charge(entries: &[(Value, Candidates)]) -> u64 {
-        let mut bytes = std::mem::size_of::<Self>() as u64 + (entries.len() as u64) * 64;
-        for (v, bm) in entries {
-            bytes += value_heap_bytes(v) + bm.heap_bytes();
-        }
-        bytes.max(64)
-    }
-
-    /// Binary-searches this block for `value`.
-    #[inline]
-    pub fn get(&self, value: &Value) -> Option<&Candidates> {
-        self.entries
-            .binary_search_by(|(v, _)| v.cmp(value))
-            .ok()
-            .map(|i| &self.entries[i].1)
+        Self::compute_charge_with(entries, value_heap_bytes)
     }
 }
 
@@ -855,18 +837,6 @@ impl BitmapSegmentReader {
                 ),
             ));
         }
-        if meta.is_base != seg.is_base
-            || meta.min_ts != seg.min_ts
-            || meta.max_ts != seg.max_ts
-            || meta.row_count != seg.row_count
-            || meta.max_ts != opened.footer.max_ts
-            || meta.row_count != opened.footer.row_count
-        {
-            return Err(corrupted(
-                &opened.name,
-                "metadata disagrees with footer/manifest",
-            ));
-        }
         let counted_blocks: usize = meta
             .positions
             .iter()
@@ -876,15 +846,16 @@ impl BitmapSegmentReader {
                     + p.level_trees.iter().map(Vec::len).sum::<usize>()
             })
             .sum();
-        if counted_blocks != opened.footer.block_count as usize {
-            return Err(corrupted(
-                &opened.name,
-                format!(
-                    "block count {counted_blocks} differs from footer {}",
-                    opened.footer.block_count
-                ),
-            ));
-        }
+        verify_seg_ref_matches(
+            &opened.name,
+            meta.is_base,
+            meta.min_ts,
+            meta.max_ts,
+            meta.row_count,
+            seg,
+            &opened.footer,
+            counted_blocks,
+        )?;
         if meta.positions.len() != expect.positions.len()
             || meta
                 .positions
@@ -1001,21 +972,13 @@ impl BitmapSegmentReader {
 
     /// Reads and decodes the block at `entry`, using the shared `BlockCache`.
     pub fn read_block(&self, entry: &BlockIndexEntry) -> Result<Arc<BitmapBlock>> {
-        if let Some(cached) =
-            get_cached::<BitmapBlock>(self.cache.as_ref(), self.file_ref.id, entry.offset, 0)
-        {
-            return Ok(cached);
-        }
-        let block = Arc::new(self.read_block_uncached(entry)?);
-        insert_cached(
+        get_or_load_cached(
             self.cache.as_ref(),
             self.file_ref.id,
             entry.offset,
-            0,
-            Arc::clone(&block),
-            block.charge,
-        );
-        Ok(block)
+            |b: &BitmapBlock| b.charge,
+            || self.read_block_uncached(entry),
+        )
     }
 
     /// Reads and verifies a data block directly from VFS without inserting into `BlockCache`.
@@ -1024,40 +987,30 @@ impl BitmapSegmentReader {
             .file
             .as_ref()
             .expect("segment reader file is live until Drop");
-        let memory = self.cache.memory();
-        let payload = read_crc_block(file, &self.name, entry.offset, entry.len, &memory)?;
-        let entries = decode_key_block_entries(
+        read_key_block_uncached(
+            file,
             &self.name,
-            &payload,
+            entry.offset,
+            entry.len,
             entry.entry_count,
             &entry.first_value,
             &entry.last_value,
             entry.row_sum,
-            &memory,
-            MemoryClass::Query,
+            &self.cache.memory(),
             |r| get_value(r).map_err(|e| seg_decode_err(&self.name, e)),
-        )?;
-        let charge = BitmapBlock::compute_charge(&entries);
-        Ok(BitmapBlock { entries, charge })
+            value_heap_bytes,
+        )
     }
 
     /// Reads and decodes a level-tree summary bitmap through the shared `BlockCache`.
     pub fn read_level_node(&self, entry: &LevelNodeEntry) -> Result<Arc<LevelNodeBitmap>> {
-        if let Some(cached) =
-            get_cached::<LevelNodeBitmap>(self.cache.as_ref(), self.file_ref.id, entry.offset, 0)
-        {
-            return Ok(cached);
-        }
-        let node = Arc::new(self.read_level_node_uncached(entry)?);
-        insert_cached(
+        get_or_load_cached(
             self.cache.as_ref(),
             self.file_ref.id,
             entry.offset,
-            0,
-            Arc::clone(&node),
-            node.charge,
-        );
-        Ok(node)
+            |n: &LevelNodeBitmap| n.charge,
+            || self.read_level_node_uncached(entry),
+        )
     }
 
     /// Reads and CRC-verifies a level-tree summary bitmap directly from VFS without caching.
@@ -1078,17 +1031,13 @@ impl BitmapSegmentReader {
         polarity: Polarity,
         value: &Value,
     ) -> Result<Option<Candidates>> {
-        let dir = self.blocks(pos, polarity);
-        // Find the first block with `last_value >= value`.
-        let idx = dir.partition_point(|b| &b.last_value < value);
-        let Some(entry) = dir.get(idx) else {
-            return Ok(None);
-        };
-        if value < &entry.first_value {
-            return Ok(None);
-        }
-        let block = self.read_block(entry)?;
-        Ok(block.get(value).cloned())
+        lookup_key_in_dir(
+            self.blocks(pos, polarity),
+            value,
+            |e| &e.first_value,
+            |e| &e.last_value,
+            |e| self.read_block(e),
+        )
     }
 
     /// Unions all non-NULL entry bitmaps at `(pos, polarity)` whose value falls in `(lower, upper)`
@@ -1427,16 +1376,15 @@ fn encode_meta(
     positions: &[PositionMeta],
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
-    w.u8(FORMAT_VERSION);
-    w.u8(IndexSegmentFamily::Bitmap.tag());
-    w.u8(u8::from(is_base));
-    w.u8(0); // flags
-    w.u32(index.get());
-    w.u32(table.get());
-    w.u64(min_ts.get());
-    w.u64(max_ts.get());
-    w.u64(lower_ts.get());
-    w.u64(row_count);
+    put_seg_meta_header(
+        &mut w,
+        FORMAT_VERSION,
+        IndexSegmentFamily::Bitmap,
+        is_base,
+        index,
+        table,
+    );
+    put_seg_meta_ts_range(&mut w, min_ts, max_ts, lower_ts, row_count);
     put_candidates(&mut w, live_ins);
     put_candidates(&mut w, live_del);
 
@@ -1561,18 +1509,14 @@ fn get_level_trees(
 }
 
 fn put_block_dir(file: &str, w: &mut Writer, dir: &[BlockIndexEntry]) -> Result<()> {
-    let n =
-        u32::try_from(dir.len()).map_err(|_| io_err(file, "block directory length exceeds u32"))?;
-    w.u32(n);
-    for b in dir {
+    put_key_block_dir(file, w, dir, |w, b| {
         w.u64(b.offset);
         w.u32(b.len);
         put_value(w, &b.first_value);
         put_value(w, &b.last_value);
         w.u32(b.entry_count);
         w.u64(b.row_sum);
-    }
-    Ok(())
+    })
 }
 
 fn decode_meta(
@@ -1583,41 +1527,13 @@ fn decode_meta(
     memory: &Arc<MemoryManager>,
 ) -> Result<BitmapSegmentMeta> {
     let mut r = Reader::new(bytes);
-    let version = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if version != FORMAT_VERSION_V1 && version != FORMAT_VERSION {
-        return Err(corrupted(
-            file,
-            format!("unsupported bitmap segment format version {version}"),
-        ));
-    }
-    let family = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if family != IndexSegmentFamily::Bitmap.tag() {
-        return Err(corrupted(
-            file,
-            format!("expected bitmap segment family 1, got {family}"),
-        ));
-    }
-    let is_base = match r.u8().map_err(|e| seg_decode_err(file, e))? {
-        0 => false,
-        1 => true,
-        other => return Err(corrupted(file, format!("invalid is_base flag {other}"))),
-    };
-    let flags = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if flags != 0 {
-        return Err(corrupted(
-            file,
-            format!("unsupported segment flags {flags}"),
-        ));
-    }
-    let index = IndexId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
-    let table = TableId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
-    let min_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    let max_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    let lower_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
-    if min_ts > max_ts {
-        return Err(corrupted(file, "min_ts > max_ts in segment metadata"));
-    }
+    let (version, is_base, index, table) = get_seg_meta_header(
+        &mut r,
+        file,
+        &[FORMAT_VERSION_V1, FORMAT_VERSION],
+        IndexSegmentFamily::Bitmap,
+    )?;
+    let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut r, file)?;
     let mut meta_guard = MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
     let live_ins =
         get_candidates_guarded(&mut r, file, memory, MemoryClass::Query, &mut meta_guard)?;

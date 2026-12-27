@@ -3,32 +3,12 @@
 use super::*;
 
 /// One cached decoded data block of a JSON bitmap segment: sorted `(JsonKey, Candidates)` pairs.
-#[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-pub struct JsonBitmapBlock {
-    /// Strictly ascending keys with non-empty bitmaps.
-    pub entries: Vec<(JsonKey, Candidates)>,
-    /// Fixed decoded heap charge in bytes for `BlockCache` accounting.
-    pub charge: u64,
-}
+pub type JsonBitmapBlock = KeyBitmapBlock<JsonKey>;
 
 impl JsonBitmapBlock {
     /// Computes the decoded heap charge of `entries`.
     pub fn compute_charge(entries: &[(JsonKey, Candidates)]) -> u64 {
-        let mut bytes = std::mem::size_of::<Self>() as u64 + (entries.len() as u64) * 64;
-        for (k, bm) in entries {
-            bytes += k.heap_bytes() + bm.heap_bytes();
-        }
-        bytes.max(64)
-    }
-
-    /// Binary-searches this block for `key`.
-    #[inline]
-    pub fn get(&self, key: &JsonKey) -> Option<&Candidates> {
-        self.entries
-            .binary_search_by(|(k, _)| k.cmp(key))
-            .ok()
-            .map(|i| &self.entries[i].1)
+        Self::compute_charge_with(entries, JsonKey::heap_bytes)
     }
 
     /// Returns the contiguous sub-slice of entries belonging to `path`.
@@ -396,28 +376,20 @@ impl JsonBitmapSegmentReader {
                 "segment index/table/column mismatch",
             ));
         }
-        if meta.is_base != expect.is_base || meta.is_base != seg_ref.is_base {
+        if meta.is_base != expect.is_base {
             return Err(corrupted(&opened.name, "segment base flag mismatch"));
         }
-        if meta.min_ts != seg_ref.min_ts || meta.max_ts != seg_ref.max_ts {
-            return Err(corrupted(
-                &opened.name,
-                "segment timestamp range differs from manifest",
-            ));
-        }
-        if meta.row_count != seg_ref.row_count || meta.row_count != opened.footer.row_count {
-            return Err(corrupted(
-                &opened.name,
-                "segment row_count differs from manifest/footer",
-            ));
-        }
-        if meta.max_ts != opened.footer.max_ts {
-            return Err(corrupted(&opened.name, "footer max_ts mismatch"));
-        }
         let actual_blocks = meta.add_blocks.len() + meta.del_blocks.len();
-        if actual_blocks != opened.footer.block_count as usize {
-            return Err(corrupted(&opened.name, "footer block_count mismatch"));
-        }
+        verify_seg_ref_matches(
+            &opened.name,
+            meta.is_base,
+            meta.min_ts,
+            meta.max_ts,
+            meta.row_count,
+            seg_ref,
+            &opened.footer,
+            actual_blocks,
+        )?;
 
         Ok(Self {
             file: Some(opened.file),
@@ -532,22 +504,13 @@ impl JsonBitmapSegmentReader {
 
     /// Reads and validates one data block through the shared [`SegmentCache`].
     pub fn read_block(&self, entry: &JsonBlockDirEntry) -> Result<Arc<JsonBitmapBlock>> {
-        if let Some(hit) =
-            get_cached::<JsonBitmapBlock>(&*self.cache, self.file_ref.id, entry.offset, 0)
-        {
-            return Ok(hit);
-        }
-        let block = Arc::new(self.read_block_uncached(entry)?);
-        let charge = block.charge;
-        insert_cached(
+        get_or_load_cached(
             &*self.cache,
             self.file_ref.id,
             entry.offset,
-            0,
-            Arc::clone(&block),
-            charge,
-        );
-        Ok(block)
+            |b: &JsonBitmapBlock| b.charge,
+            || self.read_block_uncached(entry),
+        )
     }
 
     /// Reads and validates one data block directly from VFS without touching [`SegmentCache`]
@@ -557,35 +520,30 @@ impl JsonBitmapSegmentReader {
             .file
             .as_ref()
             .expect("reader handle open while referenced");
-        let memory = self.cache.memory();
-        let payload = read_crc_block(file, &self.file_name, entry.offset, entry.len, &memory)?;
-        let entries = decode_key_block_entries(
+        read_key_block_uncached(
+            file,
             &self.file_name,
-            &payload,
+            entry.offset,
+            entry.len,
             entry.entry_count,
             &entry.first_key,
             &entry.last_key,
             entry.row_sum,
-            &memory,
-            MemoryClass::Query,
+            &self.cache.memory(),
             |r| get_json_key(&self.file_name, r),
-        )?;
-        let charge = JsonBitmapBlock::compute_charge(&entries);
-        Ok(JsonBitmapBlock { entries, charge })
+            JsonKey::heap_bytes,
+        )
     }
 
     /// Point lookup of `key` in `polarity`, fetching at most one block via `BlockCache`.
     pub fn get_key(&self, polarity: Polarity, key: &JsonKey) -> Result<Option<Candidates>> {
-        let dir = self.blocks(polarity);
-        let idx = dir.partition_point(|b| &b.last_key < key);
-        let Some(entry) = dir.get(idx) else {
-            return Ok(None);
-        };
-        if key < &entry.first_key {
-            return Ok(None);
-        }
-        let block = self.read_block(entry)?;
-        Ok(block.get(key).cloned())
+        lookup_key_in_dir(
+            self.blocks(polarity),
+            key,
+            |e| &e.first_key,
+            |e| &e.last_key,
+            |e| self.read_block(e),
+        )
     }
 
     /// Point lookup of `(overflow_key, scalar_key)` for one path, reading a shared data block from

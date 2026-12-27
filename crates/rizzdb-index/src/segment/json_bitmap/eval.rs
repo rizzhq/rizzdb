@@ -1004,17 +1004,16 @@ pub(super) fn encode_json_meta(
     del_blocks: &[JsonBlockDirEntry],
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
-    w.u8(FORMAT_VERSION);
-    w.u8(IndexSegmentFamily::JsonBitmap.tag());
-    w.u8(u8::from(is_base));
-    w.u8(0); // flags
-    w.u32(index.get());
-    w.u32(table.get());
+    put_seg_meta_header(
+        &mut w,
+        FORMAT_VERSION,
+        IndexSegmentFamily::JsonBitmap,
+        is_base,
+        index,
+        table,
+    );
     w.u16(column.get());
-    w.u64(min_ts.get());
-    w.u64(max_ts.get());
-    w.u64(lower_ts.get());
-    w.u64(row_count);
+    put_seg_meta_ts_range(&mut w, min_ts, max_ts, lower_ts, row_count);
     w.u64(path_count);
     w.u64(value_count);
     put_candidates(&mut w, live_ins);
@@ -1032,10 +1031,7 @@ pub(super) fn put_json_block_dir(
     w: &mut Writer,
     dir: &[JsonBlockDirEntry],
 ) -> Result<()> {
-    let n = u32::try_from(dir.len())
-        .map_err(|_| io_err(file, "json block directory length exceeds u32"))?;
-    w.u32(n);
-    for b in dir {
+    put_key_block_dir(file, w, dir, |w, b| {
         w.u64(b.offset);
         w.u32(b.len);
         put_json_key(w, &b.first_key);
@@ -1043,8 +1039,7 @@ pub(super) fn put_json_block_dir(
         w.u8(b.type_mask);
         w.u32(b.entry_count);
         w.u64(b.row_sum);
-    }
-    Ok(())
+    })
 }
 
 pub(super) fn decode_json_meta(
@@ -1055,42 +1050,14 @@ pub(super) fn decode_json_meta(
     memory: &Arc<MemoryManager>,
 ) -> Result<JsonSegmentMeta> {
     let mut r = Reader::new(bytes);
-    let version = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if version != FORMAT_VERSION {
-        return Err(corrupted(
-            file,
-            format!("unsupported json bitmap segment format version {version}"),
-        ));
-    }
-    let family = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if family != IndexSegmentFamily::JsonBitmap.tag() {
-        return Err(corrupted(
-            file,
-            format!("unexpected segment family tag {family}"),
-        ));
-    }
-    let is_base = match r.u8().map_err(|e| seg_decode_err(file, e))? {
-        0 => false,
-        1 => true,
-        other => return Err(corrupted(file, format!("invalid is_base byte {other}"))),
-    };
-    let flags = r.u8().map_err(|e| seg_decode_err(file, e))?;
-    if flags != 0 {
-        return Err(corrupted(
-            file,
-            format!("unknown json bitmap segment flags {flags}"),
-        ));
-    }
-    let index = IndexId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
-    let table = TableId::new(r.u32().map_err(|e| seg_decode_err(file, e))?);
+    let (_version, is_base, index, table) = get_seg_meta_header(
+        &mut r,
+        file,
+        &[FORMAT_VERSION],
+        IndexSegmentFamily::JsonBitmap,
+    )?;
     let column = ColumnId::new(r.u16().map_err(|e| seg_decode_err(file, e))?);
-    let min_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    let max_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    if min_ts > max_ts {
-        return Err(corrupted(file, "json bitmap segment min_ts > max_ts"));
-    }
-    let lower_ts = Timestamp::new(r.u64().map_err(|e| seg_decode_err(file, e))?);
-    let row_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
+    let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut r, file)?;
     let path_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     let value_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);

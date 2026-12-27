@@ -359,47 +359,50 @@ pub(super) fn advance_chunk_iter(
     iter.next()
 }
 
-/// Scores a single constant-`tf_weight` candidate bitmap on a clean base segment using exact
-/// 4,096-doc and 128-doc block skipping via `max_competitive_dl` and `roaring::Iter::advance_to`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn score_single_tier64(
-    tier_bm: &Candidates,
-    skip_extra: &[(u64, u16)],
-    idf: f32,
-    tf_weight: f32,
-    avgdl: f32,
+/// Visitor hooks for traversing candidate 64-bit doc IDs across 4,096-doc and 128-doc
+/// `DocLenBlock`s on a clean base segment.
+pub(super) trait DocLenVisitor {
+    /// Returns `true` if the entire 4,096-doc block (`min_dl`, first matched `doc_id`) can be
+    /// pruned without reading the block from `BlockCache`.
+    fn can_prune_block(&mut self, min_dl: u16, doc_id: u64) -> bool;
+
+    /// Called before entering a 128-doc dense sub-block; returns `true` to skip the sub-block.
+    fn can_prune_sub_block(
+        &mut self,
+        sub_min_dl: u16,
+        sub_start: u64,
+        sub_last: u64,
+        doc_id: u64,
+    ) -> bool;
+
+    /// Scores one document inside a dense sub-block; returns `Ok(true)` to stop the scan early.
+    fn visit_dense_doc(&mut self, doc_id: u64, dl: u16) -> Result<bool>;
+
+    /// Scores one document inside a sparse block; returns `Ok(true)` to stop the scan early.
+    fn visit_sparse_doc(&mut self, doc_id: u64, dl: u16) -> Result<bool>;
+}
+
+/// Traverses `candidates` in ascending doc-ID order over `base`'s `doc_len_dir`, applying
+/// 4,096-doc block pruning, cached `DocLenBlock` reads, and 128-doc dense sub-block pruning via
+/// `visitor`.
+pub(super) fn for_each_doc_len_block64<V: DocLenVisitor>(
+    candidates: &Candidates,
     base: &FtsSegmentReader,
-    global_min_dl: u16,
-    top: &mut TopKState<'_>,
     res: &dyn Resources,
+    visitor: &mut V,
 ) -> Result<()> {
-    if tier_bm.is_empty() {
+    if candidates.is_empty() {
         return Ok(());
     }
     let dir = &base.meta().doc_len_dir;
     if dir.is_empty() {
         return Ok(());
     }
-    let mut dl_cap: u16 = if let Some(floor) = top.floor() {
-        if bm25_term(idf, tf_weight, global_min_dl, avgdl) < floor.score {
-            return Ok(());
-        }
-        let cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
-        if cap < global_min_dl {
-            return Ok(());
-        }
-        cap
-    } else {
-        u16::MAX
-    };
-
-    let mut skip_cur = ExtraTfCursor64::new(skip_extra);
-    let has_skip = !skip_extra.is_empty();
     let mut block_idx = 0usize;
     let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
     let mut checked = 0usize;
 
-    for (hi, rb) in tier_bm.chunks() {
+    for (hi, rb) in candidates.chunks() {
         let chunk_base = hi << 16;
         let mut iter = rb.iter();
         let mut pending = iter.next();
@@ -421,21 +424,10 @@ pub(super) fn score_single_tier64(
                 continue;
             }
             let end_id = dref.last_doc_id;
-            // 4,096-doc block prune BEFORE touching `BlockCache`.
-            if let Some(floor) = top.floor() {
-                let bmin = dref.min_dl.max(1);
-                let skip = bmin > dl_cap
-                    || (!top.include_ties
-                        && bmin == dl_cap
-                        && bm25_term(idf, tf_weight, bmin, avgdl).to_bits()
-                            == floor.score.to_bits()
-                        && doc_id >= floor.doc_id);
-                if skip {
-                    block_idx += 1;
-                    let next_target = end_id.saturating_add(1);
-                    pending = advance_chunk_iter(&mut iter, hi, next_target);
-                    continue;
-                }
+            if visitor.can_prune_block(dref.min_dl.max(1), doc_id) {
+                block_idx += 1;
+                pending = advance_chunk_iter(&mut iter, hi, end_id.saturating_add(1));
+                continue;
             }
 
             let blk = match &cached_blk {
@@ -463,30 +455,19 @@ pub(super) fn score_single_tier64(
                         }
                         let rel = (d - *first_doc_id) as usize;
                         let sub = rel >> WAND_BLOCK_SHIFT;
+                        let sub_start =
+                            first_doc_id.saturating_add((sub << WAND_BLOCK_SHIFT) as u64);
                         let sub_last = first_doc_id
                             .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
                             .min(end_id);
-                        // 128-doc sub-block prune.
-                        let mut eff_cap = dl_cap;
-                        if let Some(floor) = top.floor() {
-                            if !top.include_ties
-                                && dl_cap > 0
-                                && d >= floor.doc_id
-                                && bm25_term(idf, tf_weight, dl_cap, avgdl).to_bits()
-                                    == floor.score.to_bits()
-                            {
-                                eff_cap = dl_cap - 1;
-                            }
-                            let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
-                            if sm > eff_cap {
-                                cur_lo = sub_last
-                                    .checked_add(1)
-                                    .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
-                                continue;
-                            }
+                        let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
+                        if visitor.can_prune_sub_block(sm, sub_start, sub_last, d) {
+                            cur_lo = sub_last
+                                .checked_add(1)
+                                .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
+                            continue;
                         }
 
-                        // Score docs inside this 128-doc sub-block.
                         let mut sub_lo = Some(nlo);
                         cur_lo = None;
                         while let Some(slo) = sub_lo {
@@ -499,32 +480,10 @@ pub(super) fn score_single_tier64(
                             if (checked & 0x3ff) == 0 {
                                 res.check_cancel()?;
                             }
-                            if has_skip && skip_cur.contains_sorted(sd) {
-                                sub_lo = iter.next();
-                                continue;
-                            }
                             let srel = (sd - *first_doc_id) as usize;
                             let dl = lengths[srel].max(1);
-                            if !top.is_full() || dl <= eff_cap {
-                                let score = bm25_term(idf, tf_weight, dl, avgdl);
-                                if top.push(sd, score)?
-                                    && let Some(floor) = top.floor()
-                                {
-                                    dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
-                                    if dl_cap < global_min_dl {
-                                        return Ok(());
-                                    }
-                                    eff_cap = if !top.include_ties
-                                        && dl_cap > 0
-                                        && sd >= floor.doc_id
-                                        && bm25_term(idf, tf_weight, dl_cap, avgdl).to_bits()
-                                            == floor.score.to_bits()
-                                    {
-                                        dl_cap - 1
-                                    } else {
-                                        dl_cap
-                                    };
-                                }
+                            if visitor.visit_dense_doc(sd, dl)? {
+                                return Ok(());
                             }
                             sub_lo = iter.next();
                         }
@@ -543,21 +502,9 @@ pub(super) fn score_single_tier64(
                         if (checked & 0x3ff) == 0 {
                             res.check_cancel()?;
                         }
-                        if has_skip && skip_cur.contains_sorted(d) {
-                            cur_lo = iter.next();
-                            continue;
-                        }
                         let dl = blk.get(d).unwrap_or(1).max(1);
-                        if !top.is_full() || dl <= dl_cap {
-                            let score = bm25_term(idf, tf_weight, dl, avgdl);
-                            if top.push(d, score)?
-                                && let Some(floor) = top.floor()
-                            {
-                                dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
-                                if dl_cap < global_min_dl {
-                                    return Ok(());
-                                }
-                            }
+                        if visitor.visit_sparse_doc(d, dl)? {
+                            return Ok(());
                         }
                         cur_lo = iter.next();
                     }
@@ -566,6 +513,169 @@ pub(super) fn score_single_tier64(
         }
     }
     Ok(())
+}
+
+/// Scores `candidates` on a clean base segment where score is a monotone non-increasing function
+/// of `doc_len` (`eval_dl`), using exact 4,096-doc and 128-doc block skipping via `compute_dl_cap`
+/// and `roaring::Iter::advance_to`, optionally skipping doc IDs present in `skip_extra`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn score_monotone_dl_candidates64(
+    candidates: &Candidates,
+    skip_extra: &[(u64, u16)],
+    base: &FtsSegmentReader,
+    global_min_dl: u16,
+    top: &mut TopKState<'_>,
+    res: &dyn Resources,
+    eval_dl: impl Fn(u16) -> f32,
+    compute_dl_cap: impl Fn(f32) -> u16,
+) -> Result<()> {
+    if candidates.is_empty() || base.meta().doc_len_dir.is_empty() {
+        return Ok(());
+    }
+    let dl_cap: u16 = if let Some(floor) = top.floor() {
+        if eval_dl(global_min_dl) < floor.score {
+            return Ok(());
+        }
+        let cap = compute_dl_cap(floor.score);
+        if cap < global_min_dl {
+            return Ok(());
+        }
+        cap
+    } else {
+        u16::MAX
+    };
+
+    struct MonotoneVisitor<'a, 't, E, C> {
+        top: &'a mut TopKState<'t>,
+        skip_cur: ExtraTfCursor64<'a>,
+        has_skip: bool,
+        global_min_dl: u16,
+        dl_cap: u16,
+        eff_cap: u16,
+        eval_dl: E,
+        compute_dl_cap: C,
+    }
+
+    impl<E: Fn(u16) -> f32, C: Fn(f32) -> u16> DocLenVisitor for MonotoneVisitor<'_, '_, E, C> {
+        #[inline]
+        fn can_prune_block(&mut self, bmin: u16, doc_id: u64) -> bool {
+            let Some(floor) = self.top.floor() else {
+                return false;
+            };
+            bmin > self.dl_cap
+                || (!self.top.include_ties
+                    && bmin == self.dl_cap
+                    && (self.eval_dl)(bmin).to_bits() == floor.score.to_bits()
+                    && doc_id >= floor.doc_id)
+        }
+
+        #[inline]
+        fn can_prune_sub_block(
+            &mut self,
+            sm: u16,
+            _sub_start: u64,
+            _sub_last: u64,
+            doc_id: u64,
+        ) -> bool {
+            self.eff_cap = self.dl_cap;
+            let Some(floor) = self.top.floor() else {
+                return false;
+            };
+            if !self.top.include_ties
+                && self.dl_cap > 0
+                && doc_id >= floor.doc_id
+                && (self.eval_dl)(self.dl_cap).to_bits() == floor.score.to_bits()
+            {
+                self.eff_cap = self.dl_cap - 1;
+            }
+            sm > self.eff_cap
+        }
+
+        #[inline]
+        fn visit_dense_doc(&mut self, sd: u64, dl: u16) -> Result<bool> {
+            if self.has_skip && self.skip_cur.contains_sorted(sd) {
+                return Ok(false);
+            }
+            if !self.top.is_full() || dl <= self.eff_cap {
+                let score = (self.eval_dl)(dl);
+                if self.top.push(sd, score)?
+                    && let Some(floor) = self.top.floor()
+                {
+                    self.dl_cap = (self.compute_dl_cap)(floor.score);
+                    if self.dl_cap < self.global_min_dl {
+                        return Ok(true);
+                    }
+                    self.eff_cap = if !self.top.include_ties
+                        && self.dl_cap > 0
+                        && sd >= floor.doc_id
+                        && (self.eval_dl)(self.dl_cap).to_bits() == floor.score.to_bits()
+                    {
+                        self.dl_cap - 1
+                    } else {
+                        self.dl_cap
+                    };
+                }
+            }
+            Ok(false)
+        }
+
+        #[inline]
+        fn visit_sparse_doc(&mut self, d: u64, dl: u16) -> Result<bool> {
+            if self.has_skip && self.skip_cur.contains_sorted(d) {
+                return Ok(false);
+            }
+            if !self.top.is_full() || dl <= self.dl_cap {
+                let score = (self.eval_dl)(dl);
+                if self.top.push(d, score)?
+                    && let Some(floor) = self.top.floor()
+                {
+                    self.dl_cap = (self.compute_dl_cap)(floor.score);
+                    if self.dl_cap < self.global_min_dl {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    let mut visitor = MonotoneVisitor {
+        top,
+        skip_cur: ExtraTfCursor64::new(skip_extra),
+        has_skip: !skip_extra.is_empty(),
+        global_min_dl,
+        dl_cap,
+        eff_cap: dl_cap,
+        eval_dl,
+        compute_dl_cap,
+    };
+    for_each_doc_len_block64(candidates, base, res, &mut visitor)
+}
+
+/// Scores a single constant-`tf_weight` candidate bitmap on a clean base segment using exact
+/// 4,096-doc and 128-doc block skipping via `max_competitive_dl` and `roaring::Iter::advance_to`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn score_single_tier64(
+    tier_bm: &Candidates,
+    skip_extra: &[(u64, u16)],
+    idf: f32,
+    tf_weight: f32,
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    global_min_dl: u16,
+    top: &mut TopKState<'_>,
+    res: &dyn Resources,
+) -> Result<()> {
+    score_monotone_dl_candidates64(
+        tier_bm,
+        skip_extra,
+        base,
+        global_min_dl,
+        top,
+        res,
+        |dl| bm25_term(idf, tf_weight, dl, avgdl),
+        |floor_score| max_competitive_dl(idf, tf_weight, avgdl, floor_score),
+    )
 }
 
 /// Scores docs with `tf_all >= 2` (from `all_pl.extra_tf`) on a clean base segment, scaled by

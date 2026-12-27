@@ -23,6 +23,8 @@ pub mod fulltext;
 pub mod json_bitmap;
 pub mod merge;
 
+pub use container::KeyBitmapBlock;
+
 /// Snapshot of metadata fields for a [`SegmentDelta`].
 #[derive(Clone, Copy, Debug)]
 pub struct SegmentDeltaMeta {

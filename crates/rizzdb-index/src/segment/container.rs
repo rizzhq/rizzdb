@@ -717,3 +717,241 @@ pub(crate) fn decode_uvarint64(buf: &[u8], pos: &mut usize) -> Option<u64> {
         shift += 7;
     }
 }
+
+/// One cached decoded data block of a key-bitmap segment: sorted `(K, Candidates)` pairs.
+#[derive(Clone, Debug)]
+// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
+pub struct KeyBitmapBlock<K> {
+    /// Strictly ascending keys with non-empty bitmaps.
+    pub entries: Vec<(K, Candidates)>,
+    /// Fixed decoded heap charge in bytes for `BlockCache` accounting.
+    pub charge: u64,
+}
+
+impl<K: Ord> KeyBitmapBlock<K> {
+    /// Computes the decoded heap charge of `entries` using `key_heap_bytes` for per-key overhead.
+    pub fn compute_charge_with(
+        entries: &[(K, Candidates)],
+        key_heap_bytes: impl Fn(&K) -> u64,
+    ) -> u64 {
+        let mut bytes = std::mem::size_of::<Self>() as u64 + (entries.len() as u64) * 64;
+        for (k, bm) in entries {
+            bytes += key_heap_bytes(k) + bm.heap_bytes();
+        }
+        bytes.max(64)
+    }
+
+    /// Binary-searches this block for `key`.
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&Candidates> {
+        self.entries
+            .binary_search_by(|(k, _)| k.cmp(key))
+            .ok()
+            .map(|i| &self.entries[i].1)
+    }
+}
+
+/// Encodes the common metadata header `(version, family_tag, is_base, flags=0, index, table)`.
+pub(crate) fn put_seg_meta_header(
+    w: &mut Writer,
+    version: u8,
+    family: rizzdb_log::manifest::IndexSegmentFamily,
+    is_base: bool,
+    index: rizzdb_core::IndexId,
+    table: rizzdb_core::TableId,
+) {
+    w.u8(version);
+    w.u8(family.tag());
+    w.u8(u8::from(is_base));
+    w.u8(0); // flags
+    w.u32(index.get());
+    w.u32(table.get());
+}
+
+/// Decodes and validates the common metadata header `(version, family, is_base, flags==0, index,
+/// table)` against `allowed_versions` and `expected_family`.
+pub(crate) fn get_seg_meta_header(
+    r: &mut Reader<'_>,
+    file: &str,
+    allowed_versions: &[u8],
+    expected_family: rizzdb_log::manifest::IndexSegmentFamily,
+) -> Result<(u8, bool, rizzdb_core::IndexId, rizzdb_core::TableId)> {
+    let version = r.u8().map_err(|e| decode_err(file, e))?;
+    if !allowed_versions.contains(&version) {
+        return Err(corrupted(
+            file,
+            format!("unsupported segment format version {version}"),
+        ));
+    }
+    let family = r.u8().map_err(|e| decode_err(file, e))?;
+    if family != expected_family.tag() {
+        return Err(corrupted(
+            file,
+            format!(
+                "expected segment family {}, got {family}",
+                expected_family.tag()
+            ),
+        ));
+    }
+    let is_base = match r.u8().map_err(|e| decode_err(file, e))? {
+        0 => false,
+        1 => true,
+        other => return Err(corrupted(file, format!("invalid is_base flag {other}"))),
+    };
+    let flags = r.u8().map_err(|e| decode_err(file, e))?;
+    if flags != 0 {
+        return Err(corrupted(
+            file,
+            format!("unsupported segment flags {flags}"),
+        ));
+    }
+    let index = rizzdb_core::IndexId::new(r.u32().map_err(|e| decode_err(file, e))?);
+    let table = rizzdb_core::TableId::new(r.u32().map_err(|e| decode_err(file, e))?);
+    Ok((version, is_base, index, table))
+}
+
+/// Encodes `(min_ts, max_ts, lower_ts, row_count)` in a segment metadata header.
+pub(crate) fn put_seg_meta_ts_range(
+    w: &mut Writer,
+    min_ts: Timestamp,
+    max_ts: Timestamp,
+    lower_ts: Timestamp,
+    row_count: u64,
+) {
+    w.u64(min_ts.get());
+    w.u64(max_ts.get());
+    w.u64(lower_ts.get());
+    w.u64(row_count);
+}
+
+/// Decodes and validates `(min_ts, max_ts, lower_ts, row_count)` (`min_ts <= max_ts`).
+pub(crate) fn get_seg_meta_ts_range(
+    r: &mut Reader<'_>,
+    file: &str,
+) -> Result<(Timestamp, Timestamp, Timestamp, u64)> {
+    let min_ts = Timestamp::new(r.u64().map_err(|e| decode_err(file, e))?);
+    let max_ts = Timestamp::new(r.u64().map_err(|e| decode_err(file, e))?);
+    let lower_ts = Timestamp::new(r.u64().map_err(|e| decode_err(file, e))?);
+    let row_count = r.u64().map_err(|e| decode_err(file, e))?;
+    if min_ts > max_ts {
+        return Err(corrupted(file, "min_ts > max_ts in segment metadata"));
+    }
+    Ok((min_ts, max_ts, lower_ts, row_count))
+}
+
+/// Encodes a sorted block directory (`count: u32`, followed by `put_entry` per entry).
+pub(crate) fn put_key_block_dir<E>(
+    file: &str,
+    w: &mut Writer,
+    dir: &[E],
+    mut put_entry: impl FnMut(&mut Writer, &E),
+) -> Result<()> {
+    let n =
+        u32::try_from(dir.len()).map_err(|_| io_err(file, "block directory length exceeds u32"))?;
+    w.u32(n);
+    for entry in dir {
+        put_entry(w, entry);
+    }
+    Ok(())
+}
+
+/// Cross-checks parsed segment metadata fields against its manifest [`IndexSegmentRef`] and
+/// validated [`SegFooter`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_seg_ref_matches(
+    file: &str,
+    meta_is_base: bool,
+    meta_min_ts: Timestamp,
+    meta_max_ts: Timestamp,
+    meta_row_count: u64,
+    seg: &IndexSegmentRef,
+    footer: &SegFooter,
+    actual_blocks: usize,
+) -> Result<()> {
+    if meta_is_base != seg.is_base
+        || meta_min_ts != seg.min_ts
+        || meta_max_ts != seg.max_ts
+        || meta_row_count != seg.row_count
+        || meta_max_ts != footer.max_ts
+        || meta_row_count != footer.row_count
+    {
+        return Err(corrupted(file, "metadata disagrees with footer/manifest"));
+    }
+    if actual_blocks != footer.block_count as usize {
+        return Err(corrupted(
+            file,
+            format!(
+                "block count {actual_blocks} differs from footer {}",
+                footer.block_count
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Looks up a cached decoded segment block at `(file_id, offset, 0)` or loads and inserts it.
+pub(crate) fn get_or_load_cached<T: Send + Sync + 'static>(
+    cache: &dyn SegmentCache,
+    file_id: FileId,
+    offset: u64,
+    charge_of: impl FnOnce(&T) -> u64,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    if let Some(hit) = crate::segment::cache::get_cached::<T>(cache, file_id, offset, 0) {
+        return Ok(hit);
+    }
+    let val = Arc::new(load()?);
+    let charge = charge_of(&val);
+    crate::segment::cache::insert_cached(cache, file_id, offset, 0, Arc::clone(&val), charge);
+    Ok(val)
+}
+
+/// Reads, CRC-verifies, and decodes a `(K, Candidates)` data block directly from VFS.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_key_block_uncached<K: Ord>(
+    file: &SegmentFile,
+    file_name: &str,
+    offset: u64,
+    len: u32,
+    entry_count: u32,
+    first_key: &K,
+    last_key: &K,
+    row_sum: u64,
+    memory: &Arc<MemoryManager>,
+    get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
+    key_heap_bytes: impl Fn(&K) -> u64,
+) -> Result<KeyBitmapBlock<K>> {
+    let payload = read_crc_block(file, file_name, offset, len, memory)?;
+    let entries = decode_key_block_entries(
+        file_name,
+        &payload,
+        entry_count,
+        first_key,
+        last_key,
+        row_sum,
+        memory,
+        MemoryClass::Query,
+        get_key,
+    )?;
+    let charge = KeyBitmapBlock::compute_charge_with(&entries, key_heap_bytes);
+    Ok(KeyBitmapBlock { entries, charge })
+}
+
+/// Point-looks up `key` inside a sorted block directory, fetching at most one block.
+pub(crate) fn lookup_key_in_dir<K: Ord, E>(
+    dir: &[E],
+    key: &K,
+    first_key: impl Fn(&E) -> &K,
+    last_key: impl Fn(&E) -> &K,
+    read_block: impl FnOnce(&E) -> Result<Arc<KeyBitmapBlock<K>>>,
+) -> Result<Option<Candidates>> {
+    let idx = dir.partition_point(|b| last_key(b) < key);
+    let Some(entry) = dir.get(idx) else {
+        return Ok(None);
+    };
+    if key < first_key(entry) {
+        return Ok(None);
+    }
+    let block = read_block(entry)?;
+    Ok(block.get(key).cloned())
+}
