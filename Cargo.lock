@@ -585,7 +585,6 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-lsm",
  "rizzdb-model",
- "rizzdb-otel",
  "rizzdb-query",
  "rizzdb-seed",
  "rizzdb-txn",
@@ -633,10 +632,6 @@ dependencies = [
  "rizzdb-sql",
  "rizzdb-txn",
 ]
-
-[[package]]
-name = "rizzdb-http"
-version = "0.1.0"
 
 [[package]]
 name = "rizzdb-index"
@@ -696,16 +691,6 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rizzdb-core",
  "rizzdb-seed",
-]
-
-[[package]]
-name = "rizzdb-otel"
-version = "0.1.0"
-dependencies = [
- "rizzdb",
- "rizzdb-http",
- "rustix",
- "serde_json",
 ]
 
 [[package]]

@@ -70,8 +70,10 @@ flowchart TB
 | `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
 | `rizzdb` / `rizzdb-server` | Minimal-dependency embedded Rust facade and standalone PostgreSQL v3.0 server (event-driven reactor, `SCRAM-SHA-256-PLUS`, TLS, streaming portals, `SIGTERM` drain, `/healthz`/`/readyz`/`/metrics`, offline `verify`). |
 
-Exploratory crates (`experimental/rizzdb-{events,otel,http}`) are isolated from production builds
-(see [`experimental/README.md`](../../experimental/README.md)).
+Exploratory crates under `experimental/` (such as `experimental/rizzlang/`) are isolated in their
+own workspace and excluded from production builds (see
+[`experimental/README.md`](../../experimental/README.md)). The interactive showcase app lives under
+`demo/{shop,web}` and connects to `rizzdb-server` strictly over `pgwire`.
 
 *Design rationale:* [ADR-0041](../records/adr/0041-foundation-crate-and-index-crate.md),
 [ADR-0050](../records/adr/0050-minimal-runtime-dependency-surface-and-optional.md),

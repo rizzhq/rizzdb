@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -319,3 +319,13 @@ membership so CI and deploy builds share `target/`), inlined its bounded HTTP/1.
 `WORKSPACE_DAG` in `tools/xtask/src/lint/deps_rules.rs` and `tests/fixtures/deps/edges.txt` so
 `rizzdb-demo-shop` depends solely on `rizzdb` (dev: `rizzdb-server`) with zero experimental
 dependencies, and removed `rizzdb-bench -> rizzdb-events`.
+
+### 2026-12-27, IS-529n
+
+Moved demo OpenTelemetry persistence (`otel_spans`, `otel_logs`, `otel_metrics` with `ORDERED`,
+`BITMAP`, and `FULLTEXT` indexes plus OTLP `/v1/{traces,logs,metrics}` ingest) into `demo/shop`
+over `pgwire` (`demo/shop/src/otel_pg.rs`), and deleted `experimental/rizzdb-otel`,
+`experimental/rizzdb-http`, and `crates/rizzdb-bench/src/otel_probe.rs`. Removed all
+`experimental/*` dependencies from root `Cargo.toml` and `WORKSPACE_DAG`
+(`tools/xtask/src/lint/deps_rules.rs`), locking zero root workspace dependencies on
+`experimental/*` (which now retains only `experimental/rizzlang/`).

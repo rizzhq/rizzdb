@@ -2,7 +2,7 @@
 //! `rizzdb-server` over the PostgreSQL wire protocol (`pgwire`) and scraping `/metrics` for OTel.
 #![allow(clippy::disallowed_methods)] // HTTP server + wall-clock SQL latency tracing
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
 use crate::http_server::{HttpRequest, HttpResponse, HttpServer, HttpServerConfig, percent_decode};
+use crate::otel_pg::{DEFAULT_RETENTION_SECS, LogRow, MAX_PUBLIC_OTLP_BYTES, PgOtelStore, SpanRow};
 use crate::pg_pool::{PgConfig, PgPool, PgResult, PgRow};
 use crate::seed::BRANDS;
 
@@ -68,7 +69,7 @@ const OTEL_INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-/// Recorded SQL span for the UI SQL inspector and `/api/otel/*` views.
+/// Recorded SQL span attached to an in-flight request before batched persistence into `otel_spans`.
 #[derive(Clone, Debug)]
 struct RecordedSpan {
     trace_id: String,
@@ -82,46 +83,11 @@ struct RecordedSpan {
     ok: bool,
 }
 
-/// Recorded HTTP request trace for `/api/otel/traces` and `/api/otel/overview`.
-#[derive(Clone, Debug)]
-struct RecordedTrace {
-    trace_id: String,
-    root_span_id: String,
-    method: String,
-    route: String,
-    http_status: u16,
-    ok: bool,
-    start_ms: u64,
-    duration_ms: f64,
-    db_span_count: usize,
-    db_total_ms: f64,
-}
-
-/// Recorded structured log entry for `/api/otel/logs`.
-#[derive(Clone, Debug)]
-struct RecordedLog {
-    id: u64,
-    timestamp_ms: u64,
-    severity: &'static str,
-    severity_num: u8,
-    trace_id: String,
-    span_id: String,
-    body: String,
-    attributes: serde_json::Value,
-}
-
-#[derive(Default)]
-struct TelemetryState {
-    traces: VecDeque<RecordedTrace>,
-    spans: VecDeque<RecordedSpan>,
-    logs: VecDeque<RecordedLog>,
-}
-
 /// Stateless web application state backed exclusively by a [`PgPool`] to `rizzdb-server`.
 pub struct PgShopApp {
     pool: Arc<PgPool>,
     metrics_url: Option<String>,
-    telemetry: Mutex<TelemetryState>,
+    otel: PgOtelStore,
     id_seq: AtomicU64,
     watermarks_ready: AtomicBool,
     watermarks_lock: Mutex<()>,
@@ -140,10 +106,12 @@ impl PgShopApp {
     /// Call [`Self::ensure_ready`] (or let `/readyz` and write handlers call it lazily) once
     /// `rizzdb-server` is accepting connections.
     pub fn new_lazy(cfg: PgConfig, metrics_url: Option<String>) -> Self {
+        let pool = Arc::new(PgPool::new_lazy(cfg));
+        let otel = PgOtelStore::new(Arc::clone(&pool), DEFAULT_RETENTION_SECS);
         Self {
-            pool: Arc::new(PgPool::new_lazy(cfg)),
+            pool,
             metrics_url,
-            telemetry: Mutex::new(TelemetryState::default()),
+            otel,
             id_seq: AtomicU64::new(1),
             watermarks_ready: AtomicBool::new(false),
             watermarks_lock: Mutex::new(()),
@@ -208,11 +176,18 @@ impl PgShopApp {
         Ok(())
     }
 
-    /// Verifies live `rizzdb-server` reachability (`SELECT 1`) and ensures watermarks are loaded.
+    /// Verifies live `rizzdb-server` reachability (`SELECT 1`), ensures shop watermarks and
+    /// column-primary OTel tables are ready.
     pub fn ensure_ready(&self) -> Result<(), String> {
         let _ = self.pool.query("SELECT 1")?;
         self.ensure_watermarks()?;
+        self.otel.ensure_schema()?;
         Ok(())
+    }
+
+    /// Flushes any pending async telemetry batches to RizzDB (useful in tests).
+    pub fn flush_otel(&self) {
+        self.otel.flush();
     }
 
     fn next_hex_id(&self, width: usize) -> String {
@@ -240,55 +215,82 @@ impl PgShopApp {
         let ok = http_status < 400;
         let db_span_count = ctx.sql_spans.len();
         let db_total_ms: f64 = ctx.sql_spans.iter().map(|s| s.ms).sum();
-        let log_id = self.id_seq.fetch_add(1, Ordering::Relaxed);
         let severity = if ok { "INFO" } else { "ERROR" };
         let severity_num = if ok { 9 } else { 17 };
         let body = format!(
             "{method} {route} -> {http_status} in {duration_ms:.1} ms ({db_span_count} pgwire SQL, {db_total_ms:.1} ms db)"
         );
 
-        let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.traces.len() >= 256 {
-            guard.traces.pop_front();
-        }
-        guard.traces.push_back(RecordedTrace {
+        let start_ns = (start_ms as i64).saturating_mul(1_000_000);
+        let dur_us = (duration_ms * 1_000.0).max(0.0) as i64;
+        let end_ns = start_ns.saturating_add(dur_us.saturating_mul(1_000));
+        let mut spans = Vec::with_capacity(1 + ctx.sql_spans.len());
+        spans.push(SpanRow {
             trace_id: ctx.trace_id.clone(),
-            root_span_id: ctx.root_span_id.clone(),
-            method: method.to_owned(),
-            route: route.to_owned(),
-            http_status,
-            ok,
-            start_ms,
-            duration_ms,
-            db_span_count,
-            db_total_ms,
+            span_id: ctx.root_span_id.clone(),
+            parent_span_id: String::new(),
+            service: "rizzdb-demo-shop".to_owned(),
+            name: format!("{method} {route}"),
+            kind: 2,
+            start_ns,
+            end_ns,
+            duration_us: dur_us,
+            status_code: if ok { 1 } else { 2 },
+            http_method: method.to_owned(),
+            http_route: route.to_owned(),
+            http_status: i32::from(http_status),
+            db_statement: String::new(),
+            db_plan: String::new(),
+            attributes_json: json!({
+                "http.method": method,
+                "http.route": route,
+                "http.status_code": http_status,
+                "db.queries": db_span_count,
+            })
+            .to_string(),
         });
         for sp in ctx.sql_spans {
-            if guard.spans.len() >= 1024 {
-                guard.spans.pop_front();
-            }
-            guard.spans.push_back(sp);
+            let sp_start_ns = (sp.start_ms as i64).saturating_mul(1_000_000);
+            let sp_dur_us = (sp.ms * 1_000.0).max(0.0) as i64;
+            let sp_end_ns = sp_start_ns.saturating_add(sp_dur_us.saturating_mul(1_000));
+            spans.push(SpanRow {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                parent_span_id: sp.parent_span_id,
+                service: "rizzdb-server".to_owned(),
+                name: "pgwire.query".to_owned(),
+                kind: 3,
+                start_ns: sp_start_ns,
+                end_ns: sp_end_ns,
+                duration_us: sp_dur_us,
+                status_code: if sp.ok { 1 } else { 2 },
+                http_method: String::new(),
+                http_route: sp.route,
+                http_status: 0,
+                db_statement: sp.sql,
+                db_plan: String::new(),
+                attributes_json: json!({ "db.rows": sp.rows }).to_string(),
+            });
         }
-        if guard.logs.len() >= 512 {
-            guard.logs.pop_front();
-        }
-        guard.logs.push_back(RecordedLog {
-            id: log_id,
-            timestamp_ms: start_ms,
-            severity,
+        let logs = vec![LogRow {
+            timestamp_ns: start_ns,
+            service: "rizzdb-demo-shop".to_owned(),
             severity_num,
+            severity_text: severity.to_owned(),
             trace_id: ctx.trace_id,
             span_id: ctx.root_span_id,
             body,
-            attributes: json!({
+            attributes_json: json!({
                 "http.method": method,
                 "http.route": route,
                 "http.status_code": http_status,
                 "duration_ms": round2(duration_ms),
                 "db.queries": db_span_count,
                 "db.system": "rizzdb-pgwire",
-            }),
-        });
+            })
+            .to_string(),
+        }];
+        self.otel.record_async(spans, logs);
     }
 
     fn timed_query(
@@ -1929,364 +1931,52 @@ impl PgShopApp {
         }
     }
 
-    fn otel_overview(&self, query_str: &str) -> serde_json::Value {
-        let params = parse_query_params(query_str);
-        let window_secs = params
-            .get("window_secs")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(900)
-            .clamp(60, 86_400);
-        let now_ms = now_unix_ms();
-        let cutoff_ms = now_ms.saturating_sub(window_secs * 1_000);
-
-        let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let recent_traces: Vec<&RecordedTrace> = guard
-            .traces
-            .iter()
-            .filter(|t| t.start_ms >= cutoff_ms)
-            .collect();
-        let recent_spans: Vec<&RecordedSpan> = guard
-            .spans
-            .iter()
-            .filter(|s| s.start_ms >= cutoff_ms)
-            .collect();
-        let total_logs = guard
-            .logs
-            .iter()
-            .filter(|l| l.timestamp_ms >= cutoff_ms)
-            .count();
-        let error_logs = guard
-            .logs
-            .iter()
-            .filter(|l| l.timestamp_ms >= cutoff_ms && l.severity == "ERROR")
-            .count();
-
-        let total_requests = recent_traces.len();
-        let error_requests = recent_traces.iter().filter(|t| !t.ok).count();
-        let error_rate_pct = if total_requests == 0 {
-            0.0
-        } else {
-            (error_requests as f64 / total_requests as f64) * 100.0
-        };
-        let mut durs: Vec<f64> = recent_traces.iter().map(|t| t.duration_ms).collect();
-        durs.sort_by(f64::total_cmp);
-        let p50_ms = percentile(&durs, 0.50);
-        let p95_ms = percentile(&durs, 0.95);
-        let p99_ms = percentile(&durs, 0.99);
-        let avg_ms = if durs.is_empty() {
-            0.0
-        } else {
-            durs.iter().sum::<f64>() / durs.len() as f64
-        };
-        let db_spans = recent_spans.len();
-        let avg_db_ms = if db_spans == 0 {
-            0.0
-        } else {
-            recent_spans.iter().map(|s| s.ms).sum::<f64>() / db_spans as f64
-        };
-
-        // Route breakdown.
-        let mut by_route: HashMap<&str, Vec<&RecordedTrace>> = HashMap::new();
-        for t in &recent_traces {
-            by_route.entry(t.route.as_str()).or_default().push(t);
-        }
-        let mut routes: Vec<serde_json::Value> = by_route
-            .into_iter()
-            .map(|(route, list)| {
-                let reqs = list.len();
-                let errs = list.iter().filter(|t| !t.ok).count();
-                let mut rd: Vec<f64> = list.iter().map(|t| t.duration_ms).collect();
-                rd.sort_by(f64::total_cmp);
-                json!({
-                    "route": route,
-                    "requests": reqs,
-                    "errors": errs,
-                    "error_rate_pct": if reqs == 0 { 0.0 } else { round2((errs as f64 / reqs as f64) * 100.0) },
-                    "p50_ms": round2(percentile(&rd, 0.50)),
-                    "p95_ms": round2(percentile(&rd, 0.95)),
-                    "p99_ms": round2(percentile(&rd, 0.99)),
-                })
-            })
-            .collect();
-        routes.sort_by(|a, b| {
-            b["requests"]
-                .as_u64()
-                .unwrap_or(0)
-                .cmp(&a["requests"].as_u64().unwrap_or(0))
-        });
-
-        // Time buckets (12 buckets across window).
-        let bucket_count = 12usize;
-        let bucket_ms = ((window_secs * 1_000) / bucket_count as u64).max(1_000);
-        let mut buckets = Vec::with_capacity(bucket_count);
-        for i in 0..bucket_count {
-            let b_start = cutoff_ms + (i as u64) * bucket_ms;
-            let b_end = b_start + bucket_ms;
-            let in_b: Vec<&RecordedTrace> = recent_traces
-                .iter()
-                .copied()
-                .filter(|t| t.start_ms >= b_start && t.start_ms < b_end)
-                .collect();
-            let mut bd: Vec<f64> = in_b.iter().map(|t| t.duration_ms).collect();
-            bd.sort_by(f64::total_cmp);
-            let b_db: f64 = in_b.iter().map(|t| t.db_total_ms).sum();
-            let b_db_cnt: usize = in_b.iter().map(|t| t.db_span_count).sum();
-            buckets.push(json!({
-                "ts_ms": b_start,
-                "requests": in_b.len(),
-                "errors": in_b.iter().filter(|t| !t.ok).count(),
-                "p50_ms": round2(percentile(&bd, 0.50)),
-                "p95_ms": round2(percentile(&bd, 0.95)),
-                "p99_ms": round2(percentile(&bd, 0.99)),
-                "avg_db_ms": if b_db_cnt == 0 { 0.0 } else { round2(b_db / b_db_cnt as f64) },
-            }));
-        }
-
-        let spans_recorded = guard.spans.len();
-        drop(guard);
-
+    fn otel_overview(&self, query_str: &str) -> Result<serde_json::Value, String> {
         let (m, reachable, metrics_bytes) = self.scrape_engine_metrics();
-        let metric_u64 = |k: &str| m.get(k).copied().unwrap_or(0.0) as u64;
-        let cache_hits = metric_u64("rizzdb_block_cache_hits_total");
-        let cache_misses = metric_u64("rizzdb_block_cache_misses_total");
-        let cache_total = cache_hits + cache_misses;
-        let cache_hit_pct = if cache_total == 0 {
-            0.0
-        } else {
-            (cache_hits as f64 / cache_total as f64) * 100.0
-        };
-        let rows_examined = metric_u64("rizzdb_lsm_scan_rows_examined_total");
-        let rows_skipped = metric_u64("rizzdb_lsm_scan_rows_skipped_total");
-        let zone_map_skip_pct = if rows_examined + rows_skipped == 0 {
-            None
-        } else {
-            Some(round2(
-                (rows_skipped as f64 / (rows_examined + rows_skipped) as f64) * 100.0,
-            ))
-        };
-
-        json!({
-            "mode": "pgwire",
-            "window_secs": window_secs,
-            "services": ["rizzdb-demo-shop", "rizzdb-server"],
-            "spans_recorded": spans_recorded,
-            "server_metrics_reachable": reachable,
-            "server_metrics_bytes": metrics_bytes,
-            "kpis": {
-                "total_requests": total_requests,
-                "error_requests": error_requests,
-                "error_rate_pct": round2(error_rate_pct),
-                "throughput_rps": round2(total_requests as f64 / window_secs as f64),
-                "p50_ms": round2(p50_ms),
-                "p95_ms": round2(p95_ms),
-                "p99_ms": round2(p99_ms),
-                "avg_ms": round2(avg_ms),
-                "total_spans": total_requests + db_spans,
-                "db_spans": db_spans,
-                "avg_db_ms": round2(avg_db_ms),
-                "total_logs": total_logs,
-                "error_logs": error_logs,
-                "total_metrics": m.len(),
-            },
-            "buckets": buckets,
-            "routes": routes,
-            "engine": {
-                "wal_appended_bytes": metric_u64("rizzdb_wal_appended_bytes_total"),
-                "wal_retained_bytes": metric_u64("rizzdb_wal_retained_bytes"),
-                "wal_segment_size_bytes": metric_u64("rizzdb_wal_segment_size_bytes"),
-                "lsm_flushes": metric_u64("rizzdb_lsm_flushes_total"),
-                "lsm_flush_bytes": metric_u64("rizzdb_lsm_flush_bytes_total"),
-                "lsm_compactions": metric_u64("rizzdb_lsm_compactions_total"),
-                "lsm_compaction_bytes": metric_u64("rizzdb_lsm_compaction_bytes_total"),
-                "lsm_memtable_bytes": metric_u64("rizzdb_lsm_memtable_bytes"),
-                "lsm_write_buffer_bytes": metric_u64("rizzdb_lsm_write_buffer_bytes"),
-                "lsm_open_run_files": metric_u64("rizzdb_lsm_open_run_files"),
-                "lsm_max_open_runs": metric_u64("rizzdb_lsm_max_open_runs"),
-                "cache_hit_pct": round2(cache_hit_pct),
-                "cache_bytes": metric_u64("rizzdb_block_cache_bytes"),
-                "cache_capacity_bytes": metric_u64("rizzdb_block_cache_capacity_bytes"),
-                "cache_blocks": metric_u64("rizzdb_block_cache_blocks"),
-                "cache_hits": cache_hits,
-                "cache_misses": cache_misses,
-                "cache_evictions": metric_u64("rizzdb_block_cache_evictions_total"),
-                "query_memory_used_bytes": metric_u64("rizzdb_query_memory_used_bytes"),
-                "query_memory_limit_bytes": m.get("rizzdb_query_memory_limit_bytes").map(|v| *v as u64),
-                "index_scans": metric_u64("rizzdb_index_scans_total"),
-                "index_representation_bytes": metric_u64("rizzdb_index_representation_bytes"),
-                "active_pins": metric_u64("rizzdb_server_connections_active"),
-                "gc_passes": metric_u64("rizzdb_gc_passes_total"),
-                "gc_versions_removed": metric_u64("rizzdb_gc_versions_removed_total"),
-                "scan_rows_examined": rows_examined,
-                "scan_rows_skipped": rows_skipped,
-                "zone_map_skip_pct": zone_map_skip_pct,
-                "status": if reachable { "healthy" } else { "warning" },
-                "status_reasons": if reachable { Vec::<&str>::new() } else { vec!["metrics endpoint unreachable"] },
-            },
-        })
+        self.otel
+            .overview(query_str, (&m, reachable, metrics_bytes))
     }
 
-    fn otel_traces(&self, query_str: &str) -> serde_json::Value {
-        let params = parse_query_params(query_str);
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(50)
-            .clamp(1, 200);
-        let q = params
-            .get("q")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let status_filter = params
-            .get("status")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let min_ms = params
-            .get("min_ms")
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let traces: Vec<serde_json::Value> = guard
-            .traces
-            .iter()
-            .rev()
-            .filter(|t| {
-                if !q.is_empty()
-                    && !t.route.to_ascii_lowercase().contains(&q)
-                    && !t.trace_id.to_ascii_lowercase().contains(&q)
-                {
-                    return false;
-                }
-                if status_filter == "error" && t.ok {
-                    return false;
-                }
-                if status_filter == "ok" && !t.ok {
-                    return false;
-                }
-                if min_ms > 0.0 && t.duration_ms < min_ms {
-                    return false;
-                }
-                true
-            })
-            .take(limit)
-            .map(|t| {
-                json!({
-                    "trace_id": t.trace_id,
-                    "service": "rizzdb-demo-shop",
-                    "name": format!("{} {}", t.method, t.route),
-                    "route": t.route,
-                    "http_status": t.http_status,
-                    "status": if t.ok { "ok" } else { "error" },
-                    "start_ms": t.start_ms,
-                    "duration_ms": round2(t.duration_ms),
-                    "span_count": 1 + t.db_span_count,
-                    "db_span_count": t.db_span_count,
-                })
-            })
-            .collect();
-        json!({ "traces": traces, "total": traces.len(), "has_more": false, "next_cursor": null })
+    fn otel_traces(&self, query_str: &str) -> Result<serde_json::Value, String> {
+        self.otel.list_traces(query_str)
     }
 
     fn otel_trace_detail(&self, trace_id: &str) -> Result<serde_json::Value, String> {
-        let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(t) = guard.traces.iter().find(|tr| tr.trace_id == trace_id) else {
-            return Err("trace not found".to_owned());
-        };
-        let mut spans = vec![json!({
-            "span_id": t.root_span_id,
-            "parent_span_id": "",
-            "service": "rizzdb-demo-shop",
-            "name": format!("{} {}", t.method, t.route),
-            "kind": 2,
-            "start_ms": t.start_ms,
-            "offset_ms": 0.0,
-            "duration_ms": round2(t.duration_ms),
-            "status": if t.ok { "ok" } else { "error" },
-            "status_code": if t.ok { 1 } else { 2 },
-            "http_method": t.method,
-            "http_route": t.route,
-            "http_status": t.http_status,
-            "db_system": "",
-            "db_statement": "",
-            "db_plan": "",
-            "attributes": { "http.route": t.route, "http.status_code": t.http_status },
-        })];
-        for s in guard.spans.iter().filter(|sp| sp.trace_id == trace_id) {
-            let offset_ms = s.start_ms.saturating_sub(t.start_ms) as f64;
-            spans.push(json!({
-                "span_id": s.span_id,
-                "parent_span_id": s.parent_span_id,
-                "service": "rizzdb-server",
-                "name": "pgwire.query",
-                "kind": 3,
-                "start_ms": s.start_ms,
-                "offset_ms": round2(offset_ms),
-                "duration_ms": round2(s.ms),
-                "status": if s.ok { "ok" } else { "error" },
-                "status_code": if s.ok { 1 } else { 2 },
-                "http_method": "",
-                "http_route": s.route,
-                "http_status": 0,
-                "db_system": "rizzdb",
-                "db_statement": s.sql,
-                "db_plan": "",
-                "attributes": { "db.rows": s.rows },
-            }));
-        }
-        Ok(json!({
-            "trace_id": trace_id,
-            "spans": spans,
-        }))
+        self.otel.get_trace(trace_id)
     }
 
-    fn otel_logs(&self, query_str: &str) -> serde_json::Value {
-        let params = parse_query_params(query_str);
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(50)
-            .clamp(1, 200);
-        let q = params
-            .get("q")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let sev = params
-            .get("severity")
-            .map(|s| s.trim().to_ascii_uppercase())
-            .unwrap_or_default();
-        let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        let logs: Vec<serde_json::Value> = guard
-            .logs
-            .iter()
-            .rev()
-            .filter(|l| {
-                if !q.is_empty()
-                    && !l.body.to_ascii_lowercase().contains(&q)
-                    && !l.trace_id.to_ascii_lowercase().contains(&q)
-                {
-                    return false;
-                }
-                if !sev.is_empty() && l.severity != sev {
-                    return false;
-                }
-                true
-            })
-            .take(limit)
-            .map(|l| {
-                json!({
-                    "id": l.id,
-                    "timestamp_ms": l.timestamp_ms,
-                    "service": "rizzdb-demo-shop",
-                    "severity_num": l.severity_num,
-                    "severity_text": l.severity,
-                    "severity": l.severity,
-                    "trace_id": l.trace_id,
-                    "span_id": l.span_id,
-                    "body": l.body,
-                    "attributes": l.attributes,
-                })
-            })
-            .collect();
-        json!({ "logs": logs, "total": logs.len(), "has_more": false, "next_cursor": null })
+    fn otel_logs(&self, query_str: &str) -> Result<serde_json::Value, String> {
+        self.otel.query_logs(query_str)
+    }
+
+    fn otel_metrics(&self, query_str: &str) -> Result<serde_json::Value, String> {
+        self.otel.query_metrics(query_str)
+    }
+
+    fn otel_retention(&self, body: &[u8]) -> Result<serde_json::Value, String> {
+        let parsed = if body.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .map_err(|e| format!("invalid JSON: {e}"))?
+        };
+        let cutoff_ns = parsed
+            .get("cutoff_ns")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                let secs = parsed
+                    .get("retention_secs")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_else(|| i64::try_from(self.otel.retention_secs()).unwrap_or(86_400));
+                crate::otel_pg::now_unix_ns().saturating_sub(secs.saturating_mul(1_000_000_000))
+            });
+        let rep = self.otel.enforce_retention(cutoff_ns)?;
+        Ok(json!({
+            "cutoff_ns": rep.cutoff_ns,
+            "deleted_spans": rep.deleted_spans,
+            "deleted_logs": rep.deleted_logs,
+            "deleted_metrics": rep.deleted_metrics,
+        }))
     }
 
     fn get_cart(
@@ -3572,10 +3262,73 @@ fn handle_pg_request(
             "/api/dashboard",
             json_res(app.analytics(query_str, &mut ctx)),
         ),
-        ("GET", "/api/otel/overview" | "/api/otel/summary" | "/api/otel/metrics") => (
-            "/api/otel/overview",
-            HttpResponse::json(200, "OK", app.otel_overview(query_str).to_string()),
+        ("POST", "/v1/traces" | "/v1/logs" | "/v1/metrics") => {
+            let resp = if req.body.len() > MAX_PUBLIC_OTLP_BYTES {
+                HttpResponse::json(
+                    413,
+                    "Payload Too Large",
+                    json!({
+                        "error": format!("OTLP payload exceeds public demo limit ({MAX_PUBLIC_OTLP_BYTES} bytes)")
+                    })
+                    .to_string(),
+                )
+            } else {
+                match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                    Ok(v) => {
+                        let res = match path {
+                            "/v1/traces" => app.otel.ingest_traces_json(&v),
+                            "/v1/logs" => app.otel.ingest_logs_json(&v),
+                            _ => app.otel.ingest_metrics_json(&v),
+                        };
+                        match res {
+                            Ok(accepted) => HttpResponse::json(
+                                200,
+                                "OK",
+                                json!({ "accepted": accepted }).to_string(),
+                            ),
+                            Err(e) => HttpResponse::json(
+                                500,
+                                "Internal Server Error",
+                                json!({ "error": e }).to_string(),
+                            ),
+                        }
+                    }
+                    Err(e) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("invalid OTLP JSON: {e}") }).to_string(),
+                    ),
+                }
+            };
+            (path, resp)
+        }
+        ("GET", "/api/otel/health") => (
+            "/api/otel/health",
+            HttpResponse::json(
+                200,
+                "OK",
+                json!({
+                    "status": "ok",
+                    "storage": "rizzdb-column",
+                    "retention_secs": app.otel.retention_secs(),
+                })
+                .to_string(),
+            ),
         ),
+        ("POST", "/api/otel/retention") => {
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                json_res(app.otel_retention(&req.body))
+            };
+            ("/api/otel/retention", resp)
+        }
+        ("GET", "/api/otel/overview" | "/api/otel/summary") => {
+            ("/api/otel/overview", json_res(app.otel_overview(query_str)))
+        }
+        ("GET", "/api/otel/metrics") => {
+            ("/api/otel/metrics", json_res(app.otel_metrics(query_str)))
+        }
         ("GET", p) if p.starts_with("/api/otel/traces/") => {
             let tid = percent_decode(p.trim_start_matches("/api/otel/traces/"));
             (
@@ -3583,14 +3336,10 @@ fn handle_pg_request(
                 json_res(app.otel_trace_detail(&tid)),
             )
         }
-        ("GET", "/api/otel/traces" | "/api/otel/spans") => (
-            "/api/otel/traces",
-            HttpResponse::json(200, "OK", app.otel_traces(query_str).to_string()),
-        ),
-        ("GET", "/api/otel/logs") => (
-            "/api/otel/logs",
-            HttpResponse::json(200, "OK", app.otel_logs(query_str).to_string()),
-        ),
+        ("GET", "/api/otel/traces" | "/api/otel/spans") => {
+            ("/api/otel/traces", json_res(app.otel_traces(query_str)))
+        }
+        ("GET", "/api/otel/logs") => ("/api/otel/logs", json_res(app.otel_logs(query_str))),
         ("GET", "/api/session") => (
             "/api/session",
             json_res(app.session_customer(Some(1), &mut ctx)),
@@ -3759,14 +3508,6 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
 }
 
 fn round2(v: f64) -> f64 {

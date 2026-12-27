@@ -59,3 +59,5 @@ rizzdb-txn -> rizzdb-store (normal)
 rizzdb-store -> rizzdb-lsm (normal)
 rizzdb-store -> rizzdb-txn (normal) // VIOLATION: store sits below txn
 rizzdb-query -> rizzdb-store (normal) // VIOLATION: query goes through txn, not store directly
+rizzdb-bench -> rizzdb-otel (normal) // VIOLATION: zero workspace crates may depend on experimental crates
+rizzdb-core -> rizzlang-slab-cache (normal) // VIOLATION: zero workspace crates may depend on experimental crates

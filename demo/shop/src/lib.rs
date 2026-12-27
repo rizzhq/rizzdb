@@ -6,6 +6,7 @@
 
 pub mod facets;
 pub mod http_server;
+pub mod otel_pg;
 pub mod pg_pool;
 pub mod pg_shop;
 pub mod seed;

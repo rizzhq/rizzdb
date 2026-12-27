@@ -14,7 +14,6 @@ rizzdb-log.workspace = true
 rizzdb-txn.workspace = true
 rizzdb-query.workspace = true
 rizzdb-lsm.workspace = true
-rizzdb-otel.workspace = true
 rizzdb = { workspace = true, default-features = false }
 
 rand.workspace = true

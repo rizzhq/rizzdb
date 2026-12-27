@@ -151,7 +151,12 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 ///
 /// Experimental crates under `experimental/` (`EXPERIMENTAL_CRATES`) are outside the root
 /// workspace and forbidden from production core crates (`rizzdb`, `rizzdb-server`, engine layers).
-const EXPERIMENTAL_CRATES: [&str; 3] = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"];
+const EXPERIMENTAL_CRATES: [&str; 4] = [
+    "rizzdb-events",
+    "rizzdb-http",
+    "rizzdb-otel",
+    "rizzlang-slab-cache",
+];
 
 pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
     ("xtask", &[], &[]),
@@ -227,7 +232,6 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
             "rizzdb-log",
             "rizzdb-lsm",
             "rizzdb-model",
-            "rizzdb-otel",
             "rizzdb-query",
             "rizzdb-txn",
         ],

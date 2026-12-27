@@ -4,7 +4,7 @@
 Runs the identical storefront + administration OLTP and live HTAP workload across engines,
 verifies exact result agreement (`results_agree`), measures per-scenario latency percentiles
 (p50/p95/p99 ms) and throughput, and optionally exports OTLP/HTTP JSON traces and metrics
-to a `rizzdb-otel` collector (`--otlp-endpoint`).
+to an OTLP/HTTP JSON collector (`--otlp-endpoint`, e.g., `demo/shop` `/v1/{traces,metrics}`).
 """
 
 from __future__ import annotations

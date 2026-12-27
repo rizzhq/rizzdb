@@ -136,17 +136,6 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "otel-probe",
-        &[
-            "--dir",
-            "--spans",
-            "--logs",
-            "--metrics",
-            "--batch",
-            "--reps",
-        ],
-    ),
-    (
         "recovery",
         &["--rows", "--storage", "--dirty-updates", "--runs"],
     ),
@@ -728,19 +717,6 @@ fn main() {
             } else {
                 println!("{}", report.render());
             }
-        }
-        Some("otel-probe") => {
-            let dir = str_arg("--dir").expect("--dir <directory for otel-probe>");
-            let opts = rizzdb_bench::otel_probe::OtelProbeOpts {
-                spans: usize::try_from(arg("--spans", 20_000)).expect("spans"),
-                logs: usize::try_from(arg("--logs", 20_000)).expect("logs"),
-                metrics: usize::try_from(arg("--metrics", 40_000)).expect("metrics"),
-                batch_size: usize::try_from(arg("--batch", 500)).expect("batch"),
-                reps: usize::try_from(arg("--reps", 25)).expect("reps"),
-            };
-            let report =
-                rizzdb_bench::otel_probe::run_otel_probe(std::path::Path::new(&dir), &opts);
-            print!("{}", report.render());
         }
         Some("index-recovery") => {
             let dir = str_arg("--dir").expect("--dir <directory for index-recovery>");

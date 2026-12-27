@@ -20,7 +20,6 @@ pub mod index_recovery;
 pub mod ltm;
 pub mod ltm_oracle;
 pub mod oltp_embedded;
-pub mod otel_probe;
 pub mod peak;
 pub mod recovery;
 pub mod shadow;

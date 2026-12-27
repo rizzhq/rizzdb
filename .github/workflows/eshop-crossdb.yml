@@ -47,11 +47,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
-      - name: Build release rizzdb-server and experimental rizzdb-otel
+      - name: Build release rizzdb-server and rizzdb-demo-shop
         run: |
-          cargo build --release -p rizzdb-server --bin rizzdb-server
-          cargo build --release --manifest-path experimental/Cargo.toml -p rizzdb-otel --bin rizzdb-otel
-      - name: Run 3-way e-shop cross-DB benchmark with live rizzdb-otel collector
+          cargo build --release -p rizzdb-server --bin rizzdb-server -p rizzdb-demo-shop --bin rizzdb-demo-shop
+      - name: Run 3-way e-shop cross-DB benchmark with live pgwire OTLP collector
         env:
           PGHOST: 127.0.0.1
           PGPORT: "5432"
@@ -61,9 +60,14 @@ jobs:
         run: |
           set -euo pipefail
           OTEL_DIR=$(mktemp -d)
-          ./experimental/target/release/rizzdb-otel --data "$OTEL_DIR" --listen 127.0.0.1:4318 &
+          ./target/release/rizzdb-server --data "$OTEL_DIR" --listen 127.0.0.1:15432 &
+          OTEL_DB_PID=$!
+          sleep 1
+          ./target/release/rizzdb-demo-shop \
+            --database-url "postgres://rizzdb@127.0.0.1:15432/rizzdb?sslmode=disable" \
+            --addr 127.0.0.1:4318 &
           OTEL_PID=$!
-          trap 'kill "$OTEL_PID" 2>/dev/null || true' EXIT
+          trap 'kill "$OTEL_PID" "$OTEL_DB_PID" 2>/dev/null || true' EXIT
           sleep 1
           python3 scripts/bench/eshop_crossdb.py \
             --engines rizzdb-pgwire,postgres,sqlite \
