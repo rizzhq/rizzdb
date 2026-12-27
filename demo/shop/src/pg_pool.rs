@@ -582,6 +582,12 @@ impl PgPool {
         Ok(pool)
     }
 
+    /// Maximum concurrent `pgwire` connections configured for this pool.
+    #[must_use]
+    pub fn max_conns(&self) -> usize {
+        self.cfg.pool_size
+    }
+
     /// Drops all idle sockets from the pool (e.g. after detecting a server restart).
     pub fn discard_idle(&self) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,10 +78,12 @@ struct RecordedSpan {
     sql: String,
     ms: f64,
     rows: usize,
-    start_ms: u64,
+    start_ns: u64,
     route: String,
     ok: bool,
 }
+
+type TimedQueryOut = (Result<PgResult, String>, RecordedSpan, serde_json::Value);
 
 /// Stateless web application state backed exclusively by a [`PgPool`] to `rizzdb-server`.
 pub struct PgShopApp {
@@ -250,7 +252,7 @@ impl PgShopApp {
             .to_string(),
         });
         for sp in ctx.sql_spans {
-            let sp_start_ns = (sp.start_ms as i64).saturating_mul(1_000_000);
+            let sp_start_ns = (sp.start_ns as i64).max(start_ns);
             let sp_dur_us = (sp.ms * 1_000.0).max(0.0) as i64;
             let sp_end_ns = sp_start_ns.saturating_add(sp_dur_us.saturating_mul(1_000));
             spans.push(SpanRow {
@@ -293,13 +295,13 @@ impl PgShopApp {
         self.otel.record_async(spans, logs);
     }
 
-    fn timed_query(
+    fn execute_timed_one(
         &self,
         route: &str,
         sql: &str,
-        ctx: &mut RequestTraceCtx,
-    ) -> Result<PgResult, String> {
-        let start_ms = now_unix_ms();
+        trace_id: &str,
+        parent_span_id: &str,
+    ) -> (Result<PgResult, String>, RecordedSpan, serde_json::Value) {
         let start_ns = now_unix_ns();
         let t0 = Instant::now();
         let res = self.pool.query(sql);
@@ -308,25 +310,91 @@ impl PgShopApp {
             Ok(r) => (r.rows.len(), true),
             Err(_) => (0, false),
         };
-        let span_id = self.next_hex_id(16);
-        ctx.sql_spans.push(RecordedSpan {
-            trace_id: ctx.trace_id.clone(),
-            span_id,
-            parent_span_id: ctx.root_span_id.clone(),
+        let span = RecordedSpan {
+            trace_id: trace_id.to_owned(),
+            span_id: self.next_hex_id(16),
+            parent_span_id: parent_span_id.to_owned(),
             sql: sql.to_owned(),
             ms,
             rows,
-            start_ms,
+            start_ns,
             route: route.to_owned(),
             ok,
-        });
-        ctx.query_json.push(json!({
+        };
+        let qjson = json!({
             "sql": sql,
             "ms": round3(ms),
             "rows": rows,
             "start_unix_ns": start_ns.to_string(),
-        }));
+        });
+        (res, span, qjson)
+    }
+
+    fn timed_query(
+        &self,
+        route: &str,
+        sql: &str,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<PgResult, String> {
+        let (res, span, qjson) =
+            self.execute_timed_one(route, sql, &ctx.trace_id, &ctx.root_span_id);
+        ctx.sql_spans.push(span);
+        ctx.query_json.push(qjson);
         res
+    }
+
+    /// Executes independent read-only SQL queries concurrently across up to 4 pooled `pgwire`
+    /// connections, returning results in input order while recording overlapping OTel spans.
+    fn timed_queries_parallel(
+        &self,
+        route: &str,
+        sqls: &[String],
+        ctx: &mut RequestTraceCtx,
+    ) -> Vec<Result<PgResult, String>> {
+        let workers = sqls.len().min(self.pool.max_conns().clamp(1, 4));
+        if workers <= 1 {
+            return sqls
+                .iter()
+                .map(|sql| self.timed_query(route, sql, ctx))
+                .collect();
+        }
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<TimedQueryOut>>> =
+            (0..sqls.len()).map(|_| Mutex::new(None)).collect();
+        let trace_id = ctx.trace_id.as_str();
+        let parent_span_id = ctx.root_span_id.as_str();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= sqls.len() {
+                            break;
+                        }
+                        let out =
+                            self.execute_timed_one(route, &sqls[idx], trace_id, parent_span_id);
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                    }
+                });
+            }
+        });
+        let mut results = Vec::with_capacity(sqls.len());
+        let mut traces: Vec<(u64, RecordedSpan, serde_json::Value)> =
+            Vec::with_capacity(sqls.len());
+        for slot in slots {
+            let (res, span, qjson) = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every parallel query slot populated");
+            traces.push((span.start_ns, span, qjson));
+            results.push(res);
+        }
+        traces.sort_by_key(|(start_ns, _, _)| *start_ns);
+        for (_, span, qjson) in traces {
+            ctx.sql_spans.push(span);
+            ctx.query_json.push(qjson);
+        }
+        results
     }
 
     fn health(&self, ctx: &mut RequestTraceCtx) -> Result<serde_json::Value, String> {
@@ -632,30 +700,85 @@ impl PgShopApp {
             _ => "ORDER BY rating_tenths DESC, id DESC",
         };
 
-        let list_sql = format!(
-            "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months \
-             FROM products{where_sql} {order_sql} LIMIT {limit} OFFSET {offset}"
-        );
-        let rows_res = self.timed_query("/api/products", &list_sql, ctx)?;
+        let brand_where = build_where(Some("brand"));
+        let color_where = build_where(Some("color"));
+        let warranty_where = build_where(Some("warranty"));
+        let stock_where = build_where(Some("in_stock"));
+        let rating_where = build_where(Some("rating"));
+        let price_where = build_where(Some("price"));
+        let cat_where = build_where(Some("category"));
 
-        let count_sql = format!("SELECT COUNT(*) AS c FROM products{where_sql}");
-        let total = self
-            .timed_query("/api/products", &count_sql, ctx)?
+        let mut sqls = vec![
+            format!(
+                "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months \
+                 FROM products{where_sql} {order_sql} LIMIT {limit} OFFSET {offset}"
+            ),
+            format!("SELECT COUNT(*) AS c FROM products{where_sql}"),
+            format!(
+                "SELECT brand, COUNT(*) AS cnt FROM products{brand_where} GROUP BY brand ORDER BY cnt DESC LIMIT 12"
+            ),
+            format!(
+                "SELECT color, COUNT(*) AS cnt FROM products{color_where} GROUP BY color ORDER BY cnt DESC LIMIT 12"
+            ),
+            format!(
+                "SELECT warranty_months, COUNT(*) AS cnt FROM products{warranty_where} GROUP BY warranty_months ORDER BY warranty_months ASC"
+            ),
+            format!(
+                "SELECT in_stock, COUNT(*) AS cnt FROM products{stock_where} GROUP BY in_stock"
+            ),
+            format!(
+                "SELECT \
+                 SUM(CASE WHEN rating_tenths >= 45 THEN 1 ELSE 0 END) AS r45, \
+                 SUM(CASE WHEN rating_tenths >= 40 THEN 1 ELSE 0 END) AS r40, \
+                 SUM(CASE WHEN rating_tenths >= 35 THEN 1 ELSE 0 END) AS r35 \
+                 FROM products{rating_where}"
+            ),
+            format!(
+                "SELECT MIN(price_cents) AS mn, MAX(price_cents) AS mx FROM products{price_where}"
+            ),
+            format!(
+                "SELECT category_id, COUNT(*) AS cnt FROM products{cat_where} GROUP BY category_id ORDER BY category_id ASC"
+            ),
+        ];
+
+        // Category-specific JSON text & boolean facet queries run in the same parallel batch.
+        let mut text_keys: Vec<&'static str> = Vec::new();
+        let mut bool_keys: Vec<&'static str> = Vec::new();
+        if let Some(schema) = cat_schema {
+            for tf in schema.text_facets {
+                let fw = build_where(Some(tf.key));
+                sqls.push(format!(
+                    "SELECT specs->>'{}' AS v, COUNT(*) AS cnt FROM products{fw} GROUP BY specs->>'{}' ORDER BY cnt DESC LIMIT 12",
+                    tf.path, tf.path
+                ));
+                text_keys.push(tf.key);
+            }
+            for bf in schema.bool_facets {
+                let fw = build_where(Some(bf.key));
+                sqls.push(format!(
+                    "SELECT specs->>'{}' AS v, COUNT(*) AS cnt FROM products{fw} GROUP BY specs->>'{}'",
+                    bf.path, bf.path
+                ));
+                bool_keys.push(bf.key);
+            }
+        }
+
+        let mut results = self
+            .timed_queries_parallel("/api/products", &sqls, ctx)
+            .into_iter();
+
+        let rows_res = results.next().expect("list query")?;
+        let total = results
+            .next()
+            .expect("count query")?
             .rows
             .first()
             .and_then(|r| r.get_i64("c"))
             .unwrap_or(0);
 
-        // Disjunctive shared facets.
-        let brand_where = build_where(Some("brand"));
-        let brand_facets = self
-            .timed_query(
-                "/api/products",
-                &format!(
-                    "SELECT brand, COUNT(*) AS cnt FROM products{brand_where} GROUP BY brand ORDER BY cnt DESC LIMIT 12"
-                ),
-                ctx,
-            )
+        let brand_facets = results
+            .next()
+            .expect("brand facet")
             .map(|r| {
                 r.rows
                     .iter()
@@ -669,15 +792,9 @@ impl PgShopApp {
             })
             .unwrap_or_default();
 
-        let color_where = build_where(Some("color"));
-        let color_facets = self
-            .timed_query(
-                "/api/products",
-                &format!(
-                    "SELECT color, COUNT(*) AS cnt FROM products{color_where} GROUP BY color ORDER BY cnt DESC LIMIT 12"
-                ),
-                ctx,
-            )
+        let color_facets = results
+            .next()
+            .expect("color facet")
             .map(|r| {
                 r.rows
                     .iter()
@@ -693,15 +810,9 @@ impl PgShopApp {
             })
             .unwrap_or_default();
 
-        let warranty_where = build_where(Some("warranty"));
-        let warranty_facets = self
-            .timed_query(
-                "/api/products",
-                &format!(
-                    "SELECT warranty_months, COUNT(*) AS cnt FROM products{warranty_where} GROUP BY warranty_months ORDER BY warranty_months ASC"
-                ),
-                ctx,
-            )
+        let warranty_facets = results
+            .next()
+            .expect("warranty facet")
             .map(|r| {
                 r.rows
                     .iter()
@@ -715,16 +826,9 @@ impl PgShopApp {
             })
             .unwrap_or_default();
 
-        let stock_where = build_where(Some("in_stock"));
         let mut stock_true = 0i64;
         let mut stock_false = 0i64;
-        if let Ok(r) = self.timed_query(
-            "/api/products",
-            &format!(
-                "SELECT in_stock, COUNT(*) AS cnt FROM products{stock_where} GROUP BY in_stock"
-            ),
-            ctx,
-        ) {
+        if let Ok(r) = results.next().expect("stock facet") {
             for row in &r.rows {
                 let cnt = row.get_i64("cnt").unwrap_or(0);
                 match row.get_str("in_stock").unwrap_or("") {
@@ -734,21 +838,11 @@ impl PgShopApp {
             }
         }
 
-        let rating_where = build_where(Some("rating"));
         let mut r45 = 0i64;
         let mut r40 = 0i64;
         let mut r35 = 0i64;
-        if let Ok(r) = self.timed_query(
-            "/api/products",
-            &format!(
-                "SELECT \
-                 SUM(CASE WHEN rating_tenths >= 45 THEN 1 ELSE 0 END) AS r45, \
-                 SUM(CASE WHEN rating_tenths >= 40 THEN 1 ELSE 0 END) AS r40, \
-                 SUM(CASE WHEN rating_tenths >= 35 THEN 1 ELSE 0 END) AS r35 \
-                 FROM products{rating_where}"
-            ),
-            ctx,
-        ) && let Some(row) = r.rows.first()
+        if let Ok(r) = results.next().expect("rating facet")
+            && let Some(row) = r.rows.first()
         {
             r45 = row.get_i64("r45").unwrap_or(0);
             r40 = row.get_i64("r40").unwrap_or(0);
@@ -760,32 +854,23 @@ impl PgShopApp {
             json!({ "min": 35, "min_tenths": 35, "label": "3.5★ & up", "count": r35 }),
         ];
 
-        let price_where = build_where(Some("price"));
-        let (min_cents, max_cents) = self
-            .timed_query(
-                "/api/products",
-                &format!(
-                    "SELECT MIN(price_cents) AS mn, MAX(price_cents) AS mx FROM products{price_where}"
-                ),
-                ctx,
-            )
+        let (min_cents, max_cents) = results
+            .next()
+            .expect("price facet")
             .ok()
             .and_then(|r| {
-                r.rows
-                    .first()
-                    .map(|row| (row.get_i64("mn").unwrap_or(0), row.get_i64("mx").unwrap_or(0)))
+                r.rows.first().map(|row| {
+                    (
+                        row.get_i64("mn").unwrap_or(0),
+                        row.get_i64("mx").unwrap_or(0),
+                    )
+                })
             })
             .unwrap_or((0, 0));
 
-        let cat_where = build_where(Some("category"));
-        let category_facets = self
-            .timed_query(
-                "/api/products",
-                &format!(
-                    "SELECT category_id, COUNT(*) AS cnt FROM products{cat_where} GROUP BY category_id ORDER BY category_id ASC"
-                ),
-                ctx,
-            )
+        let category_facets = results
+            .next()
+            .expect("category facet")
             .map(|r| {
                 r.rows
                     .iter()
@@ -803,61 +888,44 @@ impl PgShopApp {
             })
             .unwrap_or_default();
 
-        // Category-specific JSON text & boolean facet counts when viewing a category.
         let mut text_facets = serde_json::Map::new();
+        for key in text_keys {
+            let vals = results
+                .next()
+                .expect("text facet")
+                .map(|r| {
+                    r.rows
+                        .iter()
+                        .filter_map(|row| {
+                            let v = row.get_str("v")?;
+                            if v.is_empty() {
+                                return None;
+                            }
+                            Some(json!({
+                                "value": v,
+                                "count": row.get_i64("cnt").unwrap_or(0),
+                            }))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            text_facets.insert(key.to_owned(), json!(vals));
+        }
+
         let mut bool_facets = serde_json::Map::new();
-        if let Some(schema) = cat_schema {
-            for tf in schema.text_facets {
-                let fw = build_where(Some(tf.key));
-                let vals = self
-                    .timed_query(
-                        "/api/products",
-                        &format!(
-                            "SELECT specs->>'{}' AS v, COUNT(*) AS cnt FROM products{fw} GROUP BY specs->>'{}' ORDER BY cnt DESC LIMIT 12",
-                            tf.path, tf.path
-                        ),
-                        ctx,
-                    )
-                    .map(|r| {
-                        r.rows
-                            .iter()
-                            .filter_map(|row| {
-                                let v = row.get_str("v")?;
-                                if v.is_empty() {
-                                    return None;
-                                }
-                                Some(json!({
-                                    "value": v,
-                                    "count": row.get_i64("cnt").unwrap_or(0),
-                                }))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                text_facets.insert(tf.key.to_owned(), json!(vals));
-            }
-            for bf in schema.bool_facets {
-                let fw = build_where(Some(bf.key));
-                let mut t_cnt = 0i64;
-                let mut f_cnt = 0i64;
-                if let Ok(r) = self.timed_query(
-                    "/api/products",
-                    &format!(
-                        "SELECT specs->>'{}' AS v, COUNT(*) AS cnt FROM products{fw} GROUP BY specs->>'{}'",
-                        bf.path, bf.path
-                    ),
-                    ctx,
-                ) {
-                    for row in &r.rows {
-                        let cnt = row.get_i64("cnt").unwrap_or(0);
-                        match row.get_str("v").unwrap_or("") {
-                            "true" | "t" | "1" => t_cnt += cnt,
-                            _ => f_cnt += cnt,
-                        }
+        for key in bool_keys {
+            let mut t_cnt = 0i64;
+            let mut f_cnt = 0i64;
+            if let Ok(r) = results.next().expect("bool facet") {
+                for row in &r.rows {
+                    let cnt = row.get_i64("cnt").unwrap_or(0);
+                    match row.get_str("v").unwrap_or("") {
+                        "true" | "t" | "1" => t_cnt += cnt,
+                        _ => f_cnt += cnt,
                     }
                 }
-                bool_facets.insert(bf.key.to_owned(), json!({ "true": t_cnt, "false": f_cnt }));
             }
+            bool_facets.insert(key.to_owned(), json!({ "true": t_cnt, "false": f_cnt }));
         }
 
         let products: Vec<serde_json::Value> = rows_res.rows.iter().map(product_row_json).collect();
@@ -1453,7 +1521,6 @@ impl PgShopApp {
         self.ensure_watermarks()?;
         let mut conn = self.pool.begin()?;
         let t0 = Instant::now();
-        let start_ms = now_unix_ms();
         let start_ns = now_unix_ns();
 
         let sel = conn.query(&format!(
@@ -1538,7 +1605,7 @@ impl PgShopApp {
             sql: sql_desc.to_owned(),
             ms,
             rows: resolved.len(),
-            start_ms,
+            start_ns,
             route: "/api/checkout".to_owned(),
             ok: true,
         });
