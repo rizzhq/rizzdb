@@ -1041,3 +1041,24 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_pool_reports_configured_max_conns() {
+        let mut cfg = PgConfig::parse_url("postgres://rizzdb@127.0.0.1:5432/rizzdb").unwrap();
+        cfg.pool_size = 6;
+        let pool = PgPool::new_lazy(cfg);
+        assert_eq!(pool.max_conns(), 6);
+    }
+
+    #[test]
+    fn base64_roundtrip() {
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"rizzdb-pgwire"] {
+            let encoded = b64_encode(sample);
+            assert_eq!(b64_decode(&encoded).as_deref(), Some(sample));
+        }
+    }
+}
