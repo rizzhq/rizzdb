@@ -793,6 +793,9 @@ impl Aggregate {
             Err(Error::NumericOverflow) => return Ok(KernelOutcome::Overflow),
             Err(e) => return Err(e),
         };
+        // Release the folding meter before reserving the finished output batch so folding tables
+        // and output columns are never charged concurrently (`ADR-0080`).
+        drop(mem);
         let mut held = Reservation::new(env.rc);
         if let Some(b) = &out
             && env.rc.metered()
@@ -987,6 +990,8 @@ impl Aggregate {
         Ok(RowsOutcome::Done(Box::new(FinishedGroupsIter {
             groups: groups.into_iter(),
             types: &self.types,
+            pending: None,
+            rc: env.rc,
             _held: held,
         })))
     }
@@ -1025,6 +1030,8 @@ impl Aggregate {
                 return Ok(Box::new(FinishedGroupsIter {
                     groups: vec![(Vec::new(), empty_states)].into_iter(),
                     types: &self.types,
+                    pending: None,
+                    rc: env.rc,
                     _held: Reservation::new(env.rc),
                 }));
             }
@@ -1128,11 +1135,14 @@ impl Iterator for HeldBatches<'_> {
     }
 }
 
-/// Streams finalized `(key, Vec<AggState>)` groups in [`select::OUT_BATCH_ROWS`] batches.
+/// Streams finalized `(key, Vec<AggState>)` groups in metered [`crate::spill::MeteredBatchBuilder`]
+/// batches (`ADR-0080`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct FinishedGroupsIter<'a> {
     groups: std::vec::IntoIter<(Vec<Value>, Vec<AggState>)>,
     types: &'a [DataType],
+    pending: Option<Vec<Value>>,
+    rc: &'a dyn rizzdb_core::ctx::Resources,
     _held: Reservation<'a>,
 }
 
@@ -1140,37 +1150,39 @@ impl Iterator for FinishedGroupsIter<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut cols: Vec<Column> = self
-            .types
-            .iter()
-            .map(|t| Column::with_capacity(*t, 16))
-            .collect();
-        let mut count = 0usize;
-        let mut batch_bytes = 0usize;
-        while count < select::OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
-            let Some((key, states)) = self.groups.next() else {
-                break;
+        let mut builder = crate::spill::MeteredBatchBuilder::new(self.types, self.rc);
+        while !builder.is_full() {
+            if let Err(e) = self.rc.check_cancel() {
+                return Some(Err(e));
+            }
+            let row = if let Some(row) = self.pending.take() {
+                row
+            } else {
+                let Some((key, states)) = self.groups.next() else {
+                    break;
+                };
+                let mut row = key;
+                for s in states {
+                    match s.finish() {
+                        Ok(v) => row.push(v),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                row
             };
-            let mut row = key;
-            for s in states {
-                match s.finish() {
-                    Ok(v) => row.push(v),
-                    Err(e) => return Some(Err(e)),
+            match builder.try_reserve(crate::spill::row_bytes(&row)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.pending = Some(row);
+                    break;
                 }
+                Err(e) => return Some(Err(e)),
             }
-            batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&row));
-            for (c, v) in cols.iter_mut().zip(&row) {
-                if let Err(message) = c.try_push(v) {
-                    return Some(Err(Error::InvalidQuery { message }));
-                }
+            if let Err(e) = builder.push_row(&row) {
+                return Some(Err(e));
             }
-            count += 1;
         }
-        if count == 0 {
-            None
-        } else {
-            Some(Ok(ResultBatch::new(cols)))
-        }
+        builder.finish().map(Ok)
     }
 }
 
@@ -1251,11 +1263,13 @@ impl<'a> SpilledAggregateIter<'a> {
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut reader = sf.reader()?;
         let mut rows_seen = 0u64;
+        let mut max_row_bytes = 0usize;
         while let Some(row) = reader.next_row()? {
             if rows_seen.is_multiple_of(256) {
                 self.rc.check_cancel()?;
             }
             rows_seen += 1;
+            max_row_bytes = max_row_bytes.max(crate::spill::row_bytes(&row));
             let key: Vec<Value> = row[..self.agg.groups].to_vec();
             let set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
             let gid = match index.get(&set) {
@@ -1304,10 +1318,21 @@ impl<'a> SpilledAggregateIter<'a> {
                     return Err(e);
                 }
             }
+            if metered
+                && groups.len() > 1
+                && self
+                    .rc
+                    .remaining_bytes()
+                    .is_some_and(|rem| rem < max_row_bytes.saturating_add(4096))
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(FinishedGroupsIter {
             groups: groups.into_iter(),
             types: &self.agg.types,
+            pending: None,
+            rc: self.rc,
             _held: held,
         }))
     }
@@ -1349,6 +1374,7 @@ struct SortedAggIter<'a> {
     base: std::iter::Peekable<crate::spill::SortedRowIter<'a>>,
     /// One sorted `(group_key..., arg_val[, delim_val][, order_keys...])` stream per `DISTINCT` aggregate index.
     distinct_streams: Vec<(usize, std::iter::Peekable<crate::spill::SortedRowIter<'a>>)>,
+    pending: Option<Vec<Value>>,
     rc: &'a dyn rizzdb_core::ctx::Resources,
 }
 
@@ -1449,6 +1475,7 @@ impl<'a> SortedAggIter<'a> {
             agg,
             base,
             distinct_streams,
+            pending: None,
             rc,
         })
     }
@@ -1577,36 +1604,29 @@ impl Iterator for SortedAggIter<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut cols: Vec<Column> = self
-            .agg
-            .types
-            .iter()
-            .map(|t| Column::with_capacity(*t, 16))
-            .collect();
-        let mut count = 0usize;
-        let mut batch_bytes = 0usize;
-        while count < select::OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
+        let mut builder = crate::spill::MeteredBatchBuilder::new(&self.agg.types, self.rc);
+        while !builder.is_full() {
             if let Err(e) = self.rc.check_cancel() {
                 return Some(Err(e));
             }
-            match self.next_group_row() {
-                Ok(Some(row)) => {
-                    batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&row));
-                    for (c, v) in cols.iter_mut().zip(&row) {
-                        if let Err(message) = c.try_push(v) {
-                            return Some(Err(Error::InvalidQuery { message }));
-                        }
-                    }
-                    count += 1;
+            let row = if let Some(row) = self.pending.take() {
+                row
+            } else {
+                match self.next_group_row() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(e) => return Some(Err(e)),
                 }
-                Ok(None) => break,
+            };
+            match builder.try_push_row(&row) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.pending = Some(row);
+                    break;
+                }
                 Err(e) => return Some(Err(e)),
             }
         }
-        if count == 0 {
-            None
-        } else {
-            Some(Ok(ResultBatch::new(cols)))
-        }
+        builder.finish().map(Ok)
     }
 }

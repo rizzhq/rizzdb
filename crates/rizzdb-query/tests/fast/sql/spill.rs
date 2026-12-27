@@ -3403,3 +3403,171 @@ fn filter_null_bool_correlated_group_by_and_subquery_reorder_guards() {
         );
     }
 }
+
+fn run_metered_batch_builder_suite(label: &str, suffix: &str) {
+    let vfs = Arc::new(SimVfs::new(0x9C07_0001));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+
+    execute_sql(
+        &engine,
+        &format!(
+            "CREATE TABLE wide (id INT PRIMARY KEY, k INT NOT NULL, k2 INT NOT NULL, tag TEXT NOT NULL, pad TEXT NOT NULL){suffix}"
+        ),
+    )
+    .expect("create wide");
+    execute_sql(
+        &engine,
+        &format!(
+            "CREATE TABLE skew_l (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL){suffix}"
+        ),
+    )
+    .expect("create skew_l");
+    execute_sql(
+        &engine,
+        &format!(
+            "CREATE TABLE skew_r (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL){suffix}"
+        ),
+    )
+    .expect("create skew_r");
+
+    let pad_w = "w".repeat(200);
+    let wide_vals: Vec<String> = (0..1200_i64)
+        .map(|i| {
+            let k = i % 240;
+            let k2 = (i * 3) % 40;
+            let tag = format!("tag-{:03}", i % 60);
+            format!("({i}, {k}, {k2}, '{tag}', 'p{i:04}-{pad_w}')")
+        })
+        .collect();
+    insert_chunked(&engine, "wide", &wide_vals);
+
+    // Skewed single-key tables with wide payloads to force ChunkedBnlPart + chunk halving.
+    let pad_s = "s".repeat(2048);
+    let skew_l_vals: Vec<String> = (0..90_i64)
+        .map(|i| format!("({i}, 7, 'SL-{i:03}-{pad_s}')"))
+        .collect();
+    let skew_r_vals: Vec<String> = (0..90_i64)
+        .map(|i| format!("({i}, 7, 'SR-{i:03}-{pad_s}')"))
+        .collect();
+    insert_chunked(&engine, "skew_l", &skew_l_vals);
+    insert_chunked(&engine, "skew_r", &skew_r_vals);
+
+    let tight_pool = QueryMemoryPool::new(256 * 1024);
+
+    // 1. SpilledDistinctIter + DenseSeen / DictCache metering with wide rows under tight pool.
+    for sql in [
+        "SELECT DISTINCT k, tag, pad FROM wide",
+        "SELECT DISTINCT k FROM wide",
+        "SELECT DISTINCT tag FROM wide",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, _, _) = stream_under_pool(&engine, &tight_pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "[{label}] DISTINCT mismatch on {sql}");
+    }
+
+    // 2. Multi-blocking-arm INTERSECT / EXCEPT / UNION lazy arm opening + MeteredBatchBuilder.
+    for sql in [
+        "(SELECT k, pad FROM wide WHERE id < 950 ORDER BY pad DESC) INTERSECT (SELECT k, pad FROM wide WHERE id >= 250 ORDER BY pad DESC)",
+        "(SELECT k, pad FROM wide WHERE id < 950) EXCEPT (SELECT k, pad FROM wide WHERE id >= 600)",
+        "(SELECT k, pad FROM wide WHERE id < 850) INTERSECT ALL (SELECT k, pad FROM wide WHERE id >= 250)",
+        "(SELECT k, pad FROM wide WHERE id < 800 ORDER BY pad DESC) UNION (SELECT k, pad FROM wide WHERE id >= 400 ORDER BY pad DESC)",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, _, _) = stream_under_pool(&engine, &tight_pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "[{label}] set-op mismatch on {sql}");
+    }
+
+    // 3. Aggregator dense caches (Int, Dict, IntDict, IntInt) + FinishedGroupsIter + SortedAggIter.
+    for sql in [
+        "SELECT k, COUNT(*), MIN(pad) FROM wide GROUP BY k",
+        "SELECT tag, COUNT(*), MAX(pad) FROM wide GROUP BY tag",
+        "SELECT k, tag, COUNT(*) FROM wide GROUP BY k, tag",
+        "SELECT k, k2, COUNT(*) FROM wide GROUP BY k, k2",
+        "SELECT k, COUNT(DISTINCT pad), STRING_AGG(DISTINCT tag, ',') FROM wide GROUP BY k",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, _, _) = stream_under_pool(&engine, &tight_pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "[{label}] aggregate mismatch on {sql}");
+    }
+
+    // 4. Skewed single-key join exercising ChunkedBnlPart + chunk halving + MeteredBatchBuilder.
+    for sql in [
+        "SELECT l.id, r.id FROM skew_l l INNER JOIN skew_r r ON l.k = r.k WHERE l.id < 20 AND r.id < 20",
+        "SELECT COUNT(*) FROM skew_l l LEFT JOIN skew_r r ON l.k = r.k AND l.id = r.id",
+        "SELECT COUNT(*) FROM skew_l l FULL JOIN skew_r r ON l.k = r.k AND l.id = r.id",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, _, _) = stream_under_pool(&engine, &tight_pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "[{label}] skewed BNL join mismatch on {sql}");
+    }
+
+    // 5. Mid-stream cancellation across SortedRowIter::InMemory, SortedSetOpIter, SpilledDistinctIter.
+    let large_pool = QueryMemoryPool::new(16 * 1024 * 1024);
+    for (pool_ref, sql) in [
+        (
+            &large_pool,
+            "SELECT id, pad FROM wide ORDER BY pad DESC, id ASC",
+        ),
+        (
+            &tight_pool,
+            "SELECT id, pad FROM wide ORDER BY pad DESC, id ASC",
+        ),
+        (
+            &tight_pool,
+            "(SELECT id, pad FROM wide WHERE id < 1100) INTERSECT (SELECT id, pad FROM wide WHERE id >= 100)",
+        ),
+        (&tight_pool, "SELECT DISTINCT id, pad FROM wide"),
+    ] {
+        let prep = prepare_sql(sql).expect("prepare cancel query");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = Arc::new(
+            Statement::new()
+                .with_cancel_flag(Arc::clone(&cancel))
+                .metered(Some(pool_ref)),
+        );
+        let cancelled_once = AtomicBool::new(false);
+        let ro = engine.begin_read_only();
+        let err = st
+            .run(&ro, || {
+                prep.stream_query(&ro, &[], |item| {
+                    if matches!(item, StreamItem::Batch(_))
+                        && !cancelled_once.swap(true, Ordering::SeqCst)
+                    {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            })
+            .expect_err("mid-stream cancel must abort query");
+        drop(ro);
+        assert!(
+            matches!(err, Error::QueryCancelled { .. }),
+            "[{label}] expected QueryCancelled on {sql}, got {err:?}"
+        );
+        assert_eq!(
+            pool_ref.used(),
+            0,
+            "[{label}] pool leaked after cancel on {sql}"
+        );
+    }
+
+    assert_no_query_spill_files(&vfs, label);
+}
+
+#[test]
+fn metered_batch_builder_lazy_set_op_bnl_halving_and_cancel_row() {
+    run_metered_batch_builder_suite("row", "");
+}
+
+#[test]
+fn metered_batch_builder_lazy_set_op_bnl_halving_and_cancel_column() {
+    run_metered_batch_builder_suite("column", " WITH (storage = 'column')");
+}

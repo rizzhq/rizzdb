@@ -199,9 +199,12 @@ enum Seen {
 }
 
 impl Seen {
-    fn spill_to_hashed(&mut self) {
+    fn spill_to_hashed(&mut self, mem: &crate::meter::Meter<'_>) {
         let prev = std::mem::replace(self, Self::Hashed(FxMap::default()));
         if let Self::Dense(dense) = prev {
+            // Release any over-allocated dense bitset headroom beyond `charged_pairs` so the
+            // hash set only carries exact `PAIR_BYTES * len` accounting (`ADR-0080`).
+            mem.release(dense.charged_extra);
             *self = Self::Hashed(dense.into_hashed());
         }
     }
@@ -218,7 +221,7 @@ impl Seen {
                 Self::Dense(d) => {
                     let g_idx = g as usize;
                     if !d.ensure_group(g_idx, mem) {
-                        self.spill_to_hashed();
+                        self.spill_to_hashed(mem);
                         continue;
                     }
                     if let Some(off) = bkey.checked_sub(d.bbase)
@@ -235,7 +238,7 @@ impl Seen {
                         return false;
                     }
                     if !d.try_expand(bkey, mem) {
-                        self.spill_to_hashed();
+                        self.spill_to_hashed(mem);
                         continue;
                     }
                 }
@@ -257,6 +260,7 @@ struct DictCache {
     dict: Arc<[Arc<str>]>,
     /// `0` = code not yet resolved into `Distinct::texts`, else `1 + key`.
     by_code: Vec<u64>,
+    charged_bytes: usize,
 }
 
 /// One `DISTINCT` aggregate's seen values.
@@ -279,13 +283,14 @@ impl Distinct {
     fn dict_by_code<'a>(
         last_dict: &'a mut Option<DictCache>,
         dict: &Arc<[Arc<str>]>,
+        mem: &crate::meter::Meter<'_>,
     ) -> &'a mut [u64] {
         let same = last_dict
             .as_ref()
             .is_some_and(|c| Arc::ptr_eq(&c.dict, dict));
         if !same {
             let mut carried = vec![0u64; dict.len()];
-            if let Some(prev) = last_dict.as_ref() {
+            let prev_charged = if let Some(prev) = last_dict.as_ref() {
                 let mut old = 0usize;
                 let prev_len = prev.dict.len();
                 for (code, s) in dict.iter().enumerate() {
@@ -297,10 +302,22 @@ impl Distinct {
                         old += 1;
                     }
                 }
+                prev.charged_bytes
+            } else {
+                0
+            };
+            let next_charged = carried
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u64>());
+            if next_charged > prev_charged {
+                mem.charge(next_charged - prev_charged);
+            } else if prev_charged > next_charged {
+                mem.release(prev_charged - next_charged);
             }
             *last_dict = Some(DictCache {
                 dict: Arc::clone(dict),
                 by_code: carried,
+                charged_bytes: next_charged,
             });
         }
         &mut last_dict.as_mut().expect("cached").by_code
@@ -572,7 +589,7 @@ impl Distinct {
                 }
                 let mut scratch_by_code = Vec::new();
                 let by_code: &mut [u64] = if d.extra().is_empty() {
-                    Self::dict_by_code(&mut self.last_dict, &d.dict)
+                    Self::dict_by_code(&mut self.last_dict, &d.dict, mem)
                 } else {
                     scratch_by_code.resize(d.dict.len() + d.extra().len(), 0);
                     &mut scratch_by_code
@@ -707,7 +724,7 @@ impl Distinct {
                 }
                 let mut scratch_by_code = Vec::new();
                 let by_code: &mut [u64] = if d.extra().is_empty() {
-                    Self::dict_by_code(&mut self.last_dict, &d.dict)
+                    Self::dict_by_code(&mut self.last_dict, &d.dict, mem)
                 } else {
                     scratch_by_code.resize(d.dict.len() + d.extra().len(), 0);
                     &mut scratch_by_code

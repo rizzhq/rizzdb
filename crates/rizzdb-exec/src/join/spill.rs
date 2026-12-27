@@ -371,62 +371,50 @@ pub(super) fn extract_batch_key_non_null(
 
 pub(super) fn read_owned_spill_batch(
     reader: &mut rizzdb_txn::OwnedSpillReader,
+    pending: &mut Option<Box<[Value]>>,
     types: &[DataType],
-    max_rows: usize,
+    rc: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<Option<ResultBatch>> {
-    let mut cols: Vec<Column> = types
-        .iter()
-        .map(|t| Column::with_capacity(*t, 16))
-        .collect();
-    let mut count = 0usize;
-    let mut batch_bytes = 0usize;
-    while count < max_rows && batch_bytes < crate::spill::OUT_BATCH_BYTES {
-        match reader.next_row()? {
-            Some(r) => {
-                batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&r));
-                for (c, v) in cols.iter_mut().zip(&r) {
-                    c.push(v);
-                }
-                count += 1;
-            }
-            None => break,
+    let mut builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+    while !builder.is_full() {
+        rc.check_cancel()?;
+        let row = match pending.take() {
+            Some(r) => r,
+            None => match reader.next_row()? {
+                Some(r) => r.into_boxed_slice(),
+                None => break,
+            },
+        };
+        if !builder.try_push_row(&row)? {
+            *pending = Some(row);
+            break;
         }
     }
-    if count == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(ResultBatch::new(cols)))
-    }
+    Ok(builder.finish())
 }
 
 pub(super) fn read_spill_batch(
     reader: &mut rizzdb_txn::SpillReader,
+    pending: &mut Option<Box<[Value]>>,
     types: &[DataType],
-    max_rows: usize,
+    rc: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<Option<ResultBatch>> {
-    let mut cols: Vec<Column> = types
-        .iter()
-        .map(|t| Column::with_capacity(*t, 16))
-        .collect();
-    let mut count = 0usize;
-    let mut batch_bytes = 0usize;
-    while count < max_rows && batch_bytes < crate::spill::OUT_BATCH_BYTES {
-        match reader.next_row()? {
-            Some(r) => {
-                batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&r));
-                for (c, v) in cols.iter_mut().zip(&r) {
-                    c.push(v);
-                }
-                count += 1;
-            }
-            None => break,
+    let mut builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+    while !builder.is_full() {
+        rc.check_cancel()?;
+        let row = match pending.take() {
+            Some(r) => r,
+            None => match reader.next_row()? {
+                Some(r) => r.into_boxed_slice(),
+                None => break,
+            },
+        };
+        if !builder.try_push_row(&row)? {
+            *pending = Some(row);
+            break;
         }
     }
-    if count == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(ResultBatch::new(cols)))
-    }
+    Ok(builder.finish())
 }
 
 /// One join step in a spilling pipeline: runs in-memory if its build side fits, else runs
@@ -474,14 +462,21 @@ pub(super) struct HashedJoinPart<'a> {
     pub(super) hashed: Hashed,
     pub(super) _held: Reservation<'a>,
     pub(super) probe: rizzdb_txn::OwnedSpillReader,
+    pub(super) pending_probe: Option<Box<[Value]>>,
     pub(super) cur_batch: Option<(ResultBatch, ProbeCursor)>,
     pub(super) probe_done: bool,
     pub(super) unmatched_cursor: usize,
 }
 
 pub(super) enum ActiveJoinPart<'a> {
-    EmitUnmatched { probe: rizzdb_txn::OwnedSpillReader },
-    EmitUnmatchedBuild { build: rizzdb_txn::OwnedSpillReader },
+    EmitUnmatched {
+        probe: rizzdb_txn::OwnedSpillReader,
+        pending: Option<Box<[Value]>>,
+    },
+    EmitUnmatchedBuild {
+        build: rizzdb_txn::OwnedSpillReader,
+        pending: Option<Box<[Value]>>,
+    },
     Hashed(Box<HashedJoinPart<'a>>),
     ChunkedBnl(Box<ChunkedBnlPart<'a>>),
 }
@@ -491,13 +486,14 @@ pub(super) struct ChunkedBnlPart<'a> {
     /// Kept alive until `build_reader` finishes so Drop deletes the file only after reading.
     pub(super) _build_sf: rizzdb_txn::SpillFile,
     pub(super) build_reader: rizzdb_txn::SpillReader,
-    pub(super) pending_build_row: Option<Vec<Value>>,
+    pub(super) pending_build_rows: std::collections::VecDeque<Vec<Value>>,
     pub(super) probe_sf: rizzdb_txn::SpillFile,
     /// Current build chunk hashed in memory (`None` when loading next chunk or in unmatched pass).
     pub(super) chunk: Option<(Hashed, Reservation<'a>)>,
     /// While `Some(cursor)`, draining unmatched build rows of `chunk` (`RIGHT`/`FULL`).
     pub(super) chunk_unmatched_cursor: Option<usize>,
     pub(super) probe_reader: Option<rizzdb_txn::SpillReader>,
+    pub(super) pending_probe: Option<Box<[Value]>>,
     pub(super) cur_batch: Option<(ResultBatch, ProbeCursor)>,
     /// 0-based probe row index of row 0 of `cur_batch` in `probe_sf`.
     pub(super) row_base: usize,
@@ -810,9 +806,18 @@ impl<'a> SpilledJoinState<'a> {
         let mut held = Reservation::new(self.env.rc);
         let mut batches = Vec::new();
         let mut reader = bsf.reader()?;
-        while let Some(rb) =
-            read_spill_batch(&mut reader, &self.build_types, select::OUT_BATCH_ROWS)?
-        {
+        let mut pending = None;
+        loop {
+            let next = {
+                let _spec = rizzdb_core::ctx::SpeculativeGuard::new(self.env.rc);
+                read_spill_batch(&mut reader, &mut pending, &self.build_types, self.env.rc)
+            };
+            let rb = match next {
+                Ok(Some(rb)) => rb,
+                Ok(None) => break,
+                Err(Error::MemoryBudgetExceeded { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             self.env.rc.check_cancel()?;
             if !held.try_grow(columns_bytes(rb.columns(), rb.len()))? {
                 return Ok(None);
@@ -843,12 +848,14 @@ impl<'a> SpilledJoinState<'a> {
                 (None, Some(psf)) => {
                     self.active = Some(ActiveJoinPart::EmitUnmatched {
                         probe: psf.into_reader()?,
+                        pending: None,
                     });
                     return Ok(true);
                 }
                 (Some(bsf), None) => {
                     self.active = Some(ActiveJoinPart::EmitUnmatchedBuild {
                         build: bsf.into_reader()?,
+                        pending: None,
                     });
                     return Ok(true);
                 }
@@ -863,6 +870,7 @@ impl<'a> SpilledJoinState<'a> {
                     hashed,
                     _held: held,
                     probe: psf.into_reader()?,
+                    pending_probe: None,
                     cur_batch: None,
                     probe_done: false,
                     unmatched_cursor: 0,
@@ -880,9 +888,13 @@ impl<'a> SpilledJoinState<'a> {
                 let mut key_buf = Vec::with_capacity(self.build_key_pos.len());
                 {
                     let mut br = bsf.into_reader()?;
-                    while let Some(batch) =
-                        read_owned_spill_batch(&mut br, &self.build_types, select::OUT_BATCH_ROWS)?
-                    {
+                    let mut pending = None;
+                    while let Some(batch) = read_owned_spill_batch(
+                        &mut br,
+                        &mut pending,
+                        &self.build_types,
+                        self.env.rc,
+                    )? {
                         self.env.rc.check_cancel()?;
                         let key_cols = eval_join_keys(&self.build_key_pos, &batch, &self.env)?;
                         let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
@@ -901,9 +913,13 @@ impl<'a> SpilledJoinState<'a> {
                 }
                 {
                     let mut pr = psf.into_reader()?;
-                    while let Some(batch) =
-                        read_owned_spill_batch(&mut pr, &self.probe_types, select::OUT_BATCH_ROWS)?
-                    {
+                    let mut pending = None;
+                    while let Some(batch) = read_owned_spill_batch(
+                        &mut pr,
+                        &mut pending,
+                        &self.probe_types,
+                        self.env.rc,
+                    )? {
                         self.env.rc.check_cancel()?;
                         let key_cols = eval_join_keys(&self.step.probe_keys, &batch, &self.env)?;
                         let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
@@ -974,11 +990,12 @@ impl<'a> SpilledJoinState<'a> {
             self.active = Some(ActiveJoinPart::ChunkedBnl(Box::new(ChunkedBnlPart {
                 _build_sf: bsf,
                 build_reader,
-                pending_build_row: None,
+                pending_build_rows: std::collections::VecDeque::new(),
                 probe_sf: psf,
                 chunk: None,
                 chunk_unmatched_cursor: None,
                 probe_reader: None,
+                pending_probe: None,
                 cur_batch: None,
                 row_base: 0,
                 matched,
@@ -998,9 +1015,8 @@ impl<'a> SpilledJoinState<'a> {
                 return Ok(None);
             }
             let finished = match self.active.as_mut().expect("opened above") {
-                ActiveJoinPart::EmitUnmatched { probe } => {
-                    match read_owned_spill_batch(probe, &self.probe_types, select::OUT_BATCH_ROWS)?
-                    {
+                ActiveJoinPart::EmitUnmatched { probe, pending } => {
+                    match read_owned_spill_batch(probe, pending, &self.probe_types, self.env.rc)? {
                         Some(pb) => {
                             let joined = null_build_batch(pb, &self.build_types);
                             if let Some(kept) = apply_after(&self.env, &self.step, joined)? {
@@ -1011,9 +1027,8 @@ impl<'a> SpilledJoinState<'a> {
                         None => true,
                     }
                 }
-                ActiveJoinPart::EmitUnmatchedBuild { build } => {
-                    match read_owned_spill_batch(build, &self.build_types, select::OUT_BATCH_ROWS)?
-                    {
+                ActiveJoinPart::EmitUnmatchedBuild { build, pending } => {
+                    match read_owned_spill_batch(build, pending, &self.build_types, self.env.rc)? {
                         Some(bb) => {
                             let joined = null_probe_batch(&self.probe_types, bb);
                             if let Some(kept) = apply_after(&self.env, &self.step, joined)? {
@@ -1028,6 +1043,7 @@ impl<'a> SpilledJoinState<'a> {
                     let HashedJoinPart {
                         hashed,
                         probe,
+                        pending_probe,
                         cur_batch,
                         probe_done,
                         unmatched_cursor,
@@ -1053,8 +1069,9 @@ impl<'a> SpilledJoinState<'a> {
                         if cur_batch.is_none() {
                             match read_owned_spill_batch(
                                 probe,
+                                pending_probe,
                                 &self.probe_types,
-                                select::OUT_BATCH_ROWS,
+                                self.env.rc,
                             )? {
                                 Some(pb) => *cur_batch = Some((pb, ProbeCursor::default())),
                                 None => {
@@ -1102,6 +1119,8 @@ impl<'a> SpilledJoinState<'a> {
 
 /// Reads the next memory-bounded build chunk from `bnl.build_reader` into a `Build`, reserving
 /// at most half of remaining budget (or at least 1 row) so `KeyTable` and probe buffers fit.
+/// If exact `columns_bytes` + `Build` + `Hashed` still exceeds budget with multiple rows, halves
+/// the chunk and pushes the tail back onto `bnl.pending_build_rows` in original order.
 pub(super) fn load_next_bnl_chunk<'a>(
     env: &Env<'a>,
     kind: JoinKind,
@@ -1119,7 +1138,7 @@ pub(super) fn load_next_bnl_chunk<'a>(
         .map_or(4 * 1024 * 1024, |rem| (rem / 2).max(1));
     let mut chunk_bytes = 0usize;
     loop {
-        let next = match bnl.pending_build_row.take() {
+        let next = match bnl.pending_build_rows.pop_front() {
             Some(r) => Some(r),
             None => bnl.build_reader.next_row()?,
         };
@@ -1132,7 +1151,7 @@ pub(super) fn load_next_bnl_chunk<'a>(
         if !rows.is_empty()
             && (chunk_bytes.saturating_add(est) > target_cap || !held.try_grow(est)?)
         {
-            bnl.pending_build_row = Some(row);
+            bnl.pending_build_rows.push_front(row);
             break;
         }
         if rows.is_empty() {
@@ -1147,17 +1166,40 @@ pub(super) fn load_next_bnl_chunk<'a>(
     if rows.is_empty() {
         return Ok(false);
     }
-    let batch = crate::spill::rows_to_batch(&rows, build_types);
-    let len = batch.len();
-    let cols = batch.into_columns();
-    // Reconcile held reservation to exact column bytes + KeyTable bytes + matched bitset.
-    held.clear();
-    let col_bytes = columns_bytes(&cols, len);
-    held.grow(col_bytes)?;
-    let build = Build::new(env, cols, len, build_key_pos, &mut held)?;
-    let hashed = Hashed::new(build, false, kind, &mut held)?;
+    let (hashed, held) = loop {
+        held.clear();
+        let batch = crate::spill::rows_to_batch(&rows, build_types);
+        let len = batch.len();
+        let cols = batch.into_columns();
+        let col_bytes = columns_bytes(&cols, len);
+        let can_halve = rows.len() > 1;
+        let attempt: Result<Hashed> = if can_halve {
+            let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
+            (|| -> Result<Hashed> {
+                held.grow(col_bytes)?;
+                let build = Build::new(env, cols, len, build_key_pos, &mut held)?;
+                Hashed::new(build, false, kind, &mut held)
+            })()
+        } else {
+            held.grow(col_bytes)?;
+            let build = Build::new(env, cols, len, build_key_pos, &mut held)?;
+            Hashed::new(build, false, kind, &mut held)
+        };
+        match attempt {
+            Ok(hashed) => break (hashed, held),
+            Err(Error::MemoryBudgetExceeded { .. }) if can_halve => {
+                held.clear();
+                let mid = rows.len() / 2;
+                for row in rows.drain(mid..).rev() {
+                    bnl.pending_build_rows.push_front(row);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
     bnl.chunk = Some((hashed, held));
     bnl.probe_reader = Some(bnl.probe_sf.reader()?);
+    bnl.pending_probe = None;
     bnl.cur_batch = None;
     bnl.row_base = 0;
     Ok(true)
@@ -1187,6 +1229,7 @@ pub(super) fn next_bnl_batch<'a>(
             bnl.chunk = None;
             bnl.chunk_unmatched_cursor = None;
             bnl.probe_reader = None;
+            bnl.pending_probe = None;
             continue;
         }
         if bnl.unmatched_pass {
@@ -1194,7 +1237,8 @@ pub(super) fn next_bnl_batch<'a>(
                 bnl.done = true;
                 return Ok(None);
             };
-            let Some(pb) = read_spill_batch(pr, probe_types, select::OUT_BATCH_ROWS)? else {
+            let Some(pb) = read_spill_batch(pr, &mut bnl.pending_probe, probe_types, env.rc)?
+            else {
                 bnl.done = true;
                 return Ok(None);
             };
@@ -1224,6 +1268,7 @@ pub(super) fn next_bnl_batch<'a>(
             if matches!(step.kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti) {
                 bnl.unmatched_pass = true;
                 bnl.probe_reader = Some(bnl.probe_sf.reader()?);
+                bnl.pending_probe = None;
                 bnl.row_base = 0;
                 continue;
             }
@@ -1233,7 +1278,7 @@ pub(super) fn next_bnl_batch<'a>(
 
         if bnl.cur_batch.is_none() {
             let pr = bnl.probe_reader.as_mut().expect("opened with chunk");
-            match read_spill_batch(pr, probe_types, select::OUT_BATCH_ROWS)? {
+            match read_spill_batch(pr, &mut bnl.pending_probe, probe_types, env.rc)? {
                 Some(pb) => {
                     bnl.cur_batch = Some((pb, ProbeCursor::default()));
                 }
@@ -1245,6 +1290,7 @@ pub(super) fn next_bnl_batch<'a>(
                     } else {
                         bnl.chunk = None;
                         bnl.probe_reader = None;
+                        bnl.pending_probe = None;
                     }
                     continue;
                 }

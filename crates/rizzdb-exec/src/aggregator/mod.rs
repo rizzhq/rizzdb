@@ -107,6 +107,20 @@ pub(super) struct CodeTexts {
     pub(super) strings: Vec<Option<std::sync::Arc<str>>>,
 }
 
+impl CodeTexts {
+    #[inline]
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.hashes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(
+                self.strings
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<std::sync::Arc<str>>>()),
+            )
+    }
+}
+
 /// Maximum flat table size for dense group-ID lookup caches (`<= 256 KiB` of `u32`s).
 pub(super) const DENSE_GROUP_MAX: usize = 65_536;
 
@@ -152,6 +166,20 @@ pub(super) enum DenseGroups {
     IntInt(DenseIntPairGroups),
 }
 
+impl DenseGroups {
+    #[inline]
+    pub(super) fn approx_bytes(&self) -> usize {
+        let cap = match self {
+            Self::None => 0,
+            Self::Dict(_, g) => g.capacity(),
+            Self::Int(c) => c.groups.capacity(),
+            Self::IntDict(c) => c.groups.capacity(),
+            Self::IntInt(c) => c.groups.capacity(),
+        };
+        cap.saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
 /// The state of an aggregation folded batch by batch: per group (keyed by its `GROUP BY`
 /// values; one group without `GROUP BY`) the row count, per aggregate the typed sums and the
 /// running `MIN`/`MAX`. Folding the batches of a scan in order equals aggregating their
@@ -174,11 +202,15 @@ pub struct Aggregator<'q> {
     /// Per key column, what `groups_by_hash` knows of the codes of the last dictionary it
     /// saw there, kept while batches bring that dictionary.
     pub(super) code_texts: Vec<Option<CodeTexts>>,
+    /// Bytes currently charged to `self.mem` for `self.code_texts[k]`.
+    pub(super) code_texts_charged: Vec<usize>,
     /// The last batch grouped on its own held mostly groups of one row: the rows of the
     /// batches after it are looked up in `table` one by one, without the batch's grouping.
     pub(super) direct: bool,
     /// Dense direct-indexed group lookup cache for the query's `GROUP BY` key shape.
     pub(super) dense: DenseGroups,
+    /// Bytes currently charged to `self.mem` for `self.dense`.
+    pub(super) dense_charged: usize,
     /// Reusable per-batch group-index scratch buffer to avoid per-batch allocation.
     pub(super) group_buf: Vec<u32>,
     /// Reusable per-batch `i64` widening buffers for `Int16`/`Int32` key columns.

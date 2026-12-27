@@ -18,7 +18,7 @@ use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
 use rizzdb_txn::{OwnedSpillReader, SpillFile};
 
 use crate::kernels::FxHasher;
-use crate::select::{OUT_BATCH_ROWS, cmp_order};
+use crate::select::cmp_order;
 use crate::storage::Storage;
 
 /// Number of hash partitions per spill pass for partitioned distinct, aggregate, and hash join.
@@ -279,6 +279,16 @@ impl<'a> MeteredBatchBuilder<'a> {
         }
         self.count += 1;
         Ok(())
+    }
+
+    /// Reserves `row_bytes(row)` and pushes `row` when budget and batch caps permit, returning
+    /// `Ok(false)` without mutating state when a non-empty batch should flush first.
+    pub(crate) fn try_push_row(&mut self, row: &[Value]) -> Result<bool> {
+        if !self.try_reserve(row_bytes(row))? {
+            return Ok(false);
+        }
+        self.push_row(row)?;
+        Ok(true)
     }
 
     /// Appends a base slice plus indexed expanded values (used by `ProjectSet`) after a
@@ -750,28 +760,25 @@ impl<'a> RunSorter<'a> {
         Ok(())
     }
 
-    /// Like [`Self::finish`], always flushing to disk so the returned iterator holds zero query
-    /// reservation bytes while subsequent sorters run sequentially.
-    pub(crate) fn finish_on_disk(mut self) -> Result<SortedRowIter<'a>> {
+    /// Flushes any buffered in-memory run or Top-N heap to disk without opening merge readers,
+    /// leaving zero query memory reserved until [`Self::finish`] is called.
+    pub(crate) fn spill_to_disk(&mut self) -> Result<()> {
         self.rc.check_cancel()?;
         if self.bound == Some(0) {
-            return Ok(SortedRowIter::InMemory {
-                rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
-                pos: 0,
-                _held: self.held,
-            });
+            self.held.clear();
+            return Ok(());
         }
         if self.top_n.is_some() {
             self.spill_top_n()?;
         }
-        if self.runs.is_empty() && self.mem.is_empty() {
-            return Ok(SortedRowIter::InMemory {
-                rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
-                pos: 0,
-                _held: self.held,
-            });
-        }
         self.flush_run()?;
+        Ok(())
+    }
+
+    /// Like [`Self::finish`], always flushing to disk so the returned iterator holds zero query
+    /// reservation bytes while subsequent sorters run sequentially.
+    pub(crate) fn finish_on_disk(mut self) -> Result<SortedRowIter<'a>> {
+        self.spill_to_disk()?;
         self.finish()
     }
 
@@ -782,6 +789,7 @@ impl<'a> RunSorter<'a> {
             return Ok(SortedRowIter::InMemory {
                 rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
                 pos: 0,
+                rc: self.rc,
                 _held: self.held,
             });
         }
@@ -792,6 +800,7 @@ impl<'a> RunSorter<'a> {
             return Ok(SortedRowIter::TopN {
                 entries: top.heap,
                 pos: 0,
+                rc: self.rc,
                 _held: self.held,
             });
         }
@@ -806,6 +815,7 @@ impl<'a> RunSorter<'a> {
             return Ok(SortedRowIter::InMemory {
                 rows: self.mem,
                 pos: 0,
+                rc: self.rc,
                 _held: self.held,
             });
         }
@@ -864,11 +874,13 @@ pub(crate) enum SortedRowIter<'a> {
     InMemory {
         rows: rizzdb_core::TrackedVec<Vec<Value>>,
         pos: usize,
+        rc: &'a dyn Resources,
         _held: Reservation<'a>,
     },
     TopN {
         entries: rizzdb_core::TrackedVec<TopNEntry>,
         pos: usize,
+        rc: &'a dyn Resources,
         _held: Reservation<'a>,
     },
     Merged {
@@ -882,17 +894,31 @@ impl Iterator for SortedRowIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::InMemory { rows, pos, .. } => {
+            Self::InMemory { rows, pos, rc, .. } => {
                 if *pos >= rows.len() {
                     return None;
+                }
+                if (*pos & 0x3f) == 0
+                    && let Err(e) = rc.check_cancel()
+                {
+                    *pos = rows.len();
+                    return Some(Err(e));
                 }
                 let row = std::mem::take(&mut rows[*pos]);
                 *pos += 1;
                 Some(Ok(row))
             }
-            Self::TopN { entries, pos, .. } => {
+            Self::TopN {
+                entries, pos, rc, ..
+            } => {
                 if *pos >= entries.len() {
                     return None;
+                }
+                if (*pos & 0x3f) == 0
+                    && let Err(e) = rc.check_cancel()
+                {
+                    *pos = entries.len();
+                    return Some(Err(e));
                 }
                 let row = std::mem::take(&mut entries[*pos].row);
                 *pos += 1;
@@ -1038,6 +1064,7 @@ pub(crate) struct SpilledDistinctIter<'a> {
     types: Vec<DataType>,
     pending: Vec<(SpillFile, usize)>,
     current: Option<DistinctPart<'a>>,
+    pending_out: Option<Vec<Value>>,
     rc: &'a dyn Resources,
     storage: &'a dyn Storage,
 }
@@ -1060,7 +1087,10 @@ impl<'a> SpilledDistinctIter<'a> {
             .expect("spill support checked by caller");
 
         // 1. Write all already-emitted keys first so every partition sees them before candidates.
-        for key in emitted_keys {
+        for (i, key) in emitted_keys.into_iter().enumerate() {
+            if (i & 0x3f) == 0 {
+                rc.check_cancel()?;
+            }
             let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
             let p = partition_of(&vals, 0, SPILL_PARTITIONS);
             write_distinct_record(&mut parts[p], true, &vals)?;
@@ -1069,6 +1099,9 @@ impl<'a> SpilledDistinctIter<'a> {
         // 2. Write remaining rows from the triggering batch directly without staging a full Vec.
         if let Some((batch, start_row)) = buffered_batch {
             for r in start_row..batch.len() {
+                if (r & 0x3f) == 0 {
+                    rc.check_cancel()?;
+                }
                 let row: Vec<Value> = batch.columns().iter().map(|c| c.get(r)).collect();
                 let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
                 write_distinct_record(&mut parts[p], false, &row)?;
@@ -1101,6 +1134,7 @@ impl<'a> SpilledDistinctIter<'a> {
             types,
             pending,
             current: None,
+            pending_out: None,
             rc,
             storage,
         })
@@ -1121,16 +1155,47 @@ impl<'a> SpilledDistinctIter<'a> {
     }
 
     /// Re-partitions an overflowing hash partition into sub-partitions (or falls back to
-    /// external sort-distinct at `MAX_PARTITION_DEPTH`).
+    /// external sort-distinct at `MAX_PARTITION_DEPTH`), keeping `held` alive until `seen` is
+    /// drained and dropped so peak RSS never doubles during the transition (`ADR-0080`).
     fn repartition_current(
         &mut self,
         seen: HashSet<Vec<SqlSetKey>>,
         mut reader: OwnedSpillReader,
+        held: Reservation<'a>,
         trigger_emitted: bool,
         trigger_row: Vec<Value>,
         depth: usize,
     ) -> Result<()> {
         if depth >= MAX_PARTITION_DEPTH {
+            // Stage `seen`, `trigger_row`, and the unread tail of `reader` to a temporary spill
+            // file first so `seen` and `held` are completely freed BEFORE `RunSorter` reserves
+            // memory (eliminating the ~2x RSS spike of keeping `seen` live alongside `RunSorter`).
+            let mut staged = self
+                .storage
+                .create_spill_file()
+                .expect("spill support checked");
+            for (i, key) in seen.into_iter().enumerate() {
+                if (i & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
+                let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
+                write_distinct_record(&mut staged, true, &vals)?;
+            }
+            // `seen` was moved into `into_iter()` and is now dropped; release its reservation
+            // before reading/sorting so `RunSorter` gets the full budget.
+            drop(held);
+            write_distinct_record(&mut staged, trigger_emitted, &trigger_row)?;
+            let mut n = 0usize;
+            while let Some(rec) = reader.next_row()? {
+                if (n & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
+                n += 1;
+                staged.append_row(&rec)?;
+            }
+            drop(reader);
+            staged.finish_write()?;
+
             // Sort by key columns ascending, then `already_emitted` DESC (`true` before `false`,
             // so `Value::Bool(true) > Value::Bool(false)` -> `Order::Desc` places already-emitted
             // keys before candidates for identical keys!).
@@ -1138,20 +1203,16 @@ impl<'a> SpilledDistinctIter<'a> {
                 (1..=self.visible).map(|pos| (pos, Order::Asc)).collect();
             sort.push((0, Order::Desc));
             let mut sorter = RunSorter::new(sort, self.rc, self.storage);
-            for key in seen {
-                let mut rec = Vec::with_capacity((self.visible + 1).min(4096));
-                rec.push(Value::Bool(true));
-                rec.extend(key.into_iter().map(|k| k.0));
+            let mut staged_reader = staged.into_reader()?;
+            let mut pushed = 0usize;
+            while let Some(rec) = staged_reader.next_row()? {
+                if (pushed & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
+                pushed += 1;
                 sorter.push(rec)?;
             }
-            let mut trig = Vec::with_capacity(trigger_row.len() + 1);
-            trig.push(Value::Bool(trigger_emitted));
-            trig.extend(trigger_row);
-            sorter.push(trig)?;
-            while let Some(rec) = reader.next_row()? {
-                self.rc.check_cancel()?;
-                sorter.push(rec)?;
-            }
+            drop(staged_reader);
             let rows = sorter.finish()?;
             self.current = Some(DistinctPart::Sorted {
                 rows,
@@ -1163,15 +1224,24 @@ impl<'a> SpilledDistinctIter<'a> {
         let seed = depth as u64;
         let mut parts =
             create_partition_files(self.storage, SPILL_PARTITIONS).expect("spill support checked");
-        for key in seen {
+        for (i, key) in seen.into_iter().enumerate() {
+            if (i & 0x3f) == 0 {
+                self.rc.check_cancel()?;
+            }
             let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
             let p = partition_of(&vals, seed, SPILL_PARTITIONS);
             write_distinct_record(&mut parts[p], true, &vals)?;
         }
+        // `seen` is now drained and dropped; release its reservation.
+        drop(held);
         let p_trig = partition_of(&trigger_row[..self.visible], seed, SPILL_PARTITIONS);
         write_distinct_record(&mut parts[p_trig], trigger_emitted, &trigger_row)?;
+        let mut n = 0usize;
         while let Some(rec) = reader.next_row()? {
-            self.rc.check_cancel()?;
+            if (n & 0x3f) == 0 {
+                self.rc.check_cancel()?;
+            }
+            n += 1;
             let emitted = matches!(rec.first(), Some(Value::Bool(true)));
             let row = &rec[1..];
             let p = partition_of(&row[..self.visible], seed, SPILL_PARTITIONS);
@@ -1199,10 +1269,20 @@ impl<'a> SpilledDistinctIter<'a> {
     }
 
     fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
-        let mut out_rows: Vec<Vec<Value>> = Vec::new();
-        let mut out_bytes = 0usize;
+        let mut builder = MeteredBatchBuilder::new(&self.types, self.rc);
+        if let Some(row) = self.pending_out.take() {
+            if builder.try_reserve(row_bytes(&row))? {
+                builder.push_row(&row)?;
+            } else {
+                self.pending_out = Some(row);
+                return Ok(builder.finish());
+            }
+        }
         loop {
             self.rc.check_cancel()?;
+            if builder.is_full() {
+                break;
+            }
             if self.current.is_none() && !self.open_next_partition()? {
                 break;
             }
@@ -1215,8 +1295,9 @@ impl<'a> SpilledDistinctIter<'a> {
                 } => {
                     let mut overflow: Option<(bool, Vec<Value>)> = None;
                     let mut eof = false;
+                    let mut batch_full = false;
                     let mut scanned = 0usize;
-                    while out_rows.len() < OUT_BATCH_ROWS && out_bytes < OUT_BATCH_BYTES {
+                    while !builder.is_full() {
                         if (scanned & 0x3f) == 0 {
                             self.rc.check_cancel()?;
                         }
@@ -1243,16 +1324,29 @@ impl<'a> SpilledDistinctIter<'a> {
                         }
                         seen.insert(key);
                         if !emitted {
-                            out_bytes = out_bytes.saturating_add(row_bytes(&row));
-                            out_rows.push(row);
+                            if builder.try_reserve(row_bytes(&row))? {
+                                builder.push_row(&row)?;
+                            } else {
+                                self.pending_out = Some(row);
+                                batch_full = true;
+                                break;
+                            }
                         }
                     }
                     if let Some((trig_emitted, trig_row)) = overflow {
-                        drop(held);
-                        self.repartition_current(seen, reader, trig_emitted, trig_row, depth)?;
-                        if !out_rows.is_empty() {
-                            return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                        let out = builder.finish();
+                        self.repartition_current(
+                            seen,
+                            reader,
+                            held,
+                            trig_emitted,
+                            trig_row,
+                            depth,
+                        )?;
+                        if out.is_some() {
+                            return Ok(out);
                         }
+                        builder = MeteredBatchBuilder::new(&self.types, self.rc);
                         continue;
                     }
                     if !eof {
@@ -1263,8 +1357,8 @@ impl<'a> SpilledDistinctIter<'a> {
                             depth,
                         });
                     }
-                    if !out_rows.is_empty() {
-                        return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                    if batch_full || builder.len() > 0 {
+                        return Ok(builder.finish());
                     }
                 }
                 DistinctPart::Sorted {
@@ -1272,7 +1366,13 @@ impl<'a> SpilledDistinctIter<'a> {
                     mut last_key,
                 } => {
                     let mut eof = false;
-                    while out_rows.len() < OUT_BATCH_ROWS && out_bytes < OUT_BATCH_BYTES {
+                    let mut batch_full = false;
+                    let mut scanned = 0usize;
+                    while !builder.is_full() {
+                        if (scanned & 0x3f) == 0 {
+                            self.rc.check_cancel()?;
+                        }
+                        scanned += 1;
                         let Some(rec) = rows.next() else {
                             eof = true;
                             break;
@@ -1287,24 +1387,25 @@ impl<'a> SpilledDistinctIter<'a> {
                         }
                         last_key = Some(key);
                         if !emitted {
-                            out_bytes = out_bytes.saturating_add(row_bytes(&row));
-                            out_rows.push(row);
+                            if builder.try_reserve(row_bytes(&row))? {
+                                builder.push_row(&row)?;
+                            } else {
+                                self.pending_out = Some(row);
+                                batch_full = true;
+                                break;
+                            }
                         }
                     }
                     if !eof {
                         self.current = Some(DistinctPart::Sorted { rows, last_key });
                     }
-                    if !out_rows.is_empty() {
-                        return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                    if batch_full || builder.len() > 0 {
+                        return Ok(builder.finish());
                     }
                 }
             }
         }
-        if out_rows.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(rows_to_batch(&out_rows, &self.types)))
-        }
+        Ok(builder.finish())
     }
 }
 

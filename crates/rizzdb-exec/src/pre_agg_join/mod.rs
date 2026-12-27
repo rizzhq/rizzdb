@@ -721,6 +721,12 @@ impl PreAggJoin {
 
             if let Some(s) = &mut sorter {
                 push_non_null_fk_batch(s, &prepared)?;
+                let b = if env.rc.metered() {
+                    estimate_batch_bytes(&prepared)
+                } else {
+                    0
+                };
+                s.ensure_headroom(crate::spill::sort_upstream_headroom(b, env.rc))?;
                 continue;
             }
             let batch_bytes = if env.rc.metered() {
@@ -743,6 +749,7 @@ impl PreAggJoin {
                     push_non_null_fk_batch(&mut s, &prev)?;
                 }
                 push_non_null_fk_batch(&mut s, &prepared)?;
+                s.ensure_headroom(crate::spill::sort_upstream_headroom(batch_bytes, env.rc))?;
                 sorter = Some(s);
             }
         }
@@ -766,10 +773,17 @@ impl PreAggJoin {
         if buffered.is_empty() {
             return Ok(Some(Box::new(std::iter::empty())));
         }
+        let topn_headroom = env.rc.scan_batch_headroom().saturating_add(8192);
         if buffered.len() == 1 {
             let batch = buffered.pop().expect("len == 1");
             let idx_bytes = batch.len().saturating_mul(std::mem::size_of::<u32>());
-            if env.rc.metered() && !buffered_held.try_grow(idx_bytes)? {
+            if env.rc.metered()
+                && (!buffered_held.try_grow(idx_bytes)?
+                    || env
+                        .rc
+                        .remaining_bytes()
+                        .is_some_and(|rem| rem < topn_headroom))
+            {
                 drop(buffered_held);
                 let mut s = RunSorter::new(sort_specs, env.rc, storage);
                 push_non_null_fk_batch(&mut s, &batch)?;
@@ -811,7 +825,13 @@ impl PreAggJoin {
         }
         let total: usize = buffered.iter().map(ResultBatch::len).sum();
         let idx_bytes = total.saturating_mul(std::mem::size_of::<(u32, u32)>());
-        if env.rc.metered() && !buffered_held.try_grow(idx_bytes)? {
+        if env.rc.metered()
+            && (!buffered_held.try_grow(idx_bytes)?
+                || env
+                    .rc
+                    .remaining_bytes()
+                    .is_some_and(|rem| rem < topn_headroom))
+        {
             drop(buffered_held);
             let mut s = RunSorter::new(sort_specs, env.rc, storage);
             for b in buffered {

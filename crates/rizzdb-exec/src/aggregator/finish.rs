@@ -118,7 +118,7 @@ impl<'q> Aggregator<'q> {
                 }
                 group_of.push(groups[code]);
             }
-            self.dense = DenseGroups::Dict(d.dict.clone(), groups);
+            self.set_dense(DenseGroups::Dict(d.dict.clone(), groups));
             return Some(group_of);
         }
         for &r in rows {
@@ -136,7 +136,7 @@ impl<'q> Aggregator<'q> {
             };
             group_of.push(g);
         }
-        self.dense = DenseGroups::Dict(d.dict.clone(), groups);
+        self.set_dense(DenseGroups::Dict(d.dict.clone(), groups));
         Some(group_of)
     }
 
@@ -642,6 +642,12 @@ impl<'q> Aggregator<'q> {
     /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
     pub fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
         self.mem.check()?;
+        // Release lookup caches before finalizing output columns so they never count alongside
+        // output buffers (`ADR-0080`).
+        self.set_dense(DenseGroups::None);
+        for k in 0..self.code_texts.len() {
+            self.set_code_texts(k, None);
+        }
         let q = self.q;
         let (columns, n) = if self.counts.is_empty()
             && !q.group_by.is_empty()

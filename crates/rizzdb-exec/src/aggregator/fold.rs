@@ -18,7 +18,9 @@ impl<'q> Aggregator<'q> {
             direct: false,
             strings: Default::default(),
             code_texts: vec![None; q.group_by.len()],
+            code_texts_charged: vec![0; q.group_by.len()],
             dense: DenseGroups::None,
+            dense_charged: 0,
             group_buf: Vec::new(),
             key_i64_buf: [Vec::new(), Vec::new()],
             sum_i64_bufs: Vec::new(),
@@ -70,6 +72,31 @@ impl<'q> Aggregator<'q> {
             a.kernel = Some(Kernel::new(a.mem, !q.group_by.is_empty(), a.summed.len()));
         }
         a
+    }
+
+    /// Installs `next` as `self.dense` and reconciles its backing-table bytes against `self.mem`.
+    pub(super) fn set_dense(&mut self, next: DenseGroups) {
+        let bytes = next.approx_bytes();
+        if bytes > self.dense_charged {
+            self.mem.charge(bytes - self.dense_charged);
+        } else if self.dense_charged > bytes {
+            self.mem.release(self.dense_charged - bytes);
+        }
+        self.dense_charged = bytes;
+        self.dense = next;
+    }
+
+    /// Replaces `self.code_texts[k]` and reconciles its backing-table bytes against `self.mem`.
+    pub(super) fn set_code_texts(&mut self, k: usize, next: Option<CodeTexts>) {
+        let bytes = next.as_ref().map_or(0, CodeTexts::approx_bytes);
+        let prev = self.code_texts_charged[k];
+        if bytes > prev {
+            self.mem.charge(bytes - prev);
+        } else if prev > bytes {
+            self.mem.release(prev - bytes);
+        }
+        self.code_texts_charged[k] = bytes;
+        self.code_texts[k] = next;
     }
 
     /// The group with a key of hash `hash` that `is_key` accepts (by the group's slot in
@@ -127,7 +154,7 @@ impl<'q> Aggregator<'q> {
         // code's hash and one string, filled for the codes of this batch's rows.
         for (k, col) in columns.iter().enumerate() {
             let ColumnVec::Dict(d) = col.data() else {
-                self.code_texts[k] = None;
+                self.set_code_texts(k, None);
                 continue;
             };
             let kept = d.extra().is_empty()
@@ -137,11 +164,12 @@ impl<'q> Aggregator<'q> {
             if !kept {
                 // A dictionary far larger than the batch is not worth its table.
                 let fits = d.extra().is_empty() && d.dict.len() <= 16 * rows.len() + 64;
-                self.code_texts[k] = fits.then(|| CodeTexts {
+                let next = fits.then(|| CodeTexts {
                     dict: d.dict.clone(),
                     hashes: vec![0; d.dict.len()],
                     strings: vec![None; d.dict.len()],
                 });
+                self.set_code_texts(k, next);
             }
             let Some(texts) = &mut self.code_texts[k] else {
                 continue;
@@ -154,6 +182,7 @@ impl<'q> Aggregator<'q> {
                     let one = match self.strings.get(&**s) {
                         Some(one) => one.clone(),
                         None => {
+                            self.mem.charge(s.len().saturating_add(48));
                             self.strings.insert(s.clone());
                             s.clone()
                         }
@@ -813,7 +842,7 @@ impl<'q> Aggregator<'q> {
                 out.push(g);
             }
         }
-        self.dense = DenseGroups::Dict(d.dict.clone(), groups);
+        self.set_dense(DenseGroups::Dict(d.dict.clone(), groups));
         true
     }
 
@@ -831,6 +860,7 @@ impl<'q> Aggregator<'q> {
             DenseGroups::Int(c) => c,
             _ => {
                 let Some((lo, span)) = Self::int_span_within(xs, DENSE_GROUP_MAX) else {
+                    self.set_dense(DenseGroups::None);
                     return false;
                 };
                 DenseIntGroups {
@@ -847,7 +877,7 @@ impl<'q> Aggregator<'q> {
             let off = (x as u64).wrapping_sub(cache.base as u64);
             if off >= cache.groups.len() as u64 {
                 let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], DENSE_GROUP_MAX) else {
-                    self.dense = DenseGroups::Int(cache);
+                    self.set_dense(DenseGroups::Int(cache));
                     return false;
                 };
                 let b_hi = i128::from(b_lo) + b_span as i128 - 1;
@@ -857,7 +887,7 @@ impl<'q> Aggregator<'q> {
                 let new_hi = old_hi.max(b_hi);
                 let new_span = new_hi - new_lo + 1;
                 if new_span > DENSE_GROUP_MAX as i128 {
-                    self.dense = DenseGroups::Int(cache);
+                    self.set_dense(DenseGroups::Int(cache));
                     return false;
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
@@ -878,7 +908,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.dense = DenseGroups::Int(cache);
+        self.set_dense(DenseGroups::Int(cache));
         true
     }
 
@@ -910,6 +940,7 @@ impl<'q> Aggregator<'q> {
             DenseGroups::IntDict(c) if std::sync::Arc::ptr_eq(&c.dict, &d.dict) => c,
             DenseGroups::IntDict(c) => {
                 if c.int_span > max_int_span {
+                    self.set_dense(DenseGroups::None);
                     return false;
                 }
                 let mut carried = vec![u32::MAX; c.int_span * dict_len];
@@ -934,6 +965,7 @@ impl<'q> Aggregator<'q> {
             }
             _ => {
                 let Some((lo, span)) = Self::int_span_within(xs, max_int_span) else {
+                    self.set_dense(DenseGroups::None);
                     return false;
                 };
                 DensePairGroups {
@@ -953,7 +985,7 @@ impl<'q> Aggregator<'q> {
             let off = (x as u64).wrapping_sub(cache.base as u64);
             if off >= cache.int_span as u64 {
                 let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], max_int_span) else {
-                    self.dense = DenseGroups::IntDict(cache);
+                    self.set_dense(DenseGroups::IntDict(cache));
                     return false;
                 };
                 let b_hi = i128::from(b_lo) + b_span as i128 - 1;
@@ -963,7 +995,7 @@ impl<'q> Aggregator<'q> {
                 let new_hi = old_hi.max(b_hi);
                 let new_span = new_hi - new_lo + 1;
                 if new_span > max_int_span as i128 {
-                    self.dense = DenseGroups::IntDict(cache);
+                    self.set_dense(DenseGroups::IntDict(cache));
                     return false;
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
@@ -993,7 +1025,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.dense = DenseGroups::IntDict(cache);
+        self.set_dense(DenseGroups::IntDict(cache));
         true
     }
 
@@ -1109,10 +1141,12 @@ impl<'q> Aggregator<'q> {
             DenseGroups::IntInt(c) => c,
             _ => {
                 let Some((lo0, span0)) = Self::int_span_within(x0, DENSE_GROUP_MAX) else {
+                    self.set_dense(DenseGroups::None);
                     return false;
                 };
                 let max1 = DENSE_GROUP_MAX / span0;
                 let Some((lo1, span1)) = Self::int_span_within(x1, max1) else {
+                    self.set_dense(DenseGroups::None);
                     return false;
                 };
                 DenseIntPairGroups {
@@ -1136,7 +1170,7 @@ impl<'q> Aggregator<'q> {
             let off1 = (v1 as u64).wrapping_sub(cache.base1 as u64);
             if off0 >= cache.span0 as u64 || off1 >= cache.span1 as u64 {
                 let Some((b0, s0)) = Self::int_span_within(&x0[i..], DENSE_GROUP_MAX) else {
-                    self.dense = DenseGroups::IntInt(cache);
+                    self.set_dense(DenseGroups::IntInt(cache));
                     return false;
                 };
                 let new_lo0 = i128::from(cache.base0).min(i128::from(b0));
@@ -1144,13 +1178,13 @@ impl<'q> Aggregator<'q> {
                     .max(i128::from(b0) + s0 as i128 - 1);
                 let new_span0 = new_hi0 - new_lo0 + 1;
                 if new_span0 > DENSE_GROUP_MAX as i128 {
-                    self.dense = DenseGroups::IntInt(cache);
+                    self.set_dense(DenseGroups::IntInt(cache));
                     return false;
                 }
                 let new_span0 = usize::try_from(new_span0).expect("fits");
                 let max1 = DENSE_GROUP_MAX / new_span0;
                 let Some((b1, s1)) = Self::int_span_within(&x1[i..], max1) else {
-                    self.dense = DenseGroups::IntInt(cache);
+                    self.set_dense(DenseGroups::IntInt(cache));
                     return false;
                 };
                 let new_lo1 = i128::from(cache.base1).min(i128::from(b1));
@@ -1158,7 +1192,7 @@ impl<'q> Aggregator<'q> {
                     .max(i128::from(b1) + s1 as i128 - 1);
                 let new_span1 = new_hi1 - new_lo1 + 1;
                 if new_span1 > max1 as i128 {
-                    self.dense = DenseGroups::IntInt(cache);
+                    self.set_dense(DenseGroups::IntInt(cache));
                     return false;
                 }
                 let new_span1 = usize::try_from(new_span1).expect("fits");
@@ -1187,7 +1221,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.dense = DenseGroups::IntInt(cache);
+        self.set_dense(DenseGroups::IntInt(cache));
         true
     }
 }

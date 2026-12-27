@@ -19,10 +19,9 @@ use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
 use rizzdb_sql::SetOp;
 
 use crate::expr::Env;
-use crate::select::OUT_BATCH_ROWS;
 use crate::spill::{
-    OUT_BATCH_BYTES, RunSorter, SortedRowIter, SpilledDistinctIter, cmp_rows, row_bytes,
-    rows_to_batch,
+    MeteredBatchBuilder, OUT_BATCH_BYTES, RunSorter, SortedRowIter, SpilledDistinctIter, cmp_rows,
+    row_bytes,
 };
 use crate::storage::Storage;
 use crate::subquery::Statement;
@@ -41,8 +40,43 @@ fn rows_sql_eq(a: &[Value], b: &[Value]) -> bool {
             .all(|(x, y)| SqlSetKey(x.clone()) == SqlSetKey(y.clone()))
 }
 
+/// Defers opening a downstream set-operation arm until the preceding arm has been fully drained
+/// and dropped, preventing concurrent reservation stacking across blocking arms (`ADR-0080`).
+struct LazyArmIter<'a> {
+    pending: Option<(&'a Statement, Env<'a>, &'a dyn Storage)>,
+    active: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
+}
+
+impl<'a> LazyArmIter<'a> {
+    fn new(arm: &'a Statement, env: Env<'a>, storage: &'a dyn Storage) -> Self {
+        Self {
+            pending: Some((arm, env, storage)),
+            active: None,
+        }
+    }
+}
+
+impl Iterator for LazyArmIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.active.is_none() {
+            let (arm, env, storage) = self.pending.take()?;
+            match arm.run(env, storage) {
+                Ok(it) => self.active = Some(it),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let next = self.active.as_mut().expect("opened above").next();
+        if next.is_none() {
+            self.active = None;
+        }
+        next
+    }
+}
+
 /// Evaluates a left-to-right chain of `UNION | INTERSECT | EXCEPT [ALL]` arms with spilling
-/// support and strict RAII [`Reservation`] ownership.
+/// support, lazy arm opening, and strict RAII [`Reservation`] ownership.
 pub(crate) fn open_set_op_rows<'a>(
     arms: &'a [Statement],
     ops: &'a [(SetOp, bool)],
@@ -53,11 +87,11 @@ pub(crate) fn open_set_op_rows<'a>(
     for (&(op, all), arm) in ops.iter().zip(&arms[1..]) {
         match op {
             SetOp::Union if all => {
-                let right = arm.run(env, storage)?;
+                let right = LazyArmIter::new(arm, env, storage);
                 acc = Box::new(acc.chain(right));
             }
             SetOp::Union => {
-                let right = arm.run(env, storage)?;
+                let right = LazyArmIter::new(arm, env, storage);
                 acc = Box::new(UnionDistinctIter::new(
                     Box::new(acc.chain(right)),
                     env.rc,
@@ -65,8 +99,7 @@ pub(crate) fn open_set_op_rows<'a>(
                 ));
             }
             SetOp::Intersect | SetOp::Except => {
-                let right = arm.run(env, storage)?;
-                acc = Box::new(SortedSetOpIter::open(acc, right, op, all, env.rc, storage)?);
+                acc = Box::new(SortedSetOpIter::open(acc, arm, env, op, all, storage)?);
             }
         }
     }
@@ -267,12 +300,13 @@ struct SortedSetOpIter<'a> {
 impl<'a> SortedSetOpIter<'a> {
     fn open(
         left_in: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
-        right_in: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+        right_arm: &'a Statement,
+        env: Env<'a>,
         op: SetOp,
         all: bool,
-        rc: &'a dyn Resources,
         storage: &'a dyn Storage,
     ) -> Result<Self> {
+        let rc = env.rc;
         let mut types: Vec<DataType> = Vec::new();
         let mut left_sorter: Option<RunSorter<'a>> = None;
         for batch in left_in {
@@ -293,14 +327,10 @@ impl<'a> SortedSetOpIter<'a> {
             for r in 0..batch.len() {
                 sorter.push(batch.columns().iter().map(|c| c.get(r)).collect())?;
             }
-            sorter.ensure_headroom(
-                batch_bytes
-                    .max(rc.scan_batch_headroom())
-                    .saturating_add(8192),
-            )?;
+            sorter.ensure_headroom(crate::spill::sort_upstream_headroom(batch_bytes, rc))?;
         }
 
-        let Some(left_sorter) = left_sorter else {
+        let Some(mut left_sorter) = left_sorter else {
             // Empty left input: both INTERSECT and EXCEPT produce empty output.
             let empty_left = RunSorter::new(Vec::new(), rc, storage).finish()?;
             let empty_right = RunSorter::new(Vec::new(), rc, storage).finish()?;
@@ -319,18 +349,19 @@ impl<'a> SortedSetOpIter<'a> {
             });
         };
 
-        // Spill left to disk only when remaining memory is tight so the right side gets the full
-        // pool; under generous pools, keep both sides in memory with zero spill I/O.
+        // Spill left to disk before opening the right arm when memory is tight so zero left-arm
+        // buffers or merge heaps remain live while the right arm executes (`ADR-0080`).
         let spill_left = storage.create_spill_file().is_some()
             && rc
                 .remaining_bytes()
                 .is_some_and(|rem| rem < rc.scan_batch_headroom().max(64 * 1024).saturating_mul(8));
-        let mut left = if spill_left {
-            left_sorter.finish_on_disk()?
-        } else {
-            left_sorter.finish()?
-        };
+        if spill_left {
+            left_sorter.spill_to_disk()?;
+        }
 
+        // Open the right arm lazily only after `left_in` has been dropped and `left_sorter` has
+        // flushed its runs, so blocking arms never stack reservations concurrently (`ADR-0080`).
+        let right_in = right_arm.run(env, storage)?;
         let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
         let mut right_sorter = RunSorter::new(sort_spec.clone(), rc, storage);
         for batch in right_in {
@@ -341,13 +372,10 @@ impl<'a> SortedSetOpIter<'a> {
             for r in 0..batch.len() {
                 right_sorter.push(batch.columns().iter().map(|c| c.get(r)).collect())?;
             }
-            right_sorter.ensure_headroom(
-                batch_bytes
-                    .max(rc.scan_batch_headroom())
-                    .saturating_add(8192),
-            )?;
+            right_sorter.ensure_headroom(crate::spill::sort_upstream_headroom(batch_bytes, rc))?;
         }
 
+        let mut left = left_sorter.finish()?;
         let mut right = right_sorter.finish()?;
         let left_peek = left.next().transpose()?;
         let right_peek = right.next().transpose()?;
@@ -372,6 +400,9 @@ impl<'a> SortedSetOpIter<'a> {
             self.rc.check_cancel()?;
             let mut lc = 1usize;
             while let Some(next) = self.left.next().transpose()? {
+                if (lc & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
                 if rows_sql_eq(&key, &next) {
                     lc += 1;
                 } else {
@@ -381,7 +412,12 @@ impl<'a> SortedSetOpIter<'a> {
             }
 
             // Advance right past any keys strictly less than `key`.
+            let mut skipped = 0usize;
             while let Some(ref rk) = self.right_peek {
+                if (skipped & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
+                skipped += 1;
                 if cmp_rows(rk, &key, &self.sort_spec) == Ordering::Less {
                     self.right_peek = self.right.next().transpose()?;
                 } else {
@@ -392,6 +428,9 @@ impl<'a> SortedSetOpIter<'a> {
             // Count matching right rows equal to `key`.
             let mut rc = 0usize;
             while let Some(ref rk) = self.right_peek {
+                if (rc & 0x3f) == 0 {
+                    self.rc.check_cancel()?;
+                }
                 if rows_sql_eq(rk, &key) {
                     rc += 1;
                     self.right_peek = self.right.next().transpose()?;
@@ -422,21 +461,31 @@ impl Iterator for SortedSetOpIter<'_> {
         if self.done {
             return None;
         }
-        let mut rows = Vec::new();
-        let mut bytes = 0usize;
-        while rows.len() < OUT_BATCH_ROWS && bytes < OUT_BATCH_BYTES {
+        let mut builder = MeteredBatchBuilder::new(&self.types, self.rc);
+        while !builder.is_full() {
             if let Err(e) = self.rc.check_cancel() {
                 self.done = true;
                 return Some(Err(e));
             }
             if let Some((row, mut rem)) = self.pending_row.take() {
-                bytes = bytes.saturating_add(row_bytes(&row));
+                match builder.try_reserve(row_bytes(&row)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.pending_row = Some((row, rem));
+                        break;
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                }
+                if let Err(e) = builder.push_row(&row) {
+                    self.done = true;
+                    return Some(Err(e));
+                }
                 rem -= 1;
                 if rem > 0 {
-                    rows.push(row.clone());
                     self.pending_row = Some((row, rem));
-                } else {
-                    rows.push(row);
                 }
                 continue;
             }
@@ -454,10 +503,6 @@ impl Iterator for SortedSetOpIter<'_> {
                 }
             }
         }
-        if rows.is_empty() {
-            None
-        } else {
-            Some(Ok(rows_to_batch(&rows, &self.types)))
-        }
+        builder.finish().map(Ok)
     }
 }
