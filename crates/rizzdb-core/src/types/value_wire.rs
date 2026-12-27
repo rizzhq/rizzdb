@@ -1,0 +1,716 @@
+//! [`Value`] PostgreSQL text/binary encoding, physical mapping, and SQL ordering/hashing (`ADR-0026`).
+
+use crate::error::{Error, Result};
+use crate::value::{F64, Value};
+
+#[cfg(doc)]
+use super::TypeKind;
+use super::avg::{canonical_dec_to_f64, cmp_decimal_f64, cmp_i64_f64};
+use super::temporal::MICROS_PER_DAY;
+use super::{
+    DataType, Date, Decimal, MAX_NARROW_DECIMAL_PRECISION, Physical, PhysicalType, TimestampMicros,
+    format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid, uuid_to_i128,
+};
+
+pub(super) fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn bytes_to_pg_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("\\x");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+impl Value {
+    /// Whether `self` is a negative numeric value or floating-point `NaN`.
+    #[inline]
+    pub fn is_negative_or_nan_numeric(&self) -> bool {
+        match self {
+            Value::Int16(n) => *n < 0,
+            Value::Int32(n) => *n < 0,
+            Value::Int64(n) => *n < 0,
+            Value::Float32(f) => f.get().is_nan() || f.get() < 0.0,
+            Value::Float64(f) => f.get().is_nan() || f.get() < 0.0,
+            Value::Decimal(d) => d.units() < 0,
+            _ => false,
+        }
+    }
+
+    /// Microseconds since Unix epoch (`i128`) for temporal values (`Date` or `Timestamp`).
+    #[inline]
+    pub fn temporal_micros_i128(&self) -> Option<i128> {
+        match self {
+            Value::Date(d) => Some(i128::from(d.days()).saturating_mul(i128::from(MICROS_PER_DAY))),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(i128::from(t.micros())),
+            _ => None,
+        }
+    }
+
+    /// Formats a timestamp value in PostgreSQL UTC `timestamptz` text form (`...+00`).
+    #[inline]
+    pub fn format_pg_tz_str(&self) -> Option<String> {
+        match self {
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(t.format_pg_tz()),
+            _ => None,
+        }
+    }
+
+    /// Converts a numeric value (`Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Decimal`) to `f64`.
+    #[inline]
+    pub fn numeric_to_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int16(n) => Some(f64::from(*n)),
+            Value::Int32(n) => Some(f64::from(*n)),
+            Value::Int64(n) => Some(*n as f64),
+            Value::Float32(f) => Some(f64::from(f.get())),
+            Value::Float64(f) => Some(f.get()),
+            Value::Decimal(d) => Some(d.to_f64()),
+            _ => None,
+        }
+    }
+
+    /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
+    pub fn pg_text(&self) -> Option<String> {
+        match self {
+            Value::Null => None,
+            Value::Bool(true) => Some("t".to_owned()),
+            Value::Bool(false) => Some("f".to_owned()),
+            Value::Int16(n) => Some(n.to_string()),
+            Value::Int32(n) => Some(n.to_string()),
+            Value::Int64(n) => Some(n.to_string()),
+            Value::Float32(f) => Some(format_pg_f32(f.get())),
+            Value::Float64(f) => Some(format_pg_f64(f.get())),
+            Value::Text(s) => Some(s.as_ref().to_owned()),
+            Value::Json(j) => Some(j.as_str().to_owned()),
+            Value::Decimal(d) => Some(d.to_string()),
+            Value::Date(d) => Some(d.to_string()),
+            Value::Timestamp(t) => Some(t.format_pg()),
+            Value::Timestamptz(t) => Some(t.format_pg_tz()),
+            Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
+            Value::Uuid(b) => Some(format_uuid_bytes(b)),
+            Value::Array(a) => Some(a.format_pg_text()),
+        }
+    }
+
+    /// Formats `self` as a SQL literal expression that evaluates back to the same value for its
+    /// column type (e.g., when materializing `ALTER TABLE ADD COLUMN` defaults across `TRUNCATE`).
+    pub fn to_sql_literal(&self) -> String {
+        match self {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(true) => "TRUE".to_owned(),
+            Value::Bool(false) => "FALSE".to_owned(),
+            Value::Int16(n) => n.to_string(),
+            Value::Int32(n) => n.to_string(),
+            Value::Int64(n) => n.to_string(),
+            Value::Float32(f) => {
+                let v = f.get();
+                if !v.is_finite() {
+                    format!("'{v}'")
+                } else {
+                    let s = v.to_string();
+                    if s.contains(['e', 'E']) {
+                        s
+                    } else {
+                        format!("{s}e0")
+                    }
+                }
+            }
+            Value::Float64(f) => {
+                let v = f.get();
+                if !v.is_finite() {
+                    format!("'{v}'")
+                } else {
+                    let s = v.to_string();
+                    if s.contains(['e', 'E']) {
+                        s
+                    } else {
+                        format!("{s}e0")
+                    }
+                }
+            }
+            Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Json(j) => format!("'{}'", j.as_str().replace('\'', "''")),
+            Value::Decimal(d) => d.to_string(),
+            Value::Date(d) => format!("'{d}'"),
+            Value::Timestamp(t) => format!("'{t}'"),
+            Value::Timestamptz(t) => format!("'{}'", t.format_pg_tz()),
+            Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
+            Value::Uuid(b) => format!("'{}'::uuid", format_uuid_bytes(b)),
+            Value::Array(a) => format!("'{}'", a.format_pg_text().replace('\'', "''")),
+        }
+    }
+
+    /// Encodes `self` in PostgreSQL v3 binary wire format (`None` for SQL `NULL`).
+    pub fn pg_binary(&self) -> Option<Vec<u8>> {
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        match self {
+            Value::Null => None,
+            Value::Bool(b) => Some(vec![u8::from(*b)]),
+            Value::Int16(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Int32(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Int64(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Float32(f) => Some(f.get().to_be_bytes().to_vec()),
+            Value::Float64(f) => Some(f.get().to_be_bytes().to_vec()),
+            Value::Text(s) => Some(s.as_bytes().to_vec()),
+            Value::Json(j) => Some(j.as_str().as_bytes().to_vec()),
+            Value::Bytes(b) => Some(b.as_ref().to_vec()),
+            Value::Uuid(b) => Some(b.to_vec()),
+            Value::Date(d) => Some(
+                d.days()
+                    .saturating_sub(PG_EPOCH_DAYS_OFFSET)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(
+                t.micros()
+                    .saturating_sub(PG_EPOCH_MICROS_OFFSET)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+            Value::Decimal(d) => {
+                let mut buf = Vec::with_capacity(28);
+                d.write_pg_binary(&mut buf);
+                Some(buf)
+            }
+            Value::Array(a) => {
+                let mut buf = Vec::new();
+                a.encode_pg_binary(a.elem_type().to_data_type(), &mut buf)
+                    .ok()?;
+                Some(buf)
+            }
+        }
+    }
+
+    /// Appends `self` in PostgreSQL v3 text wire format to `out`, returning `false` for SQL `NULL`.
+    pub fn write_pg_text(&self, out: &mut Vec<u8>) -> bool {
+        use std::io::Write as _;
+        match self {
+            Value::Null => return false,
+            Value::Bool(true) => out.push(b't'),
+            Value::Bool(false) => out.push(b'f'),
+            Value::Int16(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int32(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Float32(f) => {
+                out.extend_from_slice(format_pg_f32(f.get()).as_bytes());
+            }
+            Value::Float64(f) => {
+                out.extend_from_slice(format_pg_f64(f.get()).as_bytes());
+            }
+            Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+            Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
+            Value::Decimal(d) => {
+                let _ = write!(out, "{d}");
+            }
+            Value::Date(d) => {
+                let _ = write!(out, "{d}");
+            }
+            Value::Timestamp(t) => {
+                out.extend_from_slice(t.format_pg().as_bytes());
+            }
+            Value::Timestamptz(t) => {
+                out.extend_from_slice(t.format_pg_tz().as_bytes());
+            }
+            Value::Bytes(b) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(b"\\x");
+                out.reserve(b.len() * 2);
+                for &byte in b.iter() {
+                    out.push(HEX[(byte >> 4) as usize]);
+                    out.push(HEX[(byte & 0x0F) as usize]);
+                }
+            }
+            Value::Uuid(b) => {
+                out.extend_from_slice(format_uuid_bytes(b).as_bytes());
+            }
+            Value::Array(a) => {
+                out.extend_from_slice(a.format_pg_text().as_bytes());
+            }
+        }
+        true
+    }
+
+    /// Appends `self` in PostgreSQL v3 binary wire format to `out`, returning `false` for SQL `NULL`.
+    pub fn write_pg_binary(&self, out: &mut Vec<u8>) -> bool {
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        match self {
+            Value::Null => return false,
+            Value::Bool(b) => out.push(u8::from(*b)),
+            Value::Int16(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Int32(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Int64(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Float32(f) => out.extend_from_slice(&f.get().to_be_bytes()),
+            Value::Float64(f) => out.extend_from_slice(&f.get().to_be_bytes()),
+            Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+            Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
+            Value::Bytes(b) => out.extend_from_slice(b.as_ref()),
+            Value::Uuid(b) => out.extend_from_slice(b),
+            Value::Date(d) => {
+                out.extend_from_slice(&d.days().saturating_sub(PG_EPOCH_DAYS_OFFSET).to_be_bytes())
+            }
+            Value::Timestamp(t) | Value::Timestamptz(t) => out.extend_from_slice(
+                &t.micros()
+                    .saturating_sub(PG_EPOCH_MICROS_OFFSET)
+                    .to_be_bytes(),
+            ),
+            Value::Decimal(d) => d.write_pg_binary(out),
+            Value::Array(a) => {
+                let start = out.len();
+                if a.encode_pg_binary(a.elem_type().to_data_type(), out)
+                    .is_err()
+                {
+                    out.truncate(start);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The borrowed physical value (ADR-0026 decision 2): decimals whose units fit in `i64` yield
+    /// `Physical::I64`; wider decimals and `Uuid` yield `Physical::I128`. Use [`Value::physical_for`]
+    /// when matching a column's declared [`DataType`].
+    #[inline]
+    pub fn physical(&self) -> Physical<'_> {
+        match self {
+            Value::Null => Physical::Null,
+            Value::Bool(b) => Physical::Bool(*b),
+            Value::Int16(n) => Physical::I16(*n),
+            Value::Int32(n) => Physical::I32(*n),
+            Value::Int64(n) => Physical::I64(*n),
+            Value::Float32(x) => Physical::F32(*x),
+            Value::Float64(x) => Physical::F64(*x),
+            Value::Text(s) => Physical::Text(s),
+            Value::Json(j) => Physical::Json(j),
+            Value::Decimal(d) => {
+                let u = d.units();
+                match i64::try_from(u) {
+                    Ok(n) => Physical::I64(n),
+                    Err(_) => Physical::I128(u),
+                }
+            }
+            Value::Date(d) => Physical::I64(i64::from(d.0)),
+            Value::Timestamp(t) | Value::Timestamptz(t) => Physical::I64(t.0),
+            Value::Bytes(b) => Physical::Bytes(b),
+            Value::Uuid(b) => Physical::I128(uuid_to_i128(*b)),
+            Value::Array(a) => Physical::Array(a),
+        }
+    }
+
+    /// The borrowed physical value matching column type `t` (`ADR-0026`): widens `Physical::I64`
+    /// to `Physical::I128` when `t.physical() == PhysicalType::I128` so small-magnitude values in
+    /// wide `Decimal(p > 18, s)` columns produce `Physical::I128`.
+    #[inline]
+    pub fn physical_for(&self, t: DataType) -> Physical<'_> {
+        match (self.physical(), t.physical()) {
+            (Physical::I64(n), PhysicalType::I128) => Physical::I128(i128::from(n)),
+            (p, _) => p,
+        }
+    }
+
+    /// The value of type `t` whose physical value is `p` (`Physical::Null` gives `Null`).
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if `p` is not of `t`'s physical type or out of `t`'s range (the
+    /// caller read it from storage of that type); release builds clamp nothing and build the
+    /// value as is.
+    #[inline]
+    pub fn from_physical(t: DataType, p: Physical<'_>) -> Value {
+        match (t, p) {
+            (_, Physical::Null) => Value::Null,
+            (DataType::Int16, Physical::I16(n)) => Value::Int16(n),
+            (DataType::Int32, Physical::I32(n)) => Value::Int32(n),
+            (DataType::Int64, Physical::I64(n)) => Value::Int64(n),
+            (DataType::Decimal { precision, scale }, Physical::I64(units))
+                if precision <= MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                let units = i128::from(units);
+                debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
+                Value::Decimal(Decimal::from_raw(scale, units))
+            }
+            (DataType::Decimal { precision, scale }, Physical::I128(units))
+                if precision > MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
+                Value::Decimal(Decimal::from_raw(scale, units))
+            }
+            (DataType::Uuid, Physical::I128(n)) => Value::Uuid(i128_to_uuid(n)),
+            (DataType::Date, Physical::I64(days)) => {
+                debug_assert!(
+                    i32::try_from(days).is_ok_and(|d| Date::from_days(d).is_ok()),
+                    "date in range"
+                );
+                #[allow(clippy::cast_possible_truncation)]
+                Value::Date(Date(days as i32))
+            }
+            (DataType::Timestamp, Physical::I64(us)) => {
+                debug_assert!(
+                    TimestampMicros::from_micros(us).is_ok(),
+                    "timestamp in range"
+                );
+                Value::Timestamp(TimestampMicros(us))
+            }
+            (DataType::Timestamptz, Physical::I64(us)) => {
+                debug_assert!(
+                    TimestampMicros::from_micros(us).is_ok(),
+                    "timestamptz in range"
+                );
+                Value::Timestamptz(TimestampMicros(us))
+            }
+            (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
+            (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
+            (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
+            (DataType::Text, Physical::Text(s)) => Value::text(s),
+            (DataType::Array(_), Physical::Array(a)) => Value::Array(a.clone()),
+            (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
+            (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
+            (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
+        }
+    }
+
+    /// The value of type `t` whose physical value is `p`, or `None` if `p` is not of `t`'s
+    /// physical type or `t` does not admit the value (a decimal beyond its precision, a date or
+    /// timestamp out of range): the check of storage decoders, which read integers of any
+    /// `I64` or `I128` type and must refuse those that are no value of the column's type.
+    #[inline]
+    pub fn try_from_physical(t: DataType, p: Physical<'_>) -> Option<Value> {
+        let v = match (t, p) {
+            (_, Physical::Null) => return Some(Value::Null),
+            (DataType::Decimal { precision, scale }, Physical::I64(units))
+                if precision <= MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                Value::Decimal(Decimal::new(i128::from(units), scale).ok()?)
+            }
+            (DataType::Decimal { precision, scale }, Physical::I128(units))
+                if precision > MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                Value::Decimal(Decimal::new(units, scale).ok()?)
+            }
+            (DataType::Date, Physical::I64(days)) => {
+                Value::Date(Date::from_days(i32::try_from(days).ok()?).ok()?)
+            }
+            (DataType::Timestamp, Physical::I64(us)) => {
+                Value::Timestamp(TimestampMicros::from_micros(us).ok()?)
+            }
+            (DataType::Timestamptz, Physical::I64(us)) => {
+                Value::Timestamptz(TimestampMicros::from_micros(us).ok()?)
+            }
+            (DataType::Int16, Physical::I16(_))
+            | (DataType::Int32, Physical::I32(_))
+            | (DataType::Int64, Physical::I64(_))
+            | (DataType::Float32, Physical::F32(_))
+            | (DataType::Float64, Physical::F64(_))
+            | (DataType::Bool, Physical::Bool(_))
+            | (DataType::Text, Physical::Text(_))
+            | (DataType::Array(_), Physical::Array(_))
+            | (DataType::Uuid, Physical::I128(_))
+            | (DataType::Json, Physical::Json(_))
+            | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
+            _ => return None,
+        };
+        t.admits(&v).then_some(v)
+    }
+
+    /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
+    /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
+    /// `timestamp'2024-10-04T12:00:00'`, `timestamptz'2024-10-04 12:00:00+00'`, `bytes'\x...'`,
+    /// `uuid'...'`, `array'{...}'`.
+    pub fn literal_text(&self) -> String {
+        match self {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(b) => b.to_string(),
+            Value::Int16(i) => i.to_string(),
+            Value::Int32(i) => i.to_string(),
+            Value::Int64(i) => i.to_string(),
+            Value::Float32(f) => format!("{:?}", f.get()),
+            Value::Float64(f) => format!("{:?}", f.get()),
+            Value::Text(s) => format!("'{s}'"),
+            Value::Json(j) => format!("json'{}'", j.as_str()),
+            Value::Decimal(d) => format!("decimal'{d}'"),
+            Value::Date(d) => format!("date'{d}'"),
+            Value::Timestamp(t) => format!("timestamp'{t}'"),
+            Value::Timestamptz(t) => format!("timestamptz'{}'", t.format_pg_tz()),
+            Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
+            Value::Uuid(b) => format!("uuid'{}'", format_uuid_bytes(b)),
+            Value::Array(a) => format!("array'{}'", a.format_pg_text()),
+        }
+    }
+
+    /// The decimal value `units × 10^-scale`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` above 38 digits or for a scale above 38.
+    pub fn decimal(units: i128, scale: u8) -> Result<Value> {
+        Decimal::new(units, scale).map(Value::Decimal)
+    }
+
+    /// Wraps an already-validated [`Decimal`] in a [`Value`] (`ADR-0026`).
+    #[must_use]
+    pub const fn from_decimal(d: Decimal) -> Value {
+        Value::Decimal(d)
+    }
+
+    /// Converts a `Decimal` or integer [`Value`] to an exact [`Decimal`] (`ADR-0026`).
+    #[must_use]
+    pub fn to_decimal(&self) -> Option<Decimal> {
+        match *self {
+            Value::Decimal(d) => Some(d),
+            Value::Int16(n) => Decimal::new(i128::from(n), 0).ok(),
+            Value::Int32(n) => Decimal::new(i128::from(n), 0).ok(),
+            Value::Int64(n) => Decimal::new(i128::from(n), 0).ok(),
+            _ => None,
+        }
+    }
+
+    /// Parses an untyped SQL fixed-point decimal literal into `Value::Decimal` (`ADR-0026`).
+    pub fn parse_decimal_untyped(text: &str) -> Result<Value> {
+        Decimal::parse_untyped(text).map(Value::Decimal)
+    }
+
+    /// Parses an untyped SQL fixed-point decimal literal with optional negation (`ADR-0026`).
+    pub fn parse_decimal_untyped_signed(text: &str, negate: bool) -> Result<Value> {
+        Decimal::parse_untyped_signed(text, negate).map(Value::Decimal)
+    }
+
+    /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare
+    /// accurately across `Int16`, `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal`, and
+    /// incompatible types return [`Error::InvalidQuery`]; ADR-0026).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidQuery` when `self` and `other` are non-NULL values of incompatible
+    /// [`TypeKind`]s.
+    pub fn sql_cmp_mixed(&self, other: &Self) -> Result<Option<std::cmp::Ordering>> {
+        if *self == Value::Null || *other == Value::Null {
+            return Ok(None);
+        }
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return Ok(Some(a.cmp(&b)));
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return Ok(Some(F64::new(a).cmp(&F64::new(b))));
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return Ok(cmp_i64_f64(i, f));
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return Ok(cmp_i64_f64(i, f).map(std::cmp::Ordering::reverse));
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return Ok(Some(id.cmp_mixed(*d)));
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return Ok(Some(d.cmp_mixed(id)));
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return Ok(Some(F64::new(canonical_dec_to_f64(*d)).cmp(&F64::new(f))));
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return Ok(Some(F64::new(f).cmp(&F64::new(canonical_dec_to_f64(*d)))));
+        }
+        match (self, other) {
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t)) => {
+                let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
+                return Ok(Some(dt.cmp(t)));
+            }
+            (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
+                let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
+                return Ok(Some(t.cmp(&dt)));
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => {
+                return Ok(Some(a.cmp(b)));
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                return a.cmp_mixed(b).map(Some);
+            }
+            _ => {}
+        }
+        let (Some(at), Some(bt)) = (DataType::of_literal(self), DataType::of_literal(other)) else {
+            return Ok(None);
+        };
+        if at.kind() != bt.kind() {
+            return Err(Error::InvalidQuery {
+                message: format!("comparison of {at:?} with {bt:?}"),
+            });
+        }
+        Ok(self.sql_cmp(other))
+    }
+
+    /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s and
+    /// cross-numeric values numerically while falling back to `Ord::cmp` for all other variants
+    /// (`ADR-0026`).
+    pub fn sql_order_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return a.cmp(&b);
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return F64::new(a).cmp(&F64::new(b));
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return id.cmp_mixed(*d);
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return d.cmp_mixed(id);
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return cmp_i64_f64(i, f).unwrap_or(std::cmp::Ordering::Equal);
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return cmp_i64_f64(i, f)
+                .map(std::cmp::Ordering::reverse)
+                .unwrap_or(std::cmp::Ordering::Equal);
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return cmp_decimal_f64(*d, f);
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return cmp_decimal_f64(*d, f).reverse();
+        }
+        match (self, other) {
+            (Value::Decimal(dx), Value::Decimal(dy)) => dx.cmp_mixed(*dy),
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t)) => {
+                d.to_timestamp_micros().cmp(t)
+            }
+            (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
+                t.cmp(&d.to_timestamp_micros())
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => a.cmp(b),
+            (Value::Array(a), Value::Array(b)) => a.order_cmp(b),
+            _ => self.cmp(other),
+        }
+    }
+
+    /// Scale- and numeric-representation-invariant SQL set equality for `DISTINCT`, `GROUP BY`,
+    /// `COUNT/SUM/AVG(DISTINCT)`, and `UNION` deduplication (`1 == 1.0 == 1.00`, `-0.0 == 0.0`,
+    /// `DATE '2024-01-01' == TIMESTAMP '2024-01-01 00:00:00'`, `NULL == NULL` in set semantics;
+    /// `ADR-0026`).
+    ///
+    /// Uses exact mathematical comparison across integer, decimal, and float types (and injective
+    /// midnight promotion from `Date` to `Timestamp`) so equality is reflexive, symmetric,
+    /// transitive, and consistent with [`Self::sql_set_hash`].
+    pub fn sql_set_eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return F64::new(a) == F64::new(b);
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            return d.canonical_key() == (0, i128::from(i));
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            return d.canonical_key() == (0, i128::from(i));
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+        }
+        match (self, other) {
+            (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
+            (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t))
+            | (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
+                d.to_timestamp_micros() == *t
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) => a == b,
+            (Value::Array(a), Value::Array(b)) => a.sql_set_eq(b),
+            _ => self == other,
+        }
+    }
+
+    /// Scale- and numeric-representation-invariant hash consistent with [`Self::sql_set_eq`] for
+    /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`ADR-0026`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn sql_set_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        match self {
+            Value::Int16(i) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(*i)).hash(state);
+            }
+            Value::Int32(i) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(*i)).hash(state);
+            }
+            Value::Int64(i) => {
+                0xDE_u8.hash(state);
+                F64::new(*i as f64).hash(state);
+            }
+            Value::Decimal(d) => {
+                0xDE_u8.hash(state);
+                F64::new(canonical_dec_to_f64(*d)).hash(state);
+            }
+            Value::Float32(f) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(f.get())).hash(state);
+            }
+            Value::Float64(f) => {
+                0xDE_u8.hash(state);
+                f.hash(state);
+            }
+            Value::Date(d) => {
+                0xDF_u8.hash(state);
+                d.to_timestamp_micros().hash(state);
+            }
+            Value::Timestamp(t) | Value::Timestamptz(t) => {
+                0xDF_u8.hash(state);
+                t.hash(state);
+            }
+            Value::Array(a) => a.sql_set_hash(state),
+            other => other.hash(state),
+        }
+    }
+
+    /// Converts a [`Value::Decimal`] to its canonical IEEE-754 `f64` representation for
+    /// mixed `Decimal` vs `Float64` comparisons (`ADR-0026`); returns `None` for non-decimal
+    /// values.
+    pub fn decimal_to_f64(&self) -> Option<F64> {
+        match self {
+            Value::Decimal(d) => Some(F64::new(canonical_dec_to_f64(*d))),
+            _ => None,
+        }
+    }
+}

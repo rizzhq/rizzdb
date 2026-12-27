@@ -232,8 +232,8 @@ impl<'a> Lint<'a> {
             dispatch_uses(s, &CODEC_FNS)
         })?;
         let codec = self.root.join("crates/rizzdb-log/src/codec.rs");
+        let types_dir = self.root.join("crates/rizzdb-core/src/types");
         let skip = [
-            self.root.join("crates/rizzdb-core/src/types.rs"),
             self.root.join("crates/rizzdb-core/src/value.rs"),
             self.root.join("crates/rizzdb-core/src/array_val.rs"),
             codec.clone(),
@@ -242,7 +242,10 @@ impl<'a> Lint<'a> {
         let paths = self.non_empty(
             "dispatch",
             files(&crate_srcs(self.root)?, &|p| {
-                is_production_name(p) && !p.starts_with(&bench) && !skip.iter().any(|s| s == p)
+                is_production_name(p)
+                    && !p.starts_with(&bench)
+                    && !p.starts_with(&types_dir)
+                    && !skip.iter().any(|s| s == p)
             })?,
         )?;
         let message =

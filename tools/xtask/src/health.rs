@@ -180,7 +180,7 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
                 "crates/rizzdb-core/src/memory/mod.rs",
                 "crates/rizzdb-core/src/memory/alloc.rs",
             ]),
-            OracleSpec::Evidence(&["crates/rizzdb-core/src/types.rs"]),
+            OracleSpec::Evidence(&["crates/rizzdb-core/src/types/tests.rs"]),
             OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
             OracleSpec::Evidence(&["fuzz/fuzz_targets/core_parsers.rs"]),
             OracleSpec::Evidence(&["crates/rizzdb-txn/tests/chunked_memory_bound.rs"]),
