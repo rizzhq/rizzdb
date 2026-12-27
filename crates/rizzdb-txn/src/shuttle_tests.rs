@@ -1288,3 +1288,66 @@ fn shuttle_chunked_publish_interleaved_with_ordinary_commits() {
         },
     );
 }
+
+/// Exercises `wait_index_ready` racing a concurrent builder thread that auto-drops a unique
+/// ordered index on `UniqueViolation` (`apply_ddl_drops` + `swap_for_ddl` + `visible_ts`).
+/// Verifies `wait_index_ready` never returns spurious `UnknownIndex` and never returns
+/// `UniqueViolation` before the auto-drop is visible in the catalog.
+#[test]
+fn shuttle_unique_index_auto_drop_reports_unique_violation() {
+    check_pct(
+        "shuttle_unique_index_auto_drop_reports_unique_violation",
+        2,
+        24,
+        || {
+            let vfs = SimVfs::new(0x55AA_0001);
+            let cfg = lsm_config(LsmConfig {
+                memory_budget: 2 << 20,
+                ..LsmConfig::standard()
+            });
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (t, _) = engine.create_table(kv_table("uq_race")).unwrap();
+            {
+                let mut tx = engine.begin();
+                for k in 0..8_i64 {
+                    tx.insert(t, kv_row(k, k)).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            // Insert a duplicate value before creating the unique index so the builder's
+            // backfill/validation deterministically hits `UniqueViolation` and auto-drops.
+            {
+                let mut tx = engine.begin();
+                tx.insert(t, kv_row(99, 0)).unwrap();
+                tx.commit().unwrap();
+            }
+
+            let (idx_id, _) = engine
+                .create_ordered_index("uq_v", t, vec![rizzdb_core::ColumnId::new(1)], true)
+                .unwrap();
+
+            let e_build = Arc::clone(&engine);
+            let h_build = thread::spawn(move || {
+                while e_build.inner.build_step(idx_id) != crate::Step::Done {
+                    shuttle::thread::yield_now();
+                }
+            });
+
+            let res = engine
+                .inner
+                .wait_index_ready(idx_id, std::time::Duration::from_secs(10));
+            h_build.join().unwrap();
+
+            assert!(
+                matches!(res, Err(rizzdb_core::Error::UniqueViolation { .. })),
+                "expected UniqueViolation from auto-dropped unique index, got: {res:?}"
+            );
+            // The auto-drop must already be visible in the catalog once `wait_index_ready`
+            // returns `UniqueViolation`.
+            assert!(
+                engine.begin_read_only().index("uq_v").is_none(),
+                "auto-dropped index still visible after wait_index_ready returned UniqueViolation"
+            );
+        },
+    );
+}

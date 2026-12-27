@@ -635,6 +635,14 @@ impl<'e> Txn<'e> {
             }
         }
 
+        // Record auto-drop build failures BEFORE `swap_for_ddl` so no concurrent
+        // `wait_index_ready` can observe `index_dropped == true` before `drop_index_failure` is
+        // visible in `engine.builds` (`ADR-0030` decision 5).
+        let retired_build_jobs = engine.builds.apply_ddl_drops(
+            dropped_indexes.iter().map(|idx| idx.id),
+            staged.drop_index_failure.as_ref(),
+            final_ts,
+        );
         // Swap the catalog snapshot, retire dropped reps, register new bitmap reps, apply mixed
         // DML mutations if present, and publish `visible_ts` atomically to `final_ts` in ONE
         // `Release` store so no reader ever observes DDL without its paired DML.
@@ -643,10 +651,6 @@ impl<'e> Txn<'e> {
             &engine.catalog,
             &mut section.catalog,
             next_snap,
-        );
-        let retired_build_jobs = engine.builds.apply_ddl_drops(
-            dropped_indexes.iter().map(|idx| idx.id),
-            staged.drop_index_failure.as_ref(),
         );
         section.publish(&cat_record, &[]);
 

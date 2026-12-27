@@ -1025,19 +1025,33 @@ impl EngineInner {
             // concurrent `index_ready` (`swap_for_ddl` -> `visible_ts.store(Release)` ->
             // `progress.bump()`) can never race with our wait.
             let seen = self.lsm_env.progress.generation();
-            if let Some(e) = self.builds.failure(i) {
-                return Err(e);
+            let mut awaiting_visible_ts = false;
+            if let Some((e, wait_ts)) = self.builds.failure(i) {
+                if wait_ts.is_none_or(|t| self.visible_ts() >= t) {
+                    return Err(e);
+                }
+                awaiting_visible_ts = true;
             }
             let store = self.catalog_snapshot();
             let version = store.catalog.latest_catalog_version();
             let def = match store.catalog.index_def(version, i) {
                 Ok(def) => def,
                 Err(err @ Error::UnknownIndex { .. }) => {
-                    // Re-check `IndexBuilds` in case the background builder recorded a
-                    // failure (such as `UniqueViolation`) and dropped the index between our
-                    // initial check and taking `catalog_snapshot()`.
-                    if let Some(e) = self.builds.failure(i) {
-                        return Err(e);
+                    // Re-check `IndexBuilds` after `catalog_snapshot()` (since `apply_ddl_drops`
+                    // runs strictly before `swap_for_ddl`, any auto-drop failure is guaranteed
+                    // visible here).
+                    if let Some((e, wait_ts)) = self.builds.failure(i) {
+                        if wait_ts.is_none_or(|t| self.visible_ts() >= t) {
+                            return Err(e);
+                        }
+                        drop(store);
+                        let slice = self
+                            .clock()
+                            .before_wait(std::time::Duration::from_millis(10));
+                        if !slice.is_zero() {
+                            self.lsm_env.progress.wait_unchanged(seen, slice);
+                        }
+                        continue;
                     }
                     return Err(err);
                 }
@@ -1048,18 +1062,18 @@ impl EngineInner {
                     message: format!("index {:?} is not an ordered index", def.name),
                 });
             }
-            let awaiting_visible_ts = if let Some(t1) = store.catalog.index_ready(version, i) {
+            if let Some(t1) = store.catalog.index_ready(version, i) {
                 if self.visible_ts() >= t1 {
                     return Ok(t1);
                 }
-                true
-            } else {
-                false
-            };
-            if let Some(e) = self.builds.failure(i) {
-                return Err(e);
+                awaiting_visible_ts = true;
             }
-            if store.catalog.index_dropped(version, i) {
+            if let Some((e, wait_ts)) = self.builds.failure(i) {
+                if wait_ts.is_none_or(|t| self.visible_ts() >= t) {
+                    return Err(e);
+                }
+                awaiting_visible_ts = true;
+            } else if store.catalog.index_dropped(version, i) {
                 return Err(Error::UnknownIndex { index: i });
             }
             if let Some((_, reason)) = store.catalog.index_failed(version, i) {

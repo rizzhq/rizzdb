@@ -808,7 +808,12 @@ struct Tasks {
 /// with the terminal error `wait_index_ready` returns.
 enum IndexBuildEntry {
     Active(std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>),
-    Failed(rizzdb_core::Error),
+    Failed {
+        err: rizzdb_core::Error,
+        /// For auto-drop failures recorded before `swap_for_ddl`, `wait_index_ready` waits until
+        /// `visible_ts >= t` so callers never observe the failure before the drop is visible.
+        wait_visible_ts: Option<rizzdb_core::Timestamp>,
+    },
 }
 
 /// [`EngineInner`]'s ordered-index builds (`crate::build`): a single leaf-locked state map
@@ -851,13 +856,19 @@ impl IndexBuilds {
     ) -> Option<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
         match self.lock_entries().get(&id) {
             Some(IndexBuildEntry::Active(job)) => Some(job.clone()),
-            Some(IndexBuildEntry::Failed(_)) | None => None,
+            Some(IndexBuildEntry::Failed { .. }) | None => None,
         }
     }
 
-    pub(crate) fn failure(&self, id: rizzdb_core::IndexId) -> Option<rizzdb_core::Error> {
+    pub(crate) fn failure(
+        &self,
+        id: rizzdb_core::IndexId,
+    ) -> Option<(rizzdb_core::Error, Option<rizzdb_core::Timestamp>)> {
         match self.lock_entries().get(&id) {
-            Some(IndexBuildEntry::Failed(err)) => Some(err.clone()),
+            Some(IndexBuildEntry::Failed {
+                err,
+                wait_visible_ts,
+            }) => Some((err.clone(), *wait_visible_ts)),
             Some(IndexBuildEntry::Active(_)) | None => None,
         }
     }
@@ -870,18 +881,29 @@ impl IndexBuilds {
         }
     }
 
-    /// Atomically transitions `id` to `Failed(err)`, replacing any active build entry.
+    /// Atomically transitions `id` to `Failed`, replacing any active build entry.
     pub(crate) fn record_failure(&self, id: rizzdb_core::IndexId, err: rizzdb_core::Error) {
-        self.lock_entries().insert(id, IndexBuildEntry::Failed(err));
+        self.lock_entries().insert(
+            id,
+            IndexBuildEntry::Failed {
+                err,
+                wait_visible_ts: None,
+            },
+        );
     }
 
     /// Applies DDL index drops atomically under the single state map: clears entries for dropped
-    /// indexes, optionally records `drop_failure` as `Failed`, and returns any active jobs whose
-    /// temporary files must be retired outside `CommitSection`.
+    /// indexes, optionally records `drop_failure` as `Failed` gated on `visible_ts`, and returns
+    /// any active jobs whose temporary files must be retired outside `CommitSection`.
+    ///
+    /// **Ordering invariant:** Must run BEFORE `catalog::swap_for_ddl` inside `CommitSection` so
+    /// no concurrent `wait_index_ready` can observe `index_dropped == true` before `drop_failure`
+    /// is recorded.
     pub(crate) fn apply_ddl_drops(
         &self,
         dropped: impl IntoIterator<Item = rizzdb_core::IndexId>,
         drop_failure: Option<&(rizzdb_core::IndexId, rizzdb_core::Error)>,
+        visible_ts: rizzdb_core::Timestamp,
     ) -> Vec<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
         let mut entries = self.lock_entries();
         let mut retired_jobs = Vec::new();
@@ -891,8 +913,13 @@ impl IndexBuilds {
             }
         }
         if let Some((failed_id, err)) = drop_failure
-            && let Some(IndexBuildEntry::Active(job)) =
-                entries.insert(*failed_id, IndexBuildEntry::Failed(err.clone()))
+            && let Some(IndexBuildEntry::Active(job)) = entries.insert(
+                *failed_id,
+                IndexBuildEntry::Failed {
+                    err: err.clone(),
+                    wait_visible_ts: Some(visible_ts),
+                },
+            )
         {
             retired_jobs.push(job);
         }
