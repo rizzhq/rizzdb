@@ -52,4 +52,4 @@ scratch.
 - **Records:** [ADRs](../records/adr/README.md), [Issues](../records/issues/README.md),
   [Milestones](../records/milestones/README.md), [Reviews](../records/reviews/README.md), and
   [Benchmarks](../records/experiments/README.md)
-- **Dedicated benchmark host:** [Measurement Host on Google Cloud](../project/bench-gcp.md)
+- **Benchmarking:** [Benchmarking & Measurement Environments](../project/benchmarking.md)
