@@ -249,11 +249,12 @@ pub(super) fn is_workspace_crate(name: &str) -> bool {
 /// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
-    const INDEX_OUT: [&str; 5] = [
+    const INDEX_OUT: [&str; 6] = [
         "rizzdb-core",
         "rizzdb-log",
         "rizzdb-sync",
         "roaring",
+        "zerocopy",
         "loom",
     ];
     const INDEX_DEV: [&str; 4] = ["rizzdb-seed", "proptest", "rand", "rand_chacha"];

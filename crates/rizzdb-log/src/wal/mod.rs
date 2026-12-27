@@ -16,7 +16,7 @@ pub use reader::{
 };
 pub use segment::{
     SegmentList, WAL_READ_WINDOW, frames_end, list_segments, parse_segment_name, segment_name,
-    verified_frames_end, verify_backup_wal, write_empty_segment,
+    verified_frames_end, verify_backup_wal, wire, write_empty_segment,
 };
 pub(crate) use segment::{file_holds_data, segment_format_error};
 pub use writer::{

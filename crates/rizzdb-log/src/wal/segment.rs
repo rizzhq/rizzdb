@@ -33,54 +33,137 @@ pub(super) enum SegmentClass {
     Invalid,
 }
 
+/// Zero-copy, panic-free WAL segment and frame header decoders (`ADR-0018`, `ADR-0053`).
+#[deny(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::arithmetic_side_effects
+)]
+pub mod wire {
+    use std::mem::size_of;
+
+    use rizzdb_core::Timestamp;
+    use zerocopy::byteorder::little_endian::{U32 as LeU32, U64 as LeU64};
+    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+    use super::{
+        FRAME_HEADER, HEADER_LEN, LEGACY_NX_SEGMENT_MAGIC, MAX_RECORD, SEGMENT_FORMAT,
+        SEGMENT_MAGIC, SegmentClass, SegmentHeader,
+    };
+
+    /// Exact 28-byte WAL segment header (`magic[7] | format | first_commit_ts | salt | header_crc`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct WalSegmentHeaderWire {
+        /// 7-byte segment magic (`RZWAL\0\0` or legacy `NXWAL\0\0`).
+        pub magic: [u8; 7],
+        /// Format version byte (`SEGMENT_FORMAT` for current segments).
+        pub format: u8,
+        /// Commit timestamp of the segment's first record.
+        pub first_commit_ts: LeU64,
+        /// Per-segment salt mixed into every frame CRC.
+        pub salt: LeU64,
+        /// CRC-32C over bytes `0..24`.
+        pub header_crc: LeU32,
+    }
+    const _: () = assert!(size_of::<WalSegmentHeaderWire>() == HEADER_LEN);
+
+    /// Exact 16-byte WAL frame header (`len | crc | synced_through`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct WalFrameHeaderWire {
+        /// Payload byte length (`1..=MAX_RECORD`).
+        pub len: LeU32,
+        /// Frame CRC-32C (`salt || len || synced_through || payload`).
+        pub crc: LeU32,
+        /// Durable WAL timestamp when the frame was appended.
+        pub synced_through: LeU64,
+    }
+    const _: () = assert!(size_of::<WalFrameHeaderWire>() == FRAME_HEADER);
+
+    /// Zero-copy, panic-free WAL segment header classifier.
+    #[inline]
+    pub(in crate::wal) fn classify_header(data: &[u8]) -> SegmentClass {
+        let prefix = data.get(..7);
+        let is_current = prefix == Some(SEGMENT_MAGIC.as_slice());
+        let is_legacy_nx = prefix == Some(LEGACY_NX_SEGMENT_MAGIC.as_slice());
+        if !is_current && !is_legacy_nx {
+            return SegmentClass::Invalid;
+        }
+        let Some(&format) = data.get(7) else {
+            return SegmentClass::Invalid;
+        };
+        if format == 1 {
+            return SegmentClass::Other(format);
+        }
+        let Ok((hdr, _)) = WalSegmentHeaderWire::ref_from_prefix(data) else {
+            return SegmentClass::Invalid;
+        };
+        let Some(crc_body) = data.get(..24) else {
+            return SegmentClass::Invalid;
+        };
+        if hdr.format == 0 || crate::crc32c(crc_body) != hdr.header_crc.get() {
+            return SegmentClass::Invalid;
+        }
+        if is_legacy_nx {
+            return if hdr.format < SEGMENT_FORMAT {
+                SegmentClass::Other(hdr.format)
+            } else {
+                SegmentClass::Invalid
+            };
+        }
+        if hdr.format != SEGMENT_FORMAT {
+            return SegmentClass::Other(hdr.format);
+        }
+        SegmentClass::Current(SegmentHeader {
+            format: hdr.format,
+            first_commit_ts: Timestamp::new(hdr.first_commit_ts.get()),
+            salt: hdr.salt.get(),
+        })
+    }
+
+    /// Parses a 4-byte LE frame length prefix without panicking.
+    #[inline]
+    pub fn decode_frame_len(data: &[u8]) -> Option<u32> {
+        let (len, _) = LeU32::ref_from_prefix(data).ok()?;
+        Some(len.get())
+    }
+
+    /// Parses and bounds-checks a 16-byte WAL frame header without panicking.
+    #[inline]
+    pub fn decode_frame_header(data: &[u8]) -> Option<(&WalFrameHeaderWire, &[u8])> {
+        let (hdr, rest) = WalFrameHeaderWire::ref_from_prefix(data).ok()?;
+        let len = hdr.len.get() as usize;
+        if len == 0 || len > MAX_RECORD {
+            return None;
+        }
+        Some((hdr, rest))
+    }
+
+    /// Validates a complete WAL frame (`WalFrameHeaderWire || payload`) against `header`.
+    #[inline]
+    pub fn validate_frame<'d>(
+        frame: &'d [u8],
+        header: &SegmentHeader,
+    ) -> Option<(&'d [u8], Timestamp)> {
+        let (hdr, rest) = decode_frame_header(frame)?;
+        let len = hdr.len.get() as usize;
+        let payload = rest.get(..len)?;
+        let len_le = hdr.len.get().to_le_bytes();
+        let synced_raw = hdr.synced_through.get();
+        let synced_le = synced_raw.to_le_bytes();
+        if header.frame_crc(&len_le, &synced_le, payload) != hdr.crc.get() {
+            return None;
+        }
+        Some((payload, Timestamp::new(synced_raw)))
+    }
+}
+
 /// Classifies a segment by its first bytes ([`SegmentClass`]).
 pub(super) fn classify(data: &[u8]) -> SegmentClass {
-    let prefix = data.get(..7);
-    let is_current = prefix == Some(SEGMENT_MAGIC.as_slice());
-    let is_legacy_nx = prefix == Some(LEGACY_NX_SEGMENT_MAGIC.as_slice());
-    if !is_current && !is_legacy_nx {
-        return SegmentClass::Invalid;
-    }
-    let Some(&format) = data.get(7) else {
-        return SegmentClass::Invalid;
-    };
-    if format == 1 {
-        return SegmentClass::Other(format);
-    }
-    let Some(head) = data.get(..HEADER_LEN) else {
-        return SegmentClass::Invalid;
-    };
-    let crc = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
-    if format == 0 || crate::crc32c(&head[..24]) != crc {
-        return SegmentClass::Invalid;
-    }
-    if is_legacy_nx {
-        return if format < SEGMENT_FORMAT {
-            SegmentClass::Other(format)
-        } else {
-            SegmentClass::Invalid
-        };
-    }
-    if format != SEGMENT_FORMAT {
-        return SegmentClass::Other(format);
-    }
-    let u64_at = |i: usize| {
-        u64::from_le_bytes([
-            head[i],
-            head[i + 1],
-            head[i + 2],
-            head[i + 3],
-            head[i + 4],
-            head[i + 5],
-            head[i + 6],
-            head[i + 7],
-        ])
-    };
-    SegmentClass::Current(SegmentHeader {
-        format,
-        first_commit_ts: Timestamp::new(u64_at(8)),
-        salt: u64_at(16),
-    })
+    wire::classify_header(data)
 }
 
 /// The `UnsupportedFormat` error of segment `name` if its first bytes (`data`, at least the
@@ -306,18 +389,9 @@ pub(super) fn checked_frame<'d>(
     pos: usize,
     header: &SegmentHeader,
 ) -> Option<(&'d [u8], usize, Timestamp)> {
-    let frame_header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
-    let len = u32::from_le_bytes(frame_header[..4].try_into().ok()?) as usize;
-    if len == 0 || len > MAX_RECORD {
-        return None;
-    }
-    let payload = data.get(pos + FRAME_HEADER..pos + FRAME_HEADER + len)?;
-    let crc = u32::from_le_bytes(frame_header[4..8].try_into().ok()?);
-    if header.frame_crc(&frame_header[..4], &frame_header[8..], payload) != crc {
-        return None;
-    }
-    let synced = u64::from_le_bytes(frame_header[8..16].try_into().ok()?);
-    Some((payload, FRAME_HEADER + len, Timestamp::new(synced)))
+    let slice = data.get(pos..)?;
+    let (payload, synced) = wire::validate_frame(slice, header)?;
+    Some((payload, FRAME_HEADER + payload.len(), synced))
 }
 
 /// Where segment `name`'s frames end, by their `len` fields alone (no CRC
@@ -346,10 +420,10 @@ pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
             window = file.read_at(pos, usize::try_from(WINDOW.min(len - pos)).unwrap_or(0))?;
         }
         let at = usize::try_from(pos - window_at).unwrap_or(usize::MAX);
-        let Some(b) = window.get(at..at + 4) else {
+        let Some(frame) = window.get(at..).and_then(wire::decode_frame_len) else {
             break;
         };
-        let frame = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        let frame = frame as usize;
         if frame == 0 || frame > MAX_RECORD {
             break;
         }
@@ -400,14 +474,13 @@ pub fn verified_frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
     let mut pos = HEADER_LEN as u64;
     while pos < win.file_len {
         let len_bytes = win.slice_at(pos, 4)?;
-        if len_bytes.len() < 4 {
+        let Some(frame_len_u32) = wire::decode_frame_len(len_bytes) else {
             if win.all_zero_from(pos)? {
                 return Ok(pos);
             }
             return Err(corrupted_at(name, pos, "truncated frame header"));
-        }
-        let frame_len =
-            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        };
+        let frame_len = frame_len_u32 as usize;
         if frame_len == 0 {
             if win.all_zero_from(pos)? {
                 return Ok(pos);
@@ -591,13 +664,10 @@ impl<'f> SegmentWindow<'f> {
             return Ok(None);
         }
         let fh = self.slice_at(pos, FRAME_HEADER)?;
-        if fh.len() < FRAME_HEADER {
+        let Some((hdr, _)) = wire::decode_frame_header(fh) else {
             return Ok(None);
-        }
-        let len = u32::from_le_bytes([fh[0], fh[1], fh[2], fh[3]]) as usize;
-        if len == 0 || len > MAX_RECORD {
-            return Ok(None);
-        }
+        };
+        let len = hdr.len.get() as usize;
         let total = FRAME_HEADER + len;
         if pos
             .checked_add(total as u64)
@@ -606,18 +676,10 @@ impl<'f> SegmentWindow<'f> {
             return Ok(None);
         }
         let frame = self.slice_at(pos, total)?;
-        if frame.len() < total {
+        let Some((payload, synced)) = wire::validate_frame(frame, header) else {
             return Ok(None);
-        }
-        let crc = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        let payload = &frame[FRAME_HEADER..total];
-        if header.frame_crc(&frame[..4], &frame[8..16], payload) != crc {
-            return Ok(None);
-        }
-        let synced = u64::from_le_bytes([
-            frame[8], frame[9], frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
-        ]);
-        Ok(Some((len, Timestamp::new(synced))))
+        };
+        Ok(Some((payload.len(), synced)))
     }
 
     pub(super) fn frame_payload(&self, pos: u64, payload_len: usize) -> Option<&[u8]> {
@@ -931,5 +993,42 @@ pub(super) fn corrupted_at(file: &str, offset: u64, reason: impl Into<String>) -
         file: file.to_owned(),
         offset,
         reason: reason.into(),
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod wire_tests {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use rizzdb_core::Timestamp;
+
+    use super::wire::{classify_header, decode_frame_header, decode_frame_len, validate_frame};
+    use super::{HEADER_LEN, SEGMENT_MAGIC, SegmentHeader};
+
+    #[test]
+    fn zerocopy_wal_decoders_survive_100k_random_buffers() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x8282_0003);
+        let seg_hdr = SegmentHeader::new(Timestamp::new(1), 0x1234_5678_9ABC_DEF0);
+        let mut buf = [0u8; 128];
+        for iter in 0..100_000u32 {
+            let len = match iter % 5 {
+                0 => HEADER_LEN,
+                1 => 16,
+                2 => (rng.random::<u8>() as usize) % 20,
+                3 => 28 + ((rng.random::<u8>() as usize) % 32),
+                _ => (rng.random::<u8>() as usize) % buf.len(),
+            };
+            let slice = &mut buf[..len];
+            for b in slice.iter_mut() {
+                *b = rng.random();
+            }
+            if iter % 7 == 0 && slice.len() >= SEGMENT_MAGIC.len() {
+                slice[..SEGMENT_MAGIC.len()].copy_from_slice(&SEGMENT_MAGIC);
+            }
+            let _ = classify_header(slice);
+            let _ = decode_frame_len(slice);
+            let _ = decode_frame_header(slice);
+            let _ = validate_frame(slice, &seg_hdr);
+        }
     }
 }

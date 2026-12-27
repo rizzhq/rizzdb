@@ -647,6 +647,7 @@ dependencies = [
  "rizzdb-seed",
  "rizzdb-sync",
  "roaring",
+ "zerocopy",
 ]
 
 [[package]]
@@ -665,6 +666,7 @@ dependencies = [
  "rustix",
  "shuttle",
  "stats_alloc",
+ "zerocopy",
 ]
 
 [[package]]
@@ -680,6 +682,7 @@ dependencies = [
  "rizzdb-lsm",
  "rizzdb-seed",
  "stats_alloc",
+ "zerocopy",
 ]
 
 [[package]]
@@ -733,6 +736,7 @@ dependencies = [
  "rustls-pki-types",
  "signal-hook",
  "tempfile",
+ "zerocopy",
 ]
 
 [[package]]

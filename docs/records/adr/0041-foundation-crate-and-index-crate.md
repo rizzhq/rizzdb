@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -329,3 +329,11 @@ over `pgwire` (`demo/shop/src/otel_pg.rs`), and deleted `experimental/rizzdb-ote
 `experimental/*` dependencies from root `Cargo.toml` and `WORKSPACE_DAG`
 (`tools/xtask/src/lint/deps_rules.rs`), locking zero root workspace dependencies on
 `experimental/*` (which now retains only `experimental/rizzlang/`).
+
+### 2026-12-27, IS-8z82
+
+Added `zerocopy` (`0.8`, `default-features = false, features = ["derive"]`) to `rizzdb-index`'s
+outgoing dependency allow-list (`INDEX_OUT` in `tools/xtask/src/lint/deps_rules.rs`) so `.seg`
+container headers, footers, and block trailers decode via zero-copy, compile-time-sized layouts
+(`ADR-0116`) alongside `.run` (`rizzdb-lsm`), WAL (`rizzdb-log`), and `pgwire` (`rizzdb-server`).
+

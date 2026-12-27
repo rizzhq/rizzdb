@@ -407,32 +407,31 @@ impl RunHandle {
         }
         let header = file.read_at(0, RUN_HEADER_LEN)?;
         check_header(&header, FileKind::Run, run.file.id).map_err(|r| corrupt(0, r))?;
-        if header.len() < RUN_HEADER_LEN {
-            return Err(corrupt(0, "header truncated".into()));
-        }
-        if header[16] != tree.tag() {
+        let hdr =
+            super::format::wire::decode_run_header(&header).map_err(|r| corrupt(0, r.into()))?;
+        if hdr.tree != tree.tag() {
             return Err(corrupt(
                 0,
-                format!("tree {} instead of {}", header[16], tree.tag()),
+                format!("tree {} instead of {}", hdr.tree, tree.tag()),
             ));
         }
         let want = if tree.is_key_form() { 0 } else { format.tag() };
         // G0: a legacy format-1 column run is refused by name.
-        if header[17] == 1 && want == 2 {
+        if hdr.format == 1 && want == 2 {
             return Err(corrupt(0, "G0: format 1 column run".into()));
         }
-        let entries_format = if want == 0 { header[17] } else { 0 };
+        let entries_format = if want == 0 { hdr.format } else { 0 };
         let valid_entries = want == 0
-            && (header[17] == 0
-                || header[17] == ENTRIES_COMPRESSED_FORMAT
-                || (header[17] == ENTRIES_DELTA_FORMAT && tree.is_key_form()));
-        if header[17] != want && !valid_entries {
+            && (hdr.format == 0
+                || hdr.format == ENTRIES_COMPRESSED_FORMAT
+                || (hdr.format == ENTRIES_DELTA_FORMAT && tree.is_key_form()));
+        if hdr.format != want && !valid_entries {
             return Err(corrupt(
                 0,
-                format!("C1: block format {} instead of {want}", header[17]),
+                format!("C1: block format {} instead of {want}", hdr.format),
             ));
         }
-        if header[18..20] != [0; 2] {
+        if hdr.pad0 != [0; 2] {
             return Err(corrupt(0, "header padding".into()));
         }
         if (want == 0) != (footer.zones_len == 0) {
@@ -441,25 +440,26 @@ impl RunHandle {
                 format!("C1: zones_len {} for block format {want}", footer.zones_len),
             ));
         }
-        let found = u32_at(&header, 20);
+        let found = hdr.table_id.get();
         if found != table.get() {
             return Err(corrupt(
                 0,
                 format!("table {found} instead of {}", table.get()),
             ));
         }
-        let index_id = u32_at(&header, 24);
+        let index_id = hdr.index_id.get();
         if index_id != tree.index_id() {
             return Err(corrupt(
                 0,
                 format!("index {index_id} instead of {}", tree.index_id()),
             ));
         }
-        if header[17] == ENTRIES_DELTA_FORMAT {
-            if header[28..32] != super::format::format4_header_crc(&header[..28]) {
+        let hdr_crc_bytes = hdr.header_crc.get().to_le_bytes();
+        if hdr.format == ENTRIES_DELTA_FORMAT {
+            if hdr_crc_bytes != super::format::format4_header_crc(&header[..28]) {
                 return Err(corrupt(0, "header CRC".into()));
             }
-        } else if header[28..32] != [0; 4] {
+        } else if hdr_crc_bytes != [0; 4] {
             return Err(corrupt(0, "header padding".into()));
         }
         let f = footer;

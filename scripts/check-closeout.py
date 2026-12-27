@@ -75,7 +75,7 @@ PER_CRATE_CHECKS = tuple(
 CI_NEXTEST_TARGETS = tuple(
     _cmd(
         "fast suite sim_pages block_charge chunked_memory_bound pgwire_decoupled "
-        "roaring_calibration tls_calibration alloc_telemetry"
+        "roaring_calibration tls_calibration alloc_telemetry bloom_zero_alloc"
     )
 )
 BENCH_CI_EXTRA_TARGETS = ("resource",)

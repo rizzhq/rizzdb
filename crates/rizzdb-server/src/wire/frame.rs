@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::poll_io::{PollOutcome, WakeLatch};
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::{DataType, Error};
 
 use super::{
     ClientStream, MAX_STARTUP_MESSAGE_LEN, PG_CANCEL_REQUEST, PG_GSSENC_REQUEST, PG_PROTOCOL_V3,
@@ -25,57 +25,276 @@ pub(crate) enum StartupPacket {
     Closed,
 }
 
-/// Parses the body (everything after the 4-byte length prefix) of a startup/SSL/GSS/Cancel packet.
-/// Shared between the non-blocking pre-auth reactor and blocking/TLS post-upgrade reads (`ADR-0110`).
-pub(crate) fn parse_startup_packet_body(rest: &[u8]) -> StartupPacket {
-    if rest.len() < 4 {
-        return StartupPacket::Closed;
+/// Panic-free PostgreSQL v3.0 wire-decoding boundary (`ADR-0100`).
+#[deny(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::arithmetic_side_effects
+)]
+pub(crate) mod decode {
+    use std::mem::size_of;
+
+    use rizzdb_core::{DataType, Error, Result, Value};
+    use zerocopy::byteorder::big_endian::{I16 as BeI16, I32 as BeI32, I64 as BeI64, U32 as BeU32};
+    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+    use super::{
+        PG_CANCEL_REQUEST, PG_GSSENC_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST, StartupPacket,
+    };
+
+    /// Exact 12-byte PostgreSQL CancelRequest body (`code | pid | secret_key`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    struct PgCancelBodyWire {
+        _code: BeI32,
+        pid: BeU32,
+        secret_key: BeU32,
     }
-    let code = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-    if code == PG_SSL_REQUEST {
-        return StartupPacket::SslRequest;
+    const _: () = assert!(size_of::<PgCancelBodyWire>() == 12);
+
+    /// Exact 16-byte PostgreSQL binary `interval` payload (`micros | days | months`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    struct PgBinaryIntervalWire {
+        micros: BeI64,
+        days: BeI32,
+        months: BeI32,
     }
-    if code == PG_GSSENC_REQUEST {
-        return StartupPacket::GssEncRequest;
-    }
-    if code == PG_CANCEL_REQUEST {
-        if rest.len() >= 12 {
-            let pid = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
-            let secret_key = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
-            return StartupPacket::CancelRequest { pid, secret_key };
+    const _: () = assert!(size_of::<PgBinaryIntervalWire>() == 16);
+
+    /// Parses the body (everything after the 4-byte length prefix) of a startup/SSL/GSS/Cancel
+    /// packet. Shared between the non-blocking pre-auth reactor and blocking/TLS post-upgrade reads
+    /// (`ADR-0110`).
+    pub(crate) fn parse_startup_packet_body(rest: &[u8]) -> StartupPacket {
+        let Ok((code_raw, after_code)) = BeI32::ref_from_prefix(rest) else {
+            return StartupPacket::Closed;
+        };
+        let code = code_raw.get();
+        if code == PG_SSL_REQUEST {
+            return StartupPacket::SslRequest;
         }
-        return StartupPacket::Closed;
+        if code == PG_GSSENC_REQUEST {
+            return StartupPacket::GssEncRequest;
+        }
+        if code == PG_CANCEL_REQUEST {
+            return match PgCancelBodyWire::ref_from_prefix(rest) {
+                Ok((cancel, _)) => StartupPacket::CancelRequest {
+                    pid: cancel.pid.get(),
+                    secret_key: cancel.secret_key.get(),
+                },
+                Err(_) => StartupPacket::Closed,
+            };
+        }
+        if code != PG_PROTOCOL_V3 {
+            return StartupPacket::Closed;
+        }
+        let mut params = Vec::new();
+        let mut cursor = after_code;
+        while let Some(&first) = cursor.first() {
+            if first == 0 {
+                break;
+            }
+            let Some(k_end) = cursor.iter().position(|&b| b == 0) else {
+                break;
+            };
+            let Some((k_bytes, k_tail)) = cursor.split_at_checked(k_end) else {
+                break;
+            };
+            let Ok(key) = std::str::from_utf8(k_bytes) else {
+                return StartupPacket::InvalidEncoding(
+                    "invalid byte sequence for encoding \"UTF8\" in startup parameter name"
+                        .to_owned(),
+                );
+            };
+            let Some((_, after_key_nul)) = k_tail.split_first() else {
+                break;
+            };
+            let Some(v_end) = after_key_nul.iter().position(|&b| b == 0) else {
+                break;
+            };
+            let Some((v_bytes, v_tail)) = after_key_nul.split_at_checked(v_end) else {
+                break;
+            };
+            let Ok(val) = std::str::from_utf8(v_bytes) else {
+                return StartupPacket::InvalidEncoding(
+                    "invalid byte sequence for encoding \"UTF8\" in startup parameter value"
+                        .to_owned(),
+                );
+            };
+            let Some((_, next_cursor)) = v_tail.split_first() else {
+                break;
+            };
+            params.push((key.to_owned(), val.to_owned()));
+            cursor = next_cursor;
+        }
+        StartupPacket::Startup { params }
     }
-    if code != PG_PROTOCOL_V3 {
-        return StartupPacket::Closed;
+
+    /// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.
+    /// Rejects invalid UTF-8 with [`Error::InvalidEncoding`] (SQLSTATE `22021`, `ADR-0100`).
+    pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
+        let start = *offset;
+        let tail = buf.get(start..).ok_or_else(|| Error::InvalidQuery {
+            message: "unterminated wire string".to_owned(),
+        })?;
+        let rel = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| Error::InvalidQuery {
+                message: "unterminated wire string".to_owned(),
+            })?;
+        let raw = tail.get(..rel).ok_or_else(|| Error::InvalidQuery {
+            message: "unterminated wire string".to_owned(),
+        })?;
+        let s = std::str::from_utf8(raw)
+            .map_err(|e| Error::InvalidEncoding {
+                message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+            })?
+            .to_owned();
+        let next = start
+            .checked_add(rel)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Error::InvalidQuery {
+                message: "wire string offset overflow".to_owned(),
+            })?;
+        *offset = next;
+        Ok(s)
     }
-    let mut params = Vec::new();
-    let mut i = 4;
-    while i < rest.len() && rest[i] != 0 {
-        let Some(k_end) = rest[i..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let Ok(key) = std::str::from_utf8(&rest[i..i + k_end]) else {
-            return StartupPacket::InvalidEncoding(
-                "invalid byte sequence for encoding \"UTF8\" in startup parameter name".to_owned(),
-            );
-        };
-        let key = key.to_owned();
-        i += k_end + 1;
-        let Some(v_end) = rest[i..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let Ok(val) = std::str::from_utf8(&rest[i..i + v_end]) else {
-            return StartupPacket::InvalidEncoding(
-                "invalid byte sequence for encoding \"UTF8\" in startup parameter value".to_owned(),
-            );
-        };
-        let val = val.to_owned();
-        i += v_end + 1;
-        params.push((key, val));
+
+    /// Reads a big-endian `i16` starting at `offset` without panicking.
+    pub(crate) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
+        let end = offset.checked_add(2).ok_or_else(|| Error::InvalidQuery {
+            message: "truncated wire i16".to_owned(),
+        })?;
+        let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
+            message: "truncated wire i16".to_owned(),
+        })?;
+        let val = BeI16::ref_from_bytes(slice).map_err(|_| Error::InvalidQuery {
+            message: "truncated wire i16".to_owned(),
+        })?;
+        *offset = end;
+        Ok(val.get())
     }
-    StartupPacket::Startup { params }
+
+    /// Reads a big-endian `i32` starting at `offset` without panicking.
+    pub(crate) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
+        let end = offset.checked_add(4).ok_or_else(|| Error::InvalidQuery {
+            message: "truncated wire i32".to_owned(),
+        })?;
+        let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
+            message: "truncated wire i32".to_owned(),
+        })?;
+        let val = BeI32::ref_from_bytes(slice).map_err(|_| Error::InvalidQuery {
+            message: "truncated wire i32".to_owned(),
+        })?;
+        *offset = end;
+        Ok(val.get())
+    }
+
+    /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`)
+    /// wire representation into a RizzDB [`Value`].
+    pub(crate) fn decode_param(
+        raw: Option<&[u8]>,
+        format: i16,
+        declared_oid: i32,
+        inferred_ty: Option<DataType>,
+    ) -> Result<Value> {
+        let Some(bytes) = raw else {
+            return Ok(Value::Null);
+        };
+        if format == 1 {
+            return decode_binary_param(bytes, declared_oid, inferred_ty);
+        }
+        if format != 0 {
+            return Err(Error::InvalidQuery {
+                message: format!("unsupported parameter format code {format}"),
+            });
+        }
+        decode_text_param(bytes, declared_oid, inferred_ty)
+    }
+
+    fn decode_binary_param(
+        bytes: &[u8],
+        declared_oid: i32,
+        inferred_ty: Option<DataType>,
+    ) -> Result<Value> {
+        if declared_oid == 1186 {
+            let iv =
+                PgBinaryIntervalWire::ref_from_bytes(bytes).map_err(|_| Error::InvalidValue {
+                    message: format!("invalid binary interval length {}", bytes.len()),
+                })?;
+            let micros = iv.micros.get();
+            let days = iv.days.get();
+            let months = iv.months.get();
+            if months != 0 {
+                return Err(Error::InvalidValue {
+                    message: "month-based interval parameters are not supported".to_owned(),
+                });
+            }
+            let secs = micros.wrapping_div(1_000_000);
+            let rem_us = micros.wrapping_rem(1_000_000).unsigned_abs();
+            let text = if rem_us == 0 {
+                format!("{days} days {secs} seconds")
+            } else {
+                let sign = if micros < 0 && secs == 0 { "-" } else { "" };
+                format!("{days} days {sign}{secs}.{rem_us:06} seconds")
+            };
+            return Ok(Value::text(&text));
+        }
+        if let Some(res) = DataType::decode_pg_binary_oid(declared_oid, bytes) {
+            return res;
+        }
+        match inferred_ty {
+            Some(dt) => dt.decode_pg_binary(bytes),
+            None => {
+                if bytes.contains(&0) {
+                    return Err(Error::InvalidEncoding {
+                        message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+                    });
+                }
+                let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+                    message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+                })?;
+                Ok(Value::text(s))
+            }
+        }
+    }
+
+    fn decode_text_param(
+        bytes: &[u8],
+        declared_oid: i32,
+        inferred_ty: Option<DataType>,
+    ) -> Result<Value> {
+        if bytes.contains(&0) {
+            return Err(Error::InvalidEncoding {
+                message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+            });
+        }
+        let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+            message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+        })?;
+        let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
+            "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
+            _ => Err(Error::InvalidValue {
+                message: format!("{s:?} is not a valid Bool"),
+            }),
+        };
+        match inferred_ty {
+            Some(DataType::Bool) => parse_bool(text),
+            Some(dt) => dt.parse_pg_text_param(text),
+            None if declared_oid == 16 => parse_bool(text),
+            None => match DataType::decode_pg_text_oid(declared_oid, text) {
+                Some(res) => res,
+                None => Ok(Value::text(text)),
+            },
+        }
+    }
 }
+
+pub(crate) use decode::{decode_param, parse_startup_packet_body, read_cstr, read_i16, read_i32};
 
 /// Reads the next startup packet, waiting via `poll_readable` and capping pre-auth payload
 /// allocation to [`MAX_STARTUP_MESSAGE_LEN`].
@@ -412,146 +631,6 @@ pub(crate) fn try_read_message_metered(
     }))
 }
 
-/// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.
-/// Rejects invalid UTF-8 with [`Error::InvalidEncoding`] (SQLSTATE `22021`, `ADR-0100`).
-pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
-    let start = *offset;
-    let rel = buf
-        .get(start..)
-        .and_then(|s| s.iter().position(|&b| b == 0))
-        .ok_or_else(|| Error::InvalidQuery {
-            message: "unterminated wire string".to_owned(),
-        })?;
-    let s = std::str::from_utf8(&buf[start..start + rel])
-        .map_err(|e| Error::InvalidEncoding {
-            message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-        })?
-        .to_owned();
-    *offset = start + rel + 1;
-    Ok(s)
-}
-
-pub(crate) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
-    let end = *offset + 2;
-    let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
-        message: "truncated wire i16".to_owned(),
-    })?;
-    *offset = end;
-    Ok(i16::from_be_bytes([slice[0], slice[1]]))
-}
-
-pub(crate) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
-    let end = *offset + 4;
-    let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
-        message: "truncated wire i32".to_owned(),
-    })?;
-    *offset = end;
-    Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-/// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`) wire
-/// representation into a RizzDB [`Value`].
-pub(crate) fn decode_param(
-    raw: Option<&[u8]>,
-    format: i16,
-    declared_oid: i32,
-    inferred_ty: Option<DataType>,
-) -> Result<Value> {
-    let Some(bytes) = raw else {
-        return Ok(Value::Null);
-    };
-    if format == 1 {
-        return decode_binary_param(bytes, declared_oid, inferred_ty);
-    }
-    if format != 0 {
-        return Err(Error::InvalidQuery {
-            message: format!("unsupported parameter format code {format}"),
-        });
-    }
-    decode_text_param(bytes, declared_oid, inferred_ty)
-}
-
-fn decode_binary_param(
-    bytes: &[u8],
-    declared_oid: i32,
-    inferred_ty: Option<DataType>,
-) -> Result<Value> {
-    if declared_oid == 1186 {
-        if bytes.len() != 16 {
-            return Err(Error::InvalidValue {
-                message: format!("invalid binary interval length {}", bytes.len()),
-            });
-        }
-        let micros = i64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let days = i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let months = i32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        if months != 0 {
-            return Err(Error::InvalidValue {
-                message: "month-based interval parameters are not supported".to_owned(),
-            });
-        }
-        let secs = micros / 1_000_000;
-        let rem_us = (micros % 1_000_000).unsigned_abs();
-        let text = if rem_us == 0 {
-            format!("{days} days {secs} seconds")
-        } else {
-            let sign = if micros < 0 && secs == 0 { "-" } else { "" };
-            format!("{days} days {sign}{secs}.{rem_us:06} seconds")
-        };
-        return Ok(Value::text(&text));
-    }
-    if let Some(res) = DataType::decode_pg_binary_oid(declared_oid, bytes) {
-        return res;
-    }
-    match inferred_ty {
-        Some(dt) => dt.decode_pg_binary(bytes),
-        None => {
-            if bytes.contains(&0) {
-                return Err(Error::InvalidEncoding {
-                    message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
-                });
-            }
-            let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
-                message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-            })?;
-            Ok(Value::text(s))
-        }
-    }
-}
-
-fn decode_text_param(
-    bytes: &[u8],
-    declared_oid: i32,
-    inferred_ty: Option<DataType>,
-) -> Result<Value> {
-    if bytes.contains(&0) {
-        return Err(Error::InvalidEncoding {
-            message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
-        });
-    }
-    let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
-        message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-    })?;
-    let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
-        "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
-        "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
-        _ => Err(Error::InvalidValue {
-            message: format!("{s:?} is not a valid Bool"),
-        }),
-    };
-    match inferred_ty {
-        Some(DataType::Bool) => parse_bool(text),
-        Some(dt) => dt.parse_pg_text_param(text),
-        None if declared_oid == 16 => parse_bool(text),
-        None => match DataType::decode_pg_text_oid(declared_oid, text) {
-            Some(res) => res,
-            None => Ok(Value::text(text)),
-        },
-    }
-}
-
 /// Effective wire format code sent in `RowDescription` for column type `dt` given requested
 /// format `req`.
 pub(crate) fn effective_result_format(dt: DataType, req: i16) -> i16 {
@@ -868,4 +947,43 @@ pub(crate) fn write_row_view(
         scratch.shrink_to(ROW_SCRATCH_RETAIN_CAP);
     }
     res
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::{decode_param, parse_startup_packet_body, read_cstr, read_i16, read_i32};
+
+    #[test]
+    fn pgwire_decode_boundary_survives_random_buffers() {
+        let mut state: u64 = 0x8282_0004_9E37_79B9;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut buf = [0u8; 64];
+        for iter in 0..20_000u32 {
+            let len = (next_u64() as usize) % buf.len();
+            let slice = &mut buf[..len];
+            for b in slice.iter_mut() {
+                *b = next_u64() as u8;
+            }
+            let _ = parse_startup_packet_body(slice);
+            let mut off = 0usize;
+            let _ = read_cstr(slice, &mut off);
+            let mut off16 = (next_u64() as usize) % (len + 4);
+            let _ = read_i16(slice, &mut off16);
+            let mut off32 = (next_u64() as usize) % (len + 4);
+            let _ = read_i32(slice, &mut off32);
+            let fmt = if iter % 2 == 0 { 1 } else { 0 };
+            let oid = match iter % 4 {
+                0 => 1186,
+                1 => 23,
+                2 => 16,
+                _ => 25,
+            };
+            let _ = decode_param(Some(slice), fmt, oid, None);
+        }
+    }
 }

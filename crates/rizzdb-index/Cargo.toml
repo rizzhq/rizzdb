@@ -13,6 +13,7 @@ rizzdb-sync.workspace = true
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
 roaring.workspace = true
+zerocopy.workspace = true
 
 # Phase 29c (I3): the framework's loom models drive the loom switch (`rizzdb_sync::sync`) and
 # the injection flag's `loom::thread_local!`; the dev-dependency on itself below builds the

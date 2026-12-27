@@ -119,14 +119,30 @@ pub(super) struct Parser<'a> {
     total_ctes: usize,
 }
 
+#[deny(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::arithmetic_side_effects
+)]
 impl<'a> Parser<'a> {
     pub(super) fn slice_tokens(&self, start_idx: usize, end_idx: usize) -> String {
         if start_idx >= end_idx || end_idx > self.spans.len() {
             return String::new();
         }
-        let s = self.spans[start_idx].0;
-        let e = self.spans[end_idx - 1].1;
-        self.sql[s..e].trim().to_owned()
+        let Some(&(s, _)) = self.spans.get(start_idx) else {
+            return String::new();
+        };
+        let Some(last_idx) = end_idx.checked_sub(1) else {
+            return String::new();
+        };
+        let Some(&(_, e)) = self.spans.get(last_idx) else {
+            return String::new();
+        };
+        self.sql
+            .get(s..e)
+            .map_or_else(String::new, |raw| raw.trim().to_owned())
     }
 
     pub(super) fn is_eof(&self) -> bool {
@@ -138,17 +154,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn peek_next(&self) -> Option<&Token> {
-        self.tokens.get(self.pos + 1)
+        self.pos.checked_add(1).and_then(|i| self.tokens.get(i))
     }
 
     pub(super) fn bump(&mut self) -> Option<Token> {
-        if self.pos < self.tokens.len() {
-            let tok = self.tokens[self.pos].clone();
-            self.pos += 1;
-            Some(tok)
-        } else {
-            None
-        }
+        let tok = self.tokens.get(self.pos)?.clone();
+        self.pos = self.pos.saturating_add(1);
+        Some(tok)
     }
 
     pub(super) fn err(&self, msg: impl Into<String>) -> Error {
@@ -170,7 +182,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             true
         } else {
             false
@@ -187,7 +199,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn consume_if(&mut self, tok: &Token) -> bool {
         if self.peek() == Some(tok) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             true
         } else {
             false
@@ -201,7 +213,9 @@ impl<'a> Parser<'a> {
             Err(self.err(format!("expected {tok:?}, found {:?}", self.peek())))
         }
     }
+}
 
+impl<'a> Parser<'a> {
     /// Parses a SQL identifier using PostgreSQL case-folding rules (ADR-0058 amendment):
     /// unquoted identifiers fold ASCII uppercase to lowercase, while double-quoted identifiers
     /// preserve exact case and reject empty names.

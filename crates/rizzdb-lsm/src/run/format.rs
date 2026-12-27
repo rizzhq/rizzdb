@@ -359,6 +359,99 @@ pub(super) fn get_bytes<'a>(r: &mut Reader<'a>) -> std::result::Result<&'a [u8],
     r.bytes(n)
 }
 
+/// Zero-copy, panic-free `.run` header and footer wire layouts (`ADR-0053`).
+#[deny(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::arithmetic_side_effects
+)]
+pub mod wire {
+    use std::mem::size_of;
+
+    use zerocopy::byteorder::little_endian::{U32 as LeU32, U64 as LeU64};
+    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+    use super::{FOOTER_LEN, FOOTER_MAGIC, RUN_HEADER_LEN};
+
+    /// Exact 32-byte `.run` file header (including Format-4 `header_crc` at bytes `28..32`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct RunHeaderWire {
+        /// 8-byte envelope magic (`RZRUN\0\0\x01`).
+        pub magic: [u8; 8],
+        /// Persisted file ID.
+        pub file_id: LeU64,
+        /// Tree tag (`1` = rows, `3` = ordered index).
+        pub tree: u8,
+        /// Block format byte (`0`, `2`, `3`, `4`).
+        pub format: u8,
+        /// Reserved zero padding bytes.
+        pub pad0: [u8; 2],
+        /// Table ID.
+        pub table_id: LeU32,
+        /// Index ID (`0` for row tree).
+        pub index_id: LeU32,
+        /// Format-4 CRC32C over bytes `0..28`, or `[0; 4]` for earlier formats.
+        pub header_crc: LeU32,
+    }
+    const _: () = assert!(size_of::<RunHeaderWire>() == RUN_HEADER_LEN);
+
+    /// Exact 64-byte `.run` file footer (`len - 64`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct RunFooterWire {
+        /// Offset of the block index section.
+        pub index_offset: LeU64,
+        /// Byte length of the block index section.
+        pub index_len: LeU32,
+        /// Offset of the Bloom filter section.
+        pub filter_offset: LeU64,
+        /// Byte length of the Bloom filter section.
+        pub filter_len: LeU32,
+        /// Byte length of the column group directory / zones block (`0` for entries runs).
+        pub zones_len: LeU32,
+        /// Offset of the run properties section.
+        pub props_offset: LeU64,
+        /// Byte length of the run properties section.
+        pub props_len: LeU32,
+        /// CRC32C over the contiguous metadata region `[index | filter | props | zones]`.
+        pub meta_crc: LeU32,
+        /// Number of data blocks / row groups in the run.
+        pub block_count: LeU32,
+        /// File ID echoed from the header.
+        pub file_id: LeU64,
+        /// 4-byte footer magic (`RZRF`).
+        pub magic: [u8; 4],
+        /// CRC32C over bytes `0..60`.
+        pub footer_crc: LeU32,
+    }
+    const _: () = assert!(size_of::<RunFooterWire>() == FOOTER_LEN);
+
+    /// Zero-copy, panic-free view over a 32-byte `.run` header.
+    #[inline]
+    pub fn decode_run_header(bytes: &[u8]) -> Result<&RunHeaderWire, &'static str> {
+        let (hdr, _) = RunHeaderWire::ref_from_prefix(bytes).map_err(|_| "header truncated")?;
+        Ok(hdr)
+    }
+
+    /// Zero-copy, panic-free view and CRC verification over a 64-byte `.run` footer.
+    #[inline]
+    pub fn decode_run_footer(bytes: &[u8]) -> Result<(&RunFooterWire, u32), &'static str> {
+        let footer = RunFooterWire::ref_from_bytes(bytes).map_err(|_| "footer truncated")?;
+        if footer.magic != FOOTER_MAGIC {
+            return Err("footer magic");
+        }
+        let body = bytes.get(..60).ok_or("footer truncated")?;
+        let crc = footer.footer_crc.get();
+        if crate::sum::crc32c(body) != crc {
+            return Err("footer CRC");
+        }
+        Ok((footer, crc))
+    }
+}
+
 /// The footer (64 bytes at `len − 64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Footer {
@@ -396,36 +489,33 @@ impl Footer {
 
     /// Decodes a footer, returning it with its `footer_crc`.
     pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(Footer, u32), String> {
-        let b: &[u8; FOOTER_LEN] = bytes.try_into().map_err(|_| "footer truncated")?;
-        if b[56..60] != FOOTER_MAGIC {
-            return Err("footer magic".to_owned());
-        }
-        let crc = u32_at(b, 60);
-        if crate::sum::crc32c(&b[..60]) != crc {
-            return Err("footer CRC".to_owned());
-        }
+        let (raw, crc) = wire::decode_run_footer(bytes).map_err(str::to_owned)?;
         let footer = Footer {
-            index_offset: u64_at(b, 0),
-            index_len: u32_at(b, 8),
-            filter_offset: u64_at(b, 12),
-            filter_len: u32_at(b, 20),
-            props_offset: u64_at(b, 28),
-            props_len: u32_at(b, 36),
-            zones_len: u32_at(b, 24),
-            meta_crc: u32_at(b, 40),
-            block_count: u32_at(b, 44),
-            file_id: u64_at(b, 48),
+            index_offset: raw.index_offset.get(),
+            index_len: raw.index_len.get(),
+            filter_offset: raw.filter_offset.get(),
+            filter_len: raw.filter_len.get(),
+            props_offset: raw.props_offset.get(),
+            props_len: raw.props_len.get(),
+            zones_len: raw.zones_len.get(),
+            meta_crc: raw.meta_crc.get(),
+            block_count: raw.block_count.get(),
+            file_id: raw.file_id.get(),
         };
         Ok((footer, crc))
     }
 }
 
 pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+    b.get(at..at.saturating_add(4))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    b.get(at..at.saturating_add(8))
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes)
 }
 
 #[inline]

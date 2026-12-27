@@ -190,6 +190,109 @@ impl SegWriter {
     }
 }
 
+/// Zero-copy, panic-free `.seg` header, footer, and block-trailer decoders (`ADR-0083`).
+#[deny(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::arithmetic_side_effects
+)]
+pub mod wire {
+    use std::mem::size_of;
+
+    use rizzdb_log::crc32c;
+    use zerocopy::byteorder::little_endian::{U32 as LeU32, U64 as LeU64};
+    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+
+    use super::{FOOTER_LEN, FOOTER_MAGIC};
+
+    /// Exact 8-byte `.seg` header magic (`RZSEG\0\0\x01`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct SegHeaderWire {
+        /// 8-byte segment file magic.
+        pub magic: [u8; 8],
+    }
+    const _: () = assert!(size_of::<SegHeaderWire>() == 8);
+
+    /// Exact 48-byte `.seg` container trailer (`len - 48`).
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct SegFooterWire {
+        /// Byte offset of the metadata section.
+        pub meta_offset: LeU64,
+        /// Byte length of the metadata section.
+        pub meta_len: LeU32,
+        /// CRC-32C over the metadata payload.
+        pub meta_crc: LeU32,
+        /// Row count stored in this segment.
+        pub row_count: LeU64,
+        /// Maximum timestamp covered by this segment.
+        pub max_ts: LeU64,
+        /// Number of data blocks in this segment.
+        pub block_count: LeU32,
+        /// Family-specific 4-byte footer flags.
+        pub flags: [u8; 4],
+        /// 4-byte footer magic (`RZSF`).
+        pub magic: [u8; 4],
+        /// CRC-32C over bytes `0..44`.
+        pub footer_crc: LeU32,
+    }
+    const _: () = assert!(size_of::<SegFooterWire>() == FOOTER_LEN);
+
+    /// Exact 4-byte block CRC trailer appended to every `.seg` data block.
+    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
+    #[repr(C, packed)]
+    pub struct SegBlockTrailerWire {
+        /// CRC-32C over the preceding block payload bytes.
+        pub crc: LeU32,
+    }
+    const _: () = assert!(size_of::<SegBlockTrailerWire>() == 4);
+
+    /// Validates an 8-byte `.seg` header magic without panicking or allocating.
+    #[inline]
+    pub fn decode_seg_header<'a>(
+        bytes: &'a [u8],
+        expected_magic: &[u8; 8],
+    ) -> Result<&'a SegHeaderWire, &'static str> {
+        let hdr = SegHeaderWire::ref_from_bytes(bytes).map_err(|_| "bad header magic")?;
+        if &hdr.magic != expected_magic {
+            return Err("bad header magic");
+        }
+        Ok(hdr)
+    }
+
+    /// Validates a 48-byte `.seg` footer magic and CRC-32C without panicking or allocating.
+    #[inline]
+    pub fn decode_seg_footer(bytes: &[u8]) -> Result<(&SegFooterWire, u32), &'static str> {
+        let footer = SegFooterWire::ref_from_bytes(bytes).map_err(|_| "bad footer magic")?;
+        if footer.magic != FOOTER_MAGIC {
+            return Err("bad footer magic");
+        }
+        let body = bytes.get(..44).ok_or("bad footer magic")?;
+        let stored_crc = footer.footer_crc.get();
+        if crc32c(body) != stored_crc {
+            return Err("footer CRC mismatch");
+        }
+        Ok((footer, stored_crc))
+    }
+
+    /// Splits a `[payload || crc32c]` segment block and validates its 4-byte CRC trailer.
+    #[inline]
+    pub fn decode_crc_block(raw: &[u8], payload_len: usize) -> Result<&[u8], &'static str> {
+        let (payload, trailer_bytes) = raw
+            .split_at_checked(payload_len)
+            .ok_or("short read on segment block")?;
+        let trailer = SegBlockTrailerWire::ref_from_bytes(trailer_bytes)
+            .map_err(|_| "short read on segment block")?;
+        if trailer.crc.get() != crc32c(payload) {
+            return Err("block CRC mismatch");
+        }
+        Ok(payload)
+    }
+}
+
 /// Validated fields decoded from a `.seg` file's 48-byte `RZSF` trailer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SegFooter {
@@ -264,20 +367,12 @@ fn validate_segment_envelope(
         ));
     }
     let header = file.read_at(0, expected_magic.len())?;
-    if header.as_slice() != expected_magic {
-        return Err(corrupted(&name, "bad header magic"));
-    }
+    wire::decode_seg_header(&header, &expected_magic).map_err(|msg| corrupted(&name, msg))?;
 
     let footer_offset = actual_len - FOOTER_LEN as u64;
     let footer = file.read_at(footer_offset, FOOTER_LEN)?;
-    if footer.len() != FOOTER_LEN || footer[40..44] != FOOTER_MAGIC {
-        return Err(corrupted(&name, "bad footer magic"));
-    }
-    let stored_footer_crc = u32::from_le_bytes(footer[44..48].try_into().expect("4 bytes"));
-    let calc_footer_crc = crc32c(&footer[..44]);
-    if stored_footer_crc != calc_footer_crc {
-        return Err(corrupted(&name, "footer CRC mismatch"));
-    }
+    let (wire_footer, stored_footer_crc) =
+        wire::decode_seg_footer(&footer).map_err(|msg| corrupted(&name, msg))?;
     if stored_footer_crc != seg.file.footer_crc {
         return Err(corrupted(
             &name,
@@ -288,15 +383,13 @@ fn validate_segment_envelope(
         ));
     }
 
-    let meta_offset = u64::from_le_bytes(footer[0..8].try_into().expect("8 bytes"));
-    let meta_len = u32::from_le_bytes(footer[8..12].try_into().expect("4 bytes"));
-    let meta_crc = u32::from_le_bytes(footer[12..16].try_into().expect("4 bytes"));
-    let row_count = u64::from_le_bytes(footer[16..24].try_into().expect("8 bytes"));
-    let max_ts = Timestamp::new(u64::from_le_bytes(
-        footer[24..32].try_into().expect("8 bytes"),
-    ));
-    let block_count = u32::from_le_bytes(footer[32..36].try_into().expect("4 bytes"));
-    let flags: [u8; 4] = footer[36..40].try_into().expect("4 bytes");
+    let meta_offset = wire_footer.meta_offset.get();
+    let meta_len = wire_footer.meta_len.get();
+    let meta_crc = wire_footer.meta_crc.get();
+    let row_count = wire_footer.row_count.get();
+    let max_ts = Timestamp::new(wire_footer.max_ts.get());
+    let block_count = wire_footer.block_count.get();
+    let flags = wire_footer.flags;
 
     if meta_offset < magic_len
         || meta_offset
@@ -357,18 +450,14 @@ pub(crate) fn read_crc_block(
         .checked_add(4)
         .ok_or_else(|| corrupted(file_name, "block length overflow"))?;
     let mut raw = file.read_at(offset, total, memory)?;
-    if raw.len() != total {
-        return Err(corrupted(file_name, "short read on segment block"));
-    }
     let payload_len = len as usize;
-    let stored_crc = u32::from_le_bytes(raw[payload_len..].try_into().expect("4 bytes"));
-    let actual_crc = crc32c(&raw[..payload_len]);
-    if stored_crc != actual_crc {
-        return Err(corrupted(
-            file_name,
-            format!("block CRC mismatch at offset {offset}"),
-        ));
-    }
+    wire::decode_crc_block(&raw, payload_len).map_err(|msg| {
+        if msg == "block CRC mismatch" {
+            corrupted(file_name, format!("block CRC mismatch at offset {offset}"))
+        } else {
+            corrupted(file_name, msg)
+        }
+    })?;
     raw.truncate(payload_len);
     Ok(raw)
 }
@@ -994,4 +1083,36 @@ pub(crate) fn lookup_key_in_dir<K: Ord, E>(
     }
     let block = read_block(entry)?;
     Ok(block.get(key).cloned())
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use rizzdb_log::files::FileKind;
+
+    use super::wire::{decode_crc_block, decode_seg_footer, decode_seg_header};
+
+    #[test]
+    fn zerocopy_seg_decoders_survive_100k_random_buffers() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x8282_0002);
+        let expected_magic = FileKind::IndexSegment.magic();
+        let mut buf = [0u8; 128];
+        for iter in 0..100_000u32 {
+            let len = match iter % 4 {
+                0 => 8,
+                1 => 48,
+                2 => (rng.random::<u8>() as usize) % 16,
+                _ => (rng.random::<u8>() as usize) % buf.len(),
+            };
+            let slice = &mut buf[..len];
+            for b in slice.iter_mut() {
+                *b = rng.random();
+            }
+            let _ = decode_seg_header(slice, &expected_magic);
+            let _ = decode_seg_footer(slice);
+            let payload_len = len.saturating_sub(4);
+            let _ = decode_crc_block(slice, payload_len);
+        }
+    }
 }
