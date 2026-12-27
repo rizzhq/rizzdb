@@ -60,11 +60,12 @@ const EXEC_SUBQ_FILES: &[&str] = &[
     "crates/rizzdb-exec/src/decorrelate.rs",
 ];
 
-const WIRE_COPY_FILES: &[&str] = &[
-    "crates/rizzdb-server/src/wire.rs",
-    "crates/rizzdb-server/src/scram.rs",
-    "crates/rizzdb-server/src/copy.rs",
+const WIRE_COPY_PREFIXES: &[&str] = &[
+    "crates/rizzdb-server/src/wire/",
+    "crates/rizzdb-server/src/copy/",
 ];
+
+const WIRE_COPY_FILES: &[&str] = &["crates/rizzdb-server/src/scram.rs"];
 
 const ORACLE_KEYS: [&str; 7] = [
     "sim_crash",
@@ -364,7 +365,9 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
         }
         "rizzdb-query" => "query",
         "rizzdb-server" => {
-            if WIRE_COPY_FILES.contains(&rel) {
+            if WIRE_COPY_FILES.contains(&rel)
+                || WIRE_COPY_PREFIXES.iter().any(|p| rel.starts_with(p))
+            {
                 "wire-copy"
             } else {
                 "server-ops"
