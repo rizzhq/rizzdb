@@ -1,0 +1,504 @@
+//! PostgreSQL catalog helper functions (`pg_get_indexdef`, `pg_get_constraintdef`, `CatalogFnSnapshot`).
+
+use std::collections::HashMap;
+
+use rizzdb_core::{ColumnId, ForeignKeyAction, IndexDef, TableDef, TableId, Value};
+
+use crate::reader::Reader;
+
+use super::{
+    check_con_oid, fk_action_rule, fk_con_oid, namespace_oid, pk_con_oid, sec_index_oid,
+    sequence_oid, table_oid, uniq_con_oid, view_oid,
+};
+
+/// Computes the 1-based PostgreSQL `attnum` of live column `cid` inside `def`.
+pub(super) fn attnum_of(def: &TableDef, cid: ColumnId) -> i64 {
+    def.live_columns()
+        .enumerate()
+        .find(|(_, (id, _))| *id == cid)
+        .map_or(i64::from(cid.get()) + 1, |(pos, _)| (pos as i64) + 1)
+}
+
+pub(super) fn int2_array_val(nums: &[i64]) -> Value {
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int16(n as i16)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_1d(rizzdb_core::ArrayElemType::Int16, &vals)
+            .expect("valid int2 array"),
+    )
+}
+
+pub(super) fn int2_vector_val(nums: &[i64]) -> Value {
+    if nums.is_empty() {
+        return Value::Array(rizzdb_core::ArrayVal::empty(
+            rizzdb_core::ArrayElemType::Int16,
+        ));
+    }
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int16(n as i16)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Int16,
+            &[vals.len()],
+            &[0],
+            &vals,
+        )
+        .expect("valid int2vector"),
+    )
+}
+
+pub(super) fn int64_vector_val(nums: &[i64]) -> Value {
+    if nums.is_empty() {
+        return Value::Array(rizzdb_core::ArrayVal::empty(
+            rizzdb_core::ArrayElemType::Int64,
+        ));
+    }
+    let vals: Vec<Value> = nums.iter().map(|&n| Value::Int64(n)).collect();
+    Value::Array(
+        rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Int64,
+            &[vals.len()],
+            &[0],
+            &vals,
+        )
+        .expect("valid oidvector"),
+    )
+}
+
+pub(super) fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
+    let unique = if ix.is_unique() { "UNIQUE " } else { "" };
+    let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
+    let cols = ix
+        .columns()
+        .iter()
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE {unique}INDEX {} ON {} USING btree ({cols})",
+        rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+        rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
+    )
+}
+
+pub(super) fn format_pk_constraintdef(def: &TableDef) -> String {
+    let cols = def
+        .primary_key
+        .iter()
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("PRIMARY KEY ({cols})")
+}
+
+pub(super) fn format_unique_constraintdef(def: &TableDef, ix: &IndexDef) -> String {
+    let cols = ix
+        .columns()
+        .iter()
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("UNIQUE ({cols})")
+}
+
+pub(super) fn format_fk_constraintdef(
+    child_def: &TableDef,
+    parent_def: Option<&TableDef>,
+    fk: &rizzdb_core::ForeignKeyConstraint,
+) -> String {
+    let ccols = fk
+        .columns
+        .iter()
+        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&child_def.columns[cid.index()].name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (pname, pcols) = match parent_def {
+        Some(pdef) => {
+            let (pschema, pbare) = rizzdb_core::split_schema_name(&pdef.name);
+            let target = if pschema.eq_ignore_ascii_case("public") {
+                rizzdb_sql::quote_sql_ident_if_needed(pbare)
+            } else {
+                rizzdb_sql::quote_qualified_ident_if_needed(pschema, pbare)
+            };
+            (
+                target,
+                fk.parent_columns
+                    .iter()
+                    .map(|cid| {
+                        rizzdb_sql::quote_sql_ident_if_needed(&pdef.columns[cid.index()].name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        None => ("unknown".to_owned(), String::new()),
+    };
+    let mut s = format!("FOREIGN KEY ({ccols}) REFERENCES {pname}({pcols})");
+    if fk.on_update != ForeignKeyAction::NoAction {
+        s.push_str(&format!(" ON UPDATE {}", fk_action_rule(fk.on_update)));
+    }
+    if fk.on_delete != ForeignKeyAction::NoAction {
+        s.push_str(&format!(" ON DELETE {}", fk_action_rule(fk.on_delete)));
+    }
+    s
+}
+
+/// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, `::regclass`,
+/// `pg_table_is_visible`, `current_schema(s)`, `pg_get_serial_sequence`, and sequence functions
+/// (ADR-0057).
+pub(in crate::sql) struct CatalogFnSnapshot {
+    constraint_defs: HashMap<i64, String>,
+    index_defs: HashMap<i64, String>,
+    index_cols: HashMap<i64, Vec<String>>,
+    /// OID -> canonical internal key (`"tbl"` in `public`, `"schema.tbl"` otherwise).
+    table_names: HashMap<i64, String>,
+    /// OID -> `(schema_lower, bare_name_lower)` for tables, views, sequences, and indexes.
+    rel_schemas: HashMap<i64, (String, String)>,
+    /// Live user schemas (excluding implicit `public`).
+    schemas: Vec<String>,
+    /// Session `search_path` list.
+    search_path: Vec<String>,
+    /// `(table_key_lower, col_lower)` -> canonical sequence key for `pg_get_serial_sequence`.
+    serial_sequences: HashMap<(String, String), String>,
+    /// Live sequence keys (lowercased) for name resolution.
+    seq_keys: std::collections::BTreeSet<String>,
+    /// `'static` handle to advance/set sequences against the transaction.
+    seq_accessor: Option<rizzdb_txn::SequenceAccessor>,
+    /// Shared per-session `currval`/`lastval` state.
+    seq_state: std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>>,
+}
+
+impl Default for CatalogFnSnapshot {
+    fn default() -> Self {
+        Self {
+            constraint_defs: HashMap::new(),
+            index_defs: HashMap::new(),
+            index_cols: HashMap::new(),
+            table_names: HashMap::new(),
+            rel_schemas: HashMap::new(),
+            schemas: Vec::new(),
+            search_path: vec!["public".to_owned()],
+            serial_sequences: HashMap::new(),
+            seq_keys: std::collections::BTreeSet::new(),
+            seq_accessor: None,
+            // lock: leaf (held only to read/update per-session currval/lastval map)
+            seq_state: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::budget::SessionSeqState::default(),
+            )),
+        }
+    }
+}
+
+impl CatalogFnSnapshot {
+    /// The definitions, schemas, sequences, and session state of the catalog `reader` sees.
+    pub(in crate::sql) fn of(reader: &(impl Reader + ?Sized)) -> Self {
+        let tables = reader.live_tables();
+        let views = reader.live_views();
+        let sequences = reader.live_sequences();
+        let schemas = reader.live_schemas();
+        let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
+        let mut snap = CatalogFnSnapshot {
+            schemas,
+            seq_accessor: reader.sequence_accessor(),
+            ..CatalogFnSnapshot::default()
+        };
+        let shared = reader.statement();
+        if let Some(stmt) = crate::Statement::of(&shared) {
+            snap.search_path = stmt.search_path().to_vec();
+            snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
+        }
+        for def in &tables {
+            let oid = table_oid(def.id);
+            let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+            snap.table_names.insert(oid, def.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+            if def.has_primary_key() {
+                snap.constraint_defs
+                    .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
+            }
+            for ix in reader.indexes_of(def.id) {
+                let ix_oid = sec_index_oid(ix.id);
+                snap.rel_schemas.insert(
+                    ix_oid,
+                    (sch.to_ascii_lowercase(), ix.name.to_ascii_lowercase()),
+                );
+                snap.index_defs
+                    .insert(ix_oid, format_sec_indexdef(def, &ix));
+                snap.index_cols.insert(
+                    ix_oid,
+                    ix.columns()
+                        .iter()
+                        .map(|cid| def.columns[cid.index()].name.clone())
+                        .collect(),
+                );
+                if ix.is_unique() && !ix.is_primary_key_of(def) {
+                    snap.constraint_defs
+                        .insert(uniq_con_oid(ix.id), format_unique_constraintdef(def, &ix));
+                }
+            }
+            for (k, chk) in def.constraints.checks.iter().enumerate() {
+                snap.constraint_defs
+                    .insert(check_con_oid(def.id, k), format!("CHECK ({})", chk.expr));
+            }
+            for (k, fk) in def.constraints.foreign_keys.iter().enumerate() {
+                let pdef = by_id.get(&fk.parent_table).copied();
+                snap.constraint_defs.insert(
+                    fk_con_oid(def.id, k),
+                    format_fk_constraintdef(def, pdef, fk),
+                );
+            }
+        }
+        for (i, vdef) in views.iter().enumerate() {
+            let oid = view_oid(i);
+            let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+            snap.table_names.insert(oid, vdef.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+        }
+        for seq in &sequences {
+            let oid = sequence_oid(&seq.name);
+            let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+            snap.table_names.insert(oid, seq.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+            snap.seq_keys.insert(seq.name.to_ascii_lowercase());
+            let resolved_owner = if let Some((tid, cid)) = seq.owned_by_id {
+                tables.iter().find(|t| t.id == tid).and_then(|t| {
+                    t.live_columns()
+                        .find(|(c, _)| *c == cid)
+                        .map(|(_, col)| (t.name.as_str(), col.name.as_str()))
+                })
+            } else {
+                seq.owned_by.as_ref().map(|(t, c)| (t.as_str(), c.as_str()))
+            };
+            if let Some((tbl, col)) = resolved_owner {
+                snap.serial_sequences.insert(
+                    (tbl.to_ascii_lowercase(), col.to_ascii_lowercase()),
+                    seq.name.clone(),
+                );
+            }
+        }
+        snap
+    }
+
+    pub(in crate::sql) fn constraintdef(&self, oid: i64) -> Option<String> {
+        self.constraint_defs.get(&oid).cloned()
+    }
+
+    pub(in crate::sql) fn indexdef(&self, oid: i64) -> Option<String> {
+        self.index_defs.get(&oid).cloned()
+    }
+
+    pub(in crate::sql) fn indexdef_col(&self, oid: i64, col_no: usize) -> Option<String> {
+        self.index_cols
+            .get(&oid)?
+            .get(col_no.checked_sub(1)?)
+            .cloned()
+    }
+
+    pub(in crate::sql) fn regclass(&self, oid: i64) -> Option<String> {
+        self.table_names.get(&oid).cloned()
+    }
+
+    fn schema_live(&self, schema: &str) -> bool {
+        let lower = schema.to_ascii_lowercase();
+        lower == "public"
+            || lower == "pg_catalog"
+            || lower == "information_schema"
+            || self.schemas.iter().any(|s| s.eq_ignore_ascii_case(&lower))
+    }
+
+    /// Effective existing schemas in `search_path` order.
+    pub(in crate::sql) fn effective_search_path(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.search_path {
+            let resolved = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if self.schema_live(resolved) {
+                let lower = resolved.to_ascii_lowercase();
+                if !out.contains(&lower) {
+                    out.push(lower);
+                }
+            }
+        }
+        out
+    }
+
+    pub(in crate::sql) fn current_schema(&self) -> Option<String> {
+        self.effective_search_path().into_iter().next()
+    }
+
+    pub(in crate::sql) fn current_schemas(&self, include_implicit: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if include_implicit {
+            out.push("pg_catalog".to_owned());
+        }
+        for s in self.effective_search_path() {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub(in crate::sql) fn namespace_oid_of(&self, name: &str) -> Option<i64> {
+        let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+        if self.schema_live(&lower) {
+            Some(namespace_oid(&lower))
+        } else {
+            None
+        }
+    }
+
+    /// PostgreSQL `pg_table_is_visible(oid)` semantics: `true` iff the relation's schema is in
+    /// the effective `search_path` and no earlier schema in `search_path` has a relation with
+    /// the same bare name.
+    pub(in crate::sql) fn is_rel_visible(&self, oid: i64) -> bool {
+        let Some((rel_schema, bare_name)) = self.rel_schemas.get(&oid) else {
+            return true;
+        };
+        for sch in self.effective_search_path() {
+            if sch == *rel_schema {
+                return true;
+            }
+            let shadowed = self
+                .rel_schemas
+                .values()
+                .any(|(s, n)| s == &sch && n == bare_name);
+            if shadowed {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Parses a PostgreSQL object name string (`"s"."t"`, `s.t`, `"t"`, `t`) into
+    /// `(optional_schema, object_name)`.
+    fn parse_pg_regname(raw: &str) -> (Option<String>, String) {
+        let trimmed = raw.trim();
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut was_quoted = false;
+        let mut chars = trimmed.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        let _ = chars.next();
+                        cur.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' {
+                in_quotes = true;
+                was_quoted = true;
+            } else if ch == '.' {
+                let piece = if was_quoted {
+                    cur.clone()
+                } else {
+                    cur.trim().to_ascii_lowercase()
+                };
+                parts.push(piece);
+                cur.clear();
+                was_quoted = false;
+            } else {
+                cur.push(ch);
+            }
+        }
+        let last = if was_quoted {
+            cur
+        } else {
+            cur.trim().to_ascii_lowercase()
+        };
+        parts.push(last);
+        if parts.len() >= 2 {
+            (Some(parts[0].clone()), parts[1].clone())
+        } else {
+            (None, parts.into_iter().next().unwrap_or_default())
+        }
+    }
+
+    /// The OID of the relation `name` (optionally schema-qualified or quoted) names.
+    pub(in crate::sql) fn regclass_oid(&self, name: &str) -> Option<i64> {
+        let (schema_opt, bare) = Self::parse_pg_regname(name);
+        if let Some(sch) = schema_opt {
+            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            return self
+                .table_names
+                .iter()
+                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+                .map(|(k, _)| *k);
+        }
+        for sch in self.effective_search_path() {
+            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            if let Some((oid, _)) = self
+                .table_names
+                .iter()
+                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+            {
+                return Some(*oid);
+            }
+        }
+        None
+    }
+
+    /// Resolves a sequence OID (from `'seq'::regclass`) directly to its canonical catalog key.
+    pub(in crate::sql) fn sequence_key_by_oid(&self, oid: i64) -> Option<String> {
+        let key = self.table_names.get(&oid)?.to_ascii_lowercase();
+        self.seq_keys.contains(&key).then_some(key)
+    }
+
+    /// Resolves a sequence name (qualified or via `search_path`) to its canonical catalog key.
+    pub(in crate::sql) fn resolve_sequence_key(&self, raw: &str) -> Option<String> {
+        let (schema_opt, bare) = Self::parse_pg_regname(raw);
+        if let Some(sch) = schema_opt {
+            let key = rizzdb_core::make_schema_key(&sch, &bare).to_ascii_lowercase();
+            return self.seq_keys.contains(&key).then_some(key);
+        }
+        for sch in self.effective_search_path() {
+            let key = rizzdb_core::make_schema_key(&sch, &bare).to_ascii_lowercase();
+            if self.seq_keys.contains(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// Implements `pg_get_serial_sequence(table_name, column_name)`.
+    pub(in crate::sql) fn serial_sequence(&self, table_raw: &str, col_raw: &str) -> Option<String> {
+        let (schema_opt, bare) = Self::parse_pg_regname(table_raw);
+        let col = col_raw.trim().trim_matches('"').to_ascii_lowercase();
+        let try_tbl = |tbl_key: &str| -> Option<String> {
+            let seq_key = self
+                .serial_sequences
+                .get(&(tbl_key.to_ascii_lowercase(), col.clone()))?;
+            let (sch, name) = rizzdb_core::split_schema_name(seq_key);
+            Some(format!("{sch}.{name}"))
+        };
+        if let Some(sch) = schema_opt {
+            return try_tbl(&rizzdb_core::make_schema_key(&sch, &bare));
+        }
+        for sch in self.effective_search_path() {
+            if let Some(found) = try_tbl(&rizzdb_core::make_schema_key(&sch, &bare)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub(in crate::sql) fn seq_accessor(&self) -> Option<&rizzdb_txn::SequenceAccessor> {
+        self.seq_accessor.as_ref()
+    }
+
+    pub(in crate::sql) fn seq_state(
+        &self,
+    ) -> &std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>> {
+        &self.seq_state
+    }
+}

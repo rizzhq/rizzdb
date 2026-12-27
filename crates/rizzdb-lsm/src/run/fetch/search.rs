@@ -7,6 +7,7 @@ use rizzdb_core::{Error, Result, Row, Timestamp, Value};
 #[cfg(doc)]
 use super::super::Block;
 use super::super::{GroupDir, Index, RunHandle, RunValue};
+#[cfg(debug_assertions)]
 use super::ChunkMode;
 use crate::group::{CheckedChunk, ChunkId, GroupMeta};
 
