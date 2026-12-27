@@ -9,7 +9,7 @@
 //!
 //! See `docs/project/readiness-rubric.md` for the BARS 1–10 rubric paired with this telemetry.
 
-use crate::count::{SUPPORT_FILES, test_files, tracked_rust_files};
+use crate::count::{SUPPORT_FILES, test_files, working_tree_rust_files};
 use crate::tokens::{Kind, Tok, lex};
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -49,19 +49,12 @@ const SEG_ORCH_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/verify/offline.rs",
 ];
 
+const EXEC_SUBQ_PREFIXES: &[&str] = &[
+    "crates/rizzdb-exec/src/subquery/",
+    "crates/rizzdb-exec/src/window/",
+];
+
 const EXEC_SUBQ_FILES: &[&str] = &[
-    "crates/rizzdb-exec/src/subquery/mod.rs",
-    "crates/rizzdb-exec/src/subquery/apply.rs",
-    "crates/rizzdb-exec/src/subquery/cte.rs",
-    "crates/rizzdb-exec/src/subquery/cte_spool.rs",
-    "crates/rizzdb-exec/src/subquery/row_subs.rs",
-    "crates/rizzdb-exec/src/subquery/split.rs",
-    "crates/rizzdb-exec/src/subquery/table_func.rs",
-    "crates/rizzdb-exec/src/window/mod.rs",
-    "crates/rizzdb-exec/src/window/eval.rs",
-    "crates/rizzdb-exec/src/window/frame.rs",
-    "crates/rizzdb-exec/src/window/sliding.rs",
-    "crates/rizzdb-exec/src/window/spool.rs",
     "crates/rizzdb-exec/src/set_op.rs",
     "crates/rizzdb-exec/src/decorrelate.rs",
 ];
@@ -360,7 +353,9 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
         }
         "rizzdb-sql" => "sql",
         "rizzdb-exec" => {
-            if EXEC_SUBQ_FILES.contains(&rel) {
+            if EXEC_SUBQ_FILES.contains(&rel)
+                || EXEC_SUBQ_PREFIXES.iter().any(|p| rel.starts_with(p))
+            {
                 "exec-subq"
             } else {
                 "exec-core"
@@ -403,7 +398,7 @@ fn evaluate_oracles(root: &Path, sub: &SubsystemDef) -> Result<[&'static str; 7]
 }
 
 fn collect_prod_files(root: &Path) -> Result<Vec<(String, &'static str)>, String> {
-    let tracked = tracked_rust_files(root)?;
+    let tracked = working_tree_rust_files(root)?;
     let test_set: HashSet<&str> = test_files(&tracked).into_iter().collect();
     let mut out = Vec::new();
     let mut unassigned = Vec::new();
@@ -2255,5 +2250,25 @@ mod tests {
                 sub.slug
             );
         }
+    }
+
+    #[test]
+    fn exec_subq_classifies_window_and_subquery_dirs_by_prefix() {
+        assert_eq!(
+            classify_subsystem("crates/rizzdb-exec/src/window/spilled.rs"),
+            Some("exec-subq")
+        );
+        assert_eq!(
+            classify_subsystem("crates/rizzdb-exec/src/window/spilled_frames.rs"),
+            Some("exec-subq")
+        );
+        assert_eq!(
+            classify_subsystem("crates/rizzdb-exec/src/subquery/future_helper.rs"),
+            Some("exec-subq")
+        );
+        assert_eq!(
+            classify_subsystem("crates/rizzdb-exec/src/join/hash.rs"),
+            Some("exec-core")
+        );
     }
 }

@@ -96,6 +96,39 @@ pub fn for_each_seed(count: usize, f: impl FnMut(u64)) {
     for_seeds(history_seeds(count), f);
 }
 
+/// Deterministic seed list behind [`for_fixed_and_random_seeds`]: returns `[seed]` when
+/// `explicit_seed` is set (skipping `fixed` so single-seed reproduction runs immediately), or
+/// `fixed` followed by `min(random_count, cap)` random seeds from `master`.
+pub fn fixed_and_random_seeds_for(
+    fixed: impl IntoIterator<Item = u64>,
+    random_count: usize,
+    explicit_seed: Option<u64>,
+    cap: Option<usize>,
+    master: impl FnOnce() -> u64,
+) -> Vec<u64> {
+    if let Some(seed) = explicit_seed {
+        return vec![seed];
+    }
+    let mut seeds: Vec<u64> = fixed.into_iter().collect();
+    seeds.extend(history_seeds_for(random_count, None, cap, master));
+    seeds
+}
+
+/// Runs `fixed` regression seeds followed by `random_count` fresh histories from [`history_seeds`],
+/// unless `RIZZDB_SEED` is set — in which case only the single `RIZZDB_SEED` runs so reproducing
+/// a failure skips fixed-seed overhead.
+pub fn for_fixed_and_random_seeds(
+    fixed: impl IntoIterator<Item = u64>,
+    random_count: usize,
+    f: impl FnMut(u64),
+) {
+    let seeds = fixed_and_random_seeds_for(fixed, random_count, env_seed(), env_seed_cap(), || {
+        #[allow(clippy::disallowed_methods)]
+        rand::random()
+    });
+    for_seeds(seeds, f);
+}
+
 /// Environment variable overriding the per-seed slow-history warning threshold in seconds
 /// (floating-point allowed, default `5.0`; `0` or negative disables slow-seed logging).
 pub const SLOW_SEED_SECS_VAR: &str = "RIZZDB_SLOW_SEED_SECS";
@@ -253,5 +286,21 @@ mod tests {
 
         let random = history_seeds_for(5, None, Some(2), || 7);
         assert_eq!(random, fixed_seeds(2, 7));
+    }
+
+    #[test]
+    fn fixed_and_random_seeds_skip_fixed_on_explicit_seed() {
+        let mut master_calls = 0usize;
+        let explicit = fixed_and_random_seeds_for([10, 20, 30], 8, Some(99), Some(1), || {
+            master_calls += 1;
+            0
+        });
+        assert_eq!(explicit, vec![99]);
+        assert_eq!(master_calls, 0);
+
+        let combined = fixed_and_random_seeds_for([10, 20], 4, None, Some(2), || 7);
+        let mut expected = vec![10, 20];
+        expected.extend(fixed_seeds(2, 7));
+        assert_eq!(combined, expected);
     }
 }

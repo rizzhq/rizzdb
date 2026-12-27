@@ -107,6 +107,13 @@ jobs:
       - run: cargo test -p rizzdb-bench --no-run
       # The `rizzdb-bench` bin unit tests and fast multi-writer crash smoke (`[profile.ci]`
       # leaves the package out of its default filter).
+      # Column-storage sql::spill smoke so tight-pool columnar chunking/spill regressions
+      # surface on push instead of waiting for `nightly.yml` `storage-column`.
+      - run: cargo nextest run -p rizzdb-query --test fast -E 'test(sql::spill)' --profile ci
+        env:
+          PROPTEST_CASES: "32"
+          RIZZDB_SEED_CAP: "1"
+          RIZZDB_STORAGE: "column"
       - run: cargo nextest run -p rizzdb-bench --bins --test fast --profile ci --ignore-default-filter
         env:
           PROPTEST_CASES: "32"

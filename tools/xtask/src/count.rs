@@ -223,6 +223,39 @@ pub(crate) fn tracked_rust_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(tracked)
 }
 
+/// Lists tracked (non-deleted) plus untracked non-ignored `.rs` files under `crates/` so
+/// `cargo xtask health` evaluates newly split modules before `git add`.
+pub(crate) fn working_tree_rust_files(root: &Path) -> Result<Vec<String>, String> {
+    let mut files = tracked_rust_files(root)?;
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "crates/*.rs",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run git ls-files --others: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files --others failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let mut seen: std::collections::HashSet<String> = files.iter().cloned().collect();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if seen.insert(line.to_owned()) {
+            files.push(line.to_owned());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 /// The table for the repository at `root`.
 pub(crate) fn count_lines(root: &Path) -> Result<String, String> {
     let tracked = tracked_rust_files(root)?;

@@ -5,13 +5,24 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    CountingAlloc, Json, JsonTape, MAX_JSON_FLATTEN_DEPTH, MemoryClass, MemoryManager, Value,
-    json_extract_bool, json_extract_f64, json_extract_i64, json_extract_index_i64,
-    json_for_each_indexable, validate_json,
+    CountingAlloc, Json, JsonTape, MAX_JSON_FLATTEN_DEPTH, MemoryClass, MemoryManager,
+    QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, Value, json_extract_bool,
+    json_extract_f64, json_extract_i64, json_extract_index_i64, json_for_each_indexable,
+    validate_json,
 };
 
 #[global_allocator]
 static ALLOC: CountingAlloc<System> = CountingAlloc::new();
+
+/// Measures heap allocations made strictly by the current thread via [`QueryAllocScope`],
+/// isolating assertions from concurrent `libtest` harness allocations on other threads.
+fn measure_thread_alloc<R>(f: impl FnOnce() -> R) -> (R, QueryAllocSnapshot) {
+    let stats = Arc::new(QueryAllocStats::new());
+    let scope = QueryAllocScope::enter(Arc::clone(&stats));
+    let out = f();
+    drop(scope);
+    (out, stats.snapshot())
+}
 
 #[test]
 fn streaming_json_validation_and_extraction_use_o_depth_heap() {
@@ -28,35 +39,36 @@ fn streaming_json_validation_and_extraction_use_o_depth_heap() {
     let doc = Json::parse(&raw).expect("valid json");
     assert!(doc.as_str().len() > 50_000);
 
+    // Warm up the thread-local QueryAllocScope slot once before taking strict zero-byte readings.
+    let _ = measure_thread_alloc(|| {});
+
     // 1. `validate_json`: 0 heap bytes peak.
-    ALLOC.reset_peak();
-    let base = ALLOC.live();
-    validate_json(doc.as_str()).expect("valid");
-    let peak_delta = ALLOC.peak().saturating_sub(base);
+    let (_, snap) = measure_thread_alloc(|| validate_json(doc.as_str()).expect("valid"));
     assert_eq!(
-        peak_delta, 0,
-        "validate_json must allocate 0 heap bytes (got {peak_delta})"
+        snap.peak_live_bytes, 0,
+        "validate_json must allocate 0 heap bytes (got {})",
+        snap.peak_live_bytes
     );
 
     // 2. Scalar path extractors (`i64`, `f64`, `bool`): 0 heap bytes peak on 50+ KiB doc.
-    ALLOC.reset_peak();
-    let base = ALLOC.live();
+    let (_, snap) = measure_thread_alloc(|| {
+        assert_eq!(
+            json_extract_i64(&doc, "$.target.val").expect("ok"),
+            Value::Int64(777)
+        );
+        assert_eq!(
+            json_extract_f64(&doc, "target.score").expect("ok"),
+            Value::float(98.5)
+        );
+        assert_eq!(
+            json_extract_bool(&doc, "target.active").expect("ok"),
+            Value::Bool(true)
+        );
+    });
     assert_eq!(
-        json_extract_i64(&doc, "$.target.val").expect("ok"),
-        Value::Int64(777)
-    );
-    assert_eq!(
-        json_extract_f64(&doc, "target.score").expect("ok"),
-        Value::float(98.5)
-    );
-    assert_eq!(
-        json_extract_bool(&doc, "target.active").expect("ok"),
-        Value::Bool(true)
-    );
-    let peak_delta = ALLOC.peak().saturating_sub(base);
-    assert_eq!(
-        peak_delta, 0,
-        "streaming scalar path extraction must allocate 0 heap bytes (got {peak_delta})"
+        snap.peak_live_bytes, 0,
+        "streaming scalar path extraction must allocate 0 heap bytes (got {})",
+        snap.peak_live_bytes
     );
 
     // 3. Array index extraction (both positive and negative index): 0 heap bytes peak.
@@ -68,45 +80,46 @@ fn streaming_json_validation_and_extraction_use_o_depth_heap() {
             .join(",")
     );
     let arr_doc = Json::parse(&arr_raw).expect("valid array");
-    ALLOC.reset_peak();
-    let base = ALLOC.live();
+    let (_, snap) = measure_thread_alloc(|| {
+        assert_eq!(
+            json_extract_index_i64(&arr_doc, 3_999).expect("ok"),
+            Value::Int64(3_999)
+        );
+        assert_eq!(
+            json_extract_index_i64(&arr_doc, -1).expect("ok"),
+            Value::Int64(3_999)
+        );
+    });
     assert_eq!(
-        json_extract_index_i64(&arr_doc, 3_999).expect("ok"),
-        Value::Int64(3_999)
-    );
-    assert_eq!(
-        json_extract_index_i64(&arr_doc, -1).expect("ok"),
-        Value::Int64(3_999)
-    );
-    let peak_delta = ALLOC.peak().saturating_sub(base);
-    assert_eq!(
-        peak_delta, 0,
-        "streaming array index extraction must allocate 0 heap bytes (got {peak_delta})"
+        snap.peak_live_bytes, 0,
+        "streaming array index extraction must allocate 0 heap bytes (got {})",
+        snap.peak_live_bytes
     );
 
     // 4. `json_for_each_indexable`: O(depth) scratch (< 1 KiB regardless of 50+ KiB doc size).
-    ALLOC.reset_peak();
-    let base = ALLOC.live();
-    let mut events = 0usize;
-    json_for_each_indexable(&doc, MAX_JSON_FLATTEN_DEPTH, |_| {
-        events += 1;
-    })
-    .expect("ok");
-    let peak_delta = ALLOC.peak().saturating_sub(base);
+    let (events, snap) = measure_thread_alloc(|| {
+        let mut events = 0usize;
+        json_for_each_indexable(&doc, MAX_JSON_FLATTEN_DEPTH, |_| {
+            events += 1;
+        })
+        .expect("ok");
+        events
+    });
     assert!(events > 4_000);
     assert!(
-        peak_delta <= 1024,
-        "streaming json_for_each_indexable must stay O(depth) <= 1 KiB (got {peak_delta})"
+        snap.peak_live_bytes <= 1024,
+        "streaming json_for_each_indexable must stay O(depth) <= 1 KiB (got {})",
+        snap.peak_live_bytes
     );
 
     // 5. `JsonTape::parse_with_manager`: flat TrackedVec tape tracks 100% of live heap, compact
     //    vs DOM amplification, and releases 100% on drop.
     let mem = MemoryManager::new(64 << 20);
-    let before = ALLOC.live();
-    let tape = JsonTape::parse_with_manager(doc.as_str(), Arc::clone(&mem), MemoryClass::Query)
-        .expect("ok");
-    let after = ALLOC.live();
-    let actual_heap = after.saturating_sub(before);
+    let (tape, snap) = measure_thread_alloc(|| {
+        JsonTape::parse_with_manager(doc.as_str(), Arc::clone(&mem), MemoryClass::Query)
+            .expect("ok")
+    });
+    let actual_heap = snap.live_bytes as usize;
     let tracked = mem.used(MemoryClass::Query) as usize;
     assert_eq!(tracked, tape.allocated_bytes());
     assert_eq!(

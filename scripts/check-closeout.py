@@ -157,28 +157,16 @@ def storage_scoped_cmd(
     """Return a nextest command scoped to `STORAGE_FILTER` (from source or a prebuilt archive)."""
     if archive_file:
         return [
-            "cargo-nextest",
-            "nextest",
-            "run",
-            "--archive-file",
+            *["cargo-nextest", "nextest", "run", "--archive-file"],
             archive_file,
-            "--workspace-remap",
-            ".",
-            "--no-fail-fast",
-            "-E",
+            *["--workspace-remap", ".", "--no-fail-fast", "-E"],
             STORAGE_FILTER,
         ]
-    profile = cargo_profile or STORAGE_PROFILE
     return [
-        "cargo",
-        "nextest",
-        "run",
-        "--workspace",
-        "--no-fail-fast",
-        "-E",
+        *["cargo", "nextest", "run", "--workspace", "--no-fail-fast", "-E"],
         STORAGE_FILTER,
         "--cargo-profile",
-        profile,
+        cargo_profile or STORAGE_PROFILE,
     ]
 
 
@@ -187,14 +175,12 @@ def cfg_check_steps(*, no_run: bool = False) -> list[Step]:
     loom = [
         "cargo",
         "check",
-        *(arg for pkg in LOOM_CRATES for arg in ("-p", pkg)),
-        "--lib",
-        "--profile",
-        "test",
+        *(a for p in LOOM_CRATES for a in ("-p", p)),
+        *["--lib", "--profile", "test"],
     ]
-    shuttle = ["cargo", "test", "-p", "rizzdb-txn", "--lib", "shuttle_"]
-    if no_run:
-        shuttle.append("--no-run")
+    shuttle = ["cargo", "test", "-p", "rizzdb-txn", "--lib", "shuttle_"] + (
+        ["--no-run"] if no_run else []
+    )
     return [
         (
             "cargo check (loom)",
@@ -211,15 +197,9 @@ def cfg_check_steps(*, no_run: bool = False) -> list[Step]:
 
 def _bench_ci_cmd(*extra: str) -> list[str]:
     return [
-        "cargo",
-        "nextest",
-        "run",
-        "-p",
-        "rizzdb-bench",
+        *["cargo", "nextest", "run", "-p", "rizzdb-bench"],
         *extra,
-        "--profile",
-        "ci",
-        "--ignore-default-filter",
+        *["--profile", "ci", "--ignore-default-filter"],
     ]
 
 
@@ -254,18 +234,20 @@ def bench_smoke_quick_steps() -> list[Step]:
             "bench-smoke (quick)",
             [
                 sys.executable,
-                "scripts/bench-smoke.py",
-                "--scale",
-                "quick",
-                "--rounds",
-                "1",
-                "--ignore-timing",
-                "--bin-dir",
-                "target/debug",
-                "--baseline-bin-dir",
-                "target/debug",
-                "--work",
-                "target/bench-smoke-ci",
+                *[
+                    "scripts/bench-smoke.py",
+                    "--scale",
+                    "quick",
+                    "--rounds",
+                    "1",
+                    "--ignore-timing",
+                    "--bin-dir",
+                    "target/debug",
+                    "--baseline-bin-dir",
+                    "target/debug",
+                    "--work",
+                    "target/bench-smoke-ci",
+                ],
             ],
             {},
         ),
@@ -447,8 +429,30 @@ def pre_push_steps(
         ["cargo", "test", "-p", "rizzdb-bench", "--no-run"],
         {},
     )
+    server_build: Step = (
+        "build rizzdb-server",
+        ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"],
+        {},
+    )
+    spill_col_cmd = [
+        "cargo",
+        "nextest",
+        "run",
+        "-p",
+        "rizzdb-query",
+        "--test",
+        "fast",
+        "-E",
+        "test(sql::spill)",
+        "--profile",
+        "ci",
+    ]
+    compat_cmd = [sys.executable, "scripts/compat-smoke.py"]
+    if no_build:
+        compat_cmd.extend(["--server-bin", "target/debug/rizzdb-server"])
     run_tests: list[Step] = [
         ("nextest (ci)", ci_nextest_cmd(), sampling),
+        ("nextest (sql::spill column)", spill_col_cmd, {**sampling, "RIZZDB_STORAGE": "column"}),
         ("nextest (rizzdb-bench fast)", bench_fast_cmd(), sampling),
         (
             "nextest (rizzdb-bench sim column smoke)",
@@ -457,7 +461,7 @@ def pre_push_steps(
         ),
         ("nextest (rizzdb-bench WideRows smoke)", bench_resource_smoke_cmd(), {}),
         bench_run,
-        ("compat smoke", [sys.executable, "scripts/compat-smoke.py"], {}),
+        ("compat smoke", compat_cmd, {}),
     ]
     if build_only:
         return [
@@ -466,6 +470,7 @@ def pre_push_steps(
             ("nextest (ci --no-run)", ci_nextest_cmd(no_run=True), {}),
             bench_no_run,
             bench_build,
+            server_build,
         ]
     if no_build:
         return [cfg_check_steps()[1], *run_tests]
@@ -473,10 +478,11 @@ def pre_push_steps(
         *checks,
         *cfg_check_steps(),
         run_tests[0],
+        run_tests[1],
         bench_no_run,
-        *run_tests[1:4],
+        *run_tests[2:5],
         bench_build,
-        *run_tests[4:],
+        *run_tests[5:],
     ]
 
 
@@ -509,24 +515,23 @@ def steps(
             if (no_build or archive_file)
             else "nextest (release differentials)"
         )
-        cmd = differentials_cmd(build_only=build_only, no_build=no_build, archive_file=archive_file)
-        return [(label, cmd, {})]
+        return [
+            (
+                label,
+                differentials_cmd(
+                    build_only=build_only, no_build=no_build, archive_file=archive_file
+                ),
+                {},
+            )
+        ]
+
+    def storage_step(var: str, val: str, archive: str | None = None) -> Step:
+        return (f"nextest ({var}={val})", storage_scoped_cmd(cargo_profile, archive), {var: val})
+
     if lsm_tiny_only:
-        return [
-            (
-                "nextest (RIZZDB_LSM_TINY=1)",
-                storage_scoped_cmd(cargo_profile, archive_file),
-                {"RIZZDB_LSM_TINY": "1"},
-            )
-        ]
+        return [storage_step("RIZZDB_LSM_TINY", "1", archive_file)]
     if storage_column_only:
-        return [
-            (
-                "nextest (RIZZDB_STORAGE=column)",
-                storage_scoped_cmd(cargo_profile, archive_file),
-                {"RIZZDB_STORAGE": "column"},
-            )
-        ]
+        return [storage_step("RIZZDB_STORAGE", "column", archive_file)]
 
     # The full matrix runs loom and shuttle tests and the whole workspace instead.
     superseded = {
@@ -534,6 +539,7 @@ def steps(
         "cargo check (loom)",
         "cargo test (shuttle)",
         "nextest (ci)",
+        "nextest (sql::spill column)",
         "cargo test (rizzdb-bench --no-run)",
         "nextest (rizzdb-bench fast)",
         "nextest (rizzdb-bench sim column smoke)",
@@ -599,16 +605,8 @@ def steps(
                 {},
             ),
             ("nextest (release differentials)", differentials_cmd(), {}),
-            (
-                "nextest (RIZZDB_LSM_TINY=1)",
-                storage_scoped_cmd(cargo_profile),
-                {"RIZZDB_LSM_TINY": "1"},
-            ),
-            (
-                "nextest (RIZZDB_STORAGE=column)",
-                storage_scoped_cmd(cargo_profile),
-                {"RIZZDB_STORAGE": "column"},
-            ),
+            storage_step("RIZZDB_LSM_TINY", "1"),
+            storage_step("RIZZDB_STORAGE", "column"),
         ]
     )
     return plan

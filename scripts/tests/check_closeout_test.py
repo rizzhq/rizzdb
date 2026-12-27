@@ -63,6 +63,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "cargo check (loom)",
                 "cargo test (shuttle)",
                 "nextest (ci)",
+                "nextest (sql::spill column)",
                 "cargo test (rizzdb-bench --no-run)",
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
@@ -76,6 +77,11 @@ class CheckCloseoutTests(unittest.TestCase):
         cmd, env = by_label["nextest (ci)"]
         self.assertEqual(cmd, mod.ci_nextest_cmd())
         self.assertEqual(env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
+        spill_cmd, spill_env = by_label["nextest (sql::spill column)"]
+        self.assertEqual(
+            spill_env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1", "RIZZDB_STORAGE": "column"}
+        )
+        self.assertIn("test(sql::spill)", spill_cmd)
         for skipped in ("diff", "slow", "column_scan"):
             self.assertNotIn(skipped, cmd)
         cmd, env = by_label["cargo check (loom)"]
@@ -157,11 +163,16 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (ci --no-run)",
                 "cargo test (rizzdb-bench --no-run)",
                 "build bench-smoke bins",
+                "build rizzdb-server",
             ],
         )
         by_build = {label: cmd for label, cmd, _ in build_plan}
         self.assertIn("--no-run", by_build["cargo test (shuttle --no-run)"])
         self.assertIn("--no-run", by_build["nextest (ci --no-run)"])
+        self.assertEqual(
+            by_build["build rizzdb-server"],
+            ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"],
+        )
 
         run_plan = mod.steps(pre_push=True, no_build=True, base_env={})
         run_labels = [label for label, _, _ in run_plan]
@@ -170,6 +181,7 @@ class CheckCloseoutTests(unittest.TestCase):
             [
                 "cargo test (shuttle)",
                 "nextest (ci)",
+                "nextest (sql::spill column)",
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
@@ -177,8 +189,11 @@ class CheckCloseoutTests(unittest.TestCase):
                 "compat smoke",
             ],
         )
+        by_run_cmd = {label: cmd for label, cmd, _ in run_plan}
         by_run = {label: env for label, _, env in run_plan}
         self.assertEqual(by_run["nextest (ci)"], {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
+        self.assertIn("--server-bin", by_run_cmd["compat smoke"])
+        self.assertIn("target/debug/rizzdb-server", by_run_cmd["compat smoke"])
 
         for flag in ("--build-only", "--no-build"):
             out = io.StringIO()
