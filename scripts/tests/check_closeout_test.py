@@ -52,23 +52,24 @@ class CheckCloseoutTests(unittest.TestCase):
                 "fmt",
                 "records check",
                 "check-closeout tests",
+                "build xtask",
                 "xtask check-disallowed",
                 "xtask count-lines",
                 "xtask health --check",
                 "clippy (all targets)",
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
-                "cargo check (experimental)",
                 "cargo check (release demo-shop)",
+                "cargo check (experimental)",
                 "cargo check (loom)",
-                "cargo test (shuttle)",
+                "cargo test (shuttle --no-run)",
                 "nextest (ci)",
                 "nextest (sql::spill column)",
-                "cargo test (rizzdb-bench --no-run)",
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
-                "build bench-smoke bins",
+                "build runtime bins",
+                "cargo test (shuttle)",
                 "bench-smoke (quick)",
                 "compat smoke",
             ],
@@ -77,11 +78,15 @@ class CheckCloseoutTests(unittest.TestCase):
         cmd, env = by_label["nextest (ci)"]
         self.assertEqual(cmd, mod.ci_nextest_cmd())
         self.assertEqual(env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
+        self.assertIn("--workspace", cmd)
+        self.assertNotIn("--exclude", cmd)
+        self.assertIn("resource", cmd)
         spill_cmd, spill_env = by_label["nextest (sql::spill column)"]
         self.assertEqual(
             spill_env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1", "RIZZDB_STORAGE": "column"}
         )
-        self.assertIn("test(sql::spill)", spill_cmd)
+        self.assertIn("--workspace", spill_cmd)
+        self.assertIn("package(rizzdb-query) & test(sql::spill)", spill_cmd)
         for skipped in ("diff", "slow", "column_scan"):
             self.assertNotIn(skipped, cmd)
         cmd, env = by_label["cargo check (loom)"]
@@ -91,21 +96,41 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(
             by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
-        self.assertEqual(
-            by_label["cargo test (rizzdb-bench --no-run)"][0],
-            ["cargo", "test", "-p", "rizzdb-bench", "--no-run"],
-        )
         bench_fast = by_label["nextest (rizzdb-bench fast)"][0]
+        self.assertIn("--workspace", bench_fast)
         self.assertIn("--ignore-default-filter", bench_fast)
-        self.assertIn("--test", bench_fast)
-        self.assertIn("fast", bench_fast)
+        self.assertIn("package(rizzdb-bench)", bench_fast)
         wide_smoke = by_label["nextest (rizzdb-bench WideRows smoke)"][0]
         self.assertEqual(wide_smoke, mod.bench_resource_smoke_cmd())
+        self.assertIn("--workspace", wide_smoke)
         self.assertIn("pinned_wide_rows_smoke", " ".join(wide_smoke))
+        runtime_build = by_label["build runtime bins"][0]
+        for bin_name in ("rizzdb-experiment", "rizzdb-sqlbench", "rizzdb-server"):
+            self.assertIn(bin_name, runtime_build)
         bench_smoke = by_label["bench-smoke (quick)"][0]
         self.assertIn("--scale", bench_smoke)
         self.assertIn("quick", bench_smoke)
         self.assertIn("--ignore-timing", bench_smoke)
+        self.assertIn("--server-bin", by_label["compat smoke"][0])
+
+    def test_execution_waves_group_independent_steps_and_respect_serial(self) -> None:
+        plan = mod.steps(pre_push=True, base_env={})
+        waves = mod.execution_waves(plan)
+        wave_sets = [[s[0] for _, s in w] for w, _ in waves]
+        self.assertIn(["fmt", "records check", "check-closeout tests", "build xtask"], wave_sets)
+        self.assertIn(
+            ["xtask check-disallowed", "xtask count-lines", "xtask health --check"], wave_sets
+        )
+        self.assertIn(
+            ["cargo check (experimental)", "cargo check (loom)", "cargo test (shuttle --no-run)"],
+            wave_sets,
+        )
+        self.assertIn(["cargo test (shuttle)", "bench-smoke (quick)", "compat smoke"], wave_sets)
+        # `[profile.ci]` nextest steps must stay isolated to avoid 1s/5s timeout contention.
+        for label in ("nextest (ci)", "nextest (sql::spill column)"):
+            self.assertIn([label], wave_sets)
+        serial_waves = mod.execution_waves(plan, serial=True)
+        self.assertEqual(len(serial_waves), len(plan))
 
     def test_caller_sampling_env_is_preserved(self) -> None:
         env = mod.ci_nextest_env({"PROPTEST_CASES": "256"})
@@ -122,9 +147,11 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (lsm-tiny smoke)",
             ],
         )
+        for _, cmd, _ in plan:
+            self.assertIn("--workspace", cmd)
+            self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "release-checked")
         slow_cmd = plan[0][1]
         self.assertIn("--no-fail-fast", slow_cmd)
-        self.assertEqual(slow_cmd[slow_cmd.index("--cargo-profile") + 1], "release-checked")
         self.assertEqual(slow_cmd[slow_cmd.index("-E") + 1], mod.PRE_NIGHTLY_SLOW_FILTER)
         self.assertEqual(plan[1][2], {"RIZZDB_STORAGE": "column"})
         tiny_cmd, tiny_env = plan[2][1], plan[2][2]
@@ -150,41 +177,37 @@ class CheckCloseoutTests(unittest.TestCase):
                 "fmt",
                 "records check",
                 "check-closeout tests",
+                "build xtask",
                 "xtask check-disallowed",
                 "xtask count-lines",
                 "xtask health --check",
                 "clippy (all targets)",
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
-                "cargo check (experimental)",
                 "cargo check (release demo-shop)",
+                "cargo check (experimental)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
                 "nextest (ci --no-run)",
-                "cargo test (rizzdb-bench --no-run)",
-                "build bench-smoke bins",
-                "build rizzdb-server",
+                "build runtime bins",
             ],
         )
         by_build = {label: cmd for label, cmd, _ in build_plan}
         self.assertIn("--no-run", by_build["cargo test (shuttle --no-run)"])
         self.assertIn("--no-run", by_build["nextest (ci --no-run)"])
-        self.assertEqual(
-            by_build["build rizzdb-server"],
-            ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"],
-        )
+        self.assertIn("rizzdb-server", by_build["build runtime bins"])
 
         run_plan = mod.steps(pre_push=True, no_build=True, base_env={})
         run_labels = [label for label, _, _ in run_plan]
         self.assertEqual(
             run_labels,
             [
-                "cargo test (shuttle)",
                 "nextest (ci)",
                 "nextest (sql::spill column)",
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
+                "cargo test (shuttle)",
                 "bench-smoke (quick)",
                 "compat smoke",
             ],
@@ -453,16 +476,33 @@ class CheckCloseoutTests(unittest.TestCase):
             .replace('RUSTDOCFLAGS="-D warnings" ', "")
             .replace("'", "")
         )
-        for target in mod.CI_NEXTEST_TARGETS:
+        for target in (*mod.CI_NEXTEST_TARGETS, *mod.BENCH_CI_EXTRA_TARGETS):
             self.assertIn(f"--test {target}", ci)
-        self.assertIn("--exclude rizzdb-bench", ci)
+        self.assertNotIn("--exclude rizzdb-bench", ci)
         self.assertIn("--profile ci", ci)
-        # Every pre-push command runs in push CI.
+        self.assertIn("experimental", ci)
+        # Every pre-push command runs in push CI (local-only build/xtask batching steps map 1:1).
+        local_only = {
+            "fmt",
+            "records check",
+            "build xtask",
+            "xtask check-disallowed",
+            "xtask count-lines",
+            "xtask health --check",
+            "cargo test (shuttle --no-run)",
+            "build runtime bins",
+            "compat smoke",
+        }
         for label, cmd, _ in mod.steps(pre_push=True, base_env={}):
-            if label in ("fmt", "records check", "xtask check-disallowed", "compat smoke"):
+            if label in local_only:
                 continue
             normalized = ["python3" if c == sys.executable else c for c in cmd]
             self.assertIn(" ".join(normalized), ci_norm, label)
+        for xtask_sub in ("check-disallowed", "count-lines", "health --check"):
+            self.assertIn(f"cargo xtask {xtask_sub}", ci)
+        self.assertIn(
+            "cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench", ci
+        )
         self.assertIn("scripts/compat-smoke.py --require", ci)
         self.assertNotIn("nightly-smoke", ci)
         self.assertNotIn("--check-junit", ci)

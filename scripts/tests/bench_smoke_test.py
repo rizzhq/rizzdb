@@ -318,6 +318,39 @@ class BenchSmokeTests(unittest.TestCase):
             finally:
                 mod.measure = real
 
+    def test_quick_sql_plan_and_shared_aa_items_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for name in ("read.json", "dml.json"):
+                quick = mod.quick_sql_plan(mod.SUITE / name, work)
+                data = json.loads(quick.read_text(encoding="utf-8"))
+                self.assertEqual((data["warmups"], data["repeats"]), (0, 1))
+                for q in data["queries"]:
+                    self.assertEqual(q.get("warmups", 0), 0)
+                    self.assertEqual(q.get("repeats", 1), 1)
+            loads: list[Path] = []
+            real_load = mod.load_items
+            real_round = mod.round_once
+            try:
+
+                def fake_load(bins: Path, w: Path, rows: int) -> None:
+                    loads.append(w)
+                    db = w / "items-db"
+                    db.mkdir(parents=True, exist_ok=True)
+                    (db / "sentinel").write_text("ok", encoding="utf-8")
+
+                mod.load_items = fake_load
+                mod.round_once = lambda *a, **kw: {"sql/q": 1.0}
+                bins = work / "bins"
+                bins.mkdir()
+                base, cand = work / "base", work / "cand"
+                mod.measure([(bins, base, {}), (bins, cand, {})], ["sql"], "quick", 1)
+                self.assertEqual(loads, [base])
+                self.assertEqual((cand / "items-db" / "sentinel").read_text(encoding="utf-8"), "ok")
+            finally:
+                mod.load_items = real_load
+                mod.round_once = real_round
+
 
 if __name__ == "__main__":
     unittest.main()

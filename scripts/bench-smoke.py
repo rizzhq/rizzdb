@@ -109,6 +109,7 @@ SCALES = {
         "fts": ["--rows", "2000", "--reps", "3", "--updates", "5"],
         "eshop": ["--lines", "20000"],
         "items": 50_000,
+        "sql_quick": True,
     },
 }
 BRANDS = ("nord", "aether", "vela", "orbit", "kite", "lumen", "terra", "pike")
@@ -289,6 +290,21 @@ def fresh(path: Path) -> Path:
     return path
 
 
+def quick_sql_plan(src: Path, work: Path) -> Path:
+    """Writes a 1-repeat, 0-warmup copy of `src` under `work` for `--scale quick` self-tests."""
+    plan = json.loads(src.read_text(encoding="utf-8"))
+    plan["warmups"] = 0
+    plan["repeats"] = 1
+    for q in plan.get("queries", ()):
+        if "warmups" in q:
+            q["warmups"] = 0
+        if "repeats" in q:
+            q["repeats"] = 1
+    out = work / f"quick-{src.name}"
+    out.write_text(json.dumps(plan), encoding="utf-8")
+    return out
+
+
 def round_once(
     bins: Path,
     work: Path,
@@ -346,6 +362,9 @@ def round_once(
             if prefix == "dml":
                 target = fresh(work / "items-dml")
                 shutil.copytree(db, target)
+            plan_path = (
+                quick_sql_plan(SUITE / plan, work) if scale.get("sql_quick") else SUITE / plan
+            )
             out = run(
                 [
                     sqlbench,
@@ -355,7 +374,7 @@ def round_once(
                     "--storage",
                     "row",
                     "--plan",
-                    str(SUITE / plan),
+                    str(plan_path),
                 ],
                 env,
             )
@@ -531,6 +550,7 @@ def measure(
     of every side, then round 2, so that a host's drift lands on all sides alike."""
     scale = SCALES[scale_name]
     results = []
+    loaded_by_bins: dict[Path, Path] = {}
     for bins, work, _ in sides:
         work.mkdir(parents=True, exist_ok=True)
         results.append(
@@ -544,7 +564,13 @@ def measure(
             }
         )
         if "sql" in suites:
-            load_items(bins, work, scale["items"])
+            key = bins.resolve()
+            prev_db = loaded_by_bins.get(key)
+            if prev_db is not None and prev_db.is_dir():
+                shutil.copytree(prev_db, fresh(work / "items-db"))
+            else:
+                load_items(bins, work, scale["items"])
+                loaded_by_bins[key] = work / "items-db"
     per_round: list[dict[str, list[float]]] = [{} for _ in sides]
     for _ in range(rounds):
         for (bins, work, env), result, acc in zip(sides, results, per_round, strict=True):

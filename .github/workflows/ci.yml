@@ -70,6 +70,10 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            experimental
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
@@ -89,44 +93,44 @@ jobs:
       - run: scripts/records.py check
       - run: python3 scripts/tests/check_closeout_test.py
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
-      # per-test slow-timeout guardrail (`.config/nextest.toml`). Explicit `--test` targets match
-      # the binaries executed by `[profile.ci]` so skipped `diff`/`slow`/`column_scan` binaries
-      # are not compiled or linked on push; `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized
-      # repetitions while `nightly.yml` runs uncapped (`docs/internals/testing.md`).
+      # per-test slow-timeout guardrail (`.config/nextest.toml`). Keeping `--workspace` across all
+      # push-CI nextest steps unifies Cargo's feature graph once (including `rizzdb-bench`'s
+      # executed `--bins`/`fast`/`resource` targets) so subsequent filtered runs compile zero crates;
+      # `clippy --workspace --all-targets` already type-checks skipped targets (`diff`/`slow`/etc.).
+      # `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized repetitions while `nightly.yml` runs
+      # uncapped (`docs/internals/testing.md`).
       - run: >-
-          cargo nextest run --workspace --exclude rizzdb-bench
+          cargo nextest run --workspace
           --lib --bins --test fast --test suite --test sim_pages --test block_charge
           --test chunked_memory_bound --test pgwire_decoupled
           --test roaring_calibration --test tls_calibration --test alloc_telemetry
+          --test resource
           --profile ci
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
-      # Compile-check every `rizzdb-bench` test target (`capture_bound`, `slow`, `diff`, etc.)
-      # so API breaks surface on push instead of waiting for `nightly.yml`.
-      - run: cargo test -p rizzdb-bench --no-run
-      # The `rizzdb-bench` bin unit tests and fast multi-writer crash smoke (`[profile.ci]`
-      # leaves the package out of its default filter).
       # Column-storage sql::spill smoke so tight-pool columnar chunking/spill regressions
       # surface on push instead of waiting for `nightly.yml` `storage-column`.
-      - run: cargo nextest run -p rizzdb-query --test fast -E 'test(sql::spill)' --profile ci
+      - run: cargo nextest run --workspace --test fast -E 'package(rizzdb-query) & test(sql::spill)' --profile ci
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
           RIZZDB_STORAGE: "column"
-      - run: cargo nextest run -p rizzdb-bench --bins --test fast --profile ci --ignore-default-filter
+      # The `rizzdb-bench` bin unit tests and fast multi-writer crash smoke (`[profile.ci]`
+      # leaves the package out of its default filter).
+      - run: cargo nextest run --workspace --bins --test fast -E 'package(rizzdb-bench)' --profile ci --ignore-default-filter
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
       # 1-seed column-storage whole-engine sim smoke so `BlobMixed` / `AllocFailure` regressions
       # surface on push instead of waiting for `nightly.yml` `storage-column`.
-      - run: cargo nextest run -p rizzdb-bench --test fast -E 'test(=whole_engine_sim_smoke)' --profile ci --ignore-default-filter
+      - run: cargo nextest run --workspace --test fast -E 'package(rizzdb-bench) & test(=whole_engine_sim_smoke)' --profile ci --ignore-default-filter
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
           RIZZDB_STORAGE: "column"
       # Fast pinned WideRows resource-oracle smoke (Lsm + Column under hard CountingAlloc cap).
-      - run: cargo nextest run -p rizzdb-bench --test resource -E 'test(=pinned_wide_rows_smoke)' --profile ci --ignore-default-filter
+      - run: cargo nextest run --workspace --test resource -E 'package(rizzdb-bench) & test(=pinned_wide_rows_smoke)' --profile ci --ignore-default-filter
       # Quick-scale A/A bench-smoke self-test against the real binaries (`--ignore-timing`):
       # verifies JSON parsing, `EXPLAIN ANALYZE` plan extraction, and row-digest parity on push.
       - run: >-
