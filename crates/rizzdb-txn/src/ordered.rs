@@ -702,72 +702,121 @@ impl crate::Txn<'_> {
         tie: &std::ops::Range<usize>,
         prefilter: Option<&crate::BitmapScan>,
         predicate_columns: &[rizzdb_core::ColumnId],
-        mut predicate: impl FnMut(&Row) -> bool,
+        predicate: impl FnMut(&Row) -> bool,
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         let table = self.ordered_index_table(i)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         self.guarded(Some(table), || {
-            let allowed = prefilter
-                .map(|s| self.bitmap_prefilter(s))
-                .transpose()?
-                .flatten();
-            if let Some((ref c, _)) = allowed
-                && c.is_empty()
-                && !self.has_writes_for_table(table)
-            {
-                return Ok(Vec::new());
+            let def = self.def_of(table)?.clone();
+            let ix_def = self
+                .catalog_view()
+                .catalog
+                .index_def(self.effective_catalog_version(), i)?;
+            let ix = OrderedIx::new(ix_def, &def);
+            let authority = self.reader_of(table);
+            self.range_filter_limit_rows(
+                table,
+                &def,
+                &*authority,
+                range,
+                desc,
+                limit,
+                false,
+                Some((i, &ix)),
+                prefilter,
+                predicate_columns,
+                predicate,
+                |cur_range, chunk_size| {
+                    let (_, entries) = if desc {
+                        self.index_read_rev(i, cur_range, Some(chunk_size))?
+                    } else {
+                        self.index_read(i, cur_range, Some(chunk_size))?
+                    };
+                    Ok(entries)
+                },
+                |key| decode_ordered_tie_prefix(i, &ix, key, tie),
+            )
+        })
+    }
+
+    /// Shared chunked range-scan + filter + limit + tie-group collector for both primary-key
+    /// scans (`txn/read.rs`) and secondary ordered-index scans (`ordered.rs`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn range_filter_limit_rows(
+        &self,
+        table: TableId,
+        def: &TableDef,
+        authority: &dyn crate::table::TableReader,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        full_unique_key: bool,
+        ordered_index_for_verify: Option<(IndexId, &OrderedIx)>,
+        prefilter: Option<&crate::BitmapScan>,
+        predicate_columns: &[rizzdb_core::ColumnId],
+        mut predicate: impl FnMut(&Row) -> bool,
+        mut read_chunk: impl FnMut(
+            &rizzdb_core::KeyRange,
+            usize,
+        ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>>,
+        ties: impl Fn(&Key) -> rizzdb_core::Result<Vec<Value>>,
+    ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
+        let allowed = prefilter
+            .map(|s| self.bitmap_prefilter(s))
+            .transpose()?
+            .flatten();
+        if let Some((ref c, _)) = allowed
+            && c.is_empty()
+            && !self.has_writes_for_table(table)
+        {
+            return Ok(Vec::new());
+        }
+        let conform = crate::txn::Conformer::of(def);
+        let batch_size = self.engine.work_batch().max(1);
+        let mut cur_range = range.clone();
+        let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
+        let mut chunk_size = if allowed.is_some() {
+            limit.saturating_mul(16).clamp(256, 2048)
+        } else {
+            limit.saturating_mul(4).clamp(64, 1024)
+        };
+        let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
+        let mut out_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut cutoff_tie: Option<Vec<Value>> = None;
+        loop {
+            self.check_cancel()?;
+            let mut entries = read_chunk(&cur_range, chunk_size)?;
+            let fetched_count = entries.len();
+            if fetched_count == 0 {
+                break;
             }
-            let ties = |ix: &OrderedIx, key: &Key| decode_ordered_tie_prefix(i, ix, key, tie);
-            let mut cur_range = range.clone();
-            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
-            let mut chunk_size = if allowed.is_some() {
-                limit.saturating_mul(16).clamp(256, 2048)
-            } else {
-                limit.saturating_mul(4).clamp(64, 1024)
-            };
-            let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
-            let mut out_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let mut cutoff_tie: Option<Vec<Value>> = None;
-            loop {
-                self.check_cancel()?;
-                let (ix, mut entries) = if desc {
-                    self.index_read_rev(i, &cur_range, Some(chunk_size))?
-                } else {
-                    self.index_read(i, &cur_range, Some(chunk_size))?
-                };
-                let fetched_count = entries.len();
-                if fetched_count == 0 {
-                    break;
-                }
-                let last_key = entries[fetched_count - 1].0.clone();
-                let mut done_after_chunk = false;
-                if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = find_tie_break(&entries, at, |k| ties(&ix, k))?
-                {
-                    entries.truncate(pos);
-                    done_after_chunk = true;
-                }
-                if let Some((ref c, _)) = allowed {
-                    entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
-                }
-                // With the predicate's columns named, a chunk's committed rows are read in two
-                // steps: those columns, then the whole rows of the entries that pass, and of
-                // those only up to the limit and its ties.
-                if !predicate_columns.is_empty() && !entries.is_empty() {
-                    let def = self.def_of(table)?.clone();
-                    let mut ids: Vec<RowId> = entries
-                        .iter()
-                        .filter(|(_, _, own)| own.is_none())
-                        .map(|(_, id, _)| *id)
-                        .collect();
-                    ids.sort_unstable();
-                    let authority = self.reader_of(table);
-                    let batch =
-                        self.fetch_from_store(&*authority, &def, &ids, predicate_columns)?;
-                    let mut pass: std::collections::HashSet<RowId> =
-                        std::collections::HashSet::with_capacity(batch.row_ids.len());
+            let last_key = entries[fetched_count - 1].0.clone();
+            let mut done_after_chunk = false;
+            if let Some(ref at) = cutoff_tie
+                && let Some(pos) = find_tie_break(&entries, at, &ties)?
+            {
+                entries.truncate(pos);
+                done_after_chunk = true;
+            }
+            if let Some((ref c, _)) = allowed {
+                entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
+            }
+            // With the predicate's columns named, a chunk's committed rows are read in two
+            // steps: those columns, then the whole rows of the entries that pass, and of
+            // those only up to the limit and its ties.
+            if !predicate_columns.is_empty() && !entries.is_empty() {
+                let mut ids: Vec<RowId> = entries
+                    .iter()
+                    .filter(|(_, _, own)| own.is_none())
+                    .map(|(_, id, _)| *id)
+                    .collect();
+                ids.sort_unstable();
+                let mut pass: std::collections::HashSet<RowId> =
+                    std::collections::HashSet::with_capacity(ids.len());
+                if !ids.is_empty() {
+                    let batch = self.fetch_from_store(authority, def, &ids, predicate_columns)?;
                     let mut values = vec![Value::Null; def.columns.len()];
                     for r in 0..batch.row_ids.len() {
                         for (column, c) in batch.columns.iter().zip(predicate_columns) {
@@ -777,64 +826,122 @@ impl crate::Txn<'_> {
                             pass.insert(batch.row_ids[r]);
                         }
                     }
-                    let mut kept = Vec::with_capacity(entries.len());
-                    for (k, id, own) in entries {
-                        let matched = match &own {
-                            Some(row) => {
-                                let resolved = self.resolve_row_slots(row, predicate_columns)?;
-                                predicate(resolved.as_ref())
-                            }
-                            None => pass.contains(&id),
-                        };
-                        if matched {
-                            kept.push((k, id, own));
+                }
+                let mut kept = Vec::with_capacity(entries.len());
+                for (k, id, own) in entries {
+                    let matched = match &own {
+                        Some(row) => {
+                            let resolved = self.resolve_row_slots(row, predicate_columns)?;
+                            predicate(resolved.as_ref())
                         }
+                        None => pass.contains(&id),
+                    };
+                    if matched {
+                        kept.push((k, id, own));
                     }
-                    entries = kept;
-                    let need = limit.saturating_sub(out.len());
-                    if cutoff_tie.is_none() && need > 0 && entries.len() > need {
-                        let at = ties(&ix, &entries[need - 1].0)?;
-                        if let Some(end) = find_tie_break(&entries[need..], &at, |k| ties(&ix, k))?
-                        {
+                }
+                entries = kept;
+                let need = limit.saturating_sub(out.len());
+                if cutoff_tie.is_none() && need > 0 && entries.len() > need {
+                    if full_unique_key {
+                        entries.truncate(need);
+                        done_after_chunk = true;
+                    } else {
+                        let at = ties(&entries[need - 1].0)?;
+                        if let Some(end) = find_tie_break(&entries[need..], &at, &ties)? {
                             entries.truncate(need + end);
                             done_after_chunk = true;
                         }
                     }
                 }
-                if !entries.is_empty() {
-                    let keys: Vec<Key> = entries.iter().map(|(k, _, _)| k.clone()).collect();
-                    let rows = self.index_rows(i, table, entries)?;
-                    for (key, (id, row)) in keys.into_iter().zip(rows) {
-                        if let Some(ref at) = cutoff_tie {
-                            if ties(&ix, &key)? != *at {
-                                return Ok(out);
-                            }
-                            if predicate(&row) {
-                                out_budget
-                                    .grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
-                                out.push((id, row));
-                            }
-                        } else if predicate(&row) {
-                            out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
-                            out.push((id, row));
-                            if out.len() == limit {
-                                cutoff_tie = Some(ties(&ix, &key)?);
+            }
+            if !entries.is_empty() {
+                if ordered_index_for_verify.is_some() {
+                    #[cfg(feature = "testing")]
+                    self.engine.run_index_read_probe();
+                }
+                let mut chunk_budget = rizzdb_core::ReadBudget::new(self.statement());
+                let mut ids: Vec<RowId> = entries
+                    .iter()
+                    .filter(|(_, _, own)| own.is_none())
+                    .map(|(_, id, _)| *id)
+                    .collect();
+                chunk_budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                ids.sort_unstable();
+                let mut fetched: HashMap<RowId, Row> = HashMap::new();
+                for chunk_ids in ids.chunks(batch_size) {
+                    self.check_cancel()?;
+                    for (id, _, row) in authority
+                        .multi_get(
+                            self.snapshot.read_ts,
+                            chunk_ids,
+                            crate::table::Projection::Rows,
+                            crate::table::ReadCache::Fill,
+                        )?
+                        .into_rows()
+                    {
+                        let conformed = conform.row(row);
+                        chunk_budget.grow(
+                            rizzdb_core::query_memory::row_entry_bytes(&conformed)
+                                .saturating_add(32),
+                        )?;
+                        fetched.insert(id, conformed);
+                    }
+                }
+                if cfg!(debug_assertions)
+                    && let Some((ix_id, ix)) = ordered_index_for_verify
+                {
+                    for (key, id, _) in entries.iter().filter(|(_, _, own)| own.is_none()) {
+                        if let Some(row) = fetched.get(id) {
+                            let resolved = self.resolve_row_slots(row, ix.columns())?;
+                            if ix.entry(def, resolved.as_ref(), *id) != *key {
+                                self.pin.check_live()?;
+                                panic!(
+                                    "engine bug: an entry of ordered index {ix_id:?} names row \
+                                     {id:?}, whose row at {} has another entry",
+                                    self.snapshot.read_ts
+                                );
                             }
                         }
                     }
                 }
-                if done_after_chunk || fetched_count < chunk_size {
-                    break;
+                for (key, id, own) in entries {
+                    self.check_cancel()?;
+                    if let Some(ref at) = cutoff_tie
+                        && ties(&key)? != *at
+                    {
+                        return Ok(out);
+                    }
+                    let row = match own {
+                        Some(row) => self.resolve_row_budgeted(row, &mut chunk_budget)?,
+                        None => match fetched.remove(&id) {
+                            Some(row) => self.resolve_row_budgeted(row, &mut chunk_budget)?,
+                            None => self.missing_index_row(id)?,
+                        },
+                    };
+                    if predicate(&row) {
+                        out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
+                        out.push((id, row));
+                        if cutoff_tie.is_none() && out.len() == limit {
+                            if full_unique_key {
+                                return Ok(out);
+                            }
+                            cutoff_tie = Some(ties(&key)?);
+                        }
+                    }
                 }
-                if desc {
-                    cur_range.upper = std::ops::Bound::Excluded(last_key);
-                } else {
-                    cur_range.lower = std::ops::Bound::Excluded(last_key);
-                }
-                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
             }
-            Ok(out)
-        })
+            if done_after_chunk || fetched_count < chunk_size {
+                break;
+            }
+            if desc {
+                cur_range.upper = std::ops::Bound::Excluded(last_key);
+            } else {
+                cur_range.lower = std::ops::Bound::Excluded(last_key);
+            }
+            chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
+        }
+        Ok(out)
     }
 
     /// Filters a chunk of `(Key, RowId, own_row)` entries against `predicate` in bounded
@@ -1048,143 +1155,193 @@ impl crate::Txn<'_> {
         max_walk: Option<usize>,
         predicate_columns: &[rizzdb_core::ColumnId],
         output_columns: &[rizzdb_core::ColumnId],
-        mut predicate: impl FnMut(&Row) -> bool,
+        predicate: impl FnMut(&Row) -> bool,
     ) -> rizzdb_core::Result<Option<rizzdb_core::Batch>> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let def = self.def_of(table)?.clone();
-            let empty_batch = || rizzdb_core::Batch {
-                row_ids: Vec::new(),
-                columns: output_columns
-                    .iter()
-                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
-                    .collect(),
-            };
-            if limit == 0 || range.is_empty() {
-                return Ok(Some(empty_batch()));
-            }
-            let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
-            let allowed = prefilter
-                .map(|p| self.prefilter_rows(p))
-                .transpose()?
-                .flatten();
-            if let Some((ref c, _, _)) = allowed
-                && c.is_empty()
-                && (rows_includes_own || !self.has_writes_for_table(table))
-            {
-                return Ok(Some(empty_batch()));
-            }
-            let dirty_if_exact = if prefilter_exact {
-                allowed.as_ref().and_then(|(_, d, _)| d.as_ref())
-            } else {
-                None
-            };
-            let ties = |ix: &OrderedIx, key: &Key| decode_ordered_tie_prefix(i, ix, key, tie);
+            let ix_def = self
+                .catalog_view()
+                .catalog
+                .index_def(self.effective_catalog_version(), i)?;
+            let ix = OrderedIx::new(ix_def, &def);
             let authority = self.reader_of(table);
-            let mut cur_range = range.clone();
-            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
-            let mut chunk_size = if allowed.is_some() {
-                limit.saturating_mul(16).clamp(256, 2048)
-            } else {
-                limit.saturating_mul(4).clamp(64, 1024)
-            };
-            let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
-            let mut accepted_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let mut cutoff_tie: Option<Vec<Value>> = None;
-            let mut total_walked = 0usize;
-            loop {
-                self.check_cancel()?;
-                let (ix, mut entries) = if desc {
-                    self.index_read_rev(i, &cur_range, Some(chunk_size))?
-                } else {
-                    self.index_read(i, &cur_range, Some(chunk_size))?
-                };
-                let fetched_count = entries.len();
-                if fetched_count == 0 {
-                    break;
-                }
-                total_walked = total_walked.saturating_add(fetched_count);
-                let last_key = entries[fetched_count - 1].0.clone();
-                let mut done_after_chunk = false;
-                if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = find_tie_break(&entries, at, |k| ties(&ix, k))?
-                {
-                    entries.truncate(pos);
-                    done_after_chunk = true;
-                }
-                if let Some((ref c, _, _)) = allowed {
-                    entries.retain(|(_, id, own)| {
-                        (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
-                    });
-                }
-                if self.filter_limit_accept_chunk(
-                    &*authority,
-                    &def,
-                    entries,
-                    dirty_if_exact,
-                    predicate_columns,
-                    &mut predicate,
-                    limit,
-                    false,
-                    |k| ties(&ix, k),
-                    &mut cutoff_tie,
-                    &mut accepted,
-                    &mut accepted_budget,
-                )? {
-                    done_after_chunk = true;
-                }
-                if done_after_chunk || fetched_count < chunk_size {
-                    break;
-                }
-                if max_walk.is_some_and(|cap| total_walked >= cap) {
-                    return Ok(None);
-                }
-                if desc {
-                    cur_range.upper = std::ops::Bound::Excluded(last_key);
-                } else {
-                    cur_range.lower = std::ops::Bound::Excluded(last_key);
-                }
-                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
-            }
-            if accepted.is_empty() {
-                return Ok(Some(empty_batch()));
-            }
-            if output_columns.is_empty() {
-                let mut row_ids: Vec<RowId> = accepted.into_iter().map(|(_, id, _)| id).collect();
-                row_ids.sort_unstable();
-                return Ok(Some(rizzdb_core::Batch {
-                    row_ids,
-                    columns: Vec::new(),
-                }));
-            }
-            let mut own: Vec<(RowId, &Row)> = accepted
-                .iter()
-                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
-                .collect();
-            own.sort_unstable_by_key(|(id, _)| *id);
-            let mut ids: Vec<RowId> = accepted
-                .iter()
-                .filter(|(_, _, row)| row.is_none())
-                .map(|(_, id, _)| *id)
-                .collect();
-            ids.sort_unstable();
-            let mut merge_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let committed = self.fetch_from_store_budgeted(
+            self.range_filter_limit_columns(
+                table,
+                &def,
                 &*authority,
-                &def,
-                &ids,
+                range,
+                desc,
+                limit,
+                false,
+                prefilter,
+                prefilter_exact,
+                max_walk,
+                predicate_columns,
                 output_columns,
-                &mut merge_budget,
-            )?;
-            Ok(Some(crate::index::merge_batch(
-                committed,
-                &own,
-                &def,
-                output_columns,
-                self.engine.blob_reader.as_ref(),
-                &mut merge_budget,
-            )?))
+                predicate,
+                |cur_range, chunk_size| {
+                    let (_, entries) = if desc {
+                        self.index_read_rev(i, cur_range, Some(chunk_size))?
+                    } else {
+                        self.index_read(i, cur_range, Some(chunk_size))?
+                    };
+                    Ok(entries)
+                },
+                |key| decode_ordered_tie_prefix(i, &ix, key, tie),
+            )
         })
+    }
+
+    /// Shared chunked projected range-scan + filter + limit + tie-group collector for both
+    /// primary-key scans (`txn/read.rs`) and secondary ordered-index scans (`ordered.rs`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn range_filter_limit_columns(
+        &self,
+        table: TableId,
+        def: &TableDef,
+        authority: &dyn crate::table::TableReader,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        full_unique_key: bool,
+        prefilter: Option<crate::Prefilter<'_>>,
+        prefilter_exact: bool,
+        max_walk: Option<usize>,
+        predicate_columns: &[rizzdb_core::ColumnId],
+        output_columns: &[rizzdb_core::ColumnId],
+        mut predicate: impl FnMut(&Row) -> bool,
+        mut read_chunk: impl FnMut(
+            &rizzdb_core::KeyRange,
+            usize,
+        ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>>,
+        ties: impl Fn(&Key) -> rizzdb_core::Result<Vec<Value>>,
+    ) -> rizzdb_core::Result<Option<rizzdb_core::Batch>> {
+        let empty_batch = || rizzdb_core::Batch {
+            row_ids: Vec::new(),
+            columns: output_columns
+                .iter()
+                .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                .collect(),
+        };
+        if limit == 0 || range.is_empty() {
+            return Ok(Some(empty_batch()));
+        }
+        let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
+        let allowed = prefilter
+            .map(|p| self.prefilter_rows(p))
+            .transpose()?
+            .flatten();
+        if let Some((ref c, _, _)) = allowed
+            && c.is_empty()
+            && (rows_includes_own || !self.has_writes_for_table(table))
+        {
+            return Ok(Some(empty_batch()));
+        }
+        let dirty_if_exact = if prefilter_exact {
+            allowed.as_ref().and_then(|(_, d, _)| d.as_ref())
+        } else {
+            None
+        };
+        let mut cur_range = range.clone();
+        let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
+        let mut chunk_size = if allowed.is_some() {
+            limit.saturating_mul(16).clamp(256, 2048)
+        } else {
+            limit.saturating_mul(4).clamp(64, 1024)
+        };
+        let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
+        let mut accepted_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut cutoff_tie: Option<Vec<Value>> = None;
+        let mut total_walked = 0usize;
+        loop {
+            self.check_cancel()?;
+            let mut entries = read_chunk(&cur_range, chunk_size)?;
+            let fetched_count = entries.len();
+            if fetched_count == 0 {
+                break;
+            }
+            total_walked = total_walked.saturating_add(fetched_count);
+            let last_key = entries[fetched_count - 1].0.clone();
+            let mut done_after_chunk = false;
+            if let Some(ref at) = cutoff_tie
+                && let Some(pos) = find_tie_break(&entries, at, &ties)?
+            {
+                entries.truncate(pos);
+                done_after_chunk = true;
+            }
+            if let Some((ref c, _, _)) = allowed {
+                entries.retain(|(_, id, own)| {
+                    (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
+                });
+            }
+            if self.filter_limit_accept_chunk(
+                authority,
+                def,
+                entries,
+                dirty_if_exact,
+                predicate_columns,
+                &mut predicate,
+                limit,
+                full_unique_key,
+                &ties,
+                &mut cutoff_tie,
+                &mut accepted,
+                &mut accepted_budget,
+            )? {
+                done_after_chunk = true;
+            }
+            if done_after_chunk || fetched_count < chunk_size {
+                break;
+            }
+            if max_walk.is_some_and(|cap| total_walked >= cap) {
+                return Ok(None);
+            }
+            if desc {
+                cur_range.upper = std::ops::Bound::Excluded(last_key);
+            } else {
+                cur_range.lower = std::ops::Bound::Excluded(last_key);
+            }
+            chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
+        }
+        if accepted.is_empty() {
+            return Ok(Some(empty_batch()));
+        }
+        if output_columns.is_empty() {
+            let mut row_ids: Vec<RowId> = accepted.into_iter().map(|(_, id, _)| id).collect();
+            row_ids.sort_unstable();
+            return Ok(Some(rizzdb_core::Batch {
+                row_ids,
+                columns: Vec::new(),
+            }));
+        }
+        let mut own: Vec<(RowId, &Row)> = accepted
+            .iter()
+            .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
+            .collect();
+        own.sort_unstable_by_key(|(id, _)| *id);
+        let mut ids: Vec<RowId> = accepted
+            .iter()
+            .filter(|(_, _, row)| row.is_none())
+            .map(|(_, id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let mut merge_budget = rizzdb_core::ReadBudget::new(self.statement());
+        let committed = self.fetch_from_store_budgeted(
+            authority,
+            def,
+            &ids,
+            output_columns,
+            &mut merge_budget,
+        )?;
+        Ok(Some(crate::index::merge_batch(
+            committed,
+            &own,
+            def,
+            output_columns,
+            self.engine.blob_reader.as_ref(),
+            &mut merge_budget,
+        )?))
     }
 
     /// The first `limit` entries of ordered index `i` whose row is in
@@ -1513,6 +1670,83 @@ impl crate::Txn<'_> {
         Ok(())
     }
 
+    /// Reads up to `limit` unshadowed committed entries of ordered index `index_id` in `range`
+    /// along `dir`, applying `map_key` to each returned storage key and accounting bytes to
+    /// `budget`. When `record_ordered_stats` is `true`, updates ordered-index entry counters and
+    /// translates concurrent `UnknownIndex` detachment into `NotCovered`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn read_committed_index_entries(
+        &self,
+        table: TableId,
+        authority: &dyn crate::table::TableReader,
+        index_id: IndexId,
+        range: &rizzdb_core::KeyRange,
+        dir: crate::table::ScanDir,
+        limit: Option<usize>,
+        record_ordered_stats: bool,
+        budget: &mut rizzdb_core::ReadBudget,
+        mut map_key: impl FnMut(Key) -> Key,
+    ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>> {
+        let not_covered = || rizzdb_core::Error::NotCovered {
+            table,
+            requested: self.snapshot.read_ts,
+            coverage: None,
+        };
+        let batch = self.engine.work_batch();
+        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut cursor: Option<Key> = None;
+        // A limited read asks for the entries it still needs, not a whole work batch. The
+        // storage's `max` bounds the keys walked, not the visible entries (tombstones and
+        // invisible versions count), so after a chunk that came back short the ask doubles, up
+        // to the batch (else each chunk of a churned prefix re-seeks every level for one key).
+        // After a full chunk the ask returns to the need (a full chunk walked no dead key, so
+        // the doubling has nothing left to amortize).
+        let mut ask = 0usize;
+        loop {
+            self.check_cancel()?;
+            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
+            let max = need.max(ask).min(batch);
+            let chunk = match authority.index_entries(
+                self.snapshot.read_ts,
+                index_id,
+                range,
+                cursor.as_ref(),
+                dir,
+                max,
+            ) {
+                Err(rizzdb_core::Error::UnknownIndex { .. }) if record_ordered_stats => {
+                    return Err(not_covered());
+                }
+                r => r?,
+            };
+            if record_ordered_stats {
+                record_ordered_entries_asked(&self.engine.reps.index_stats, max);
+                rizzdb_core::profile::count(
+                    rizzdb_core::profile::Counter::OrderedEntries,
+                    chunk.entries.len() as u64,
+                );
+            }
+            ask = if chunk.entries.len() < max {
+                max.saturating_mul(2)
+            } else {
+                0
+            };
+            let kept_before = committed.len();
+            for (key, id) in chunk.entries {
+                if !self.has_write(table, id)? {
+                    committed.push((map_key(key), id, None));
+                }
+            }
+            budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
+            // Own rows only add entries, so the first `limit` unshadowed committed entries suffice.
+            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
+                break;
+            }
+            cursor = chunk.last;
+        }
+        Ok(committed)
+    }
+
     /// The overlaid entries of `range`, at most `limit`, with the own rows' images: committed
     /// entries of rows this transaction did not write, merged in entry order with the own
     /// rows whose entry is in the range.
@@ -1521,6 +1755,29 @@ impl crate::Txn<'_> {
         &self,
         i: IndexId,
         range: &rizzdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
+        self.index_read_dir(i, range, crate::table::ScanDir::Forward, limit)
+    }
+
+    /// Reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
+    /// in **descending** key order.
+    #[allow(clippy::type_complexity)]
+    fn index_read_rev(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
+        self.index_read_dir(i, range, crate::table::ScanDir::Reverse, limit)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn index_read_dir(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        dir: crate::table::ScanDir,
         limit: Option<usize>,
     ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
         let version = self.effective_catalog_version();
@@ -1544,155 +1801,18 @@ impl crate::Txn<'_> {
             return Ok((ix, Vec::new()));
         }
         let reader = self.reader_of(table);
-        let batch = self.engine.work_batch();
-        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
-        let mut after: Option<Key> = None;
-        // A limited read asks for the entries it still needs, not a whole work batch. The
-        // storage's `max` bounds the keys walked, not the visible entries (tombstones and
-        // invisible versions count), so after a chunk that came back short the ask doubles, up
-        // to the batch (else each chunk of a churned prefix re-seeks every level for one key).
-        // After a full chunk the ask returns to the need (a full chunk walked no dead key, so
-        // the doubling has nothing left to amortize).
-        let mut ask = 0;
-        loop {
-            self.check_cancel()?;
-            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
-            let max = need.max(ask).min(batch);
-            // A drop between the check above and this read detaches the index from the
-            // storage, which is the same `NotCovered`.
-            let chunk = match reader.index_entries(
-                self.snapshot.read_ts,
-                i,
-                range,
-                after.as_ref(),
-                crate::table::ScanDir::Forward,
-                max,
-            ) {
-                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
-                r => r?,
-            };
-            record_ordered_entries_asked(&self.engine.reps.index_stats, max);
-            rizzdb_core::profile::count(
-                rizzdb_core::profile::Counter::OrderedEntries,
-                chunk.entries.len() as u64,
-            );
-            ask = if chunk.entries.len() < max {
-                max.saturating_mul(2)
-            } else {
-                0
-            };
-            let kept_before = committed.len();
-            for (key, id) in chunk.entries {
-                if !self.has_write(table, id)? {
-                    committed.push((key, id, None));
-                }
-            }
-            budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
-            // Own rows only add entries, so the first `limit` committed ones suffice.
-            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
-                break;
-            }
-            after = chunk.last;
-        }
-        let before_own = committed.len();
-        self.for_each_table_write(table, |id, op| {
-            self.check_cancel()?;
-            match op {
-                crate::txn::WriteOp::Insert(row)
-                | crate::txn::WriteOp::Update(row, _)
-                | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = self.resolve_row_slots(row, ix.columns())?;
-                    let key = ix.entry(table_def, resolved.as_ref(), id);
-                    if range.contains(&key) {
-                        let start = committed.len();
-                        committed.push((key, id, Some(row.clone())));
-                        budget.grow(crate::chunked::key_entries_bytes(&committed[start..]))?;
-                    }
-                }
-                crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
-            }
-            Ok(())
-        })?;
-        if committed.len() != before_own {
-            committed.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        if let Some(n) = limit {
-            committed.truncate(n);
-        }
-        Ok((ix, committed))
-    }
-
-    /// Reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
-    /// in **descending** key order.
-    #[allow(clippy::type_complexity)]
-    fn index_read_rev(
-        &self,
-        i: IndexId,
-        range: &rizzdb_core::KeyRange,
-        limit: Option<usize>,
-    ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
-        let version = self.effective_catalog_version();
-        let cat = &self.catalog_view().catalog;
-        let def = cat.index_def(version, i)?;
-        let table = def.table;
-        let dropped = self.is_ordered_index_dropped(i);
-        let not_covered = || rizzdb_core::Error::NotCovered {
+        let mut committed = self.read_committed_index_entries(
             table,
-            requested: self.snapshot.read_ts,
-            coverage: None,
-        };
-        if cat.index_ready(version, i).is_none() || dropped {
-            return Err(not_covered());
-        }
-        let table_def = self.def_of(table)?;
-        let ix = OrderedIx::new(def, table_def);
-        if range.is_empty() || limit == Some(0) {
-            return Ok((ix, Vec::new()));
-        }
-        let reader = self.reader_of(table);
-        let batch = self.engine.work_batch();
-        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
-        let mut before: Option<Key> = None;
-        let mut ask = 0;
-        loop {
-            self.check_cancel()?;
-            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
-            let max = need.max(ask).min(batch);
-            let chunk = match reader.index_entries(
-                self.snapshot.read_ts,
-                i,
-                range,
-                before.as_ref(),
-                crate::table::ScanDir::Reverse,
-                max,
-            ) {
-                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
-                r => r?,
-            };
-            record_ordered_entries_asked(&self.engine.reps.index_stats, max);
-            rizzdb_core::profile::count(
-                rizzdb_core::profile::Counter::OrderedEntries,
-                chunk.entries.len() as u64,
-            );
-            ask = if chunk.entries.len() < max {
-                max.saturating_mul(2)
-            } else {
-                0
-            };
-            let kept_before = committed.len();
-            for (key, id) in chunk.entries {
-                if !self.has_write(table, id)? {
-                    committed.push((key, id, None));
-                }
-            }
-            budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
-            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
-                break;
-            }
-            before = chunk.last;
-        }
+            &*reader,
+            i,
+            range,
+            dir,
+            limit,
+            true,
+            &mut budget,
+            |k| k,
+        )?;
         let before_own = committed.len();
         self.for_each_table_write(table, |id, op| {
             self.check_cancel()?;
@@ -1713,7 +1833,10 @@ impl crate::Txn<'_> {
             Ok(())
         })?;
         if committed.len() != before_own {
-            committed.sort_by(|a, b| b.0.cmp(&a.0));
+            match dir {
+                crate::table::ScanDir::Forward => committed.sort_by(|a, b| a.0.cmp(&b.0)),
+                crate::table::ScanDir::Reverse => committed.sort_by(|a, b| b.0.cmp(&a.0)),
+            }
         }
         if let Some(n) = limit {
             committed.truncate(n);

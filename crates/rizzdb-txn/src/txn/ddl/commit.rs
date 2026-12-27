@@ -59,7 +59,7 @@ impl<'e> Txn<'e> {
         let dml_prep = if self.state.overlay.mem_is_empty() {
             None
         } else {
-            match self.prepare_dml_for_ddl_commit() {
+            match self.prepare_dml_payload() {
                 Ok(p) => Some(p),
                 Err(e) => return (Err(e), None),
             }
@@ -694,28 +694,7 @@ impl<'e> Txn<'e> {
             let (rf, mf) = engine.fts.apply_prepared(commit_ts, fts_deltas);
             retired_fts_snaps = rf;
             bitmap_needs_maint |= mf;
-            section.conflicts.record_with_refs(
-                commit_ts,
-                self.state.overlay.unspilled_writes().keys().copied(),
-                tuples
-                    .taken
-                    .into_iter()
-                    .map(|t| (t.table, t.index, t.prefix)),
-                tuples.freed,
-                self.state.key_refs.iter().cloned(),
-            );
-            if !self.state.key_ref_overflow.is_empty() {
-                let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
-                for &(t, idx) in &self.state.key_ref_overflow {
-                    overflow.ref_indexes.insert((t, idx));
-                }
-                overflow.finalize_bytes();
-                section.conflicts.record_chunked(overflow);
-            }
-            engine
-                .lsm_env
-                .counters
-                .set_conflict_bytes(section.conflicts.heap_bytes());
+            self.record_commit_conflicts(&mut section, commit_ts, tuples);
             let commit_wal = Record::Commit(commit_rec);
             section.publish(&commit_wal, &images);
             if engine.tasks.executor.is_some() {
@@ -883,141 +862,6 @@ impl<'e> Txn<'e> {
         (Ok(Some(final_ts)), Some(trace))
     }
 
-    pub(super) fn prepare_dml_for_ddl_commit(&self) -> Result<PreparedDdlDml> {
-        let store = self.catalog_view();
-        let ver = self.effective_catalog_version();
-        let writes = self.state.overlay.unspilled_writes();
-        let keys: Vec<Option<Key>> = writes
-            .iter()
-            .map(|((t, _), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    let def = store.catalog.table_def(ver, *t).expect("validated table");
-                    def.key_of(row)
-                }
-                WriteOp::Delete(key, _) => key.clone(),
-                WriteOp::Cancelled => None,
-            })
-            .collect();
-        let mutations: Vec<RowMutation> = writes
-            .iter()
-            .map(|((t, id), op)| RowMutation {
-                table: *t,
-                row_id: *id,
-                op: match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
-                    WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
-                        base_ts: *base_ts,
-                        slots: changed
-                            .iter()
-                            .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
-                            .collect(),
-                    },
-                    WriteOp::Delete(..) => MutationOp::Delete,
-                    WriteOp::Cancelled => {
-                        unreachable!("Cancelled writes do not occur with staged DDL")
-                    }
-                },
-            })
-            .collect();
-        let prevs = writes
-            .values()
-            .zip(&keys)
-            .map(|(op, key)| {
-                op.prev_len().map(|len| OwnedPrev {
-                    len,
-                    key: key.clone(),
-                    ts: Timestamp::ZERO,
-                    row: None,
-                })
-            })
-            .collect();
-        let images = writes
-            .values()
-            .map(|op| match op {
-                WriteOp::Patch(row, ..) => Some(row.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
-        let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
-        let mut deltas = Vec::with_capacity(writes.len());
-        let skip_tombstones = self.engine.config.test_skip_index_tombstones();
-        for ((t, id), op) in writes {
-            let def = store.catalog.table_def(ver, *t)?;
-            if !ordered.contains_key(t) {
-                ordered.insert(
-                    *t,
-                    crate::ordered::secondary_ordered_of_table(&store.catalog, ver, def),
-                );
-            }
-            let ixs = &ordered[t];
-            deltas.push(crate::txn::commit::row_ordered_index_deltas(
-                *t,
-                *id,
-                op,
-                def,
-                ixs,
-                &self.state.indexes,
-                Some(self.engine.blob_reader.as_ref()),
-                Some(&mut tuples),
-                skip_tombstones,
-            )?);
-        }
-        let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
-            writes,
-            |tid| {
-                let mut cols = Vec::new();
-                for live in self.engine.bitmap_segments.indexes_of_table(tid) {
-                    cols.extend(live.def.bitmap_positions().iter().map(|p| p.column));
-                }
-                for ix in self.engine.json_bitmaps.indexes_of(tid) {
-                    cols.push(ix.spec);
-                }
-                for ix in self.engine.fts.indexes_of(tid) {
-                    cols.extend(ix.spec.iter().copied());
-                }
-                cols.sort();
-                cols.dedup();
-                cols
-            },
-            self.engine.blob_reader.as_ref(),
-        )?;
-        let derived_writes = resolved_derived.as_ref().unwrap_or(writes);
-        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
-            derived_writes,
-            self.snapshot.read_ts,
-            |tid| {
-                // Only existing tables have live bitmap indexes; newly created tables' indexes
-                // are built from the authority at `final_ts`.
-                self.table_def_unguarded(tid)
-            },
-            |tid| Ok(self.reader_of(tid)),
-        )?;
-        let jbm_deltas = self.engine.json_bitmaps.prepare_for_writes(
-            derived_writes,
-            self.snapshot.read_ts,
-            |tid| self.table_def_unguarded(tid),
-            |tid| Ok(self.reader_of(tid)),
-        )?;
-        let fts_deltas = self.engine.fts.prepare_for_writes(
-            derived_writes,
-            self.snapshot.read_ts,
-            |tid| self.table_def_unguarded(tid),
-            |tid| Ok(self.reader_of(tid)),
-        )?;
-        Ok(PreparedDdlDml {
-            keys,
-            mutations,
-            prevs,
-            images,
-            deltas,
-            tuples,
-            bitmap_deltas,
-            jbm_deltas,
-            fts_deltas,
-        })
-    }
-
     pub(super) fn validate_dml_conflicts(
         &self,
         conflicts: &crate::conflict::ConflictTable,
@@ -1027,73 +871,8 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = self.find_conflict(conflicts, keys, self.snapshot.read_ts) {
             return Err(Error::WriteConflict { table, target });
         }
-        let is_pk = |table: TableId, index: IndexId| -> bool {
-            self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
-        };
-        if let Some(t) = tuples.taken.iter().find(|t| {
-            !is_pk(t.table, t.index)
-                && conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
-        }) {
-            return Err(Error::WriteConflict {
-                table: t.table,
-                target: ConflictTarget::IndexKey {
-                    index: t.index,
-                    key: t.prefix.clone(),
-                },
-            });
-        }
-        for (table, index, key) in &self.state.key_refs {
-            if conflicts.index_freed_after(*table, *index, key, self.snapshot.read_ts) {
-                let target = if is_pk(*table, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: key.clone(),
-                    }
-                };
-                return Err(Error::WriteConflict {
-                    table: *table,
-                    target,
-                });
-            }
-        }
-        for &(table, index) in &self.state.key_ref_overflow {
-            if conflicts.any_index_freed_after(table, index, self.snapshot.read_ts) {
-                return Err(Error::WriteConflict {
-                    table,
-                    target: ConflictTarget::Row(RowId::new(0)),
-                });
-            }
-        }
-        for (t, index, key) in &tuples.freed {
-            if conflicts.index_referenced_after(*t, *index, key, self.snapshot.read_ts) {
-                let target = if is_pk(*t, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: key.clone(),
-                    }
-                };
-                return Err(Error::WriteConflict { table: *t, target });
-            }
-        }
-        Ok(())
+        self.validate_index_and_key_ref_conflicts(conflicts, tuples)
     }
-}
-
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-pub(super) struct PreparedDdlDml {
-    keys: Vec<Option<Key>>,
-    mutations: Vec<RowMutation>,
-    prevs: Vec<Option<OwnedPrev>>,
-    images: Vec<Option<Row>>,
-    deltas: Vec<Vec<crate::authority::IndexDelta>>,
-    tuples: rizzdb_index::ordered::WriteIndexes,
-    bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
-    jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
-    fts_deltas: crate::fts::PreparedFtsCommit,
 }
 
 pub(super) fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, table: TableId) -> u64 {

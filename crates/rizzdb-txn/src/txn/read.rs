@@ -1274,48 +1274,24 @@ impl<'e> Txn<'e> {
             return Ok(Vec::new());
         }
         let ix_range = range.to_index_range();
-        let batch = self.engine.work_batch();
-        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
-        let mut cursor: Option<Key> = None;
-        let mut ask = 0usize;
+        let dir = if rev {
+            crate::table::ScanDir::Reverse
+        } else {
+            crate::table::ScanDir::Forward
+        };
         // The entries kept count against the query's memory pool while they are read.
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
-        loop {
-            self.check_cancel()?;
-            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
-            let max = need.max(ask).min(batch);
-            let dir = if rev {
-                crate::table::ScanDir::Reverse
-            } else {
-                crate::table::ScanDir::Forward
-            };
-            let chunk = authority.index_entries(
-                self.snapshot.read_ts,
-                pk_id,
-                &ix_range,
-                cursor.as_ref(),
-                dir,
-                max,
-            )?;
-            ask = if chunk.entries.len() < max {
-                max.saturating_mul(2)
-            } else {
-                0
-            };
-            let before = committed.len();
-            for (key, id) in chunk.entries {
-                if !self.has_write(t, id)? {
-                    committed.push((Key::from_bytes(key.index_prefix()), id, None));
-                }
-            }
-            budget.grow(crate::chunked::key_entries_bytes(&committed[before..]))?;
-            // Own writes only add live entries (shadowed committed rows are filtered above), so
-            // the first `limit` unshadowed committed entries suffice.
-            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
-                break;
-            }
-            cursor = chunk.last;
-        }
+        let mut committed = self.read_committed_index_entries(
+            t,
+            authority,
+            pk_id,
+            &ix_range,
+            dir,
+            limit,
+            false,
+            &mut budget,
+            |key| Key::from_bytes(key.index_prefix()),
+        )?;
         let before_own = committed.len();
         if self.state.overlay.has_table(t) {
             let mut iter = self.state.overlay.table_iter(t)?;
@@ -1535,180 +1511,38 @@ impl<'e> Txn<'e> {
         tie: &std::ops::Range<usize>,
         prefilter: Option<&crate::BitmapScan>,
         predicate_columns: &[ColumnId],
-        mut predicate: impl FnMut(&Row) -> bool,
+        predicate: impl FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
         if limit == 0 || range.is_empty() {
             return Ok(Vec::new());
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            let allowed = prefilter
-                .map(|s| self.bitmap_prefilter(s))
-                .transpose()?
-                .flatten();
-            if let Some((ref c, _)) = allowed
-                && c.is_empty()
-                && !self.has_writes_for_table(t)
-            {
-                return Ok(Vec::new());
-            }
             let full_pk = tie.start == 0 && tie.end == def.primary_key.len();
-            let ties = |key: &Key| decode_pk_tie_prefix(t, &def, key, tie);
-            let mut cur_range = range.clone();
-            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
-            let mut chunk_size = if allowed.is_some() {
-                limit.saturating_mul(16).clamp(256, 2048)
-            } else {
-                limit.saturating_mul(4).clamp(64, 1024)
-            };
-            let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
-            let mut out_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let mut cutoff_tie: Option<Vec<Value>> = None;
-            let conform = Conformer::of(&def);
-            loop {
-                self.check_cancel()?;
-                let mut entries = self.key_read_unguarded(
-                    t,
-                    &def,
-                    &*authority.reader,
-                    &cur_range,
-                    desc,
-                    Some(chunk_size),
-                )?;
-                let fetched_count = entries.len();
-                if fetched_count == 0 {
-                    break;
-                }
-                let last_key = entries[fetched_count - 1].0.clone();
-                let mut done_after_chunk = false;
-                if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = crate::ordered::find_tie_break(&entries, at, ties)?
-                {
-                    entries.truncate(pos);
-                    done_after_chunk = true;
-                }
-                if let Some((ref c, _)) = allowed {
-                    entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
-                }
-                if !predicate_columns.is_empty() && !entries.is_empty() {
-                    let mut ids: Vec<RowId> = entries
-                        .iter()
-                        .filter(|(_, _, own)| own.is_none())
-                        .map(|(_, id, _)| *id)
-                        .collect();
-                    ids.sort_unstable();
-                    let mut pass: std::collections::HashSet<RowId> =
-                        std::collections::HashSet::with_capacity(ids.len());
-                    if !ids.is_empty() {
-                        let batch = self.fetch_from_store(
-                            &*authority.reader,
-                            &def,
-                            &ids,
-                            predicate_columns,
-                        )?;
-                        let mut values = vec![Value::Null; def.columns.len()];
-                        for r in 0..batch.row_ids.len() {
-                            for (column, c) in batch.columns.iter().zip(predicate_columns) {
-                                values[c.index()] = column.get(r);
-                            }
-                            if predicate(&Row::new(values.clone())) {
-                                pass.insert(batch.row_ids[r]);
-                            }
-                        }
-                    }
-                    let mut kept = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        let keep = match &entry.2 {
-                            Some(row) => {
-                                let resolved = self.resolve_row_slots(row, predicate_columns)?;
-                                predicate(&resolved)
-                            }
-                            None => pass.contains(&entry.1),
-                        };
-                        if keep {
-                            kept.push(entry);
-                        }
-                    }
-                    entries = kept;
-                    let need = limit.saturating_sub(out.len());
-                    if cutoff_tie.is_none() && need > 0 && entries.len() > need {
-                        if full_pk {
-                            entries.truncate(need);
-                            done_after_chunk = true;
-                        } else {
-                            let at = ties(&entries[need - 1].0)?;
-                            if let Some(end) =
-                                crate::ordered::find_tie_break(&entries[need..], &at, ties)?
-                            {
-                                entries.truncate(need + end);
-                                done_after_chunk = true;
-                            }
-                        }
-                    }
-                }
-                if !entries.is_empty() {
-                    let mut ids: Vec<RowId> = entries
-                        .iter()
-                        .filter(|(_, _, own)| own.is_none())
-                        .map(|(_, id, _)| *id)
-                        .collect();
-                    ids.sort_unstable();
-                    let fetched: std::collections::HashMap<RowId, Row> = if ids.is_empty() {
-                        std::collections::HashMap::new()
-                    } else {
-                        authority
-                            .reader
-                            .multi_get(
-                                self.snapshot.read_ts,
-                                &ids,
-                                Projection::Rows,
-                                crate::table::ReadCache::Fill,
-                            )?
-                            .into_rows()
-                            .into_iter()
-                            .map(|(id, _, row)| (id, conform.row(row)))
-                            .collect()
-                    };
-                    for (key, id, own) in entries {
-                        let row = match own {
-                            Some(row) => self.resolve_row(row)?,
-                            None => match fetched.get(&id) {
-                                Some(row) => self.resolve_row(row.clone())?,
-                                None => self.missing_index_row(id)?,
-                            },
-                        };
-                        if let Some(ref at) = cutoff_tie {
-                            if ties(&key)? != *at {
-                                return Ok(out);
-                            }
-                            if predicate(&row) {
-                                out_budget
-                                    .grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
-                                out.push((id, row));
-                            }
-                        } else if predicate(&row) {
-                            out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
-                            out.push((id, row));
-                            if out.len() == limit {
-                                if full_pk {
-                                    return Ok(out);
-                                }
-                                cutoff_tie = Some(ties(&key)?);
-                            }
-                        }
-                    }
-                }
-                if done_after_chunk || fetched_count < chunk_size {
-                    break;
-                }
-                if desc {
-                    cur_range.upper = std::ops::Bound::Excluded(last_key);
-                } else {
-                    cur_range.lower = std::ops::Bound::Excluded(last_key);
-                }
-                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
-            }
-            Ok(out)
+            self.range_filter_limit_rows(
+                t,
+                &def,
+                &*authority.reader,
+                range,
+                desc,
+                limit,
+                full_pk,
+                None,
+                prefilter,
+                predicate_columns,
+                predicate,
+                |cur_range, chunk_size| {
+                    self.key_read_unguarded(
+                        t,
+                        &def,
+                        &*authority.reader,
+                        cur_range,
+                        desc,
+                        Some(chunk_size),
+                    )
+                },
+                |key| decode_pk_tie_prefix(t, &def, key, tie),
+            )
         })
     }
 
@@ -1732,139 +1566,39 @@ impl<'e> Txn<'e> {
         prefilter_exact: bool,
         predicate_columns: &[ColumnId],
         output_columns: &[ColumnId],
-        mut predicate: impl FnMut(&Row) -> bool,
+        predicate: impl FnMut(&Row) -> bool,
     ) -> Result<Batch> {
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            let empty_batch = || Batch {
-                row_ids: Vec::new(),
-                columns: output_columns
-                    .iter()
-                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
-                    .collect(),
-            };
-            if limit == 0 || range.is_empty() {
-                return Ok(empty_batch());
-            }
-            let rows_includes_own = matches!(prefilter, Some(crate::Prefilter::Rows(_)));
-            let allowed = prefilter
-                .map(|p| self.prefilter_rows(p))
-                .transpose()?
-                .flatten();
-            if let Some((ref c, _, _)) = allowed
-                && c.is_empty()
-                && (rows_includes_own || !self.has_writes_for_table(t))
-            {
-                return Ok(empty_batch());
-            }
-            let dirty_if_exact = if prefilter_exact {
-                allowed.as_ref().and_then(|(_, d, _)| d.as_ref())
-            } else {
-                None
-            };
             let full_pk = tie.start == 0 && tie.end == def.primary_key.len();
-            let ties = |key: &Key| decode_pk_tie_prefix(t, &def, key, tie);
-            let mut cur_range = range.clone();
-            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
-            let mut chunk_size = if allowed.is_some() {
-                limit.saturating_mul(16).clamp(256, 2048)
-            } else {
-                limit.saturating_mul(4).clamp(64, 1024)
-            };
-            let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
-            let mut accepted_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let mut cutoff_tie: Option<Vec<Value>> = None;
-            loop {
-                self.check_cancel()?;
-                let mut entries = self.key_read_unguarded(
+            Ok(self
+                .range_filter_limit_columns(
                     t,
                     &def,
                     &*authority.reader,
-                    &cur_range,
+                    range,
                     desc,
-                    Some(chunk_size),
-                )?;
-                let fetched_count = entries.len();
-                if fetched_count == 0 {
-                    break;
-                }
-                let last_key = entries[fetched_count - 1].0.clone();
-                let mut done_after_chunk = false;
-                if let Some(ref at) = cutoff_tie
-                    && let Some(pos) = crate::ordered::find_tie_break(&entries, at, ties)?
-                {
-                    entries.truncate(pos);
-                    done_after_chunk = true;
-                }
-                if let Some((ref c, _, _)) = allowed {
-                    entries.retain(|(_, id, own)| {
-                        (!rows_includes_own && own.is_some()) || c.contains(id.sequence)
-                    });
-                }
-                if self.filter_limit_accept_chunk(
-                    &*authority.reader,
-                    &def,
-                    entries,
-                    dirty_if_exact,
-                    predicate_columns,
-                    &mut predicate,
                     limit,
                     full_pk,
-                    ties,
-                    &mut cutoff_tie,
-                    &mut accepted,
-                    &mut accepted_budget,
-                )? {
-                    done_after_chunk = true;
-                }
-                if done_after_chunk || fetched_count < chunk_size {
-                    break;
-                }
-                if desc {
-                    cur_range.upper = std::ops::Bound::Excluded(last_key);
-                } else {
-                    cur_range.lower = std::ops::Bound::Excluded(last_key);
-                }
-                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
-            }
-            if accepted.is_empty() {
-                return Ok(empty_batch());
-            }
-            if output_columns.is_empty() {
-                let mut row_ids: Vec<RowId> = accepted.into_iter().map(|(_, id, _)| id).collect();
-                row_ids.sort_unstable();
-                return Ok(Batch {
-                    row_ids,
-                    columns: Vec::new(),
-                });
-            }
-            let mut own: Vec<(RowId, &Row)> = accepted
-                .iter()
-                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
-                .collect();
-            own.sort_unstable_by_key(|(id, _)| *id);
-            let mut ids: Vec<RowId> = accepted
-                .iter()
-                .filter(|(_, _, row)| row.is_none())
-                .map(|(_, id, _)| *id)
-                .collect();
-            ids.sort_unstable();
-            let mut merge_budget = rizzdb_core::ReadBudget::new(self.statement());
-            let committed = self.fetch_from_store_budgeted(
-                &*authority.reader,
-                &def,
-                &ids,
-                output_columns,
-                &mut merge_budget,
-            )?;
-            crate::index::merge_batch(
-                committed,
-                &own,
-                &def,
-                output_columns,
-                self.engine.blob_reader.as_ref(),
-                &mut merge_budget,
-            )
+                    prefilter,
+                    prefilter_exact,
+                    None,
+                    predicate_columns,
+                    output_columns,
+                    predicate,
+                    |cur_range, chunk_size| {
+                        self.key_read_unguarded(
+                            t,
+                            &def,
+                            &*authority.reader,
+                            cur_range,
+                            desc,
+                            Some(chunk_size),
+                        )
+                    },
+                    |key| decode_pk_tie_prefix(t, &def, key, tie),
+                )?
+                .expect("unbounded range filter limit never hits walk cap"))
         })
     }
 

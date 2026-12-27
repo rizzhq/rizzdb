@@ -43,32 +43,30 @@ impl CrossCheck {
     }
 }
 
-/// What the commit pipeline's `prepare` phase computes outside the commit section.
+/// Precomputed DML commit payloads built outside the commit lock (shared by ordinary DML
+/// commits and mixed DDL+DML commits).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-struct Prepared {
+pub(super) struct PreparedDml {
     /// Each write's encoded key, in write-set order (`None` for a table without a primary key).
-    keys: Vec<Option<Key>>,
+    pub(super) keys: Vec<Option<Key>>,
     /// The record's mutations, in write-set order.
-    mutations: Vec<RowMutation>,
+    pub(super) mutations: Vec<RowMutation>,
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
     /// `apply` receives as `Applied::prev`.
-    prevs: Vec<Option<OwnedPrev>>,
+    pub(super) prevs: Vec<Option<OwnedPrev>>,
     /// Per mutation, a patch's after-image (`Applied::row`); `None` for puts and
-    /// deletes (item 8b2 builds patches).
-    images: Vec<Option<Row>>,
-    /// The tables the write set touches, in `TableId` order, resolved once from the
-    /// transaction's snapshot.
-    tables: Vec<Arc<Table>>,
+    /// deletes.
+    pub(super) images: Vec<Option<Row>>,
     /// Per mutation, its ordered-index deltas (`Applied::index`).
-    deltas: Vec<Vec<crate::authority::IndexDelta>>,
+    pub(super) deltas: Vec<Vec<crate::authority::IndexDelta>>,
     /// The unique-index tuples the commit takes and frees.
-    tuples: rizzdb_index::ordered::WriteIndexes,
+    pub(super) tuples: rizzdb_index::ordered::WriteIndexes,
     /// Precomputed segmented bitmap index deltas built outside the global commit lock.
-    bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
+    pub(super) bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
     /// Precomputed segmented full-text index deltas built outside the global commit lock.
-    fts_deltas: crate::fts::PreparedFtsCommit,
+    pub(super) fts_deltas: crate::fts::PreparedFtsCommit,
     /// Precomputed segmented JSON path bitmap index deltas built outside the global commit lock.
-    jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
+    pub(super) jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
 }
 
 impl<'e> Txn<'e> {
@@ -230,20 +228,16 @@ impl<'e> Txn<'e> {
         #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
         let now = || locks_enabled.then(std::time::Instant::now);
         let started = now();
-        let mut prepared = match self.prepare() {
+        let (mut prepared, tables) = match self.prepare() {
             Ok(prepared) => prepared,
             Err(e) => return (Err(e), None),
         };
         let prepared_at = now();
-        let written_ids: BTreeSet<TableId> = prepared.tables.iter().map(|t| t.id).collect();
+        let written_ids: BTreeSet<TableId> = tables.iter().map(|t| t.id).collect();
         // The written LSM tables, whose storage tasks this commit
         // wakes after publishing if a memtable froze (only with background maintenance).
         let written: Vec<crate::table::LsmStorage> = if self.engine.tasks.executor.is_some() {
-            prepared
-                .tables
-                .iter()
-                .filter_map(|t| t.storage().cloned())
-                .collect()
+            tables.iter().filter_map(|t| t.storage().cloned()).collect()
         } else {
             Vec::new()
         };
@@ -289,7 +283,7 @@ impl<'e> Txn<'e> {
             prepared.mutations,
             &prepared.keys,
             &prepared.tuples,
-            &prepared.tables,
+            &tables,
             trace,
         ) {
             Ok(record) => record,
@@ -307,7 +301,7 @@ impl<'e> Txn<'e> {
             prepared.keys,
             prepared.prevs,
             prepared.images,
-            prepared.tables,
+            tables,
             prepared.deltas,
             prepared.tuples,
             prepared.bitmap_deltas,
@@ -365,7 +359,7 @@ impl<'e> Txn<'e> {
     /// `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex was
     /// not taken: the database is unchanged; after `Io` or `WriteStalled` the caller may retry
     /// with a new transaction.
-    fn prepare(&self) -> Result<Prepared> {
+    fn prepare(&self) -> Result<(PreparedDml, Vec<Arc<Table>>)> {
         self.enter()?;
         let writes = self.state.overlay.unspilled_writes();
         let ids: BTreeSet<TableId> = writes.keys().map(|(t, _)| *t).collect();
@@ -378,23 +372,28 @@ impl<'e> Txn<'e> {
             tables.push(table);
         }
         self.enter()?;
-        let keys: Vec<Option<Key>> = {
-            let store = &*self.catalog;
-            writes
-                .iter()
-                .map(|((t, _), op)| match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        let def = store
-                            .catalog
-                            .table_def(self.snapshot.catalog_version, *t)
-                            .expect("validated table");
-                        def.key_of(row)
-                    }
-                    WriteOp::Delete(key, _) => key.clone(),
-                    WriteOp::Cancelled => None,
-                })
-                .collect()
-        };
+        let dml = self.prepare_dml_payload()?;
+        Ok((dml, tables))
+    }
+
+    /// Builds mutations, keys, ordered-index deltas, and derived-index deltas for unspilled
+    /// writes against `self.catalog_view()` at `self.effective_catalog_version()`, outside the
+    /// commit lock (shared by ordinary DML commits and mixed DDL+DML commits).
+    pub(super) fn prepare_dml_payload(&self) -> Result<PreparedDml> {
+        let store = self.catalog_view();
+        let ver = self.effective_catalog_version();
+        let writes = self.state.overlay.unspilled_writes();
+        let keys: Vec<Option<Key>> = writes
+            .iter()
+            .map(|((t, _), op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    let def = store.catalog.table_def(ver, *t).expect("validated table");
+                    def.key_of(row)
+                }
+                WriteOp::Delete(key, _) => key.clone(),
+                WriteOp::Cancelled => None,
+            })
+            .collect();
         let mutations: Vec<RowMutation> = writes
             .iter()
             .map(|((t, id), op)| RowMutation {
@@ -437,16 +436,20 @@ impl<'e> Txn<'e> {
                 _ => None,
             })
             .collect();
-        // ADR-0029 decision 5 & ADR-0090: each write's ordered-index deltas (primary key +
-        // secondary ordered indexes), from recorded old entries and its after-image; no read.
+        // ADR-0029 decision 5 & ADR-0090: each write's ordered-index deltas (secondary ordered
+        // indexes; PK deltas are derived directly from `WriteOp`), from recorded old entries and
+        // its after-image; no read.
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(writes.len());
         let skip_tombstones = self.engine.config.test_skip_index_tombstones();
         for ((t, id), op) in writes {
-            let def = self.def_of(*t)?;
+            let def = store.catalog.table_def(ver, *t)?;
             if !ordered.contains_key(t) {
-                ordered.insert(*t, self.ordered_of(*t)?);
+                ordered.insert(
+                    *t,
+                    crate::ordered::secondary_ordered_of_table(&store.catalog, ver, def),
+                );
             }
             let ixs = &ordered[t];
             deltas.push(row_ordered_index_deltas(
@@ -462,12 +465,11 @@ impl<'e> Txn<'e> {
             )?);
         }
         let (bitmap_deltas, fts_deltas, jbm_deltas) = self.prepare_derived_indexes()?;
-        Ok(Prepared {
+        Ok(PreparedDml {
             keys,
             mutations,
             prevs,
             images,
-            tables,
             deltas,
             tuples,
             bitmap_deltas,
@@ -826,78 +828,7 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        let is_pk = |table: TableId, index: rizzdb_core::IndexId| -> bool {
-            self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
-        };
-        // ADR-0029 decision 4: a secondary unique-index tuple this commit takes, changed by a
-        // commit after the snapshot, conflicts (in write-set order; PKs were checked above).
-        if let Some(t) = taken.iter().find(|t| {
-            !is_pk(t.table, t.index)
-                && section.conflicts.index_changed_after(
-                    t.table,
-                    t.index,
-                    &t.prefix,
-                    self.snapshot.read_ts,
-                )
-        }) {
-            return Err(Error::WriteConflict {
-                table: t.table,
-                target: ConflictTarget::IndexKey {
-                    index: t.index,
-                    key: t.prefix.clone(),
-                },
-            });
-        }
-        // ADR-0017 & ADR-0090: symmetric cross-table key-existence coordination.
-        // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
-        for (table, index, key) in &self.state.key_refs {
-            if section
-                .conflicts
-                .index_freed_after(*table, *index, key, self.snapshot.read_ts)
-            {
-                let target = if is_pk(*table, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: key.clone(),
-                    }
-                };
-                return Err(Error::WriteConflict {
-                    table: *table,
-                    target,
-                });
-            }
-        }
-        for &(table, index) in &self.state.key_ref_overflow {
-            if section
-                .conflicts
-                .any_index_freed_after(table, index, self.snapshot.read_ts)
-            {
-                return Err(Error::WriteConflict {
-                    table,
-                    target: ConflictTarget::Row(RowId::new(0)),
-                });
-            }
-        }
-        // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
-        //    concurrent commit asserted existence of that key after `read_ts`.
-        for (t, index, key) in &tuples.freed {
-            if section
-                .conflicts
-                .index_referenced_after(*t, *index, key, self.snapshot.read_ts)
-            {
-                let target = if is_pk(*t, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: key.clone(),
-                    }
-                };
-                return Err(Error::WriteConflict { table: *t, target });
-            }
-        }
+        self.validate_index_and_key_ref_conflicts(&section.conflicts, tuples)?;
         let catalog_version = {
             // Review finding 1: the section's snapshot, never the transaction's own (the check
             // exists to see DDL committed after the transaction began).
@@ -969,7 +900,7 @@ impl<'e> Txn<'e> {
         // unique-index tuple taken by a probe that ran before its index completed is refused once
         // it has. (Primary-key indexes are always complete from creation.)
         for t in taken {
-            if is_pk(t.table, t.index) {
+            if self.is_pk_index(t.table, t.index) {
                 continue;
             }
             let table = tables
@@ -994,6 +925,105 @@ impl<'e> Txn<'e> {
             catalog_version,
             mutations,
         }))
+    }
+
+    #[inline]
+    fn is_pk_index(&self, table: TableId, index: rizzdb_core::IndexId) -> bool {
+        self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
+    }
+
+    /// Validates secondary unique-index writes (`ADR-0029` decision 4) and symmetric parent/child
+    /// key-existence references (`ADR-0017`, `ADR-0090`) against `conflicts` after `read_ts`.
+    pub(super) fn validate_index_and_key_ref_conflicts(
+        &self,
+        conflicts: &crate::conflict::ConflictTable,
+        tuples: &rizzdb_index::ordered::WriteIndexes,
+    ) -> Result<()> {
+        if let Some(t) = tuples.taken.iter().find(|t| {
+            !self.is_pk_index(t.table, t.index)
+                && conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
+        }) {
+            return Err(Error::WriteConflict {
+                table: t.table,
+                target: ConflictTarget::IndexKey {
+                    index: t.index,
+                    key: t.prefix.clone(),
+                },
+            });
+        }
+        // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
+        for (table, index, key) in &self.state.key_refs {
+            if conflicts.index_freed_after(*table, *index, key, self.snapshot.read_ts) {
+                let target = if self.is_pk_index(*table, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
+                    }
+                };
+                return Err(Error::WriteConflict {
+                    table: *table,
+                    target,
+                });
+            }
+        }
+        for &(table, index) in &self.state.key_ref_overflow {
+            if conflicts.any_index_freed_after(table, index, self.snapshot.read_ts) {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: ConflictTarget::Row(RowId::new(0)),
+                });
+            }
+        }
+        // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
+        //    concurrent commit asserted existence of that key after `read_ts`.
+        for (t, index, key) in &tuples.freed {
+            if conflicts.index_referenced_after(*t, *index, key, self.snapshot.read_ts) {
+                let target = if self.is_pk_index(*t, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
+                    }
+                };
+                return Err(Error::WriteConflict { table: *t, target });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a sequenced commit's written rows, unique-index tuples, key references, and any
+    /// overflow markers into `section.conflicts` and updates the conflict-table byte counter.
+    pub(super) fn record_commit_conflicts(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        commit_ts: Timestamp,
+        tuples: rizzdb_index::ordered::WriteIndexes,
+    ) {
+        section.conflicts.record_with_refs(
+            commit_ts,
+            self.state.overlay.unspilled_writes().keys().copied(),
+            tuples
+                .taken
+                .into_iter()
+                .map(|t| (t.table, t.index, t.prefix)),
+            tuples.freed,
+            self.state.key_refs.iter().cloned(),
+        );
+        if !self.state.key_ref_overflow.is_empty() {
+            let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
+            for &(t, idx) in &self.state.key_ref_overflow {
+                overflow.ref_indexes.insert((t, idx));
+            }
+            overflow.finalize_bytes();
+            section.conflicts.record_chunked(overflow);
+        }
+        self.engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
     }
 
     /// The rest of the sequence step, in the commit section (ADR-0023 decision 2.2): append
@@ -1056,28 +1086,7 @@ impl<'e> Txn<'e> {
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
         section.mark_wal();
-        section.conflicts.record_with_refs(
-            commit_ts,
-            self.state.overlay.unspilled_writes().keys().copied(),
-            tuples
-                .taken
-                .into_iter()
-                .map(|t| (t.table, t.index, t.prefix)),
-            tuples.freed,
-            self.state.key_refs.iter().cloned(),
-        );
-        if !self.state.key_ref_overflow.is_empty() {
-            let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
-            for &(t, idx) in &self.state.key_ref_overflow {
-                overflow.ref_indexes.insert((t, idx));
-            }
-            overflow.finalize_bytes();
-            section.conflicts.record_chunked(overflow);
-        }
-        engine
-            .lsm_env
-            .counters
-            .set_conflict_bytes(section.conflicts.heap_bytes());
+        self.record_commit_conflicts(section, commit_ts, tuples);
         section.mark(crate::anatomy::CommitPhase::Record);
         // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
         // this commit finds a point that covers it.

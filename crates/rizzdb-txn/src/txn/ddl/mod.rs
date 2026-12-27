@@ -22,8 +22,7 @@ use rizzdb_core::{
     TableStorage, Timestamp, Value,
 };
 use rizzdb_index::ordered::OrderedIx;
-use rizzdb_log::recovery::OwnedPrev;
-use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, Record};
 
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
 #[cfg(feature = "testing")]
