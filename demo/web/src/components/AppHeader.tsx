@@ -9,7 +9,7 @@ export interface AppHeaderProps {
   subbar?: ComponentChildren;
   onBrandClick?: (e: MouseEvent) => void;
   onNavigateSection?: (section: AppSection, e: MouseEvent) => void;
-  /** When standalone in rizzdb-otel (not under /monitoring), hide Store/Admin links if desired; default true shows unified switcher. */
+  /** When rendered standalone (not under /monitoring), hide Store/Admin links if desired; default true shows unified switcher. */
   showAllSections?: boolean;
 }
 

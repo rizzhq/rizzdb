@@ -377,7 +377,7 @@ function ShopAppRoot() {
 
   const handleNavigateSection = (target: AppSection, e: MouseEvent) => {
     if (target === "monitoring") {
-      // Full navigation to /monitoring served by rizzdb-otel bundle.
+      // Full navigation to /monitoring served by the monitoring bundle.
       return;
     }
     e.preventDefault();

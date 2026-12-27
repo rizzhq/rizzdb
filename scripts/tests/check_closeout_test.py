@@ -96,6 +96,7 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(
             by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
+        self.assertEqual(by_label["cargo check (release demo-shop)"][1]["RUSTFLAGS"], "-D warnings")
         bench_fast = by_label["nextest (rizzdb-bench fast)"][0]
         self.assertIn("--workspace", bench_fast)
         self.assertIn("--ignore-default-filter", bench_fast)

@@ -290,7 +290,7 @@ fn raw_collection_span(ty: &syn::Type) -> Option<Span> {
         syn::Type::Array(a) => raw_collection_span(&a.elem),
         syn::Type::Group(g) => raw_collection_span(&g.elem),
         syn::Type::Paren(p) => raw_collection_span(&p.elem),
-        syn::Type::Reference(r) => raw_collection_span(&r.elem),
+        syn::Type::Reference(_) => None,
         syn::Type::Slice(s) => raw_collection_span(&s.elem),
         syn::Type::Tuple(t) => t.elems.iter().find_map(raw_collection_span),
         _ => None,

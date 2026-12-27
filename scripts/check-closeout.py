@@ -360,7 +360,7 @@ def pre_push_steps(
         (
             "cargo check (release demo-shop)",
             _cmd("cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop"),
-            {},
+            {"RUSTFLAGS": "-D warnings"},
         ),
         (
             "cargo check (experimental)",

@@ -50,14 +50,19 @@ function extractLogSql(log: OtelLogEntry): string | null {
   return null;
 }
 
+function isDbSpanName(name: string): boolean {
+  return (name.startsWith("pgwire.") || name.startsWith("rizzdb.")) && !name.startsWith("rizzdb.phase.");
+}
+
 function summarizeSpanName(sp: OtelSpanDetail): string {
   const stmt = (sp.db_statement || "").trim().replace(/\s+/g, " ");
-  if (stmt && sp.name.startsWith("rizzdb.") && !sp.name.startsWith("rizzdb.phase.")) {
+  if (stmt && isDbSpanName(sp.name)) {
     if (stmt.length <= 44) return stmt;
-    const fromMatch = stmt.match(/FROM\s+([a-zA-Z0-9_]+)/i);
+    const tableMatch =
+      stmt.match(/\b(?:FROM|INTO|UPDATE)\s+([a-zA-Z0-9_."]+)/i);
     const verb = stmt.split(/\s+/)[0]?.toUpperCase() || "SQL";
-    if (fromMatch) {
-      return `${verb} ${fromMatch[1]} · ${stmt.slice(0, 26)}…`;
+    if (tableMatch) {
+      return `${verb} ${tableMatch[1]} · ${stmt.slice(0, 26)}…`;
     }
     return `${stmt.slice(0, 42)}…`;
   }
@@ -952,6 +957,7 @@ export function MonitoringApp() {
   const [targetLogId, setTargetLogId] = useState<string | null>(initRoute.logId);
   const [expandedTraceLogKey, setExpandedTraceLogKey] = useState<string | null>(null);
   const [copiedLogKey, setCopiedLogKey] = useState<string | null>(null);
+  const [copiedSpanSqlId, setCopiedSpanSqlId] = useState<string | null>(null);
 
   const [sqlOpen, setSqlOpen] = useState(initRoute.sql);
   const [sqlInitial, setSqlInitial] = useState<string>("");
@@ -1289,6 +1295,16 @@ export function MonitoringApp() {
     }
     setCopiedLogKey(rowKey);
     window.setTimeout(() => setCopiedLogKey((cur) => (cur === rowKey ? null : cur)), 1800);
+  };
+
+  const copySpanSql = (spanId: string, sql: string) => {
+    try {
+      void navigator.clipboard.writeText(sql);
+    } catch {
+      /* ignore */
+    }
+    setCopiedSpanSqlId(spanId);
+    window.setTimeout(() => setCopiedSpanSqlId((cur) => (cur === spanId ? null : cur)), 1800);
   };
 
   const jumpToRouteTraces = (route: string) => {
@@ -1708,7 +1724,7 @@ export function MonitoringApp() {
                       const leftPct = Math.max(0, Math.min(98, (offset / wfTotalMs) * 100));
                       const widthPct = Math.max(2, (sp.duration_ms / wfTotalMs) * 100);
                       const isPhase = sp.name.startsWith("rizzdb.phase.");
-                      const isDb = sp.name.startsWith("rizzdb.") && !isPhase;
+                      const isDb = isDbSpanName(sp.name);
                       const isErr = sp.status === "error" || sp.status_code === 2 || sp.http_status >= 500;
                       const kindCls = isErr ? "err" : isPhase ? "phase" : isDb ? "db" : "http";
                       const label = summarizeSpanName(sp);
@@ -1790,11 +1806,31 @@ export function MonitoringApp() {
                                   >
                                     EXPLAIN ANALYZE →
                                   </button>
+                                  <button
+                                    type="button"
+                                    class="btn-outline"
+                                    onClick={() => copySpanSql(selectedSpan.span_id, selectedSpan.db_statement || "")}
+                                  >
+                                    {copiedSpanSqlId === selectedSpan.span_id ? "SQL Copied ✓" : "Copy SQL"}
+                                  </button>
                                 </div>
                               ) : (
-                                <div class="span-native-note">
-                                  Native RizzDB Rust API{selectedSpan.db_plan ? ` (${selectedSpan.db_plan})` : ""} — not a SQL query; execution phase breakdown &amp; engine counters are shown below.
-                                </div>
+                                <>
+                                  <div class="span-sql-actions">
+                                    <button
+                                      type="button"
+                                      class="btn-outline"
+                                      onClick={() => copySpanSql(selectedSpan.span_id, selectedSpan.db_statement || "")}
+                                    >
+                                      {copiedSpanSqlId === selectedSpan.span_id ? "SQL Copied ✓" : "Copy SQL"}
+                                    </button>
+                                  </div>
+                                  {embeddedInShop && (
+                                    <div class="span-native-note">
+                                      Write/transaction SQL over pgwire — read-only SQL Workbench replay is disabled to avoid mutating live data.
+                                    </div>
+                                  )}
+                                </>
                               )}
                             </>
                           )}

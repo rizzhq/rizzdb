@@ -30,6 +30,12 @@ struct GoodWholeStruct {
     names: HashMap<String, usize>,
 }
 
+/// Borrowed scratch buffers own no heap allocation and are allowed without `// mem-bounded:`.
+struct GoodBorrowed<'a> {
+    rows: &'a Vec<u64>,
+    scratch: &'a mut HashMap<u64, String>,
+}
+
 #[cfg(test)]
 mod tests {
     struct TestOnly {
