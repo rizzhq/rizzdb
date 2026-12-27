@@ -40,8 +40,9 @@ pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{
     ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, RevMergeCursor,
     multi_point_read, multi_point_read_columns, multi_point_read_columns_with_json,
-    multi_point_read_projected, multi_point_read_projected_with_cache, multi_prefix_probe,
-    point_read, point_read_value, point_read_value_projected, prefix_probe, versions,
+    multi_point_read_columns_with_json_blobs, multi_point_read_projected,
+    multi_point_read_projected_with_cache, multi_prefix_probe, point_read, point_read_value,
+    point_read_value_projected, prefix_probe, versions,
 };
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{

@@ -487,6 +487,7 @@ impl RowLookup for EngineReplay<'_> {
             &[id],
             crate::table::Projection::Rows,
             crate::table::ReadCache::Fill,
+            None,
         )?;
         Ok(fetched.into_rows().pop().map(|(_, ts, old)| OwnedPrev {
             len: u32::try_from(rizzdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),

@@ -1089,6 +1089,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                                 columns: &proj_cols,
                             },
                             crate::table::ReadCache::Fill,
+                            None,
                         )?
                         .into_batch()
                         .expect("a projected read");

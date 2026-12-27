@@ -169,9 +169,130 @@ pub trait BlobReader: Send + Sync {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value>;
 }
 
+/// [`BlobReader`] wrapper that polls statement cancellation and reserves `size_of::<Value>() +
+/// bref.len` against a statement's [`crate::ctx::SharedResources`] *before* delegating to `inner`
+/// (`ADR-0089`).
+///
+/// Cumulative bytes reserved by this wrapper are released explicitly via [`Self::release_all`]
+/// (e.g., at each chunk boundary of a streaming scan) or automatically on [`Drop`].
+pub struct BudgetedBlobReader {
+    inner: std::sync::Arc<dyn BlobReader>,
+    res: crate::ctx::SharedResources,
+    reserved: std::sync::atomic::AtomicUsize,
+}
+
+impl BudgetedBlobReader {
+    /// Wraps `inner` so every `.blb` read checks cancellation and reserves bytes against `res`
+    /// prior to VFS I/O.
+    #[must_use]
+    pub fn new(inner: std::sync::Arc<dyn BlobReader>, res: crate::ctx::SharedResources) -> Self {
+        Self {
+            inner,
+            res,
+            reserved: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the statement resources backing this reader.
+    #[must_use]
+    pub fn resources(&self) -> &crate::ctx::SharedResources {
+        &self.res
+    }
+
+    /// Releases all bytes currently reserved by this wrapper back to `res`.
+    pub fn release_all(&self) {
+        let n = self.reserved.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if n > 0 && self.res.is_some() {
+            self.res.get().release(n);
+        }
+    }
+}
+
+impl Drop for BudgetedBlobReader {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+impl BlobReader for BudgetedBlobReader {
+    fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
+        self.res.check_cancel()?;
+        let bytes = std::mem::size_of::<Value>()
+            .saturating_add(usize::try_from(bref.len).unwrap_or(usize::MAX));
+        let charged = self.res.is_some() && bytes > 0;
+        if charged {
+            self.res.get().reserve(bytes)?;
+            self.reserved
+                .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+        }
+        match self.inner.read_blob(kind, bref) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if charged {
+                    self.reserved
+                        .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                    self.res.get().release(bytes);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingReader {
+        calls: AtomicUsize,
+    }
+
+    impl BlobReader for CountingReader {
+        fn read_blob(&self, _kind: BlobKind, bref: BlobRef) -> Result<Value> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Value::text(&"x".repeat(bref.len as usize)))
+        }
+    }
+
+    struct TestRes {
+        limit: usize,
+        used: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+
+    impl crate::ctx::Resources for TestRes {
+        fn check_cancel(&self) -> Result<()> {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(crate::Error::QueryCancelled {
+                    reason: "cancelled in test".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            self.check_cancel()?;
+            let prev = self.used.fetch_add(bytes, Ordering::AcqRel);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+                return Err(crate::Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.limit,
+                });
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
 
     #[test]
     fn blob_ref_roundtrips_24_bytes() {
@@ -185,5 +306,61 @@ mod tests {
         assert_eq!(enc.len(), BLOB_REF_LEN);
         assert_eq!(BlobRef::decode(&enc), Some(r));
         assert_eq!(BlobRef::decode(&enc[..23]), None);
+    }
+
+    #[test]
+    fn budgeted_blob_reader_rejects_over_budget_and_cancel_before_io() {
+        let inner = Arc::new(CountingReader {
+            calls: AtomicUsize::new(0),
+        });
+        let res = Arc::new(TestRes {
+            limit: 1024,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        });
+        let shared = crate::ctx::SharedResources::new(res.clone());
+        let reader = BudgetedBlobReader::new(inner.clone(), shared);
+
+        let big = BlobRef {
+            file_id: 1,
+            offset: 0,
+            len: 4096,
+            crc: 0,
+        };
+        assert!(matches!(
+            reader.read_blob(BlobKind::Text, big),
+            Err(crate::Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(res.used.load(Ordering::Relaxed), 0);
+
+        let small = BlobRef {
+            file_id: 1,
+            offset: 0,
+            len: 300,
+            crc: 0,
+        };
+        assert!(reader.read_blob(BlobKind::Text, small).is_ok());
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
+        assert!(res.used.load(Ordering::Relaxed) >= 300);
+
+        // Cumulative charging rejects once budget is exhausted.
+        assert!(reader.read_blob(BlobKind::Text, small).is_ok());
+        assert!(matches!(
+            reader.read_blob(BlobKind::Text, BlobRef { len: 500, ..small }),
+            Err(crate::Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+
+        reader.release_all();
+        assert_eq!(res.used.load(Ordering::Relaxed), 0);
+
+        // Cancelled statement is rejected before VFS I/O.
+        res.cancelled.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            reader.read_blob(BlobKind::Text, small),
+            Err(crate::Error::QueryCancelled { .. })
+        ));
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
     }
 }

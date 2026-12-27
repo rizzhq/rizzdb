@@ -311,11 +311,13 @@ impl crate::Txn<'_> {
             let authority = &*store.table(table).reader;
             if !self.has_writes_for_table(table) {
                 self.check_cancel()?;
+                let stmt = self.statement();
                 let mut cursor = match authority.index_range(
                     self.snapshot.read_ts,
                     i,
                     range,
                     crate::table::Projection::Columns { def, columns },
+                    Some(&stmt),
                 ) {
                     Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                     r => r?,
@@ -869,6 +871,7 @@ impl crate::Txn<'_> {
                 chunk_budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 ids.sort_unstable();
                 let mut fetched: HashMap<RowId, Row> = HashMap::new();
+                let stmt = self.statement();
                 for chunk_ids in ids.chunks(batch_size) {
                     self.check_cancel()?;
                     for (id, _, row) in authority
@@ -877,6 +880,7 @@ impl crate::Txn<'_> {
                             chunk_ids,
                             crate::table::Projection::Rows,
                             crate::table::ReadCache::Fill,
+                            Some(&stmt),
                         )?
                         .into_rows()
                     {
@@ -1857,7 +1861,8 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         #[cfg(feature = "testing")]
         self.engine.run_index_read_probe();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let mut ids: Vec<RowId> = read
             .iter()
             .filter(|(_, _, own)| own.is_none())
@@ -1877,6 +1882,7 @@ impl crate::Txn<'_> {
                     chunk_ids,
                     crate::table::Projection::Rows,
                     crate::table::ReadCache::Fill,
+                    Some(&stmt),
                 )?
                 .into_rows()
             {
@@ -1956,6 +1962,7 @@ impl crate::Txn<'_> {
                 &ids,
                 crate::table::Projection::Rows,
                 crate::table::ReadCache::Fill,
+                None,
             )?
             .into_rows()
             .into_iter()

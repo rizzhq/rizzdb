@@ -867,6 +867,7 @@ fn fetch_projected_rows(
                     columns: proj_cols,
                 },
                 crate::table::ReadCache::Fill,
+                None,
             )?
             .into_batch()
             .ok_or_else(|| Error::CheckpointCorrupted {

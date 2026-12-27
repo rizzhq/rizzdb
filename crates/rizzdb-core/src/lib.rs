@@ -29,7 +29,8 @@ pub use array_val::{ArrayIter, ArrayVal};
 pub use bands::{Bands, MAX_BAND_BOUNDS};
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use blob::{
-    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, DEFAULT_INLINE_VALUE_THRESHOLD, MAX_VALUE_BYTES,
+    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, BudgetedBlobReader,
+    DEFAULT_INLINE_VALUE_THRESHOLD, MAX_VALUE_BYTES,
 };
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, DecodeError, Error, FormatKind, Result};

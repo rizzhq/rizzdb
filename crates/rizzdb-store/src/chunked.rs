@@ -83,6 +83,7 @@ pub(crate) trait ChunkSource: Send + Sync {
         _max: usize,
         _def: &rizzdb_core::TableDef,
         _columns: &[rizzdb_core::ColumnId],
+        _res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Option<(Batch, Option<Key>)>> {
         Ok(None)
     }
@@ -281,18 +282,20 @@ pub(crate) fn shape(
     projection: Projection<'_>,
     filter: &[ValueRange],
 ) -> Fetched {
-    shape_with_json(rows, projection, filter, &[], &[], &[], None)
+    shape_with_json(rows, projection, filter, &[], &[], &[], None, None)
         .expect("shape without blobs is infallible")
 }
 
-/// Like [`shape`], resolving projected/filtered out-of-row blobs through `blobs` (`ADR-0089`).
+/// Like [`shape`], resolving projected/filtered out-of-row blobs through `blobs` under `res`
+/// (`ADR-0089`).
 pub(crate) fn shape_with_blobs(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
     filter: &[ValueRange],
     blobs: Option<&dyn rizzdb_core::BlobReader>,
+    res: Option<&rizzdb_core::ctx::SharedResources>,
 ) -> Result<Fetched> {
-    shape_with_json(rows, projection, filter, &[], &[], &[], blobs)
+    shape_with_json(rows, projection, filter, &[], &[], &[], blobs, res)
 }
 
 fn resolve_slot_opt<'a>(
@@ -300,10 +303,11 @@ fn resolve_slot_opt<'a>(
     def: &'a TableDef,
     c: rizzdb_core::ColumnId,
     blobs: Option<&dyn rizzdb_core::BlobReader>,
+    budget: &mut rizzdb_core::ReadBudget,
 ) -> Result<std::borrow::Cow<'a, rizzdb_core::Value>> {
     if row.has_blobs()
         && !def.is_dropped(c)
-        && let Some((kind, bref)) = row.blob_at(c.index())
+        && let Some((_, bref)) = row.blob_at(c.index())
     {
         let reader = blobs.ok_or_else(|| Error::StorageCorrupted {
             file: format!("table {}", def.id),
@@ -313,11 +317,12 @@ fn resolve_slot_opt<'a>(
                 bref.file_id, bref.offset
             ),
         })?;
-        return Ok(std::borrow::Cow::Owned(reader.read_blob(kind, bref)?));
+        return crate::blobs::resolve_slot_cow_budgeted(row, def, c, reader, budget);
     }
     Ok(std::borrow::Cow::Borrowed(row.slot(def, c)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shape_with_json(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
@@ -326,7 +331,9 @@ fn shape_with_json(
     json_filters: &[rizzdb_core::JsonPathFilter],
     json_projs: &[rizzdb_core::JsonPathProj],
     blobs: Option<&dyn rizzdb_core::BlobReader>,
+    res: Option<&rizzdb_core::ctx::SharedResources>,
 ) -> Result<Fetched> {
+    let mut budget = rizzdb_core::ReadBudget::new(res.cloned().unwrap_or_default());
     match projection {
         Projection::Rows => Ok(Fetched::Rows(rows)),
         Projection::FilteredRows { def } => {
@@ -336,19 +343,19 @@ fn shape_with_json(
             let mut kept = Vec::with_capacity(rows.len());
             'rows: for (id, ts, row) in rows {
                 for f in filter {
-                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(&row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
                 }
                 for f in text_filters {
-                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(&row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
                 }
                 for f in json_filters {
-                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(&row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
@@ -368,30 +375,30 @@ fn shape_with_json(
             let mut row_ids = Vec::with_capacity(rows.len());
             'rows: for (id, _, row) in &rows {
                 for f in filter {
-                    let v = resolve_slot_opt(row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
                 }
                 for f in text_filters {
-                    let v = resolve_slot_opt(row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
                 }
                 for f in json_filters {
-                    let v = resolve_slot_opt(row, def, f.column, blobs)?;
+                    let v = resolve_slot_opt(row, def, f.column, blobs, &mut budget)?;
                     if !f.matches(&v) {
                         continue 'rows;
                     }
                 }
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(columns) {
-                    let v = resolve_slot_opt(row, def, *c, blobs)?;
+                    let v = resolve_slot_opt(row, def, *c, blobs, &mut budget)?;
                     col.push(&v);
                 }
                 for (p_idx, p) in json_projs.iter().enumerate() {
-                    let v = resolve_slot_opt(row, def, p.column, blobs)?;
+                    let v = resolve_slot_opt(row, def, p.column, blobs, &mut budget)?;
                     let extracted = p.eval(&v).unwrap_or(rizzdb_core::Value::Null);
                     out[columns.len() + p_idx].push(&extracted);
                 }
@@ -436,6 +443,7 @@ pub(crate) fn scan_request<'a, S: ChunkSource + ?Sized>(
         text_filters: req.text_filters,
         json_filters: req.json_filters,
         json_projs: req.json_projs,
+        res: req.resources,
         done: false,
     }))
 }
@@ -451,6 +459,7 @@ struct ScanCursor<'a, S: ?Sized> {
     text_filters: &'a [rizzdb_core::TextFilter],
     json_filters: &'a [rizzdb_core::JsonPathFilter],
     json_projs: &'a [rizzdb_core::JsonPathProj],
+    res: Option<rizzdb_core::ctx::SharedResources>,
     done: bool,
 }
 
@@ -467,6 +476,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
                     &[],
                     &[],
                     self.json_projs,
+                    None,
                     None,
                 )?,
                 examined_through: None,
@@ -488,6 +498,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
                 self.json_filters,
                 self.json_projs,
                 self.src.blob_reader().as_deref(),
+                self.res.as_ref(),
             )?,
             examined_through: chunk.last,
             examined_key: None,
@@ -507,6 +518,7 @@ pub(crate) fn index_range<'a, S: ChunkSource + ?Sized>(
     index: rizzdb_core::IndexId,
     range: &'a KeyRange,
     projection: Projection<'a>,
+    res: Option<&rizzdb_core::ctx::SharedResources>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
     let slots = projected_slots(projection)?;
     Ok(Box::new(KeyCursor {
@@ -516,6 +528,7 @@ pub(crate) fn index_range<'a, S: ChunkSource + ?Sized>(
         range,
         projection,
         slots,
+        res: res.cloned(),
         after: None,
         done: false,
     }))
@@ -529,6 +542,7 @@ struct KeyCursor<'a, S: ?Sized> {
     range: &'a KeyRange,
     projection: Projection<'a>,
     slots: Option<Vec<usize>>,
+    res: Option<rizzdb_core::ctx::SharedResources>,
     after: Option<Key>,
     done: bool,
 }
@@ -553,6 +567,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 max,
                 def,
                 columns,
+                self.res.as_ref(),
             )?
         {
             self.done = resume.is_none();
@@ -580,6 +595,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 self.projection,
                 &[],
                 self.src.blob_reader().as_deref(),
+                self.res.as_ref(),
             )?,
             examined_through: None,
             examined_key: self.after.clone(),
@@ -600,6 +616,7 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
     ts: Timestamp,
     ids: &[RowId],
     projection: Projection<'_>,
+    res: Option<&rizzdb_core::ctx::SharedResources>,
 ) -> Result<Fetched> {
     // A real check (review of items 5–8b): one pass, cheaper than sorting.
     assert!(
@@ -611,7 +628,7 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
     for chunk in ids.chunks(src.batch().max(1)) {
         rows.extend(src.ids_chunk(ts, chunk)?);
     }
-    shape_with_blobs(rows, projection, &[], src.blob_reader().as_deref())
+    shape_with_blobs(rows, projection, &[], src.blob_reader().as_deref(), res)
 }
 
 /// Every row of an ordered-index range at `ts`, in index order (tests: the oracle reads).
@@ -626,7 +643,7 @@ pub(crate) fn collect_index_range(
     index: rizzdb_core::IndexId,
     range: &KeyRange,
 ) -> Result<Vec<(RowId, Row)>> {
-    let mut cursor = reader.index_range(ts, index, range, Projection::Rows)?;
+    let mut cursor = reader.index_range(ts, index, range, Projection::Rows, None)?;
     let mut rows = Vec::new();
     loop {
         let chunk = cursor.next_chunk(rizzdb_sync::locks::WORK_BOUND)?;

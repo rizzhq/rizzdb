@@ -107,6 +107,7 @@ impl Txn<'_> {
         let est_rows = usize::try_from(to_fetch.len()).unwrap_or(usize::MAX);
         let cap = chunk_size.max(1).min(est_rows);
         let mut chunk = Vec::with_capacity(cap);
+        let stmt = self.statement();
         let mut iter = to_fetch.iter();
         let mut rows_fetched = 0usize;
         loop {
@@ -127,6 +128,7 @@ impl Txn<'_> {
                         columns: cols,
                     },
                     ReadCache::Fill,
+                    Some(&stmt),
                 )?
                 .into_batch()
                 .ok_or_else(|| Error::StorageCorrupted {

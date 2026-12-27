@@ -670,6 +670,27 @@ impl RunHandle {
         fill_cache: bool,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        self.get_sorted_with_cache_blobs(keys, hashes, pending, at, slots, fill_cache, None, out)
+    }
+
+    /// Like [`RunHandle::get_sorted_with_cache`], resolving projected out-of-row `.blb` values
+    /// through `blobs_override` when provided (`ADR-0089`).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted`, `Io`, `MemoryBudgetExceeded`, or `QueryCancelled`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn get_sorted_with_cache_blobs(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        fill_cache: bool,
+        blobs_override: Option<&dyn rizzdb_core::BlobReader>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
         if self.grouped() {
             return self.get_sorted_groups(keys, hashes, pending, at, slots, fill_cache, out);
         }
@@ -687,6 +708,7 @@ impl RunHandle {
                 keys,
                 at,
                 slots,
+                blobs_override,
                 out,
             )
         })
@@ -702,9 +724,11 @@ impl RunHandle {
         keys: &[&[u8]],
         at: Timestamp,
         slots: Option<&[usize]>,
+        blobs_override: Option<&dyn rizzdb_core::BlobReader>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
         let offset = index.entry(b).offset;
+        let blobs = blobs_override.or(self.blobs.as_deref());
         let mut start_i = 0;
         for &(k, probed) in slice {
             let key = keys[k];
@@ -716,7 +740,7 @@ impl RunHandle {
                 let value = match slots {
                     None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                     Some(slots) => block
-                        .value_columns_with_blobs(i, slots, self.blobs.as_deref())
+                        .value_columns_with_blobs(i, slots, blobs)
                         .map_err(|r| self.decode_err_at(offset, r))?
                         .map(|v| RunValue::Row(sparse_row(slots, v))),
                 };
@@ -803,8 +827,8 @@ impl RunHandle {
         Ok(())
     }
 
-    /// Cross-run batched [`RunHandle::get_sorted_with_cache`] over multiple disjoint entries runs
-    /// of one level, prefetching uncached entry blocks across runs in parallel waves.
+    /// Cross-run batched [`RunHandle::get_sorted_with_cache_blobs`] over multiple disjoint entries
+    /// runs of one level, prefetching uncached entry blocks across runs in parallel waves.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn get_sorted_multi_run_with_cache(
         run_groups: &[(&Arc<RunHandle>, Vec<usize>)],
@@ -813,6 +837,7 @@ impl RunHandle {
         at: Timestamp,
         slots: Option<&[usize]>,
         fill_cache: bool,
+        blobs_override: Option<&dyn rizzdb_core::BlobReader>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
         let mut entry_plans = Vec::new();
@@ -839,6 +864,7 @@ impl RunHandle {
                     keys,
                     at,
                     slots,
+                    blobs_override,
                     out,
                 )
             },
@@ -867,6 +893,7 @@ impl RunHandle {
         gathered_keys: &mut Vec<usize>,
         cols: &mut [Column],
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<()> {
         debug_assert!(!self.grouped(), "entries runs only");
         let (Some(index), hit_keys, blocks) =
@@ -891,6 +918,7 @@ impl RunHandle {
                 gathered_keys,
                 cols,
                 read,
+                blobs,
             )
         })
     }
@@ -910,6 +938,7 @@ impl RunHandle {
         gathered_keys: &mut Vec<usize>,
         cols: &mut [Column],
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<()> {
         let mut entry_plans = Vec::with_capacity(run_groups.len());
         for (run, group) in run_groups {
@@ -939,6 +968,7 @@ impl RunHandle {
                 gathered_keys,
                 cols,
                 read,
+                blobs,
             )
         })
     }
@@ -960,7 +990,9 @@ impl RunHandle {
         gathered_keys: &mut Vec<usize>,
         cols: &mut [Column],
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+        blobs_override: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<()> {
+        let blobs = blobs_override.or(self.blobs.as_deref());
         let offset = index.entry(b).offset;
         let mut start_i = 0;
         for &(k, probed) in slice {
@@ -973,7 +1005,7 @@ impl RunHandle {
                 let prev_len = cols.first().map_or(0, Column::len);
                 missing.clear();
                 if block
-                    .append_columns_with_blobs(i, wanted, cols, missing, self.blobs.as_deref())
+                    .append_columns_with_blobs(i, wanted, cols, missing, blobs)
                     .map_err(|r| self.decode_err_at(offset, r))?
                 {
                     if missing.is_empty() {
@@ -985,7 +1017,7 @@ impl RunHandle {
                             c.truncate(prev_len);
                         }
                         let value = block
-                            .value_columns_with_blobs(i, slots, self.blobs.as_deref())
+                            .value_columns_with_blobs(i, slots, blobs)
                             .map_err(|r| self.decode_err_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)));
                         resolved[k] = true;
@@ -994,7 +1026,7 @@ impl RunHandle {
                 } else {
                     let value = if block.is_put(i) {
                         block
-                            .value_columns_with_blobs(i, slots, self.blobs.as_deref())
+                            .value_columns_with_blobs(i, slots, blobs)
                             .map_err(|r| self.decode_err_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)))
                     } else {

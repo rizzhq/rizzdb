@@ -89,6 +89,62 @@ impl PointGet {
     }
 }
 
+/// Streams a multi-key primary-key `IN (...)` lookup in bounded adaptive chunks (`ADR-0080`).
+pub(super) struct PkPointsIter<'a> {
+    pub(super) table: TableId,
+    pub(super) point: &'a PointGet,
+    pub(super) types: &'a [DataType],
+    pub(super) storage: &'a dyn Storage,
+    pub(super) rc: &'a dyn rizzdb_core::ctx::Resources,
+    pub(super) keys: rizzdb_core::TrackedVec<Value>,
+    pub(super) pos: usize,
+    pub(super) chunker: crate::spill::AdaptiveChunker,
+    pub(super) failed: bool,
+}
+
+impl Iterator for PkPointsIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        while self.pos < self.keys.len() {
+            if let Err(e) = self.rc.check_cancel() {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            let take = self.chunker.chunk_size().max(1);
+            let end = self.pos.saturating_add(take).min(self.keys.len());
+            let slice = &self.keys[self.pos..end];
+            self.pos = end;
+            let batch = match self.storage.pk_points(self.table, slice, &self.point.read) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            };
+            if batch.row_ids.is_empty() {
+                self.chunker.observe_empty(self.rc);
+                continue;
+            }
+            let rows = batch.row_ids.len();
+            let bytes = rizzdb_core::query_memory::batch_bytes(&batch);
+            self.chunker.observe_batch(rows, bytes, self.rc);
+            match self.point.emit(batch, self.types) {
+                Ok(Some(rb)) => return Some(Ok(rb)),
+                Ok(None) => continue,
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The compiled filter and outputs of a plan.
 #[derive(Debug)]
 // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata

@@ -80,7 +80,7 @@ pub enum EstimateRequest<'a> {
 }
 
 /// Parameters for [`TableReader::scan`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanRequest<'a> {
     /// `RowId` range to scan.
     pub range: RowIdRange,
@@ -94,6 +94,8 @@ pub struct ScanRequest<'a> {
     pub json_filters: &'a [JsonPathFilter],
     /// Typed JSON path projections pushed into columnar storage (ADR-0049).
     pub json_projs: &'a [JsonPathProj],
+    /// Optional statement resources for pre-I/O `.blb` budgeting and cancellation (`ADR-0089`).
+    pub resources: Option<rizzdb_core::ctx::SharedResources>,
 }
 
 impl<'a> ScanRequest<'a> {
@@ -106,6 +108,7 @@ impl<'a> ScanRequest<'a> {
             text_filters: &[],
             json_filters: &[],
             json_projs: &[],
+            resources: None,
         }
     }
 
@@ -121,6 +124,7 @@ impl<'a> ScanRequest<'a> {
             text_filters: &[],
             json_filters: &[],
             json_projs: &[],
+            resources: None,
         }
     }
 
@@ -138,7 +142,15 @@ impl<'a> ScanRequest<'a> {
             text_filters: &[],
             json_filters: &[],
             json_projs: &[],
+            resources: None,
         }
+    }
+
+    /// Attaches statement resources for pre-I/O `.blb` memory budgeting and cancellation.
+    #[must_use]
+    pub fn with_resources(mut self, res: rizzdb_core::ctx::SharedResources) -> Self {
+        self.resources = Some(res);
+        self
     }
 }
 
@@ -235,6 +247,7 @@ pub trait TableReader: Send + Sync {
         ids: &[RowId],
         projection: Projection<'_>,
         cache: ReadCache,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Fetched>;
 
     /// Like [`TableReader::multi_get`] with `Projection::Columns`, also projecting typed JSON
@@ -244,6 +257,7 @@ pub trait TableReader: Send + Sync {
     /// # Errors
     ///
     /// As [`TableReader::multi_get`], plus JSON path evaluation errors.
+    #[allow(clippy::too_many_arguments)]
     fn multi_get_columns_with_json(
         &self,
         ts: Timestamp,
@@ -252,10 +266,11 @@ pub trait TableReader: Send + Sync {
         columns: &[ColumnId],
         json_projs: &[rizzdb_core::JsonPathProj],
         cache: ReadCache,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Batch> {
         if json_projs.is_empty() {
             return Ok(self
-                .multi_get(ts, ids, Projection::Columns { def, columns }, cache)?
+                .multi_get(ts, ids, Projection::Columns { def, columns }, cache, res)?
                 .into_batch()
                 .expect("a projected read"));
         }
@@ -280,6 +295,7 @@ pub trait TableReader: Send + Sync {
                     columns: &fetch,
                 },
                 cache,
+                res,
             )?
             .into_batch()
             .expect("a projected read");
@@ -432,8 +448,9 @@ pub trait TableReader: Send + Sync {
         index: IndexId,
         range: &'a KeyRange,
         projection: Projection<'a>,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        let _ = (ts, range, projection);
+        let _ = (ts, range, projection, res);
         Err(Error::UnknownIndex { index })
     }
 

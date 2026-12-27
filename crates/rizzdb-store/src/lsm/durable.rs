@@ -1386,10 +1386,16 @@ impl LsmAuthority {
         let mut cursor =
             rizzdb_lsm::MergeCursor::new(&[], version.rows(), std::ops::Bound::Unbounded)?;
         let mut batch = Vec::with_capacity(batch_size.min(65_536));
+        let mut budget = rizzdb_core::ReadBudget::default();
         while let Some(kv) = cursor.next_key(load_ts)? {
             if let Some(rizzdb_lsm::RunValue::Row(row)) = kv.visible() {
-                batch.push(crate::blobs::resolve_row_owned(row.clone(), blob_reader)?);
+                batch.push(crate::blobs::resolve_row_owned_budgeted(
+                    row.clone(),
+                    blob_reader,
+                    &mut budget,
+                )?);
                 if batch.len() >= batch_size {
+                    budget = rizzdb_core::ReadBudget::default();
                     on_batch(std::mem::replace(
                         &mut batch,
                         Vec::with_capacity(batch_size.min(65_536)),

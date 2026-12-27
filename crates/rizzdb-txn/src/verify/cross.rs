@@ -593,6 +593,7 @@ fn verify_bitmap_indexes(
                         columns: &[],
                     },
                     crate::table::ReadCache::NoFill,
+                    None,
                 ) {
                     Ok(crate::table::Fetched::Columns(batch)) => {
                         total += batch.row_ids.len() as u64;

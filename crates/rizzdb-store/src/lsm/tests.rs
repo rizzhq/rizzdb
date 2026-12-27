@@ -298,6 +298,7 @@ fn column_scan_rows(
                 text_filters: &[],
                 json_filters: &[],
                 json_projs: &[],
+                resources: None,
             },
         )
         .unwrap();
@@ -337,6 +338,7 @@ fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Tim
                     text_filters: &[],
                     json_filters: &[],
                     json_projs: &[],
+                    resources: None,
                 },
             )
             .unwrap();
@@ -460,7 +462,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             .collect();
         for a in [lsm, reference as &dyn Storage] {
             let rows: Vec<(RowId, Row)> = a
-                .multi_get(t, &ids, Projection::Rows, ReadCache::Fill)
+                .multi_get(t, &ids, Projection::Rows, ReadCache::Fill, None)
                 .unwrap()
                 .into_rows()
                 .into_iter()
@@ -468,7 +470,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
                 .collect();
             assert_eq!(rows, want, "multi_get of every {step}th id at {t}");
             let batch = a
-                .multi_get(t, &ids, projected, ReadCache::Fill)
+                .multi_get(t, &ids, projected, ReadCache::Fill, None)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -506,6 +508,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
                         text_filters: &[],
                         json_filters: &[],
                         json_projs: &[],
+                        resources: None,
                     },
                 )
                 .unwrap();
@@ -554,7 +557,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         for max in [1, 2, 5] {
             let mut seen = Vec::new();
             for a in [lsm, reference as &dyn Storage] {
-                let mut cursor = a.index_range(t, PK, &ir, projected).unwrap();
+                let mut cursor = a.index_range(t, PK, &ir, projected, None).unwrap();
                 let mut rows = Vec::new();
                 loop {
                     let chunk = cursor.next_chunk(max).unwrap();

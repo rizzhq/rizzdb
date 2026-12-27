@@ -331,7 +331,8 @@ impl Txn<'_> {
         let table = self.table_def_unguarded(def.table)?;
         let col_id = def.bitmap_column().expect(BITMAP).column;
         let position = def.bitmap_positions().first().expect(BITMAP);
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let mut matched = Vec::new();
         let chunk_len = self.engine.work_batch().max(1);
         for part in ids.chunks(chunk_len) {
@@ -345,6 +346,7 @@ impl Txn<'_> {
                     columns: &[col_id],
                 },
                 crate::table::ReadCache::Fill,
+                Some(&stmt),
             )?;
             let batch = fetched.into_batch().expect("a projected read");
             let mut added = 0usize;
@@ -430,14 +432,21 @@ impl Txn<'_> {
         let authority = self.reader_of(def.table);
         let conform = self.conformer(def.table)?;
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let mut committed: Vec<(RowId, Row)> = Vec::with_capacity(ids.len().min(4096));
         let chunk_len = self.engine.work_batch().max(1);
         for part in ids.chunks(chunk_len) {
             self.check_cancel()?;
             budget.grow(0)?;
             let fetched = authority
-                .multi_get(ts, part, Projection::Rows, crate::table::ReadCache::Fill)?
+                .multi_get(
+                    ts,
+                    part,
+                    Projection::Rows,
+                    crate::table::ReadCache::Fill,
+                    Some(&stmt),
+                )?
                 .into_rows();
             if let Some(missing) = first_missing(part, fetched.iter().map(|(id, _, _)| *id)) {
                 return Err(self.missing_index_row(missing).expect_err("never a row"));
@@ -540,6 +549,7 @@ impl Txn<'_> {
         // Projected `multi_get`s of at most a work batch each (the storage may decode only
         // `columns` and shredded `json_projs`), polling cancellation and charging the query's
         // memory pool between them.
+        let stmt = self.statement();
         let mut out: Option<Batch> = None;
         for part in ids.chunks(self.engine.work_batch().max(1)) {
             budget.grow(0)?;
@@ -550,6 +560,7 @@ impl Txn<'_> {
                 columns,
                 json_projs,
                 crate::table::ReadCache::Fill,
+                Some(&stmt),
             )?;
             if let Some(missing) = first_missing(part, batch.row_ids.iter().copied()) {
                 return Err(self.missing_index_row(missing).expect_err("never a row"));
@@ -630,7 +641,8 @@ impl Txn<'_> {
                     columns: empty_cols(),
                 });
             }
-            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let stmt = self.statement();
+            let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
             budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>() * 2))?;
             let mut sorted: Vec<RowId> = ids.to_vec();
             sorted.sort_unstable();
@@ -676,6 +688,7 @@ impl Txn<'_> {
                         columns,
                         json_projs,
                         crate::table::ReadCache::Fill,
+                        Some(&stmt),
                     )?;
                     budget.grow(rizzdb_core::query_memory::batch_bytes(&batch))?;
                     match &mut acc {

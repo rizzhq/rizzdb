@@ -224,9 +224,9 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
 const UNBUDGETED_BLOB_FNS: [&str; 3] =
     ["resolve_slot_cow", "resolve_row_slots", "resolve_row_owned"];
 
-/// ADR-0089: query and index read modules in `rizzdb-txn` must resolve out-of-row `.blb` values
+/// ADR-0089: query, index, and storage read modules must resolve out-of-row `.blb` values
 /// through pre-I/O `ReadBudget` helpers (`resolve_*_budgeted` or `Txn::resolve_*`), never raw
-/// `.read_blob(` or unbudgeted `blobs::resolve_slot_cow` / `resolve_row_slots` /
+/// `.read_blob(`, `.resolve_all(`, or unbudgeted `blobs::resolve_slot_cow` / `resolve_row_slots` /
 /// `resolve_row_owned`.
 pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
@@ -238,7 +238,7 @@ pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
         for i in direct(t, item.body.clone()) {
             if i + 2 < t.len()
                 && t[i].is_punct('.')
-                && t[i + 1].is_ident("read_blob")
+                && (t[i + 1].is_ident("read_blob") || t[i + 1].is_ident("resolve_all"))
                 && t[i + 2].opens('(').is_some()
             {
                 hits.insert(t[i + 1].line);

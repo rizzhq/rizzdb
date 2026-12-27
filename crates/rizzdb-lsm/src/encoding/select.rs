@@ -323,7 +323,30 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
-        self.select_text_pred(r, TextPred::Like(filter), dict_pass, fused, kept, out)
+        self.select_text_pred(r, TextPred::Like(filter), dict_pass, fused, kept, out, None)
+    }
+
+    /// Like [`Self::select_text`], resolving out-of-row blobs through `blobs` when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_text_with_blobs(
+        &self,
+        r: Range<usize>,
+        filter: &TextFilter,
+        dict_pass: Option<&[bool]>,
+        fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_text_pred(
+            r,
+            TextPred::Like(filter),
+            dict_pass,
+            fused,
+            kept,
+            out,
+            blobs,
+        )
     }
 
     /// Evaluates a `ValueRange` directly over the stored bytes of a `Text` slot `r` without
@@ -346,10 +369,24 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
-        self.select_text_pred(r, TextPred::Range(range), None, fused, kept, out)
+        self.select_text_pred(r, TextPred::Range(range), None, fused, kept, out, None)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Like [`Self::select_text_range`], resolving out-of-row blobs through `blobs` when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_text_range_with_blobs(
+        &self,
+        r: Range<usize>,
+        range: &ValueRange,
+        fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_text_pred(r, TextPred::Range(range), None, fused, kept, out, blobs)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn select_text_pred(
         &self,
         r: Range<usize>,
@@ -358,6 +395,7 @@ impl ValueChunk {
         mut fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -797,7 +835,7 @@ impl ValueChunk {
                     while !self.is_valid(slot) {
                         slot += 1;
                     }
-                    let v = self.get(slot)?;
+                    let v = self.get_with_blobs(slot, blobs)?;
                     let Value::Text(s) = &v else {
                         return Err("G12: expected Text in BlobMixed select_text"
                             .to_owned()
@@ -838,7 +876,20 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
-        self.select_text_pred_candidates(sel, TextPred::Like(filter), kept, out)
+        self.select_text_pred_candidates(sel, TextPred::Like(filter), kept, out, None)
+    }
+
+    /// Like [`Self::select_text_candidates`], resolving out-of-row blobs through `blobs` when
+    /// provided (`ADR-0089`).
+    pub fn select_text_candidates_with_blobs(
+        &self,
+        sel: &[u32],
+        filter: &TextFilter,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_text_pred_candidates(sel, TextPred::Like(filter), kept, out, blobs)
     }
 
     /// Evaluates a `ValueRange` directly on the candidate slot positions `sel` of a `Text` slot
@@ -856,7 +907,20 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
-        self.select_text_pred_candidates(sel, TextPred::Range(range), kept, out)
+        self.select_text_pred_candidates(sel, TextPred::Range(range), kept, out, None)
+    }
+
+    /// Like [`Self::select_text_range_candidates`], resolving out-of-row blobs through `blobs`
+    /// when provided (`ADR-0089`).
+    pub fn select_text_range_candidates_with_blobs(
+        &self,
+        sel: &[u32],
+        range: &ValueRange,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_text_pred_candidates(sel, TextPred::Range(range), kept, out, blobs)
     }
 
     fn select_text_pred_candidates(
@@ -865,6 +929,7 @@ impl ValueChunk {
         filter: TextPred<'_>,
         kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Text);
         if sel.is_empty() {
@@ -992,7 +1057,7 @@ impl ValueChunk {
                         continue;
                     }
                     evaluated += 1;
-                    let v = self.get(i)?;
+                    let v = self.get_with_blobs(i, blobs)?;
                     let Value::Text(s) = &v else {
                         return Err("G12: expected Text in BlobMixed select_text_candidates"
                             .to_owned()

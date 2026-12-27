@@ -1234,11 +1234,13 @@ impl<'e> Txn<'e> {
                     } else {
                         crate::table::ReadCache::Fill
                     };
+                let stmt = self.statement();
                 let fetched = plan.authority.reader.multi_get(
                     self.snapshot.read_ts,
                     &committed_ids,
                     crate::table::Projection::Rows,
                     cache,
+                    Some(&stmt),
                 )?;
                 let rows = fetched.into_rows();
                 self.pin.check_live()?;
@@ -1324,11 +1326,13 @@ impl<'e> Txn<'e> {
                     } else {
                         crate::table::ReadCache::Fill
                     };
+                let stmt = self.statement();
                 let fetched = authority.reader.multi_get(
                     self.snapshot.read_ts,
                     &committed_ids,
                     crate::table::Projection::Rows,
                     cache,
+                    Some(&stmt),
                 )?;
                 let rows = fetched.into_rows();
                 self.pin.check_live()?;
@@ -1411,9 +1415,10 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let work_batch = self.engine.work_batch();
 
+        let stmt = self.statement();
         let mut scan = plan.authority.reader.scan(
             self.snapshot.read_ts,
-            crate::table::ScanRequest::filtered_rows(&plan.def, pushdown),
+            crate::table::ScanRequest::filtered_rows(&plan.def, pushdown).with_resources(stmt),
         )?;
         loop {
             self.check_cancel()?;
@@ -1542,9 +1547,10 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let work_batch = self.engine.work_batch();
 
+        let stmt = self.statement();
         let mut scan = authority.reader.scan(
             self.snapshot.read_ts,
-            crate::table::ScanRequest::filtered_rows(&def, pushdown),
+            crate::table::ScanRequest::filtered_rows(&def, pushdown).with_resources(stmt),
         )?;
         loop {
             self.check_cancel()?;

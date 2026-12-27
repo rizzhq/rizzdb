@@ -1195,7 +1195,8 @@ impl crate::Txn<'_> {
                 return Ok(hits);
             }
 
-            let mut fetch_budget = rizzdb_core::ReadBudget::new(self.statement());
+            let stmt = self.statement();
+            let mut fetch_budget = rizzdb_core::ReadBudget::new(stmt.clone());
             let (_, own_map) = self.own_fts_writes(table, &mut fetch_budget)?;
             let mut sorted_ids: Vec<RowId> = top_docs
                 .iter()
@@ -1221,6 +1222,7 @@ impl crate::Txn<'_> {
                             part,
                             Projection::Rows,
                             crate::table::ReadCache::Fill,
+                            Some(&stmt),
                         )?
                         .into_rows();
                     for (id, _ts, row) in fetched {

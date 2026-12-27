@@ -944,9 +944,9 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0089: query and index read modules in `rizzdb-txn` must resolve out-of-row `.blb`
-    /// values through pre-I/O `ReadBudget` helpers rather than raw `.read_blob(` or unbudgeted
-    /// `blobs::resolve_*`.
+    /// ADR-0089: query, index, and storage read modules must resolve out-of-row `.blb`
+    /// values through pre-I/O `ReadBudget` helpers rather than raw `.read_blob(`, `.resolve_all(`,
+    /// or unbudgeted `blobs::resolve_*`.
     pub(super) fn budgeted_blob_reads(&self) -> Res<()> {
         let fixture = self.fixture(
             "budgeted-blob-reads",
@@ -961,6 +961,8 @@ impl Lint<'_> {
             "crates/rizzdb-txn/src/fts.rs",
             "crates/rizzdb-txn/src/txn/read.rs",
             "crates/rizzdb-txn/src/batch_stream.rs",
+            "crates/rizzdb-txn/src/row_cursor.rs",
+            "crates/rizzdb-txn/src/verify/cross.rs",
         ];
         let mut paths = Vec::with_capacity(rels.len());
         for rel in rels {
@@ -970,9 +972,21 @@ impl Lint<'_> {
             }
             paths.push(p);
         }
+        let store_dir = self.root.join("crates/rizzdb-store/src");
+        if !store_dir.is_dir() {
+            return Err(
+                "budgeted-blob-reads directory crates/rizzdb-store/src does not exist".into(),
+            );
+        }
+        let store_blobs = self.root.join("crates/rizzdb-store/src/blobs.rs");
+        let store_paths = self.non_empty(
+            "budgeted-blob-reads(store)",
+            files(&[store_dir], &|p| is_production_name(p) && p != store_blobs)?,
+        )?;
+        paths.extend(store_paths);
         self.scan(
             &paths,
-            "an unbudgeted out-of-row blob read in a query/index read module (use resolve_*_budgeted or Txn::resolve_*; ADR-0089)",
+            "an unbudgeted out-of-row blob read in a query/index/store read module (use resolve_*_budgeted or Txn::resolve_*; ADR-0089)",
             &unbudgeted_blob_reads,
         )?;
         println!(

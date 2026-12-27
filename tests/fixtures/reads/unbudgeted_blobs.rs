@@ -10,6 +10,7 @@ fn bad_blob_reads(row: &Row, def: &TableDef, reader: &dyn BlobReader) -> Result<
     let _ = crate::blobs::resolve_row_slots(row, cols, reader)?; // VIOLATION: unbudgeted row slots
     let _ = crate::blobs::resolve_row_owned(row.clone(), reader)?; // VIOLATION: unbudgeted row
     let _ = reader.read_blob(kind, bref)?; // VIOLATION: raw VFS blob read
+    let _ = row.clone().resolve_all(reader)?; // VIOLATION: unbudgeted resolve_all
     let _ = resolve_slot_cow(row, def, c, reader)?; // VIOLATION: unqualified unbudgeted call
     // Budgeted helpers and Txn methods are allowed.
     let _ = crate::blobs::resolve_slot_cow_budgeted(row, def, c, reader, budget)?;

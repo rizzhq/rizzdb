@@ -41,6 +41,7 @@ impl<'e> Txn<'e> {
                     committed.push(id);
                 }
             }
+            let stmt = self.statement();
             let fetched = authority
                 .reader
                 .multi_get(
@@ -48,21 +49,27 @@ impl<'e> Txn<'e> {
                     &committed,
                     Projection::Rows,
                     crate::table::ReadCache::Fill,
+                    Some(&stmt),
                 )?
                 .into_rows();
             let mut committed = fetched.into_iter().peekable();
+            let mut budget = rizzdb_core::ReadBudget::new(stmt);
             let mut out = Vec::new();
             for id in ids {
+                self.check_cancel()?;
                 match self.get_write(t, id)? {
                     Some(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
                     ) => {
-                        out.push((id, self.resolve_row(row)?));
+                        out.push((id, self.resolve_row_budgeted(row, &mut budget)?));
                     }
                     Some(WriteOp::Delete(..)) => {}
                     Some(WriteOp::Cancelled) | None => {
                         if let Some((_, _, row)) = committed.next_if(|(c, _, _)| *c == id) {
-                            out.push((id, self.resolve_row(conform.row(row))?));
+                            out.push((
+                                id,
+                                self.resolve_row_budgeted(conform.row(row), &mut budget)?,
+                            ));
                         }
                     }
                 }
@@ -87,6 +94,7 @@ impl<'e> Txn<'e> {
     ) -> Result<Batch> {
         self.guarded(Some(t), || {
             let ids = sorted_ids(ids);
+            let stmt = self.statement();
             if !self.has_any_writes() {
                 let store = self.catalog_view();
                 let def = store
@@ -100,6 +108,7 @@ impl<'e> Txn<'e> {
                         &ids,
                         Projection::Columns { def, columns },
                         crate::table::ReadCache::Fill,
+                        Some(&stmt),
                     )?
                     .into_batch()
                     .expect("a projected read"));
@@ -118,9 +127,12 @@ impl<'e> Txn<'e> {
                     &committed,
                     Projection::Columns { def: &def, columns },
                     crate::table::ReadCache::Fill,
+                    Some(&stmt),
                 )?
                 .into_batch()
                 .expect("a projected read");
+            let mut budget = rizzdb_core::ReadBudget::new(stmt);
+            budget.grow(rizzdb_core::query_memory::batch_bytes(&fetched))?;
             let mut out = Batch {
                 row_ids: Vec::new(),
                 columns: columns
@@ -130,13 +142,15 @@ impl<'e> Txn<'e> {
             };
             let mut j = 0;
             for id in ids {
+                self.check_cancel()?;
                 match self.get_write(t, id)? {
                     Some(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
                     ) => {
+                        budget.grow(std::mem::size_of::<RowId>())?;
                         out.row_ids.push(id);
                         for (col, c) in out.columns.iter_mut().zip(columns) {
-                            let v = self.resolve_slot(&row, &def, *c)?;
+                            let v = self.resolve_slot_budgeted(&row, &def, *c, &mut budget)?;
                             col.push(&v);
                         }
                     }
@@ -507,12 +521,14 @@ impl<'e> Txn<'e> {
             reader.index_probes(self.snapshot.read_ts, pk_id, &encoded, &mut ids)?;
             let present: Vec<RowId> =
                 sorted_ids(&ids.iter().flatten().copied().collect::<Vec<_>>());
+            let stmt = self.statement();
             let batch = reader
                 .multi_get(
                     self.snapshot.read_ts,
                     &present,
                     Projection::Columns { def, columns },
                     crate::table::ReadCache::Fill,
+                    Some(&stmt),
                 )?
                 .into_batch()
                 .expect("a projected read");
@@ -568,12 +584,14 @@ impl<'e> Txn<'e> {
                             .collect(),
                     });
                 }
+                let stmt = self.statement();
                 Ok(reader
                     .multi_get(
                         self.snapshot.read_ts,
                         &present,
                         Projection::Columns { def, columns },
                         crate::table::ReadCache::Fill,
+                        Some(&stmt),
                     )?
                     .into_batch()
                     .expect("a projected read"))
@@ -718,9 +736,10 @@ impl<'e> Txn<'e> {
         let mut own_iter = self.state.overlay.table_iter(t)?;
         let work_batch = self.engine.work_batch().max(1);
         let mut ask = 64usize.min(work_batch);
+        let stmt = self.statement();
         let mut cursor = authority.reader.scan(
             self.snapshot.read_ts,
-            crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
+            crate::table::ScanRequest::rows(crate::table::RowIdRange::all()).with_resources(stmt),
         )?;
         let mut out = Vec::with_capacity(ask.min(4096));
         loop {
@@ -838,9 +857,11 @@ impl<'e> Txn<'e> {
         let (def, authority) = self.resolve(t, |d| Ok(d.clone()))?;
         let work_batch = self.engine.work_batch().max(1);
         let mut ask = 64usize.min(work_batch);
+        let stmt = self.statement();
         let mut cursor = authority.reader.scan(
             self.snapshot.read_ts,
-            crate::table::ScanRequest::columns(crate::table::RowIdRange::all(), &def, columns, &[]),
+            crate::table::ScanRequest::columns(crate::table::RowIdRange::all(), &def, columns, &[])
+                .with_resources(stmt),
         )?;
         loop {
             self.check_cancel()?;
@@ -1000,11 +1021,13 @@ impl<'e> Txn<'e> {
             };
             let reader = &*store.table(t).reader;
             let ix_range = range.to_index_range();
+            let stmt = self.statement();
             let mut cursor = reader.index_range(
                 self.snapshot.read_ts,
                 pk_id,
                 &ix_range,
                 crate::table::Projection::Rows,
+                Some(&stmt),
             )?;
             let mut own_pos = 0usize;
             loop {
@@ -1469,12 +1492,14 @@ impl<'e> Txn<'e> {
             return Ok(ids);
         }
         let ix_range = range.to_index_range();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let stmt = self.statement();
+        let mut budget = rizzdb_core::ReadBudget::new(stmt.clone());
         let mut cursor = authority.index_range(
             self.snapshot.read_ts,
             pk_id,
             &ix_range,
             crate::table::Projection::Columns { def, columns: &[] },
+            Some(&stmt),
         )?;
         loop {
             self.check_cancel()?;
@@ -1665,13 +1690,15 @@ impl<'e> Txn<'e> {
                 return Ok(out);
             }
             let ix_range = range.to_index_range();
+            let stmt = self.statement();
             let mut cursor = authority.reader.index_range(
                 self.snapshot.read_ts,
                 pk_id,
                 &ix_range,
                 crate::table::Projection::Columns { def: &def, columns },
+                Some(&stmt),
             )?;
-            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            let mut budget = rizzdb_core::ReadBudget::new(stmt);
             loop {
                 self.check_cancel()?;
                 let chunk = cursor.next_chunk(self.engine.work_batch())?;
@@ -1732,11 +1759,13 @@ impl<'e> Txn<'e> {
                 )));
             }
             let ix_range = range.to_index_range();
+            let stmt = self.statement();
             let mut cursor = authority.reader.index_range(
                 self.snapshot.read_ts,
                 pk_id,
                 &ix_range,
                 crate::table::Projection::Columns { def: &def, columns },
+                Some(&stmt),
             )?;
             self.check_cancel()?;
             let chunk = cursor.next_chunk(max.max(1))?;
@@ -1997,12 +2026,14 @@ impl<'e> Txn<'e> {
             // `prev.len` is the stored row's (review 1 finding 4), the row the snapshot's.
             Some(WriteOp::Cancelled) | None => {
                 let conform = self.conformer(t)?;
+                let stmt = self.statement();
                 authority
                     .multi_get(
                         self.snapshot.read_ts,
                         &[id],
                         crate::table::Projection::Rows,
                         crate::table::ReadCache::Fill,
+                        Some(&stmt),
                     )?
                     .into_rows()
                     .pop()
@@ -2101,9 +2132,11 @@ impl<'e> Txn<'e> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority.reader, t)?;
         let rows = self.overlay_table(committed, t, |_| true)?;
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut out = Vec::with_capacity(rows.len());
         for (id, row) in rows {
-            out.push((id, self.resolve_row(row)?));
+            self.check_cancel()?;
+            out.push((id, self.resolve_row_budgeted(row, &mut budget)?));
         }
         Ok(out)
     }
@@ -2122,14 +2155,17 @@ impl<'e> Txn<'e> {
         let reader = &*store.table(t).reader;
         let ix_range = range.to_index_range();
         // Collect the table's key-range cursor.
+        let stmt = self.statement();
         let mut cursor = reader.index_range(
             self.snapshot.read_ts,
             pk_id,
             &ix_range,
             crate::table::Projection::Rows,
+            Some(&stmt),
         )?;
         let mut found = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+        let mut budget = rizzdb_core::ReadBudget::new(stmt);
+        let mut charged_inline = 0usize;
         loop {
             self.check_cancel()?;
             let chunk = cursor.next_chunk(self.engine.work_batch())?;
@@ -2141,12 +2177,12 @@ impl<'e> Txn<'e> {
                     .into_iter()
                     .map(|(id, _, row)| (id, row)),
             );
-            budget.grow(
-                found[before..]
-                    .iter()
-                    .map(|(_, row)| rizzdb_core::query_memory::row_entry_bytes(row))
-                    .sum(),
-            )?;
+            let added: usize = found[before..]
+                .iter()
+                .map(|(_, row)| rizzdb_core::query_memory::row_entry_bytes(row))
+                .sum();
+            budget.grow(added)?;
+            charged_inline = charged_inline.saturating_add(added);
             if !chunk.more {
                 break;
             }
@@ -2158,7 +2194,8 @@ impl<'e> Txn<'e> {
         if !self.has_writes_for_table(t) {
             let mut out = Vec::with_capacity(committed.len());
             for (id, row) in committed {
-                out.push((id, self.resolve_row(row)?));
+                self.check_cancel()?;
+                out.push((id, self.resolve_row_blobs_budgeted(row, &mut budget)?));
             }
             return Ok(out);
         }
@@ -2176,9 +2213,17 @@ impl<'e> Txn<'e> {
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let total_inline: usize = rows
+            .iter()
+            .map(|(_, row)| rizzdb_core::query_memory::row_entry_bytes(row))
+            .sum();
+        if total_inline > charged_inline {
+            budget.grow(total_inline - charged_inline)?;
+        }
         let mut out = Vec::with_capacity(rows.len());
         for (id, row) in rows {
-            out.push((id, self.resolve_row(row)?));
+            self.check_cancel()?;
+            out.push((id, self.resolve_row_blobs_budgeted(row, &mut budget)?));
         }
         Ok(out)
     }

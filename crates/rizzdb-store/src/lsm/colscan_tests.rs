@@ -159,6 +159,7 @@ fn scan(
                     text_filters: &[],
                     json_filters: &[],
                     json_projs: &[],
+                    resources: None,
                 },
             )
             .unwrap();
@@ -572,7 +573,7 @@ fn assert_fetch_equal(h: &H, t: Timestamp, rng: &mut ChaCha8Rng) {
             };
             let got =
                 h.f.lsm
-                    .multi_get(t, ids, projection, ReadCache::Fill)
+                    .multi_get(t, ids, projection, ReadCache::Fill, None)
                     .unwrap()
                     .into_batch()
                     .unwrap();
@@ -583,7 +584,7 @@ fn assert_fetch_equal(h: &H, t: Timestamp, rng: &mut ChaCha8Rng) {
                     .into_batch()
                     .unwrap();
             let reference =
-                h.r.multi_get(t, ids, projection, ReadCache::Fill)
+                h.r.multi_get(t, ids, projection, ReadCache::Fill, None)
                     .unwrap()
                     .into_batch()
                     .unwrap();
@@ -1249,6 +1250,7 @@ fn chunk_results(
                         text_filters: &[],
                         json_filters: &[],
                         json_projs: &[],
+                        resources: None,
                     },
                 )
                 .unwrap();
@@ -1556,6 +1558,7 @@ fn dropped_stream_counts_live_fused_checks_as_abandoned() {
                         text_filters: &[],
                         json_filters: &[],
                         json_projs: &[],
+                        resources: None,
                     },
                 )
                 .unwrap();
@@ -1924,6 +1927,7 @@ fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
                     text_filters: &[],
                     json_filters: &[],
                     json_projs: &[],
+                    resources: None,
                 },
             )
             .unwrap();
@@ -1972,7 +1976,7 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
     };
     let (got, g) = cache_delta(&h, || {
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
     });
     let (per_key, p) = cache_delta(&h, || {
@@ -2007,7 +2011,7 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
         ids.dedup();
         let got =
             h.f.lsm
-                .multi_get(t, &ids, projection, ReadCache::Fill)
+                .multi_get(t, &ids, projection, ReadCache::Fill, None)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -2015,7 +2019,7 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
         assert_eq!(got.rows(), per_key.into_batch().unwrap().rows(), "at {t}");
         assert_eq!(
             got.rows(),
-            h.r.multi_get(t, &ids, projection, ReadCache::Fill)
+            h.r.multi_get(t, &ids, projection, ReadCache::Fill, None)
                 .unwrap()
                 .into_batch()
                 .unwrap()
@@ -2058,7 +2062,7 @@ fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
         };
         let got =
             h.f.lsm
-                .multi_get(t, &ids, projection, ReadCache::Fill)
+                .multi_get(t, &ids, projection, ReadCache::Fill, None)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -2090,7 +2094,7 @@ fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
     let t = ts(h.now);
     let got =
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
             .into_batch()
             .unwrap();
@@ -2128,7 +2132,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     let t = ts(h.now);
     let (got, d) = cache_delta(&h, || {
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
     });
     let got = got.into_batch().unwrap();
@@ -2164,7 +2168,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     let t = ts(h.now);
     let got =
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
             .into_batch()
             .unwrap();
@@ -2193,7 +2197,7 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
     let t = ts(h.now);
     let (got, p) = profile::capture(|| {
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
     });
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
@@ -2208,11 +2212,15 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
         def: &def,
         columns: &K,
     };
-    let (_, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, only_k, ReadCache::Fill).unwrap());
+    let (_, p) = profile::capture(|| {
+        h.f.lsm
+            .multi_get(t, &ids, only_k, ReadCache::Fill, None)
+            .unwrap()
+    });
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
     let (got, p) = profile::capture(|| {
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap()
     });
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
@@ -2223,7 +2231,7 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
     plant_low_base(&h);
     let e =
         h.f.lsm
-            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap_err();
     let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
         panic!("{e:?}")
@@ -2253,6 +2261,7 @@ fn batches(
                     text_filters: &[],
                     json_filters: &[],
                     json_projs: &[],
+                    resources: None,
                 },
             )
             .unwrap();

@@ -83,6 +83,19 @@ impl ValueChunk {
         r: Range<usize>,
         out: &mut Column,
     ) -> Result<(), rizzdb_core::DecodeError> {
+        self.decode_json_subcolumn_with_blobs(path, target, r, out, None)
+    }
+
+    /// Like [`Self::decode_json_subcolumn`], resolving out-of-row blobs through `blobs` when
+    /// provided (`ADR-0089`).
+    pub fn decode_json_subcolumn_with_blobs(
+        &self,
+        path: &str,
+        target: DataType,
+        r: Range<usize>,
+        out: &mut Column,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<(), rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Json);
         assert_eq!(out.data_type(), target);
         if r.is_empty() {
@@ -106,10 +119,11 @@ impl ValueChunk {
                 Ok(idx) => {
                     let sc = &subcols[idx];
                     if self.validity.is_none() && sc.data_type == target {
-                        return sc.chunk.decode_range(r, out, None);
+                        return sc.chunk.decode_range_with_blobs(r, out, None, blobs);
                     }
                     let mut tmp = Column::with_capacity(sc.data_type, j_end - j_start);
-                    sc.chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    sc.chunk
+                        .decode_range_with_blobs(j_start..j_end, &mut tmp, None, blobs)?;
                     let mut memo: std::collections::HashMap<(usize, usize), Value> =
                         std::collections::HashMap::new();
                     let mut lj = 0usize;
@@ -136,7 +150,7 @@ impl ValueChunk {
                         return Ok(());
                     };
                     let mut tmp = Column::with_capacity(DataType::Json, j_end - j_start);
-                    res_chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    res_chunk.decode_range_with_blobs(j_start..j_end, &mut tmp, None, blobs)?;
                     let mut memo: std::collections::HashMap<(usize, usize), Value> =
                         std::collections::HashMap::new();
                     let mut lj = 0usize;
@@ -157,7 +171,7 @@ impl ValueChunk {
             }
         }
         let mut raw = Column::with_capacity(DataType::Json, r.len());
-        self.decode_range(r, &mut raw, None)?;
+        self.decode_range_with_blobs(r, &mut raw, None, blobs)?;
         let mut memo: std::collections::HashMap<(usize, usize), Value> =
             std::collections::HashMap::new();
         for idx in 0..raw.len() {
@@ -181,6 +195,19 @@ impl ValueChunk {
         sel: &[u32],
         out: &mut Column,
     ) -> Result<(), rizzdb_core::DecodeError> {
+        self.gather_json_subcolumn_with_blobs(path, target, sel, out, None)
+    }
+
+    /// Like [`Self::gather_json_subcolumn`], resolving out-of-row blobs through `blobs` when
+    /// provided (`ADR-0089`).
+    pub fn gather_json_subcolumn_with_blobs(
+        &self,
+        path: &str,
+        target: DataType,
+        sel: &[u32],
+        out: &mut Column,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<(), rizzdb_core::DecodeError> {
         assert_eq!(self.spec.data_type, DataType::Json);
         assert_eq!(out.data_type(), target);
         if sel.is_empty() {
@@ -194,7 +221,7 @@ impl ValueChunk {
                 Ok(idx) => {
                     let sc = &subcols[idx];
                     if self.validity.is_none() && sc.data_type == target {
-                        return sc.chunk.gather(sel, out);
+                        return sc.chunk.gather_with_blobs(sel, out, blobs);
                     }
                     let mut data_sel = Vec::with_capacity(sel.len());
                     for &slot in sel {
@@ -204,7 +231,7 @@ impl ValueChunk {
                         }
                     }
                     let mut tmp = Column::with_capacity(sc.data_type, data_sel.len());
-                    sc.chunk.gather(&data_sel, &mut tmp)?;
+                    sc.chunk.gather_with_blobs(&data_sel, &mut tmp, blobs)?;
                     let mut memo: std::collections::HashMap<(usize, usize), Value> =
                         std::collections::HashMap::new();
                     let mut lj = 0usize;
@@ -238,7 +265,7 @@ impl ValueChunk {
                         }
                     }
                     let mut tmp = Column::with_capacity(DataType::Json, data_sel.len());
-                    res_chunk.gather(&data_sel, &mut tmp)?;
+                    res_chunk.gather_with_blobs(&data_sel, &mut tmp, blobs)?;
                     let mut memo: std::collections::HashMap<(usize, usize), Value> =
                         std::collections::HashMap::new();
                     let mut lj = 0usize;
@@ -254,12 +281,12 @@ impl ValueChunk {
                     return Ok(());
                 }
                 // `norm` is a parent of one or more shredded subcolumns: fall through to full
-                // canonical JSON reconstruction via `self.gather(...)`.
+                // canonical JSON reconstruction via `self.gather_with_blobs(...)`.
                 Err(_) => {}
             }
         }
         let mut raw = Column::with_capacity(DataType::Json, sel.len());
-        self.gather(sel, &mut raw)?;
+        self.gather_with_blobs(sel, &mut raw, blobs)?;
         let mut memo: std::collections::HashMap<(usize, usize), Value> =
             std::collections::HashMap::new();
         for idx in 0..raw.len() {
@@ -285,6 +312,22 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         out: Option<&mut Column>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_json_subcolumn_with_blobs(path, target, range, r, kept, out, None)
+    }
+
+    /// Like [`Self::select_json_subcolumn`], resolving out-of-row blobs through `blobs` when
+    /// provided (`ADR-0089`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_json_subcolumn_with_blobs(
+        &self,
+        path: &str,
+        target: DataType,
+        range: &ValueRange,
+        r: Range<usize>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         if r.is_empty() {
             return Ok(0);
         }
@@ -309,7 +352,7 @@ impl ValueChunk {
             }
         }
         let mut col = Column::with_capacity(target, r.len());
-        self.decode_json_subcolumn(norm, target, r.clone(), &mut col)?;
+        self.decode_json_subcolumn_with_blobs(norm, target, r.clone(), &mut col, blobs)?;
         let mut evaluated = 0u64;
         let mut out_opt = out;
         for idx in 0..col.len() {
@@ -340,13 +383,29 @@ impl ValueChunk {
         range: &ValueRange,
         sel: &[u32],
         kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_json_subcolumn_candidates_with_blobs(path, target, range, sel, kept, out, None)
+    }
+
+    /// Like [`Self::select_json_subcolumn_candidates`], resolving out-of-row blobs through `blobs`
+    /// when provided (`ADR-0089`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_json_subcolumn_candidates_with_blobs(
+        &self,
+        path: &str,
+        target: DataType,
+        range: &ValueRange,
+        sel: &[u32],
+        kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
         if sel.is_empty() || !self.json_subcolumn_may_match(path, target, range) {
             return Ok(0);
         }
         let mut col = Column::with_capacity(target, sel.len());
-        self.gather_json_subcolumn(path, target, sel, &mut col)?;
+        self.gather_json_subcolumn_with_blobs(path, target, sel, &mut col, blobs)?;
         let mut evaluated = 0u64;
         for idx in 0..col.len() {
             let v = col.get(idx);

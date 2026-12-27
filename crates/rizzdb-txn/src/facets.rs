@@ -164,6 +164,7 @@ impl Txn<'_> {
             &|| {
                 Ok(std::sync::Arc::new(crate::table::ReaderSource(
                     self.reader_of(r.table),
+                    stmt.clone(),
                 )))
             },
             stmt.get(),
@@ -370,6 +371,7 @@ impl Txn<'_> {
             &|| {
                 Ok(std::sync::Arc::new(crate::table::ReaderSource(
                     self.reader_of(s.table),
+                    stmt.clone(),
                 )))
             },
             stmt.get(),
@@ -588,6 +590,7 @@ impl Txn<'_> {
                             columns,
                         },
                         crate::table::ReadCache::Fill,
+                        Some(&stmt),
                     )?
                     .into_batch()
                     .expect("a projected read");
@@ -700,6 +703,7 @@ impl Txn<'_> {
                     &|| {
                         Ok(std::sync::Arc::new(crate::table::ReaderSource(
                             self.reader_of(r.table),
+                            stmt.clone(),
                         )))
                     },
                     self.statement().get(),

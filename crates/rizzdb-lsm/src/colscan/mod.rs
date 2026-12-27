@@ -207,6 +207,18 @@ pub trait ColumnChunks {
     ///
     /// `Unsupported` for `max == 0`; `Io`, `StorageCorrupted`.
     fn next_chunk(&mut self, max: usize) -> Result<ScanChunk>;
+
+    /// Like [`ColumnChunks::next_chunk`], additionally stopping the chunk once emitted values
+    /// reach about `byte_limit` bytes (clamped to the scan's internal ceiling) so budgeted scans
+    /// yield chunks that fit inside a tight statement memory pool (`ADR-0067`, `ADR-0089`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ColumnChunks::next_chunk`].
+    fn next_chunk_bounded(&mut self, max: usize, byte_limit: usize) -> Result<ScanChunk> {
+        let _ = byte_limit;
+        self.next_chunk(max)
+    }
 }
 
 /// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table). The
@@ -301,8 +313,9 @@ struct Out {
     row_ids: Vec<RowId>,
     columns: Vec<Column>,
     /// About the bytes of the values emitted so far; a chunk ends once it reaches
-    /// [`CHUNK_BYTES`].
+    /// `byte_limit` (at most [`CHUNK_BYTES`]).
     bytes: usize,
+    byte_limit: usize,
 }
 
 /// About the bytes of values a chunk holds before it ends, however few rows that is: wide rows
@@ -310,9 +323,9 @@ struct Out {
 const CHUNK_BYTES: usize = 4 << 20;
 
 impl Out {
-    /// Whether the chunk holds [`CHUNK_BYTES`].
+    /// Whether the chunk holds `byte_limit` (at most [`CHUNK_BYTES`]).
     fn full(&self) -> bool {
-        self.bytes >= CHUNK_BYTES
+        self.bytes >= self.byte_limit
     }
 
     /// Counts the values of one emitted row.
@@ -997,7 +1010,7 @@ impl LsmColumnScan {
                 SlotRead::Chunk(chunk) => {
                     chunk
                         .slot()
-                        .gather(&[put], &mut col)
+                        .gather_with_blobs(&[put], &mut col, self.blobs.as_deref())
                         .map_err(|r| r.into_error(|m| self.corrupt_in(i, &m)))?;
                     self.stats.values_decoded += 1;
                 }
@@ -1100,7 +1113,13 @@ impl LsmColumnScan {
                             self.stats.values_decoded += 1;
                             let p = put as usize;
                             self.stats.scan.filter_evaluations += vc
-                                .select(range, p..p + 1, &mut sel, None)
+                                .select_with_blobs(
+                                    range,
+                                    p..p + 1,
+                                    &mut sel,
+                                    None,
+                                    self.blobs.as_deref(),
+                                )
                                 .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
                         }
@@ -1121,7 +1140,13 @@ impl LsmColumnScan {
                             let mut sel = Vec::new();
                             self.stats.values_decoded += 1;
                             self.stats.scan.filter_evaluations += vc
-                                .select_text_candidates(&[put], tf, &mut sel, None)
+                                .select_text_candidates_with_blobs(
+                                    &[put],
+                                    tf,
+                                    &mut sel,
+                                    None,
+                                    self.blobs.as_deref(),
+                                )
                                 .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
                         }
@@ -1142,13 +1167,14 @@ impl LsmColumnScan {
                             let mut sel = Vec::new();
                             self.stats.values_decoded += 1;
                             self.stats.scan.filter_evaluations += vc
-                                .select_json_subcolumn_candidates(
+                                .select_json_subcolumn_candidates_with_blobs(
                                     &jf.path,
                                     jf.target_type,
                                     &jf.range,
                                     &[put],
                                     &mut sel,
                                     None,
+                                    self.blobs.as_deref(),
                                 )
                                 .map_err(|err| self.decode_err_in(src, err))?;
                             !sel.is_empty()
@@ -1195,6 +1221,10 @@ impl LsmColumnScan {
 
 impl ColumnChunks for LsmColumnScan {
     fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> {
+        self.next_chunk_bounded(max, CHUNK_BYTES)
+    }
+
+    fn next_chunk_bounded(&mut self, max: usize, byte_limit: usize) -> Result<ScanChunk> {
         // A chunk of no sequences would never end the scan.
         check_chunk_max(max)?;
         // Promote any new strings observed in the previous chunk now that the caller has dropped
@@ -1243,6 +1273,7 @@ impl ColumnChunks for LsmColumnScan {
             row_ids: Vec::with_capacity(cap),
             columns,
             bytes: 0,
+            byte_limit: byte_limit.clamp(1, CHUNK_BYTES),
         };
         let mut examined = 0;
         let mut more = true;
@@ -1335,7 +1366,9 @@ impl ColumnChunks for LsmColumnScan {
             }
             // Step 4: the slice below `b`, of at most the sequences whose output values fit in
             // the chunk (a group of wide rows is sliced, not decoded whole).
-            let room = self.slice_room(i, out.bytes)?.unwrap_or(usize::MAX);
+            let room = self
+                .slice_room(i, out.bytes, out.byte_limit)?
+                .unwrap_or(usize::MAX);
             let before = out.row_ids.len();
             let (units, through) = self.slice(i, b, (max - examined).min(room), &mut out)?;
             out.bytes = out

@@ -151,6 +151,7 @@ impl<'t> BatchStream<'t> {
             .table_def(txn.effective_catalog_version(), t)?;
         let reader = &*store.table(t).reader;
         let ts = txn.snapshot.read_ts;
+        let stmt = txn.statement();
         let (cursor, columns) = match (columns, row_path) {
             (Some(columns), false) => (
                 reader.scan(
@@ -162,6 +163,7 @@ impl<'t> BatchStream<'t> {
                         text_filters,
                         json_filters,
                         json_projs,
+                        resources: Some(stmt),
                     },
                 )?,
                 columns.to_vec(),
@@ -184,7 +186,10 @@ impl<'t> BatchStream<'t> {
                         .collect(),
                 };
                 (
-                    reader.scan(ts, crate::table::ScanRequest::rows(RowIdRange::all()))?,
+                    reader.scan(
+                        ts,
+                        crate::table::ScanRequest::rows(RowIdRange::all()).with_resources(stmt),
+                    )?,
                     columns,
                 )
             }

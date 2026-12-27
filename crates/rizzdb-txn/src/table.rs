@@ -723,6 +723,7 @@ impl TableReader for EphemeralTable {
         ids: &[RowId],
         projection: Projection<'_>,
         _cache: ReadCache,
+        _res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Fetched> {
         assert!(
             ids.windows(2).all(|w| w[0] < w[1]),
@@ -813,6 +814,7 @@ impl TableReader for EphemeralTable {
         index: IndexId,
         _range: &'a KeyRange,
         projection: Projection<'a>,
+        _res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         if !self.has_index(index) {
             return Err(Error::UnknownIndex { index });
@@ -942,7 +944,10 @@ impl TableProbe for EphemeralTable {
 
 /// Adapts `Arc<dyn TableReader>` to [`rizzdb_index::source::RowSource`] (orphan-rule bridge since
 /// `TableReader` lives in `rizzdb-store` and `RowSource` lives in `rizzdb-index`).
-pub(crate) struct ReaderSource(pub(crate) Arc<dyn TableReader>);
+pub(crate) struct ReaderSource(
+    pub(crate) Arc<dyn TableReader>,
+    pub(crate) rizzdb_core::ctx::SharedResources,
+);
 
 impl rizzdb_index::source::RowSource for ReaderSource {
     type Chunks<'a>
@@ -960,9 +965,10 @@ impl rizzdb_index::source::RowSource for ReaderSource {
     }
 
     fn rows(&self, ts: Timestamp) -> Result<ReaderRows<'_>> {
-        Ok(ReaderRows(
-            self.0.scan(ts, ScanRequest::rows(RowIdRange::all()))?,
-        ))
+        Ok(ReaderRows(self.0.scan(
+            ts,
+            ScanRequest::rows(RowIdRange::all()).with_resources(self.1.clone()),
+        )?))
     }
 
     fn rows_projected<'a>(
@@ -971,10 +977,13 @@ impl rizzdb_index::source::RowSource for ReaderSource {
         def: &'a TableDef,
         columns: &'a [ColumnId],
     ) -> Result<ReaderBatches<'a>> {
-        Ok(ReaderBatches(self.0.scan(
-            ts,
-            ScanRequest::columns(RowIdRange::all(), def, columns, &[]),
-        )?))
+        Ok(ReaderBatches(
+            self.0.scan(
+                ts,
+                ScanRequest::columns(RowIdRange::all(), def, columns, &[])
+                    .with_resources(self.1.clone()),
+            )?,
+        ))
     }
 
     fn columns(
@@ -991,6 +1000,7 @@ impl rizzdb_index::source::RowSource for ReaderSource {
                 ids,
                 Projection::Columns { def, columns },
                 ReadCache::Fill,
+                Some(&self.1),
             )?
             .into_batch()
             .expect("a projected read"))

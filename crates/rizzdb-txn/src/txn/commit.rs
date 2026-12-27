@@ -612,6 +612,7 @@ impl<'e> Txn<'e> {
                 if !need_old.is_empty() {
                     let reader = self.reader_of(table_id);
                     for chunk in need_old.chunks(4_096) {
+                        let stmt = self.statement();
                         let batch = reader
                             .multi_get(
                                 self.snapshot.read_ts,
@@ -621,6 +622,7 @@ impl<'e> Txn<'e> {
                                     columns: &proj_cols,
                                 },
                                 crate::table::ReadCache::Fill,
+                                Some(&stmt),
                             )?
                             .into_batch()
                             .expect("projected multi_get");

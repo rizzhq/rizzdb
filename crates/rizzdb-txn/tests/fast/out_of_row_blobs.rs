@@ -1076,3 +1076,478 @@ fn own_write_overlays_resolve_blobs_and_savepoint_restores_budget() {
     assert_eq!(committed_fts.rows.len(), 1);
     assert_eq!(committed_fts.rows[0].1.values()[2], Value::text(&body_own));
 }
+
+#[test]
+fn committed_projected_blob_reads_enforce_pre_io_budget_and_cancel_across_storage_modes() {
+    use rizzdb_core::ctx::{Resources, SharedResources};
+    use rizzdb_txn::{FacetRequest, FacetSelect, IndexColumn};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct BudgetRes {
+        limit: AtomicUsize,
+        used: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+
+    impl Resources for BudgetRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(Error::QueryCancelled {
+                    reason: "cancelled in test".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            self.check_cancel()?;
+            let limit = self.limit.load(Ordering::SeqCst);
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev.saturating_add(bytes) > limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: limit,
+                });
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+
+        fn remaining_bytes(&self) -> Option<usize> {
+            let limit = self.limit.load(Ordering::SeqCst);
+            Some(limit.saturating_sub(self.used.load(Ordering::SeqCst)))
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
+        let inner = Arc::new(SimVfs::new(
+            0x50B0_9001 + u64::from(storage == RowStorage::Column),
+        ));
+        let blob_reads = Arc::new(AtomicUsize::new(0));
+        let vfs = Arc::new(BlobCountingVfs {
+            inner,
+            blob_reads: Arc::clone(&blob_reads),
+        });
+        let e = Engine::create(vfs, cfg_for(storage, 64)).unwrap();
+        let mut def = wide_table("committed_blobs");
+        def.columns[2].nullable = false;
+        let (tid, _) = e.create_table(def).unwrap();
+        let (ix_ord, _) = e
+            .create_ordered_index("ix_tag_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (ix_bm_tag, _) = e.create_index("ix_tag_bm", tid, ColumnId::new(1)).unwrap();
+        let (ix_bm_body, _) = e.create_index("ix_body_bm", tid, ColumnId::new(2)).unwrap();
+        let (ix_jbm, _) = e
+            .create_json_bitmap_index("ix_doc_jbm", tid, ColumnId::new(3))
+            .unwrap();
+        let (_ix_fts, _) = e
+            .create_fulltext_index("ix_body_fts", tid, vec![ColumnId::new(2)])
+            .unwrap();
+
+        let big_body = format!("needle {}", "b".repeat(4096));
+        let big_doc = format!(r#"{{"tier":"gold","pad":"{}"}}"#, "j".repeat(4096));
+        let rid = {
+            let mut tx = e.begin();
+            let rid = tx
+                .insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(1),
+                        Value::Int64(7),
+                        Value::text(&big_body),
+                        json_val(&big_doc),
+                        Value::Null,
+                    ]),
+                )
+                .unwrap();
+            tx.commit().unwrap();
+            rid
+        };
+
+        // Flush rows into LSM runs and wait for all derived indexes to catch up.
+        for _ in 0..32 {
+            let _ = e.maintain();
+            let _ = e.maintain_storage();
+        }
+        let vis = e.visible_ts();
+        e.wait_index_ready(ix_ord, Duration::from_secs(2)).unwrap();
+        assert!(e.wait_for_index(ix_bm_tag, vis, Duration::from_secs(2)));
+        assert!(e.wait_for_index(ix_bm_body, vis, Duration::from_secs(2)));
+
+        // Pin an older snapshot before committing a second version so `D` (dirty rows
+        // requiring committed row recheck in `facet_counts_filtered` and `json_bitmap_eval`)
+        // contains `rid` at `pin`'s snapshot!
+        let pin = e.begin_read_only();
+        let big_body_v2 = format!("needle {}", "c".repeat(4096));
+        let big_doc_v2 = format!(r#"{{"tier":"silver","pad":"{}"}}"#, "k".repeat(4096));
+        {
+            let mut tx = e.begin();
+            tx.update(
+                tid,
+                rid,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(7),
+                    Value::text(&big_body_v2),
+                    json_val(&big_doc_v2),
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..32 {
+            let _ = e.maintain();
+            let _ = e.maintain_storage();
+        }
+        let vis2 = e.visible_ts();
+        assert!(e.wait_for_index(ix_bm_body, vis2, Duration::from_secs(2)));
+
+        let res = Arc::new(BudgetRes {
+            limit: AtomicUsize::new(1024),
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        });
+        let ro = e.begin_read_only();
+        let _guard = ro.enter_statement(SharedResources::new(res.clone()));
+        let _pin_guard = pin.enter_statement(SharedResources::new(res.clone()));
+        blob_reads.store(0, Ordering::SeqCst);
+
+        let body_cols = [ColumnId::new(2)];
+        // 1. BatchStream (`table_columns`) projected committed `.blb` read.
+        {
+            let mut stream = ro.table_columns(tid, &body_cols, &[]).unwrap();
+            assert!(
+                matches!(stream.next(), Some(Err(Error::MemoryBudgetExceeded { .. }))),
+                "[{label}] BatchStream must reject oversized committed .blb before VFS I/O"
+            );
+            assert_eq!(
+                blob_reads.load(Ordering::SeqCst),
+                0,
+                "[{label}] BatchStream read .blb"
+            );
+        }
+        // 2. `index_scan` projected committed `.blb` read.
+        assert!(
+            matches!(
+                ro.index_scan(ix_bm_tag, &Value::Int64(7), &body_cols),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] index_scan must reject oversized committed .blb before VFS I/O"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] index_scan read .blb"
+        );
+        // 3. `index_range_chunk_columns` projected committed `.blb` read.
+        assert!(
+            matches!(
+                ro.index_range_chunk_columns(ix_ord, &KeyRange::all(), &body_cols, 16),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] index_range_chunk_columns must reject oversized committed .blb before VFS I/O"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] index_range_chunk_columns read .blb"
+        );
+        // 4. `json_bitmap_eval` dirty committed `.blb` recheck on pinned snapshot.
+        let gold = [Value::text("gold")];
+        let jbm_got = pin.json_bitmap_eval(
+            ix_jbm,
+            &[JsonBitmapPred::Values {
+                path: "$.tier",
+                values: &gold,
+            }],
+        );
+        assert!(
+            matches!(jbm_got, Err(Error::MemoryBudgetExceeded { .. })),
+            "[{label}] json_bitmap_eval must reject oversized committed .blb before VFS I/O, got {jbm_got:?}"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] json_bitmap_eval read .blb"
+        );
+        // 5. `fts_search` committed `.blb` read.
+        let fts_got = ro.fts_search("ix_body_fts", "needle", None, 10);
+        assert!(
+            matches!(fts_got, Err(Error::MemoryBudgetExceeded { .. })),
+            "[{label}] fts_search must reject oversized committed .blb before VFS I/O, got {fts_got:?}"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] fts_search read .blb"
+        );
+        // 6. `facet_counts_filtered` dirty committed `.blb` recheck on pinned snapshot.
+        let facet_req = FacetRequest {
+            table: tid,
+            filters: vec![],
+            selections: vec![FacetSelect::new(ix_bm_tag, 0, vec![Value::Int64(7)])],
+            counts: vec![IndexColumn::new(ix_bm_body, 0)],
+            rows: None,
+            rows_not: None,
+        };
+        let facet_got = pin.facet_counts_filtered(&facet_req);
+        assert!(
+            matches!(facet_got, Err(Error::MemoryBudgetExceeded { .. })),
+            "[{label}] facet_counts_filtered must reject oversized committed .blb before VFS I/O, got {facet_got:?}"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] facet_counts_filtered read .blb"
+        );
+        // 7. `get_many_columns` projected committed `.blb` read.
+        assert!(
+            matches!(
+                ro.get_many_columns(tid, &[rid], &body_cols),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] get_many_columns must reject oversized committed .blb before VFS I/O"
+        );
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] tight budget must perform 0 .blb VFS reads"
+        );
+        assert_eq!(
+            res.used.load(Ordering::SeqCst),
+            0,
+            "[{label}] tight budget must release all reservations"
+        );
+
+        // Generous budget + cancelled statement: must reject with QueryCancelled before VFS I/O.
+        res.limit.store(1 << 20, Ordering::SeqCst);
+        res.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut stream = ro.table_columns(tid, &body_cols, &[]).unwrap();
+            assert!(matches!(
+                stream.next(),
+                Some(Err(Error::QueryCancelled { .. }))
+            ));
+        }
+        assert!(matches!(
+            ro.index_scan(ix_bm_tag, &Value::Int64(7), &[ColumnId::new(2)]),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            ro.index_range_chunk_columns(ix_ord, &KeyRange::all(), &[ColumnId::new(2)], 16),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            ro.get_many_columns(tid, &[rid], &[ColumnId::new(2)]),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert_eq!(
+            blob_reads.load(Ordering::SeqCst),
+            0,
+            "[{label}] cancelled statement must perform 0 .blb VFS reads"
+        );
+        assert_eq!(res.used.load(Ordering::SeqCst), 0);
+
+        // Uncancelled + generous budget: reads succeed and release all reservations cleanly.
+        res.cancelled.store(false, Ordering::SeqCst);
+        let batch = ro
+            .get_many_columns(tid, &[rid], &[ColumnId::new(2)])
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.columns[0].get(0), Value::text(&big_body_v2));
+        assert_eq!(res.used.load(Ordering::SeqCst), 0);
+
+        drop(_pin_guard);
+        drop(_guard);
+        drop(ro);
+        drop(pin);
+        e.close().unwrap();
+    }
+}
+
+#[test]
+fn cumulative_txn_multi_row_blob_reads_enforce_budget() {
+    use rizzdb_core::ctx::{Resources, SharedResources};
+
+    struct CapRes {
+        limit: usize,
+        used: AtomicUsize,
+    }
+
+    impl Resources for CapRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.limit,
+                });
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+
+        fn remaining_bytes(&self) -> Option<usize> {
+            Some(self.limit.saturating_sub(self.used.load(Ordering::SeqCst)))
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
+        let inner = Arc::new(SimVfs::new(
+            0x50B0_9101 + u64::from(storage == RowStorage::Column),
+        ));
+        let blob_reads = Arc::new(AtomicUsize::new(0));
+        let vfs = Arc::new(BlobCountingVfs {
+            inner,
+            blob_reads: Arc::clone(&blob_reads),
+        });
+        let e = Engine::create(vfs, cfg_for(storage, 64)).unwrap();
+        let (tid, _) = e.create_table(wide_table("cumul_blobs")).unwrap();
+
+        let mut rids = Vec::new();
+        {
+            let mut tx = e.begin();
+            for i in 0..6i64 {
+                let body = format!("row-{i}-{}", "x".repeat(600));
+                let rid = tx
+                    .insert(
+                        tid,
+                        Row::new(vec![
+                            Value::Int64(i),
+                            Value::Int64(i),
+                            Value::text(&body),
+                            Value::Null,
+                            Value::Null,
+                        ]),
+                    )
+                    .unwrap();
+                rids.push(rid);
+            }
+            tx.commit().unwrap();
+        }
+        for _ in 0..16 {
+            let _ = e.maintain();
+            let _ = e.maintain_storage();
+        }
+
+        // Budget of 1800 B fits 1–2 rows (each ~600 B blob) but rejects all 6 (~3600 B).
+        let cap = Arc::new(CapRes {
+            limit: 1800,
+            used: AtomicUsize::new(0),
+        });
+        let ro = e.begin_read_only();
+        let _guard = ro.enter_statement(SharedResources::new(cap.clone()));
+
+        // Single-row get fits within the 1800 B budget.
+        blob_reads.store(0, Ordering::SeqCst);
+        assert!(ro.get(tid, rids[0]).unwrap().is_some());
+        let reads_per_blob = blob_reads.load(Ordering::SeqCst).max(1);
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        // Multi-row readers must cumulatively enforce the 1800 B budget and stop early.
+        blob_reads.store(0, Ordering::SeqCst);
+        assert!(
+            matches!(
+                ro.get_many(tid, &rids),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] get_many must cumulatively enforce ReadBudget across rows"
+        );
+        assert!(
+            blob_reads.load(Ordering::SeqCst) < 6 * reads_per_blob,
+            "[{label}] get_many must reject before reading all 6 .blb payloads (got {}, per_blob={reads_per_blob})",
+            blob_reads.load(Ordering::SeqCst)
+        );
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        blob_reads.store(0, Ordering::SeqCst);
+        assert!(
+            matches!(
+                ro.get_many_columns(tid, &rids, &[ColumnId::new(2)]),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] get_many_columns must cumulatively enforce ReadBudget across rows"
+        );
+        assert!(
+            blob_reads.load(Ordering::SeqCst) < 6 * reads_per_blob,
+            "[{label}] get_many_columns must reject before reading all 6 .blb payloads"
+        );
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        blob_reads.store(0, Ordering::SeqCst);
+        assert!(
+            matches!(ro.scan(tid), Err(Error::MemoryBudgetExceeded { .. })),
+            "[{label}] scan must cumulatively enforce ReadBudget across rows"
+        );
+        assert!(blob_reads.load(Ordering::SeqCst) < 6 * reads_per_blob);
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        blob_reads.store(0, Ordering::SeqCst);
+        assert!(
+            matches!(
+                ro.scan_range(tid, &KeyRange::all()),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] scan_range must cumulatively enforce ReadBudget across rows"
+        );
+        assert!(blob_reads.load(Ordering::SeqCst) < 6 * reads_per_blob);
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        drop(_guard);
+        drop(ro);
+
+        // Also exercise the own-write overlay branch of `get_many_columns` and `scan_range`.
+        let mut rw = e.begin();
+        let own_rid = rw
+            .insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(99),
+                    Value::Int64(99),
+                    Value::text(&"y".repeat(600)),
+                    Value::Null,
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+        let mut all_rids = rids.clone();
+        all_rids.push(own_rid);
+        let _rw_guard = rw.enter_statement(SharedResources::new(cap.clone()));
+        assert!(matches!(
+            rw.get_many_columns(tid, &all_rids, &[ColumnId::new(2)]),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rw.scan_range(tid, &KeyRange::all()),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+
+        drop(_rw_guard);
+        drop(rw);
+        e.close().unwrap();
+    }
+}

@@ -601,6 +601,26 @@ impl Levels {
         fill_cache: bool,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        self.get_sorted_with_cache_blobs(keys, hashes, at, slots, fill_cache, None, out)
+    }
+
+    /// Like [`Levels::get_sorted_with_cache`], resolving projected out-of-row `.blb` values
+    /// through `blobs_override` when provided (`ADR-0089`).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted`, `Io`, `MemoryBudgetExceeded`, or `QueryCancelled`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn get_sorted_with_cache_blobs(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        fill_cache: bool,
+        blobs_override: Option<&dyn rizzdb_core::BlobReader>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
         let pending = |out: &[Option<_>]| -> Vec<usize> {
             (0..keys.len()).filter(|k| out[*k].is_none()).collect()
         };
@@ -609,7 +629,16 @@ impl Levels {
             if p.is_empty() {
                 return Ok(());
             }
-            run.get_sorted_with_cache(keys, hashes, &p, at, slots, fill_cache, out)?;
+            run.get_sorted_with_cache_blobs(
+                keys,
+                hashes,
+                &p,
+                at,
+                slots,
+                fill_cache,
+                blobs_override,
+                out,
+            )?;
         }
         for runs in &self.levels[1..] {
             if runs.is_empty() {
@@ -655,11 +684,21 @@ impl Levels {
                     at,
                     slots,
                     fill_cache,
+                    blobs_override,
                     out,
                 )?;
             } else {
                 for (run, group) in &run_groups {
-                    run.get_sorted_with_cache(keys, hashes, group, at, slots, fill_cache, out)?;
+                    run.get_sorted_with_cache_blobs(
+                        keys,
+                        hashes,
+                        group,
+                        at,
+                        slots,
+                        fill_cache,
+                        blobs_override,
+                        out,
+                    )?;
                 }
             }
         }
@@ -685,6 +724,7 @@ impl Levels {
         gathered_keys: &mut Vec<usize>,
         cols: &mut [rizzdb_core::Column],
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<()> {
         let pending = |resolved: &[bool]| -> Vec<usize> {
             (0..keys.len()).filter(|k| !resolved[*k]).collect()
@@ -706,6 +746,7 @@ impl Levels {
                 gathered_keys,
                 cols,
                 read,
+                blobs,
             )?;
         }
         for runs in &self.levels[1..] {
@@ -755,6 +796,7 @@ impl Levels {
                     gathered_keys,
                     cols,
                     read,
+                    blobs,
                 )?;
             } else {
                 for (run, group) in &run_groups {
@@ -770,6 +812,7 @@ impl Levels {
                         gathered_keys,
                         cols,
                         read,
+                        blobs,
                     )?;
                 }
             }

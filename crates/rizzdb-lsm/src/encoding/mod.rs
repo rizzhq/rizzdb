@@ -1899,6 +1899,7 @@ impl ValueChunk {
         inline_offsets: Option<&ForHdr>,
         inline_bytes: &Range<usize>,
         reader: Option<&SharedBlobReader>,
+        blobs_override: Option<&dyn BlobReader>,
     ) -> Result<Value, rizzdb_core::DecodeError> {
         let t = self.spec.data_type;
         let bi = Self::blob_rank_before(b, blob_bitmap, blob_rank, j);
@@ -1916,13 +1917,15 @@ impl ValueChunk {
             let kind = BlobKind::for_data_type(t).ok_or_else(|| {
                 rizzdb_core::DecodeError::Corrupt(format!("G6: BlobMixed invalid for {t:?}"))
             })?;
-            let r = reader.ok_or_else(|| {
-                rizzdb_core::DecodeError::Corrupt(format!(
-                    "G12: out-of-row BlobMixed value (file {}, offset {}) read without BlobReader",
-                    bref.file_id, bref.offset
-                ))
-            })?;
-            r.0.read_blob(kind, bref)
+            let r: &dyn BlobReader = blobs_override
+                .or_else(|| reader.map(|s| s.0.as_ref()))
+                .ok_or_else(|| {
+                    rizzdb_core::DecodeError::Corrupt(format!(
+                        "G12: out-of-row BlobMixed value (file {}, offset {}) read without BlobReader",
+                        bref.file_id, bref.offset
+                    ))
+                })?;
+            r.read_blob(kind, bref)
                 .map_err(rizzdb_core::DecodeError::from)
         } else {
             let ii = j - bi;
@@ -1981,6 +1984,16 @@ impl ValueChunk {
     ///
     /// If `i ≥ len()`.
     pub fn get(&self, i: usize) -> Result<Value, rizzdb_core::DecodeError> {
+        self.get_with_blobs(i, None)
+    }
+
+    /// Like [`Self::get`], resolving out-of-row [`Encoding::BlobMixed`] values through `blobs`
+    /// when provided (`ADR-0089`).
+    pub fn get_with_blobs(
+        &self,
+        i: usize,
+        blobs: Option<&dyn BlobReader>,
+    ) -> Result<Value, rizzdb_core::DecodeError> {
         if !self.is_valid(i) {
             return Ok(Value::Null);
         }
@@ -2110,6 +2123,7 @@ impl ValueChunk {
                 inline_offsets.as_ref(),
                 inline_bytes,
                 reader.as_ref(),
+                blobs,
             ),
         }
     }
@@ -2160,7 +2174,7 @@ impl ValueChunk {
     /// Appends data value `j` (a non-NULL slot) to a column's parts (`Column::raw_parts_mut`;
     /// the caller checks the column), checked, folding it into `fused`. On an error nothing is
     /// appended.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn push_value(
         &self,
         j: usize,
@@ -2168,6 +2182,7 @@ impl ValueChunk {
         validity: &mut Vec<bool>,
         fused: Option<&mut FusedCheck>,
         sink: &mut crate::decode_sink::BoundedDecodeSink,
+        blobs: Option<&dyn BlobReader>,
     ) -> Result<(), rizzdb_core::DecodeError> {
         let b = self.body();
         let t = self.spec.data_type;
@@ -2381,6 +2396,7 @@ impl ValueChunk {
                     inline_offsets.as_ref(),
                     inline_bytes,
                     reader.as_ref(),
+                    blobs,
                 )?;
                 if bit(b, *blob_bitmap * 8 + j) {
                     sink.charge_at_least_one(BLOB_REF_LEN)?;

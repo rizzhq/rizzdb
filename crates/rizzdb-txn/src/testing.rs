@@ -690,9 +690,10 @@ mod faulty {
             ids: &[RowId],
             projection: Projection<'_>,
             cache: ReadCache,
+            res: Option<&rizzdb_core::ctx::SharedResources>,
         ) -> Result<Fetched> {
             self.faults.check_op(ReadOp::MultiGet)?;
-            self.reader.multi_get(ts, ids, projection, cache)
+            self.reader.multi_get(ts, ids, projection, cache, res)
         }
         /// The inner table's cursor, with the read fault checked at the start and before
         /// every chunk.
@@ -774,9 +775,10 @@ mod faulty {
             index: IndexId,
             range: &'a rizzdb_core::KeyRange,
             projection: Projection<'a>,
+            res: Option<&rizzdb_core::ctx::SharedResources>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_op(ReadOp::IndexScan)?;
-            let inner = self.reader.index_range(ts, index, range, projection)?;
+            let inner = self.reader.index_range(ts, index, range, projection, res)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,

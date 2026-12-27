@@ -73,15 +73,47 @@ impl SelectPlan {
         {
             env.rc.check_cancel()?;
             let types = &self.types[..self.visible];
-            let out = match keys.as_slice() {
-                [] => None,
-                [key] => match storage.pk_point(t.table, key, &p.read)? {
-                    Some(row) => Some(p.emit_row(&row, types)?),
-                    None => None,
-                },
-                _ => p.emit(storage.pk_points(t.table, &keys, &p.read)?, types)?,
-            };
-            return Ok(Box::new(out.map(Ok).into_iter()));
+            match keys.as_slice() {
+                [] => return Ok(Box::new(std::iter::empty())),
+                [key] => {
+                    let out = match storage.pk_point(t.table, key, &p.read)? {
+                        Some(row) => Some(p.emit_row(&row, types)?),
+                        None => None,
+                    };
+                    return Ok(Box::new(out.map(Ok).into_iter()));
+                }
+                _ => {
+                    // Deduplicate keys across chunks so streaming bounded batches never emit
+                    // duplicate rows when the same key appears in multiple chunks (`ADR-0080`).
+                    let mut seen = std::collections::HashSet::with_capacity(keys.len().min(4096));
+                    let mut unique = rizzdb_core::TrackedVec::try_with_capacity_query(
+                        keys.len().min(4096),
+                        env.rc.tracked_resources(),
+                    )?;
+                    for k in keys {
+                        if seen.insert(SqlSetKey(k.clone())) {
+                            unique.try_push(k)?;
+                        }
+                    }
+                    let chunker = crate::spill::AdaptiveChunker::new(
+                        16,
+                        256,
+                        crate::spill::OUT_BATCH_BYTES,
+                        env.rc,
+                    );
+                    return Ok(Box::new(PkPointsIter {
+                        table: t.table,
+                        point: p,
+                        types,
+                        storage,
+                        rc: env.rc,
+                        keys: unique,
+                        pos: 0,
+                        chunker,
+                        failed: false,
+                    }));
+                }
+            }
         }
         let offset = self.count(&self.offset, &env, "OFFSET")?.unwrap_or(0);
         let limit = match &self.limit {

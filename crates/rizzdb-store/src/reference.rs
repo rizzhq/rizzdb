@@ -94,7 +94,9 @@ impl RefIndex {
         blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<Key> {
         if let Some(b) = blobs {
-            let resolved = crate::blobs::resolve_row_slots(row, &self.columns, b)?;
+            let mut budget = rizzdb_core::ReadBudget::default();
+            let resolved =
+                crate::blobs::resolve_row_slots_budgeted(row, &self.columns, b, &mut budget)?;
             Ok(self.prefix_of(resolved.as_ref()))
         } else {
             Ok(self.prefix_of(row))
@@ -249,16 +251,28 @@ impl Versions {
                 }
                 let old = live.map(|r| match blobs {
                     Some(b) => {
-                        let resolved = crate::blobs::resolve_row_slots(r, &idx.columns, b)
-                            .expect("blob readable during ref index check");
+                        let mut budget = rizzdb_core::ReadBudget::default();
+                        let resolved = crate::blobs::resolve_row_slots_budgeted(
+                            r,
+                            &idx.columns,
+                            b,
+                            &mut budget,
+                        )
+                        .expect("blob readable during ref index check");
                         idx.entry_of(resolved.as_ref(), id)
                     }
                     None => idx.entry_of(r, id),
                 });
                 let new = a.row.map(|r| match blobs {
                     Some(b) => {
-                        let resolved = crate::blobs::resolve_row_slots(r, &idx.columns, b)
-                            .expect("blob readable during ref index check");
+                        let mut budget = rizzdb_core::ReadBudget::default();
+                        let resolved = crate::blobs::resolve_row_slots_budgeted(
+                            r,
+                            &idx.columns,
+                            b,
+                            &mut budget,
+                        )
+                        .expect("blob readable during ref index check");
                         idx.entry_of(resolved.as_ref(), id)
                     }
                     None => idx.entry_of(r, id),
@@ -815,8 +829,9 @@ impl TableReader for RefAuthority {
         ids: &[RowId],
         projection: Projection<'_>,
         _cache: ReadCache,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Fetched> {
-        chunked::multi_get(self, ts, ids, projection)
+        chunked::multi_get(self, ts, ids, projection, res)
     }
 
     fn scan<'a>(
@@ -833,8 +848,9 @@ impl TableReader for RefAuthority {
         index: IndexId,
         range: &'a KeyRange,
         projection: Projection<'a>,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::index_range(self, ts, index, range, projection)
+        chunked::index_range(self, ts, index, range, projection, res)
     }
 }
 
@@ -977,10 +993,16 @@ impl ApplySink for RefAuthority {
         // Never perform `.blb` I/O inside the commit section (`ADR-0003`): defer backfill to
         // `backfill_index` (called by the build runner outside the commit section).
         if !(in_section && has_blob_col) {
+            let mut budget = rizzdb_core::ReadBudget::default();
             for (id, chain) in &v.rows {
                 for row in chain.iter().filter_map(|version| version.row.as_ref()) {
                     if let Some(b) = self.blob_reader.0.as_deref() {
-                        let resolved = crate::blobs::resolve_row_slots(row, &idx.columns, b)?;
+                        let resolved = crate::blobs::resolve_row_slots_budgeted(
+                            row,
+                            &idx.columns,
+                            b,
+                            &mut budget,
+                        )?;
                         idx.entries.insert(idx.entry_of(resolved.as_ref(), *id));
                     } else {
                         idx.entries.insert(idx.entry_of(row, *id));
@@ -1043,9 +1065,15 @@ impl ApplySink for RefAuthority {
             backfilled: false,
         };
         let mut keys = Vec::with_capacity(rows.len());
+        let mut budget = rizzdb_core::ReadBudget::default();
         for (id, row) in &rows {
             if let Some(b) = self.blob_reader.0.as_deref() {
-                let resolved = crate::blobs::resolve_row_slots(row, &scratch.columns, b)?;
+                let resolved = crate::blobs::resolve_row_slots_budgeted(
+                    row,
+                    &scratch.columns,
+                    b,
+                    &mut budget,
+                )?;
                 keys.push(scratch.entry_of(resolved.as_ref(), *id));
             } else {
                 keys.push(scratch.entry_of(row, *id));

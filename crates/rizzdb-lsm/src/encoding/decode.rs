@@ -79,7 +79,19 @@ impl ValueChunk {
         &self,
         r: Range<usize>,
         out: &mut Column,
+        fused: Option<&mut FusedCheck>,
+    ) -> Result<(), rizzdb_core::DecodeError> {
+        self.decode_range_with_blobs(r, out, fused, None)
+    }
+
+    /// Like [`Self::decode_range`], resolving out-of-row [`super::Encoding::BlobMixed`] values
+    /// through `blobs` when provided (`ADR-0089`).
+    pub fn decode_range_with_blobs(
+        &self,
+        r: Range<usize>,
+        out: &mut Column,
         mut fused: Option<&mut FusedCheck>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<(), rizzdb_core::DecodeError> {
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -701,7 +713,7 @@ impl ValueChunk {
             let valid = self.is_valid(i);
             let f = if folding { fused.as_deref_mut() } else { None };
             if valid {
-                if let Err(e) = self.push_value(j, data, validity, f, &mut sink) {
+                if let Err(e) = self.push_value(j, data, validity, f, &mut sink, blobs) {
                     result = Err(e);
                     break;
                 }
@@ -828,6 +840,17 @@ impl ValueChunk {
     ///
     /// If a slot is out of range.
     pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), rizzdb_core::DecodeError> {
+        self.gather_with_blobs(sel, out, None)
+    }
+
+    /// Like [`Self::gather`], resolving out-of-row [`super::Encoding::BlobMixed`] values through
+    /// `blobs` when provided (`ADR-0089`).
+    pub fn gather_with_blobs(
+        &self,
+        sel: &[u32],
+        out: &mut Column,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<(), rizzdb_core::DecodeError> {
         if let Data::DictText { k, .. } = &self.data {
             return self
                 .gather_dict_text(sel, *k, out)
@@ -999,7 +1022,8 @@ impl ValueChunk {
         for &i in sel {
             let i = i as usize;
             if self.is_valid(i) {
-                if let Err(e) = self.push_value(self.data_index(i), data, validity, None, &mut sink)
+                if let Err(e) =
+                    self.push_value(self.data_index(i), data, validity, None, &mut sink, blobs)
                 {
                     result = Err(e);
                     break;
@@ -1364,9 +1388,22 @@ impl ValueChunk {
         sel: &mut Vec<u32>,
         fused: Option<&mut FusedCheck>,
     ) -> Result<u64, rizzdb_core::DecodeError> {
+        self.select_with_blobs(range, within, sel, fused, None)
+    }
+
+    /// Like [`Self::select`], resolving out-of-row [`super::Encoding::BlobMixed`] values through
+    /// `blobs` when provided (`ADR-0089`).
+    pub fn select_with_blobs(
+        &self,
+        range: &ValueRange,
+        within: Range<usize>,
+        sel: &mut Vec<u32>,
+        fused: Option<&mut FusedCheck>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         let mut col = Column::with_capacity(self.spec.data_type, within.len());
         let start = within.start;
-        self.decode_range(within, &mut col, fused)?;
+        self.decode_range_with_blobs(within, &mut col, fused, blobs)?;
         let mut evaluations = 0;
         for i in 0..col.len() {
             if !col.validity()[i] {
