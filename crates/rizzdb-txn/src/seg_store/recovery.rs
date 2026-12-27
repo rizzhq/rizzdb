@@ -13,6 +13,7 @@ use rizzdb_core::{
     ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, TableDef, TableId, Timestamp, Value,
 };
 use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::{
@@ -112,19 +113,31 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         let mut lower = entry.replay_from;
         let base = match entry.base {
             Some(ref b) => {
-                let r = Arc::new(F::open_reader(vfs, def, &spec, b, Arc::clone(cache))?);
+                let r = Arc::new(F::open_reader(super::OpenSegParams {
+                    vfs,
+                    def,
+                    spec: &spec,
+                    seg_ref: b,
+                    cache: Arc::clone(cache),
+                })?);
                 bytes_read = bytes_read.saturating_add(b.file.len);
-                lower = F::reader_lower_ts(&r);
+                lower = r.lower_ts();
                 Some(r)
             }
             None => None,
         };
         let mut deltas = Vec::with_capacity(entry.deltas.len());
         for d in &entry.deltas {
-            let r = Arc::new(F::open_reader(vfs, def, &spec, d, Arc::clone(cache))?);
+            let r = Arc::new(F::open_reader(super::OpenSegParams {
+                vfs,
+                def,
+                spec: &spec,
+                seg_ref: d,
+                cache: Arc::clone(cache),
+            })?);
             bytes_read = bytes_read.saturating_add(d.file.len);
             if base.is_none() && deltas.is_empty() {
-                lower = F::reader_lower_ts(&r);
+                lower = r.lower_ts();
             }
             deltas.push(r);
         }
@@ -283,9 +296,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     ) -> Result<bool> {
         let mut blocked = false;
         for seg in self.active.values_mut() {
-            if F::delta_is_empty(&seg.active)
-                || !F::delta_min_ts(&seg.active).is_some_and(|m| m < ts)
-            {
+            if seg.active.is_empty() || !seg.active.min_ts().is_some_and(|m| m < ts) {
                 continue;
             }
             if !lease_has_room(manifest) {
@@ -431,10 +442,10 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                     }
                 }
                 if !changes.is_empty() {
-                    F::delta_apply_batch(&mut seg.active, ts, &changes);
+                    seg.active.apply_row_changes(ts, &changes);
                     seg.upper = seg.upper.max(ts);
                     if !derived_spill_blocked
-                        && F::delta_approx_bytes(&seg.active) >= replay_spill_bytes
+                        && seg.active.approx_bytes() >= replay_spill_bytes
                         && lease_has_room(manifest)
                     {
                         let _ =
@@ -515,8 +526,8 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                     }
                 };
 
-                if !F::delta_is_empty(&seg.active) {
-                    let active_min_ts = F::delta_min_ts(&seg.active).unwrap_or(visible_ts);
+                if !seg.active.is_empty() {
+                    let active_min_ts = seg.active.min_ts().unwrap_or(visible_ts);
                     let mut safe_spilled = Vec::new();
                     let mut same_ts_spilled = Vec::new();
                     for item in spilled {
@@ -531,33 +542,32 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                             same_ts_spilled.push(item);
                         }
                     }
-                    let as_base =
-                        !has_base && !has_deltas && F::delta_can_flush_as_base(&seg.active);
+                    let as_base = !has_base && !has_deltas && seg.active.can_flush_as_base();
                     let flush_res: Result<(FileId, IndexSegmentRef, Arc<F::Reader>)> = (|| {
                         let fid = alloc_segment_file_id(manifest)?;
-                        let seg_ref = match F::flush_delta(
+                        let seg_ref = match F::flush_delta(super::FlushSegParams {
                             vfs,
-                            fid,
-                            &seg.def,
-                            &seg.spec,
-                            &seg.active,
+                            file_id: fid,
+                            def: &seg.def,
+                            spec: &seg.spec,
+                            delta: &seg.active,
                             as_base,
-                            visible_ts,
-                            visible_ts,
-                        ) {
+                            prev_lower: visible_ts,
+                            version_horizon: visible_ts,
+                        }) {
                             Ok(r) => r,
                             Err(e) => {
                                 remove_seg_file(vfs, fid);
                                 return Err(e);
                             }
                         };
-                        let reader = match F::open_reader(
+                        let reader = match F::open_reader(super::OpenSegParams {
                             vfs,
-                            &seg.def,
-                            &seg.spec,
-                            &seg_ref,
-                            Arc::clone(cache),
-                        ) {
+                            def: &seg.def,
+                            spec: &seg.spec,
+                            seg_ref: &seg_ref,
+                            cache: Arc::clone(cache),
+                        }) {
                             Ok(r) => Arc::new(r),
                             Err(e) => {
                                 remove_seg_file(vfs, fid);
@@ -702,7 +712,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                 ) {
                     Ok(base_reader) => {
                         let base_ref = base_reader.as_ref().map(|r| {
-                            let sr = F::reader_segment_ref(r);
+                            let sr = r.segment_ref();
                             acc.staged_seg_files.push(sr.file.id);
                             acc.bytes_written = acc.bytes_written.saturating_add(sr.file.len);
                             sr
@@ -791,18 +801,18 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
         && seg.base.is_none()
         && seg.deltas.is_empty()
         && seg.spilled.is_empty()
-        && F::delta_can_flush_as_base(&seg.active);
-    let spill_ts = F::delta_max_ts(&seg.active);
-    let seg_ref = match F::flush_delta(
+        && seg.active.can_flush_as_base();
+    let spill_ts = seg.active.max_ts();
+    let seg_ref = match F::flush_delta(super::FlushSegParams {
         vfs,
-        fid,
-        &seg.def,
-        &seg.spec,
-        &seg.active,
+        file_id: fid,
+        def: &seg.def,
+        spec: &seg.spec,
+        delta: &seg.active,
         as_base,
-        seg.lower,
-        spill_ts,
-    ) {
+        prev_lower: seg.lower,
+        version_horizon: spill_ts,
+    }) {
         Ok(r) => r,
         Err(e) => {
             remove_seg_file(vfs, fid);
@@ -812,7 +822,13 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
             return Err(e);
         }
     };
-    match F::open_reader(vfs, &seg.def, &seg.spec, &seg_ref, Arc::clone(cache)) {
+    match F::open_reader(super::OpenSegParams {
+        vfs,
+        def: &seg.def,
+        spec: &seg.spec,
+        seg_ref: &seg_ref,
+        cache: Arc::clone(cache),
+    }) {
         Ok(r) => {
             seg.spilled.push((seg_ref, Arc::new(r)));
             seg.active = F::empty_delta(&seg.spec);

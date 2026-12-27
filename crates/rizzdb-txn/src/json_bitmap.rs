@@ -10,36 +10,24 @@ use rizzdb_core::{
     Timestamp, Value, ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
 };
 use rizzdb_index::pbitmap::{Candidates, DenseCandidates};
-use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::json_bitmap::{
     JsonBitmapDelta, JsonBitmapSegmentReader, JsonBitmapSnapshot, JsonBitmapStats, JsonRowChange,
     JsonSegmentExpect, PreparedJsonKeySet, flush_json_delta_to_segment, merge_json_bitmap_segments,
 };
-use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::RetireQueue;
-use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 
 use crate::seg_store::{
-    BuildContext, CapturedSegmentIndex, DEFAULT_MAX_DELTA_BYTES, LiveSegmentIndex,
+    BuildContext, CapturedSegmentIndex, LiveSegmentIndex, MIN_DERIVED_DELTA_BYTES,
     PreparedSegCommit, RecoveredSegLive, SegmentFamily, SegmentedIndexStore,
-    StagedSegmentCheckpoint, TempSegSpill, alloc_segment_file_id, remove_seg_file,
+    StagedSegmentCheckpoint, TempSegSpill, collect_clean_run_groups, decode_run_chunk,
+    finish_base_segment_reader, for_each_clean_group, run_clean_run_waves,
+    scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, Projection, RowIdRange, TableReader};
+use crate::table::{LsmStorage, TableReader};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner, Executor};
 
-/// Minimum allowed delta cap per JSON bitmap index (used under tiny memory budgets / tests).
-const MIN_JSON_DELTA_BYTES: u64 = 32 * 1024;
-
-/// Computes the per-index in-memory delta cap for JSON bitmap indexes from `LsmConfig`.
-pub(crate) fn json_max_delta_bytes(memtable_bytes: u64, memory_budget: u64) -> u64 {
-    let by_mem = memtable_bytes / 2;
-    let by_budget = memory_budget / 8;
-    by_mem
-        .min(by_budget)
-        .clamp(MIN_JSON_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES)
-}
+pub(crate) use crate::seg_store::derived_max_delta_bytes as json_max_delta_bytes;
 
 /// One predicate evaluated against a live [`rizzdb_core::IndexKind::JsonBitmap`] index.
 #[derive(Clone, Debug)]
@@ -102,162 +90,59 @@ impl SegmentFamily for JsonBitmapFamily {
         JsonBitmapDelta::empty()
     }
 
-    fn delta_is_empty(delta: &Self::Delta) -> bool {
-        delta.is_empty()
-    }
-
-    fn delta_approx_bytes(delta: &Self::Delta) -> u64 {
-        delta.approx_bytes()
-    }
-
-    fn delta_min_ts(delta: &Self::Delta) -> Option<Timestamp> {
-        (!delta.is_empty()).then_some(delta.min_ts)
-    }
-
-    fn delta_max_ts(delta: &Self::Delta) -> Timestamp {
-        delta.max_ts
-    }
-
-    fn delta_can_flush_as_base(delta: &Self::Delta) -> bool {
-        delta.live_del.is_empty() && delta.overflow_any_del.is_empty() && delta.del.is_empty()
-    }
-
-    fn delta_apply_batch(
-        delta: &mut Self::Delta,
-        commit_ts: Timestamp,
-        changes: &[Self::RowChange],
-    ) {
-        for ch in changes {
-            delta.apply_row_change(commit_ts, ch);
-        }
-    }
-
-    fn delta_prune_horizon(delta: &mut Self::Delta, horizon: Timestamp) -> bool {
-        let before = delta.dirty_by_ts.len();
-        delta.prune_dirty_up_to(horizon);
-        delta.dirty_by_ts.len() != before
-    }
-
-    fn new_metrics(_spec: &Self::Spec) -> Self::Metrics {}
-
-    fn record_batch_metrics(
-        _metrics: &Self::Metrics,
-        _spec: &Self::Spec,
-        _changes: &[Self::RowChange],
-        _meta: &Self::ChangeMeta,
-    ) {
-    }
-
-    fn record_prebuilt_metrics(_metrics: &Self::Metrics, _meta: &Self::PrebuiltMeta) {}
-
-    fn make_snapshot(
-        def: &IndexDef,
-        &column: &Self::Spec,
-        base: Option<Arc<Self::Reader>>,
-        deltas: Vec<Arc<Self::Reader>>,
-        frozen: Vec<Arc<Self::Delta>>,
-        active: Self::Delta,
-        lower: Timestamp,
-        upper: Timestamp,
-    ) -> Self::Snapshot {
+    fn make_snapshot(p: crate::seg_store::SnapshotParts<'_, Self>) -> Self::Snapshot {
         JsonBitmapSnapshot {
-            index: def.id,
-            table: def.table,
-            column,
-            base,
-            deltas,
-            frozen,
-            active,
-            lower,
-            upper,
+            index: p.def.id,
+            table: p.def.table,
+            column: *p.spec,
+            base: p.base,
+            deltas: p.deltas,
+            frozen: p.frozen,
+            active: p.active,
+            lower: p.lower,
+            upper: p.upper,
         }
     }
 
-    fn reader_file_id(reader: &Self::Reader) -> FileId {
-        reader.segment_ref().file.id
-    }
-
-    fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef {
-        reader.segment_ref()
-    }
-
-    fn reader_lower_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().lower_ts
-    }
-
-    fn reader_min_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().min_ts
-    }
-
-    fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue) {
-        reader.defer_retire(queue);
-    }
-
-    fn reader_metadata_bytes(reader: &Self::Reader) -> u64 {
-        reader.meta().memory_bytes()
-    }
-
-    fn open_reader(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        &column: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        cache: Arc<dyn SegmentCache>,
-    ) -> Result<Self::Reader> {
+    fn open_reader(p: crate::seg_store::OpenSegParams<'_, Self>) -> Result<Self::Reader> {
         let expect = JsonSegmentExpect {
-            index: def.id,
-            table: def.table,
-            column,
-            is_base: seg_ref.is_base,
+            index: p.def.id,
+            table: p.def.table,
+            column: *p.spec,
+            is_base: p.seg_ref.is_base,
         };
-        JsonBitmapSegmentReader::open(vfs, seg_ref, &expect, cache)
+        JsonBitmapSegmentReader::open(p.vfs, p.seg_ref, &expect, p.cache)
     }
 
-    fn flush_delta(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        &column: &Self::Spec,
-        delta: &Self::Delta,
-        as_base: bool,
-        prev_lower: Timestamp,
-        version_horizon: Timestamp,
-    ) -> Result<IndexSegmentRef> {
+    fn flush_delta(p: crate::seg_store::FlushSegParams<'_, Self>) -> Result<IndexSegmentRef> {
         flush_json_delta_to_segment(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            column,
-            delta,
-            as_base,
-            prev_lower,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            *p.spec,
+            p.delta,
+            p.as_base,
+            p.prev_lower,
+            p.version_horizon,
         )
     }
 
     fn merge_segments(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        &column: &Self::Spec,
-        base: Option<&Self::Reader>,
-        deltas: &[Arc<Self::Reader>],
-        as_base: bool,
-        version_horizon: Timestamp,
+        p: crate::seg_store::MergeSegParams<'_, Self>,
     ) -> Result<(IndexSegmentRef, Timestamp)> {
         let seg_ref = merge_json_bitmap_segments(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            column,
-            base,
-            deltas,
-            as_base,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            *p.spec,
+            p.base,
+            p.deltas,
+            p.as_base,
+            p.version_horizon,
         )?;
-        Ok((seg_ref, version_horizon))
+        Ok((seg_ref, p.version_horizon))
     }
 
     fn spec_from_def(def: &IndexDef, _table_def: &TableDef) -> Option<Self::Spec> {
@@ -336,7 +221,7 @@ impl SegmentFamily for JsonBitmapFamily {
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
         const MIN_JSON_BUILD_BYTES: u64 = 64 * 1024;
-        let max_spill_cap = ctx.max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
+        let max_spill_cap = ctx.max_delta_bytes.max(MIN_DERIVED_DELTA_BYTES);
         let (consumer, _initial_cap) = ctx.maintenance_budget(max_spill_cap, MIN_JSON_BUILD_BYTES);
         let mut delta = JsonBitmapDelta::empty();
         let mut spill =
@@ -375,14 +260,18 @@ impl SegmentFamily for JsonBitmapFamily {
         let base_ref = if spill.is_empty() {
             delta.min_ts = at_ts;
             delta.max_ts = at_ts;
-            let fid = alloc_segment_file_id(ctx.manifest)?;
-            match Self::flush_delta(ctx.vfs, fid, def, &column, &delta, true, at_ts, at_ts) {
-                Ok(r) => r,
-                Err(e) => {
-                    remove_seg_file(ctx.vfs, fid);
-                    return Err(e);
-                }
-            }
+            write_single_base_segment(ctx, |vfs, fid| {
+                Self::flush_delta(crate::seg_store::FlushSegParams {
+                    vfs,
+                    file_id: fid,
+                    def,
+                    spec: &column,
+                    delta: &delta,
+                    as_base: true,
+                    prev_lower: at_ts,
+                    version_horizon: at_ts,
+                })
+            })?
         } else {
             if !delta.is_empty() {
                 delta.min_ts = at_ts;
@@ -392,7 +281,7 @@ impl SegmentFamily for JsonBitmapFamily {
             spill.finish_base()?
         };
 
-        crate::seg_store::finish_base_segment_reader::<Self>(ctx, def, &column, base_ref)
+        finish_base_segment_reader::<Self>(ctx, def, &column, base_ref)
     }
 
     fn extract_recovery_change(
@@ -433,7 +322,7 @@ impl SegmentFamily for JsonBitmapFamily {
     }
 
     fn min_delta_bytes() -> u64 {
-        MIN_JSON_DELTA_BYTES
+        MIN_DERIVED_DELTA_BYTES
     }
 }
 
@@ -451,18 +340,10 @@ fn build_json_from_shredded_runs(
     spill: &mut TempSegSpill<'_, JsonBitmapFamily>,
 ) -> Result<bool> {
     let slot = column.index();
-    let (Some(lsm), Ok(slot_u16)) = (lsm_storage, u16::try_from(slot)) else {
+    let Some(all_groups) = collect_clean_run_groups(lsm_storage, at_ts, &[slot]) else {
         return Ok(false);
     };
-    let Some(runs) = lsm.clean_column_runs_at(at_ts, &[slot]) else {
-        return Ok(false);
-    };
-    let mut all_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-    for run in &runs {
-        for g_idx in 0..run.group_count() {
-            all_groups.push((Arc::clone(run), g_idx));
-        }
-    }
+    let slot_u16 = slot as u16;
     if all_groups.is_empty() {
         return Ok(true);
     }
@@ -472,7 +353,7 @@ fn build_json_from_shredded_runs(
         ctx.cache.memory(),
         rizzdb_core::MemoryClass::MaintenanceRecovery,
     );
-    crate::seg_store::run_clean_run_waves(
+    run_clean_run_waves(
         ctx,
         consumer,
         executor,
@@ -521,23 +402,14 @@ fn build_json_groups_into_delta(
     max_build_bytes: u64,
     closing: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<usize> {
-    let mut doc_ids_u32: Vec<u32> = Vec::new();
     let mut row_ids: Vec<u64> = Vec::new();
     let mut non_null_ids: Vec<u64> = Vec::new();
-    let mut consumed = 0usize;
-
-    for (idx, (run, g_idx)) in groups.iter().enumerate() {
-        if closing() {
-            return Err(Error::Closed);
-        }
-        let dir = run.groups()?;
-        let g = &dir[*g_idx];
-        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
+    for_each_clean_group(groups, closing, |run, g_idx, doc_ids_u32| {
         if !doc_ids_u32.is_empty() {
             row_ids.clear();
             row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
             delta.add_live_rows_bulk(&row_ids);
-            let chunk = run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
+            let chunk = run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
             let vc = chunk.slot();
             if let Some((subcols, residual)) = vc.shredded_parts() {
                 let nn_ids: &[u64] = if vc.has_nulls() {
@@ -552,25 +424,11 @@ fn build_json_groups_into_delta(
                     &row_ids
                 };
                 for sc in subcols {
-                    let col =
-                        sc.chunk
-                            .decode_all_column()
-                            .map_err(|reason| Error::StorageCorrupted {
-                                file: run.name().to_owned(),
-                                offset: 0,
-                                reason,
-                            })?;
+                    let col = decode_run_chunk(run, sc.chunk)?;
                     delta.insert_shredded_column(sc.path, &col, nn_ids);
                 }
                 if let Some(res_vc) = residual {
-                    let res_col =
-                        res_vc
-                            .decode_all_column()
-                            .map_err(|reason| Error::StorageCorrupted {
-                                file: run.name().to_owned(),
-                                offset: 0,
-                                reason,
-                            })?;
+                    let res_col = decode_run_chunk(run, res_vc)?;
                     if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
                         for ((j_val, &valid), &id) in
                             v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
@@ -582,13 +440,7 @@ fn build_json_groups_into_delta(
                     }
                 }
             } else {
-                let col = vc
-                    .decode_all_column()
-                    .map_err(|reason| Error::StorageCorrupted {
-                        file: run.name().to_owned(),
-                        offset: 0,
-                        reason,
-                    })?;
+                let col = decode_run_chunk(run, vc)?;
                 if let rizzdb_core::ColumnVec::Json(v) = col.data() {
                     for ((j_val, &valid), &id) in
                         v.iter().zip(col.validity().iter()).zip(row_ids.iter())
@@ -600,12 +452,8 @@ fn build_json_groups_into_delta(
                 }
             }
         }
-        consumed = idx + 1;
-        if delta.approx_bytes() >= max_build_bytes {
-            break;
-        }
-    }
-    Ok(consumed)
+        Ok(delta.approx_bytes() >= max_build_bytes)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,68 +469,59 @@ fn build_json_from_scan(
     spill: &mut TempSegSpill<'_, JsonBitmapFamily>,
 ) -> Result<()> {
     const MIN_JSON_SCAN_BYTES: u64 = 64 * 1024;
-    let mut mem_guard = rizzdb_core::MemoryGuard::empty(
-        ctx.cache.memory(),
-        rizzdb_core::MemoryClass::MaintenanceRecovery,
-    );
     let cols = [column];
-    let mut cursor = reader.scan(
-        at_ts,
-        crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &cols, &[]),
-    )?;
     let batch_rows = ctx.work_batch.clamp(1, 4_096);
-    loop {
-        ctx.check_closing()?;
-        ctx.maybe_spill_concurrent_deltas()?;
-        let cur_cap = consumer.fair_budget(MIN_JSON_SCAN_BYTES).min(spill_cap);
-        let chunk = cursor.next_chunk(batch_rows)?;
-        let batch = chunk
-            .fetched
-            .into_batch()
-            .expect("a projected read gives a batch");
-        let col = &batch.columns[0];
-        let validity = col.validity();
-        match col.data() {
-            rizzdb_core::ColumnVec::Json(v) => {
-                for (j, row_id) in batch.row_ids.iter().enumerate() {
-                    let json = validity[j].then_some(&v[j]);
-                    delta.apply_row_change(
-                        at_ts,
-                        &JsonRowChange {
-                            row_id: row_id.sequence,
-                            old: None,
-                            new: Some(PreparedJsonKeySet::from_json(json)),
-                        },
-                    );
+    scan_table_columns_bounded(
+        ctx,
+        consumer,
+        reader,
+        table_def,
+        &cols,
+        at_ts,
+        batch_rows,
+        MIN_JSON_SCAN_BYTES,
+        spill_cap,
+        |batch, cur_cap, mem_guard| {
+            let col = &batch.columns[0];
+            let validity = col.validity();
+            match col.data() {
+                rizzdb_core::ColumnVec::Json(v) => {
+                    for (j, row_id) in batch.row_ids.iter().enumerate() {
+                        let json = validity[j].then_some(&v[j]);
+                        delta.apply_row_change(
+                            at_ts,
+                            &JsonRowChange {
+                                row_id: row_id.sequence,
+                                old: None,
+                                new: Some(PreparedJsonKeySet::from_json(json)),
+                            },
+                        );
+                    }
+                }
+                _ => {
+                    for (j, row_id) in batch.row_ids.iter().enumerate() {
+                        let val = col.get(j);
+                        delta.apply_row_change(
+                            at_ts,
+                            &JsonRowChange {
+                                row_id: row_id.sequence,
+                                old: None,
+                                new: Some(PreparedJsonKeySet::from_value(&val)),
+                            },
+                        );
+                    }
                 }
             }
-            _ => {
-                for (j, row_id) in batch.row_ids.iter().enumerate() {
-                    let val = col.get(j);
-                    delta.apply_row_change(
-                        at_ts,
-                        &JsonRowChange {
-                            row_id: row_id.sequence,
-                            old: None,
-                            new: Some(PreparedJsonKeySet::from_value(&val)),
-                        },
-                    );
-                }
+            let est = delta.approx_bytes();
+            if est >= cur_cap || !mem_guard.try_resize(est) {
+                delta.min_ts = at_ts;
+                delta.max_ts = at_ts;
+                mem_guard.clear();
+                spill.spill_delta(delta)?;
             }
-        }
-        let est = delta.approx_bytes();
-        if est >= cur_cap || !mem_guard.try_resize(est) {
-            delta.min_ts = at_ts;
-            delta.max_ts = at_ts;
-            mem_guard.clear();
-            spill.spill_delta(delta)?;
-        }
-        if !chunk.more {
-            break;
-        }
-    }
-    mem_guard.clear();
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 impl EngineInner {
@@ -727,18 +566,8 @@ impl Engine {
     ///
     /// `InvalidQuery` / `UnknownIndex` if `index_name` is not a live JSON bitmap index.
     pub fn json_bitmap_stats(&self, index_name: &str) -> Result<JsonBitmapStats> {
-        let ro = self.begin_read_only();
-        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
-            message: format!("unknown json bitmap index {index_name:?}"),
-        })?;
-        let live = self
-            .inner
-            .json_bitmaps
-            .get(idx_id)
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let snap = live
-            .load_snapshot()
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let snap =
+            self.load_live_seg_snapshot(&self.inner.json_bitmaps, "json bitmap", index_name)?;
         Ok(snap.stats())
     }
 }
@@ -811,64 +640,34 @@ impl crate::Txn<'_> {
         column: ColumnId,
         budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
-        let mut bm = Candidates::new();
-        let mut map = HashMap::new();
         let table_def = self.table_def_unguarded(table)?;
-        let mut iter = self.state.overlay.table_iter(table)?;
-        let mut seen = 0usize;
-        while let Some((id, op)) = iter.next_entry()? {
-            if (seen & 0xff) == 0 {
-                self.check_cancel()?;
-            }
-            seen += 1;
-            bm.insert(id.sequence);
-            let val = match op.as_ref() {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    let v = self
-                        .resolve_slot_budgeted(row, &table_def, column, budget)?
-                        .into_owned();
-                    Some(v)
-                }
+        self.collect_own_overlay(table, budget, |op, b| {
+            let val = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => Some(
+                    self.resolve_slot_budgeted(row, &table_def, column, b)?
+                        .into_owned(),
+                ),
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
-            budget.grow(32)?;
-            map.insert(id.sequence, val);
-        }
-        Ok((bm, map))
+            b.grow(32)?;
+            Ok(val)
+        })
     }
 
-    /// Evaluates a conjunction of [`JsonBitmapPred`]s on `index` at the transaction's snapshot
-    /// with uncommitted writes overlaid, returning exact matching 64-bit [`Candidates`]
-    /// (`ADR-0083`, `ADR-0049`).
-    ///
-    /// # Errors
-    ///
-    /// `UnknownIndex`, `InvalidQuery`, `NotCovered`, `SnapshotTooOld`, or storage read errors.
     fn load_covered_json_bitmap_snapshot(
         &self,
         index: IndexId,
         table: TableId,
         staged_dropped: bool,
     ) -> Result<Arc<JsonBitmapSnapshot>> {
-        let read_ts = self.snapshot.read_ts;
-        let not_covered = || Error::NotCovered {
+        self.load_covered_seg_snapshot(
+            &self.engine.json_bitmaps,
+            index,
             table,
-            requested: read_ts,
-            coverage: None,
-        };
-        if staged_dropped || self.is_staged_index(index) {
-            return Err(not_covered());
-        }
-        let live = self
-            .engine
-            .json_bitmaps
-            .get(index)
-            .ok_or_else(not_covered)?;
-        let snap = live.load_snapshot().ok_or_else(not_covered)?;
-        if !snap.covers(read_ts) {
-            return Err(not_covered());
-        }
-        Ok(snap)
+            staged_dropped,
+            |snap, ts| snap.covers(ts),
+            |_| None,
+        )
     }
 
     fn for_each_recheck_json_row(
@@ -881,46 +680,16 @@ impl crate::Txn<'_> {
         if to_fetch.is_empty() {
             return Ok(0);
         }
-        let read_ts = self.snapshot.read_ts;
         let table_def = self.table_def_unguarded(table)?;
-        let authority = self.reader_of(table);
-        let mut chunk = Vec::with_capacity(4_096.min(to_fetch.len() as usize));
-        let mut iter = to_fetch.iter();
-        let mut rows_fetched = 0usize;
-        loop {
-            chunk.clear();
-            for seq in iter.by_ref().take(4_096) {
-                chunk.push(RowId::new(seq));
-            }
-            if chunk.is_empty() {
-                break;
-            }
-            self.check_cancel()?;
-            let batch = authority
-                .multi_get(
-                    read_ts,
-                    &chunk,
-                    Projection::Columns {
-                        def: &table_def,
-                        columns: &[col],
-                    },
-                    crate::table::ReadCache::Fill,
-                )?
-                .into_batch()
-                .ok_or_else(|| Error::StorageCorrupted {
-                    file: format!("table {table}"),
-                    offset: 0,
-                    reason: "projected multi_get did not return column batch".to_owned(),
-                })?;
-            rows_fetched = rows_fetched.saturating_add(batch.row_ids.len());
+        self.for_each_recheck_batch(table, &table_def, &[col], to_fetch, 4_096, |batch| {
             for (r, &row_id) in batch.row_ids.iter().enumerate() {
                 if (r & 0x3f) == 0 {
                     self.check_cancel()?;
                 }
                 on_row(row_id, batch.columns[0].get(r))?;
             }
-        }
-        Ok(rows_fetched)
+            Ok(())
+        })
     }
 
     fn resolve_json_bitmap_meta(&self, index: IndexId) -> Result<(TableId, ColumnId, bool)> {

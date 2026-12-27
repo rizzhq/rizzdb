@@ -36,6 +36,7 @@ const SEG_ORCH_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/seg_store/mod.rs",
     "crates/rizzdb-txn/src/seg_store/lifecycle.rs",
     "crates/rizzdb-txn/src/seg_store/build.rs",
+    "crates/rizzdb-txn/src/seg_store/query.rs",
     "crates/rizzdb-txn/src/seg_store/recovery.rs",
     "crates/rizzdb-txn/src/bitmap_segments.rs",
     "crates/rizzdb-txn/src/json_bitmap.rs",

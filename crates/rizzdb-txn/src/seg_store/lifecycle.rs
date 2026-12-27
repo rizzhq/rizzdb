@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rizzdb_core::{Result, Timestamp};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::merge::{MergePlan, plan_merge};
+use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
 use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
@@ -63,7 +64,13 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             remove_seg_file(vfs, file_id);
             return Err(e);
         }
-        let reader = match F::open_reader(vfs, &live.def, &live.spec, seg_ref, self.cache()) {
+        let reader = match F::open_reader(super::OpenSegParams {
+            vfs,
+            def: &live.def,
+            spec: &live.spec,
+            seg_ref,
+            cache: self.cache(),
+        }) {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 remove_seg_file(vfs, file_id);
@@ -117,26 +124,25 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             let Some(oldest) = st.frozen.first().cloned() else {
                 return Ok(false);
             };
-            let as_base =
-                st.base.is_none() && st.deltas.is_empty() && F::delta_can_flush_as_base(&oldest);
+            let as_base = st.base.is_none() && st.deltas.is_empty() && oldest.can_flush_as_base();
             (oldest, as_base, st.lower)
         };
 
         // Ensure WAL durability reaches `delta.max_ts` before registering this segment in the
         // manifest so an unsynced async commit can never become durable only in the index.
-        lsm_env.make_durable(F::delta_max_ts(&delta))?;
+        lsm_env.make_durable(delta.max_ts())?;
 
         let file_id = alloc_segment_file_id(manifest)?;
-        let seg_ref = match F::flush_delta(
+        let seg_ref = match F::flush_delta(super::FlushSegParams {
             vfs,
             file_id,
-            &live.def,
-            &live.spec,
-            &delta,
+            def: &live.def,
+            spec: &live.spec,
+            delta: &delta,
             as_base,
             prev_lower,
             version_horizon,
-        ) {
+        }) {
             Ok(r) => r,
             Err(e) => {
                 remove_seg_file(vfs, file_id);
@@ -157,7 +163,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         else {
             return Ok(false);
         };
-        let seg_lower = F::reader_lower_ts(&reader);
+        let seg_lower = reader.lower_ts();
 
         let old_snap = {
             let mut st = engine_lock(&live.state);
@@ -202,9 +208,9 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if st.dropped || st.is_building() {
                 return Ok(false);
             }
-            let base_ref = st.base.as_ref().map(|b| F::reader_segment_ref(b));
+            let base_ref = st.base.as_ref().map(|b| b.segment_ref());
             let delta_refs: Vec<IndexSegmentRef> =
-                st.deltas.iter().map(|d| F::reader_segment_ref(d)).collect();
+                st.deltas.iter().map(|d| d.segment_ref()).collect();
             let Some(plan) = plan_merge(base_ref.as_ref(), &delta_refs) else {
                 return Ok(false);
             };
@@ -219,23 +225,23 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         };
         let mut removed_ids: Vec<FileId> = Vec::with_capacity(1 + delta_readers.len());
         if let Some(b) = merge_base {
-            removed_ids.push(F::reader_file_id(b));
+            removed_ids.push(b.file_id());
         }
         for d in &delta_readers {
-            removed_ids.push(F::reader_file_id(d));
+            removed_ids.push(d.file_id());
         }
 
         let file_id = alloc_segment_file_id(manifest)?;
-        let (seg_ref, new_lower) = match F::merge_segments(
+        let (seg_ref, new_lower) = match F::merge_segments(super::MergeSegParams {
             vfs,
             file_id,
-            &live.def,
-            &live.spec,
-            merge_base,
-            &delta_readers,
+            def: &live.def,
+            spec: &live.spec,
+            base: merge_base,
+            deltas: &delta_readers,
             as_base,
             version_horizon,
-        ) {
+        }) {
             Ok(r) => r,
             Err(e) => {
                 remove_seg_file(vfs, file_id);
@@ -261,13 +267,11 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             }
             if as_base {
                 st.base = Some(reader);
-                st.deltas
-                    .retain(|d| !removed_ids.contains(&F::reader_file_id(d)));
+                st.deltas.retain(|d| !removed_ids.contains(&d.file_id()));
             } else {
-                st.deltas
-                    .retain(|d| !removed_ids.contains(&F::reader_file_id(d)));
+                st.deltas.retain(|d| !removed_ids.contains(&d.file_id()));
                 st.deltas.push(reader);
-                st.deltas.sort_by_key(|d| F::reader_min_ts(d));
+                st.deltas.sort_by_key(|d| d.min_ts());
             }
             st.lower = st.lower.max(new_lower);
             live.publish_locked(&st)
@@ -296,8 +300,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             let mut st = engine_lock(&live.state);
             if st.dropped || st.is_building() || st.replay_from >= version_horizon {
                 None
-            } else if !F::delta_is_empty(&st.active) {
-                if F::delta_max_ts(&st.active) <= version_horizon {
+            } else if !st.active.is_empty() {
+                if st.active.max_ts() <= version_horizon {
                     let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
                     st.frozen.push(Arc::new(frozen));
                     let old = live.publish_locked(&st);
@@ -323,7 +327,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if st.dropped
                 || st.is_building()
                 || !st.frozen.is_empty()
-                || !F::delta_is_empty(&st.active)
+                || !st.active.is_empty()
                 || st.replay_from >= target
             {
                 false
@@ -448,7 +452,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 if st.dropped || st.is_building() {
                     continue;
                 }
-                if freeze_deltas && !F::delta_is_empty(&st.active) {
+                if freeze_deltas && !st.active.is_empty() {
                     let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
                     st.frozen.push(Arc::new(frozen));
                     if let Some(old) = live.publish_locked(&st) {
@@ -458,7 +462,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 let frozen_up_to: Vec<Arc<F::Delta>> = st
                     .frozen
                     .iter()
-                    .filter(|f| F::delta_max_ts(f) <= checkpoint_ts)
+                    .filter(|f| f.max_ts() <= checkpoint_ts)
                     .cloned()
                     .collect();
                 CapturedSegmentIndex {
@@ -587,7 +591,7 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
             (
                 st.frozen
                     .iter()
-                    .filter(|f| F::delta_max_ts(f) <= checkpoint_ts)
+                    .filter(|f| f.max_ts() <= checkpoint_ts)
                     .cloned()
                     .collect::<Vec<_>>(),
                 st.base.is_some(),
@@ -608,7 +612,7 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
         let to_flush: Vec<Arc<F::Delta>> = live_frozen
             .into_iter()
             .filter(|f| {
-                let mts = F::delta_max_ts(f);
+                let mts = f.max_ts();
                 mts > manifest_rf && mts <= checkpoint_ts
             })
             .collect();
@@ -648,17 +652,17 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
 
         for (i, delta) in to_flush.into_iter().enumerate() {
             let fid = alloc_segment_file_id(manifest)?;
-            let as_base = !has_base && !has_deltas && F::delta_can_flush_as_base(&delta);
-            let seg_ref = match F::flush_delta(
+            let as_base = !has_base && !has_deltas && delta.can_flush_as_base();
+            let seg_ref = match F::flush_delta(super::FlushSegParams {
                 vfs,
-                fid,
-                &self.live.def,
-                &self.live.spec,
-                &delta,
+                file_id: fid,
+                def: &self.live.def,
+                spec: &self.live.spec,
+                delta: &delta,
                 as_base,
-                lower,
+                prev_lower: lower,
                 version_horizon,
-            ) {
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     remove_seg_file(vfs, fid);
@@ -669,13 +673,13 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
                     return Err(e);
                 }
             };
-            let reader = match F::open_reader(
+            let reader = match F::open_reader(super::OpenSegParams {
                 vfs,
-                &self.live.def,
-                &self.live.spec,
-                &seg_ref,
-                Arc::clone(cache),
-            ) {
+                def: &self.live.def,
+                spec: &self.live.spec,
+                seg_ref: &seg_ref,
+                cache: Arc::clone(cache),
+            }) {
                 Ok(r) => Arc::new(r),
                 Err(e) => {
                     remove_seg_file(vfs, fid);
@@ -728,7 +732,7 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
                 return;
             }
             for (delta, seg_ref, reader) in self.flushed_frozen {
-                let seg_lower = F::reader_lower_ts(&reader);
+                let seg_lower = reader.lower_ts();
                 if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
                     st.frozen.remove(pos);
                 }

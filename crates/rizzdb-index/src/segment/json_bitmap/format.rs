@@ -987,3 +987,21 @@ pub(super) fn stream_merged_json_entries(
     }
     Ok(())
 }
+
+impl crate::segment::SegmentReader for JsonBitmapSegmentReader {
+    #[inline]
+    fn reader_info(&self) -> crate::segment::SegmentReaderInfo {
+        let m = self.meta();
+        crate::segment::SegmentReaderInfo {
+            seg_ref: self.segment_ref(),
+            lower_ts: m.lower_ts,
+            min_ts: m.min_ts,
+        }
+    }
+    fn metadata_bytes(&self) -> u64 {
+        self.meta().memory_bytes()
+    }
+    fn defer_retire(&self, queue: rizzdb_log::checkpoint::RetireQueue) {
+        Self::defer_retire(self, queue);
+    }
+}

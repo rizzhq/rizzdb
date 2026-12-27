@@ -10,37 +10,25 @@ use rizzdb_core::{
 };
 use rizzdb_index::fts::{FtsInsertScratch, PreparedFtsDoc};
 use rizzdb_index::pbitmap::Candidates;
-use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::fulltext::{
     FtsBulkBuilder64, FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader, FtsSnapshot,
     ScatteredFtsShard64, flush_fts_delta_to_segment, merge_fts_segments,
     merge_fts_segments_with_sync, write_fts_bulk_to_segment, write_fts_scattered_to_segment,
 };
-use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::RetireQueue;
-use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 
 use crate::seg_store::{
-    BuildContext, CapturedSegmentIndex, DEFAULT_MAX_DELTA_BYTES, LiveSegmentIndex,
+    BuildContext, CapturedSegmentIndex, LiveSegmentIndex, MIN_DERIVED_DELTA_BYTES,
     PreparedSegCommit, RecoveredSegLive, SegmentFamily, SegmentedIndexStore,
-    StagedSegmentCheckpoint, alloc_segment_file_id, remove_seg_file,
+    StagedSegmentCheckpoint, TempSegSpill, collect_clean_run_groups, decode_run_chunk,
+    finish_base_segment_reader, for_each_clean_group, run_clean_run_waves,
+    scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, Projection, RowIdRange, TableReader};
+use crate::table::{LsmStorage, Projection, TableReader};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner, Executor};
 
-/// Minimum allowed delta cap per full-text index (used under tiny memory budgets / tests).
-const MIN_FTS_DELTA_BYTES: u64 = 32 * 1024;
-
-/// Computes the per-index in-memory delta cap for full-text indexes from `LsmConfig`.
-pub(crate) fn fts_max_delta_bytes(memtable_bytes: u64, memory_budget: u64) -> u64 {
-    let by_mem = memtable_bytes / 2;
-    let by_budget = memory_budget / 8;
-    by_mem
-        .min(by_budget)
-        .clamp(MIN_FTS_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES)
-}
+pub(crate) use crate::seg_store::derived_max_delta_bytes as fts_max_delta_bytes;
 
 /// Summary statistics for a live [`IndexKind::Fulltext`] index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,162 +267,83 @@ impl SegmentFamily for FtsFamily {
         FtsDelta::empty()
     }
 
-    fn delta_is_empty(delta: &Self::Delta) -> bool {
-        delta.is_empty()
-    }
-
-    fn delta_approx_bytes(delta: &Self::Delta) -> u64 {
-        delta.approx_bytes()
-    }
-
-    fn delta_min_ts(delta: &Self::Delta) -> Option<Timestamp> {
-        (!delta.is_empty()).then_some(delta.min_ts)
-    }
-
-    fn delta_max_ts(delta: &Self::Delta) -> Timestamp {
-        delta.max_ts
-    }
-
-    fn delta_can_flush_as_base(delta: &Self::Delta) -> bool {
-        delta.deleted.is_empty()
-    }
-
-    fn delta_apply_batch(
-        delta: &mut Self::Delta,
-        commit_ts: Timestamp,
-        changes: &[Self::RowChange],
-    ) {
-        for ch in changes {
-            delta.apply_row_change(commit_ts, ch);
-        }
-    }
-
-    fn delta_prune_horizon(delta: &mut Self::Delta, horizon: Timestamp) -> bool {
-        let before = delta.dirty_by_ts.len();
-        delta.prune_dirty_up_to(horizon);
-        delta.dirty_by_ts.len() != before
-    }
-
-    fn new_metrics(_spec: &Self::Spec) -> Self::Metrics {}
-
-    fn record_batch_metrics(
-        _metrics: &Self::Metrics,
-        _spec: &Self::Spec,
-        _changes: &[Self::RowChange],
-        _meta: &Self::ChangeMeta,
-    ) {
-    }
-
-    fn record_prebuilt_metrics(_metrics: &Self::Metrics, _meta: &Self::PrebuiltMeta) {}
-
-    fn make_snapshot(
-        def: &IndexDef,
-        columns: &Self::Spec,
-        base: Option<Arc<Self::Reader>>,
-        deltas: Vec<Arc<Self::Reader>>,
-        frozen: Vec<Arc<Self::Delta>>,
-        active: Self::Delta,
-        lower: Timestamp,
-        upper: Timestamp,
-    ) -> Self::Snapshot {
+    fn make_snapshot(p: crate::seg_store::SnapshotParts<'_, Self>) -> Self::Snapshot {
         FtsSnapshot {
-            index: def.id,
-            table: def.table,
-            columns: columns.clone(),
-            base,
-            deltas,
-            frozen,
-            active,
-            lower,
-            upper,
+            index: p.def.id,
+            table: p.def.table,
+            columns: p.spec.clone(),
+            base: p.base,
+            deltas: p.deltas,
+            frozen: p.frozen,
+            active: p.active,
+            lower: p.lower,
+            upper: p.upper,
         }
     }
 
-    fn reader_file_id(reader: &Self::Reader) -> FileId {
-        reader.segment_ref().file.id
+    fn open_reader(p: crate::seg_store::OpenSegParams<'_, Self>) -> Result<Self::Reader> {
+        FtsSegmentReader::open(
+            p.vfs,
+            p.seg_ref,
+            &FtsSegmentExpect {
+                index: p.def.id,
+                table: p.def.table,
+                columns: p.spec.clone(),
+                is_base: p.seg_ref.is_base,
+            },
+            p.cache,
+        )
     }
 
-    fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef {
-        reader.segment_ref()
-    }
-
-    fn reader_lower_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().lower_ts
-    }
-
-    fn reader_min_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().min_ts
-    }
-
-    fn reader_metadata_bytes(reader: &Self::Reader) -> u64 {
-        reader.meta().memory_bytes()
-    }
-
-    fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue) {
-        reader.defer_retire(queue);
-    }
-
-    fn open_reader(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        columns: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        cache: Arc<dyn SegmentCache>,
-    ) -> Result<Self::Reader> {
-        let expect = FtsSegmentExpect {
-            index: def.id,
-            table: def.table,
-            columns: columns.clone(),
-            is_base: seg_ref.is_base,
-        };
-        FtsSegmentReader::open(vfs, seg_ref, &expect, cache)
-    }
-
-    fn flush_delta(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        columns: &Self::Spec,
-        delta: &Self::Delta,
-        as_base: bool,
-        prev_lower: Timestamp,
-        version_horizon: Timestamp,
-    ) -> Result<IndexSegmentRef> {
+    fn flush_delta(p: crate::seg_store::FlushSegParams<'_, Self>) -> Result<IndexSegmentRef> {
         flush_fts_delta_to_segment(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            columns,
-            delta,
-            as_base,
-            prev_lower,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            p.spec,
+            p.delta,
+            p.as_base,
+            p.prev_lower,
+            p.version_horizon,
         )
     }
 
     fn merge_segments(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        columns: &Self::Spec,
-        base: Option<&Self::Reader>,
-        deltas: &[Arc<Self::Reader>],
-        as_base: bool,
-        version_horizon: Timestamp,
+        p: crate::seg_store::MergeSegParams<'_, Self>,
     ) -> Result<(IndexSegmentRef, Timestamp)> {
         let seg_ref = merge_fts_segments(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            columns,
-            base,
-            deltas,
-            as_base,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            p.spec,
+            p.base,
+            p.deltas,
+            p.as_base,
+            p.version_horizon,
         )?;
-        Ok((seg_ref, version_horizon))
+        Ok((seg_ref, p.version_horizon))
+    }
+
+    fn merge_temp_segments(
+        p: crate::seg_store::MergeSegParams<'_, Self>,
+    ) -> Result<(IndexSegmentRef, Timestamp)> {
+        debug_assert!(p.base.is_none());
+        let seg_ref = merge_fts_segments_with_sync(
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            p.spec,
+            p.base,
+            p.deltas,
+            p.as_base,
+            p.version_horizon,
+            p.as_base,
+            true,
+        )?;
+        Ok((seg_ref, p.version_horizon))
     }
 
     fn spec_from_def(def: &IndexDef, _table_def: &TableDef) -> Option<Self::Spec> {
@@ -445,10 +354,7 @@ impl SegmentFamily for FtsFamily {
     }
 
     fn indexed_columns(_def: &IndexDef, columns: &Self::Spec) -> Vec<ColumnId> {
-        let mut cols = columns.clone();
-        cols.sort_unstable();
-        cols.dedup();
-        cols
+        columns.clone()
     }
 
     fn prepare_index_ops(
@@ -543,6 +449,16 @@ impl SegmentFamily for FtsFamily {
     ) -> Result<Option<Arc<Self::Reader>>> {
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
+        let push_scattered = |spill: &mut TempSegSpill<'_, Self>, shard: ScatteredFtsShard64| {
+            if shard.is_empty() {
+                return Ok(());
+            }
+            spill.push_written(|vfs, fid| {
+                write_fts_scattered_to_segment(
+                    vfs, fid, def.id, def.table, columns, shard, false, at_ts, false,
+                )
+            })
+        };
 
         // Route both parallel clean-run waves and the fallback row-scan builder through the
         // engine's `MemoryManager` (`MaintenanceRecovery`, `ADR-0113`) so concurrent base builds
@@ -553,23 +469,14 @@ impl SegmentFamily for FtsFamily {
             .saturating_mul(16)
             .clamp(MIN_FTS_WAVE_BYTES, 96 * 1024 * 1024);
         let (consumer, _) = ctx.maintenance_budget(max_wave_cap, MIN_FTS_WAVE_BYTES);
-        if let Some(lsm) = lsm_storage
-            && let Some(runs) = lsm.clean_column_runs_at(at_ts, &unique_slots)
-            && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
-        {
-            let mut remaining: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-            for run in runs {
-                for g_idx in 0..run.group_count() {
-                    remaining.push((Arc::clone(&run), g_idx));
-                }
-            }
+        if let Some(remaining) = collect_clean_run_groups(lsm_storage, at_ts, &unique_slots) {
             if remaining.is_empty() {
                 return Ok(None);
             }
             let mut spill =
-                DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
+                TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
             let mut single_final: Option<ScatteredFtsShard64> = None;
-            crate::seg_store::run_clean_run_waves(
+            run_clean_run_waves(
                 ctx,
                 &consumer,
                 executor,
@@ -600,107 +507,85 @@ impl SegmentFamily for FtsFamily {
                     }
                     for shard in non_empty {
                         ctx.check_closing()?;
-                        spill.push_scattered(shard)?;
+                        push_scattered(&mut spill, shard)?;
                     }
                     Ok(())
                 },
             )?;
             if let Some(shard) = single_final {
-                let fid = alloc_segment_file_id(ctx.manifest)?;
-                let base_ref = match write_fts_scattered_to_segment(
-                    ctx.vfs, fid, def.id, def.table, columns, shard, true, at_ts, true,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        remove_seg_file(ctx.vfs, fid);
-                        return Err(e);
-                    }
-                };
-                return crate::seg_store::finish_base_segment_reader::<Self>(
-                    ctx, def, columns, base_ref,
-                );
+                let base_ref = write_single_base_segment(ctx, |vfs, fid| {
+                    write_fts_scattered_to_segment(
+                        vfs, fid, def.id, def.table, columns, shard, true, at_ts, true,
+                    )
+                })?;
+                return finish_base_segment_reader::<Self>(ctx, def, columns, base_ref);
             }
             if spill.is_empty() {
                 return Ok(None);
             }
             let base_ref = spill.finish_base()?;
-            return crate::seg_store::finish_base_segment_reader::<Self>(
-                ctx, def, columns, base_ref,
-            );
+            return finish_base_segment_reader::<Self>(ctx, def, columns, base_ref);
         }
 
         // General memory-bounded spilling scan (used for row-primary tables or non-clean L0 runs).
-        let max_scan_cap = ctx.max_delta_bytes.max(MIN_FTS_DELTA_BYTES);
+        let max_scan_cap = ctx.max_delta_bytes.max(MIN_DERIVED_DELTA_BYTES);
         let mut builder = FtsBulkBuilder64::new();
-        let mut mem_guard = rizzdb_core::MemoryGuard::empty(
-            ctx.cache.memory(),
-            rizzdb_core::MemoryClass::MaintenanceRecovery,
-        );
         let mut spill =
-            DisjointFtsSpill::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
-
-        let mut cursor = reader.scan(
-            at_ts,
-            crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &unique_cols, &[]),
-        )?;
+            TempSegSpill::<Self>::new(ctx.vfs, ctx.manifest, def, columns, at_ts, ctx.cache);
         let mut title = String::new();
         let mut body = String::new();
-        loop {
-            ctx.check_closing()?;
-            ctx.maybe_spill_concurrent_deltas()?;
-            let spill_cap = consumer.fair_budget(MIN_FTS_WAVE_BYTES).min(max_scan_cap) as usize;
-            let chunk = cursor.next_chunk(4_096)?;
-            let batch = chunk
-                .fetched
-                .into_batch()
-                .expect("projected scan gives batch");
-            for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                title.clear();
-                body.clear();
-                if let Some(&col_idx) = pos_to_col.first() {
-                    append_column_text(&batch.columns[col_idx], j, &mut title);
+        scan_table_columns_bounded(
+            ctx,
+            &consumer,
+            reader,
+            table_def,
+            &unique_cols,
+            at_ts,
+            4_096,
+            MIN_FTS_WAVE_BYTES,
+            max_scan_cap,
+            |batch, cur_cap, mem_guard| {
+                let spill_cap = cur_cap as usize;
+                for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                    title.clear();
+                    body.clear();
+                    if let Some(&col_idx) = pos_to_col.first() {
+                        append_column_text(&batch.columns[col_idx], j, &mut title);
+                    }
+                    for &col_idx in pos_to_col.iter().skip(1) {
+                        append_column_text(&batch.columns[col_idx], j, &mut body);
+                    }
+                    builder.add_doc(row_id.sequence, &title, &body);
+                    let est = builder.estimated_bytes();
+                    let over_budget = est >= spill_cap || !mem_guard.try_resize(est as u64);
+                    if over_budget && !builder.is_empty() {
+                        let full = std::mem::take(&mut builder);
+                        mem_guard.clear();
+                        push_scattered(&mut spill, full.into_scattered_shard())?;
+                    }
                 }
-                for &col_idx in pos_to_col.iter().skip(1) {
-                    append_column_text(&batch.columns[col_idx], j, &mut body);
-                }
-                builder.add_doc(row_id.sequence, &title, &body);
-                let est = builder.estimated_bytes();
-                let over_budget = est >= spill_cap || !mem_guard.try_resize(est as u64);
-                if over_budget && !builder.is_empty() {
-                    let full = std::mem::take(&mut builder);
-                    mem_guard.clear();
-                    spill.push_scattered(full.into_scattered_shard())?;
-                }
-            }
-            if !chunk.more {
-                break;
-            }
-        }
-        mem_guard.clear();
+                Ok(())
+            },
+        )?;
 
         if builder.is_empty() && spill.is_empty() {
             return Ok(None);
         }
 
         let base_ref = if spill.is_empty() {
-            let fid = alloc_segment_file_id(ctx.manifest)?;
-            match write_fts_bulk_to_segment(
-                ctx.vfs, fid, def.id, def.table, columns, builder, true, at_ts, true,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    remove_seg_file(ctx.vfs, fid);
-                    return Err(e);
-                }
-            }
+            write_single_base_segment(ctx, |vfs, fid| {
+                write_fts_bulk_to_segment(
+                    vfs, fid, def.id, def.table, columns, builder, true, at_ts, true,
+                )
+            })?
         } else {
             if !builder.is_empty() {
-                spill.push_scattered(builder.into_scattered_shard())?;
+                push_scattered(&mut spill, builder.into_scattered_shard())?;
             }
             spill.finish_base()?
         };
 
-        crate::seg_store::finish_base_segment_reader::<Self>(ctx, def, columns, base_ref)
+        finish_base_segment_reader::<Self>(ctx, def, columns, base_ref)
     }
 
     fn extract_recovery_change(
@@ -763,7 +648,7 @@ impl SegmentFamily for FtsFamily {
     }
 
     fn min_delta_bytes() -> u64 {
-        MIN_FTS_DELTA_BYTES
+        MIN_DERIVED_DELTA_BYTES
     }
 }
 
@@ -905,180 +790,6 @@ impl DecodedFtsCol64 {
     }
 }
 
-/// RAII manager for disjoint temporary FTS base-build `.seg` files (`sync = false` on temporary
-/// spills and tier merges, `sync = true` on final base, `disjoint = true` to skip overwrite masks).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
-struct DisjointFtsSpill<'a> {
-    vfs: &'a dyn Vfs,
-    manifest: &'a rizzdb_sync::sync::EngineMutex<rizzdb_log::checkpoint::Checkpointer>,
-    def: &'a IndexDef,
-    columns: &'a [ColumnId],
-    at_ts: Timestamp,
-    uncached: Arc<dyn SegmentCache>,
-    segs: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>,
-}
-
-impl<'a> DisjointFtsSpill<'a> {
-    const FANIN: usize = 8;
-
-    fn new(
-        vfs: &'a dyn Vfs,
-        manifest: &'a rizzdb_sync::sync::EngineMutex<rizzdb_log::checkpoint::Checkpointer>,
-        def: &'a IndexDef,
-        columns: &'a [ColumnId],
-        at_ts: Timestamp,
-        cache: &Arc<dyn SegmentCache>,
-    ) -> Self {
-        let uncached = crate::seg_store::uncached_segment_cache(cache.memory(), cache.file_pool());
-        Self {
-            vfs,
-            manifest,
-            def,
-            columns,
-            at_ts,
-            uncached,
-            segs: Vec::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.segs.is_empty()
-    }
-
-    fn push_scattered(&mut self, shard: ScatteredFtsShard64) -> Result<()> {
-        if shard.is_empty() {
-            return Ok(());
-        }
-        let fid = alloc_segment_file_id(self.manifest)?;
-        let seg_ref = match write_fts_scattered_to_segment(
-            self.vfs,
-            fid,
-            self.def.id,
-            self.def.table,
-            self.columns,
-            shard,
-            false,
-            self.at_ts,
-            false,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                remove_seg_file(self.vfs, fid);
-                return Err(e);
-            }
-        };
-        let reader = match FtsFamily::open_reader_uncached(
-            self.vfs,
-            self.def,
-            &self.columns.to_vec(),
-            &seg_ref,
-            Arc::clone(&self.uncached),
-        ) {
-            Ok(r) => Arc::new(r),
-            Err(e) => {
-                remove_seg_file(self.vfs, fid);
-                return Err(e);
-            }
-        };
-        self.segs.push((seg_ref, reader));
-        if self.segs.len() >= Self::FANIN {
-            self.compact_tier()?;
-        }
-        Ok(())
-    }
-
-    fn compact_tier(&mut self) -> Result<()> {
-        let count = Self::FANIN.min(self.segs.len());
-        if count < 2 {
-            return Ok(());
-        }
-        let readers: Vec<Arc<FtsSegmentReader>> = self.segs[..count]
-            .iter()
-            .map(|(_, r)| Arc::clone(r))
-            .collect();
-        let fid = alloc_segment_file_id(self.manifest)?;
-        let merged_ref = match merge_fts_segments_with_sync(
-            self.vfs,
-            fid,
-            self.def.id,
-            self.def.table,
-            self.columns,
-            None,
-            &readers,
-            false,
-            self.at_ts,
-            false,
-            true,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                remove_seg_file(self.vfs, fid);
-                return Err(e);
-            }
-        };
-        let merged_reader = match FtsFamily::open_reader_uncached(
-            self.vfs,
-            self.def,
-            &self.columns.to_vec(),
-            &merged_ref,
-            Arc::clone(&self.uncached),
-        ) {
-            Ok(r) => Arc::new(r),
-            Err(e) => {
-                remove_seg_file(self.vfs, fid);
-                return Err(e);
-            }
-        };
-        drop(readers);
-        for (seg, r) in self.segs.drain(..count) {
-            drop(r);
-            remove_seg_file(self.vfs, seg.file.id);
-        }
-        self.segs.insert(0, (merged_ref, merged_reader));
-        Ok(())
-    }
-
-    fn finish_base(mut self) -> Result<IndexSegmentRef> {
-        let readers: Vec<Arc<FtsSegmentReader>> =
-            self.segs.iter().map(|(_, r)| Arc::clone(r)).collect();
-        let fid = alloc_segment_file_id(self.manifest)?;
-        let merged = merge_fts_segments_with_sync(
-            self.vfs,
-            fid,
-            self.def.id,
-            self.def.table,
-            self.columns,
-            None,
-            &readers,
-            true,
-            self.at_ts,
-            true,
-            true,
-        );
-        drop(readers);
-        for (seg, r) in self.segs.drain(..) {
-            drop(r);
-            remove_seg_file(self.vfs, seg.file.id);
-        }
-        match merged {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                remove_seg_file(self.vfs, fid);
-                Err(e)
-            }
-        }
-    }
-}
-
-impl Drop for DisjointFtsSpill<'_> {
-    fn drop(&mut self) {
-        for (seg, r) in self.segs.drain(..) {
-            drop(r);
-            remove_seg_file(self.vfs, seg.file.id);
-        }
-    }
-}
-
 fn build_fts_wave_from_groups64(
     groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
     unique_slots: &[usize],
@@ -1087,20 +798,12 @@ fn build_fts_wave_from_groups64(
     closing: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(ScatteredFtsShard64, usize, usize)> {
     let mut builder = FtsBulkBuilder64::new();
-    let mut doc_ids: Vec<u32> = Vec::new();
-    let mut consumed = 0usize;
-    for (idx, (run, g_idx)) in groups.iter().enumerate() {
-        if closing() {
-            return Err(Error::Closed);
-        }
-        let dir = run.groups()?;
-        let g = &dir[*g_idx];
-        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;
+    let consumed = for_each_clean_group(groups, closing, |run, g_idx, doc_ids| {
         if !doc_ids.is_empty() {
             let mut decoded: Vec<DecodedFtsCol64> = Vec::with_capacity(unique_slots.len());
             for &slot in unique_slots {
                 let chunk =
-                    run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+                    run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
                 let vc = chunk.slot();
                 if let Some((subcols, residual)) = vc.shredded_parts() {
                     let mut text_refs: Vec<(&str, &rizzdb_lsm::encoding::ValueChunk)> = subcols
@@ -1109,13 +812,7 @@ fn build_fts_wave_from_groups64(
                         .map(|sc| (sc.path, sc.chunk))
                         .collect();
                     if residual.is_some() && !text_refs.is_empty() {
-                        let col =
-                            vc.decode_all_column()
-                                .map_err(|reason| Error::StorageCorrupted {
-                                    file: run.name().to_owned(),
-                                    offset: 0,
-                                    reason,
-                                })?;
+                        let col = decode_run_chunk(run, vc)?;
                         decoded.push(DecodedFtsCol64::Regular(DecodedTextCol64::from_column(col)));
                     } else {
                         text_refs.sort_by(|(a, _), (b, _)| a.split('.').cmp(b.split('.')));
@@ -1136,23 +833,11 @@ fn build_fts_wave_from_groups64(
                         };
                         let mut text_subcols = Vec::with_capacity(text_refs.len());
                         for (_, sc_chunk) in text_refs {
-                            let col = sc_chunk.decode_all_column().map_err(|reason| {
-                                Error::StorageCorrupted {
-                                    file: run.name().to_owned(),
-                                    offset: 0,
-                                    reason,
-                                }
-                            })?;
+                            let col = decode_run_chunk(run, sc_chunk)?;
                             text_subcols.push(DecodedTextCol64::from_column(col));
                         }
                         let res_col = match residual {
-                            Some(r) => Some(r.decode_all_column().map_err(|reason| {
-                                Error::StorageCorrupted {
-                                    file: run.name().to_owned(),
-                                    offset: 0,
-                                    reason,
-                                }
-                            })?),
+                            Some(r) => Some(decode_run_chunk(run, r)?),
                             None => None,
                         };
                         decoded.push(DecodedFtsCol64::Shredded {
@@ -1162,13 +847,7 @@ fn build_fts_wave_from_groups64(
                         });
                     }
                 } else {
-                    let col = vc
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
+                    let col = decode_run_chunk(run, vc)?;
                     decoded.push(DecodedFtsCol64::Regular(DecodedTextCol64::from_column(col)));
                 }
             }
@@ -1181,11 +860,8 @@ fn build_fts_wave_from_groups64(
                 builder.finish_doc(u64::from(doc_id));
             }
         }
-        consumed = idx + 1;
-        if builder.estimated_bytes() >= max_build_bytes {
-            break;
-        }
-    }
+        Ok(builder.estimated_bytes() >= max_build_bytes)
+    })?;
     let est_bytes = builder.estimated_bytes();
     Ok((builder.into_scattered_shard(), consumed, est_bytes))
 }
@@ -1245,18 +921,7 @@ impl Engine {
     ///
     /// `InvalidQuery` / `UnknownIndex` if `index_name` is not a live fulltext index.
     pub fn fts_stats(&self, index_name: &str) -> Result<FtsStats> {
-        let ro = self.begin_read_only();
-        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
-            message: format!("unknown fulltext index {index_name:?}"),
-        })?;
-        let live = self
-            .inner
-            .fts
-            .get(idx_id)
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let snap = live
-            .snapshot()
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let snap = self.load_live_seg_snapshot(&self.inner.fts, "fulltext", index_name)?;
         Ok(FtsStats {
             doc_count: snap.doc_count(),
             vocab_size: snap.vocab_size(),
@@ -1273,17 +938,8 @@ impl crate::Txn<'_> {
         table: TableId,
         budget: &mut rizzdb_core::ReadBudget,
     ) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
-        let mut bm = Candidates::new();
-        let mut map = HashMap::new();
-        let mut iter = self.state.overlay.table_iter(table)?;
-        let mut seen = 0usize;
-        while let Some((id, op)) = iter.next_entry()? {
-            if (seen & 0xff) == 0 {
-                self.check_cancel()?;
-            }
-            seen += 1;
-            bm.insert(id.sequence);
-            let row = match op.as_ref() {
+        self.collect_own_overlay(table, budget, |op, b| {
+            let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
                     Some(r.clone())
                 }
@@ -1293,10 +949,9 @@ impl crate::Txn<'_> {
                 row.as_ref()
                     .map_or(0, rizzdb_core::query_memory::row_entry_bytes),
             );
-            budget.grow(entry_bytes)?;
-            map.insert(id.sequence, row);
-        }
-        Ok((bm, map))
+            b.grow(entry_bytes)?;
+            Ok(row)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1313,26 +968,19 @@ impl crate::Txn<'_> {
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let read_ts = self.snapshot.read_ts;
-        let not_covered = |cov| Error::NotCovered {
+        let snap = self.load_covered_seg_snapshot(
+            &self.engine.fts,
+            index,
             table,
-            requested: read_ts,
-            coverage: cov,
-        };
-        if self.is_staged_index(index) {
-            return Err(not_covered(None));
-        }
-        let live = self
-            .engine
-            .fts
-            .get(index)
-            .ok_or_else(|| not_covered(None))?;
-        let snap = live.snapshot().ok_or_else(|| not_covered(None))?;
-        if !snap.covers(read_ts) {
-            return Err(not_covered(Some(rizzdb_core::SnapshotInterval {
-                lower: snap.lower,
-                upper: snap.upper,
-            })));
-        }
+            false,
+            |s, ts| s.covers(ts),
+            |s| {
+                Some(rizzdb_core::SnapshotInterval {
+                    lower: s.lower,
+                    upper: s.upper,
+                })
+            },
+        )?;
 
         let mut own_budget = rizzdb_core::ReadBudget::new(self.statement());
         let (own_bm, own_map) = self.own_fts_writes(table, &mut own_budget)?;
@@ -1402,51 +1050,32 @@ impl crate::Txn<'_> {
         bm_res.grow(to_fetch.approx_bytes())?;
         if !to_fetch.is_empty() {
             let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
-            let reader = self.reader_of(table);
-            let mut chunk = Vec::with_capacity(1_024.min(to_fetch.len() as usize));
-            let mut iter = to_fetch.iter();
-            loop {
-                chunk.clear();
-                for seq in iter.by_ref().take(1_024) {
-                    chunk.push(RowId::new(seq));
-                }
-                if chunk.is_empty() {
-                    break;
-                }
-                self.check_cancel()?;
-                let batch = reader
-                    .multi_get(
-                        read_ts,
-                        &chunk,
-                        Projection::Columns {
-                            def: table_def,
-                            columns: &unique_cols,
-                        },
-                        crate::table::ReadCache::Fill,
-                    )?
-                    .into_batch()
-                    .ok_or_else(|| Error::StorageCorrupted {
-                        file: format!("table {table}"),
-                        offset: 0,
-                        reason: "projected multi_get did not return column batch".to_owned(),
-                    })?;
-                for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                    if (j & 0x3f) == 0 {
-                        self.check_cancel()?;
+            self.for_each_recheck_batch(
+                table,
+                table_def,
+                &unique_cols,
+                &to_fetch,
+                1_024,
+                |batch| {
+                    for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                        if (j & 0x3f) == 0 {
+                            self.check_cancel()?;
+                        }
+                        title.clear();
+                        body.clear();
+                        if let Some(&col_idx) = pos_to_col.first() {
+                            append_column_text(&batch.columns[col_idx], j, &mut title);
+                        }
+                        for &col_idx in pos_to_col.iter().skip(1) {
+                            append_column_text(&batch.columns[col_idx], j, &mut body);
+                        }
+                        let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
+                        overlay.insert_overlay_doc(row_id.sequence, &doc);
+                        sync_overlay_res(&overlay, &mut overlay_res)?;
                     }
-                    title.clear();
-                    body.clear();
-                    if let Some(&col_idx) = pos_to_col.first() {
-                        append_column_text(&batch.columns[col_idx], j, &mut title);
-                    }
-                    for &col_idx in pos_to_col.iter().skip(1) {
-                        append_column_text(&batch.columns[col_idx], j, &mut body);
-                    }
-                    let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
-                    overlay.insert_overlay_doc(row_id.sequence, &doc);
-                    sync_overlay_res(&overlay, &mut overlay_res)?;
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
 
         if need_matched {

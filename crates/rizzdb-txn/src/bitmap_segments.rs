@@ -5,19 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rizzdb_core::{
-    BitmapColumn, Column, ColumnId, ColumnVec, Error, IndexDef, IndexKind, Result, Row, RowId,
-    TableDef, Timestamp, Value,
+    BitmapColumn, Column, ColumnId, ColumnVec, IndexDef, IndexKind, Result, Row, RowId, TableDef,
+    Timestamp, Value,
 };
 use rizzdb_index::pbitmap::Candidates;
 use rizzdb_index::segment::bitmap::{
     BitmapSegmentExpect, BitmapSegmentReader, BitmapSegmentWriter, Polarity, PositionHeader,
 };
-use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
 use rizzdb_index::segment::eval::BitmapSnapshot;
 use rizzdb_index::segment::merge::{flush_delta_to_segment, merge_bitmap_segments};
 use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 
@@ -25,9 +23,10 @@ use crate::Executor;
 use crate::seg_store::{
     BuildContext, CapturedSegmentIndex, LiveSegmentIndex, PreparedSegCommit, RecoveredSegLive,
     SegmentFamily, SegmentedIndexStore, StagedSegmentCheckpoint, TempSegSpill,
-    alloc_segment_file_id, remove_seg_file,
+    collect_clean_run_groups, decode_run_chunk, finish_base_segment_reader, for_each_clean_group,
+    run_clean_run_waves, scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, RowIdRange, TableReader};
+use crate::table::{LsmStorage, TableReader};
 use crate::txn::WriteOp;
 
 pub(crate) use crate::seg_store::{
@@ -99,55 +98,6 @@ impl SegmentFamily for BitmapFamily {
         BitmapDelta::empty(spec.len())
     }
 
-    fn delta_is_empty(delta: &Self::Delta) -> bool {
-        delta.is_empty()
-    }
-
-    fn delta_approx_bytes(delta: &Self::Delta) -> u64 {
-        delta.approx_bytes()
-    }
-
-    fn delta_min_ts(delta: &Self::Delta) -> Option<Timestamp> {
-        delta.min_ts
-    }
-
-    fn delta_max_ts(delta: &Self::Delta) -> Timestamp {
-        delta.max_ts
-    }
-
-    fn delta_can_flush_as_base(delta: &Self::Delta) -> bool {
-        delta.live_del.is_empty() && delta.positions.iter().all(|p| p.del.is_empty())
-    }
-
-    fn delta_apply_batch(
-        delta: &mut Self::Delta,
-        commit_ts: Timestamp,
-        changes: &[Self::RowChange],
-    ) {
-        delta.apply_batch(commit_ts, changes);
-    }
-
-    fn delta_prune_horizon(delta: &mut Self::Delta, horizon: Timestamp) -> bool {
-        let mut changed = false;
-        for pos in &mut delta.positions {
-            let old_ts: Vec<Timestamp> = pos
-                .dirty_by_ts
-                .range(..=horizon)
-                .map(|(&ts, _)| ts)
-                .collect();
-            if !old_ts.is_empty() {
-                for ts in old_ts {
-                    pos.dirty_by_ts.remove(&ts);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            delta.approx_bytes = delta.recompute_approx_bytes();
-        }
-        changed
-    }
-
     fn new_metrics(spec: &Self::Spec) -> Self::Metrics {
         let n = spec.len();
         BitmapMetrics {
@@ -200,110 +150,55 @@ impl SegmentFamily for BitmapFamily {
         }
     }
 
-    fn make_snapshot(
-        def: &IndexDef,
-        spec: &Self::Spec,
-        base: Option<Arc<Self::Reader>>,
-        deltas: Vec<Arc<Self::Reader>>,
-        frozen: Vec<Arc<Self::Delta>>,
-        active: Self::Delta,
-        lower: Timestamp,
-        upper: Timestamp,
-    ) -> Self::Snapshot {
+    fn make_snapshot(p: crate::seg_store::SnapshotParts<'_, Self>) -> Self::Snapshot {
         BitmapSnapshot {
-            index: def.id,
-            table: def.table,
-            positions: spec.clone(),
-            base,
-            deltas,
-            frozen,
-            active,
-            lower,
-            upper,
+            index: p.def.id,
+            table: p.def.table,
+            positions: p.spec.clone(),
+            base: p.base,
+            deltas: p.deltas,
+            frozen: p.frozen,
+            active: p.active,
+            lower: p.lower,
+            upper: p.upper,
         }
     }
 
-    fn reader_file_id(reader: &Self::Reader) -> FileId {
-        reader.file_ref().id
-    }
-
-    fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef {
-        reader.segment_ref()
-    }
-
-    fn reader_lower_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().lower_ts
-    }
-
-    fn reader_min_ts(reader: &Self::Reader) -> Timestamp {
-        reader.meta().min_ts
-    }
-
-    fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue) {
-        reader.defer_retire(queue);
-    }
-
-    fn reader_metadata_bytes(reader: &Self::Reader) -> u64 {
-        reader.meta().memory_bytes()
-    }
-
-    fn open_reader(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        cache: Arc<dyn SegmentCache>,
-    ) -> Result<Self::Reader> {
+    fn open_reader(p: crate::seg_store::OpenSegParams<'_, Self>) -> Result<Self::Reader> {
         let expect = BitmapSegmentExpect {
-            def: def.clone(),
-            positions: spec.clone(),
+            def: p.def.clone(),
+            positions: p.spec.clone(),
         };
-        BitmapSegmentReader::open(vfs, seg_ref, &expect, cache)
+        BitmapSegmentReader::open(p.vfs, p.seg_ref, &expect, p.cache)
     }
 
-    fn flush_delta(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        delta: &Self::Delta,
-        as_base: bool,
-        prev_lower: Timestamp,
-        version_horizon: Timestamp,
-    ) -> Result<IndexSegmentRef> {
+    fn flush_delta(p: crate::seg_store::FlushSegParams<'_, Self>) -> Result<IndexSegmentRef> {
         flush_delta_to_segment(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            spec.clone(),
-            delta,
-            as_base,
-            prev_lower,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            p.spec.clone(),
+            p.delta,
+            p.as_base,
+            p.prev_lower,
+            p.version_horizon,
         )
     }
 
     fn merge_segments(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        base: Option<&Self::Reader>,
-        deltas: &[Arc<Self::Reader>],
-        as_base: bool,
-        version_horizon: Timestamp,
+        p: crate::seg_store::MergeSegParams<'_, Self>,
     ) -> Result<(IndexSegmentRef, Timestamp)> {
         merge_bitmap_segments(
-            vfs,
-            file_id,
-            def.id,
-            def.table,
-            spec.clone(),
-            base,
-            deltas,
-            as_base,
-            version_horizon,
+            p.vfs,
+            p.file_id,
+            p.def.id,
+            p.def.table,
+            p.spec.clone(),
+            p.base,
+            p.deltas,
+            p.as_base,
+            p.version_horizon,
         )
     }
 
@@ -316,10 +211,7 @@ impl SegmentFamily for BitmapFamily {
     }
 
     fn indexed_columns(def: &IndexDef, _spec: &Self::Spec) -> Vec<ColumnId> {
-        let mut cols: Vec<ColumnId> = def.bitmap_positions().iter().map(|p| p.column).collect();
-        cols.sort_unstable();
-        cols.dedup();
-        cols
+        def.bitmap_positions().iter().map(|p| p.column).collect()
     }
 
     fn prepare_index_ops(
@@ -429,49 +321,19 @@ impl SegmentFamily for BitmapFamily {
             }
             let taken = std::mem::replace(builder, BitmapBulkBuilder::new(spec.len()));
             guard.clear();
-            let fid = alloc_segment_file_id(ctx.manifest)?;
-            let seg_ref = match taken
-                .write_segment(ctx.vfs, fid, def.id, def.table, spec, false, at_ts, false)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    remove_seg_file(ctx.vfs, fid);
-                    return Err(e);
-                }
-            };
-            let r = match Self::open_reader_uncached(
-                ctx.vfs,
-                def,
-                spec,
-                &seg_ref,
-                spill.uncached_cache(),
-            ) {
-                Ok(r) => Arc::new(r),
-                Err(e) => {
-                    remove_seg_file(ctx.vfs, fid);
-                    return Err(e);
-                }
-            };
-            spill.push(seg_ref, r)
+            spill.push_written(|vfs, fid| {
+                taken.write_segment(vfs, fid, def.id, def.table, spec, false, at_ts, false)
+            })
         };
 
         let mut used_clean_runs = false;
-        if let Some(lsm) = lsm_storage
-            && let Some(runs) = lsm.clean_column_runs_at(at_ts, &proj_slots)
-            && proj_slots.iter().all(|&s| u16::try_from(s).is_ok())
-        {
+        if let Some(all_groups) = collect_clean_run_groups(lsm_storage, at_ts, &proj_slots) {
             used_clean_runs = true;
-            let mut all_groups: Vec<(Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-            for run in runs {
-                for g_idx in 0..run.group_count() {
-                    all_groups.push((Arc::clone(&run), g_idx));
-                }
-            }
             if all_groups.is_empty() {
                 return Ok(None);
             }
             let pos_owned: Vec<BitmapColumn> = positions.to_vec();
-            crate::seg_store::run_clean_run_waves(
+            run_clean_run_waves(
                 ctx,
                 &consumer,
                 executor,
@@ -510,59 +372,52 @@ impl SegmentFamily for BitmapFamily {
                 },
             )?;
         }
+        mem_guard.clear();
 
         if !used_clean_runs {
-            let mut cursor = reader.scan(
-                at_ts,
-                crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &proj_cols, &[]),
-            )?;
             let mut row_ids: Vec<u64> = Vec::new();
-            loop {
-                ctx.check_closing()?;
-                ctx.maybe_spill_concurrent_deltas()?;
-                let cur_cap = consumer
-                    .fair_budget(MIN_BITMAP_BUILD_BYTES)
-                    .min(max_spill_cap);
-                let chunk = cursor.next_chunk(ctx.work_batch)?;
-                let batch = chunk.fetched.into_batch().expect("a projected scan");
-                if !batch.row_ids.is_empty() {
-                    row_ids.clear();
-                    row_ids.extend(batch.row_ids.iter().map(|r| r.sequence));
-                    acc.add_live_rows(&row_ids);
-                    for (p_idx, pos_def) in positions.iter().enumerate() {
-                        acc.add_column_rows(p_idx, pos_def, &batch.columns[p_idx], &row_ids);
+            scan_table_columns_bounded(
+                ctx,
+                &consumer,
+                reader,
+                table_def,
+                &proj_cols,
+                at_ts,
+                ctx.work_batch,
+                MIN_BITMAP_BUILD_BYTES,
+                max_spill_cap,
+                |batch, cur_cap, guard| {
+                    if !batch.row_ids.is_empty() {
+                        row_ids.clear();
+                        row_ids.extend(batch.row_ids.iter().map(|r| r.sequence));
+                        acc.add_live_rows(&row_ids);
+                        for (p_idx, pos_def) in positions.iter().enumerate() {
+                            acc.add_column_rows(p_idx, pos_def, &batch.columns[p_idx], &row_ids);
+                        }
+                        let est = acc.approx_bytes();
+                        if est >= cur_cap || !guard.try_resize(est) {
+                            spill_bulk(&mut acc, guard, &mut spill)?;
+                        }
                     }
-                    let est = acc.approx_bytes();
-                    if est >= cur_cap || !mem_guard.try_resize(est) {
-                        spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
-                    }
-                }
-                if !chunk.more {
-                    break;
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
-        mem_guard.clear();
 
         if acc.is_empty() && spill.is_empty() {
             return Ok(None);
         }
 
         let base_ref = if spill.is_empty() {
-            let fid = alloc_segment_file_id(ctx.manifest)?;
-            match acc.write_segment(ctx.vfs, fid, def.id, def.table, spec, true, at_ts, true) {
-                Ok(r) => r,
-                Err(e) => {
-                    remove_seg_file(ctx.vfs, fid);
-                    return Err(e);
-                }
-            }
+            write_single_base_segment(ctx, |vfs, fid| {
+                acc.write_segment(vfs, fid, def.id, def.table, spec, true, at_ts, true)
+            })?
         } else {
             spill_bulk(&mut acc, &mut mem_guard, &mut spill)?;
             spill.finish_base()?
         };
 
-        crate::seg_store::finish_base_segment_reader::<Self>(ctx, def, spec, base_ref)
+        finish_base_segment_reader::<Self>(ctx, def, spec, base_ref)
     }
 
     fn extract_recovery_change(
@@ -854,39 +709,20 @@ fn build_bitmap_shard_from_groups(
     closing: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(BitmapBulkBuilder, usize)> {
     let mut builder = BitmapBulkBuilder::new(positions.len());
-    let mut doc_ids_u32: Vec<u32> = Vec::new();
     let mut row_ids: Vec<u64> = Vec::new();
-    let mut consumed = 0usize;
-    for (idx, (run, g_idx)) in groups.iter().enumerate() {
-        if closing() {
-            return Err(Error::Closed);
-        }
-        let dir = run.groups()?;
-        let g = &dir[*g_idx];
-        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids_u32)?;
+    let consumed = for_each_clean_group(groups, closing, |run, g_idx, doc_ids_u32| {
         if !doc_ids_u32.is_empty() {
             row_ids.clear();
             row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
             builder.add_live_rows(&row_ids);
             for (p_idx, (&slot, pos_def)) in proj_slots.iter().zip(positions.iter()).enumerate() {
                 let chunk =
-                    run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
-                let col =
-                    chunk
-                        .slot()
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
+                    run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+                let col = decode_run_chunk(run, chunk.slot())?;
                 builder.add_column_rows(p_idx, pos_def, &col, &row_ids);
             }
         }
-        consumed = idx + 1;
-        if builder.approx_bytes() >= max_build_bytes {
-            break;
-        }
-    }
+        Ok(builder.approx_bytes() >= max_build_bytes)
+    })?;
     Ok((builder, consumed))
 }

@@ -7,6 +7,7 @@
 
 pub(crate) mod build;
 pub(crate) mod lifecycle;
+pub(crate) mod query;
 pub(crate) mod recovery;
 #[cfg(all(test, shuttle))]
 mod shuttle_tests;
@@ -21,6 +22,7 @@ use rizzdb_core::{
     ColumnId, IndexDef, IndexId, Result, RowId, TableDef, TableId, Timestamp, Value,
 };
 use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
 use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
 use rizzdb_log::files::{FileId, FileKind, file_name};
@@ -36,15 +38,28 @@ use crate::txn::WriteOp;
 use crate::{EngineInner, Executor};
 
 pub(crate) use self::build::{
-    BuildContext, TempSegSpill, cleanup_temp_segs, finish_base_segment_reader, run_clean_run_waves,
+    BuildContext, TempSegSpill, cleanup_temp_segs, collect_clean_run_groups, decode_run_chunk,
+    finish_base_segment_reader, for_each_clean_group, run_clean_run_waves,
+    scan_table_columns_bounded, write_single_base_segment,
 };
 pub(crate) use self::lifecycle::{CapturedSegmentIndex, StagedSegmentCheckpoint};
 pub(crate) use self::recovery::{RecoveredSegLive, RecoveredSegMap};
 
 /// Default maximum in-memory delta size per segmented index before freezing for flush (4 MiB).
 pub(crate) const DEFAULT_MAX_DELTA_BYTES: u64 = 4 * 1024 * 1024;
-/// Minimum allowed delta cap (used under tiny memtable settings / tests).
+/// Minimum allowed delta cap for bitmap indexes (used under tiny memtable settings / tests).
 pub(crate) const MIN_MAX_DELTA_BYTES: u64 = 64 * 1024;
+/// Minimum allowed delta cap for derived FTS and JSON bitmap indexes.
+pub(crate) const MIN_DERIVED_DELTA_BYTES: u64 = 32 * 1024;
+
+/// Computes the per-index in-memory delta cap for derived FTS/JSON bitmap indexes from `LsmConfig`.
+pub(crate) fn derived_max_delta_bytes(memtable_bytes: u64, memory_budget: u64) -> u64 {
+    let by_mem = memtable_bytes / 2;
+    let by_budget = memory_budget / 8;
+    by_mem
+        .min(by_budget)
+        .clamp(MIN_DERIVED_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES)
+}
 
 /// Bridges `rizzdb_lsm::BlockCache` and the shared `rizzdb_log::FilePool` (`ADR-0106`) to
 /// `rizzdb_index::segment::cache::SegmentCache` without introducing a crate edge between
@@ -125,6 +140,52 @@ pub(crate) fn alloc_segment_file_id(manifest: &EngineMutex<Checkpointer>) -> Res
     c.allocate()
 }
 
+/// Bundled inputs to [`SegmentFamily::make_snapshot`].
+// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
+pub(crate) struct SnapshotParts<'a, F: SegmentFamily + ?Sized> {
+    pub(crate) def: &'a IndexDef,
+    pub(crate) spec: &'a F::Spec,
+    pub(crate) base: Option<Arc<F::Reader>>,
+    pub(crate) deltas: Vec<Arc<F::Reader>>,
+    pub(crate) frozen: Vec<Arc<F::Delta>>,
+    pub(crate) active: F::Delta,
+    pub(crate) lower: Timestamp,
+    pub(crate) upper: Timestamp,
+}
+
+/// Bundled inputs to [`SegmentFamily::open_reader`].
+pub(crate) struct OpenSegParams<'a, F: SegmentFamily + ?Sized> {
+    pub(crate) vfs: &'a dyn Vfs,
+    pub(crate) def: &'a IndexDef,
+    pub(crate) spec: &'a F::Spec,
+    pub(crate) seg_ref: &'a IndexSegmentRef,
+    pub(crate) cache: Arc<dyn SegmentCache>,
+}
+
+/// Bundled inputs to [`SegmentFamily::flush_delta`].
+pub(crate) struct FlushSegParams<'a, F: SegmentFamily + ?Sized> {
+    pub(crate) vfs: &'a dyn Vfs,
+    pub(crate) file_id: FileId,
+    pub(crate) def: &'a IndexDef,
+    pub(crate) spec: &'a F::Spec,
+    pub(crate) delta: &'a F::Delta,
+    pub(crate) as_base: bool,
+    pub(crate) prev_lower: Timestamp,
+    pub(crate) version_horizon: Timestamp,
+}
+
+/// Bundled inputs to [`SegmentFamily::merge_segments`].
+pub(crate) struct MergeSegParams<'a, F: SegmentFamily + ?Sized> {
+    pub(crate) vfs: &'a dyn Vfs,
+    pub(crate) file_id: FileId,
+    pub(crate) def: &'a IndexDef,
+    pub(crate) spec: &'a F::Spec,
+    pub(crate) base: Option<&'a F::Reader>,
+    pub(crate) deltas: &'a [Arc<F::Reader>],
+    pub(crate) as_base: bool,
+    pub(crate) version_horizon: Timestamp,
+}
+
 /// Family-specific codec, delta algebra, and base-segment build hooks for
 /// [`SegmentedIndexStore`] (`ADR-0107`).
 pub(crate) trait SegmentFamily: Send + Sync + 'static {
@@ -132,8 +193,8 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
     const INSTALL_ERR_PROBE: &'static str;
 
     type Spec: Clone + Send + Sync + 'static;
-    type Delta: Clone + Send + Sync + 'static;
-    type Reader: Send + Sync + 'static;
+    type Delta: SegmentDelta<RowChange = Self::RowChange>;
+    type Reader: SegmentReader;
     type Snapshot: Send + Sync + 'static;
     type RowChange: Clone + Send + Sync + 'static;
     type ChangeMeta: Clone + Default + Send + Sync + 'static;
@@ -141,92 +202,40 @@ pub(crate) trait SegmentFamily: Send + Sync + 'static {
     type Metrics: Default + Send + Sync + 'static;
 
     fn empty_delta(spec: &Self::Spec) -> Self::Delta;
-    fn delta_is_empty(delta: &Self::Delta) -> bool;
-    fn delta_approx_bytes(delta: &Self::Delta) -> u64;
-    fn delta_min_ts(delta: &Self::Delta) -> Option<Timestamp>;
-    fn delta_max_ts(delta: &Self::Delta) -> Timestamp;
-    fn delta_can_flush_as_base(delta: &Self::Delta) -> bool;
-    fn delta_apply_batch(
-        delta: &mut Self::Delta,
-        commit_ts: Timestamp,
-        changes: &[Self::RowChange],
-    );
-    fn delta_prune_horizon(delta: &mut Self::Delta, horizon: Timestamp) -> bool;
 
-    fn new_metrics(spec: &Self::Spec) -> Self::Metrics;
-    fn record_batch_metrics(
-        metrics: &Self::Metrics,
-        spec: &Self::Spec,
-        changes: &[Self::RowChange],
-        meta: &Self::ChangeMeta,
-    );
-    fn record_prebuilt_metrics(metrics: &Self::Metrics, meta: &Self::PrebuiltMeta);
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_snapshot(
-        def: &IndexDef,
-        spec: &Self::Spec,
-        base: Option<Arc<Self::Reader>>,
-        deltas: Vec<Arc<Self::Reader>>,
-        frozen: Vec<Arc<Self::Delta>>,
-        active: Self::Delta,
-        lower: Timestamp,
-        upper: Timestamp,
-    ) -> Self::Snapshot;
-
-    fn reader_file_id(reader: &Self::Reader) -> FileId;
-    fn reader_segment_ref(reader: &Self::Reader) -> IndexSegmentRef;
-    fn reader_lower_ts(reader: &Self::Reader) -> Timestamp;
-    fn reader_min_ts(reader: &Self::Reader) -> Timestamp;
-    fn reader_metadata_bytes(reader: &Self::Reader) -> u64;
-    fn reader_defer_retire(reader: &Self::Reader, queue: RetireQueue);
-
-    fn open_reader(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        cache: Arc<dyn SegmentCache>,
-    ) -> Result<Self::Reader>;
-
-    fn open_reader_uncached(
-        vfs: &dyn Vfs,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        seg_ref: &IndexSegmentRef,
-        uncached: Arc<dyn SegmentCache>,
-    ) -> Result<Self::Reader> {
-        Self::open_reader(vfs, def, spec, seg_ref, uncached)
+    fn new_metrics(_spec: &Self::Spec) -> Self::Metrics {
+        Self::Metrics::default()
     }
+    fn record_batch_metrics(
+        _metrics: &Self::Metrics,
+        _spec: &Self::Spec,
+        _changes: &[Self::RowChange],
+        _meta: &Self::ChangeMeta,
+    ) {
+    }
+    fn record_prebuilt_metrics(_metrics: &Self::Metrics, _meta: &Self::PrebuiltMeta) {}
 
-    #[allow(clippy::too_many_arguments)]
-    fn flush_delta(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        delta: &Self::Delta,
-        as_base: bool,
-        prev_lower: Timestamp,
-        version_horizon: Timestamp,
-    ) -> Result<IndexSegmentRef>;
+    fn make_snapshot(parts: SnapshotParts<'_, Self>) -> Self::Snapshot;
 
-    #[allow(clippy::too_many_arguments)]
-    fn merge_segments(
-        vfs: &dyn Vfs,
-        file_id: FileId,
-        def: &IndexDef,
-        spec: &Self::Spec,
-        base: Option<&Self::Reader>,
-        deltas: &[Arc<Self::Reader>],
-        as_base: bool,
-        version_horizon: Timestamp,
-    ) -> Result<(IndexSegmentRef, Timestamp)>;
+    fn open_reader(params: OpenSegParams<'_, Self>) -> Result<Self::Reader>;
+
+    fn flush_delta(params: FlushSegParams<'_, Self>) -> Result<IndexSegmentRef>;
+
+    fn merge_segments(params: MergeSegParams<'_, Self>) -> Result<(IndexSegmentRef, Timestamp)>;
+
+    /// Merges temporary disjoint/intermediate base-build spill segments (defaults to
+    /// [`Self::merge_segments`]; families with disjoint/nosync temp-merge fast paths override it).
+    fn merge_temp_segments(
+        params: MergeSegParams<'_, Self>,
+    ) -> Result<(IndexSegmentRef, Timestamp)> {
+        Self::merge_segments(params)
+    }
 
     /// Extracts family spec from `IndexDef` + `TableDef` if `def.kind` matches this family.
     fn spec_from_def(def: &IndexDef, table_def: &TableDef) -> Option<Self::Spec>;
 
-    /// Sorted unique columns of `table` read by this index (for pre-image projection).
+    /// Columns of `table` read by this index (for pre-image projection; callers deduplicate and
+    /// sort across indexes).
     fn indexed_columns(def: &IndexDef, spec: &Self::Spec) -> Vec<ColumnId>;
 
     /// Prepares row changes for one index from shared projected pre-images.
@@ -368,21 +377,21 @@ pub(crate) struct SegmentIndexState<F: SegmentFamily> {
 
 impl<F: SegmentFamily> SegmentIndexState<F> {
     pub(crate) fn current_delta_bytes(&self) -> u64 {
-        let frozen_b: u64 = self.frozen.iter().map(|f| F::delta_approx_bytes(f)).sum();
-        F::delta_approx_bytes(&self.active).saturating_add(frozen_b)
+        let frozen_b: u64 = self.frozen.iter().map(|f| f.approx_bytes()).sum();
+        self.active.approx_bytes().saturating_add(frozen_b)
     }
 
     pub(crate) fn snapshot(&self, def: &IndexDef, spec: &F::Spec) -> F::Snapshot {
-        F::make_snapshot(
+        F::make_snapshot(SnapshotParts {
             def,
             spec,
-            self.base.clone(),
-            self.deltas.clone(),
-            self.frozen.clone(),
-            self.active.clone(),
-            self.lower,
-            self.upper,
-        )
+            base: self.base.clone(),
+            deltas: self.deltas.clone(),
+            frozen: self.frozen.clone(),
+            active: self.active.clone(),
+            lower: self.lower,
+            upper: self.upper,
+        })
     }
 
     pub(crate) fn is_building(&self) -> bool {
@@ -598,7 +607,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     pub(crate) fn track_reader(&self, reader: &Arc<F::Reader>) {
         let mut map = engine_lock(&self.open_readers);
-        map.insert(F::reader_file_id(reader), Arc::downgrade(reader));
+        map.insert(reader.file_id(), Arc::downgrade(reader));
     }
 
     pub(crate) fn defer_retire_owned(
@@ -613,7 +622,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 && let Some(weak) = map.remove(&fid)
                 && let Some(reader) = weak.upgrade()
             {
-                F::reader_defer_retire(&reader, queue.clone());
+                reader.defer_retire(queue.clone());
                 continue;
             }
             leftover.push((fid, kind));
@@ -642,10 +651,10 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         for live in self.all_indexes() {
             let st = engine_lock(&live.state);
             if let Some(b) = &st.base {
-                total = total.saturating_add(F::reader_metadata_bytes(b));
+                total = total.saturating_add(b.metadata_bytes());
             }
             for d in &st.deltas {
-                total = total.saturating_add(F::reader_metadata_bytes(d));
+                total = total.saturating_add(d.metadata_bytes());
             }
         }
         total
@@ -694,11 +703,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         };
         let old = {
             let mut st = engine_lock(&live.state);
-            if st.dropped
-                || st.is_building()
-                || !st.frozen.is_empty()
-                || F::delta_is_empty(&st.active)
-            {
+            if st.dropped || st.is_building() || !st.frozen.is_empty() || st.active.is_empty() {
                 return false;
             }
             let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
@@ -783,7 +788,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         for d in &deltas {
             self.track_reader(d);
         }
-        let bytes = F::delta_approx_bytes(&active);
+        let bytes = active.approx_bytes();
         let st = SegmentIndexState {
             base,
             deltas,
@@ -918,7 +923,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             st.base = base;
             if !staged_deltas.is_empty() {
                 st.deltas.extend(staged_deltas);
-                st.deltas.sort_by_key(|d| F::reader_min_ts(d));
+                st.deltas.sort_by_key(|d| d.min_ts());
             }
             st.replay_from = st.replay_from.max(replay_from);
             st.upper = st.upper.max(replay_from);
@@ -1155,9 +1160,9 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if st.dropped || st.build_state.is_pending_retry() {
                 continue;
             }
-            F::delta_apply_batch(&mut st.active, commit_ts, &changes);
+            st.active.apply_row_changes(commit_ts, &changes);
             st.upper = st.upper.max(commit_ts);
-            if F::delta_approx_bytes(&st.active) >= self.max_delta_bytes {
+            if st.active.approx_bytes() >= self.max_delta_bytes {
                 let frozen = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
                 st.frozen.push(Arc::new(frozen));
                 if st.build_state.is_live() {
@@ -1178,21 +1183,21 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 continue;
             };
             F::record_prebuilt_metrics(&live.metrics, &meta);
-            if F::delta_is_empty(&delta) {
+            if delta.is_empty() {
                 continue;
             }
             let mut st = engine_lock(&live.state);
             if st.dropped || st.build_state.is_pending_retry() {
                 continue;
             }
-            if !F::delta_is_empty(&st.active) {
+            if !st.active.is_empty() {
                 let prev = std::mem::replace(&mut st.active, F::empty_delta(&live.spec));
                 st.frozen.push(Arc::new(prev));
                 if st.build_state.is_live() {
                     needs_maint = true;
                 }
             }
-            if F::delta_approx_bytes(&delta) >= self.max_delta_bytes {
+            if delta.approx_bytes() >= self.max_delta_bytes {
                 st.frozen.push(Arc::new(delta));
                 if st.build_state.is_live() {
                     needs_maint = true;
@@ -1251,7 +1256,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                     st.lower = version_horizon;
                     changed = true;
                 }
-                if F::delta_prune_horizon(&mut st.active, version_horizon) {
+                if st.active.prune_horizon(version_horizon) {
                     changed = true;
                 }
                 if changed {

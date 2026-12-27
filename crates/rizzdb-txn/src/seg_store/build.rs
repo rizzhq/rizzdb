@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use rizzdb_core::{Error, IndexDef, Result, TableDef, Timestamp};
 use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
 use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
@@ -264,10 +265,6 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         }
     }
 
-    pub(crate) fn uncached_cache(&self) -> Arc<dyn SegmentCache> {
-        Arc::clone(&self.uncached)
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.segs.is_empty()
     }
@@ -282,36 +279,57 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         Ok(())
     }
 
-    /// Spills an in-memory `delta` into a temporary `.seg` file and appends it.
-    pub(crate) fn spill_delta(&mut self, delta: &mut F::Delta) -> Result<()> {
-        if F::delta_is_empty(delta) {
-            return Ok(());
-        }
+    /// Allocates a file ID, writes one temporary `.seg` via `write_fn`, opens an uncached reader,
+    /// cleans up the file on any failure, and appends it (compacting a tier if full).
+    pub(crate) fn push_written(
+        &mut self,
+        write_fn: impl FnOnce(&dyn Vfs, FileId) -> Result<IndexSegmentRef>,
+    ) -> Result<()> {
         let fid = alloc_segment_file_id(self.manifest)?;
-        let seg_ref = match F::flush_delta(
-            self.vfs, fid, self.def, self.spec, delta, false, self.at_ts, self.at_ts,
-        ) {
+        let seg_ref = match write_fn(self.vfs, fid) {
             Ok(r) => r,
             Err(e) => {
                 remove_seg_file(self.vfs, fid);
                 return Err(e);
             }
         };
-        let reader = match F::open_reader_uncached(
-            self.vfs,
-            self.def,
-            self.spec,
-            &seg_ref,
-            Arc::clone(&self.uncached),
-        ) {
+        let reader = match F::open_reader(super::OpenSegParams {
+            vfs: self.vfs,
+            def: self.def,
+            spec: self.spec,
+            seg_ref: &seg_ref,
+            cache: Arc::clone(&self.uncached),
+        }) {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 remove_seg_file(self.vfs, fid);
                 return Err(e);
             }
         };
-        *delta = F::empty_delta(self.spec);
         self.push(seg_ref, reader)
+    }
+
+    /// Spills an in-memory `delta` into a temporary `.seg` file and appends it.
+    pub(crate) fn spill_delta(&mut self, delta: &mut F::Delta) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let def = self.def;
+        let spec = self.spec;
+        let at_ts = self.at_ts;
+        let taken = std::mem::replace(delta, F::empty_delta(spec));
+        self.push_written(|vfs, fid| {
+            F::flush_delta(super::FlushSegParams {
+                vfs,
+                file_id: fid,
+                def,
+                spec,
+                delta: &taken,
+                as_base: false,
+                prev_lower: at_ts,
+                version_horizon: at_ts,
+            })
+        })
     }
 
     fn compact_tier(&mut self) -> Result<()> {
@@ -324,22 +342,29 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             .map(|(_, r)| Arc::clone(r))
             .collect();
         let fid = alloc_segment_file_id(self.manifest)?;
-        let (merged_ref, _) = match F::merge_segments(
-            self.vfs, fid, self.def, self.spec, None, &readers, false, self.at_ts,
-        ) {
+        let (merged_ref, _) = match F::merge_temp_segments(super::MergeSegParams {
+            vfs: self.vfs,
+            file_id: fid,
+            def: self.def,
+            spec: self.spec,
+            base: None,
+            deltas: &readers,
+            as_base: false,
+            version_horizon: self.at_ts,
+        }) {
             Ok(r) => r,
             Err(e) => {
                 remove_seg_file(self.vfs, fid);
                 return Err(e);
             }
         };
-        let merged_reader = match F::open_reader_uncached(
-            self.vfs,
-            self.def,
-            self.spec,
-            &merged_ref,
-            Arc::clone(&self.uncached),
-        ) {
+        let merged_reader = match F::open_reader(super::OpenSegParams {
+            vfs: self.vfs,
+            def: self.def,
+            spec: self.spec,
+            seg_ref: &merged_ref,
+            cache: Arc::clone(&self.uncached),
+        }) {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 remove_seg_file(self.vfs, fid);
@@ -358,9 +383,16 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
     pub(crate) fn finish_base(mut self) -> Result<IndexSegmentRef> {
         let readers: Vec<Arc<F::Reader>> = self.segs.iter().map(|(_, r)| Arc::clone(r)).collect();
         let fid = alloc_segment_file_id(self.manifest)?;
-        let merged = F::merge_segments(
-            self.vfs, fid, self.def, self.spec, None, &readers, true, self.at_ts,
-        );
+        let merged = F::merge_temp_segments(super::MergeSegParams {
+            vfs: self.vfs,
+            file_id: fid,
+            def: self.def,
+            spec: self.spec,
+            base: None,
+            deltas: &readers,
+            as_base: true,
+            version_horizon: self.at_ts,
+        });
         drop(readers);
         cleanup_temp_segs::<F>(self.vfs, &mut self.segs);
         match merged {
@@ -396,6 +428,120 @@ pub(crate) fn cleanup_temp_segs<F: SegmentFamily>(
     }
 }
 
+/// Collects all `(RunHandle, group_idx)` pairs from clean column runs covering `slots` at `at_ts`,
+/// returning `None` when clean-run direct scanning is unavailable.
+pub(crate) fn collect_clean_run_groups(
+    lsm_storage: Option<&crate::table::LsmStorage>,
+    at_ts: Timestamp,
+    slots: &[usize],
+) -> Option<Vec<(Arc<rizzdb_lsm::RunHandle>, usize)>> {
+    if !slots.iter().all(|&s| u16::try_from(s).is_ok()) {
+        return None;
+    }
+    let runs = lsm_storage?.clean_column_runs_at(at_ts, slots)?;
+    let mut all_groups = Vec::new();
+    for run in runs {
+        for g_idx in 0..run.group_count() {
+            all_groups.push((Arc::clone(&run), g_idx));
+        }
+    }
+    Some(all_groups)
+}
+
+/// Decodes one `ValueChunk` from `run`, mapping codec errors to `Error::StorageCorrupted`.
+pub(crate) fn decode_run_chunk(
+    run: &rizzdb_lsm::RunHandle,
+    vc: &rizzdb_lsm::encoding::ValueChunk,
+) -> Result<rizzdb_core::Column> {
+    vc.decode_all_column()
+        .map_err(|reason| Error::StorageCorrupted {
+            file: run.name().to_owned(),
+            offset: 0,
+            reason,
+        })
+}
+
+/// Iterates clean-run groups with close checks and doc-ID extraction, stopping once `on_group`
+/// returns `true` (budget reached). Returns the number of groups consumed.
+pub(crate) fn for_each_clean_group(
+    groups: &[(Arc<rizzdb_lsm::RunHandle>, usize)],
+    closing: &(dyn Fn() -> bool + Send + Sync),
+    mut on_group: impl FnMut(&rizzdb_lsm::RunHandle, usize, &[u32]) -> Result<bool>,
+) -> Result<usize> {
+    let mut doc_ids: Vec<u32> = Vec::new();
+    let mut consumed = 0usize;
+    for (idx, (run, g_idx)) in groups.iter().enumerate() {
+        if closing() {
+            return Err(Error::Closed);
+        }
+        let dir = run.groups()?;
+        let g = &dir[*g_idx];
+        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;
+        let budget_hit = on_group(run, *g_idx, &doc_ids)?;
+        consumed = idx + 1;
+        if budget_hit {
+            break;
+        }
+    }
+    Ok(consumed)
+}
+
+/// Allocates one file ID and writes a single base `.seg` via `write_fn`, removing the file on error.
+pub(crate) fn write_single_base_segment(
+    ctx: &BuildContext<'_>,
+    write_fn: impl FnOnce(&dyn Vfs, FileId) -> Result<IndexSegmentRef>,
+) -> Result<IndexSegmentRef> {
+    let fid = alloc_segment_file_id(ctx.manifest)?;
+    match write_fn(ctx.vfs, fid) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            remove_seg_file(ctx.vfs, fid);
+            Err(e)
+        }
+    }
+}
+
+/// Streams a projected full-table scan at `at_ts` with close checks, concurrent delta spilling,
+/// and fair `MaintenanceRecovery` budget tracking (`ADR-0107`, `ADR-0113`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_table_columns_bounded(
+    ctx: &BuildContext<'_>,
+    consumer: &rizzdb_core::ConsumerGuard,
+    reader: &dyn crate::table::TableReader,
+    table_def: &TableDef,
+    cols: &[rizzdb_core::ColumnId],
+    at_ts: Timestamp,
+    batch_rows: usize,
+    min_bytes: u64,
+    max_cap: u64,
+    mut on_batch: impl FnMut(rizzdb_core::Batch, u64, &mut rizzdb_core::MemoryGuard) -> Result<()>,
+) -> Result<()> {
+    let mut mem_guard = rizzdb_core::MemoryGuard::empty(
+        ctx.cache.memory(),
+        rizzdb_core::MemoryClass::MaintenanceRecovery,
+    );
+    let mut cursor = reader.scan(
+        at_ts,
+        crate::table::ScanRequest::columns(crate::table::RowIdRange::all(), table_def, cols, &[]),
+    )?;
+    loop {
+        ctx.check_closing()?;
+        ctx.maybe_spill_concurrent_deltas()?;
+        let cur_cap = consumer.fair_budget(min_bytes).min(max_cap);
+        let chunk = cursor.next_chunk(batch_rows.max(1))?;
+        let batch = chunk
+            .fetched
+            .into_batch()
+            .expect("projected scan gives batch");
+        on_batch(batch, cur_cap, &mut mem_guard)?;
+        if !chunk.more {
+            break;
+        }
+    }
+    mem_guard.clear();
+    Ok(())
+}
+
 /// Syncs the directory and opens a freshly written base `.seg` file against `ctx.cache`,
 /// removing the file on disk if either step fails (`ADR-0107`).
 pub(crate) fn finish_base_segment_reader<F: SegmentFamily>(
@@ -408,7 +554,13 @@ pub(crate) fn finish_base_segment_reader<F: SegmentFamily>(
         remove_seg_file(ctx.vfs, base_ref.file.id);
         return Err(e);
     }
-    match F::open_reader(ctx.vfs, def, spec, &base_ref, Arc::clone(ctx.cache)) {
+    match F::open_reader(super::OpenSegParams {
+        vfs: ctx.vfs,
+        def,
+        spec,
+        seg_ref: &base_ref,
+        cache: Arc::clone(ctx.cache),
+    }) {
         Ok(r) => Ok(Some(Arc::new(r))),
         Err(e) => {
             remove_seg_file(ctx.vfs, base_ref.file.id);
@@ -442,16 +594,29 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 (oldest, *scan_ts)
             };
             let fid = alloc_segment_file_id(manifest)?;
-            let seg_ref = match F::flush_delta(
-                vfs, fid, &live.def, &live.spec, &delta, false, scan_ts, scan_ts,
-            ) {
+            let seg_ref = match F::flush_delta(super::FlushSegParams {
+                vfs,
+                file_id: fid,
+                def: &live.def,
+                spec: &live.spec,
+                delta: &delta,
+                as_base: false,
+                prev_lower: scan_ts,
+                version_horizon: scan_ts,
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     remove_seg_file(vfs, fid);
                     return Err(e);
                 }
             };
-            let reader = match F::open_reader(vfs, &live.def, &live.spec, &seg_ref, self.cache()) {
+            let reader = match F::open_reader(super::OpenSegParams {
+                vfs,
+                def: &live.def,
+                spec: &live.spec,
+                seg_ref: &seg_ref,
+                cache: self.cache(),
+            }) {
                 Ok(r) => Arc::new(r),
                 Err(e) => {
                     remove_seg_file(vfs, fid);
@@ -829,7 +994,7 @@ impl EngineInner {
         // Spill any final frozen deltas accumulated during the tail of the scan.
         if let Err(e) = spill_live() {
             if let Some(br) = base_reader {
-                let fid = F::reader_file_id(&br);
+                let fid = br.file_id();
                 drop(br);
                 remove_seg_file(self.vfs.as_ref(), fid);
             }
@@ -837,7 +1002,7 @@ impl EngineInner {
         }
 
         let staged = store.take_staged_scan_deltas(live);
-        let base_ref = base_reader.as_ref().map(|r| F::reader_segment_ref(r));
+        let base_ref = base_reader.as_ref().map(|r| r.segment_ref());
         let staged_refs: Vec<IndexSegmentRef> = staged.iter().map(|(sr, _)| *sr).collect();
         let staged_readers: Vec<Arc<F::Reader>> =
             staged.iter().map(|(_, r)| Arc::clone(r)).collect();
@@ -848,7 +1013,7 @@ impl EngineInner {
             let mut staged = staged;
             cleanup_temp_segs::<F>(self.vfs.as_ref(), &mut staged);
             if let Some(br) = base_reader {
-                let fid = F::reader_file_id(&br);
+                let fid = br.file_id();
                 drop(br);
                 remove_seg_file(self.vfs.as_ref(), fid);
             }

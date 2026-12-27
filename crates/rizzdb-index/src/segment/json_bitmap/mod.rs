@@ -1112,3 +1112,32 @@ impl JsonBitmapDelta {
         }
     }
 }
+
+impl super::SegmentDelta for JsonBitmapDelta {
+    type RowChange = JsonRowChange;
+
+    fn delta_meta(&self) -> super::SegmentDeltaMeta {
+        let empty = self.is_empty();
+        super::SegmentDeltaMeta {
+            is_empty: empty,
+            approx_bytes: self.approx_bytes(),
+            min_ts: (!empty).then_some(self.min_ts),
+            max_ts: self.max_ts,
+            can_flush_as_base: self.live_del.is_empty()
+                && self.overflow_any_del.is_empty()
+                && self.del.is_empty(),
+        }
+    }
+
+    fn apply_row_changes(&mut self, commit_ts: Timestamp, changes: &[Self::RowChange]) {
+        for c in changes {
+            self.apply_row_change(commit_ts, c);
+        }
+    }
+
+    fn prune_horizon(&mut self, horizon: Timestamp) -> bool {
+        let n = self.dirty_by_ts.len();
+        self.prune_dirty_up_to(horizon);
+        self.dirty_by_ts.len() != n
+    }
+}

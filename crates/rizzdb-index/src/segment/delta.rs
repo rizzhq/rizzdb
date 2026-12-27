@@ -310,3 +310,44 @@ fn apply_insert(pos: &mut DeltaPosition, new: &Value, row: u64) -> i64 {
         row,
     )
 }
+
+impl super::SegmentDelta for BitmapDelta {
+    type RowChange = BitmapRowChange;
+
+    #[inline]
+    fn delta_meta(&self) -> super::SegmentDeltaMeta {
+        super::SegmentDeltaMeta {
+            is_empty: self.is_empty(),
+            approx_bytes: self.approx_bytes(),
+            min_ts: self.min_ts,
+            max_ts: self.max_ts,
+            can_flush_as_base: self.live_del.is_empty()
+                && self.positions.iter().all(|p| p.del.is_empty()),
+        }
+    }
+
+    fn apply_row_changes(&mut self, commit_ts: Timestamp, changes: &[Self::RowChange]) {
+        self.apply_batch(commit_ts, changes);
+    }
+
+    fn prune_horizon(&mut self, horizon: Timestamp) -> bool {
+        let mut changed = false;
+        for pos in &mut self.positions {
+            let old_ts: Vec<Timestamp> = pos
+                .dirty_by_ts
+                .range(..=horizon)
+                .map(|(&ts, _)| ts)
+                .collect();
+            if !old_ts.is_empty() {
+                for ts in old_ts {
+                    pos.dirty_by_ts.remove(&ts);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.approx_bytes = self.recompute_approx_bytes();
+        }
+        changed
+    }
+}
