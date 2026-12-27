@@ -17,10 +17,51 @@ use super::WindowCall;
 use super::eval::{eval_agg_arg, eval_ntile_row};
 use super::frame::{
     const_nonneg_int_offset, const_signed_int_offset, default_frame, eval_nonneg_int_offset,
-    eval_range_offset, keys_equal, validate_range_key_offset,
+    eval_range_offset, has_column_ref, keys_equal, validate_range_key_offset,
 };
 use super::sliding::{InvertibleAgg, MonotonicDeque};
 use super::spilled_frames::{try_eval_spilled_agg_general, try_eval_spilled_value_nav_general};
+
+fn bound_is_const(b: &WindowFrameBound) -> bool {
+    match b {
+        WindowFrameBound::UnboundedPreceding
+        | WindowFrameBound::CurrentRow
+        | WindowFrameBound::UnboundedFollowing => true,
+        WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) => {
+            !e.is_volatile() && !has_column_ref(e)
+        }
+    }
+}
+
+/// Returns `true` when [`eval_partition_spilled`] can evaluate `call` without requiring
+/// in-memory random access (all frame bounds and navigation offsets are constant).
+pub(super) fn supports_spilled_eval(call: &WindowCall) -> bool {
+    let has_order = !call.over.order_by.is_empty();
+    let def = default_frame(has_order);
+    let frame = call.over.frame.as_ref().unwrap_or(&def);
+    let frame_const = bound_is_const(&frame.start) && bound_is_const(&frame.end);
+    match call.func {
+        WindowFunc::RowNumber
+        | WindowFunc::Rank
+        | WindowFunc::DenseRank
+        | WindowFunc::PercentRank
+        | WindowFunc::CumeDist
+        | WindowFunc::Ntile => true,
+        WindowFunc::Lag | WindowFunc::Lead => call
+            .args
+            .get(1)
+            .is_none_or(|e| !e.is_volatile() && !has_column_ref(e)),
+        WindowFunc::FirstValue | WindowFunc::LastValue => frame_const,
+        WindowFunc::NthValue => {
+            frame_const
+                && call
+                    .args
+                    .get(1)
+                    .is_some_and(|e| !e.is_volatile() && !has_column_ref(e))
+        }
+        WindowFunc::Agg(_) => frame_const,
+    }
+}
 
 /// Evaluates `call` over a spilled partition [`SpillFile`] (each record is
 /// `[base_cols..., o_keys...]`), writing one `[result_val]` record per row into a returned

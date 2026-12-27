@@ -22,6 +22,17 @@ use super::eval::eval_partition_in_mem;
 use super::frame::keys_equal;
 use super::spilled::eval_partition_spilled;
 
+fn call_is_volatile(c: &WindowCall) -> bool {
+    c.args.iter().any(rizzdb_sql::TypedExpr::is_volatile)
+        || c.filter
+            .as_ref()
+            .is_some_and(rizzdb_sql::TypedExpr::is_volatile)
+        || c.over
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.start.is_volatile() || f.end.is_volatile())
+}
+
 /// Accumulates one contiguous partition from [`SortedRowIter`], spilling to a [`SpillFile`] when
 /// `Reservation::try_grow` refuses.
 enum PartitionSpool<'a> {
@@ -275,7 +286,16 @@ impl<'a> WindowSpecStream<'a> {
         let o_start = self.base_width + self.p_len;
         let part_key: Vec<Value> = first[p_start..o_start].to_vec();
 
-        let mut spool = PartitionSpool::new(self.env.rc);
+        let has_volatile_call = self.calls.iter().any(call_is_volatile);
+        let route_spilled_upfront = self.env.rc.metered()
+            && has_volatile_call
+            && self.calls.iter().all(super::spilled::supports_spilled_eval);
+        let mut spool =
+            if route_spilled_upfront && let Some(file) = self.storage.create_spill_file() {
+                PartitionSpool::Spilled { file }
+            } else {
+                PartitionSpool::new(self.env.rc)
+            };
         let push_sorted_row = |spool: &mut PartitionSpool<'a>, mut row: Vec<Value>| -> Result<()> {
             let o_key = row.split_off(o_start);
             row.truncate(p_start);
@@ -300,7 +320,11 @@ impl<'a> WindowSpecStream<'a> {
             } => {
                 let mut win_cols = Vec::with_capacity(self.calls.len());
                 let mut hit_budget: Option<rizzdb_core::Error> = None;
+                let mut executed_volatile = false;
                 for call in &self.calls {
+                    if call_is_volatile(call) {
+                        executed_volatile = true;
+                    }
                     match eval_partition_in_mem(call, &rows, &o_keys, &self.env, &mut held) {
                         Ok(col) => win_cols.push(col),
                         Err(e @ rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {
@@ -313,6 +337,9 @@ impl<'a> WindowSpecStream<'a> {
                 if let Some(budget_err) = hit_budget {
                     drop(win_cols);
                     drop(held);
+                    if executed_volatile {
+                        return Err(budget_err);
+                    }
                     let Some(mut sf) = self.storage.create_spill_file() else {
                         return Err(budget_err);
                     };

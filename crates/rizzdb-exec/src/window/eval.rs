@@ -219,15 +219,19 @@ fn eval_lag_lead(
 ) -> Result<Vec<Value>> {
     let m = rows.len();
     let is_lead = call.func == WindowFunc::Lead;
-    let mut vals_held = Reservation::new(env.rc);
-    let mut vals = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if i.is_multiple_of(256) {
-            env.rc.check_cancel()?;
+    let volatile = call.args[0].is_volatile();
+    let mut cache_held = Reservation::new(env.rc);
+    let mut cache: Vec<Option<Value>> = if !volatile && m > 0 {
+        if env.rc.metered() {
+            soft_grow(
+                &mut cache_held,
+                m.saturating_mul(std::mem::size_of::<Option<Value>>()),
+            )?;
         }
-        let v = expr::eval_row(&call.args[0], row, &[], env)?;
-        push_metered_value(&mut vals, v, &mut vals_held)?;
-    }
+        vec![None; m]
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if i.is_multiple_of(256) {
@@ -254,7 +258,19 @@ fn eval_lag_lead(
                     (i as i128) - i128::from(off)
                 };
                 if target >= 0 && (target as usize) < m {
-                    vals[target as usize].clone()
+                    let idx = target as usize;
+                    if volatile {
+                        expr::eval_row(&call.args[0], &rows[idx], &[], env)?
+                    } else if let Some(cached) = &cache[idx] {
+                        cached.clone()
+                    } else {
+                        let v = expr::eval_row(&call.args[0], &rows[idx], &[], env)?;
+                        if env.rc.metered() {
+                            soft_grow(&mut cache_held, value_bytes(&v))?;
+                        }
+                        cache[idx] = Some(v.clone());
+                        v
+                    }
                 } else if let Some(def_e) = call.args.get(2) {
                     expr::eval_row(def_e, row, &[], env)?
                 } else {
@@ -382,6 +398,50 @@ pub(super) fn eval_agg_arg(
     }
 }
 
+/// Lazily evaluates and memoizes [`eval_agg_arg`] per partition row so rows outside every frame
+/// (such as rows `0..N` in `N FOLLOWING .. M FOLLOWING`) are never evaluated, matching spilled
+/// streaming frames and PostgreSQL.
+struct LazyAggArgs<'a, 'e> {
+    call: &'a WindowCall,
+    rows: &'a [Vec<Value>],
+    env: &'a Env<'e>,
+    held: Reservation<'e>,
+    cache: Box<[Option<Option<Value>>]>,
+}
+
+impl<'a, 'e> LazyAggArgs<'a, 'e> {
+    fn new(call: &'a WindowCall, rows: &'a [Vec<Value>], env: &'a Env<'e>) -> Result<Self> {
+        let mut held = Reservation::new(env.rc);
+        if env.rc.metered() && !rows.is_empty() {
+            soft_grow(
+                &mut held,
+                rows.len()
+                    .saturating_mul(std::mem::size_of::<Option<Option<Value>>>()),
+            )?;
+        }
+        Ok(Self {
+            call,
+            rows,
+            env,
+            held,
+            cache: vec![None; rows.len()].into_boxed_slice(),
+        })
+    }
+
+    fn get(&mut self, idx: usize) -> Result<Option<&Value>> {
+        if self.cache[idx].is_none() {
+            let v = eval_agg_arg(self.call, &self.rows[idx], self.env)?;
+            if self.env.rc.metered()
+                && let Some(val) = v.as_ref()
+            {
+                soft_grow(&mut self.held, value_bytes(val))?;
+            }
+            self.cache[idx] = Some(v);
+        }
+        Ok(self.cache[idx].as_ref().expect("populated above").as_ref())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_agg(
     call: &WindowCall,
@@ -398,25 +458,12 @@ fn eval_agg(
     let m = rows.len();
     let input_ty = call.args.first().and_then(TypedExpr::data_type);
     let is_star = call.args.is_empty();
-    let mut arg_held = Reservation::new(env.rc);
-    let mut arg_vals = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if i.is_multiple_of(256) {
-            env.rc.check_cancel()?;
-        }
-        let v = eval_agg_arg(call, row, env)?;
-        let bytes = v
-            .as_ref()
-            .map_or(0, value_bytes)
-            .saturating_add(std::mem::size_of::<Option<Value>>());
-        soft_grow(&mut arg_held, bytes)?;
-        arg_vals.push(v);
-    }
+    let mut args = LazyAggArgs::new(call, rows, env)?;
 
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::UnboundedFollowing)
     {
-        return eval_agg_whole(agg_func, input_ty, is_star, &arg_vals, env, held);
+        return eval_agg_whole(agg_func, input_ty, is_star, m, &mut args, env, held);
     }
     if matches!(frame.start, WindowFrameBound::UnboundedPreceding)
         && matches!(frame.end, WindowFrameBound::CurrentRow)
@@ -426,14 +473,15 @@ fn eval_agg(
             input_ty,
             is_star,
             frame.units,
-            &arg_vals,
+            m,
+            &mut args,
             peer_groups,
             env,
             held,
         );
     }
 
-    // Compute frame bounds once for sliding O(m) dispatch.
+    // Compute frame bounds once for sliding O(m) dispatch before evaluating row arguments lazily.
     let mut bounds_held = Reservation::new(env.rc);
     soft_grow(
         &mut bounds_held,
@@ -472,12 +520,12 @@ fn eval_agg(
 
     if monotonic {
         if let Some(inv) = InvertibleAgg::try_new(agg_func, is_star, input_ty) {
-            return eval_agg_sliding_invertible(inv, &arg_vals, &bounds, env, held);
+            return eval_agg_sliding_invertible(inv, &mut args, &bounds, env, held);
         }
         if matches!(agg_func, AggFunc::Min | AggFunc::Max) {
             return eval_agg_sliding_extremum(
                 agg_func == AggFunc::Max,
-                &arg_vals,
+                &mut args,
                 &bounds,
                 env,
                 held,
@@ -485,25 +533,26 @@ fn eval_agg(
         }
     }
 
-    eval_agg_general(agg_func, input_ty, is_star, &arg_vals, &bounds, env, held)
+    eval_agg_general(agg_func, input_ty, is_star, &mut args, &bounds, env, held)
 }
 
 fn eval_agg_whole(
     agg_func: AggFunc,
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
-    arg_vals: &[Option<Value>],
+    m: usize,
+    args: &mut LazyAggArgs<'_, '_>,
     env: &Env<'_>,
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
     let mut agg_charge = SoftCharge(&mut agg_mem);
     let mut state = AggState::new(agg_func).with_input(input_ty);
-    for (i, v) in arg_vals.iter().enumerate() {
+    for i in 0..m {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        if let Some(val) = v {
+        if let Some(val) = args.get(i)? {
             if is_star {
                 state.push_star();
             } else {
@@ -513,8 +562,8 @@ fn eval_agg_whole(
     }
     let res = state.finish()?;
     let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
-    soft_grow(held, per_row.saturating_mul(arg_vals.len()))?;
-    Ok(vec![res; arg_vals.len()])
+    soft_grow(held, per_row.saturating_mul(m))?;
+    Ok(vec![res; m])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -523,7 +572,8 @@ fn eval_agg_running(
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
     units: WindowFrameUnits,
-    arg_vals: &[Option<Value>],
+    m: usize,
+    args: &mut LazyAggArgs<'_, '_>,
     peer_groups: &[(usize, usize)],
     env: &Env<'_>,
     held: &mut Reservation<'_>,
@@ -533,11 +583,11 @@ fn eval_agg_running(
     let mut state = AggState::new(agg_func).with_input(input_ty);
     let mut out = Vec::new();
     if units == WindowFrameUnits::Rows {
-        for (i, v) in arg_vals.iter().enumerate() {
+        for i in 0..m {
             if i.is_multiple_of(256) {
                 env.rc.check_cancel()?;
             }
-            if let Some(val) = v {
+            if let Some(val) = args.get(i)? {
                 if is_star {
                     state.push_star();
                 } else {
@@ -549,11 +599,13 @@ fn eval_agg_running(
     } else {
         for &(gs, ge) in peer_groups {
             env.rc.check_cancel()?;
-            for v in arg_vals[gs..ge].iter().flatten() {
-                if is_star {
-                    state.push_star();
-                } else {
-                    state.push(v.clone(), &mut agg_charge)?;
+            for idx in gs..ge {
+                if let Some(v) = args.get(idx)? {
+                    if is_star {
+                        state.push_star();
+                    } else {
+                        state.push(v.clone(), &mut agg_charge)?;
+                    }
                 }
             }
             let snap = state.peek()?;
@@ -567,7 +619,7 @@ fn eval_agg_running(
 
 fn eval_agg_sliding_invertible(
     mut inv: InvertibleAgg,
-    arg_vals: &[Option<Value>],
+    args: &mut LazyAggArgs<'_, '_>,
     bounds: &[Option<(usize, usize)>],
     env: &Env<'_>,
     held: &mut Reservation<'_>,
@@ -582,7 +634,7 @@ fn eval_agg_sliding_invertible(
         }
         let Some((fs, fe)) = b else {
             while cur_s < cur_e_excl {
-                inv.retract(arg_vals[cur_s].as_ref());
+                inv.retract(args.get(cur_s)?);
                 cur_s += 1;
             }
             active = false;
@@ -592,7 +644,7 @@ fn eval_agg_sliding_invertible(
         let target_e = fe + 1;
         if !active || fs >= cur_e_excl {
             while cur_s < cur_e_excl {
-                inv.retract(arg_vals[cur_s].as_ref());
+                inv.retract(args.get(cur_s)?);
                 cur_s += 1;
             }
             cur_s = fs;
@@ -600,12 +652,12 @@ fn eval_agg_sliding_invertible(
             active = true;
         }
         while cur_e_excl < target_e {
-            inv.push(arg_vals[cur_e_excl].as_ref());
+            inv.push(args.get(cur_e_excl)?);
             cur_e_excl += 1;
         }
         while cur_s < fs {
             if cur_s < cur_e_excl {
-                inv.retract(arg_vals[cur_s].as_ref());
+                inv.retract(args.get(cur_s)?);
             }
             cur_s += 1;
         }
@@ -616,7 +668,7 @@ fn eval_agg_sliding_invertible(
 
 fn eval_agg_sliding_extremum(
     is_max: bool,
-    arg_vals: &[Option<Value>],
+    args: &mut LazyAggArgs<'_, '_>,
     bounds: &[Option<(usize, usize)>],
     env: &Env<'_>,
     held: &mut Reservation<'_>,
@@ -636,7 +688,7 @@ fn eval_agg_sliding_extremum(
             next_push = fs;
         }
         while next_push <= fe {
-            dq.push(next_push, arg_vals[next_push].as_ref())?;
+            dq.push(next_push, args.get(next_push)?)?;
             next_push += 1;
         }
         dq.evict_before(fs);
@@ -649,7 +701,7 @@ fn eval_agg_general(
     agg_func: AggFunc,
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
-    arg_vals: &[Option<Value>],
+    args: &mut LazyAggArgs<'_, '_>,
     bounds: &[Option<(usize, usize)>],
     env: &Env<'_>,
     held: &mut Reservation<'_>,
@@ -663,11 +715,13 @@ fn eval_agg_general(
         let mut row_mem = Reservation::new(env.rc);
         let mut row_charge = SoftCharge(&mut row_mem);
         if let Some((fs, fe)) = b {
-            for v in arg_vals[fs..=fe].iter().flatten() {
-                if is_star {
-                    state.push_star();
-                } else {
-                    state.push(v.clone(), &mut row_charge)?;
+            for idx in fs..=fe {
+                if let Some(v) = args.get(idx)? {
+                    if is_star {
+                        state.push_star();
+                    } else {
+                        state.push(v.clone(), &mut row_charge)?;
+                    }
                 }
             }
         }

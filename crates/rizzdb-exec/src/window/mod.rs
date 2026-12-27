@@ -286,12 +286,22 @@ impl Window {
     }
 }
 
+fn spec_is_volatile(over: &BoundWindowSpec) -> bool {
+    over.partition_by.iter().any(TypedExpr::is_volatile)
+        || over.order_by.iter().any(|o| o.expr.is_volatile())
+}
+
 fn group_by_spec(calls: &[WindowCall]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (idx, call) in calls.iter().enumerate() {
+        if spec_is_volatile(&call.over) {
+            groups.push(vec![idx]);
+            continue;
+        }
         if let Some(g) = groups.iter_mut().find(|g| {
             let first = &calls[g[0]];
-            first.over.partition_by == call.over.partition_by
+            !spec_is_volatile(&first.over)
+                && first.over.partition_by == call.over.partition_by
                 && first.over.order_by == call.over.order_by
         }) {
             g.push(idx);

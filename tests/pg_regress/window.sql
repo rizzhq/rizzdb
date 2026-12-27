@@ -216,4 +216,48 @@ SELECT SUM(salary) OVER (ORDER BY dept, salary RANGE BETWEEN 10 PRECEDING AND CU
 -- @error
 SELECT NTILE(0) OVER (ORDER BY id) FROM pg_win_emp;
 
+-- Lazy target-row LAG/LEAD and forward-shifted 2 FOLLOWING..3 FOLLOWING frames
+-- (rows outside all frames / untargeted rows must never evaluate fallible or volatile expressions)
+DROP TABLE IF EXISTS pg_win_lazy;
+CREATE TABLE pg_win_lazy (
+    id INT PRIMARY KEY,
+    lag_denom INT NOT NULL,
+    lead_denom INT NOT NULL
+);
+INSERT INTO pg_win_lazy VALUES
+    (1, 2, 0),
+    (2, 5, 0),
+    (3, 2, 2),
+    (4, 0, 5),
+    (5, 0, 2);
+
+SELECT
+    id,
+    LAG(10 / lag_denom, 2, -1) OVER (ORDER BY id) AS lag_lazy,
+    LEAD(10 / lead_denom, 2, -1) OVER (ORDER BY id) AS lead_lazy,
+    SUM(10 / lead_denom) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS fwd_sum,
+    MIN(10 / lead_denom) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS fwd_min,
+    MAX(10 / lead_denom) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS fwd_max
+FROM pg_win_lazy
+ORDER BY id;
+
+DROP SEQUENCE IF EXISTS pg_win_seq;
+CREATE SEQUENCE pg_win_seq START 1;
+SELECT
+    id,
+    LAG(nextval('pg_win_seq'), 2, -1) OVER (ORDER BY id) AS lag_seq
+FROM pg_win_lazy
+ORDER BY id;
+SELECT nextval('pg_win_seq');
+
+SELECT setval('pg_win_seq', 1, false);
+SELECT
+    id,
+    LEAD(nextval('pg_win_seq'), 2, -1) OVER (ORDER BY id) AS lead_seq
+FROM pg_win_lazy
+ORDER BY id;
+SELECT nextval('pg_win_seq');
+
+DROP SEQUENCE pg_win_seq;
+DROP TABLE pg_win_lazy;
 DROP TABLE pg_win_emp;

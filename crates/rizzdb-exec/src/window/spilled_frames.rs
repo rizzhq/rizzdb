@@ -780,10 +780,15 @@ pub(super) fn try_eval_spilled_agg_general(
                         if head_idx.is_multiple_of(256) {
                             env.rc.check_cancel()?;
                         }
-                        if let Some(rec) = head.next_row()? {
-                            let v = eval_agg_arg(call, &rec[..base_width], env)?;
-                            dq.push(head_idx, v.as_ref())?;
+                        let Some(rec) = head.next_row()? else {
+                            break;
+                        };
+                        if head_idx < lo {
+                            head_idx += 1;
+                            continue;
                         }
+                        let v = eval_agg_arg(call, &rec[..base_width], env)?;
+                        dq.push(head_idx, v.as_ref())?;
                         head_idx += 1;
                     }
                     dq.evict_before(lo);

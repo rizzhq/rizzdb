@@ -306,7 +306,7 @@ pub(crate) fn const_signed_int_offset(
     Ok(Some(Some(n)))
 }
 
-fn has_column_ref(e: &TypedExpr) -> bool {
+pub(super) fn has_column_ref(e: &TypedExpr) -> bool {
     let mut found = false;
     crate::select::walk(e, |n| {
         if matches!(n, TypedExpr::Column(_)) {

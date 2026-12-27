@@ -3175,6 +3175,152 @@ fn combinatorial_window_spill_differential_oracle() {
             assert_eq!(tight_pool.used(), 0, "[{label}] leaked pool on {frame}");
         }
 
+        // 4. Lazy target-row LAG / LEAD parity (fallible `10 / denom` + volatile `nextval`) across
+        //    unmetered in-memory vs tight-pool spilled execution.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE win_lazy (\
+                 id INT PRIMARY KEY, \
+                 p INT NOT NULL, \
+                 pos INT NOT NULL, \
+                 lag_denom INT NOT NULL, \
+                 lead_denom INT NOT NULL, \
+                 fwd_denom INT NOT NULL, \
+                 pad TEXT NOT NULL\
+                 ){suffix}"
+            ),
+        )
+        .expect("create win_lazy");
+        let mut lazy_rows = Vec::with_capacity(40);
+        let mut lid = 1_i64;
+        for p in 1..=2_i64 {
+            for pos in 0..20_i64 {
+                // `lag_denom = 0` on the last 2 rows (never targeted by `LAG(..., 2)`).
+                let lag_denom = if pos >= 18 { 0 } else { (pos % 5) + 1 };
+                // `lead_denom = 0` and `fwd_denom = 0` on the first 2 rows (never targeted by
+                // `LEAD(..., 2)` or `ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING`).
+                let lead_denom = if pos < 2 { 0 } else { (pos % 5) + 1 };
+                let fwd_denom = if pos < 2 { 0 } else { (pos % 5) + 1 };
+                lazy_rows.push(format!(
+                    "({lid}, {p}, {pos}, {lag_denom}, {lead_denom}, {fwd_denom}, '{pad}-{lid:03}')"
+                ));
+                lid += 1;
+            }
+        }
+        insert_chunked(&engine, "win_lazy", &lazy_rows);
+
+        let lag_lead_sql = "\
+            SELECT id, \
+                   LAG(10 / lag_denom, 2, -1) OVER w, \
+                   LEAD(10 / lead_denom, 2, -1) OVER w, \
+                   LAG(nextval('win_comb_seq'), 2, -1) OVER w, \
+                   LEAD(nextval('win_comb_seq'), 2, -1) OVER w, \
+                   LENGTH(pad) \
+            FROM win_lazy \
+            WINDOW w AS (PARTITION BY p ORDER BY pos) \
+            ORDER BY id";
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let want_ll = query_rows(&engine, lag_lead_sql);
+        let want_ll_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let (got_ll, sb_ll, sf_ll) = stream_under_pool(&engine, &tight_pool, lag_lead_sql);
+        let got_ll_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        assert_eq!(got_ll, want_ll, "[{label}] LAG/LEAD lazy/volatile mismatch");
+        assert_eq!(
+            got_ll_seq, want_ll_seq,
+            "[{label}] LAG/LEAD volatile nextval count mismatch"
+        );
+        assert!(
+            sb_ll > 0 && sf_ll > 0,
+            "[{label}] expected LAG/LEAD to spill"
+        );
+
+        // 5. Forward-shifted `2 FOLLOWING .. 3 FOLLOWING` frame parity: rows 0..2 (`fwd_denom = 0`)
+        //    are outside every frame and must never be evaluated in-memory or spilled.
+        let fwd_sql = "\
+            SELECT id, \
+                   SUM(10 / fwd_denom) OVER w, \
+                   MIN(10 / fwd_denom) OVER w, \
+                   MAX(10 / fwd_denom) OVER w, \
+                   AVG(10 / fwd_denom) OVER w, \
+                   SUM(nextval('win_comb_seq')) OVER w, \
+                   MIN(nextval('win_comb_seq')) OVER w, \
+                   LENGTH(pad) \
+            FROM win_lazy \
+            WINDOW w AS (PARTITION BY p ORDER BY pos ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) \
+            ORDER BY id";
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let want_fwd = query_rows(&engine, fwd_sql);
+        let want_fwd_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let (got_fwd, sb_fwd, sf_fwd) = stream_under_pool(&engine, &tight_pool, fwd_sql);
+        let got_fwd_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        assert_eq!(
+            got_fwd, want_fwd,
+            "[{label}] forward-shifted 2 FOLLOWING..3 FOLLOWING parity mismatch"
+        );
+        assert_eq!(
+            got_fwd_seq, want_fwd_seq,
+            "[{label}] forward-shifted frame volatile nextval count mismatch"
+        );
+        assert!(
+            sb_fwd > 0 && sf_fwd > 0,
+            "[{label}] expected forward-shifted window query to spill"
+        );
+
+        // 6. Mixed volatile + DISTINCT tight-pool window query must never re-execute volatile call 0
+        //    when call 1 (`COUNT(DISTINCT pad)`) requires spilled evaluation.
+        let mixed_sql = "\
+            SELECT id, \
+                   LAG(nextval('win_comb_seq'), 1, 0) OVER w, \
+                   COUNT(DISTINCT pad) OVER w \
+            FROM win_comb \
+            WINDOW w AS (PARTITION BY p ORDER BY o, id) \
+            ORDER BY id";
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let want_mixed = query_rows(&engine, mixed_sql);
+        let want_mixed_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let (got_mixed, sb_m, sf_m) = stream_under_pool(&engine, &tight_pool, mixed_sql);
+        let got_mixed_seq = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        assert_eq!(
+            got_mixed, want_mixed,
+            "[{label}] mixed volatile + DISTINCT window parity mismatch"
+        );
+        assert_eq!(
+            got_mixed_seq, want_mixed_seq,
+            "[{label}] mixed volatile + DISTINCT re-executed volatile nextval on spill fallback"
+        );
+        // 3 partitions × 24 rows = 72 rows; LAG(..., 1) targets 23 rows/partition = 69 calls -> next is 70.
+        assert_eq!(
+            got_mixed_seq,
+            vec![vec![Value::Int64(70)]],
+            "[{label}] expected exactly 69 LAG nextval evaluations"
+        );
+        assert!(
+            sb_m > 0 && sf_m > 0,
+            "[{label}] expected mixed volatile + DISTINCT query to spill"
+        );
+
+        // 7. Distinct window calls with syntactically identical volatile ORDER BY must not be merged
+        //    into one WindowSpecStream stage (each evaluates its own volatile ORDER BY).
+        let vol_spec_sql = "\
+            SELECT id, \
+                   ROW_NUMBER() OVER (ORDER BY nextval('win_comb_seq')), \
+                   ROW_NUMBER() OVER (ORDER BY nextval('win_comb_seq')) \
+            FROM win_lazy \
+            WHERE id <= 5 \
+            ORDER BY id";
+        execute_sql(&engine, "SELECT setval('win_comb_seq', 1, false)").expect("reset seq");
+        let _ = query_rows(&engine, vol_spec_sql);
+        let seq_after = query_rows(&engine, "SELECT nextval('win_comb_seq')");
+        assert_eq!(
+            seq_after,
+            vec![vec![Value::Int64(11)]],
+            "[{label}] two distinct volatile ORDER BY specs over 5 rows must invoke nextval 10 times"
+        );
+
         assert_no_query_spill_files(&vfs, "combinatorial_window_spill_differential_oracle");
     }
 }
