@@ -12,7 +12,7 @@ complete syntax and RizzDB extensions):
 | Area | Supported PostgreSQL Surface |
 | --- | --- |
 | **Wire & clients** | PostgreSQL v3.0 (`Simple` & `Extended` query, text/binary codecs, `CancelRequest`), `SCRAM-SHA-256` & `SCRAM-SHA-256-PLUS` over TLS, `COPY FROM STDIN` / `COPY TO STDOUT` (`text` & `csv`), pooler commands (`SET`, `SHOW`, `RESET ALL`, `DISCARD ALL`, `DEALLOCATE`). |
-| **Data types** | `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `DECIMAL(p, s)`/`NUMERIC(p, s)` (up to 38 digits), `BOOL`, `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` (UTC), `UUID` (`gen_random_uuid()`), `JSON`/`JSONB`, and 1D native `T[]` arrays. |
+| **Data types** | `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `DECIMAL(p, s)`/`NUMERIC(p, s)` (up to 38 digits), `BOOL`, `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` (UTC), `UUID` (`gen_random_uuid()`), `JSON`/`JSONB`, and native `T[]` arrays (1D and multi-dimensional). |
 | **Syntax & expressions** | `$1` parameters, `::` casts, `CAST(...)`, dollar-quoted strings (`$$...$$`), `E'...'` escapes, `0x`/`0o`/`0b` & `_` literals, `||`, `LIKE`/`ILIKE`, POSIX regex (`~`, `~*`), `JSON` `->`/`->>`, `IS [NOT] DISTINCT FROM`, `COALESCE`/`NULLIF`/`GREATEST`/`LEAST`/`CASE`, `EXTRACT`/`DATE_TRUNC`, `array_agg`/`string_agg` (`ORDER BY`), `unnest`/`generate_series`/`generate_subscripts`. |
 | **DDL & constraints** | `CREATE`/`ALTER`/`DROP TABLE`, `PRIMARY KEY` (single/composite, or PK-less tables), `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `CREATE [OR REPLACE] VIEW`, `CREATE SCHEMA` + `search_path`, `SEQUENCE`/`SERIAL`/`GENERATED ... AS IDENTITY`, `TRUNCATE ... RESTART/CONTINUE IDENTITY`. |
 | **Queries & DML** | `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins, `GROUP BY`/`HAVING`, `FILTER (WHERE ...)`, window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, `WINDOW`), `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT`, correlated subqueries, `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE`, `RETURNING`, `EXPLAIN [ANALYZE]`. |
@@ -56,17 +56,25 @@ complete syntax and RizzDB extensions):
 
 These constructs return parse or `0A000` (`feature_not_supported`) errors:
 
-- **Joins & subqueries:** `JOIN ... USING (...)`, correlated `LATERAL (SELECT ...)`, column-referencing
-  SRF joins (`FROM t, unnest(t.arr)`).
-- **DML & CTEs:** `UPDATE ... FROM`, `DELETE ... USING`, writable CTEs (`WITH ... INSERT/UPDATE/DELETE`),
-  `MERGE`.
-- **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `INTERVAL`, `ENUM`, domain/range/composite
-  types.
-- **DDL & indexes:** `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... ADD CONSTRAINT`,
-  `ALTER TABLE ... ALTER COLUMN`, partial indexes (`WHERE ...`), expression indexes.
+- **Joins, subqueries & row expressions:** `JOIN ... USING (...)`, correlated `LATERAL (SELECT ...)`,
+  column-referencing SRF joins (`FROM t, unnest(t.arr)`), row constructors (`(a, b) > (c, d)`),
+  `DISTINCT ON (...)`, `FETCH FIRST ... WITH TIES`.
+- **DML & CTEs:** `UPDATE ... FROM`, `DELETE ... USING`, `DELETE FROM tbl [AS] alias`,
+  multi-column `SET (a, b) = (...)`, writable CTEs (`WITH ... INSERT/UPDATE/DELETE`), `MERGE`.
+- **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `INTERVAL` (and date/timestamp interval
+  arithmetic), `AT TIME ZONE`, `TIME`, `ENUM`, domain/range/composite types.
+- **DDL & indexes:** `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... ADD/DROP CONSTRAINT`,
+  `ALTER TABLE ... ALTER COLUMN`, `ALTER TABLE ADD COLUMN ... SERIAL/IDENTITY`,
+  `CREATE TABLE ... AS SELECT`, `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression
+  indexes, `TRUNCATE ... CASCADE`, `ON DELETE/UPDATE SET DEFAULT`, `COMMENT ON`.
+- **JSON & functions:** `JSONB` operators beyond `->`/`->>` (`#>`, `#>>`, `@>`, `<@`, `?`, `?|`,
+  `?&`, `||`, `-`, `#-`) and `jsonb_*` functions (`jsonb_typeof`, `jsonb_array_length`,
+  `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `jsonb_set`, `jsonb_agg`, `to_jsonb`),
+  `split_part`, `to_char`, `to_date`, `to_timestamp`, `format`, `regexp_replace`, `regexp_match`,
+  `lpad`/`rpad`, `percentile_cont`/`percentile_disc` (`WITHIN GROUP`), bitwise operators.
 - **SQL & server features:** SQL `PREPARE`/`EXECUTE` (protocol-level Extended Query is supported),
-  `PL/pgSQL`, triggers, `CREATE EXTENSION`, advisory locks, `LOCK TABLE`, `VACUUM`, `split_part`,
-  `to_char`, `format`, `regexp_replace`.
+  `PL/pgSQL`, triggers, `CREATE EXTENSION`, advisory locks, `LOCK TABLE`, `VACUUM`, `EXPLAIN` for
+  DML statements.
 
 ## `SQLSTATE` Error Codes
 
