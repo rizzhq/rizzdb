@@ -37,12 +37,16 @@ fn session_and_connection_read_at_time_travel() -> rizzdb::Result<()> {
     assert_eq!(stats_rows_ts1.row(0).get_i64("balance")?, Some(100));
     assert!(!stats_ts1.plan.is_empty());
 
-    let fq = rizzdb::FacetQuery::table("accounts")
-        .filter(rizzdb::col("balance").lt(rizzdb::lit(rizzdb::Value::Int64(150))));
-    let (fc_ts1, _path1) = db.facets_at(ts1, &fq)?;
-    assert_eq!(fc_ts1.matched, 1);
-    let (fc_ts2, _path2) = db.facets_at(ts2, &fq)?;
-    assert_eq!(fc_ts2.matched, 0);
+    let cnt_ts1 = db.query_at(
+        ts1,
+        "SELECT COUNT(*) AS cnt FROM accounts WHERE balance < 150",
+    )?;
+    assert_eq!(cnt_ts1.row(0).get_i64("cnt")?, Some(1));
+    let cnt_ts2 = db.query_at(
+        ts2,
+        "SELECT COUNT(*) AS cnt FROM accounts WHERE balance < 150",
+    )?;
+    assert_eq!(cnt_ts2.row(0).get_i64("cnt")?, Some(0));
 
     let at_ts2 = conn.read_at(ts2, "SELECT balance FROM accounts WHERE id = 1")?;
     assert_eq!(at_ts2.row(0).get_i64("balance")?, Some(250));

@@ -12,7 +12,6 @@ use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{DataType, Value};
 use rizzdb_log::SimVfs;
-use rizzdb_query::{FacetPath, FacetQuery, col, lit};
 use rizzdb_txn::{Engine, WorkerPool};
 
 use crate::data::{ITEMS, Zipf, gen_row};
@@ -2448,8 +2447,8 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
 /// `bitmap` and `auto` (the statement as the engine plans it), `scan` (`cond`'s column plus 0,
 /// which no index answers). The
 /// counts without a residual (`rizzdb_query::facets` counting `f` under `cond`): `bitmap`
-/// (`FacetPath::Bitmap`), `scan` (`FacetPath::Scan`) and `auto`; the counts with the residual
-/// `r = 0`: `fetch` (`FacetPath::Fetch`), `scan` and `auto`. Each line also gives the
+/// (`bitmap`, planned SQL), `scan` (`column + 0`), and `auto`; the counts with the residual
+/// `r = 0`: `fetch` (planned SQL), `scan`, and `auto`. Each line also gives the
 /// automatic choice's path, what its estimate costs per call and its p50 over the fastest
 /// forced path's (1.25 × gate). Prints one line per point and each sweep's crossover, and
 /// returns the points.
@@ -2640,19 +2639,17 @@ pub fn facet_sel(
                 ("half", *half, 0)
             };
             let selected = cardinality(index, value);
-            let cond = col(column).eq(lit(value));
             let condition = rizzdb_txn::FacetSelect::new(
                 index.index,
                 index.position,
                 vec![Value::Int64(value)],
             );
-            // Lookup through SQL (as planned, and with no index to answer it), counts and
-            // counts with the residual through `rizzdb_query::facets`.
-            let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
+            // Lookup, counts, and counts+residual all run through SQL (as planned, and with
+            // `+ 0` so no index answers the predicate).
             let sweeps = [
                 (
                     "lookup",
-                    SelQuery::Lookup(
+                    SelQuery::Sql(
                         format!("SELECT id, f FROM {name} WHERE {column} = {value}"),
                         format!("SELECT id, f FROM {name} WHERE {column} + 0 = {value}"),
                     ),
@@ -2662,11 +2659,29 @@ pub fn facet_sel(
                         conds: vec![condition.clone()],
                     })),
                 ),
-                ("counts", SelQuery::Facets(counts.clone()), None),
+                (
+                    "counts",
+                    SelQuery::Sql(
+                        format!(
+                            "SELECT f, COUNT(*) FROM {name} WHERE {column} = {value} GROUP BY f"
+                        ),
+                        format!(
+                            "SELECT f, COUNT(*) FROM {name} WHERE {column} + 0 = {value} GROUP BY f"
+                        ),
+                    ),
+                    None,
+                ),
                 (
                     "counts+residual",
-                    SelQuery::Facets(counts.filter(col("r").eq(lit(0_i64)))),
-                    // The `Fetch` path's estimate.
+                    SelQuery::Sql(
+                        format!(
+                            "SELECT f, COUNT(*) FROM {name} WHERE {column} = {value} AND r = 0 GROUP BY f"
+                        ),
+                        format!(
+                            "SELECT f, COUNT(*) FROM {name} WHERE {column} + 0 = {value} AND r = 0 GROUP BY f"
+                        ),
+                    ),
+                    // The bitmap-fetch estimate.
                     Some(SelEstimate::Request(rizzdb_txn::FacetRequest {
                         rows: None,
                         rows_not: None,
@@ -2678,25 +2693,16 @@ pub fn facet_sel(
                 ),
             ];
             for (sweep, q, estimate) in sweeps {
-                let paths: [(&'static str, SelPath); 3] = match &q {
-                    SelQuery::Lookup(..) => [
-                        // The engine chooses the lookup's path: `bitmap` and `auto` run the
-                        // same statement.
-                        ("bitmap", SelPath::Query { scan: false }),
-                        ("scan", SelPath::Query { scan: true }),
-                        ("auto", SelPath::Query { scan: false }),
-                    ],
-                    SelQuery::Facets(_) if sweep == "counts" => [
-                        ("bitmap", SelPath::Facets(Some(FacetPath::Bitmap))),
-                        ("scan", SelPath::Facets(Some(FacetPath::Scan))),
-                        ("auto", SelPath::Facets(None)),
-                    ],
-                    SelQuery::Facets(_) => [
-                        ("fetch", SelPath::Facets(Some(FacetPath::Fetch))),
-                        ("scan", SelPath::Facets(Some(FacetPath::Scan))),
-                        ("auto", SelPath::Facets(None)),
-                    ],
+                let index_label = if sweep == "counts+residual" {
+                    "fetch"
+                } else {
+                    "bitmap"
                 };
+                let paths: [(&'static str, SelPath); 3] = [
+                    (index_label, SelPath::Query { scan: false }),
+                    ("scan", SelPath::Query { scan: true }),
+                    ("auto", SelPath::Query { scan: false }),
+                ];
                 let mut result_rows = 0;
                 let mut auto_path = String::new();
                 let mut expected: Option<Vec<Vec<Value>>> = None;
@@ -2736,7 +2742,6 @@ pub fn facet_sel(
                     let before = work_now();
                     let (elapsed, answer) = q.timed(&tx, paths[k].1);
                     samples[k].push(elapsed);
-                    answer.check(paths[k].1);
                     if k == 2 {
                         assert_eq!(answer.path(), auto_path, "{name} {sweep} {target}% auto");
                     }
@@ -2926,26 +2931,21 @@ pub fn facet_sel(
     Ok(points)
 }
 
-/// A [`facet_sel`] sweep's query: a SQL lookup (the statement, and its form no index
-/// answers: the column plus 0) or a facet query.
+/// A [`facet_sel`] sweep's query: a planned SQL statement and its unindexable (`column + 0`) form.
 enum SelQuery {
-    Lookup(String, String),
-    Facets(FacetQuery),
+    Sql(String, String),
 }
 
-/// A [`facet_sel`] path: the lookup's statement as the engine plans it (`scan`: its form no
-/// index answers), or a forced (or automatic, `None`) facet path.
+/// A [`facet_sel`] path: planned SQL (`scan: false`) or unindexable scan SQL (`scan: true`).
 #[derive(Clone, Copy)]
 enum SelPath {
     Query { scan: bool },
-    Facets(Option<FacetPath>),
 }
 
 /// A [`facet_sel`] query's answer as the engine returned it, before any conversion: the
-/// lookup's `ResultSet` and plan line, or the facet counts and path.
+/// `ResultSet` and plan line.
 enum SelAnswer {
-    Lookup(rizzdb_query::ResultSet, String),
-    Facets(rizzdb_txn::FacetCounts, FacetPath),
+    Sql(rizzdb_query::ResultSet, String),
 }
 
 /// `SelAnswer::into_rows` conversions, which the timed passes never make (the test checks the
@@ -2959,78 +2959,37 @@ pub fn facet_sel_conversions() -> u64 {
 }
 
 impl SelQuery {
-    /// Runs the query on `path` and times only the engine call (the SQL statement or
-    /// `rizzdb_query::facets`; no conversion and no check in the timed span): returns the
-    /// elapsed time and the answer.
+    /// Runs the SQL statement on `path` and times only the engine call (no conversion in the
+    /// timed span): returns the elapsed time and the answer.
     fn timed(&self, tx: &rizzdb_txn::Txn<'_>, path: SelPath) -> (Duration, SelAnswer) {
-        match (self, path) {
-            (Self::Lookup(sql, scan_sql), SelPath::Query { scan }) => {
-                let sql = if scan { scan_sql } else { sql };
-                let t = Instant::now();
-                let answer = rizzdb_query::execute_sql_query_with_stats(tx, sql);
-                let elapsed = t.elapsed();
-                let (result, stats) = answer.expect("lookup");
-                (elapsed, SelAnswer::Lookup(result, stats.plan))
-            }
-            (Self::Facets(q), SelPath::Facets(force)) => {
-                let mut q = q.clone();
-                q.force = force;
-                let t = Instant::now();
-                let answer = rizzdb_query::facets(tx, &q);
-                let elapsed = t.elapsed();
-                let (counts, answered) = answer.expect("facets");
-                (elapsed, SelAnswer::Facets(counts, answered))
-            }
-            _ => unreachable!("a sweep's paths match its query"),
-        }
+        let (Self::Sql(sql, scan_sql), SelPath::Query { scan }) = (self, path);
+        let sql = if scan { scan_sql } else { sql };
+        let t = Instant::now();
+        let answer = rizzdb_query::execute_sql_query_with_stats(tx, sql);
+        let elapsed = t.elapsed();
+        let (result, stats) = answer.expect("facet_sel sql");
+        (elapsed, SelAnswer::Sql(result, stats.plan))
     }
 
-    /// Runs the query on `path` untimed and checks the path: a forced path must answer
-    /// without a fallback; an automatic plan must not fall back. Returns the answer.
+    /// Runs the query on `path` untimed and returns the answer.
     fn checked(&self, tx: &rizzdb_txn::Txn<'_>, path: SelPath) -> SelAnswer {
         let (_, answer) = self.timed(tx, path);
-        answer.check(path);
         answer
     }
 }
 
 impl SelAnswer {
-    /// The path check of [`SelQuery::checked`].
-    fn check(&self, path: SelPath) {
-        match (self, path) {
-            (Self::Lookup(..), SelPath::Query { .. }) => {}
-            (Self::Facets(_, answered), SelPath::Facets(force)) => assert!(
-                force.is_none_or(|f| f == *answered),
-                "{force:?}: {answered:?}"
-            ),
-            _ => unreachable!("a sweep's paths match its query"),
-        }
-    }
-
     /// The path that answered.
     fn path(&self) -> String {
-        match self {
-            Self::Lookup(_, plan) => plan.split_whitespace().next().unwrap_or("").to_owned(),
-            Self::Facets(_, answered) => format!("{answered:?}"),
-        }
+        let Self::Sql(_, plan) = self;
+        plan.split_whitespace().next().unwrap_or("").to_owned()
     }
 
-    /// The result as rows (a facet query's `matched`, then per counted value `(value,
-    /// rows)`), counted in [`facet_sel_conversions`]. Never inside a timed span.
+    /// The result as rows, counted in [`facet_sel_conversions`]. Never inside a timed span.
     fn into_rows(self) -> Vec<Vec<Value>> {
         SEL_CONVERSIONS.fetch_add(1, Ordering::Relaxed);
-        match self {
-            Self::Lookup(result, _) => result.to_rows(),
-            Self::Facets(counts, _) => {
-                let mut rows = vec![vec![Value::Int64(
-                    i64::try_from(counts.matched).expect("fits"),
-                )]];
-                for (v, n) in counts.columns.into_iter().flatten() {
-                    rows.push(vec![v, Value::Int64(i64::try_from(n).expect("fits"))]);
-                }
-                rows
-            }
-        }
+        let Self::Sql(result, _) = self;
+        result.to_rows()
     }
 }
 

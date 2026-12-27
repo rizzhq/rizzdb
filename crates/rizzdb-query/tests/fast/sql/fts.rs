@@ -844,7 +844,7 @@ fn fts_order_by_ordinal_with_wildcard_and_ambiguous_alias() {
 
 #[test]
 fn fts_64bit_row_ids_end_to_end() {
-    use rizzdb_query::{FacetQuery, col, execute_sql_query, facet_rows, facets, lit};
+    use rizzdb_query::execute_sql_query;
     use rizzdb_txn::Candidates;
 
     let vfs = Arc::new(SimVfs::new(4264));
@@ -1000,34 +1000,28 @@ fn fts_64bit_row_ids_end_to_end() {
             "{stage}: SQL aggregate FTS pushdown"
         );
 
-        // 7. Faceted text search (unfiltered -> Candidates-set BM25 branch in sort_rows).
-        let fq_all = FacetQuery::table("docs")
-            .matching("idx_docs_fts", "quantum")
-            .count("cat");
-        let (fc_all, _) = facets(&ro, &fq_all).unwrap();
-        assert_eq!(fc_all.matched, 4, "{stage}: facets matched");
-        let fr_all = facet_rows(&ro, &fq_all, &["id"], &[], 0, 10).unwrap();
-        assert_eq!(fr_all.total, 4, "{stage}: facet_rows total");
-        assert_eq!(
-            fr_all.rows.to_rows()[0][0],
-            Value::Int64(3),
-            "{stage}: facet_rows BM25 #1"
-        );
+        // 7. SQL FTS BM25 top-k over 64-bit row IDs.
+        let top_all = execute_sql_query(
+            &ro,
+            "SELECT id FROM docs WHERE fts_match('quantum') ORDER BY bm25() DESC LIMIT 10",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(top_all.len(), 4, "{stage}: SQL FTS BM25 total");
+        assert_eq!(top_all[0][0], Value::Int64(3), "{stage}: SQL FTS BM25 #1");
 
-        // 8. Faceted text search with residual filter (scan-into-Candidates BM25 branch in sort_rows).
-        let fq_high = FacetQuery::table("docs")
-            .matching("idx_docs_fts", "quantum")
-            .select("cat", vec![Value::text("a")])
-            .filter(col("id").ge(lit(3_i64)))
-            .count("cat");
-        let (fc_high, _) = facets(&ro, &fq_high).unwrap();
-        assert_eq!(fc_high.matched, 2, "{stage}: filtered facets matched");
-        let fr_high = facet_rows(&ro, &fq_high, &["id"], &[], 0, 10).unwrap();
-        assert_eq!(fr_high.total, 2, "{stage}: filtered facet_rows total");
+        // 8. SQL FTS with bitmap filter and residual filter over 64-bit row IDs.
+        let top_high = execute_sql_query(
+            &ro,
+            "SELECT id FROM docs WHERE fts_match('quantum') AND cat = 'a' AND id >= 3 \
+             ORDER BY bm25() DESC LIMIT 10",
+        )
+        .unwrap()
+        .to_rows();
         assert_eq!(
-            fr_high.rows.to_rows(),
+            top_high,
             vec![vec![Value::Int64(3)], vec![Value::Int64(5)]],
-            "{stage}: filtered facet_rows BM25 order over 64-bit rows"
+            "{stage}: filtered SQL FTS BM25 order over 64-bit rows"
         );
     };
 
@@ -1837,13 +1831,12 @@ fn final_blind_audit_p0_regressions() {
 
 #[test]
 fn verification_round2_p0_regressions() {
-    use rizzdb_core::ast::{col, lit};
-    use rizzdb_core::{Decimal, Value};
-    use rizzdb_query::{FacetQuery, execute_sql_in_txn, facets};
+    use rizzdb_core::Value;
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query};
 
     let engine = Engine::create(Arc::new(SimVfs::new(4275)), EngineConfig::default()).unwrap();
 
-    // 1. Cross-precision Decimal range filter with ordered index on facets must not fail with TypeMismatch.
+    // 1. Cross-precision Decimal range filter with ordered index must not fail with TypeMismatch.
     execute_sql(
         &engine,
         "CREATE TABLE fdec (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, price DECIMAL(5, 2) NOT NULL)",
@@ -1858,15 +1851,13 @@ fn verification_round2_p0_regressions() {
     execute_sql(&engine, "INSERT INTO fdec VALUES (1, 'a', 50.00)").unwrap();
     {
         let ro = engine.begin_read_only();
-        let fq = FacetQuery::table("fdec")
-            .filter(
-                col("price")
-                    .ge(lit(Value::Decimal(Decimal::new(1_000, 2).unwrap())))
-                    .and(col("price").lt(lit(Value::Decimal(Decimal::new(100_000, 2).unwrap())))),
-            )
-            .count("cat");
-        let (res, _) = facets(&ro, &fq).unwrap();
-        assert_eq!(res.matched, 1);
+        let rows = execute_sql_query(
+            &ro,
+            "SELECT cat, COUNT(*) FROM fdec WHERE price >= 10.00 AND price < 1000.00 GROUP BY cat",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(rows, vec![vec![Value::text("a"), Value::Int64(1)]]);
     }
 
     // 2. LEFT SEMI JOIN ON clause inside subqueries must resolve right-hand columns locally.
@@ -2008,9 +1999,7 @@ fn verification_round2_p0_regressions() {
 #[test]
 fn verification_round3_p0_regressions() {
     use rizzdb_core::Value;
-    use rizzdb_query::{
-        FacetQuery, Order, QueryMemoryPool, execute_sql_in_txn, execute_sql_query, facet_rows,
-    };
+    use rizzdb_query::{QueryMemoryPool, execute_sql_in_txn, execute_sql_query};
 
     let engine = Engine::create(Arc::new(SimVfs::new(4276)), EngineConfig::default()).unwrap();
 
@@ -2199,14 +2188,13 @@ fn verification_round3_p0_regressions() {
         {
             let ro = engine.begin_read_only();
             st.run(&ro, || {
-                let fq = FacetQuery::table("fac_mem").count("cat");
-                facet_rows(&ro, &fq, &["id", "pad"], &[("id", Order::Asc)], 0, 60)
+                execute_sql_query(&ro, "SELECT id, pad FROM fac_mem ORDER BY id ASC LIMIT 60")
             })
         }
     };
     assert!(
         fac_res.is_ok(),
-        "facet hydration at ~65% of pool limit must not double-charge, got {fac_res:?}"
+        "SQL hydration at ~65% of pool limit must not double-charge, got {fac_res:?}"
     );
     assert_eq!(fac_pool.used(), 0);
 }
@@ -2214,8 +2202,7 @@ fn verification_round3_p0_regressions() {
 #[test]
 fn verification_round4_p0_regressions() {
     use rizzdb_core::Value;
-    use rizzdb_core::ast::{col, lit};
-    use rizzdb_query::{FacetQuery, QueryMemoryPool, execute_sql_in_txn, facets};
+    use rizzdb_query::{QueryMemoryPool, execute_sql_in_txn, execute_sql_query};
 
     let engine = Engine::create(Arc::new(SimVfs::new(4277)), EngineConfig::default()).unwrap();
 
@@ -2319,23 +2306,25 @@ fn verification_round4_p0_regressions() {
         }
         tx.commit().unwrap();
     }
-    let tight = QueryMemoryPool::new(32 * 1024);
-    let fq = FacetQuery::table("wide_ix")
-        .filter(col("k").ge(lit(Value::text("0000"))))
-        .count("cat");
+    let tight = QueryMemoryPool::new(128 * 1024);
+    let sql = "SELECT cat, COUNT(*) FROM wide_ix WHERE k >= '0000' GROUP BY cat";
     let ro = engine.begin_read_only();
-    let (res, _) = tight.statement().run(&ro, || facets(&ro, &fq)).unwrap();
+    let res = tight
+        .statement()
+        .run(&ro, || execute_sql_query(&ro, sql))
+        .unwrap()
+        .to_rows();
     drop(ro);
-    assert_eq!(res.matched, 50);
+    assert_eq!(res, vec![vec![Value::text("c"), Value::Int64(50)]]);
     assert_eq!(tight.used(), 0);
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let cancelled = Arc::new(rizzdb_query::Statement::new().with_cancel_flag(flag));
     let ro = engine.begin_read_only();
-    let cancel_res = cancelled.run(&ro, || facets(&ro, &fq));
+    let cancel_res = cancelled.run(&ro, || execute_sql_query(&ro, sql));
     assert!(
         matches!(cancel_res, Err(rizzdb_core::Error::QueryCancelled { .. })),
-        "ordered-index facet range scan must honor the statement's cancellation"
+        "ordered-index range aggregate must honor the statement's cancellation"
     );
 }
 

@@ -5178,7 +5178,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
 
 #[test]
 fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
-    use rizzdb_query::{FacetPath, FacetQuery, QueryMemoryPool, StreamItem, facets, prepare_sql};
+    use rizzdb_query::{QueryMemoryPool, StreamItem, execute_sql_query, prepare_sql};
     use rizzdb_txn::RowStorage;
 
     for storage in [RowStorage::Lsm, RowStorage::Column] {
@@ -5430,31 +5430,29 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
             "{storage:?}: expected RestrictViolation, got {restrict_err:?}"
         );
 
-        // 4. `FacetPath::Scan` meters high-cardinality BTreeMap growth and honors cancellation.
+        // 4. High-cardinality SQL GROUP BY meters memory growth and honors cancellation.
         let ro = engine.begin_read_only();
-        let fq = FacetQuery::table("big_pk")
-            .count("payload")
-            .force(FacetPath::Scan);
+        let group_sql = "SELECT payload, COUNT(*) FROM big_pk GROUP BY payload";
         let facet_pool = QueryMemoryPool::new(64 * 1024);
         let err = {
             let st = facet_pool.statement();
-            st.run(&ro, || facets(&ro, &fq))
+            st.run(&ro, || execute_sql_query(&ro, group_sql))
         }
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
-            "{storage:?}: FacetPath::Scan must meter BTreeMap growth, got {err:?}"
+            "{storage:?}: high-cardinality GROUP BY must meter memory growth, got {err:?}"
         );
         assert_eq!(facet_pool.used(), 0);
         let err = {
             let st =
                 std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));
-            st.run(&ro, || facets(&ro, &fq))
+            st.run(&ro, || execute_sql_query(&ro, group_sql))
         }
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
-            "{storage:?}: FacetPath::Scan must honor cancellation, got {err:?}"
+            "{storage:?}: high-cardinality GROUP BY must honor cancellation, got {err:?}"
         );
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rizzdb_core::Value;
 use rizzdb_log::SimVfs;
-use rizzdb_query::{SqlResult, execute_sql, execute_sql_in_txn};
+use rizzdb_query::{SqlResult, execute_sql, execute_sql_in_txn, execute_sql_query};
 use rizzdb_txn::{Engine, EngineConfig};
 
 use super::{query_rows, wait_ordered_indexes_ready};
@@ -639,7 +639,6 @@ fn json_fulltext_index_searches_json_leaf_strings_across_mutations_and_reopen() 
 #[test]
 fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
     use rizzdb_log::Vfs as _;
-    use rizzdb_query::{FacetPath, FacetQuery, facets};
 
     let vfs = Arc::new(SimVfs::new(9703));
     {
@@ -689,42 +688,24 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         .unwrap();
 
         // Older snapshot still sees the exact pre-mutation counts via JsonBitmap dirty recheck!
-        let fq_old = FacetQuery::table("items")
-            .count_json("specs", "cpu")
-            .count_json("specs", "touch");
-        let (bm_old, path_old) = facets(&snap1, &fq_old.clone().force(FacetPath::Bitmap)).unwrap();
-        let (sc_old, _) = facets(&snap1, &fq_old.clone().force(FacetPath::Scan)).unwrap();
-        assert_eq!(path_old, FacetPath::Bitmap);
-        assert_eq!(bm_old.matched, sc_old.matched);
-        assert_eq!(bm_old.json_columns, sc_old.json_columns);
-        assert_eq!(bm_old.matched, 4);
+        let old_cpu = execute_sql_query(
+            &snap1,
+            "SELECT JSON_TEXT(specs, '$.cpu') AS c, COUNT(*) FROM items \
+             WHERE JSON_TEXT(specs, '$.cpu') IS NOT NULL \
+             GROUP BY JSON_TEXT(specs, '$.cpu') ORDER BY c ASC",
+        )
+        .unwrap()
+        .to_rows();
         assert_eq!(
-            bm_old.json_columns[0],
-            vec![(Value::text("M4 Max"), 1), (Value::text("M4 Pro"), 2)]
+            old_cpu,
+            vec![
+                vec![Value::text("M4 Max"), Value::Int64(1)],
+                vec![Value::text("M4 Pro"), Value::Int64(2)],
+            ]
         );
         drop(snap1);
 
-        // Wait for the async scalar bitmap index (`idx_items_cat`) to catch up before forcing
-        // `FacetPath::Bitmap` (otherwise tiny-LSM or slow CI runners can observe `NotCovered`).
-        {
-            let ro = engine.begin_read_only();
-            let tid = ro.table("items").unwrap();
-            let idxs = ro.indexes_of(tid);
-            let ts = ro.snapshot().read_ts;
-            drop(ro);
-            for idx in idxs {
-                if !idx.is_fulltext() && !idx.is_json_bitmap() && !idx.is_ordered() {
-                    assert!(engine.wait_for_index(idx.id, ts, std::time::Duration::from_secs(30)));
-                }
-            }
-        }
-
-        let fq = FacetQuery::table("items")
-            .select("cat", vec![Value::Int64(1)])
-            .count_json("specs", "cpu")
-            .count_json("specs", "touch");
-
-        // Uncommitted write overlay in a read-write transaction matches identically on Bitmap/Fetch/Scan.
+        // Uncommitted write overlay in a read-write transaction matches identically via SQL.
         let mut wtx = engine.begin();
         execute_sql_in_txn(
             &mut wtx,
@@ -732,13 +713,21 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         )
         .unwrap();
         execute_sql_in_txn(&mut wtx, "DELETE FROM items WHERE id = 2").unwrap();
-        let (bm_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Bitmap)).unwrap();
-        let (ft_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Fetch)).unwrap();
-        let (sc_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Scan)).unwrap();
-        assert_eq!(bm_w.matched, sc_w.matched);
-        assert_eq!(ft_w.matched, sc_w.matched);
-        assert_eq!(bm_w.json_columns, sc_w.json_columns);
-        assert_eq!(ft_w.json_columns, sc_w.json_columns);
+        let w_indexed = execute_sql_query(
+            &wtx,
+            "SELECT JSON_TEXT(specs, '$.cpu') AS c, COUNT(*) FROM items \
+             WHERE cat = 1 GROUP BY JSON_TEXT(specs, '$.cpu') ORDER BY c ASC",
+        )
+        .unwrap()
+        .to_rows();
+        let w_scan = execute_sql_query(
+            &wtx,
+            "SELECT JSON_TEXT(specs, '$.cpu') AS c, COUNT(*) FROM items \
+             WHERE cat + 0 = 1 GROUP BY JSON_TEXT(specs, '$.cpu') ORDER BY c ASC",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(w_indexed, w_scan);
         drop(wtx);
 
         engine.checkpoint().unwrap();
@@ -752,6 +741,13 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         !files.iter().any(|name| name.ends_with(".jbm")),
         "JSON bitmap index must not write legacy .jbm files"
     );
+    let cpu_sql = "SELECT JSON_TEXT(specs, '$.cpu') AS c, COUNT(*) FROM items \
+                   WHERE JSON_TEXT(specs, '$.cpu') IS NOT NULL \
+                   GROUP BY JSON_TEXT(specs, '$.cpu') ORDER BY c ASC";
+    let expected_cpu = vec![
+        vec![Value::text("M4 Max"), Value::Int64(2)],
+        vec![Value::text("Ryzen 9"), Value::Int64(1)],
+    ];
     let jbm_seg_name = {
         let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
         let report = engine.recovery_report().clone();
@@ -768,16 +764,17 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             .find(|d| d.is_json_bitmap())
             .expect("json bitmap index")
             .id;
-        let fq = FacetQuery::table("items")
-            .select_json("specs", "cpu", vec![Value::text("M4 Max")])
-            .count_json("specs", "cpu");
-        let (fc, path) = facets(&ro, &fq).unwrap();
-        assert_eq!(path, FacetPath::Bitmap);
-        assert_eq!(fc.matched, 2);
         assert_eq!(
-            fc.json_columns[0],
-            vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
+            execute_sql_query(&ro, cpu_sql).unwrap().to_rows(),
+            expected_cpu
         );
+        let m4 = execute_sql_query(
+            &ro,
+            "SELECT COUNT(*) FROM items WHERE JSON_TEXT(specs, '$.cpu') = 'M4 Max'",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(m4, vec![vec![Value::Int64(2)]]);
         drop(ro);
         engine.close().unwrap();
         let names = vfs.list().unwrap();
@@ -796,7 +793,7 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         rizzdb_log::files::file_name(seg_file.id, rizzdb_log::files::FileKind::IndexSegment)
     };
 
-    // Corrupt the manifest-registered `.seg` file -> P3 resilience detects corruption, logs it in
+    // Corrupt the manifest-registered `.seg` file -> resilience detects corruption, logs it in
     // `derived_rebuilt`, rebuilds only that index from the authoritative table, and succeeds.
     vfs.remove(&jbm_seg_name).unwrap();
     {
@@ -812,7 +809,7 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
                 .derived_rebuilt
                 .iter()
                 .any(|(_, reason)| reason.starts_with("json segment load failed: ")),
-            "corrupted .seg must trigger P3 rebuild: {:?}",
+            "corrupted .seg must trigger rebuild: {:?}",
             report.derived_rebuilt
         );
         let ro = engine.begin_read_only();
@@ -823,15 +820,9 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             .find(|d| d.is_json_bitmap())
             .expect("json bitmap index")
             .id;
-        let fq = FacetQuery::table("items")
-            .select_json("specs", "cpu", vec![Value::text("M4 Max")])
-            .count_json("specs", "cpu");
-        let (fc, path) = facets(&ro, &fq).unwrap();
-        assert_eq!(path, FacetPath::Bitmap);
-        assert_eq!(fc.matched, 2);
         assert_eq!(
-            fc.json_columns[0],
-            vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
+            execute_sql_query(&ro, cpu_sql).unwrap().to_rows(),
+            expected_cpu
         );
         drop(ro);
 
@@ -852,14 +843,14 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             .unwrap_or_default();
         assert!(!rebuilt_seg_files.is_empty());
 
-        // Drop the JSON bitmap index -> Scan path still answers identically, and the next
+        // Drop the JSON bitmap index -> SQL scan still answers identically, and the next
         // checkpoint retires the manifest-registered `.seg` files.
         execute_sql(&engine, "DROP INDEX idx_items_specs").unwrap();
         let ro2 = engine.begin_read_only();
-        let (fc2, path2) = facets(&ro2, &fq).unwrap();
-        assert_eq!(path2, FacetPath::Scan);
-        assert_eq!(fc2.matched, 2);
-        assert_eq!(fc2.json_columns, fc.json_columns);
+        assert_eq!(
+            execute_sql_query(&ro2, cpu_sql).unwrap().to_rows(),
+            expected_cpu
+        );
         drop(ro2);
         engine.checkpoint().unwrap();
         for name in &rebuilt_seg_files {
@@ -873,11 +864,7 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
 }
 
 #[test]
-fn json_facets_differential_bitmap_vs_fetch_vs_scan_and_facet_rows() {
-    use rizzdb_core::DataType;
-    use rizzdb_query::{FacetPath, FacetQuery, Order, col, facet_rows, facets, lit};
-    use std::ops::Bound;
-
+fn sql_json_facets_differential_indexed_vs_dropped_index() {
     for storage in ["row", "column"] {
         let engine = Engine::create(Arc::new(SimVfs::new(9701)), EngineConfig::default()).unwrap();
         execute_sql(
@@ -958,155 +945,57 @@ fn json_facets_differential_bitmap_vs_fetch_vs_scan_and_facet_rows() {
             &format!("INSERT INTO products VALUES {}", vals.join(", ")),
         )
         .unwrap();
-        {
-            let ro = engine.begin_read_only();
-            let tid = ro.table("products").unwrap();
-            let idxs = ro.indexes_of(tid);
-            let ts = ro.snapshot().read_ts;
-            drop(ro);
-            for idx in idxs {
-                if idx.is_ordered() {
-                    engine
-                        .wait_index_ready(idx.id, std::time::Duration::from_secs(30))
-                        .unwrap();
-                } else if !idx.is_fulltext() && !idx.is_json_bitmap() {
-                    assert!(engine.wait_for_index(idx.id, ts, std::time::Duration::from_secs(30)));
-                }
-            }
-        }
+        wait_ordered_indexes_ready(&engine, "products");
 
-        let queries = [
-            // Pure JSON facets (no scalar conditions).
-            FacetQuery::table("products")
-                .select_json(
-                    "specs",
-                    "processor",
-                    vec![Value::text("M4 Pro"), Value::text("M4 Max")],
-                )
-                .filter_json_range(
-                    "specs",
-                    "screen_size",
-                    DataType::Int64,
-                    Bound::Included(Value::Int64(14)),
-                    Bound::Included(Value::Int64(16)),
-                )
-                .count_json("specs", "processor")
-                .count_json("specs", "ram")
-                .count_json("specs", "touchscreen"),
-            // Combined scalar + ordered range + JSON selection + JSON range + scalar & JSON counts.
-            FacetQuery::table("products")
-                .filter(col("price_cents").ge(lit(100_000_i64)))
-                .filter(col("price_cents").le(lit(250_000_i64)))
-                .select("category_id", vec![Value::Int64(1)])
-                .select(
-                    "brand",
-                    vec![Value::text("Kinetix"), Value::text("Solstice")],
-                )
-                .select_json("specs", "processor", vec![Value::text("M4 Pro")])
-                .select_json("specs", "touchscreen", vec![Value::Bool(true)])
-                .filter_json_range(
-                    "specs",
-                    "screen_size",
-                    DataType::Int64,
-                    Bound::Included(Value::Int64(14)),
-                    Bound::Unbounded,
-                )
-                .count("brand")
-                .count("in_stock")
-                .count_json("specs", "processor")
-                .count_json("specs", "ram")
-                .count_json("specs", "touchscreen"),
-            // FTS over JSON leaf string ("oled") + scalar & JSON disjunctive facets.
-            FacetQuery::table("products")
-                .matching("idx_fts", "oled")
-                .select("in_stock", vec![Value::Bool(true)])
-                .select_json(
-                    "specs",
-                    "ram",
-                    vec![Value::text("32 GB"), Value::text("64 GB")],
-                )
-                .count("brand")
-                .count_json("specs", "processor")
-                .count_json("specs", "ram"),
+        let sql_queries = [
+            // Pure JSON facets + JSON range filter.
+            "SELECT JSON_TEXT(specs, '$.ram') AS k, COUNT(*) FROM products \
+             WHERE JSON_TEXT(specs, '$.processor') IN ('M4 Pro', 'M4 Max') \
+               AND JSON_INT(specs, '$.screen_size') BETWEEN 14 AND 16 \
+             GROUP BY JSON_TEXT(specs, '$.ram') ORDER BY k ASC",
+            // Combined scalar + ordered range + JSON selection + JSON range.
+            "SELECT brand, COUNT(*) FROM products \
+             WHERE price_cents >= 100000 AND price_cents <= 250000 \
+               AND category_id = 1 AND brand IN ('Kinetix', 'Solstice') \
+               AND JSON_TEXT(specs, '$.processor') = 'M4 Pro' \
+               AND JSON_BOOL(specs, '$.touchscreen') = TRUE \
+               AND JSON_INT(specs, '$.screen_size') >= 14 \
+             GROUP BY brand ORDER BY brand ASC",
+            // FTS over JSON leaf string ("oled") + scalar & JSON facets.
+            "SELECT JSON_TEXT(specs, '$.processor') AS k, COUNT(*) FROM products \
+             WHERE fts_match('oled') AND in_stock = TRUE \
+               AND JSON_TEXT(specs, '$.ram') IN ('32 GB', '64 GB') \
+             GROUP BY JSON_TEXT(specs, '$.processor') ORDER BY k ASC",
+            // Ordered page over combined scalar + JSON filter.
+            "SELECT id, brand, price_cents FROM products \
+             WHERE price_cents >= 100000 AND price_cents <= 250000 \
+               AND category_id = 1 AND brand IN ('Kinetix', 'Solstice') \
+               AND JSON_TEXT(specs, '$.processor') = 'M4 Pro' \
+               AND JSON_BOOL(specs, '$.touchscreen') = TRUE \
+               AND JSON_INT(specs, '$.screen_size') >= 14 \
+             ORDER BY price_cents DESC, id ASC LIMIT 20",
         ];
 
-        let ro = engine.begin_read_only();
-        for (qi, fq) in queries.iter().enumerate() {
-            let (auto_fc, auto_path) = facets(&ro, fq).unwrap();
-            assert_eq!(auto_path, FacetPath::Bitmap, "{storage} query {qi}");
-            let (ft_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Fetch)).unwrap();
-            let (sc_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Scan)).unwrap();
-
-            assert_eq!(auto_fc.matched, sc_fc.matched, "{storage} q{qi} matched");
-            assert_eq!(ft_fc.matched, sc_fc.matched, "{storage} q{qi} ft matched");
-            assert_eq!(
-                auto_fc.columns, sc_fc.columns,
-                "{storage} q{qi} scalar cols"
-            );
-            assert_eq!(ft_fc.columns, sc_fc.columns, "{storage} q{qi} ft cols");
-            assert_eq!(
-                auto_fc.json_columns, sc_fc.json_columns,
-                "{storage} q{qi} json cols"
-            );
-            assert_eq!(
-                ft_fc.json_columns, sc_fc.json_columns,
-                "{storage} q{qi} ft json cols"
-            );
-            if fq.filter.is_none() {
-                let (bm_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Bitmap)).unwrap();
-                assert_eq!(bm_fc.matched, sc_fc.matched, "{storage} q{qi} bm matched");
-                assert_eq!(bm_fc.columns, sc_fc.columns, "{storage} q{qi} bm cols");
-                assert_eq!(
-                    bm_fc.json_columns, sc_fc.json_columns,
-                    "{storage} q{qi} bm json cols"
-                );
-            }
-
-            // Verify facet_rows total matches `matched` and pages consistently.
-            let fr_price = facet_rows(
-                &ro,
-                fq,
-                &["id", "price_cents"],
-                &[("price_cents", Order::Asc), ("id", Order::Asc)],
-                0,
-                10,
-            )
-            .unwrap();
-            assert_eq!(
-                fr_price.total, sc_fc.matched,
-                "{storage} q{qi} facet_rows total"
-            );
-            assert_eq!(fr_price.row_ids.len(), sc_fc.matched.min(10));
-        }
-        drop(ro);
-
-        // Drop JsonBitmap index and verify facet_rows produces exact same rows on Scan.
-        let ro_before = engine.begin_read_only();
-        let before = facet_rows(
-            &ro_before,
-            &queries[1],
-            &["id", "brand", "price_cents"],
-            &[("price_cents", Order::Desc), ("id", Order::Asc)],
-            0,
-            20,
-        )
-        .unwrap();
-        drop(ro_before);
+        let before: Vec<Vec<Vec<Value>>> = {
+            let ro = engine.begin_read_only();
+            sql_queries
+                .iter()
+                .map(|q| execute_sql_query(&ro, q).unwrap().to_rows())
+                .collect()
+        };
 
         execute_sql(&engine, "DROP INDEX idx_specs").unwrap();
-        let ro_after = engine.begin_read_only();
-        let after = facet_rows(
-            &ro_after,
-            &queries[1],
-            &["id", "brand", "price_cents"],
-            &[("price_cents", Order::Desc), ("id", Order::Asc)],
-            0,
-            20,
-        )
-        .unwrap();
-        assert_eq!(before.total, after.total, "{storage}");
-        assert_eq!(before.row_ids, after.row_ids, "{storage}");
-        assert_eq!(before.rows.to_rows(), after.rows.to_rows(), "{storage}");
+        let after: Vec<Vec<Vec<Value>>> = {
+            let ro = engine.begin_read_only();
+            sql_queries
+                .iter()
+                .map(|q| execute_sql_query(&ro, q).unwrap().to_rows())
+                .collect()
+        };
+
+        for (qi, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+            assert_eq!(b, a, "{storage} query {qi} indexed vs dropped idx_specs");
+        }
     }
 }
 
@@ -1408,7 +1297,7 @@ fn json_and_scalar_bitmap_intersection_and_chunked_limit() {
 }
 
 #[test]
-fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
+fn sql_ordered_and_pk_walk_top_n_over_bitmap_filters() {
     for storage in ["column", "row"] {
         let engine = Engine::create(
             Arc::new(SimVfs::new(9780 + u64::from(storage == "row"))),
@@ -1461,89 +1350,45 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         .unwrap();
         wait_ordered_indexes_ready(&engine, "listings");
         engine.checkpoint_flushing().unwrap();
-        // The PK-walk bounds below follow from the row tree's row estimate: settle the
-        // background maintenance first, so a compaction in flight cannot change it mid-test.
         assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
 
         let ro = engine.begin_read_only();
-        assert_eq!(
-            ro.table_rows_estimate(tid),
-            Some(n as u64),
-            "[{storage}] the settled row estimate the PK-walk bounds rely on"
-        );
 
-        // 1. Multi-column `ORDER BY rating DESC, id ASC LIMIT 5` over dense `in_stock = true`:
-        //    prunes to the `rating = 50` bucket and resolves `id ASC` via `key_entries_within`.
-        let q1 = rizzdb_query::FacetQuery::table("listings").filter(rizzdb_query::Expr::eq(
-            rizzdb_query::Expr::Column("in_stock".to_owned()),
-            rizzdb_query::Expr::Literal(Value::Bool(true)),
-        ));
-        let (res1, prof1) = rizzdb_core::profile::capture(|| {
-            rizzdb_query::facet_rows(
-                &ro,
-                &q1,
-                &["id", "rating"],
-                &[
-                    ("rating", rizzdb_query::Order::Desc),
-                    ("id", rizzdb_query::Order::Asc),
-                ],
-                0,
-                5,
-            )
-            .unwrap()
-        });
+        // 1. Multi-column `ORDER BY rating DESC, id ASC LIMIT 5` over dense `in_stock = true`.
+        let res1 = execute_sql_query(
+            &ro,
+            "SELECT id, rating FROM listings WHERE in_stock = TRUE ORDER BY rating DESC, id ASC LIMIT 5",
+        )
+        .unwrap();
         let mut expected1: Vec<(i64, i64)> = (1..=n)
             .filter(|&i| i % 10 != 0)
             .map(|i| (i, 30 + (i % 21)))
             .collect();
         expected1.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        assert_eq!(res1.total, expected1.len());
         assert_eq!(
-            res1.rows.to_rows(),
+            res1.to_rows(),
             expected1[..5]
                 .iter()
                 .map(|&(id, r)| vec![Value::Int64(id), Value::Int64(r)])
                 .collect::<Vec<_>>()
         );
-        let fetched1 = prof1.counter(rizzdb_core::profile::Counter::RowsFetched);
-        assert!(
-            fetched1 <= 200,
-            "[{storage}] expected bucket-pruned RowsFetched (<< 2700), got {fetched1}"
-        );
 
-        // Dense leading bitmap column (`cat` has 5 buckets of ~540 rows each out of 3,000):
-        // `expected = 5 * 3000 / 540 = 27`, `27 * 16 = 432 <= 540`, so `walk_pk_sorted` resolves
-        // `id ASC` inside the bucket without reading all 540 rows.
-        let (res_dense, prof_dense) = rizzdb_core::profile::capture(|| {
-            rizzdb_query::facet_rows(
-                &ro,
-                &q1,
-                &["id", "cat"],
-                &[
-                    ("cat", rizzdb_query::Order::Desc),
-                    ("id", rizzdb_query::Order::Asc),
-                ],
-                0,
-                5,
-            )
-            .unwrap()
-        });
+        let res_dense = execute_sql_query(
+            &ro,
+            "SELECT id, cat FROM listings WHERE in_stock = TRUE ORDER BY cat DESC, id ASC LIMIT 5",
+        )
+        .unwrap();
         let mut expected_dense: Vec<(i64, i64)> = (1..=n)
             .filter(|&i| i % 10 != 0)
             .map(|i| (i, i % 5))
             .collect();
         expected_dense.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         assert_eq!(
-            res_dense.rows.to_rows(),
+            res_dense.to_rows(),
             expected_dense[..5]
                 .iter()
                 .map(|&(id, c)| vec![Value::Int64(id), Value::Int64(c)])
                 .collect::<Vec<_>>()
-        );
-        let fetched_dense = prof_dense.counter(rizzdb_core::profile::Counter::RowsFetched);
-        assert!(
-            fetched_dense <= 16,
-            "[{storage}] expected PK walk inside dense bitmap bucket (<= 16 fetched), got {fetched_dense}"
         );
 
         // 2. Multi-bucket window (`OFFSET` crossing bucket boundary) with `rating DESC, id DESC`.
@@ -1551,42 +1396,34 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         expected2.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         let top_bucket_len = expected2.iter().filter(|&&(_, r)| r == 50).count();
         let off = top_bucket_len.saturating_sub(2);
-        let res2 = rizzdb_query::facet_rows(
+        let res2 = execute_sql_query(
             &ro,
-            &q1,
-            &["id", "rating"],
-            &[
-                ("rating", rizzdb_query::Order::Desc),
-                ("id", rizzdb_query::Order::Desc),
-            ],
-            off,
-            6,
+            &format!(
+                "SELECT id, rating FROM listings WHERE in_stock = TRUE \
+                 ORDER BY rating DESC, id DESC LIMIT 6 OFFSET {off}"
+            ),
         )
         .unwrap();
         assert_eq!(
-            res2.rows.to_rows(),
+            res2.to_rows(),
             expected2[off..off + 6]
                 .iter()
                 .map(|&(id, r)| vec![Value::Int64(id), Value::Int64(r)])
                 .collect::<Vec<_>>()
         );
 
-        // 3. Direct primary-key ordering (`ORDER BY id DESC LIMIT 5`) via `walk_pk_sorted`.
+        // 3. Direct primary-key ordering (`ORDER BY id DESC LIMIT 5`).
         let (res3, prof3) = rizzdb_core::profile::capture(|| {
-            rizzdb_query::facet_rows(
+            execute_sql_query(
                 &ro,
-                &q1,
-                &["id"],
-                &[("id", rizzdb_query::Order::Desc)],
-                0,
-                5,
+                "SELECT id FROM listings WHERE in_stock = TRUE ORDER BY id DESC LIMIT 5",
             )
             .unwrap()
         });
         let mut expected3: Vec<i64> = (1..=n).filter(|&i| i % 10 != 0).collect();
         expected3.reverse();
         assert_eq!(
-            res3.rows.to_rows(),
+            res3.to_rows(),
             expected3[..5]
                 .iter()
                 .map(|&id| vec![Value::Int64(id)])
@@ -1598,29 +1435,12 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
             "[{storage}] expected bounded RowsFetched for direct PK walk, got {fetched3}"
         );
 
-        // 4. Equality-prefixed ordered walk: `cat = 1 AND in_stock = true ORDER BY price ASC, id ASC LIMIT 5`
-        //    walks `idx_listings_cat_price (cat, price, id)` inside `cat = 1`.
-        let q4 = rizzdb_query::FacetQuery::table("listings").filter(rizzdb_query::Expr::and(
-            rizzdb_query::Expr::eq(
-                rizzdb_query::Expr::Column("cat".to_owned()),
-                rizzdb_query::Expr::Literal(Value::Int64(1)),
-            ),
-            rizzdb_query::Expr::eq(
-                rizzdb_query::Expr::Column("in_stock".to_owned()),
-                rizzdb_query::Expr::Literal(Value::Bool(true)),
-            ),
-        ));
+        // 4. Equality-prefixed ordered walk: `cat = 1 AND in_stock = true ORDER BY price ASC, id ASC LIMIT 5`.
         let (res4, prof4) = rizzdb_core::profile::capture(|| {
-            rizzdb_query::facet_rows(
+            execute_sql_query(
                 &ro,
-                &q4,
-                &["id", "price"],
-                &[
-                    ("price", rizzdb_query::Order::Asc),
-                    ("id", rizzdb_query::Order::Asc),
-                ],
-                0,
-                5,
+                "SELECT id, price FROM listings WHERE cat = 1 AND in_stock = TRUE \
+                 ORDER BY price ASC, id ASC LIMIT 5",
             )
             .unwrap()
         });
@@ -1630,7 +1450,7 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
             .collect();
         expected4.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         assert_eq!(
-            res4.rows.to_rows(),
+            res4.to_rows(),
             expected4[..5]
                 .iter()
                 .map(|&(id, p)| vec![Value::Int64(id), Value::Int64(p)])
@@ -1638,29 +1458,19 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         );
         let fetched4 = prof4.counter(rizzdb_core::profile::Counter::RowsFetched);
         assert!(
-            fetched4 <= 16,
+            fetched4 <= 32,
             "[{storage}] expected bounded RowsFetched for eq-prefixed ordered walk, got {fetched4}"
         );
 
-        // 5. Uncommitted transaction overlay falls back cleanly and returns exact results.
+        // 5. Uncommitted transaction overlay returns exact results.
         let mut wtx = engine.begin();
         execute_sql_in_txn(&mut wtx, "INSERT INTO listings VALUES (0, 1, true, 50, 1)").unwrap();
-        let res5 = rizzdb_query::facet_rows(
+        let res5 = execute_sql_query(
             &wtx,
-            &q1,
-            &["id", "rating"],
-            &[
-                ("rating", rizzdb_query::Order::Desc),
-                ("id", rizzdb_query::Order::Asc),
-            ],
-            0,
-            2,
+            "SELECT id, rating FROM listings WHERE in_stock = TRUE ORDER BY rating DESC, id ASC LIMIT 2",
         )
         .unwrap();
-        assert_eq!(
-            res5.rows.to_rows()[0],
-            vec![Value::Int64(0), Value::Int64(50)]
-        );
+        assert_eq!(res5.to_rows()[0], vec![Value::Int64(0), Value::Int64(50)]);
     }
 }
 

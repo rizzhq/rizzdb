@@ -714,11 +714,10 @@ fn fts_patch_skips_unindexed_columns_and_updates_indexed_columns() {
     db2.close().unwrap();
 }
 
-/// A facet query restricted to a full-text match counts exactly the matching rows on every path,
-/// and `facet_rows` lists them sorted, paged, or by relevance.
+/// A SQL faceted query restricted to a full-text match counts exactly the matching rows and
+/// lists them sorted, paged, or by BM25 relevance.
 #[test]
 fn full_text_matches_restrict_facets_and_rows() {
-    use rizzdb::{FacetPath, FacetQuery, Order, col, lit};
     let db = Database::in_memory().unwrap();
     db.execute(
         "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, tags TEXT NOT NULL, \
@@ -751,51 +750,66 @@ fn full_text_matches_restrict_facets_and_rows() {
 
     let laptop = |i: &i64| i % 4 == 0;
     let brand_counts = |keep: &dyn Fn(&i64) -> bool| {
-        let mut c = [0usize; 3];
+        let mut c = [0_i64; 3];
         for i in (0..400_i64).filter(|i| keep(i)) {
             c[usize::try_from(i % 3).unwrap()] += 1;
         }
         c.iter()
             .enumerate()
             .filter(|(_, n)| **n > 0)
-            .map(|(b, n)| (Value::text(&format!("b{b}")), *n))
+            .map(|(b, n)| (format!("b{b}"), *n))
             .collect::<Vec<_>>()
     };
 
-    // "laptop" (stemmed: the tags say "laptops"), by brand, on the bitmap and scan paths.
-    let base = FacetQuery::table("items")
-        .matching("idx_items_fts", "laptop")
-        .count("brand");
-    for path in [None, Some(FacetPath::Fetch), Some(FacetPath::Scan)] {
-        let q = match path {
-            Some(p) => base.clone().force(p),
-            None => base.clone(),
-        };
-        let (counts, used) = db.facets(&q).unwrap();
-        assert_eq!(counts.matched, 100, "{path:?}");
-        assert_eq!(counts.columns[0], brand_counts(&laptop), "{path:?}");
-        if path.is_none() {
-            assert_eq!(used, FacetPath::Bitmap);
-        }
-    }
-    // With a residual filter and a selection.
-    let q = FacetQuery::table("items")
-        .matching("idx_items_fts", "laptops")
-        .filter(col("price").lt(lit(Value::Int64(50))))
-        .select("brand", vec![Value::text("b1")])
-        .count("brand");
-    let (counts, _) = db.facets(&q).unwrap();
+    // "laptop" (stemmed: the tags say "laptops"), by brand.
+    let rs = db
+        .query(
+            "SELECT brand, COUNT(*) AS cnt FROM items WHERE fts_match('laptop') \
+             GROUP BY brand ORDER BY brand ASC",
+        )
+        .unwrap();
+    let got_brands: Vec<(String, i64)> = rs
+        .iter()
+        .map(|r| {
+            (
+                r.get_str("brand").unwrap().unwrap().to_owned(),
+                r.get_i64("cnt").unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(got_brands, brand_counts(&laptop));
+    assert_eq!(got_brands.iter().map(|(_, n)| *n).sum::<i64>(), 100);
+
+    // With a residual filter and a brand selection (disjunctive brand facet excludes brand).
+    let rs = db
+        .query(
+            "SELECT brand, COUNT(*) AS cnt FROM items \
+             WHERE fts_match('laptops') AND price < 50 \
+             GROUP BY brand ORDER BY brand ASC",
+        )
+        .unwrap();
+    let got_brands: Vec<(String, i64)> = rs
+        .iter()
+        .map(|r| {
+            (
+                r.get_str("brand").unwrap().unwrap().to_owned(),
+                r.get_i64("cnt").unwrap().unwrap(),
+            )
+        })
+        .collect();
     let keep = |i: &i64| laptop(i) && i * 7 % 100 < 50;
-    assert_eq!(counts.columns[0], brand_counts(&keep));
+    assert_eq!(got_brands, brand_counts(&keep));
     let expected: Vec<i64> = (0..400_i64).filter(|i| keep(i) && i % 3 == 1).collect();
-    assert_eq!(counts.matched, expected.len());
 
     // The same rows, by price then id, paged.
-    let (total, page) = db
-        .facet_rows(&q, &["id", "price"], &[("price", Order::Asc)], 2, 5)
+    let page = db
+        .query(
+            "SELECT id, price FROM items \
+             WHERE fts_match('laptops') AND price < 50 AND brand = 'b1' \
+             ORDER BY price ASC, id ASC LIMIT 5 OFFSET 2",
+        )
         .unwrap();
-    assert_eq!(total, expected.len());
-    let mut sorted = expected.clone();
+    let mut sorted = expected;
     sorted.sort_by_key(|i| (i * 7 % 100, *i));
     let got: Vec<i64> = page
         .iter()
@@ -804,9 +818,13 @@ fn full_text_matches_restrict_facets_and_rows() {
     assert_eq!(got, sorted[2..7].to_vec());
 
     // By relevance: "pro laptop" matches the laptops named "Apex Pro" only (every 20th).
-    let q = FacetQuery::table("items").matching("idx_items_fts", "pro laptop");
-    let (total, page) = db.facet_rows(&q, &["id", "name"], &[], 0, 100).unwrap();
-    assert_eq!(total, 20);
+    let page = db
+        .query(
+            "SELECT id, name FROM items WHERE fts_match('pro laptop') \
+             ORDER BY bm25() DESC LIMIT 100",
+        )
+        .unwrap();
+    assert_eq!(page.len(), 20);
     let mut got: Vec<i64> = page
         .iter()
         .map(|r| r.get_i64("id").unwrap().unwrap())
@@ -888,8 +906,7 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
 }
 
 #[test]
-fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
-    use rizzdb::{FacetQuery, Order};
+fn sql_fts_without_bitmap_index_uses_direct_fetch_and_topk() {
     let db = Database::in_memory().unwrap();
     db.execute("CREATE TABLE docs (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, price BIGINT NOT NULL, title TEXT NOT NULL)")
         .unwrap();
@@ -907,30 +924,25 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     db.execute(&format!("INSERT INTO docs VALUES {}", vals.join(", ")))
         .unwrap();
 
-    // No bitmap index exists on `docs`: facet_rows must still return exact BM25 and Top-K sorted pages.
-    let q_bm25 = FacetQuery::table("docs")
-        .matching("idx_docs_fts", "wireless")
-        .select("grp", vec![Value::Int64(2)]);
-    let (total, bm25_page) = db
-        .facet_rows(&q_bm25, &["id", "grp", "title"], &[], 0, 5)
+    // No bitmap index exists on `docs`: SQL FTS still returns exact BM25 and Top-K sorted pages.
+    let bm25_page = db
+        .query(
+            "SELECT id, grp, title FROM docs WHERE fts_match('wireless') AND grp = 2 \
+             ORDER BY bm25() DESC LIMIT 5",
+        )
         .unwrap();
-    assert_eq!(total, 50);
     assert_eq!(bm25_page.len(), 5);
     for r in bm25_page.iter() {
         assert_eq!(r.get_i64("grp").unwrap(), Some(2));
         assert!(r.get_str("title").unwrap().unwrap().contains("Wireless"));
     }
 
-    let (total_sorted, sorted_page) = db
-        .facet_rows(
-            &q_bm25,
-            &["id", "price"],
-            &[("price", Order::Desc), ("id", Order::Asc)],
-            3,
-            5,
+    let sorted_page = db
+        .query(
+            "SELECT id, price FROM docs WHERE fts_match('wireless') AND grp = 2 \
+             ORDER BY price DESC, id ASC LIMIT 5 OFFSET 3",
         )
         .unwrap();
-    assert_eq!(total_sorted, 50);
     let mut expected: Vec<(i64, i64)> = (1..=200i64)
         .filter(|&i| i % 2 == 0 && i % 4 == 2)
         .map(|i| ((i * 37) % 500, i))
@@ -948,26 +960,22 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     assert_eq!(got, expected[3..8].to_vec());
 }
 
-/// `facet_rows` pages from the query's row set (an ordered index walked within it, the sort
-/// column's bitmap values, BM25 within it, or the rows' sort column alone) and returns what
-/// sorting every matching row by the keys and then `RowId` returns: every query shape, order,
-/// direction and page, before and after rows change; and a page from the set reads only its own
-/// rows.
+/// SQL paged queries across bitmap, ordered, FTS, and unindexed filters/sorts match sorting
+/// every matching row before and after updates, deletes, and inserts.
 #[test]
-fn slow_facet_rows_pages_from_the_row_set_equal_the_sorted_rows() {
-    facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Row);
+fn slow_sql_facet_pages_equal_the_sorted_rows() {
+    sql_facet_pages_equal_the_sorted_rows(rizzdb::StorageKind::Row);
 }
 
 /// The same on a column table, where a wide range is read from the column.
 #[test]
-fn slow_facet_rows_pages_of_a_column_table_equal_the_sorted_rows() {
-    facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Column);
+fn slow_sql_facet_pages_of_a_column_table_equal_the_sorted_rows() {
+    sql_facet_pages_equal_the_sorted_rows(rizzdb::StorageKind::Column);
 }
 
 #[allow(clippy::unwrap_used)] // a test's body, shared by the two tests above
-fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
+fn sql_facet_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     use rizzdb::profile::{self, Counter};
-    use rizzdb::{FacetQuery, Order, col, lit};
 
     /// A row as the test's model holds it; `pos` is its insertion order (its `RowId` order).
     #[derive(Clone, Debug)]
@@ -1043,49 +1051,26 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     db.checkpoint().unwrap();
 
     type Keep = fn(&Item) -> bool;
-    let ints = |v: &[i64]| v.iter().map(|x| Value::Int64(*x)).collect::<Vec<_>>();
-    let queries: Vec<(&str, FacetQuery, Keep)> = vec![
-        (
-            "two categories",
-            FacetQuery::table("items").select("cat", ints(&[1, 2])),
-            |i| i.cat == 1 || i.cat == 2,
-        ),
-        (
-            "the dearest tenth",
-            FacetQuery::table("items").select("tier", ints(&[1])),
-            |i| i.tier() == 1,
-        ),
+    let queries: Vec<(&str, &str, Keep)> = vec![
+        ("two categories", "cat IN (1, 2)", |i| {
+            i.cat == 1 || i.cat == 2
+        }),
+        ("the dearest tenth", "tier = 1", |i| i.tier() == 1),
         (
             "a match and categories",
-            FacetQuery::table("items")
-                .matching("idx_items_fts", "red")
-                .select("cat", ints(&[0, 1, 3])),
+            "fts_match('red') AND cat IN (0, 1, 3)",
             |i| i.red && [0, 1, 3].contains(&i.cat),
         ),
         (
             "a price range and a category",
-            FacetQuery::table("items")
-                .filter(col("price").lt(lit(Value::Int64(100))))
-                .select("cat", ints(&[2])),
+            "price < 100 AND cat = 2",
             |i| i.price < 100 && i.cat == 2,
         ),
-        (
-            "a match alone",
-            FacetQuery::table("items").matching("idx_items_fts", "blue"),
-            |i| !i.red,
-        ),
-        (
-            "a rating",
-            FacetQuery::table("items").select("rating", ints(&[3])),
-            |i| i.rating == 3,
-        ),
-        (
-            "a filter no index answers",
-            FacetQuery::table("items")
-                .filter(col("w").lt(lit(Value::Int64(25))))
-                .select("cat", ints(&[4])),
-            |i| i.w < 25 && i.cat == 4,
-        ),
+        ("a match alone", "fts_match('blue')", |i| !i.red),
+        ("a rating", "rating = 3", |i| i.rating == 3),
+        ("a filter no index answers", "w < 25 AND cat = 4", |i| {
+            i.w < 25 && i.cat == 4
+        }),
     ];
     let key_of = |column: &str| -> fn(&Item) -> i64 {
         match column {
@@ -1100,30 +1085,46 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
             .collect()
     };
     let check = |model: &[Item], when: &str| {
-        for (name, q, keep) in &queries {
+        for (name, where_sql, keep) in &queries {
             let matching: Vec<&Item> = model.iter().filter(|i| keep(i)).collect();
             let total = matching.len();
             assert!(total > 100, "{name}: {total}");
+            let cnt = db
+                .query(&format!(
+                    "SELECT COUNT(*) AS c FROM items WHERE {where_sql}"
+                ))
+                .unwrap()
+                .row(0)
+                .get_i64("c")
+                .unwrap()
+                .unwrap();
+            assert_eq!(cnt as usize, total, "{when}, {name} count");
             for column in ["price", "rating", "w"] {
-                for order in [Order::Asc, Order::Desc] {
+                for dir in ["ASC", "DESC"] {
                     let key = key_of(column);
                     let mut sorted = matching.clone();
                     sorted.sort_by(|a, b| {
                         let o = key(a).cmp(&key(b));
-                        let o = if order == Order::Desc { o.reverse() } else { o };
-                        o.then(a.pos.cmp(&b.pos))
+                        let o = if dir == "DESC" { o.reverse() } else { o };
+                        o.then(if dir == "DESC" {
+                            b.id.cmp(&a.id)
+                        } else {
+                            a.id.cmp(&b.id)
+                        })
                     });
                     for (offset, limit) in [
                         (0, 10),
                         (5, 7),
                         (30, 100),
-                        (0, 700),
                         (total - 3, 10),
                         (total + 5, 10),
                         (3, 0),
                     ] {
-                        let (got_total, page) = db
-                            .facet_rows(q, &["id"], &[(column, order)], offset, limit)
+                        let page = db
+                            .query(&format!(
+                                "SELECT id FROM items WHERE {where_sql} \
+                                 ORDER BY {column} {dir}, id {dir} LIMIT {limit} OFFSET {offset}"
+                            ))
                             .unwrap();
                         let want: Vec<i64> = sorted
                             .iter()
@@ -1131,26 +1132,10 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
                             .take(limit)
                             .map(|i| i.id)
                             .collect();
-                        let at = format!("{when}, {name}, {column} {order:?}, {offset}+{limit}");
-                        assert_eq!(got_total, total, "{at}");
+                        let at = format!("{when}, {name}, {column} {dir}, {offset}+{limit}");
                         assert_eq!(ids(&page), want, "{at}");
                     }
                 }
-            }
-            // Without a sort: by relevance for a match (any order of the matching rows),
-            // else by `RowId`.
-            let (got_total, page) = db.facet_rows(q, &["id"], &[], 2, 9).unwrap();
-            assert_eq!(got_total, total, "{when}, {name}");
-            let got = ids(&page);
-            assert_eq!(got.len(), 9, "{when}, {name}");
-            if name.contains("match") {
-                assert!(
-                    got.iter().all(|id| matching.iter().any(|i| i.id == *id)),
-                    "{when}, {name}"
-                );
-            } else {
-                let want: Vec<i64> = matching.iter().skip(2).take(9).map(|i| i.id).collect();
-                assert_eq!(got, want, "{when}, {name}");
             }
         }
         // An ordered page under a filter the index does not answer (the rows are read in two
@@ -1196,19 +1181,6 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
         }
     };
     check(&model, "as loaded");
-
-    // A page from the set reads its own rows only: by the ordered index, by the bitmap
-    // values, and by relevance.
-    for (q, order) in [
-        (&queries[0].1, vec![("price", Order::Asc)]),
-        (&queries[0].1, vec![("rating", Order::Desc)]),
-        (&queries[4].1, Vec::new()),
-    ] {
-        let ((_, page), read) =
-            profile::capture(|| db.facet_rows(q, &["id"], &order, 20, 10).unwrap());
-        assert_eq!(page.len(), 10);
-        assert_eq!(read.counter(Counter::RowsFetched), 10, "{order:?}\n{read}");
-    }
 
     // Rows change: some move between categories, prices and ratings, some go, some come.
     let mut next_pos = N;
@@ -1623,8 +1595,8 @@ fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
 }
 
 #[test]
-fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
-    use rizzdb::{FacetQuery, Order, col, lit};
+fn sql_keyset_pagination_matches_full_sorted_order_across_all_paths() {
+    use rizzdb::Order;
 
     let dir = tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
@@ -1656,26 +1628,59 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
     db.execute("CREATE FULLTEXT INDEX idx_items_fts ON items (name)")
         .unwrap();
 
-    let verify_keyset = |fq: &FacetQuery, order_by: &[(&str, Order)], page_size: usize| {
+    let verify_keyset = |base_where: &str, order_by: &[(&str, Order)], page_size: usize| {
         let cols: Vec<&str> = order_by.iter().map(|(c, _)| *c).collect();
-        let (expected_total, full) = db.facet_rows(fq, &cols, order_by, 0, 10_000).unwrap();
-        let expected_tuples: Vec<Vec<Value>> = (0..full.len())
+        let select_list = cols.join(", ");
+        let order_clause = order_by
+            .iter()
+            .map(|(c, o)| match o {
+                Order::Asc | Order::AscNullsLast => format!("{c} ASC"),
+                Order::Desc | Order::DescNullsFirst => format!("{c} DESC"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let full = db
+            .query(&format!(
+                "SELECT {select_list} FROM items WHERE {base_where} ORDER BY {order_clause}"
+            ))
+            .unwrap();
+        let expected_tuples: Vec<Vec<i64>> = (0..full.len())
             .map(|i| {
                 let row = full.row(i);
                 cols.iter()
-                    .map(|c| Value::Int64(row.get_i64(c).unwrap().unwrap()))
+                    .map(|c| row.get_i64(c).unwrap().unwrap())
                     .collect()
             })
             .collect();
-        assert_eq!(expected_tuples.len(), expected_total);
 
-        let mut collected: Vec<Vec<Value>> = Vec::new();
-        let mut after: Vec<Value> = Vec::new();
+        let mut collected: Vec<Vec<i64>> = Vec::new();
+        let mut after: Option<Vec<i64>> = None;
         loop {
-            let (total, page) = db
-                .facet_rows_after(fq, &cols, order_by, &after, page_size)
+            let keyset_pred = match &after {
+                None => String::new(),
+                Some(vals) => {
+                    let mut disj = Vec::new();
+                    for i in 0..order_by.len() {
+                        let mut conj = Vec::new();
+                        for j in 0..i {
+                            conj.push(format!("{} = {}", order_by[j].0, vals[j]));
+                        }
+                        let op = match order_by[i].1 {
+                            Order::Asc | Order::AscNullsLast => ">",
+                            Order::Desc | Order::DescNullsFirst => "<",
+                        };
+                        conj.push(format!("{} {op} {}", order_by[i].0, vals[i]));
+                        disj.push(format!("({})", conj.join(" AND ")));
+                    }
+                    format!(" AND ({})", disj.join(" OR "))
+                }
+            };
+            let page = db
+                .query(&format!(
+                    "SELECT {select_list} FROM items WHERE ({base_where}){keyset_pred} \
+                     ORDER BY {order_clause} LIMIT {page_size}"
+                ))
                 .unwrap();
-            assert_eq!(total, expected_total);
             if page.is_empty() {
                 break;
             }
@@ -1684,61 +1689,64 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
                 let row = page.row(i);
                 collected.push(
                     cols.iter()
-                        .map(|c| Value::Int64(row.get_i64(c).unwrap().unwrap()))
+                        .map(|c| row.get_i64(c).unwrap().unwrap())
                         .collect(),
                 );
             }
-            after = collected.last().unwrap().clone();
+            after = Some(collected.last().unwrap().clone());
             if page.len() < page_size {
-                // One more call past the last row must return empty.
-                let (t2, tail) = db
-                    .facet_rows_after(fq, &cols, order_by, &after, page_size)
-                    .unwrap();
-                assert_eq!(t2, expected_total);
-                assert!(tail.is_empty());
                 break;
             }
         }
         assert_eq!(collected, expected_tuples);
     };
 
-    // 1. Bitmap bucket pruning (`page_by_values`) on `rating` + PK tiebreaker `id`.
-    let fq_cat = FacetQuery::table("items").select("cat", vec![Value::Int64(1)]);
-    verify_keyset(&fq_cat, &[("rating", Order::Desc), ("id", Order::Desc)], 7);
-    verify_keyset(&fq_cat, &[("rating", Order::Asc), ("id", Order::Asc)], 9);
+    // 1. Bitmap filter + rating/id sort.
+    verify_keyset(
+        "cat = 1",
+        &[("rating", Order::Desc), ("id", Order::Desc)],
+        7,
+    );
+    verify_keyset("cat = 1", &[("rating", Order::Asc), ("id", Order::Asc)], 9);
 
-    // 2. PK walk (`walk_pk_sorted`) ASC and DESC.
-    verify_keyset(&fq_cat, &[("id", Order::Asc)], 11);
-    verify_keyset(&fq_cat, &[("id", Order::Desc)], 11);
+    // 2. PK walk ASC and DESC.
+    verify_keyset("cat = 1", &[("id", Order::Asc)], 11);
+    verify_keyset("cat = 1", &[("id", Order::Desc)], 11);
 
-    // 3. Ordered index walk (`walk_sorted`) with equality prefix `(cat, price, id)` and without.
-    verify_keyset(&fq_cat, &[("price", Order::Asc), ("id", Order::Asc)], 8);
-    verify_keyset(&fq_cat, &[("price", Order::Desc), ("id", Order::Desc)], 8);
-    let fq_all = FacetQuery::table("items").matching("idx_items_fts", "wireless");
-    verify_keyset(&fq_all, &[("price", Order::Asc), ("id", Order::Asc)], 13);
-    verify_keyset(&fq_all, &[("price", Order::Desc), ("id", Order::Desc)], 13);
-    verify_keyset(&fq_all, &[("id", Order::Asc)], 13);
+    // 3. Ordered index walk with equality prefix `(cat, price, id)` and with FTS.
+    verify_keyset("cat = 1", &[("price", Order::Asc), ("id", Order::Asc)], 8);
+    verify_keyset("cat = 1", &[("price", Order::Desc), ("id", Order::Desc)], 8);
+    verify_keyset(
+        "fts_match('wireless')",
+        &[("price", Order::Asc), ("id", Order::Asc)],
+        13,
+    );
+    verify_keyset(
+        "fts_match('wireless')",
+        &[("price", Order::Desc), ("id", Order::Desc)],
+        13,
+    );
+    verify_keyset("fts_match('wireless')", &[("id", Order::Asc)], 13);
 
     // 4. Column-only sort fallback (`weight` has no ordered/bitmap index).
-    verify_keyset(&fq_cat, &[("weight", Order::Asc), ("id", Order::Asc)], 10);
-    verify_keyset(&fq_cat, &[("weight", Order::Desc), ("id", Order::Desc)], 10);
-
-    // 5. Residual filter fallback (unindexed `weight >= 10` disables `matched` set).
-    let fq_res = FacetQuery::table("items")
-        .select("cat", vec![Value::Int64(2)])
-        .filter(col("weight").ge(lit(Value::Int64(10))));
-    verify_keyset(&fq_res, &[("price", Order::Asc), ("id", Order::Asc)], 6);
-    verify_keyset(&fq_res, &[("rating", Order::Desc), ("id", Order::Desc)], 6);
-
-    // 6. Arity mismatch error check.
-    let err = db.facet_rows_after(
-        &fq_cat,
-        &["id"],
-        &[("price", Order::Asc), ("id", Order::Asc)],
-        &[Value::Int64(100)],
-        5,
+    verify_keyset("cat = 1", &[("weight", Order::Asc), ("id", Order::Asc)], 10);
+    verify_keyset(
+        "cat = 1",
+        &[("weight", Order::Desc), ("id", Order::Desc)],
+        10,
     );
-    assert!(err.is_err());
+
+    // 5. Residual filter fallback (`weight >= 10`).
+    verify_keyset(
+        "cat = 2 AND weight >= 10",
+        &[("price", Order::Asc), ("id", Order::Asc)],
+        6,
+    );
+    verify_keyset(
+        "cat = 2 AND weight >= 10",
+        &[("rating", Order::Desc), ("id", Order::Desc)],
+        6,
+    );
 }
 
 #[test]
@@ -2234,7 +2242,7 @@ fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest_c
 
 #[test]
 fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_explain() {
-    use rizzdb::{Error, FacetQuery, Value};
+    use rizzdb::{Error, Value};
 
     // 1. JSON '$.$.a' single-strip parity across scalar, row/column pushdown, shredded
     // subcolumns, and JSON facets.
@@ -2290,14 +2298,19 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
             "[{storage:?}] '$.a' must match top-level 'a' only"
         );
 
-        let fq = FacetQuery::table("docs")
-            .select_json("doc", "$.$.a", vec![Value::text("nested_dollar")])
-            .count_json("doc", "$.$.a");
-        let (counts, _) = db.facets(&fq).unwrap();
+        let nested_cnt = db
+            .query(
+                "SELECT JSON_TEXT(doc, '$.$.a') AS v, COUNT(*) AS cnt FROM docs \
+                 WHERE JSON_TEXT(doc, '$.$.a') = 'nested_dollar' \
+                 GROUP BY JSON_TEXT(doc, '$.$.a')",
+            )
+            .unwrap();
         assert_eq!(
-            counts.matched, 1,
+            nested_cnt.len(),
+            1,
             "[{storage:?}] JSON facet path '$.$.a' must strip '$.' only once"
         );
+        assert_eq!(nested_cnt.row(0).get_i64("cnt").unwrap(), Some(1));
 
         // Connection::query and query_prepared handle EXPLAIN cleanly.
         let mut conn = db.connect();

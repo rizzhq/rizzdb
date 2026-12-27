@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use rizzdb::{Database, DatabaseConfig, FacetQuery, StorageKind, Value};
+use rizzdb::{Database, DatabaseConfig, StorageKind, Value};
 
 /// Configuration for [`run_fts_probe`].
 #[derive(Clone, Debug)]
@@ -305,19 +305,48 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     });
     queries.push(("fts_typo_diff_first", p50, hits));
 
-    let fq_pure = FacetQuery::table("products")
-        .select("category_id", vec![Value::Int64(1), Value::Int64(2)])
-        .count("category_id")
-        .count("brand")
-        .count("in_stock");
+    let sql_pure_cat = db
+        .prepare("SELECT category_id, COUNT(*) AS cnt FROM products GROUP BY category_id")
+        .expect("prepare pure cat");
+    let sql_pure_brand = db
+        .prepare("SELECT brand, COUNT(*) AS cnt FROM products WHERE category_id IN (1, 2) GROUP BY brand")
+        .expect("prepare pure brand");
+    let sql_pure_stock = db
+        .prepare("SELECT in_stock, COUNT(*) AS cnt FROM products WHERE category_id IN (1, 2) GROUP BY in_stock")
+        .expect("prepare pure stock");
     let (p50, hits) = measure_p50(opts.reps, || {
-        db.facets(&fq_pure).expect("pure facets").0.matched as u64
+        let _ = sql_pure_cat.query(&[]).expect("pure cat");
+        let brand_rows = sql_pure_brand.query(&[]).expect("pure brand");
+        let _ = sql_pure_stock.query(&[]).expect("pure stock");
+        (0..brand_rows.len())
+            .map(|i| brand_rows.row(i).get_i64("cnt").expect("cnt").unwrap_or(0) as u64)
+            .sum::<u64>()
     });
     queries.push(("pure_bitmap_facets", p50, hits));
 
-    let fq_fts = fq_pure.matching("idx_products_fts", "pro");
+    let sql_fts_cat = db
+        .prepare(
+            "SELECT category_id, COUNT(*) AS cnt FROM products WHERE fts_match($1) GROUP BY category_id",
+        )
+        .expect("prepare fts cat");
+    let sql_fts_brand = db
+        .prepare(
+            "SELECT brand, COUNT(*) AS cnt FROM products WHERE category_id IN (1, 2) AND fts_match($1) GROUP BY brand",
+        )
+        .expect("prepare fts brand");
+    let sql_fts_stock = db
+        .prepare(
+            "SELECT in_stock, COUNT(*) AS cnt FROM products WHERE category_id IN (1, 2) AND fts_match($1) GROUP BY in_stock",
+        )
+        .expect("prepare fts stock");
+    let fts_facet_params = [Value::text("pro")];
     let (p50, hits) = measure_p50(opts.reps, || {
-        db.facets(&fq_fts).expect("fts facets").0.matched as u64
+        let _ = sql_fts_cat.query(&fts_facet_params).expect("fts cat");
+        let brand_rows = sql_fts_brand.query(&fts_facet_params).expect("fts brand");
+        let _ = sql_fts_stock.query(&fts_facet_params).expect("fts stock");
+        (0..brand_rows.len())
+            .map(|i| brand_rows.row(i).get_i64("cnt").expect("cnt").unwrap_or(0) as u64)
+            .sum::<u64>()
     });
     queries.push(("fts_plus_facets_counts", p50, hits));
 

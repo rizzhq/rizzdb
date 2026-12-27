@@ -616,11 +616,6 @@ impl BudgetGuard {
         }
     }
 
-    /// Bytes currently reserved.
-    pub(crate) fn reserved(&self) -> usize {
-        self.reserved
-    }
-
     /// Reserves `bytes` more.
     ///
     /// # Errors
@@ -654,16 +649,6 @@ impl Drop for BudgetGuard {
     }
 }
 
-/// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
-pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
-    rizzdb_core::query_memory::value_bytes(v)
-}
-
-/// Approximate heap + inline bytes of a materialized row.
-pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
-    rizzdb_core::query_memory::values_bytes(vals)
-}
-
 /// About the heap and inline bytes of `rows` rows of `cols`.
 pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
     rizzdb_core::query_memory::columns_bytes(cols, rows)
@@ -672,18 +657,6 @@ pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
 /// Byte estimate for a fetched columnar [`Batch`] (columns + row-id vector).
 pub(crate) fn batch_bytes(batch: &Batch) -> usize {
     rizzdb_core::query_memory::batch_bytes(batch)
-}
-
-/// Charges `bytes` kept until the statement ends (refusals are latched for the next check).
-pub(crate) fn charge(res: &dyn Resources, bytes: usize) {
-    let _ = res.reserve(bytes);
-}
-
-/// Charges a batch kept whole (refusals are latched for the next check).
-pub(crate) fn charge_batch(res: &dyn Resources, batch: &Batch) {
-    if res.metered() {
-        let _ = res.reserve(batch_bytes(batch));
-    }
 }
 
 /// Estimates the heap + inline byte footprint of a materialized [`crate::ResultSet`].

@@ -52,9 +52,7 @@
 use rizzdb_core::ast;
 mod budget;
 pub use rizzdb_exec::cost;
-mod facets;
 mod guc_sql;
-mod kernels;
 mod reader;
 mod session;
 pub mod sql;
@@ -62,10 +60,6 @@ pub mod sql;
 pub use budget::{
     DisconnectCheck, MemoryReservation, QueryMemoryPool, SessionSeqState, Statement,
     estimate_result_set_bytes, parse_search_path,
-};
-pub use facets::{
-    BitmapCond, FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets,
-    facet_rows, facet_rows_after, facets,
 };
 pub use guc_sql::{
     DiscardKind, GucSqlCommand, check_maintenance_allowed, parse_guc_sql_command,

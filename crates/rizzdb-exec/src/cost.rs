@@ -9,17 +9,15 @@
 //! wide (16-col, 2/8/12 projected) tables:
 //! - **Row-primary (projected scan):** `TableColumnsScan` decodes only the needed columns of each
 //!   row, while random bitmap fetch pays per-candidate LSM lookup overhead plus per-column slot
-//!   decode. Crosses over near ~21–24 % for 2-column lookups and `FacetPath::Fetch`, rising to
-//!   ~32–36 % when 8–12 columns are projected.
+//!   decode. Crosses over near ~21–24 % for 2-column lookups and bitmap-backed aggregate fetches,
+//!   rising to ~32–36 % when 8–12 columns are projected.
 //! - **Column-primary query lookup:** batched dense-group column fetch (`LsmAuthority::multi_get`
 //!   with `Projection::Columns`) skips evaluating answered filter conjuncts (and skips reading
-//!   unprojected filter columns), beating `TableColumnsScan` through 50 % (closing P2's 50 %
-//!   column-lookup miss, decision log row 59) and crossing over near ~57–74 % depending on how
-//!   many columns are fetched.
-//! - **Column-primary facet `Fetch`:** fetches all filter, selection and counted columns and
-//!   evaluates the full residual filter, disjunctive selections and multi-column counts over the
-//!   union of candidate bitmaps, beating `TableColumnsScan` through 25 % and losing at 50 %
-//!   (crossover near ~35 %).
+//!   unprojected filter columns), beating `TableColumnsScan` through 50 % and crossing over near
+//!   ~57–74 % depending on how many columns are fetched.
+//! - **Column-primary residual aggregate fetch:** fetches filter and grouped columns and evaluates
+//!   residual filters over candidate bitmaps, beating `TableColumnsScan` through 25 % and losing
+//!   at 50 % (crossover near ~35 %).
 
 use rizzdb_core::TableStorage;
 

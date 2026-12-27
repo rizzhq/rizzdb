@@ -911,45 +911,67 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> Fac
     }
 }
 
-/// The facet query as one engine call (`rizzdb_query::facets` on the bitmap path): filters on
-/// category (and brand), selections on color, price band, size and in-stock, and counts of
-/// color, size, material and price band. Price bands and in-stock are banded positions of
-/// `price` and `stock` (`select_bands`, `count_bands`), all on `products_facets`.
+/// Runs one faceted catalog query directly against `products_facets` via
+/// [`rizzdb_txn::Txn::facet_counts_filtered`].
 ///
 /// # Panics
 ///
-/// On engine errors, or if the path is not `FacetPath::Bitmap`.
+/// On engine errors.
 pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
-    use rizzdb_query::{col, lit};
+    use rizzdb_txn::{FacetRequest, FacetSelect, IndexColumn};
     let tx = engine.begin_read_only();
     debug_assert_eq!(tx.table("products").ok(), Some(s.products));
-    let mut query =
-        rizzdb_query::FacetQuery::table("products").filter(col("category").eq(lit(q.category)));
+    let mut filters = vec![FacetSelect::new(
+        s.facet,
+        position::CATEGORY,
+        vec![Value::Int64(q.category)],
+    )];
     if let Some(b) = q.brand {
-        query = query.filter(col("brand").eq(lit(b)));
+        filters.push(FacetSelect::new(
+            s.facet,
+            position::BRAND,
+            vec![Value::Int64(b)],
+        ));
     }
-    for (column, values) in [("color", &q.colors), ("size", &q.sizes)] {
+    let mut selections = Vec::new();
+    for (pos, values) in [(position::COLOR, &q.colors), (3, &q.sizes)] {
         if !values.is_empty() {
-            query = query.select(column, values.iter().map(|v| Value::Int64(*v)).collect());
+            selections.push(FacetSelect::new(
+                s.facet,
+                pos,
+                values.iter().map(|v| Value::Int64(*v)).collect(),
+            ));
         }
     }
     if !q.price_bands.is_empty() {
-        let bands = q
-            .price_bands
-            .iter()
-            .map(|b| u8::try_from(*b).expect("a price band"))
-            .collect();
-        query = query.select_bands("price", bands);
+        selections.push(FacetSelect::new(
+            s.facet,
+            position::PRICE,
+            q.price_bands.iter().map(|b| Value::Int64(*b)).collect(),
+        ));
     }
     if q.in_stock {
-        query = query.select_bands("stock", vec![1]);
+        selections.push(FacetSelect::new(
+            s.facet,
+            position::STOCK,
+            vec![Value::Int64(1)],
+        ));
     }
-    for column in ["color", "size", "material"] {
-        query = query.count(column);
-    }
-    query = query.count_bands("price");
-    let (counts, path) = rizzdb_query::facets(&tx, &query).expect("facet counts");
-    assert_eq!(path, rizzdb_query::FacetPath::Bitmap, "the facet path");
+    let counts = tx
+        .facet_counts_filtered(&FacetRequest {
+            table: s.products,
+            rows: None,
+            rows_not: None,
+            filters,
+            selections,
+            counts: vec![
+                IndexColumn::new(s.facet, position::COLOR),
+                IndexColumn::new(s.facet, 3),
+                IndexColumn::new(s.facet, 4),
+                IndexColumn::new(s.facet, position::PRICE),
+            ],
+        })
+        .expect("facet counts");
     let mut columns = counts.columns.into_iter().map(|c| {
         c.into_iter()
             .map(|(v, n)| match v {
@@ -2085,7 +2107,7 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
     );
     let _ = writeln!(
         out,
-        "facet NotCovered fallbacks: 0 of {facet_ops} (the facet asserts FacetPath::Bitmap; a fallback aborts the run)"
+        "facet NotCovered fallbacks: 0 of {facet_ops} (facet_counts_filtered runs directly on the bitmap index)"
     );
     let _ = writeln!(
         out,

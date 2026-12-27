@@ -49,8 +49,7 @@ pub use metrics::DatabaseMetrics;
 pub use rizzdb_core::{DataType, Error, Json, JsonScalarRef, Result, Timestamp, Value};
 pub use rizzdb_log::RecoveryReport;
 pub use rizzdb_query::{
-    Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,
-    SqlQueryStats, SqlResult, col, lit,
+    Expr, Order, QueryMemoryPool, ResultSet, SqlQueryStats, SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
     BackupReport, BlockCacheMetrics, BulkLoadMode, BulkLoadPath, BulkLoadReport, Durability,
@@ -390,60 +389,6 @@ impl Database {
         Ok((
             QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())?,
             stats,
-        ))
-    }
-
-    /// Executes a disjunctive [`FacetQuery`] (OR within each selected column, AND across
-    /// columns, excluding each counted column's own selection) using RizzDB's automatic
-    /// `Bitmap` / `Fetch` / `Scan` planner.
-    pub fn facets(&self, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
-        let ro = self.engine.begin_read_only();
-        self.statement()
-            .run(&ro, || rizzdb_query::facets(&ro, query))
-    }
-
-    /// The rows a [`FacetQuery`] selects (its filter, selections and full-text match,
-    /// [`FacetQuery::matching`]), sorted by `order_by` (empty, with a full-text match: by BM25
-    /// relevance), the page `offset..offset + limit` with `columns`, and the total, at one
-    /// snapshot.
-    pub fn facet_rows(
-        &self,
-        query: &FacetQuery,
-        columns: &[&str],
-        order_by: &[(&str, Order)],
-        offset: usize,
-        limit: usize,
-    ) -> Result<(usize, QueryRows)> {
-        let ro = self.engine.begin_read_only();
-        let rows = self.statement().run(&ro, || {
-            rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit)
-        })?;
-        Ok((
-            rows.total,
-            QueryRows::try_from_result_set_metered(rows.rows, self.query_pool.as_ref())?,
-        ))
-    }
-
-    /// Like [`Self::facet_rows`], starting strictly after the sort-key tuple `after` (keyset
-    /// pagination, no `OFFSET`).
-    ///
-    /// `after` must be empty (start from the first row) or have the same length and types as
-    /// `order_by`. Returns `(total_matching_rows, page_rows)` at one snapshot.
-    pub fn facet_rows_after(
-        &self,
-        query: &FacetQuery,
-        columns: &[&str],
-        order_by: &[(&str, Order)],
-        after: &[Value],
-        limit: usize,
-    ) -> Result<(usize, QueryRows)> {
-        let ro = self.engine.begin_read_only();
-        let rows = self.statement().run(&ro, || {
-            rizzdb_query::facet_rows_after(&ro, query, columns, order_by, after, limit)
-        })?;
-        Ok((
-            rows.total,
-            QueryRows::try_from_result_set_metered(rows.rows, self.query_pool.as_ref())?,
         ))
     }
 
@@ -934,13 +879,6 @@ impl Database {
             QueryRows::try_from_result_set_metered(rs, self.query_pool.as_ref())?,
             stats,
         ))
-    }
-
-    /// Executes a disjunctive [`FacetQuery`] at snapshot timestamp `ts`.
-    pub fn facets_at(&self, ts: Timestamp, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
-        let ro = self.engine.read_at(ts)?;
-        self.statement()
-            .run(&ro, || rizzdb_query::facets(&ro, query))
     }
 
     /// Opens an owned, `Clone + Send + Sync + 'static` low-level [`Session`] handle supporting
