@@ -889,7 +889,7 @@ pub(crate) fn is_already_canonical_json(input: &str) -> Result<bool> {
         return Ok(false);
     }
     let mut sc = Scanner::new(input);
-    let canonical = check_canonical_rec(&mut sc, 0)?;
+    let canonical = check_canonical_rec(&mut sc, crate::DepthBudget::new(MAX_JSON_NESTING_DEPTH))?;
     if !canonical {
         return Ok(false);
     }
@@ -902,7 +902,7 @@ pub(crate) fn is_already_canonical_json(input: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn check_canonical_rec(sc: &mut Scanner<'_>, depth: usize) -> Result<bool> {
+fn check_canonical_rec(sc: &mut Scanner<'_>, budget: crate::DepthBudget) -> Result<bool> {
     let Some(next) = sc.peek() else {
         return Err(invalid_json("unexpected end of JSON input"));
     };
@@ -943,16 +943,16 @@ fn check_canonical_rec(sc: &mut Scanner<'_>, depth: usize) -> Result<bool> {
             Ok(raw_number_is_canonical(num))
         }
         b'[' => {
-            if depth >= MAX_JSON_NESTING_DEPTH {
+            let Some(next_budget) = budget.try_enter() else {
                 return Err(invalid_json("recursion limit exceeded"));
-            }
+            };
             sc.pos += 1;
             if sc.peek() == Some(b']') {
                 sc.pos += 1;
                 return Ok(true);
             }
             loop {
-                if !check_canonical_rec(sc, depth + 1)? {
+                if !check_canonical_rec(sc, next_budget)? {
                     return Ok(false);
                 }
                 match sc.peek() {
@@ -967,9 +967,9 @@ fn check_canonical_rec(sc: &mut Scanner<'_>, depth: usize) -> Result<bool> {
             }
         }
         b'{' => {
-            if depth >= MAX_JSON_NESTING_DEPTH {
+            let Some(next_budget) = budget.try_enter() else {
                 return Err(invalid_json("recursion limit exceeded"));
-            }
+            };
             sc.pos += 1;
             if sc.peek() == Some(b'}') {
                 sc.pos += 1;
@@ -999,7 +999,7 @@ fn check_canonical_rec(sc: &mut Scanner<'_>, depth: usize) -> Result<bool> {
                     return Err(invalid_json("expected ':' after object key"));
                 }
                 sc.pos += 1;
-                if !check_canonical_rec(sc, depth + 1)? {
+                if !check_canonical_rec(sc, next_budget)? {
                     return Ok(false);
                 }
                 match sc.peek() {
@@ -1199,8 +1199,7 @@ where
     let mut val_buf = String::new();
     stream_object_indexable(
         &mut sc,
-        max_depth,
-        0,
+        crate::DepthBudget::new(max_depth),
         &mut prefix,
         &mut key_buf,
         &mut val_buf,
@@ -1210,8 +1209,7 @@ where
 
 fn stream_object_indexable<F>(
     sc: &mut Scanner<'_>,
-    max_depth: usize,
-    depth: usize,
+    budget: crate::DepthBudget,
     prefix: &mut String,
     key_buf: &mut String,
     val_buf: &mut String,
@@ -1230,13 +1228,14 @@ where
         sc.pos += 1;
         return Ok(());
     }
-    if depth >= max_depth {
+    let Some(next_budget) = budget.try_enter() else {
         // Non-empty object at `depth >= max_depth` triggers `OverflowAny`; skip its body.
         sc.pos = open_pos;
-        sc.scan_value(depth)?;
+        sc.scan_value(budget.depth())?;
         f(JsonIndexEvent::OverflowAny);
         return Ok(());
-    }
+    };
+    let next_depth = next_budget.depth();
     let saved_len = prefix.len();
     loop {
         sc.skip_ws();
@@ -1260,7 +1259,7 @@ where
             || key_str.as_bytes().contains(&b'.')
             || key_str.as_bytes().contains(&0)
         {
-            sc.scan_value(depth + 1)?;
+            sc.scan_value(next_depth)?;
             f(JsonIndexEvent::OverflowAny);
         } else {
             if saved_len > 0 {
@@ -1271,24 +1270,24 @@ where
             match sc.peek() {
                 Some(b'{') => {
                     f(JsonIndexEvent::OverflowPath(prefix.as_str()));
-                    stream_object_indexable(sc, max_depth, depth + 1, prefix, key_buf, val_buf, f)?;
+                    stream_object_indexable(sc, next_budget, prefix, key_buf, val_buf, f)?;
                 }
                 Some(b'[') => {
-                    sc.scan_value(depth + 1)?;
+                    sc.scan_value(next_depth)?;
                     f(JsonIndexEvent::OverflowPath(prefix.as_str()));
                 }
                 Some(b'n') => {
-                    sc.scan_value(depth + 1)?;
+                    sc.scan_value(next_depth)?;
                 }
                 Some(b't') => {
-                    sc.scan_value(depth + 1)?;
+                    sc.scan_value(next_depth)?;
                     f(JsonIndexEvent::Scalar(
                         prefix.as_str(),
                         JsonScalarRef::Bool(true),
                     ));
                 }
                 Some(b'f') => {
-                    sc.scan_value(depth + 1)?;
+                    sc.scan_value(next_depth)?;
                     f(JsonIndexEvent::Scalar(
                         prefix.as_str(),
                         JsonScalarRef::Bool(false),

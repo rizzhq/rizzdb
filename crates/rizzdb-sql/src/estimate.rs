@@ -15,6 +15,7 @@ fn estimate_str_bytes(s: &str) -> usize {
     }
 }
 
+// recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
     let base = std::mem::size_of::<SqlExpr>();
     let extra = match expr {
@@ -99,6 +100,7 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
     base.saturating_add(extra)
 }
 
+// recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_window_spec_bytes(spec: &crate::parser::SqlWindowSpec) -> usize {
     let mut b = spec
         .base_window
@@ -129,6 +131,7 @@ fn estimate_window_spec_bytes(spec: &crate::parser::SqlWindowSpec) -> usize {
     b
 }
 
+// recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_select_item_bytes(item: &SelectItem) -> usize {
     let base = std::mem::size_of::<SelectItem>();
     let extra = match item {
@@ -156,6 +159,7 @@ fn estimate_select_item_bytes(item: &SelectItem) -> usize {
     base.saturating_add(extra)
 }
 
+// recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
     let mut b = std::mem::size_of::<TableRef>()
         .saturating_add(estimate_str_bytes(&tr.name))
@@ -177,6 +181,7 @@ fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
     b
 }
 
+// recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_select_bytes(select: &SelectStmt) -> usize {
     let mut b = std::mem::size_of::<SelectStmt>();
     for cte in &select.ctes {

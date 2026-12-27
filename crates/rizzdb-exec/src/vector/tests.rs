@@ -194,3 +194,65 @@ fn vectorized_int16_int32_float32_arith_neg_cmp_and_errors() {
     assert_eq!(out.get(1), Value::float32(-6.0));
     assert_eq!(out.get(2), Value::Null);
 }
+
+#[test]
+fn depth_10_000_eval_and_compiled_drop_never_overflow_stack() {
+    let depth = 10_000usize;
+    let deep_typed = (0..depth).fold(
+        TypedExpr::Literal(Value::Bool(true), ExprType::Known(DataType::Bool)),
+        |acc, _| TypedExpr::Not(Box::new(acc)),
+    );
+    let ctx = QueryCtx::new(0, 0);
+    let env = Env {
+        params: &[],
+        rc: &ctx,
+        catalog_funcs: None,
+        scans: &[],
+        cte_tables: None,
+    };
+
+    // Row evaluator hits DepthBudget cleanly.
+    let row_err = crate::expr::eval_row(&deep_typed, &[], &[], &env);
+    assert!(
+        matches!(row_err, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+        "10k-deep TypedExpr eval_row must hit DepthBudget, got {row_err:?}"
+    );
+
+    // Vector compiler refuses to compile or clone a 10k-deep tree without overflowing.
+    assert!(
+        compile_typed_expr(&deep_typed).is_none(),
+        "10k-deep TypedExpr must not compile or clone into CompiledExpr::Row"
+    );
+    let batch = ResultBatch::new(vec![Column::typed(
+        DataType::Int64,
+        ColumnVec::Int64(vec![1]),
+        vec![true],
+    )]);
+
+    // Programmatic 10k-deep CompiledExpr tree hits eval_column DepthBudget and drops iteratively
+    // on a 64 KiB stack.
+    let deep_compiled = (0..depth).fold(
+        CompiledExpr::Lit {
+            val: Value::Bool(true),
+            dt: DataType::Bool,
+        },
+        |acc, _| CompiledExpr::Not(Box::new(acc)),
+    );
+    assert!(!deep_compiled.may_error());
+    let vec_err = eval_column(&deep_compiled, &batch, &env);
+    assert!(
+        matches!(vec_err, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+        "10k-deep CompiledExpr eval_column must hit DepthBudget, got {vec_err:?}"
+    );
+
+    #[allow(clippy::disallowed_methods)]
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            drop(deep_typed);
+            drop(deep_compiled);
+        })
+        .expect("spawn")
+        .join()
+        .expect("10k-deep TypedExpr and CompiledExpr must drop on a 64 KiB stack");
+}

@@ -288,4 +288,85 @@ mod tests {
             "WINDOW clause past Limit::Windows must fail cleanly"
         );
     }
+
+    #[test]
+    fn depth_10_000_sql_parsing_binding_and_drop_never_overflow_stack() {
+        let depth = 10_000usize;
+        let cases = [
+            (
+                "nested parens",
+                format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth)),
+            ),
+            ("NOT chain", format!("SELECT {}true", "NOT ".repeat(depth))),
+            (
+                "nested CASE",
+                format!(
+                    "SELECT {}1{}",
+                    "CASE WHEN true THEN ".repeat(depth),
+                    " END".repeat(depth)
+                ),
+            ),
+            (
+                "binary + chain",
+                format!("SELECT 1{}", " + 1".repeat(depth)),
+            ),
+            (
+                "nested subqueries",
+                format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth)),
+            ),
+        ];
+        for (label, sql) in cases {
+            let res = parse_sql(&sql);
+            assert!(
+                matches!(res, Err(Error::InvalidQuery { .. })),
+                "{label} (depth={depth}) must fail cleanly with InvalidQuery, got {res:?}"
+            );
+        }
+
+        // Programmatic 10,000-deep `SqlExpr` passed directly into `SqlBinder` must fail via
+        // `DepthBudget`, and a 10,000-deep `TypedExpr` must drop iteratively on a 64 KiB stack.
+        struct EmptyCatalog;
+        impl crate::CatalogLookup for EmptyCatalog {
+            fn table_id(&self, name: &str) -> rizzdb_core::Result<rizzdb_core::TableId> {
+                Err(Error::UnknownTableName {
+                    name: name.to_owned(),
+                })
+            }
+
+            fn table_def(
+                &self,
+                table: rizzdb_core::TableId,
+            ) -> rizzdb_core::Result<std::sync::Arc<rizzdb_core::TableDef>> {
+                Err(Error::UnknownTable { table })
+            }
+        }
+        let deep_sql = (0..depth).fold(SqlExpr::Literal(Value::Bool(true)), |acc, _| {
+            SqlExpr::Not(Box::new(acc))
+        });
+        let mut binder = crate::ir::SqlBinder::new(&EmptyCatalog, crate::ir::BindMode::Strict);
+        let mut scope = crate::ir::BindScope::new(crate::ir::ScopeId(0));
+        let bind_res = binder.bind_expr_lent(&deep_sql, &mut scope, &mut []);
+        assert!(
+            matches!(bind_res, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+            "10k-deep programmatic SqlExpr must hit binder DepthBudget, got {bind_res:?}"
+        );
+
+        let deep_typed = (0..depth).fold(
+            crate::ir::TypedExpr::Literal(
+                Value::Bool(true),
+                crate::ir::ExprType::Known(rizzdb_core::DataType::Bool),
+            ),
+            |acc, _| crate::ir::TypedExpr::Not(Box::new(acc)),
+        );
+        #[allow(clippy::disallowed_methods)]
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                drop(deep_sql);
+                drop(deep_typed);
+            })
+            .expect("spawn")
+            .join()
+            .expect("10k-deep SqlExpr and TypedExpr must drop on a 64 KiB stack");
+    }
 }

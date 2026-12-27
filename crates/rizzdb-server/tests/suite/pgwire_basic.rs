@@ -5712,3 +5712,68 @@ fn embedded_and_pgwire_guc_transactions_and_catalog_quoting_parity() {
     handle.shutdown().unwrap();
     db_emb.close().unwrap();
 }
+
+#[test]
+fn pgwire_depth_10_000_nested_sql_and_json_return_clean_errors() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut pg = PgClient::connect(handle.local_addr(), false);
+
+    let depth = 10_000usize;
+    let deep_json = format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let queries = [
+        (
+            "nested parens",
+            format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth)),
+        ),
+        ("NOT chain", format!("SELECT {}true", "NOT ".repeat(depth))),
+        (
+            "nested CASE",
+            format!(
+                "SELECT {}1{}",
+                "CASE WHEN true THEN ".repeat(depth),
+                " END".repeat(depth)
+            ),
+        ),
+        (
+            "binary + chain",
+            format!("SELECT 1{}", " + 1".repeat(depth)),
+        ),
+        (
+            "nested subqueries",
+            format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth)),
+        ),
+        ("nested JSON cast", format!("SELECT '{deep_json}'::json")),
+        (
+            "nested JSON_EXTRACT",
+            format!("SELECT JSON_EXTRACT('{deep_json}', '$.a')"),
+        ),
+    ];
+
+    for (label, sql) in queries {
+        let resp = pg.query(&sql);
+        assert!(
+            !resp.errors.is_empty(),
+            "pgwire {label} (depth={depth}) must return a clean PostgreSQL error, got {resp:?}"
+        );
+        assert_eq!(
+            resp.ready_status, b'I',
+            "pgwire connection must return to Idle after {label} error"
+        );
+    }
+
+    // Connection and server remain healthy after rejecting all 10,000-deep payloads.
+    let ok = pg.query("SELECT 42");
+    assert!(ok.errors.is_empty(), "{ok:?}");
+    assert_eq!(ok.rows, vec![vec![Some("42".to_owned())]]);
+
+    pg.terminate();
+    handle.shutdown().unwrap();
+}

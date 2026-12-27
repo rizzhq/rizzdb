@@ -877,6 +877,7 @@ pub struct CompactionOutput {
 /// far. Every file it creates is listed by [`Compaction::files`] (retired by the caller if the
 /// compaction fails, is cancelled or its install is stale). After a step's error the
 /// compaction is failed: further steps return an error.
+#[must_use = "Compaction must be finished or its allocated files retired via take_files/disarm"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Compaction {
     plan: CompactionPlan,
@@ -896,6 +897,7 @@ pub struct Compaction {
     synced: bool,
     failed: bool,
     stats: WriteStats,
+    bomb: rizzdb_core::DropBomb,
 }
 
 impl std::fmt::Debug for Compaction {
@@ -913,7 +915,6 @@ impl Compaction {
     /// Writes the outputs of a row-tree compaction in `format` (column-primary tables); the key
     /// tree's outputs stay entries-format. Sets the group bounds by output level: `bounds[0]`
     /// (shallow) for level 0 and `bounds[1]` (deep) for a rewrite into level 1 and below.
-    #[must_use]
     pub fn with_format(
         mut self,
         format: crate::colblock::BlockFormat,
@@ -936,7 +937,6 @@ impl Compaction {
 
     /// Writes `Null` in `slots` of every kept put (data removal of dropped columns). The caller
     /// passes only slots no reader can read.
-    #[must_use]
     pub fn with_nulled(mut self, mut slots: Vec<usize>) -> Self {
         slots.sort_unstable();
         slots.dedup();
@@ -977,6 +977,7 @@ impl Compaction {
             synced,
             failed: false,
             stats: WriteStats::default(),
+            bomb: rizzdb_core::DropBomb::disarmed("Compaction"),
         }
     }
 
@@ -993,6 +994,17 @@ impl Compaction {
     /// Every file the compaction created so far (finished or not).
     pub fn files(&self) -> &[FileId] {
         &self.files
+    }
+
+    /// Takes ownership of every allocated file id for retirement and disarms the debug drop-bomb.
+    pub fn take_files(&mut self) -> Vec<FileId> {
+        self.bomb.disarm();
+        std::mem::take(&mut self.files)
+    }
+
+    /// Explicitly disarms the debug drop-bomb after the caller has handled or retired all files.
+    pub fn disarm(&mut self) {
+        self.bomb.disarm();
     }
 
     /// Whether every output is written and synced and the directory synced.
@@ -1138,6 +1150,7 @@ impl Compaction {
             if self.writer.is_none() {
                 let id = allocate()?;
                 self.files.push(id);
+                self.bomb.arm();
                 let table = self.plan.inputs[0].table();
                 self.writer = Some(RunWriter::new(
                     vfs,
@@ -1219,8 +1232,9 @@ impl Compaction {
     /// # Panics
     ///
     /// Panics if the compaction is not done.
-    pub fn finish(self) -> CompactionOutput {
+    pub fn finish(mut self) -> CompactionOutput {
         assert!(self.is_done(), "finish a done compaction");
+        self.bomb.disarm();
         let added = if self.plan.kind == CompactionKind::TrivialMove {
             let mut moved: Vec<RunRef> = self.plan.inputs.iter().map(|r| r.run().clone()).collect();
             moved.sort_by(|a, b| a.min_key.cmp(&b.min_key));

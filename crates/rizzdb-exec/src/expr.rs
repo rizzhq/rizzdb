@@ -78,6 +78,11 @@ pub fn cast(v: Value, target: &CastTarget, rc: &dyn Resources) -> Result<Value> 
     CastRegistry::cast(v, target, &mut ctx)
 }
 
+/// Maximum recursion depth for [`eval_row`] (2x the SQL parser's `Limit::ExprDepth`; left-deep
+/// arithmetic chains evaluate iteratively via `eval_arith_chain`, so every valid parsed query
+/// evaluates identically while programmatic deep trees fail cleanly even on 2 MiB debug stacks).
+pub const EVAL_MAX_DEPTH: usize = 128;
+
 /// Evaluates `expr` over `row`; a correlated column of depth `d` reads `outer_rows[d - 1]`.
 ///
 /// # Errors
@@ -89,6 +94,29 @@ pub fn eval_row(
     outer_rows: &[&[Value]],
     env: &Env<'_>,
 ) -> Result<Value> {
+    eval_row_with_budget(
+        expr,
+        row,
+        outer_rows,
+        env,
+        rizzdb_core::DepthBudget::new(EVAL_MAX_DEPTH),
+    )
+}
+
+/// Evaluates `expr` over `row` under an explicit recursion [`rizzdb_core::DepthBudget`].
+///
+/// # Errors
+///
+/// The expression's SQL error, `InvalidQuery` when `budget` is exhausted, `MemoryBudgetExceeded`,
+/// or the cancel reason.
+pub fn eval_row_with_budget(
+    expr: &TypedExpr,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Value> {
+    let budget = budget.enter("depth", || "expression evaluation".to_owned())?;
     env.rc.check_cancel()?;
     match expr {
         TypedExpr::Column(b) => {
@@ -123,7 +151,7 @@ pub fn eval_row(
             .cloned()
             .ok_or_else(|| invalid(format!("no value for parameter ${index}"))),
         TypedExpr::Cast { expr, target } => {
-            let v = eval_row(expr, row, outer_rows, env)?;
+            let v = eval_row_with_budget(expr, row, outer_rows, env, budget)?;
             if expr.describe_data_type() == Some(DataType::Timestamptz)
                 && matches!(
                     target,
@@ -138,36 +166,38 @@ pub fn eval_row(
             }
             cast(v, target, env.rc)
         }
-        TypedExpr::Neg { expr, .. } => match eval_row(expr, row, outer_rows, env)? {
-            Value::Null => Ok(Value::Null),
-            Value::Int16(x) => x
-                .checked_neg()
-                .map(Value::Int16)
-                .ok_or(Error::NumericOverflow),
-            Value::Int32(x) => x
-                .checked_neg()
-                .map(Value::Int32)
-                .ok_or(Error::NumericOverflow),
-            Value::Int64(x) => x
-                .checked_neg()
-                .map(Value::Int64)
-                .ok_or(Error::NumericOverflow),
-            Value::Float32(f) => Ok(Value::float32(-f.get())),
-            Value::Float64(f) => Ok(Value::float(-f.get())),
-            other => {
-                if let Some(res) = other.try_neg_decimal() {
-                    return res;
+        TypedExpr::Neg { expr, .. } => {
+            match eval_row_with_budget(expr, row, outer_rows, env, budget)? {
+                Value::Null => Ok(Value::Null),
+                Value::Int16(x) => x
+                    .checked_neg()
+                    .map(Value::Int16)
+                    .ok_or(Error::NumericOverflow),
+                Value::Int32(x) => x
+                    .checked_neg()
+                    .map(Value::Int32)
+                    .ok_or(Error::NumericOverflow),
+                Value::Int64(x) => x
+                    .checked_neg()
+                    .map(Value::Int64)
+                    .ok_or(Error::NumericOverflow),
+                Value::Float32(f) => Ok(Value::float32(-f.get())),
+                Value::Float64(f) => Ok(Value::float(-f.get())),
+                other => {
+                    if let Some(res) = other.try_neg_decimal() {
+                        return res;
+                    }
+                    Err(invalid(format!(
+                        "unary '-' requires numeric operand, found {:?}",
+                        value_data_type(&other)
+                    )))
                 }
-                Err(invalid(format!(
-                    "unary '-' requires numeric operand, found {:?}",
-                    value_data_type(&other)
-                )))
             }
-        },
-        TypedExpr::BinOp { .. } => eval_arith_chain(expr, row, outer_rows, env),
+        }
+        TypedExpr::BinOp { .. } => eval_arith_chain(expr, row, outer_rows, env, budget),
         TypedExpr::Cmp { op, lhs, rhs } => {
-            let lv = eval_row(lhs, row, outer_rows, env)?;
-            let rv = eval_row(rhs, row, outer_rows, env)?;
+            let lv = eval_row_with_budget(lhs, row, outer_rows, env, budget)?;
+            let rv = eval_row_with_budget(rhs, row, outer_rows, env, budget)?;
             if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
                 && !matches!(op, CmpOp::Eq | CmpOp::Ne)
             {
@@ -179,14 +209,14 @@ pub fn eval_row(
             })
         }
         TypedExpr::And(a, b) => {
-            let lv = eval_row(a, row, outer_rows, env)?;
+            let lv = eval_row_with_budget(a, row, outer_rows, env, budget)?;
             if lv == Value::Bool(false) {
                 return Ok(Value::Bool(false));
             }
             if !matches!(lv, Value::Bool(true) | Value::Null) {
                 return Err(invalid("AND needs boolean operands"));
             }
-            let rv = eval_row(b, row, outer_rows, env)?;
+            let rv = eval_row_with_budget(b, row, outer_rows, env, budget)?;
             Ok(match (lv, rv) {
                 (_, Value::Bool(false)) => Value::Bool(false),
                 (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
@@ -195,14 +225,14 @@ pub fn eval_row(
             })
         }
         TypedExpr::Or(a, b) => {
-            let lv = eval_row(a, row, outer_rows, env)?;
+            let lv = eval_row_with_budget(a, row, outer_rows, env, budget)?;
             if lv == Value::Bool(true) {
                 return Ok(Value::Bool(true));
             }
             if !matches!(lv, Value::Bool(false) | Value::Null) {
                 return Err(invalid("OR needs boolean operands"));
             }
-            let rv = eval_row(b, row, outer_rows, env)?;
+            let rv = eval_row_with_budget(b, row, outer_rows, env, budget)?;
             Ok(match (lv, rv) {
                 (_, Value::Bool(true)) => Value::Bool(true),
                 (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
@@ -210,21 +240,21 @@ pub fn eval_row(
                 _ => return Err(invalid("OR needs boolean operands")),
             })
         }
-        TypedExpr::Not(a) => match eval_row(a, row, outer_rows, env)? {
+        TypedExpr::Not(a) => match eval_row_with_budget(a, row, outer_rows, env, budget)? {
             Value::Bool(b) => Ok(Value::Bool(!b)),
             Value::Null => Ok(Value::Null),
             _ => Err(invalid("NOT needs a boolean operand")),
         },
         TypedExpr::IsNull(a) => Ok(Value::Bool(
-            eval_row(a, row, outer_rows, env)? == Value::Null,
+            eval_row_with_budget(a, row, outer_rows, env, budget)? == Value::Null,
         )),
         TypedExpr::Like {
             expr,
             pattern,
             negated,
         } => {
-            let s = eval_row(expr, row, outer_rows, env)?;
-            let p = eval_row(pattern, row, outer_rows, env)?;
+            let s = eval_row_with_budget(expr, row, outer_rows, env, budget)?;
+            let p = eval_row_with_budget(pattern, row, outer_rows, env, budget)?;
             for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
                 if let Some(dt) = value_data_type(val)
                     && dt != DataType::Text
@@ -246,7 +276,7 @@ pub fn eval_row(
             values,
             negated,
         } => {
-            let lv = eval_row(expr, row, outer_rows, env)?;
+            let lv = eval_row_with_budget(expr, row, outer_rows, env, budget)?;
             values.eval(&lv, *negated)
         }
         TypedExpr::Case {
@@ -256,35 +286,58 @@ pub fn eval_row(
             ..
         } => {
             if let Some(op_expr) = operand {
-                let ov = eval_row(op_expr, row, outer_rows, env)?;
+                let ov = eval_row_with_budget(op_expr, row, outer_rows, env, budget)?;
                 if ov != Value::Null {
                     for (when_expr, then_expr) in branches {
-                        let wv = eval_row(when_expr, row, outer_rows, env)?;
+                        let wv = eval_row_with_budget(when_expr, row, outer_rows, env, budget)?;
                         if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
-                            return eval_row(then_expr, row, outer_rows, env);
+                            return eval_row_with_budget(then_expr, row, outer_rows, env, budget);
                         }
                     }
                 }
             } else {
                 for (when_expr, then_expr) in branches {
-                    let cond = eval_row(when_expr, row, outer_rows, env)?;
+                    let cond = eval_row_with_budget(when_expr, row, outer_rows, env, budget)?;
                     if expect_bool_condition(cond, "CASE WHEN")? {
-                        return eval_row(then_expr, row, outer_rows, env);
+                        return eval_row_with_budget(then_expr, row, outer_rows, env, budget);
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_row(el, row, outer_rows, env),
+                Some(el) => eval_row_with_budget(el, row, outer_rows, env, budget),
                 None => Ok(Value::Null),
             }
         }
         TypedExpr::Func { name, args, ty } => {
+            if name == "CONCAT_OP" && args.len() == 2 {
+                let mut rhs_stack = vec![&args[1]];
+                let mut cur = &args[0];
+                while let TypedExpr::Func {
+                    name: next_name,
+                    args: next_args,
+                    ..
+                } = cur
+                    && next_name == "CONCAT_OP"
+                    && next_args.len() == 2
+                {
+                    env.rc.check_cancel()?;
+                    rhs_stack.push(&next_args[1]);
+                    cur = &next_args[0];
+                }
+                let mut acc = eval_row_with_budget(cur, row, outer_rows, env, budget)?;
+                while let Some(rhs_expr) = rhs_stack.pop() {
+                    env.rc.check_cancel()?;
+                    let rhs = eval_row_with_budget(rhs_expr, row, outer_rows, env, budget)?;
+                    acc = crate::funcs::eval_scalar("CONCAT_OP", &[acc, rhs], env.rc)?;
+                }
+                return Ok(acc);
+            }
             if name == "COALESCE" {
                 if args.is_empty() {
                     return Err(invalid("COALESCE requires at least 1 argument"));
                 }
                 for a in args {
-                    let v = eval_row(a, row, outer_rows, env)?;
+                    let v = eval_row_with_budget(a, row, outer_rows, env, budget)?;
                     if v != Value::Null {
                         return Ok(v);
                     }
@@ -293,7 +346,7 @@ pub fn eval_row(
             }
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(eval_row(a, row, outer_rows, env)?);
+                vals.push(eval_row_with_budget(a, row, outer_rows, env, budget)?);
             }
             if name == "PG_ARRAY"
                 && args
@@ -380,6 +433,7 @@ fn eval_arith_chain(
     row: &[Value],
     outer_rows: &[&[Value]],
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Value> {
     let mut spine = Vec::new();
     let mut node = expr;
@@ -387,9 +441,9 @@ fn eval_arith_chain(
         spine.push((*op, &**rhs, *ty));
         node = lhs;
     }
-    let mut acc = eval_row(node, row, outer_rows, env)?;
+    let mut acc = eval_row_with_budget(node, row, outer_rows, env, budget)?;
     for (op, rhs, ty) in spine.into_iter().rev() {
-        let rv = eval_row(rhs, row, outer_rows, env)?;
+        let rv = eval_row_with_budget(rhs, row, outer_rows, env, budget)?;
         acc = Value::eval_numeric_arith_to(op.numeric_op(), acc, rv, ty.as_data_type())?;
     }
     Ok(acc)

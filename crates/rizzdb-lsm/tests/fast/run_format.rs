@@ -1221,6 +1221,7 @@ fn run_rejects_forged_entry_timestamps_and_merge_rejects_duplicate_key_ts() {
             Ok(FileId(next_id))
         })
         .unwrap_err();
+    let _ = comp.take_files();
     assert!(
         matches!(err, Error::StorageCorrupted { .. }),
         "expected StorageCorrupted from Compaction on duplicate (key, ts), got {err:?}"

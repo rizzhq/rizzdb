@@ -44,7 +44,7 @@ struct ActiveFlush {
 
 /// The in-progress flush (behind the `flush` mutex; review 13b-10): whoever holds the mutex
 /// continues it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct FlushState {
     job: Option<ActiveFlush>,
     /// Consecutive failed attempts: the storage task and helpers back off
@@ -53,6 +53,32 @@ pub(super) struct FlushState {
     /// The storage task retries no earlier (clock seam), nor does a stalled committer's help
     /// (`EngineInner::admit_storage`).
     retry_at: MonoTime,
+    retire: rizzdb_log::checkpoint::RetireQueue,
+}
+
+impl FlushState {
+    pub(super) fn new(retire: rizzdb_log::checkpoint::RetireQueue) -> Self {
+        Self {
+            job: None,
+            failures: 0,
+            retry_at: MonoTime::default(),
+            retire,
+        }
+    }
+}
+
+impl Drop for FlushState {
+    fn drop(&mut self) {
+        if let Some(mut active) = self.job.take() {
+            self.retire.retire_all(
+                active
+                    .job
+                    .take_files()
+                    .into_iter()
+                    .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+            );
+        }
+    }
 }
 
 /// The idle marks of a table's trees (ADR-0037 rule 4; behind `LsmAuthority::flush_marks`).
@@ -304,8 +330,8 @@ impl LsmAuthority {
         if state.job.as_ref().is_some_and(|j| j.token != f.token) {
             // Engine bug: the in-progress flush is not of the oldest frozen memtable.
             debug_assert!(false, "engine bug: a flush of a memtable no longer frozen");
-            if let Some(active) = state.job.take() {
-                self.retire(active.job.files().iter().copied());
+            if let Some(mut active) = state.job.take() {
+                self.retire(active.job.take_files());
             }
         }
         if state.job.is_none() {
@@ -417,8 +443,8 @@ impl LsmAuthority {
                 .job
                 .step(&*self.env.vfs, &mut || Self::allocate(manifest))
             {
-                let active = state.job.take().expect("in progress");
-                self.retire(active.job.files().iter().copied());
+                let mut active = state.job.take().expect("in progress");
+                self.retire(active.job.take_files());
                 crate::authority::lock_manifest(manifest).0.cleanup();
                 self.flush_failed(state);
                 return Err(e);

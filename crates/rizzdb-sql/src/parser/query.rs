@@ -8,11 +8,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_select_boxed(&mut self) -> Result<Box<SelectStmt>> {
-        self.enter_depth()?;
         let prev_max = self.select_max_height;
         self.select_max_height = 1;
-        let res = self.parse_select_inner();
-        self.depth -= 1;
+        let res = self.with_depth(Self::parse_select_inner);
         let sub_h = self.select_max_height.saturating_add(1);
         self.select_max_height = prev_max.max(sub_h);
         if res.is_ok() {

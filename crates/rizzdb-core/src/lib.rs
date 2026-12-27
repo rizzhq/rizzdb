@@ -9,6 +9,7 @@ pub mod blob;
 pub mod chunk;
 pub mod ctx;
 pub mod error;
+pub mod guard;
 pub mod hash;
 pub mod ids;
 pub mod json;
@@ -34,6 +35,7 @@ pub use blob::{
 };
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, DecodeError, Error, FormatKind, Result};
+pub use guard::{DEFAULT_RECURSION_DEPTH, DepthBudget, DropBomb};
 pub use hash::{FxEntry, FxHasher, FxMap, FxSet};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,

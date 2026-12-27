@@ -22,15 +22,15 @@ pub fn is_agg_func(name: &str) -> bool {
 /// Whether `e` holds an aggregate outside any subquery.
 #[must_use]
 pub(crate) fn contains_agg(e: &SqlExpr) -> bool {
-    match e {
-        SqlExpr::Agg { .. } => true,
-        SqlExpr::Func { name, .. } if is_agg_func(name) => true,
-        _ => {
-            let mut hit = false;
-            e.for_each_child(|c| hit |= contains_agg(c));
-            hit
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            SqlExpr::Agg { .. } => return true,
+            SqlExpr::Func { name, .. } if is_agg_func(name) => return true,
+            _ => cur.for_each_child(|c| stack.push(c)),
         }
     }
+    false
 }
 
 /// Whether `select` aggregates: it groups, or an item, `HAVING` or `ORDER BY` holds an aggregate.
@@ -140,6 +140,7 @@ pub(crate) fn resolve_having_aliases(
     group_by: &[SqlExpr],
     scope: Option<&BindScope>,
 ) -> SqlExpr {
+    // recursion-bounded: parsed HAVING expression height is bounded by Limit::TreeDepth
     fn walk(e: &mut SqlExpr, select: &SelectStmt, group_by: &[SqlExpr], scope: Option<&BindScope>) {
         match e {
             SqlExpr::Agg { .. } => return,
@@ -348,6 +349,7 @@ impl PlanBuilder<'_> {
         Ok(out)
     }
 
+    // recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
     fn rewrite_in_place(&mut self, e: &mut TypedExpr) -> Result<()> {
         if !matches!(e, TypedExpr::Column(_))
             && let Some(i) = self.groups.iter().position(|g| g == e)

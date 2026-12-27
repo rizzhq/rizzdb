@@ -11,6 +11,7 @@ pub(crate) use crate::utility::Utility;
 /// parser reads in a loop and the depth cap does not count, would otherwise be a tree as deep
 /// as it is long, and every recursive pass over the expression would overflow the stack. Up
 /// to three operands the tree is the left-deep one.
+// recursion-bounded: halves input length per call (depth <= ceil(log2(N)) <= 64)
 pub(super) fn balanced(
     mut parts: Vec<SqlExpr>,
     combine: &impl Fn(SqlExpr, SqlExpr) -> SqlExpr,
@@ -48,6 +49,7 @@ pub(super) fn cmp_op_tag(op: CmpOp) -> &'static str {
     }
 }
 
+// recursion-bounded: array cast nesting bounded by parser Limit::ExprDepth
 pub(super) fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
     match (&mut expr, target) {
         (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
@@ -72,6 +74,7 @@ pub(super) fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarg
 /// Counts how many `SqlExpr::Cast` nodes `apply_cast_target` will allocate for `expr` with
 /// `dims` array dimensions, walking nested `PG_ARRAY` literals so chained multi-dimensional
 /// array casts cannot bypass [`Limit::AstNodes`].
+// recursion-bounded: decrements dims on every call (bounded by array dimensionality <= Limit::ExprDepth)
 pub(super) fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
     if dims == 0 {
         return 1;
@@ -669,7 +672,7 @@ impl SqlExpr {
     }
 
     /// Calls `f` on each direct child expression, subqueries aside.
-    pub fn for_each_child(&self, mut f: impl FnMut(&SqlExpr)) {
+    pub fn for_each_child<'e>(&'e self, mut f: impl FnMut(&'e SqlExpr)) {
         match self {
             SqlExpr::Column(_)
             | SqlExpr::Literal(_)

@@ -8,8 +8,9 @@ pub(super) fn eval_like_const(
     negated: bool,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
-    let col = eval_column(inner, batch, env)?;
+    let col = eval_column_with_budget(inner, batch, env, budget)?;
     let n = col.len();
     let validity = col.validity();
     let compiled = rizzdb_core::LikePattern::new(pattern);
@@ -173,6 +174,7 @@ pub(super) fn eval_case_cond(
     dt: DataType,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     let n = batch.len();
 
@@ -183,7 +185,7 @@ pub(super) fn eval_case_cond(
         && !then_e.may_error()
         && else_expr.is_none_or(|e| !e.may_error())
     {
-        let cond_col = eval_column(cond, batch, env)?;
+        let cond_col = eval_column_with_budget(cond, batch, env, budget)?;
         let ColumnVec::Bool(cb) = cond_col.data() else {
             unreachable!("checked Bool CASE condition");
         };
@@ -280,14 +282,14 @@ pub(super) fn eval_case_cond(
         && !then_e.may_error()
         && else_expr.is_none_or(|e| !e.may_error())
     {
-        let cond_col = eval_column(cond, batch, env)?;
+        let cond_col = eval_column_with_budget(cond, batch, env, budget)?;
         let ColumnVec::Bool(cb) = cond_col.data() else {
             unreachable!("checked Bool CASE condition");
         };
         let cv = cond_col.validity();
-        let then_col = eval_column(then_e, batch, env)?;
+        let then_col = eval_column_with_budget(then_e, batch, env, budget)?;
         let else_col = match else_expr {
-            Some(e) => eval_column(e, batch, env)?,
+            Some(e) => eval_column_with_budget(e, batch, env, budget)?,
             None => null_column(dt, n),
         };
         let mut out = null_column(dt, n);
@@ -315,7 +317,7 @@ pub(super) fn eval_case_cond(
             Some(gather_batch(batch, &remaining))
         };
         let cur_batch = sub_batch_opt.as_ref().unwrap_or(batch);
-        let cond_col = eval_column(cond, cur_batch, env)?;
+        let cond_col = eval_column_with_budget(cond, cur_batch, env, budget)?;
         let ColumnVec::Bool(cb) = cond_col.data() else {
             unreachable!("checked Bool CASE condition");
         };
@@ -333,16 +335,16 @@ pub(super) fn eval_case_cond(
         }
         if !matched_local.is_empty() {
             if matched_local.len() == n && full {
-                return eval_column(then_e, batch, env);
+                return eval_column_with_budget(then_e, batch, env, budget);
             }
             if !then_e.may_error() && matched_local.len() == cur_batch.len() {
-                let then_col = eval_column(then_e, cur_batch, env)?;
+                let then_col = eval_column_with_budget(then_e, cur_batch, env, budget)?;
                 for (li, &orig_i) in matched_orig.iter().enumerate() {
                     result.set_from(orig_i, &then_col, li);
                 }
             } else {
                 let then_batch = gather_batch(cur_batch, &matched_local);
-                let then_col = eval_column(then_e, &then_batch, env)?;
+                let then_col = eval_column_with_budget(then_e, &then_batch, env, budget)?;
                 for (ti, &orig_i) in matched_orig.iter().enumerate() {
                     result.set_from(orig_i, &then_col, ti);
                 }
@@ -354,10 +356,10 @@ pub(super) fn eval_case_cond(
         && let Some(e) = else_expr
     {
         if remaining.len() == n {
-            return eval_column(e, batch, env);
+            return eval_column_with_budget(e, batch, env, budget);
         }
         let else_batch = gather_batch(batch, &remaining);
-        let else_col = eval_column(e, &else_batch, env)?;
+        let else_col = eval_column_with_budget(e, &else_batch, env, budget)?;
         for (ei, &orig_i) in remaining.iter().enumerate() {
             result.set_from(orig_i, &else_col, ei);
         }
@@ -372,9 +374,10 @@ pub(super) fn eval_case_simple(
     dt: DataType,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     let n = batch.len();
-    let op_col = eval_column(operand, batch, env)?;
+    let op_col = eval_column_with_budget(operand, batch, env, budget)?;
     let op_val = op_col.validity();
 
     let mut result = null_column(dt, n);
@@ -400,7 +403,7 @@ pub(super) fn eval_case_simple(
             Some(gather_batch(batch, &remaining))
         };
         let cur_batch = sub_batch_opt.as_ref().unwrap_or(batch);
-        let when_col = eval_column(when_e, cur_batch, env)?;
+        let when_col = eval_column_with_budget(when_e, cur_batch, env, budget)?;
         let wv = when_col.validity();
 
         let mut matched_local = Vec::new();
@@ -417,7 +420,7 @@ pub(super) fn eval_case_simple(
         }
         if !matched_local.is_empty() {
             let then_batch = gather_batch(cur_batch, &matched_local);
-            let then_col = eval_column(then_e, &then_batch, env)?;
+            let then_col = eval_column_with_budget(then_e, &then_batch, env, budget)?;
             for (ti, &orig_i) in matched_orig.iter().enumerate() {
                 result.set_from(orig_i, &then_col, ti);
             }
@@ -429,10 +432,10 @@ pub(super) fn eval_case_simple(
         remaining.extend_from_slice(&null_rows);
         if !remaining.is_empty() {
             if remaining.len() == n {
-                return eval_column(e, batch, env);
+                return eval_column_with_budget(e, batch, env, budget);
             }
             let else_batch = gather_batch(batch, &remaining);
-            let else_col = eval_column(e, &else_batch, env)?;
+            let else_col = eval_column_with_budget(e, &else_batch, env, budget)?;
             for (ei, &orig_i) in remaining.iter().enumerate() {
                 result.set_from(orig_i, &else_col, ei);
             }

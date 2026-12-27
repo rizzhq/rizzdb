@@ -101,6 +101,10 @@ pub(super) const MAX_VIEW_EXPANSIONS: usize = 64;
 /// (`2 * Limit::AstNodes`, preserving the documented ~20,000-item `IN`/`OR` list contract while
 /// bounding view-expansion fanout).
 pub(super) const MAX_BOUND_NODES: usize = 262_144;
+/// Maximum recursion depth for [`SqlBinder`] expression and subquery binding (2x
+/// [`crate::limits::Limit::ExprDepth`] to allow legal view expansion while left-deep arithmetic
+/// chains bind iteratively and programmatic deep ASTs fail cleanly even on 2 MiB debug stacks).
+pub(super) const MAX_BIND_DEPTH: usize = crate::limits::Limit::ExprDepth.max() * 2;
 
 /// Unified SQL binder translating the parsed statement into [`BoundSelect`] and
 /// [`TypedExpr`] with integer [`ColumnBinding`] / [`SlotId`] coordinates (`ADR-0062`).
@@ -115,6 +119,7 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     view_stack: Vec<String>,
     view_expansions: usize,
     bound_nodes: usize,
+    depth: rizzdb_core::DepthBudget,
     window_defs: FxMap<String, SqlWindowSpec>,
     in_window: bool,
     /// When enabled for `CREATE VIEW` (`ADR-0099`), collects direct catalog dependencies of the
@@ -140,6 +145,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             view_stack: Vec::new(),
             view_expansions: 0,
             bound_nodes: 0,
+            depth: rizzdb_core::DepthBudget::new(MAX_BIND_DEPTH),
             window_defs: FxMap::new(),
             in_window: false,
             dep_sink: None,
@@ -152,6 +158,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     pub fn with_resources(mut self, resources: &'a dyn rizzdb_core::ctx::Resources) -> Self {
         self.resources = Some(resources);
         self
+    }
+
+    /// Consumes one level of [`rizzdb_core::DepthBudget`], runs `f`, and restores the budget.
+    pub(super) fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let Some(next) = self.depth.try_enter() else {
+            crate::limits::Limit::TreeDepth.check(usize::MAX, || "binder nesting".into())?;
+            unreachable!("Limit::TreeDepth.check rejects usize::MAX");
+        };
+        let prev = self.depth;
+        self.depth = next;
+        let res = f(self);
+        self.depth = prev;
+        res
     }
 
     pub(super) fn check_bind_budget(&mut self) -> Result<()> {

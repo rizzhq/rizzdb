@@ -76,12 +76,22 @@ fn nested(e: &mut TypedExpr, next: &mut usize) {
 }
 
 pub(crate) fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
-    match e {
-        TypedExpr::And(a, b) => {
-            conjuncts(*a, out);
-            conjuncts(*b, out);
+    let mut stack = vec![e];
+    while let Some(mut cur) = stack.pop() {
+        if let TypedExpr::And(a, b) = &mut cur {
+            let right = std::mem::replace(
+                b.as_mut(),
+                TypedExpr::Literal(rizzdb_core::Value::Null, rizzdb_sql::ExprType::Null),
+            );
+            let left = std::mem::replace(
+                a.as_mut(),
+                TypedExpr::Literal(rizzdb_core::Value::Null, rizzdb_sql::ExprType::Null),
+            );
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
         }
-        other => out.push(other),
     }
 }
 

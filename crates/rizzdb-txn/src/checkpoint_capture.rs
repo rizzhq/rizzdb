@@ -635,8 +635,10 @@ struct Attempt<'a> {
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        if !self.installed {
-            self.queue.retire_all(self.files.created().iter().copied());
+        if self.installed {
+            self.files.disarm();
+        } else {
+            self.queue.retire_all(self.files.take_created());
         }
     }
 }
@@ -689,26 +691,19 @@ fn install_capture(
             if !self.committed {
                 let mut ids: Vec<_> = self
                     .bitmaps
-                    .iter()
-                    .flat_map(|s| {
-                        s.flushed_frozen
-                            .iter()
-                            .map(|(_, r, _)| (r.file.id, rizzdb_log::files::FileKind::IndexSegment))
-                    })
+                    .drain(..)
+                    .flat_map(crate::seg_store::StagedSegmentCheckpoint::take_file_ids)
                     .collect();
-                ids.extend(self.json_bitmaps.iter().flat_map(|s| {
-                    s.flushed_frozen
-                        .iter()
-                        .map(|(_, r, _)| (r.file.id, rizzdb_log::files::FileKind::IndexSegment))
-                }));
-                ids.extend(self.fts.iter().flat_map(|s| {
-                    s.flushed_frozen
-                        .iter()
-                        .map(|(_, r, _)| (r.file.id, rizzdb_log::files::FileKind::IndexSegment))
-                }));
-                self.bitmaps.clear();
-                self.json_bitmaps.clear();
-                self.fts.clear();
+                ids.extend(
+                    self.json_bitmaps
+                        .drain(..)
+                        .flat_map(crate::seg_store::StagedSegmentCheckpoint::take_file_ids),
+                );
+                ids.extend(
+                    self.fts
+                        .drain(..)
+                        .flat_map(crate::seg_store::StagedSegmentCheckpoint::take_file_ids),
+                );
                 self.queue.retire_all(ids);
             }
         }

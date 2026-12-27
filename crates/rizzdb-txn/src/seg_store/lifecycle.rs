@@ -40,11 +40,13 @@ pub(crate) type FlushedFrozen<F> = (
 
 /// Result of writing checkpoint `.seg` files for one captured segmented index (before manifest
 /// install).
+#[must_use = "StagedSegmentCheckpoint must call commit_in_memory or abort_files"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct StagedSegmentCheckpoint<F: SegmentFamily> {
     pub(crate) live: Arc<LiveSegmentIndex<F>>,
     pub(crate) flushed_frozen: Vec<FlushedFrozen<F>>,
     pub(crate) ops: Vec<EditOp>,
+    bomb: rizzdb_core::DropBomb,
 }
 
 impl<F: SegmentFamily> SegmentedIndexStore<F> {
@@ -604,6 +606,7 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
                 live: Arc::clone(&self.live),
                 flushed_frozen: Vec::new(),
                 ops: Vec::new(),
+                bomb: rizzdb_core::DropBomb::disarmed("StagedSegmentCheckpoint"),
             });
         }
 
@@ -642,6 +645,7 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
                 live: Arc::clone(&self.live),
                 flushed_frozen,
                 ops,
+                bomb: rizzdb_core::DropBomb::disarmed("StagedSegmentCheckpoint"),
             });
         }
 
@@ -712,17 +716,28 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
             flushed_frozen.push((delta, seg_ref, reader));
         }
 
+        let bomb = if flushed_frozen.is_empty() {
+            rizzdb_core::DropBomb::disarmed("StagedSegmentCheckpoint")
+        } else {
+            rizzdb_core::DropBomb::new("StagedSegmentCheckpoint")
+        };
         Ok(StagedSegmentCheckpoint {
             live: Arc::clone(&self.live),
             flushed_frozen,
             ops,
+            bomb,
         })
     }
 }
 
 impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
     /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
-    pub(crate) fn commit_in_memory(self, store: &SegmentedIndexStore<F>, checkpoint_ts: Timestamp) {
+    pub(crate) fn commit_in_memory(
+        mut self,
+        store: &SegmentedIndexStore<F>,
+        checkpoint_ts: Timestamp,
+    ) {
+        self.bomb.disarm();
         for (_, _, reader) in &self.flushed_frozen {
             store.track_reader(reader);
         }
@@ -754,10 +769,20 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
     }
 
     /// Cleans up newly written `.seg` files if the checkpoint manifest install failed.
-    pub(crate) fn abort_files(self, vfs: &dyn Vfs) {
+    pub(crate) fn abort_files(mut self, vfs: &dyn Vfs) {
+        self.bomb.disarm();
         for (_, seg_ref, reader) in self.flushed_frozen {
             drop(reader);
             let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
         }
+    }
+
+    /// Disarms the obligation guard and returns the staged `.seg` file IDs for deferred retirement.
+    pub(crate) fn take_file_ids(mut self) -> Vec<(FileId, FileKind)> {
+        self.bomb.disarm();
+        self.flushed_frozen
+            .into_iter()
+            .map(|(_, seg_ref, _)| (seg_ref.file.id, FileKind::IndexSegment))
+            .collect()
     }
 }

@@ -190,6 +190,7 @@ pub fn quote_sql_table_ref(raw: &str) -> String {
 
 /// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced
 /// tree in their order, so its height grows with the logarithm of their number.
+// recursion-bounded: halves input length per call (depth <= ceil(log2(N)) <= 64)
 pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
     match exprs.len() {
         0 => None,
@@ -204,6 +205,7 @@ pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
 
 /// [`combine_conjuncts`] for bound expressions: a balanced `AND` of `exprs`, so a long list
 /// of conjuncts stays within [`Limit::TreeDepth`] for every recursive walk (ADR-0066).
+// recursion-bounded: halves input length per call (depth <= ceil(log2(N)) <= 64)
 pub fn combine_typed_conjuncts(mut exprs: Vec<TypedExpr>) -> Option<TypedExpr> {
     match exprs.len() {
         0 => None,
@@ -225,6 +227,7 @@ pub fn literal_text(v: &Value) -> String {
 }
 
 /// Formats a [`BoundExpr`] for `EXPLAIN` output using `def`'s column names.
+// recursion-bounded: BoundExpr height is bounded by parser Limit::TreeDepth / bind DepthBudget
 pub fn expr_text(def: &TableDef, e: &BoundExpr) -> String {
     let x = |e: &BoundExpr| expr_text(def, e);
     match e {

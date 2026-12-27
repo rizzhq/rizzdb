@@ -43,6 +43,7 @@ pub(super) fn check_alias_count(name: &str, available: usize, specified: usize) 
 
 /// `LIMIT` / `OFFSET` may read parameters, outer columns and subqueries, but no column or
 /// aggregate of its own query level, as in PostgreSQL.
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 pub(super) fn check_count_expr(e: &TypedExpr) -> Result<()> {
     match e {
         TypedExpr::Column(c) if c.depth == 0 => {
@@ -84,14 +85,16 @@ pub fn is_srf_func(name: &str) -> bool {
 /// Whether `e` contains any target-list set-returning function outside nested subqueries.
 #[must_use]
 pub fn contains_srf(e: &TypedExpr) -> bool {
-    if let TypedExpr::Func { name, .. } = e
-        && is_srf_func(name)
-    {
-        return true;
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        if let TypedExpr::Func { name, .. } = cur
+            && is_srf_func(name)
+        {
+            return true;
+        }
+        cur.for_each_child(|c| stack.push(c));
     }
-    let mut found = false;
-    e.for_each_child(|c| found |= contains_srf(c));
-    found
+    false
 }
 
 pub(super) fn table_func_columns(
@@ -599,6 +602,7 @@ pub(super) fn propagate_binary_param_types(
 /// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
 /// nested `UNION`/`VALUES` branches, ignoring untyped string literals so they can adopt a sibling
 /// branch's type.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 pub(crate) fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
     let first = bs
         .projections
@@ -617,6 +621,7 @@ pub(crate) fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> O
 }
 
 /// Whether column `col_idx` in `bs` or any nested `UNION` branch is an untyped string literal.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 pub(super) fn bound_select_has_text_lit(bs: &BoundSelect, col_idx: usize) -> bool {
     bs.projections
         .get(col_idx)
@@ -629,6 +634,7 @@ pub(super) fn bound_select_has_text_lit(bs: &BoundSelect, col_idx: usize) -> boo
 
 /// Propagates the unified `UNION` column type `target` down into a branch's bare `$n` parameters,
 /// untyped string literals, projection metadata, and `output_schema`.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 pub(super) fn propagate_union_col_type(
     bs: &mut BoundSelect,
     col_idx: usize,
@@ -651,6 +657,7 @@ pub(super) fn propagate_union_col_type(
 
 /// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
 /// nested `UNION`/`VALUES` branches, returning `None` only when every branch yields untyped `NULL`.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 pub(crate) fn bound_select_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
     let first = bs
         .projections
@@ -705,6 +712,7 @@ pub(super) fn unwrap_implicit_cast<'a>(
     Some(cur)
 }
 
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (ADR-0066)
 pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -> ColName {
     let bound = unwrap_implicit_cast(expr, bound);
     match expr {
@@ -821,6 +829,7 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
     }
 }
 
+// recursion-bounded: CastTarget::Array nesting is bounded by parser Limit::ExprDepth
 pub(super) fn cast_target_col_name(target: &CastTarget) -> &'static str {
     match target {
         CastTarget::UnboundedNumeric => "numeric",
@@ -835,6 +844,7 @@ pub(super) fn cast_target_col_name(target: &CastTarget) -> &'static str {
 
 /// Whether `select` references a table or CTE named `target` anywhere inside its `FROM`, `JOIN`,
 /// set-operation branches, nested CTEs, or expression subqueries.
+// recursion-bounded: parsed SelectStmt nesting is bounded by parser Limit::ExprDepth / DepthBudget
 pub(super) fn select_references_table(select: &SelectStmt, target: &str) -> bool {
     // A nested CTE with the same name shadows `target` inside this query.
     if select
@@ -915,6 +925,7 @@ pub(super) fn select_references_table(select: &SelectStmt, target: &str) -> bool
         .any(|(_, _, b)| select_references_table(b, target))
 }
 
+// recursion-bounded: parsed TableRef nesting is bounded by parser Limit::ExprDepth / DepthBudget
 pub(super) fn table_ref_references_table(tr: &TableRef, target: &str) -> bool {
     if let Some(sub) = &tr.subquery {
         return select_references_table(sub, target);
@@ -925,6 +936,7 @@ pub(super) fn table_ref_references_table(tr: &TableRef, target: &str) -> bool {
     tr.name.eq_ignore_ascii_case(target)
 }
 
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth / DepthBudget
 pub(super) fn expr_references_table(e: &SqlExpr, target: &str) -> bool {
     match e {
         SqlExpr::InSubquery { expr, subquery, .. } => {
@@ -947,6 +959,7 @@ pub(super) fn expr_references_table(e: &SqlExpr, target: &str) -> bool {
 
 /// Extracts a literal sequence name from the first argument of `NEXTVAL`/`CURRVAL`/`SETVAL`
 /// (accepting both `'seq'` and `'seq'::regclass`).
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 pub(super) fn extract_sequence_arg_name(arg: Option<&TypedExpr>) -> Option<String> {
     match arg? {
         TypedExpr::Literal(Value::Text(s), _) => Some(s.to_string()),

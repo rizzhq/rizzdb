@@ -571,6 +571,7 @@ impl<'t, 'a> TapeValue<'t, 'a> {
 
     /// JSONB `@>` containment operator: returns `true` if `self` contains `needle`.
     #[must_use]
+    // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_DEPTH
     pub fn contains(self, needle: TapeValue<'_, '_>) -> bool {
         match (self.node(), needle.node()) {
             (TapeNode::Null, TapeNode::Null) => true,
@@ -618,6 +619,7 @@ impl<'t, 'a> TapeValue<'t, 'a> {
 
     /// Emits this subtree as compact canonical JSON (sorted unique object keys, last-wins on
     /// duplicates, canonical string escaping, verbatim RFC 8259 numbers).
+    // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_DEPTH
     pub fn write_canonical(self, out: &mut String) {
         match self.node() {
             TapeNode::Null => out.push_str("null"),

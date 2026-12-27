@@ -4,16 +4,24 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_expr(&mut self) -> Result<SqlExpr> {
-        self.enter_depth()?;
-        let res = self.parse_or();
-        self.depth -= 1;
-        res
+        self.with_depth(Self::parse_or)
     }
 
-    pub(super) fn enter_depth(&mut self) -> Result<()> {
-        self.depth += 1;
-        Limit::ExprDepth.check(self.depth, || "expression nesting".into())?;
-        self.bump_nodes(1)
+    /// Consumes one level of [`DepthBudget`], enforces [`Limit::ExprDepth`] and
+    /// [`Limit::AstNodes`], runs `f`, and restores the previous budget on exit.
+    pub(super) fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let Some(next) = self.depth.try_enter() else {
+            Limit::ExprDepth.check(self.depth.max().saturating_add(1), || {
+                "expression nesting".into()
+            })?;
+            unreachable!("Limit::ExprDepth.check rejects max + 1");
+        };
+        self.bump_nodes(1)?;
+        let prev = self.depth;
+        self.depth = next;
+        let res = f(self);
+        self.depth = prev;
+        res
     }
 
     pub(super) fn bump_nodes(&mut self, n: usize) -> Result<()> {
@@ -67,10 +75,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_not(&mut self) -> Result<SqlExpr> {
         if self.eat_kw("NOT") {
-            self.enter_depth()?;
-            let inner = self.parse_not();
-            self.depth -= 1;
-            let inner = inner?;
+            let inner = self.with_depth(Self::parse_not)?;
             self.check_height(self.last_height + 1)?;
             Ok(SqlExpr::Not(Box::new(inner)))
         } else {
@@ -729,10 +734,7 @@ impl<'a> Parser<'a> {
             )
         {
             self.pos += 1;
-            self.enter_depth()?;
-            let inner = self.parse_unary();
-            self.depth -= 1;
-            let inner = inner?;
+            let inner = self.with_depth(Self::parse_unary)?;
             self.check_height(self.last_height + 1)?;
             return Ok(SqlExpr::Neg(Box::new(inner)));
         }
@@ -854,23 +856,20 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     pub(super) fn parse_position(&mut self) -> Result<SqlExpr> {
-        self.enter_depth()?;
-        let res = (|| {
-            self.pos += 2; // consume POSITION and '('
-            let sub = self.parse_concat()?;
-            let sub_h = self.last_height;
-            self.expect_kw("IN")?;
-            let haystack = self.parse_expr()?;
-            let h = sub_h.max(self.last_height) + 1;
-            self.expect(&Token::RParen)?;
-            self.check_height(h)?;
+        self.with_depth(|p| {
+            p.pos += 2; // consume POSITION and '('
+            let sub = p.parse_concat()?;
+            let sub_h = p.last_height;
+            p.expect_kw("IN")?;
+            let haystack = p.parse_expr()?;
+            let h = sub_h.max(p.last_height) + 1;
+            p.expect(&Token::RParen)?;
+            p.check_height(h)?;
             Ok(SqlExpr::Func {
                 name: "POSITION".to_owned(),
                 args: vec![sub, haystack],
             })
-        })();
-        self.depth -= 1;
-        res
+        })
     }
 
     #[inline(never)]
@@ -978,44 +977,41 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     pub(super) fn parse_case(&mut self) -> Result<SqlExpr> {
-        self.enter_depth()?;
-        let res = (|| {
+        self.with_depth(|p| {
             let mut max_h = 0usize;
-            let operand = if self.is_kw("WHEN") {
+            let operand = if p.is_kw("WHEN") {
                 None
             } else {
-                let op = self.parse_expr()?;
-                max_h = max_h.max(self.last_height);
+                let op = p.parse_expr()?;
+                max_h = max_h.max(p.last_height);
                 Some(Box::new(op))
             };
             let mut branches = Vec::new();
-            while self.eat_kw("WHEN") {
-                let cond = self.parse_expr()?;
-                max_h = max_h.max(self.last_height);
-                self.expect_kw("THEN")?;
-                let val = self.parse_expr()?;
-                max_h = max_h.max(self.last_height);
+            while p.eat_kw("WHEN") {
+                let cond = p.parse_expr()?;
+                max_h = max_h.max(p.last_height);
+                p.expect_kw("THEN")?;
+                let val = p.parse_expr()?;
+                max_h = max_h.max(p.last_height);
                 branches.push((cond, val));
             }
             if branches.is_empty() {
-                return Err(self.err("CASE requires at least one WHEN ... THEN branch"));
+                return Err(p.err("CASE requires at least one WHEN ... THEN branch"));
             }
-            let else_expr = if self.eat_kw("ELSE") {
-                let el = self.parse_expr()?;
-                max_h = max_h.max(self.last_height);
+            let else_expr = if p.eat_kw("ELSE") {
+                let el = p.parse_expr()?;
+                max_h = max_h.max(p.last_height);
                 Some(Box::new(el))
             } else {
                 None
             };
-            self.expect_kw("END")?;
-            self.check_height(max_h + 1)?;
+            p.expect_kw("END")?;
+            p.check_height(max_h + 1)?;
             Ok(SqlExpr::Case {
                 operand,
                 branches,
                 else_expr,
             })
-        })();
-        self.depth -= 1;
-        res
+        })
     }
 }

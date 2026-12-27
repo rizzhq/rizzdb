@@ -97,6 +97,31 @@ pub enum Expr {
     IsNull(Box<Expr>),
 }
 
+/// Drops `Expr` trees iteratively using an explicit heap stack so dropping deeply nested
+/// programmatic expressions never overflows the thread stack.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn push_children(e: &mut Expr, stack: &mut Vec<Expr>) {
+            let take = |slot: &mut Expr| std::mem::replace(slot, Expr::Literal(Value::Null));
+            match e {
+                Expr::Column(_) | Expr::Literal(_) => {}
+                Expr::Cmp(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+                    stack.push(take(a));
+                    stack.push(take(b));
+                }
+                Expr::Not(a) | Expr::IsNull(a) => {
+                    stack.push(take(a));
+                }
+            }
+        }
+        let mut stack = Vec::new();
+        push_children(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            push_children(&mut cur, &mut stack);
+        }
+    }
+}
+
 /// A column reference.
 pub fn col(name: &str) -> Expr {
     Expr::Column(name.to_owned())
@@ -478,7 +503,11 @@ impl Query {
         let filter = match &self.filter {
             None => None,
             Some(e) => {
-                let bound = bind_expr(e, &column)?;
+                let bound = bind_expr(
+                    e,
+                    &column,
+                    crate::DepthBudget::new(crate::DEFAULT_RECURSION_DEPTH * 2),
+                )?;
                 if !is_boolean(&bound) {
                     return invalid("the filter is not boolean");
                 }
@@ -563,7 +592,9 @@ fn invalid<T>(message: &str) -> Result<T> {
 fn bind_expr(
     e: &Expr,
     column: &impl Fn(&str) -> Result<(ColumnId, DataType)>,
+    budget: crate::DepthBudget,
 ) -> Result<BoundExpr> {
+    let budget = budget.enter("depth", || "expression binding".to_owned())?;
     let boolean = |b: &BoundExpr, what: &str| {
         if is_boolean(b) {
             Ok(())
@@ -578,7 +609,7 @@ fn bind_expr(
         }
         Expr::Literal(v) => BoundExpr::Literal(v.clone()),
         Expr::Cmp(op, a, b) => {
-            let (a, b) = (bind_expr(a, column)?, bind_expr(b, column)?);
+            let (a, b) = (bind_expr(a, column, budget)?, bind_expr(b, column, budget)?);
             // ADR-0026 decision 5: same kind, and a decimal's scale (not its precision).
             match (a.data_type(), b.data_type()) {
                 (Some(x), Some(y)) if !DataType::comparable(x, y) => {
@@ -594,7 +625,7 @@ fn bind_expr(
             BoundExpr::Cmp(*op, Box::new(a), Box::new(b))
         }
         Expr::And(a, b) | Expr::Or(a, b) => {
-            let (x, y) = (bind_expr(a, column)?, bind_expr(b, column)?);
+            let (x, y) = (bind_expr(a, column, budget)?, bind_expr(b, column, budget)?);
             boolean(&x, "AND/OR")?;
             boolean(&y, "AND/OR")?;
             if matches!(e, Expr::And(..)) {
@@ -604,11 +635,11 @@ fn bind_expr(
             }
         }
         Expr::Not(a) => {
-            let x = bind_expr(a, column)?;
+            let x = bind_expr(a, column, budget)?;
             boolean(&x, "NOT")?;
             BoundExpr::Not(Box::new(x))
         }
-        Expr::IsNull(a) => BoundExpr::IsNull(Box::new(bind_expr(a, column)?)),
+        Expr::IsNull(a) => BoundExpr::IsNull(Box::new(bind_expr(a, column, budget)?)),
     })
 }
 
@@ -667,6 +698,42 @@ pub enum BoundExpr {
     },
     /// `column IN (values)`: what an `OR` of equalities on one column simplifies to.
     InList(std::sync::Arc<InList>),
+}
+
+impl Drop for BoundExpr {
+    fn drop(&mut self) {
+        fn take_children(e: &mut BoundExpr, stack: &mut Vec<BoundExpr>) {
+            match e {
+                BoundExpr::Column(..) | BoundExpr::Literal(_) | BoundExpr::InList(_) => {}
+                BoundExpr::Cmp(_, a, b)
+                | BoundExpr::And(a, b)
+                | BoundExpr::Or(a, b)
+                | BoundExpr::Like {
+                    expr: a,
+                    pattern: b,
+                    ..
+                } => {
+                    let placeholder = BoundExpr::Literal(Value::Null);
+                    stack.push(std::mem::replace(a.as_mut(), placeholder));
+                    stack.push(std::mem::replace(
+                        b.as_mut(),
+                        BoundExpr::Literal(Value::Null),
+                    ));
+                }
+                BoundExpr::Not(inner) | BoundExpr::IsNull(inner) => {
+                    stack.push(std::mem::replace(
+                        inner.as_mut(),
+                        BoundExpr::Literal(Value::Null),
+                    ));
+                }
+            }
+        }
+        let mut stack = Vec::new();
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
 }
 
 /// A list of values a column is tested against (`x IN (...)`, or `x = a OR x = b`): NULL
@@ -954,23 +1021,29 @@ impl BoundExpr {
 
     /// Appends the top-level conjuncts (`a AND (b AND c)` → `[a, b, c]`) into `out`.
     pub fn push_conjuncts<'a>(&'a self, out: &mut Vec<&'a BoundExpr>) {
-        match self {
-            Self::And(a, b) => {
-                a.push_conjuncts(out);
-                b.push_conjuncts(out);
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::And(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                other => out.push(other),
             }
-            other => out.push(other),
         }
     }
 
-    /// Visits each top-level conjunct (`a AND (b AND c)` → `a`, `b`, `c`) without allocating.
+    /// Visits each top-level conjunct (`a AND (b AND c)` → `a`, `b`, `c`) in left-to-right order.
     pub fn for_each_conjunct<'a>(&'a self, f: &mut impl FnMut(&'a BoundExpr)) {
-        match self {
-            Self::And(a, b) => {
-                a.for_each_conjunct(f);
-                b.for_each_conjunct(f);
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::And(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                other => f(other),
             }
-            other => f(other),
         }
     }
 
@@ -998,25 +1071,28 @@ impl BoundExpr {
 
     /// Every column the expression reads.
     pub fn columns(&self, out: &mut Vec<ColumnId>) {
-        match self {
-            Self::Column(c, _) => {
-                if !out.contains(c) {
-                    out.push(*c);
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::Column(c, _) => {
+                    if !out.contains(c) {
+                        out.push(*c);
+                    }
                 }
-            }
-            Self::Literal(_) => {}
-            Self::Cmp(_, a, b) | Self::And(a, b) | Self::Or(a, b) => {
-                a.columns(out);
-                b.columns(out);
-            }
-            Self::Like { expr, pattern, .. } => {
-                expr.columns(out);
-                pattern.columns(out);
-            }
-            Self::Not(a) | Self::IsNull(a) => a.columns(out),
-            Self::InList(list) => {
-                if !out.contains(&list.column) {
-                    out.push(list.column);
+                Self::Literal(_) => {}
+                Self::Cmp(_, a, b) | Self::And(a, b) | Self::Or(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Self::Like { expr, pattern, .. } => {
+                    stack.push(pattern);
+                    stack.push(expr);
+                }
+                Self::Not(a) | Self::IsNull(a) => stack.push(a),
+                Self::InList(list) => {
+                    if !out.contains(&list.column) {
+                        out.push(list.column);
+                    }
                 }
             }
         }

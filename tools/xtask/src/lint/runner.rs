@@ -13,8 +13,9 @@ use super::{
     canonical_semantics, crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word,
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, scope_rules, slot_reads, std_locks,
-    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_with_capacity,
-    unbudgeted_blob_reads, unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
+    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_recursion,
+    unbounded_with_capacity, unbudgeted_blob_reads, unsafe_words, untracked_struct_collections,
+    user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1206,6 +1207,44 @@ impl Lint<'_> {
             estimator_paths.len(),
             struct_paths.len(),
             struct_paths.len(),
+        );
+        Ok(())
+    }
+
+    /// ADR-0066 amendment: recursive functions over untrusted AST, JSON, SQL, and expression
+    /// trees must take an explicit `DepthBudget`, call a `DepthBudget`-backed `with_depth` /
+    /// `enter` / `try_enter` guard, or carry a `// recursion-bounded: <reason>` marker.
+    pub(super) fn recursion_budgets(&self) -> Res<()> {
+        let fixture = self.fixture(
+            "recursion-budgets",
+            &["recursion/unbounded.rs"],
+            &unbounded_recursion,
+        )?;
+        let dirs = [
+            self.root.join("crates/rizzdb-core/src/json"),
+            self.root.join("crates/rizzdb-sql/src"),
+            self.root.join("crates/rizzdb-exec/src/vector"),
+        ];
+        let mut paths = files(&dirs, &is_production_name)?;
+        let extra = [
+            self.root.join("crates/rizzdb-core/src/ast.rs"),
+            self.root.join("crates/rizzdb-exec/src/expr.rs"),
+        ];
+        for p in extra {
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+        paths.sort();
+        let paths = self.non_empty("recursion-budgets", paths)?;
+        self.scan(
+            &paths,
+            "recursive function on untrusted AST/JSON/SQL/eval path lacks DepthBudget or `// recursion-bounded: <reason>` (ADR-0066)",
+            &unbounded_recursion,
+        )?;
+        println!(
+            "check-disallowed: recursion budgets ok ({} files [fixture: {fixture}])",
+            paths.len()
         );
         Ok(())
     }

@@ -91,6 +91,7 @@ impl FlushOutput {
 /// tree. Every file it creates is listed by [`FlushJob::files`] (retired by the caller
 /// if the flush fails or is abandoned). After a step's error the job is failed: further steps
 /// return an error.
+#[must_use = "FlushJob must be finished or its allocated files retired via take_files/disarm"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FlushJob {
     table: TableId,
@@ -103,6 +104,7 @@ pub struct FlushJob {
     synced: bool,
     failed: bool,
     stats: WriteStats,
+    bomb: rizzdb_core::DropBomb,
 }
 
 impl std::fmt::Debug for FlushJob {
@@ -152,6 +154,7 @@ impl FlushJob {
             synced: false,
             failed: false,
             stats: WriteStats::default(),
+            bomb: rizzdb_core::DropBomb::disarmed("FlushJob"),
         }
     }
 
@@ -163,6 +166,17 @@ impl FlushJob {
     /// Every file the flush created so far (finished or not).
     pub fn files(&self) -> &[FileId] {
         &self.files
+    }
+
+    /// Takes ownership of every allocated file id for retirement and disarms the debug drop-bomb.
+    pub fn take_files(&mut self) -> Vec<FileId> {
+        self.bomb.disarm();
+        std::mem::take(&mut self.files)
+    }
+
+    /// Explicitly disarms the debug drop-bomb after the caller has handled or retired all files.
+    pub fn disarm(&mut self) {
+        self.bomb.disarm();
     }
 
     /// Whether every run is written and synced and the directory synced.
@@ -240,6 +254,7 @@ impl FlushJob {
                 if t.writer.is_none() {
                     let id = allocate()?;
                     self.files.push(id);
+                    self.bomb.arm();
                     t.writer = Some(RunWriter::new(
                         vfs,
                         id,
@@ -276,8 +291,9 @@ impl FlushJob {
     /// # Panics
     ///
     /// Panics if the flush is not done.
-    pub fn finish(self) -> FlushOutput {
+    pub fn finish(mut self) -> FlushOutput {
         assert!(self.is_done(), "finish a done flush");
+        self.bomb.disarm();
         FlushOutput {
             runs: self
                 .trees
@@ -286,5 +302,62 @@ impl FlushJob {
                 .collect(),
             stats: self.stats,
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_bomb_tests {
+    use super::*;
+    use crate::memtable::{DeltaWriter, MemSchema};
+    use rizzdb_core::{DataType, RowId, Value};
+    use rizzdb_log::SimVfs;
+    use std::sync::Arc;
+
+    fn sample_job() -> FlushJob {
+        let schema = Arc::new(MemSchema::new(&[DataType::Int64]));
+        let mut writer = DeltaWriter::new(schema, 1, 16, 16);
+        writer.append(RowId::new(1), Timestamp::new(1), Some(&[Value::Int64(42)]));
+        let root = writer.root();
+        FlushJob::of_trees(
+            TableId::new(1),
+            1,
+            &root,
+            &[],
+            Timestamp::new(1),
+            Timestamp::new(0),
+            RunOptions::default(),
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "obligation guard `FlushJob` dropped while armed")]
+    fn armed_flush_job_panics_when_dropped_without_finish_or_retire() {
+        let vfs = SimVfs::new(1);
+        let mut job = sample_job();
+        let mut next_id = 1u64;
+        job.step(&vfs, &mut || {
+            let id = FileId(next_id);
+            next_id += 1;
+            Ok(id)
+        })
+        .expect("allocate run file");
+        assert!(!job.files().is_empty());
+        // Dropping `job` here without `finish()` or `take_files()` must trigger the drop-bomb.
+    }
+
+    #[test]
+    fn flush_job_take_files_disarms_drop_bomb() {
+        let vfs = SimVfs::new(1);
+        let mut job = sample_job();
+        let mut next_id = 1u64;
+        job.step(&vfs, &mut || {
+            let id = FileId(next_id);
+            next_id += 1;
+            Ok(id)
+        })
+        .expect("allocate run file");
+        let files = job.take_files();
+        assert_eq!(files.len(), 1);
+        drop(job);
     }
 }

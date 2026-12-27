@@ -56,7 +56,7 @@ pub(crate) fn parse_sql_counting_params(
         tokens,
         spans,
         pos: 0,
-        depth: 0,
+        depth: rizzdb_core::DepthBudget::new(Limit::ExprDepth.max()),
         last_height: 0,
         select_max_height: 0,
         nodes: 0,
@@ -81,7 +81,7 @@ pub(crate) fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
         tokens,
         spans,
         pos: 0,
-        depth: 0,
+        depth: rizzdb_core::DepthBudget::new(Limit::ExprDepth.max()),
         last_height: 0,
         select_max_height: 0,
         nodes: 0,
@@ -110,7 +110,7 @@ pub(super) struct Parser<'a> {
     tokens: Vec<Token>,
     spans: Vec<(usize, usize)>,
     pos: usize,
-    depth: usize,
+    depth: rizzdb_core::DepthBudget,
     /// Exact AST height of the most recently parsed `SqlExpr` subtree.
     last_height: usize,
     /// Maximum AST height observed inside the active `SelectStmt` (propagated across subqueries).

@@ -485,10 +485,7 @@ impl<'a> Parser<'a> {
             self.last_height = 1;
             SqlExpr::Literal(Value::text(&text))
         } else {
-            self.enter_depth()?;
-            let res = self.parse_concat();
-            self.depth -= 1;
-            res?
+            self.with_depth(Self::parse_concat)?
         };
         *max_h = (*max_h).max(self.last_height + 1);
         if self.eat_kw("PRECEDING") {

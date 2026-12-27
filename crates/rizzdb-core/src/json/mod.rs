@@ -525,13 +525,13 @@ fn tape_shreddable_scalar(val: TapeValue<'_, '_>) -> Option<(crate::DataType, Va
 
 fn discover_paths_tape(
     obj: TapeValue<'_, '_>,
-    depth: usize,
+    budget: crate::DepthBudget,
     prefix: &mut String,
     stats: &mut BTreeMap<String, PathState>,
 ) {
-    if depth >= MAX_JSON_FLATTEN_DEPTH {
+    let Some(next_budget) = budget.try_enter() else {
         return;
-    }
+    };
     let saved = prefix.len();
     for (raw_k, v) in obj.object_iter() {
         let Ok(k) = raw_k.unescape() else {
@@ -549,7 +549,7 @@ fn discover_paths_tape(
                 TapeNode::Object { count, .. } => {
                     stats.insert(prefix.clone(), PathState::Conflict);
                     if count > 0 {
-                        discover_paths_tape(v, depth + 1, prefix, stats);
+                        discover_paths_tape(v, next_budget, prefix, stats);
                     }
                 }
                 _ => match tape_shreddable_scalar(v) {
@@ -581,16 +581,16 @@ fn discover_paths_tape(
 /// entire object was shredded into `row_vals` (leaving `out` unchanged).
 fn split_object_tape(
     obj: TapeValue<'_, '_>,
-    depth: usize,
+    budget: crate::DepthBudget,
     prefix: &mut String,
     path_index: &FxMap<&str, usize>,
     row_vals: &mut [Option<Value>],
     out: &mut String,
 ) -> bool {
-    if depth >= MAX_JSON_FLATTEN_DEPTH {
+    let Some(next_budget) = budget.try_enter() else {
         obj.write_canonical(out);
         return true;
-    }
+    };
     let start_len = out.len();
     out.push('{');
     let mut any_residual = false;
@@ -631,7 +631,7 @@ fn split_object_tape(
                     }
                     write_json_str(out, k.as_ref());
                     out.push(':');
-                    if split_object_tape(v, depth + 1, prefix, path_index, row_vals, out) {
+                    if split_object_tape(v, next_budget, prefix, path_index, row_vals, out) {
                         any_residual = true;
                     } else {
                         out.truncate(before_entry);
@@ -899,7 +899,12 @@ pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<Shred
         let root = tape.root();
         if root.is_object() {
             prefix.clear();
-            discover_paths_tape(root, 0, &mut prefix, &mut stats);
+            discover_paths_tape(
+                root,
+                crate::DepthBudget::new(MAX_JSON_FLATTEN_DEPTH),
+                &mut prefix,
+                &mut stats,
+            );
         }
         tapes.push(tape);
     }
@@ -946,7 +951,7 @@ pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<Shred
             res_buf.clear();
             if split_object_tape(
                 root,
-                0,
+                crate::DepthBudget::new(MAX_JSON_FLATTEN_DEPTH),
                 &mut prefix,
                 &path_index,
                 &mut row_vals,
@@ -1125,12 +1130,18 @@ enum MergeNode<'t, 'a> {
 }
 
 impl<'t, 'a> MergeNode<'t, 'a> {
-    fn from_tape_object(obj: TapeValue<'t, 'a>) -> Result<BTreeMap<String, Self>> {
+    fn from_tape_object(
+        obj: TapeValue<'t, 'a>,
+        budget: crate::DepthBudget,
+    ) -> Result<BTreeMap<String, Self>> {
+        let Some(next) = budget.try_enter() else {
+            return Err(invalid_json("maximum nesting depth exceeded"));
+        };
         let mut map = BTreeMap::new();
         for (raw_k, v) in obj.object_iter() {
             let k = raw_k.unescape()?.into_owned();
             let node = if v.is_object() {
-                Self::Object(Self::from_tape_object(v)?)
+                Self::Object(Self::from_tape_object(v, next)?)
             } else {
                 Self::Tape(v)
             };
@@ -1174,6 +1185,7 @@ impl<'t, 'a> MergeNode<'t, 'a> {
         Err(invalid_json("empty shredded path"))
     }
 
+    // recursion-bounded: MergeNode depth is bounded by MAX_DEPTH via from_tape_object / shredded paths
     fn write_canonical(&self, out: &mut String) {
         match self {
             Self::Object(map) => {
@@ -1214,7 +1226,10 @@ pub fn reconstruct_json_row(
         Some(tape) => {
             let r = tape.root();
             if r.is_object() {
-                MergeNode::from_tape_object(r)?
+                MergeNode::from_tape_object(
+                    r,
+                    crate::DepthBudget::new(parser::MAX_JSON_NESTING_DEPTH),
+                )?
             } else {
                 if subcol_vals.iter().any(|(_, v)| !matches!(v, Value::Null)) {
                     return Err(invalid_json(

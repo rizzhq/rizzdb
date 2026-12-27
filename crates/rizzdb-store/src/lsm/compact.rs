@@ -50,13 +50,12 @@ impl CompactionState {
 
 impl Drop for CompactionState {
     fn drop(&mut self) {
-        if let Some(active) = self.job.take() {
+        if let Some(mut active) = self.job.take() {
             self.retire.retire_all(
                 active
                     .job
-                    .files()
-                    .iter()
-                    .copied()
+                    .take_files()
+                    .into_iter()
                     .map(|id| (id, rizzdb_log::files::FileKind::Run)),
             );
         }
@@ -379,8 +378,8 @@ impl LsmAuthority {
                 self.compact(tree, manifest)?;
                 // A corrupt tree compacts nothing: report it, and drop the planned job.
                 if let Some(e) = self.corruption() {
-                    if let Some(active) = std_lock(&self.compaction_state(tree)).job.take() {
-                        self.retire(active.job.files().iter().copied());
+                    if let Some(mut active) = std_lock(&self.compaction_state(tree)).job.take() {
+                        self.retire(active.job.take_files());
                     }
                     return Err(e);
                 }
@@ -480,8 +479,8 @@ impl LsmAuthority {
             std_lock(&slot)
         };
         if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
-            if let Some(active) = state.job.take() {
-                self.retire(active.job.files().iter().copied());
+            if let Some(mut active) = state.job.take() {
+                self.retire(active.job.take_files());
             }
             drop(state);
             std_lock(&self.compaction).remove(&tree);
@@ -539,8 +538,8 @@ impl LsmAuthority {
                 .job
                 .step(&*self.env.vfs, &mut || Self::allocate(manifest))
             {
-                let active = state.job.take().expect("in progress");
-                self.retire(active.job.files().iter().copied());
+                let mut active = state.job.take().expect("in progress");
+                self.retire(active.job.take_files());
                 if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
                     drop(state);
                     std_lock(&self.compaction).remove(&tree);

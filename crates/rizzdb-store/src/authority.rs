@@ -146,6 +146,7 @@ pub struct CheckpointTicket {
 /// Id allocation through the manifest mutex for a component writer, and the record of the
 /// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
 /// checkpoint hook before every chunk read.
+#[must_use = "ComponentFiles must be disarmed or consumed after installing or retiring created files"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct ComponentFiles<'a> {
     manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
@@ -153,6 +154,7 @@ pub struct ComponentFiles<'a> {
     created: Vec<(FileId, FileKind)>,
     max_buffered: usize,
     before_read: Option<&'a (dyn Fn() + 'a)>,
+    bomb: rizzdb_core::DropBomb,
 }
 
 impl std::fmt::Debug for ComponentFiles<'_> {
@@ -208,6 +210,7 @@ impl<'a> ComponentFiles<'a> {
             created: Vec::new(),
             max_buffered: 0,
             before_read,
+            bomb: rizzdb_core::DropBomb::disarmed("ComponentFiles"),
         }
     }
 
@@ -221,6 +224,7 @@ impl<'a> ComponentFiles<'a> {
         let (mut checkpointer, _rank) = lock_manifest(self.manifest);
         let id = checkpointer.allocate()?;
         self.created.push((id, kind));
+        self.bomb.arm();
         Ok(id)
     }
 
@@ -249,6 +253,17 @@ impl<'a> ComponentFiles<'a> {
     /// The files allocated through these files, in allocation order.
     pub fn created(&self) -> &[(FileId, FileKind)] {
         &self.created
+    }
+
+    /// Takes ownership of all allocated files for retirement and disarms the debug drop-bomb.
+    pub fn take_created(&mut self) -> Vec<(FileId, FileKind)> {
+        self.bomb.disarm();
+        std::mem::take(&mut self.created)
+    }
+
+    /// Explicitly disarms the debug drop-bomb after the allocated files were installed or retired.
+    pub fn disarm(&mut self) {
+        self.bomb.disarm();
     }
 
     /// The largest buffer noted.

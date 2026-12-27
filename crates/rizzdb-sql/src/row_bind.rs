@@ -353,6 +353,7 @@ fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
 }
 
 /// The clause restrictions: what the binder alone would accept but the clause does not.
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (ADR-0066)
 fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
     match expr {
         SqlExpr::Func { name, args }
@@ -460,6 +461,7 @@ fn qualifier_mismatch(t: &str, table: &str, or: &str, clause: RowClause<'_>) -> 
     }
 }
 
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
     match e {
         TypedExpr::Column(b) if b.depth == target_depth => out.push(b.slot.0),
@@ -476,6 +478,7 @@ fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn collect_select_slots(s: &crate::ir::BoundSelect, target_depth: u16, out: &mut Vec<usize>) {
     for cte in &s.ctes {
         collect_select_slots(&cte.query, target_depth + 1, out);
@@ -517,6 +520,7 @@ fn collect_select_slots(s: &crate::ir::BoundSelect, target_depth: u16, out: &mut
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn collect_from_slots(from: &crate::ir::BoundFrom, target_depth: u16, out: &mut Vec<usize>) {
     match from {
         crate::ir::BoundFrom::Subquery { query, .. } => {
@@ -533,6 +537,7 @@ fn collect_from_slots(from: &crate::ir::BoundFrom, target_depth: u16, out: &mut 
     }
 }
 
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 fn remap_slots_at(e: &mut TypedExpr, target_depth: u16, used: &[usize]) {
     match e {
         TypedExpr::Column(b) if b.depth == target_depth => {
@@ -553,6 +558,7 @@ fn remap_slots_at(e: &mut TypedExpr, target_depth: u16, used: &[usize]) {
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn remap_select_slots(s: &mut crate::ir::BoundSelect, target_depth: u16, used: &[usize]) {
     for r in &mut s.outer_refs {
         if r.depth == target_depth
@@ -601,6 +607,7 @@ fn remap_select_slots(s: &mut crate::ir::BoundSelect, target_depth: u16, used: &
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn remap_from_slots(from: &mut crate::ir::BoundFrom, target_depth: u16, used: &[usize]) {
     match from {
         crate::ir::BoundFrom::Subquery { query, .. } => {

@@ -150,38 +150,128 @@ impl CompiledExpr {
     /// Returns `true` if evaluating this expression on a row can produce a runtime error
     /// (arithmetic overflow or division by zero) and therefore must be short-circuited in `CASE`.
     pub(super) fn may_error(&self) -> bool {
-        match self {
-            Self::BinOp { .. } | Self::Neg { .. } | Self::Row { .. } => true,
-            Self::Col { .. }
-            | Self::Lit { .. }
-            | Self::InTextLits { .. }
-            | Self::InIntLits { .. } => false,
-            Self::Cmp { lhs, rhs, .. } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
-                lhs.may_error() || rhs.may_error()
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::BinOp { .. } | Self::Neg { .. } | Self::Row { .. } => return true,
+                Self::Col { .. }
+                | Self::Lit { .. }
+                | Self::InTextLits { .. }
+                | Self::InIntLits { .. }
+                | Self::CaseTextToIntLut { .. }
+                | Self::CaseIntBands { .. } => {}
+                Self::Cmp { lhs, rhs, .. } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                Self::Not(e)
+                | Self::IsNull(e)
+                | Self::IntToFloat(e)
+                | Self::LikeConst { expr: e, .. } => stack.push(e),
+                Self::CaseCond {
+                    branches,
+                    else_expr,
+                    ..
+                } => {
+                    for (w, t) in branches {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(e) = else_expr {
+                        stack.push(e);
+                    }
+                }
+                Self::CaseSimple {
+                    operand,
+                    branches,
+                    else_expr,
+                    ..
+                } => {
+                    stack.push(operand);
+                    for (w, t) in branches {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(e) = else_expr {
+                        stack.push(e);
+                    }
+                }
             }
-            Self::Not(e)
-            | Self::IsNull(e)
-            | Self::IntToFloat(e)
-            | Self::LikeConst { expr: e, .. } => e.may_error(),
-            Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => false,
-            Self::CaseCond {
-                branches,
-                else_expr,
-                ..
-            } => {
-                branches.iter().any(|(w, t)| w.may_error() || t.may_error())
-                    || else_expr.as_deref().is_some_and(Self::may_error)
+        }
+        false
+    }
+}
+
+/// Drops `CompiledExpr` trees iteratively using an explicit heap stack so dropping deeply nested
+/// trees never overflows the thread stack.
+impl Drop for CompiledExpr {
+    fn drop(&mut self) {
+        fn push_children(node: &mut CompiledExpr, stack: &mut Vec<CompiledExpr>) {
+            let take = |slot: &mut CompiledExpr| {
+                std::mem::replace(
+                    slot,
+                    CompiledExpr::Lit {
+                        val: Value::Null,
+                        dt: DataType::Bool,
+                    },
+                )
+            };
+            match node {
+                CompiledExpr::Col { .. }
+                | CompiledExpr::Lit { .. }
+                | CompiledExpr::InTextLits { .. }
+                | CompiledExpr::InIntLits { .. }
+                | CompiledExpr::CaseTextToIntLut { .. }
+                | CompiledExpr::CaseIntBands { .. }
+                | CompiledExpr::Row { .. } => {}
+                CompiledExpr::BinOp { lhs, rhs, .. }
+                | CompiledExpr::Cmp { lhs, rhs, .. }
+                | CompiledExpr::And(lhs, rhs)
+                | CompiledExpr::Or(lhs, rhs) => {
+                    stack.push(take(lhs));
+                    stack.push(take(rhs));
+                }
+                CompiledExpr::Neg { expr, .. }
+                | CompiledExpr::Not(expr)
+                | CompiledExpr::IsNull(expr)
+                | CompiledExpr::LikeConst { expr, .. }
+                | CompiledExpr::IntToFloat(expr) => {
+                    stack.push(take(expr));
+                }
+                CompiledExpr::CaseCond {
+                    branches,
+                    else_expr,
+                    ..
+                } => {
+                    for (w, t) in std::mem::take(branches) {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(e) = else_expr.take() {
+                        stack.push(*e);
+                    }
+                }
+                CompiledExpr::CaseSimple {
+                    operand,
+                    branches,
+                    else_expr,
+                    ..
+                } => {
+                    stack.push(take(operand));
+                    for (w, t) in std::mem::take(branches) {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(e) = else_expr.take() {
+                        stack.push(*e);
+                    }
+                }
             }
-            Self::CaseSimple {
-                operand,
-                branches,
-                else_expr,
-                ..
-            } => {
-                operand.may_error()
-                    || branches.iter().any(|(w, t)| w.may_error() || t.may_error())
-                    || else_expr.as_deref().is_some_and(Self::may_error)
-            }
+        }
+        let mut stack = Vec::new();
+        push_children(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            push_children(&mut cur, &mut stack);
         }
     }
 }
@@ -271,7 +361,8 @@ pub(super) enum CompileSkip {
 /// Compiles an already-bound and type-coerced [`rizzdb_sql::TypedExpr`] directly using integer
 /// [`rizzdb_sql::SlotId`] coordinates (zero string column lookups).
 pub fn compile_typed_expr(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
-    compile_typed_expr_hint(expr, None)
+    let budget = rizzdb_core::DepthBudget::new(crate::expr::EVAL_MAX_DEPTH);
+    compile_typed_expr_hint(expr, None, budget)
         .ok()
         .or_else(|| row_compiled_with_hint(expr, None))
 }
@@ -282,7 +373,8 @@ pub fn compile_typed_expr(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> 
 /// (such as `WHERE NULL`, `WHERE COALESCE(NULL, NULL)`, `HAVING NULL`, or `CASE ... THEN NULL`)
 /// compile directly to `ColumnVec::Bool` instead of defaulting to `Int64`.
 pub fn compile_typed_filter(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
-    compile_typed_expr_hint(expr, Some(DataType::Bool))
+    let budget = rizzdb_core::DepthBudget::new(crate::expr::EVAL_MAX_DEPTH);
+    compile_typed_expr_hint(expr, Some(DataType::Bool), budget)
         .ok()
         .or_else(|| row_compiled_with_hint(expr, Some(DataType::Bool)))
 }
@@ -305,47 +397,77 @@ fn row_compiled_with_hint(
 }
 
 /// Whether `eval_typed_expr` can evaluate `expr` from one batch row: no outer reference,
-/// aggregate, parameter, unresolved name or unmaterialized subquery.
+/// aggregate, parameter, unresolved name or unmaterialized subquery, and within a safe clone
+/// depth (`512`, above `Limit::TreeDepth = 257` so legal arithmetic/concat chains still compile
+/// to `CompiledExpr::Row` while programmatic 10k-deep trees cannot overflow `Clone`).
 pub(super) fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
+    const MAX_ROW_CLONE_DEPTH: usize = 512;
     use rizzdb_sql::TypedExpr;
-    match expr {
-        TypedExpr::Column(b) => b.depth == 0,
-        TypedExpr::Literal(..) => true,
-        TypedExpr::UnresolvedColumn(_)
-        | TypedExpr::Param { .. }
-        | TypedExpr::Agg { .. }
-        | TypedExpr::Window { .. }
-        | TypedExpr::Exists { .. }
-        | TypedExpr::InSubquery { .. }
-        | TypedExpr::ScalarSubquery { .. }
-        | TypedExpr::ArraySubquery { .. } => false,
-        TypedExpr::Cast { expr, .. }
-        | TypedExpr::Neg { expr, .. }
-        | TypedExpr::Not(expr)
-        | TypedExpr::IsNull(expr)
-        | TypedExpr::InSet { expr, .. } => row_evaluable(expr),
-        TypedExpr::BinOp { lhs, rhs, .. }
-        | TypedExpr::Cmp { lhs, rhs, .. }
-        | TypedExpr::Like {
-            expr: lhs,
-            pattern: rhs,
-            ..
-        } => row_evaluable(lhs) && row_evaluable(rhs),
-        TypedExpr::And(a, b) | TypedExpr::Or(a, b) => row_evaluable(a) && row_evaluable(b),
-        TypedExpr::Case {
-            operand,
-            branches,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_none_or(row_evaluable)
-                && branches
-                    .iter()
-                    .all(|(w, t)| row_evaluable(w) && row_evaluable(t))
-                && else_expr.as_deref().is_none_or(row_evaluable)
+    let mut stack = vec![(expr, 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth >= MAX_ROW_CLONE_DEPTH {
+            return false;
         }
-        TypedExpr::Func { args, .. } => args.iter().all(row_evaluable),
+        let next = depth + 1;
+        match cur {
+            TypedExpr::Column(b) => {
+                if b.depth != 0 {
+                    return false;
+                }
+            }
+            TypedExpr::Literal(..) => {}
+            TypedExpr::UnresolvedColumn(_)
+            | TypedExpr::Param { .. }
+            | TypedExpr::Agg { .. }
+            | TypedExpr::Window { .. }
+            | TypedExpr::Exists { .. }
+            | TypedExpr::InSubquery { .. }
+            | TypedExpr::ScalarSubquery { .. }
+            | TypedExpr::ArraySubquery { .. } => return false,
+            TypedExpr::Cast { expr, .. }
+            | TypedExpr::Neg { expr, .. }
+            | TypedExpr::Not(expr)
+            | TypedExpr::IsNull(expr)
+            | TypedExpr::InSet { expr, .. } => stack.push((expr, next)),
+            TypedExpr::BinOp { lhs, rhs, .. }
+            | TypedExpr::Cmp { lhs, rhs, .. }
+            | TypedExpr::Like {
+                expr: lhs,
+                pattern: rhs,
+                ..
+            } => {
+                stack.push((lhs, next));
+                stack.push((rhs, next));
+            }
+            TypedExpr::And(a, b) | TypedExpr::Or(a, b) => {
+                stack.push((a, next));
+                stack.push((b, next));
+            }
+            TypedExpr::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push((op, next));
+                }
+                for (w, t) in branches {
+                    stack.push((w, next));
+                    stack.push((t, next));
+                }
+                if let Some(el) = else_expr {
+                    stack.push((el, next));
+                }
+            }
+            TypedExpr::Func { args, .. } => {
+                for a in args {
+                    stack.push((a, next));
+                }
+            }
+        }
     }
+    true
 }
 
 /// Evaluates `expr` on each row of `batch` into a column of its bound type `dt` (types are
@@ -401,8 +523,10 @@ pub(super) fn is_vec_scalar_dt(dt: DataType) -> bool {
 pub(super) fn compile_typed_expr_hint(
     expr: &rizzdb_sql::TypedExpr,
     null_hint: Option<DataType>,
+    budget: rizzdb_core::DepthBudget,
 ) -> std::result::Result<CompiledExpr, CompileSkip> {
     use rizzdb_sql::TypedExpr;
+    let budget = budget.try_enter().ok_or(CompileSkip::Unsupported)?;
     match expr {
         TypedExpr::Column(b) if b.depth == 0 => Ok(CompiledExpr::Col {
             idx: b.slot.0,
@@ -422,16 +546,16 @@ pub(super) fn compile_typed_expr_hint(
         TypedExpr::BinOp {
             op, lhs: a, rhs: b, ..
         } => {
-            let lhs = compile_typed_expr_hint(a, null_hint);
+            let lhs = compile_typed_expr_hint(a, null_hint, budget);
             let rhs = match &lhs {
-                Ok(l) => compile_typed_expr_hint(b, Some(l.data_type())),
-                Err(CompileSkip::NeedsNullHint) => compile_typed_expr_hint(b, null_hint),
+                Ok(l) => compile_typed_expr_hint(b, Some(l.data_type()), budget),
+                Err(CompileSkip::NeedsNullHint) => compile_typed_expr_hint(b, null_hint, budget),
                 Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
             };
             let (lhs, rhs) = match (lhs, rhs) {
                 (Ok(l), Ok(r)) => (l, r),
                 (Err(CompileSkip::NeedsNullHint), Ok(r)) => {
-                    let l = compile_typed_expr_hint(a, Some(r.data_type()))?;
+                    let l = compile_typed_expr_hint(a, Some(r.data_type()), budget)?;
                     (l, r)
                 }
                 (Err(CompileSkip::NeedsNullHint), Err(CompileSkip::NeedsNullHint)) => {
@@ -478,14 +602,14 @@ pub(super) fn compile_typed_expr_hint(
                     bound: None,
                 },
         } => {
-            let inner = compile_typed_expr_hint(a, Some(DataType::Int64))?;
+            let inner = compile_typed_expr_hint(a, Some(DataType::Int64), budget)?;
             if inner.data_type() != DataType::Int64 {
                 return Err(CompileSkip::Unsupported);
             }
             Ok(CompiledExpr::IntToFloat(Box::new(inner)))
         }
         TypedExpr::Neg { expr: a, .. } => {
-            let inner = compile_typed_expr_hint(a, null_hint)?;
+            let inner = compile_typed_expr_hint(a, null_hint, budget)?;
             let dt = inner.data_type();
             if !matches!(
                 dt,
@@ -503,16 +627,16 @@ pub(super) fn compile_typed_expr_hint(
             })
         }
         TypedExpr::Cmp { op, lhs: a, rhs: b } => {
-            let lhs = compile_typed_expr_hint(a, None);
+            let lhs = compile_typed_expr_hint(a, None, budget);
             let rhs = match &lhs {
-                Ok(l) => compile_typed_expr_hint(b, Some(l.data_type())),
-                Err(CompileSkip::NeedsNullHint) => compile_typed_expr_hint(b, None),
+                Ok(l) => compile_typed_expr_hint(b, Some(l.data_type()), budget),
+                Err(CompileSkip::NeedsNullHint) => compile_typed_expr_hint(b, None, budget),
                 Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
             };
             let (lhs, rhs) = match (lhs, rhs) {
                 (Ok(l), Ok(r)) => (l, r),
                 (Err(CompileSkip::NeedsNullHint), Ok(r)) => {
-                    let l = compile_typed_expr_hint(a, Some(r.data_type()))?;
+                    let l = compile_typed_expr_hint(a, Some(r.data_type()), budget)?;
                     (l, r)
                 }
                 (Err(CompileSkip::NeedsNullHint), Err(CompileSkip::NeedsNullHint)) => {
@@ -544,8 +668,8 @@ pub(super) fn compile_typed_expr_hint(
             })
         }
         TypedExpr::And(a, b) => {
-            let lhs = compile_typed_expr_hint(a, Some(DataType::Bool))?;
-            let rhs = compile_typed_expr_hint(b, Some(DataType::Bool))?;
+            let lhs = compile_typed_expr_hint(a, Some(DataType::Bool), budget)?;
+            let rhs = compile_typed_expr_hint(b, Some(DataType::Bool), budget)?;
             if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
                 return Err(CompileSkip::Unsupported);
             }
@@ -555,22 +679,22 @@ pub(super) fn compile_typed_expr_hint(
             if let Some(in_chain) = try_compile_in_or_chain(expr) {
                 return Ok(in_chain);
             }
-            let lhs = compile_typed_expr_hint(a, Some(DataType::Bool))?;
-            let rhs = compile_typed_expr_hint(b, Some(DataType::Bool))?;
+            let lhs = compile_typed_expr_hint(a, Some(DataType::Bool), budget)?;
+            let rhs = compile_typed_expr_hint(b, Some(DataType::Bool), budget)?;
             if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
                 return Err(CompileSkip::Unsupported);
             }
             Ok(CompiledExpr::Or(Box::new(lhs), Box::new(rhs)))
         }
         TypedExpr::Not(a) => {
-            let inner = compile_typed_expr_hint(a, Some(DataType::Bool))?;
+            let inner = compile_typed_expr_hint(a, Some(DataType::Bool), budget)?;
             if inner.data_type() != DataType::Bool {
                 return Err(CompileSkip::Unsupported);
             }
             Ok(CompiledExpr::Not(Box::new(inner)))
         }
         TypedExpr::IsNull(a) => {
-            let inner = compile_typed_expr_hint(a, Some(DataType::Int64))?;
+            let inner = compile_typed_expr_hint(a, Some(DataType::Int64), budget)?;
             Ok(CompiledExpr::IsNull(Box::new(inner)))
         }
         TypedExpr::Like {
@@ -581,7 +705,7 @@ pub(super) fn compile_typed_expr_hint(
             let TypedExpr::Literal(Value::Text(pat), _) = pattern.as_ref() else {
                 return Err(CompileSkip::Unsupported);
             };
-            let inner = compile_typed_expr_hint(subj, Some(DataType::Text))?;
+            let inner = compile_typed_expr_hint(subj, Some(DataType::Text), budget)?;
             if inner.data_type() != DataType::Text {
                 return Err(CompileSkip::Unsupported);
             }
@@ -601,6 +725,7 @@ pub(super) fn compile_typed_expr_hint(
             branches,
             else_expr.as_deref(),
             null_hint,
+            budget,
         ),
         TypedExpr::Column(_)
         | TypedExpr::UnresolvedColumn(_)
@@ -622,11 +747,12 @@ pub(super) fn compile_typed_case(
     branches: &[(rizzdb_sql::TypedExpr, rizzdb_sql::TypedExpr)],
     else_expr: Option<&rizzdb_sql::TypedExpr>,
     null_hint: Option<DataType>,
+    budget: rizzdb_core::DepthBudget,
 ) -> std::result::Result<CompiledExpr, CompileSkip> {
     use rizzdb_sql::TypedExpr;
     if branches.is_empty() {
         return match else_expr {
-            Some(e) => compile_typed_expr_hint(e, null_hint),
+            Some(e) => compile_typed_expr_hint(e, null_hint, budget),
             None => Ok(CompiledExpr::Lit {
                 val: Value::Null,
                 dt: null_hint.ok_or(CompileSkip::NeedsNullHint)?,
@@ -748,7 +874,7 @@ pub(super) fn compile_typed_case(
     let mut res_dt: Option<DataType> = null_hint;
     let mut pre_thens: Vec<Option<CompiledExpr>> = Vec::with_capacity(branches.len());
     for (_, t) in branches {
-        match compile_typed_expr_hint(t, res_dt) {
+        match compile_typed_expr_hint(t, res_dt, budget) {
             Ok(ct) => {
                 let dt = ct.data_type();
                 match res_dt {
@@ -763,7 +889,7 @@ pub(super) fn compile_typed_case(
         }
     }
     let pre_else = match else_expr {
-        Some(e) => match compile_typed_expr_hint(e, res_dt) {
+        Some(e) => match compile_typed_expr_hint(e, res_dt, budget) {
             Ok(ce) => {
                 let dt = ce.data_type();
                 match res_dt {
@@ -796,7 +922,7 @@ pub(super) fn compile_typed_case(
     let compiled_else = match (else_expr, pre_else) {
         (Some(_), Some(Some(ce))) => Some(Box::new(ce)),
         (Some(e), Some(None)) => {
-            let ce = compile_typed_expr_hint(e, Some(dt))?;
+            let ce = compile_typed_expr_hint(e, Some(dt), budget)?;
             if ce.data_type() != dt {
                 return Err(CompileSkip::Unsupported);
             }
@@ -809,14 +935,14 @@ pub(super) fn compile_typed_case(
         None => {
             let mut compiled_branches = Vec::with_capacity(branches.len());
             for ((w, t), pre) in branches.iter().zip(pre_thens) {
-                let cw = compile_typed_expr_hint(w, Some(DataType::Bool))?;
+                let cw = compile_typed_expr_hint(w, Some(DataType::Bool), budget)?;
                 if cw.data_type() != DataType::Bool {
                     return Err(CompileSkip::Unsupported);
                 }
                 let ct = match pre {
                     Some(ct) => ct,
                     None => {
-                        let ct = compile_typed_expr_hint(t, Some(dt))?;
+                        let ct = compile_typed_expr_hint(t, Some(dt), budget)?;
                         if ct.data_type() != dt {
                             return Err(CompileSkip::Unsupported);
                         }
@@ -832,7 +958,7 @@ pub(super) fn compile_typed_case(
             })
         }
         Some(op) => {
-            let cop = compile_typed_expr_hint(op, None)?;
+            let cop = compile_typed_expr_hint(op, None, budget)?;
             let op_dt = cop.data_type();
             if !matches!(
                 op_dt,
@@ -849,14 +975,14 @@ pub(super) fn compile_typed_case(
             }
             let mut compiled_branches = Vec::with_capacity(branches.len());
             for ((w, t), pre) in branches.iter().zip(pre_thens) {
-                let cw = compile_typed_expr_hint(w, Some(op_dt))?;
+                let cw = compile_typed_expr_hint(w, Some(op_dt), budget)?;
                 if cw.data_type() != op_dt {
                     return Err(CompileSkip::Unsupported);
                 }
                 let ct = match pre {
                     Some(ct) => ct,
                     None => {
-                        let ct = compile_typed_expr_hint(t, Some(dt))?;
+                        let ct = compile_typed_expr_hint(t, Some(dt), budget)?;
                         if ct.data_type() != dt {
                             return Err(CompileSkip::Unsupported);
                         }

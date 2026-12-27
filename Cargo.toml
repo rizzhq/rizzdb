@@ -49,6 +49,7 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 # ADR-0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it
 # (`cargo xtask check-disallowed` checks that no other file uses `unsafe`).
 unsafe_code = "deny"
+unused_must_use = "deny"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)"] }
 

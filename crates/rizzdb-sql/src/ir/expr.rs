@@ -272,12 +272,48 @@ pub struct BoundWindowSpec {
 /// Whether `e` contains any [`TypedExpr::Window`] outside nested subqueries.
 #[must_use]
 pub fn contains_window(e: &TypedExpr) -> bool {
-    if matches!(e, TypedExpr::Window { .. }) {
-        return true;
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur, TypedExpr::Window { .. }) {
+            return true;
+        }
+        cur.for_each_child(|c| stack.push(c));
     }
-    let mut hit = false;
-    e.for_each_child(|c| hit |= contains_window(c));
-    hit
+    false
+}
+
+/// Drops `TypedExpr` trees iteratively using an explicit heap stack so dropping a deeply nested
+/// expression never overflows the thread stack (`ADR-0066`).
+impl Drop for TypedExpr {
+    fn drop(&mut self) {
+        fn is_leaf(e: &TypedExpr) -> bool {
+            matches!(
+                e,
+                TypedExpr::Column(_)
+                    | TypedExpr::UnresolvedColumn(_)
+                    | TypedExpr::Literal(..)
+                    | TypedExpr::Param { .. }
+            )
+        }
+        fn take_children(e: &mut TypedExpr, stack: &mut Vec<TypedExpr>) {
+            e.for_each_child_mut(|c| {
+                if !is_leaf(c) {
+                    stack.push(std::mem::replace(
+                        c,
+                        TypedExpr::Literal(Value::Null, ExprType::Null),
+                    ));
+                }
+            });
+        }
+        if is_leaf(self) {
+            return;
+        }
+        let mut stack = Vec::new();
+        take_children(self, &mut stack);
+        while let Some(mut e) = stack.pop() {
+            take_children(&mut e, &mut stack);
+        }
+    }
 }
 
 impl TypedExpr {
@@ -503,6 +539,7 @@ impl TypedExpr {
     /// `CASE` or `COALESCE`/`GREATEST`/`LEAST`/`MOD` has an `Unknown` branch alongside a typed
     /// branch, falls back to folding the known branches rather than returning `None`.
     #[must_use]
+    // recursion-bounded: TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn describe_data_type(&self) -> Option<DataType> {
         if let Some(dt) = self.data_type() {
             return Some(dt);

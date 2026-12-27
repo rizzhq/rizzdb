@@ -3,7 +3,7 @@ id: ADR-0066
 title: "Frontend query limits table and iterative SqlExpr drop"
 status: accepted
 created: 2026-12-14
-issues: [IS-w8pv]
+issues: [IS-w8pv, IS-d93j]
 ---
 
 # ADR-0066 — Frontend query limits table and iterative SqlExpr drop
@@ -46,3 +46,33 @@ which bounds exist, and the same limit was compared with `>` in one file and `>=
 A new syntactic construct adds a variant to `Limit` (and a row to its sweep test) instead of a
 local `if`. Errors from different limits read alike. If a future pass builds plans deeper than
 SQL input allows, plan drop and the passes need an explicit stack together.
+
+## Amendments
+
+### 2026-12-27, IS-d93j
+
+Extended recursion safety and obligation enforcement across all untrusted AST, JSON, expression
+evaluation, and storage state-machine boundaries:
+
+- **Workspace `unused_must_use = "deny"` and `DropBomb` (`rizzdb_core::DropBomb`):** Enabled
+  `unused_must_use = "deny"` in the root `Cargo.toml` and added `#[must_use]` + debug/test
+  `DropBomb` guards (zero-sized no-ops in release builds) to `FlushJob`, `Compaction`,
+  `ComponentFiles`, and `StagedSegmentCheckpoint` so dropping an armed obligation without
+  finishing, taking files for retirement, or aborting fails loudly in debug and DST runs. Fixed a
+  real mid-flush table-drop orphan path in `FlushState::drop` by retiring any in-flight `FlushJob`
+  files through `RetireQueue`.
+- **Explicit `DepthBudget` (`rizzdb_core::DepthBudget`):** Threaded a small `Copy` `DepthBudget`
+  across JSON parsing/shredding/merging (`json/parser.rs`, `json/mod.rs`), core `Expr` binding
+  (`ast.rs`), SQL parsing (`Parser::with_depth`, preserving `Limit::ExprDepth.check` error wording),
+  SQL binding (`SqlBinder::with_depth`, `resolve_named_window`), row evaluation
+  (`eval_row_with_budget`), and vectorized compilation/evaluation (`compile_typed_expr_hint`,
+  `eval_column_with_budget`).
+- **Iterative `Drop` across all expression trees:** Extended iterative heap-stack `Drop` from
+  `SqlExpr` to `Expr`, `BoundExpr`, `TypedExpr`, and `CompiledExpr`, and converted `contains_agg`,
+  `contains_srf`, `contains_window`, `may_error`, `row_evaluable`, `conjuncts`, `push_conjuncts`,
+  `for_each_conjunct`, and `BoundExpr::columns` to explicit heap stacks.
+- **`xtask` recursion-budget lint (`tools/xtask/src/lint/recursion_rules.rs`):** Added a
+  fixture-verified `cargo xtask check-disallowed` rule scanning AST/JSON/SQL/eval modules so every
+  direct or intra-file mutually recursive function must either pass through a `DepthBudget` guard
+  on every cycle or carry an auditable `// recursion-bounded: <reason>` marker.
+

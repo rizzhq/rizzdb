@@ -28,6 +28,7 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
 
 /// Hints bare `$n` projections of an `INSERT INTO ... SELECT` AST from target column types before
 /// strict binding so `describe` and `bind` infer identical parameter types.
+// recursion-bounded: parsed SelectStmt union nesting is bounded by parser DepthBudget
 pub(crate) fn hint_select_ast_params(
     sel: &SelectStmt,
     col_types: &[DataType],

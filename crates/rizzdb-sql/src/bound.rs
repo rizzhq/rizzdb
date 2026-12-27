@@ -170,6 +170,7 @@ impl Parsed {
     #[must_use]
     pub fn literals_as_params(&self) -> Option<(Self, Vec<Value>)> {
         use crate::parser::{SqlExpr, SqlUpdateExpr};
+        // recursion-bounded: parsed WHERE expression height is bounded by Limit::TreeDepth (ADR-0066)
         fn comparisons(e: &mut SqlExpr, take: &mut impl FnMut(&mut SqlExpr)) {
             match e {
                 SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
@@ -1172,6 +1173,7 @@ fn bind_on_conflict(
     })
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn hint_select_insert_params(
     bs: &mut BoundSelect,
     slots: &[rizzdb_core::ColumnId],
@@ -1201,6 +1203,7 @@ fn hint_select_insert_params(
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn all_branches_untyped_insert_literal(bs: &BoundSelect, col_idx: usize) -> bool {
     let here = bs
         .projections
@@ -1212,6 +1215,7 @@ fn all_branches_untyped_insert_literal(bs: &BoundSelect, col_idx: usize) -> bool
         .all(|ub| all_branches_untyped_insert_literal(&ub.select, col_idx))
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn coerce_insert_select_col(
     bs: &mut BoundSelect,
     col_idx: usize,
@@ -1253,6 +1257,7 @@ fn finite_float(text: &str) -> Result<Value> {
 
 /// Gives each untyped `NULL` the type its context expects (`Text` where nothing does), as
 /// PostgreSQL resolves an `unknown` constant, and the node above it the type that follows.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn finalize_select(bs: &mut BoundSelect) {
     for cte in &mut bs.ctes {
         finalize_select(&mut cte.query);
@@ -1307,6 +1312,7 @@ fn finalize_select(bs: &mut BoundSelect) {
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn finalize_from(from: &mut BoundFrom) {
     match from {
         BoundFrom::Subquery { query, .. } => finalize_select(query),
@@ -1321,6 +1327,7 @@ fn finalize_from(from: &mut BoundFrom) {
 
 /// The type a node's context gives an untyped operand: the other side of a comparison or an
 /// arithmetic operator, the result of a `CASE` branch or a `COALESCE`-like argument.
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
     match e {
         TypedExpr::Literal(Value::Null, ty) if ty.as_data_type().is_none() => {
@@ -1479,6 +1486,7 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
 
 /// Checks that every expression of `bs` has a concrete type and every output column the type
 /// of the expression that produces it.
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 pub fn check_final_types(bs: &BoundSelect) -> Result<()> {
     for cte in &bs.ctes {
         check_final_types(&cte.query)?;
@@ -1525,6 +1533,7 @@ pub fn check_final_types(bs: &BoundSelect) -> Result<()> {
     Ok(())
 }
 
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 fn check_expr(e: &TypedExpr) -> Result<()> {
     match e {
         TypedExpr::Exists { subquery, .. }
@@ -1566,6 +1575,7 @@ fn untyped(message: String) -> Error {
     Error::InvalidQuery { message }
 }
 
+// recursion-bounded: parsed SelectStmt nesting is bounded by parser Limit::ExprDepth / DepthBudget
 fn select_has_locking(s: &crate::parser::SelectStmt) -> bool {
     if !s.locking.is_empty() {
         return true;
@@ -1612,6 +1622,7 @@ fn table_ref_has_locking(tr: &crate::parser::TableRef) -> bool {
             .is_some_and(|(_, args)| args.iter().any(expr_has_locking))
 }
 
+// recursion-bounded: parsed SqlWindowSpec nesting is bounded by parser Limit::ExprDepth / DepthBudget
 fn window_spec_has_locking(w: &crate::parser::SqlWindowSpec) -> bool {
     w.partition_by.iter().any(expr_has_locking)
         || w.order_by.iter().any(|(e, _)| expr_has_locking(e))
@@ -1625,6 +1636,7 @@ fn window_spec_has_locking(w: &crate::parser::SqlWindowSpec) -> bool {
         })
 }
 
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth / DepthBudget
 fn expr_has_locking(e: &crate::parser::SqlExpr) -> bool {
     use crate::parser::{SqlExpr, SqlWindowOver};
     match e {

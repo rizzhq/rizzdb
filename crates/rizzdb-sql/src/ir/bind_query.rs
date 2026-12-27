@@ -19,6 +19,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         select: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<Box<BoundSelect>> {
+        self.with_depth(|b| b.bind_select_boxed_step(select, params))
+    }
+
+    fn bind_select_boxed_step(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<Box<BoundSelect>> {
         self.check_bind_budget()?;
         let saved_ctes = self.cte_schemas.clone();
         let saved_in_window = std::mem::replace(&mut self.in_window, false);

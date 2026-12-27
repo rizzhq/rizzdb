@@ -163,6 +163,7 @@ pub fn is_volatile_func(name: &str) -> bool {
 impl WindowFrameBound {
     /// Returns `true` if this frame bound contains a volatile expression.
     #[must_use]
+    // recursion-bounded: bound query/expr depth is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn is_volatile(&self) -> bool {
         match self {
             Self::UnboundedPreceding | Self::CurrentRow | Self::UnboundedFollowing => false,
@@ -175,6 +176,7 @@ impl TypedExpr {
     /// Recursively checks whether this expression (or any nested subquery, aggregate, or window
     /// specification) invokes a volatile function or side-effecting query (`FOR UPDATE`/`SHARE`).
     #[must_use]
+    // recursion-bounded: bound query/expr depth is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn is_volatile(&self) -> bool {
         match self {
             Self::Column(_)
@@ -243,6 +245,7 @@ impl TypedExpr {
 impl BoundFrom {
     /// Recursively checks whether this `FROM` item contains a volatile function or subquery.
     #[must_use]
+    // recursion-bounded: bound query/expr depth is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn is_volatile(&self) -> bool {
         match self {
             Self::Table { .. } | Self::CteRef { .. } | Self::Virtual { .. } => false,
@@ -286,6 +289,7 @@ impl BoundFrom {
 impl BoundCte {
     /// Recursively checks whether this CTE's body (or recursive term) is volatile.
     #[must_use]
+    // recursion-bounded: bound query/expr depth is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn is_volatile(&self) -> bool {
         self.query.is_volatile()
             || self
@@ -299,6 +303,7 @@ impl BoundSelect {
     /// Recursively checks whether this query contains any volatile expression, volatile CTE,
     /// volatile `FROM`/join/subquery/union arm, or row-locking clause (`FOR UPDATE`/`FOR SHARE`).
     #[must_use]
+    // recursion-bounded: bound query/expr depth is bounded by parser Limit::TreeDepth / binder DepthBudget
     pub fn is_volatile(&self) -> bool {
         !self.locking.is_empty()
             || self.ctes.iter().any(BoundCte::is_volatile)
@@ -407,6 +412,7 @@ impl BoundSelect {
         self.verify_invariants_with_outer(&[], true)
     }
 
+    // recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
     fn verify_invariants_with_outer(
         &self,
         outer_widths: &[Option<usize>],
@@ -547,6 +553,7 @@ impl BoundSelect {
     }
 }
 
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn verify_from_invariants(
     from: &BoundFrom,
     outer_widths: &[Option<usize>],
@@ -585,6 +592,7 @@ fn verify_from_invariants(
     }
 }
 
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
 fn verify_expr_invariants(
     expr: &TypedExpr,
     local_width: Option<usize>,

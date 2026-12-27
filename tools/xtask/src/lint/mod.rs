@@ -13,6 +13,7 @@ mod deps_rules;
 mod doc_rules;
 mod memory_rules;
 mod query_rules;
+mod recursion_rules;
 mod runner;
 mod safety_rules;
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub(crate) use query_rules::{
     CODEC_FNS, canonical_semantics, dispatch_uses, limit_uses, scope_rules, slot_reads,
     thread_locals, unbudgeted_blob_reads, whole_reads,
 };
+pub(crate) use recursion_rules::unbounded_recursion;
 pub(crate) use safety_rules::{
     bare_cargo_bin_exe, index_gates, loom_names, model_uses, raw_parts_uses, std_locks,
     test_feature_cfgs, testing_gates, tree_features, unsafe_words,
@@ -249,5 +251,6 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.references()?;
     lint.user_docs()?;
     lint.memory_accounting()?;
+    lint.recursion_budgets()?;
     lint.foundation()
 }

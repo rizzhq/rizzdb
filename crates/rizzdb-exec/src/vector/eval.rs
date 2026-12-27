@@ -5,14 +5,33 @@ use super::*;
 /// Evaluates `expr` over an entire columnar [`ResultBatch`], returning a typed [`Column`] of
 /// length `batch.len()`.
 pub fn eval_column(expr: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> Result<Column> {
+    eval_column_with_budget(
+        expr,
+        batch,
+        env,
+        rizzdb_core::DepthBudget::new(crate::expr::EVAL_MAX_DEPTH),
+    )
+}
+
+/// Evaluates `expr` over an entire columnar [`ResultBatch`] under an explicit recursion
+/// [`rizzdb_core::DepthBudget`].
+pub fn eval_column_with_budget(
+    expr: &CompiledExpr,
+    batch: &ResultBatch,
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Column> {
+    let budget = budget.enter("depth", || "vectorized expression evaluation".to_owned())?;
     let n = batch.len();
     match expr {
         CompiledExpr::Col { idx, .. } => Ok(batch.columns()[*idx].clone()),
         CompiledExpr::Lit { val, dt } => Ok(lit_column(val, *dt, n)),
-        CompiledExpr::BinOp { op, lhs, rhs, dt } => eval_binop(*op, lhs, rhs, *dt, batch, env),
-        CompiledExpr::Neg { expr: inner, dt } => eval_neg(inner, *dt, batch, env),
+        CompiledExpr::BinOp { op, lhs, rhs, dt } => {
+            eval_binop(*op, lhs, rhs, *dt, batch, env, budget)
+        }
+        CompiledExpr::Neg { expr: inner, dt } => eval_neg(inner, *dt, batch, env, budget),
         CompiledExpr::IntToFloat(inner) => {
-            let col = eval_column(inner, batch, env)?;
+            let col = eval_column_with_budget(inner, batch, env, budget)?;
             let ColumnVec::Int64(v) = col.data() else {
                 unreachable!("checked Int64 cast operand");
             };
@@ -24,20 +43,20 @@ pub fn eval_column(expr: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> R
                 col.validity().to_vec(),
             ))
         }
-        CompiledExpr::Cmp { op, lhs, rhs } => eval_cmp(*op, lhs, rhs, batch, env),
+        CompiledExpr::Cmp { op, lhs, rhs } => eval_cmp(*op, lhs, rhs, batch, env, budget),
         CompiledExpr::InTextLits { col, lits } => {
             Ok(eval_in_text_lits(&batch.columns()[*col], lits))
         }
         CompiledExpr::InIntLits { col, lits } => Ok(eval_in_int_lits(&batch.columns()[*col], lits)),
-        CompiledExpr::And(a, b) => eval_and(a, b, batch, env),
-        CompiledExpr::Or(a, b) => eval_or(a, b, batch, env),
-        CompiledExpr::Not(a) => eval_not(a, batch, env),
-        CompiledExpr::IsNull(a) => eval_is_null(a, batch, env),
+        CompiledExpr::And(a, b) => eval_and(a, b, batch, env, budget),
+        CompiledExpr::Or(a, b) => eval_or(a, b, batch, env, budget),
+        CompiledExpr::Not(a) => eval_not(a, batch, env, budget),
+        CompiledExpr::IsNull(a) => eval_is_null(a, batch, env, budget),
         CompiledExpr::LikeConst {
             expr: inner,
             pattern,
             negated,
-        } => eval_like_const(inner, pattern, *negated, batch, env),
+        } => eval_like_const(inner, pattern, *negated, batch, env, budget),
         CompiledExpr::CaseTextToIntLut {
             col,
             entries,
@@ -60,13 +79,21 @@ pub fn eval_column(expr: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> R
             branches,
             else_expr,
             dt,
-        } => eval_case_cond(branches, else_expr.as_deref(), *dt, batch, env),
+        } => eval_case_cond(branches, else_expr.as_deref(), *dt, batch, env, budget),
         CompiledExpr::CaseSimple {
             operand,
             branches,
             else_expr,
             dt,
-        } => eval_case_simple(operand, branches, else_expr.as_deref(), *dt, batch, env),
+        } => eval_case_simple(
+            operand,
+            branches,
+            else_expr.as_deref(),
+            *dt,
+            batch,
+            env,
+            budget,
+        ),
         CompiledExpr::Row { expr, dt } => eval_row_column(expr, *dt, batch, env),
     }
 }
@@ -271,11 +298,12 @@ pub(super) fn eval_binop(
     dt: DataType,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     let n = batch.len();
     // Scalar-RHS fast path: avoids allocating a constant vector of length `n`.
     if let CompiledExpr::Lit { val, .. } = rhs {
-        let lcol = eval_column(lhs, batch, env)?;
+        let lcol = eval_column_with_budget(lhs, batch, env, budget)?;
         if *val == Value::Null {
             return Ok(null_column(dt, n));
         }
@@ -363,8 +391,8 @@ pub(super) fn eval_binop(
         };
     }
 
-    let lcol = eval_column(lhs, batch, env)?;
-    let rcol = eval_column(rhs, batch, env)?;
+    let lcol = eval_column_with_budget(lhs, batch, env, budget)?;
+    let rcol = eval_column_with_budget(rhs, batch, env, budget)?;
     let lval = lcol.validity();
     let rval = rcol.validity();
     match (dt, lcol.data(), rcol.data()) {
@@ -447,8 +475,9 @@ pub(super) fn eval_neg(
     dt: DataType,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
-    let col = eval_column(inner, batch, env)?;
+    let col = eval_column_with_budget(inner, batch, env, budget)?;
     let n = col.len();
     let val = col.validity();
     match (dt, col.data()) {
@@ -639,17 +668,18 @@ pub(super) fn eval_cmp(
     rhs: &CompiledExpr,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     if let CompiledExpr::Lit { val, .. } = rhs {
-        let lcol = eval_column(lhs, batch, env)?;
+        let lcol = eval_column_with_budget(lhs, batch, env, budget)?;
         return Ok(eval_cmp_col_lit(&lcol, op, val));
     }
     if let CompiledExpr::Lit { val, .. } = lhs {
-        let rcol = eval_column(rhs, batch, env)?;
+        let rcol = eval_column_with_budget(rhs, batch, env, budget)?;
         return Ok(eval_cmp_col_lit(&rcol, flip_cmp(op), val));
     }
-    let lcol = eval_column(lhs, batch, env)?;
-    let rcol = eval_column(rhs, batch, env)?;
+    let lcol = eval_column_with_budget(lhs, batch, env, budget)?;
+    let rcol = eval_column_with_budget(rhs, batch, env, budget)?;
     let n = batch.len();
     let lv = lcol.validity();
     let rv = rcol.validity();
@@ -787,9 +817,10 @@ pub(super) fn eval_and(
     b: &CompiledExpr,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     env.rc.check_cancel()?;
-    let ac = eval_column(a, batch, env)?;
+    let ac = eval_column_with_budget(a, batch, env, budget)?;
     let n = batch.len();
     let ColumnVec::Bool(ab) = ac.data() else {
         unreachable!("checked Bool AND");
@@ -809,7 +840,7 @@ pub(super) fn eval_and(
     let mut out = vec![false; n];
     let mut val = vec![true; n];
     if active.len() == n {
-        let bc = eval_column(b, batch, env)?;
+        let bc = eval_column_with_budget(b, batch, env, budget)?;
         let ColumnVec::Bool(bb) = bc.data() else {
             unreachable!("checked Bool AND");
         };
@@ -828,7 +859,7 @@ pub(super) fn eval_and(
         }
     } else {
         let sub = gather_batch(batch, &active);
-        let bc = eval_column(b, &sub, env)?;
+        let bc = eval_column_with_budget(b, &sub, env, budget)?;
         let ColumnVec::Bool(bb) = bc.data() else {
             unreachable!("checked Bool AND");
         };
@@ -854,9 +885,10 @@ pub(super) fn eval_or(
     b: &CompiledExpr,
     batch: &ResultBatch,
     env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
 ) -> Result<Column> {
     env.rc.check_cancel()?;
-    let ac = eval_column(a, batch, env)?;
+    let ac = eval_column_with_budget(a, batch, env, budget)?;
     let n = batch.len();
     let ColumnVec::Bool(ab) = ac.data() else {
         unreachable!("checked Bool OR");
@@ -876,7 +908,7 @@ pub(super) fn eval_or(
     let mut out = vec![true; n];
     let mut val = vec![true; n];
     if active.len() == n {
-        let bc = eval_column(b, batch, env)?;
+        let bc = eval_column_with_budget(b, batch, env, budget)?;
         let ColumnVec::Bool(bb) = bc.data() else {
             unreachable!("checked Bool OR");
         };
@@ -895,7 +927,7 @@ pub(super) fn eval_or(
         }
     } else {
         let sub = gather_batch(batch, &active);
-        let bc = eval_column(b, &sub, env)?;
+        let bc = eval_column_with_budget(b, &sub, env, budget)?;
         let ColumnVec::Bool(bb) = bc.data() else {
             unreachable!("checked Bool OR");
         };
@@ -916,8 +948,13 @@ pub(super) fn eval_or(
     Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))
 }
 
-pub(super) fn eval_not(a: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> Result<Column> {
-    let ac = eval_column(a, batch, env)?;
+pub(super) fn eval_not(
+    a: &CompiledExpr,
+    batch: &ResultBatch,
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Column> {
+    let ac = eval_column_with_budget(a, batch, env, budget)?;
     let ColumnVec::Bool(ab) = ac.data() else {
         unreachable!("checked Bool NOT");
     };
@@ -929,8 +966,13 @@ pub(super) fn eval_not(a: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> 
     ))
 }
 
-pub(super) fn eval_is_null(a: &CompiledExpr, batch: &ResultBatch, env: &Env<'_>) -> Result<Column> {
-    let ac = eval_column(a, batch, env)?;
+pub(super) fn eval_is_null(
+    a: &CompiledExpr,
+    batch: &ResultBatch,
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Column> {
+    let ac = eval_column_with_budget(a, batch, env, budget)?;
     let n = ac.len();
     let out: Vec<bool> = ac.validity().iter().map(|&v| !v).collect();
     Ok(Column::typed(

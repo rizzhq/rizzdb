@@ -112,6 +112,7 @@ impl LsmAuthority {
             uninstalled: 0,
         };
         let row_cache = super::RowCache::for_table(&env.row_cache, def.id.get());
+        let retire = env.retire.clone();
         Self {
             def,
             // lock: leaf (LSM schema snapshot)
@@ -139,7 +140,7 @@ impl LsmAuthority {
                 ..Durability::default()
             }),
             // lock: rank::STORAGE_MAINT (LSM flush serializer)
-            flush: rizzdb_sync::sync::EngineMutex::new(FlushState::default()),
+            flush: rizzdb_sync::sync::EngineMutex::new(FlushState::new(retire)),
             // lock: leaf (per-tree compaction mutex map)
             compaction: rizzdb_sync::sync::EngineMutex::default(),
             next_token: AtomicU64::new(1),

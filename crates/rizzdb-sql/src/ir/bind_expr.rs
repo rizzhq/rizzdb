@@ -25,6 +25,22 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         expr: &SqlExpr,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
+        let Some(next) = self.depth.try_enter() else {
+            crate::limits::Limit::TreeDepth.check(usize::MAX, || "binder nesting".into())?;
+            unreachable!("Limit::TreeDepth.check rejects usize::MAX");
+        };
+        let prev = self.depth;
+        self.depth = next;
+        let res = self.bind_expr_body(expr, params);
+        self.depth = prev;
+        res
+    }
+
+    fn bind_expr_body(
+        &mut self,
+        expr: &SqlExpr,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
         self.check_bind_budget()?;
         Ok(match expr {
             SqlExpr::Column(col) => self.bind_column(col, params)?,
@@ -42,9 +58,21 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 return finish_neg(self.mode, bound);
             }
             SqlExpr::BinOp(op, a, b) => {
-                let lhs = self.bind_expr_inner(a, params)?;
-                let rhs = self.bind_expr_inner(b, params)?;
-                return finish_binop(self.mode, *op, lhs, rhs, params);
+                // Flatten left-deep arithmetic spines iteratively so legal `Limit::ArithChain`
+                // chains consume O(1) call-stack depth during binding.
+                let mut steps = vec![(*op, b.as_ref())];
+                let mut cur = a.as_ref();
+                while let SqlExpr::BinOp(next_op, next_lhs, next_rhs) = cur {
+                    self.check_bind_budget()?;
+                    steps.push((*next_op, next_rhs.as_ref()));
+                    cur = next_lhs.as_ref();
+                }
+                let mut acc = self.bind_expr_inner(cur, params)?;
+                while let Some((step_op, rhs_expr)) = steps.pop() {
+                    let rhs = self.bind_expr_inner(rhs_expr, params)?;
+                    acc = finish_binop(self.mode, step_op, acc, rhs, params)?;
+                }
+                return Ok(acc);
             }
             SqlExpr::Cmp(op, a, b) => {
                 let mut lhs = self.bind_expr_inner(a, params)?;
@@ -85,6 +113,29 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 branches,
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
+            SqlExpr::Func { name, args } if name == "CONCAT_OP" && args.len() == 2 => {
+                // Flatten left-deep `||` concatenation chains iteratively so legal
+                // `Limit::ArithChain` chains consume O(1) call-stack depth during binding.
+                let mut steps = vec![&args[1]];
+                let mut cur = &args[0];
+                while let SqlExpr::Func {
+                    name: next_name,
+                    args: next_args,
+                } = cur
+                    && next_name == "CONCAT_OP"
+                    && next_args.len() == 2
+                {
+                    self.check_bind_budget()?;
+                    steps.push(&next_args[1]);
+                    cur = &next_args[0];
+                }
+                let mut acc = self.bind_expr_inner(cur, params)?;
+                while let Some(rhs_expr) = steps.pop() {
+                    let rhs = self.bind_expr_inner(rhs_expr, params)?;
+                    acc = finish_concat_op(acc, rhs, params)?;
+                }
+                return Ok(acc);
+            }
             SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
             SqlExpr::Agg {
                 func,
@@ -372,69 +423,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
         if name == "CONCAT_OP" && bound_args.len() == 2 {
-            let ldt = bound_args[0].data_type();
-            let rdt = bound_args[1].data_type();
-            let l_arr = ldt.and_then(DataType::array_elem);
-            let r_arr = rdt.and_then(DataType::array_elem);
-            if l_arr.is_some() || r_arr.is_some() {
-                let effective = match (l_arr, r_arr) {
-                    (Some(e1), Some(e2)) => {
-                        if e1.common_type(e2).is_none() {
-                            return Err(invalid(format!(
-                                "operator does not exist: {} || {}",
-                                ldt.expect("arr").pg_type_name(),
-                                rdt.expect("arr").pg_type_name()
-                            )));
-                        }
-                        "ARRAY_CAT"
-                    }
-                    (Some(e), None) => {
-                        if is_untyped_text_literal(&bound_args[1]) {
-                            coerce_untyped_literal_to(&mut bound_args[1], e)?;
-                        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
-                            param_as(&mut bound_args[1], e, params);
-                        } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
-                            && let Some(s) = bound_args[1].data_type()
-                        {
-                            if e.common_type(s).is_none() {
-                                return Err(invalid(format!(
-                                    "operator does not exist: {} || {}",
-                                    ldt.expect("arr").pg_type_name(),
-                                    s.pg_type_name()
-                                )));
-                            }
-                            narrow_int_literal_to_elem(&mut bound_args[1], e);
-                        }
-                        "ARRAY_APPEND"
-                    }
-                    (None, Some(e)) => {
-                        if is_untyped_text_literal(&bound_args[0]) {
-                            coerce_untyped_literal_to(&mut bound_args[0], e)?;
-                        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
-                            param_as(&mut bound_args[0], e, params);
-                        } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
-                            && let Some(s) = bound_args[0].data_type()
-                        {
-                            if e.common_type(s).is_none() {
-                                return Err(invalid(format!(
-                                    "operator does not exist: {} || {}",
-                                    s.pg_type_name(),
-                                    rdt.expect("arr").pg_type_name()
-                                )));
-                            }
-                            narrow_int_literal_to_elem(&mut bound_args[0], e);
-                        }
-                        "ARRAY_PREPEND"
-                    }
-                    (None, None) => unreachable!(),
-                };
-                let ty = TypedExpr::infer_func_type(effective, &bound_args);
-                return Ok(TypedExpr::Func {
-                    name: effective.to_owned(),
-                    args: bound_args,
-                    ty,
-                });
-            }
+            let rhs = bound_args.pop().expect("len == 2");
+            let lhs = bound_args.pop().expect("len == 2");
+            return finish_concat_op(lhs, rhs, params);
         }
         if name == "ARRAY_APPEND" && bound_args.len() == 2 {
             if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
@@ -819,9 +810,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
     pub(super) fn resolve_window_over(&self, over: &SqlWindowOver) -> Result<SqlWindowSpec> {
         let mut visiting = rizzdb_core::FxSet::new();
+        let budget = rizzdb_core::DepthBudget::new(crate::Limit::Windows.max());
         match over {
-            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut visiting),
-            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut visiting),
+            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut visiting, budget),
+            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut visiting, budget),
         }
     }
 
@@ -829,18 +821,24 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &'b self,
         name: &'b str,
         visiting: &mut rizzdb_core::FxSet<&'b str>,
+        budget: rizzdb_core::DepthBudget,
     ) -> Result<SqlWindowSpec> {
         if !visiting.insert(name) {
             return Err(invalid(format!(
                 "circular reference in WINDOW definition {name:?}"
             )));
         }
+        let Some(next) = budget.try_enter() else {
+            visiting.remove(name);
+            crate::Limit::Windows.check(usize::MAX, || "WINDOW inheritance".into())?;
+            unreachable!("Limit::Windows.check rejects usize::MAX");
+        };
         crate::Limit::Windows.check(visiting.len(), || "WINDOW inheritance".into())?;
         let Some(spec) = self.window_defs.get(name) else {
             visiting.remove(name);
             return Err(invalid(format!("window {name:?} does not exist")));
         };
-        let res = self.merge_window_spec(spec, visiting);
+        let res = self.merge_window_spec(spec, visiting, next);
         visiting.remove(name);
         res
     }
@@ -849,11 +847,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &'b self,
         spec: &'b SqlWindowSpec,
         visiting: &mut rizzdb_core::FxSet<&'b str>,
+        budget: rizzdb_core::DepthBudget,
     ) -> Result<SqlWindowSpec> {
         let Some(base_name) = &spec.base_window else {
             return Ok(spec.clone());
         };
-        let base = self.resolve_named_window(base_name, visiting)?;
+        let base = self.resolve_named_window(base_name, visiting, budget)?;
         if base.frame.is_some() {
             return Err(invalid(format!(
                 "cannot copy window {base_name:?} because it has a frame clause"
@@ -1088,4 +1087,77 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             ty,
         })
     }
+}
+
+fn finish_concat_op(
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    params: &mut [Option<DataType>],
+) -> Result<TypedExpr> {
+    let mut bound_args = vec![lhs, rhs];
+    let ldt = bound_args[0].data_type();
+    let rdt = bound_args[1].data_type();
+    let l_arr = ldt.and_then(DataType::array_elem);
+    let r_arr = rdt.and_then(DataType::array_elem);
+    let effective = if l_arr.is_some() || r_arr.is_some() {
+        match (l_arr, r_arr) {
+            (Some(e1), Some(e2)) => {
+                if e1.common_type(e2).is_none() {
+                    return Err(invalid(format!(
+                        "operator does not exist: {} || {}",
+                        ldt.expect("arr").pg_type_name(),
+                        rdt.expect("arr").pg_type_name()
+                    )));
+                }
+                "ARRAY_CAT"
+            }
+            (Some(e), None) => {
+                if is_untyped_text_literal(&bound_args[1]) {
+                    coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+                    param_as(&mut bound_args[1], e, params);
+                } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[1].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "operator does not exist: {} || {}",
+                            ldt.expect("arr").pg_type_name(),
+                            s.pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[1], e);
+                }
+                "ARRAY_APPEND"
+            }
+            (None, Some(e)) => {
+                if is_untyped_text_literal(&bound_args[0]) {
+                    coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+                    param_as(&mut bound_args[0], e, params);
+                } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
+                    && let Some(s) = bound_args[0].data_type()
+                {
+                    if e.common_type(s).is_none() {
+                        return Err(invalid(format!(
+                            "operator does not exist: {} || {}",
+                            s.pg_type_name(),
+                            rdt.expect("arr").pg_type_name()
+                        )));
+                    }
+                    narrow_int_literal_to_elem(&mut bound_args[0], e);
+                }
+                "ARRAY_PREPEND"
+            }
+            (None, None) => unreachable!(),
+        }
+    } else {
+        "CONCAT_OP"
+    };
+    let ty = TypedExpr::infer_func_type(effective, &bound_args);
+    Ok(TypedExpr::Func {
+        name: effective.to_owned(),
+        args: bound_args,
+        ty,
+    })
 }
