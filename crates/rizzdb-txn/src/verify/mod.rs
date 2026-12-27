@@ -277,16 +277,19 @@ pub(super) enum VerifiedBlob {
 #[derive(Clone, Copy)]
 pub(super) struct VerifyCtx<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
     close: Option<&'a crate::close::CloseState>,
 }
 
 impl<'a> VerifyCtx<'a> {
     pub(super) fn online(
         cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
         close: &'a crate::close::CloseState,
     ) -> Self {
         Self {
             cancel,
+            cancel_mirror,
             close: Some(close),
         }
     }
@@ -294,6 +297,7 @@ impl<'a> VerifyCtx<'a> {
     pub(super) const fn offline() -> Self {
         Self {
             cancel: None,
+            cancel_mirror: None,
             close: None,
         }
     }
@@ -306,6 +310,9 @@ impl<'a> VerifyCtx<'a> {
             .cancel
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
         {
+            if let Some(mirror) = self.cancel_mirror {
+                mirror.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Err(Error::QueryCancelled {
                 reason: "verify cancelled".to_owned(),
             });
@@ -319,6 +326,7 @@ struct VerifyResources {
     guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
+    weak: std::sync::Weak<Self>,
 }
 
 impl rizzdb_core::ctx::Resources for VerifyResources {
@@ -371,6 +379,15 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
         Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
     }
 
+    fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
+        match self.weak.upgrade() {
+            Some(this) => rizzdb_core::ctx::SharedResources::new(
+                this as std::sync::Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>,
+            ),
+            None => rizzdb_core::ctx::SharedResources::default(),
+        }
+    }
+
     fn statement_micros(&self) -> i64 {
         0
     }
@@ -389,15 +406,15 @@ pub(super) fn enter_verify_statement(
         std::sync::Arc::clone(&mem),
         rizzdb_core::MemoryClass::MaintenanceRecovery,
     );
-    txn.enter_statement(rizzdb_core::ctx::SharedResources::new(std::sync::Arc::new(
-        VerifyResources {
-            memory: mem,
-            // lock: leaf mutex protecting only this verification's local MemoryGuard
-            guard: std::sync::Mutex::new(guard),
-            cancel,
-            closed,
-        },
-    )))
+    let res = std::sync::Arc::new_cyclic(|weak| VerifyResources {
+        memory: mem,
+        // lock: leaf mutex protecting only this verification's local MemoryGuard
+        guard: std::sync::Mutex::new(guard),
+        cancel,
+        closed,
+        weak: weak.clone(),
+    });
+    txn.enter_statement(rizzdb_core::ctx::SharedResources::new(res))
 }
 
 impl EngineInner {
@@ -447,7 +464,14 @@ impl EngineInner {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
-        let ctx = VerifyCtx::online(cancel, &self.close);
+        let cancel_arc = cancel_arc.or_else(|| {
+            cancel.map(|flag| {
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    flag.load(std::sync::atomic::Ordering::Acquire),
+                ))
+            })
+        });
+        let ctx = VerifyCtx::online(cancel, cancel_arc.as_deref(), &self.close);
         let _gate = self.close.enter()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
@@ -473,7 +497,7 @@ impl EngineInner {
             enter_verify_statement(
                 txn,
                 &self.lsm_env.memory,
-                cancel_arc,
+                cancel_arc.clone(),
                 Some(self.close.closed_flag()),
             )
         });
@@ -577,7 +601,9 @@ impl EngineInner {
                     idx_def.as_ref(),
                     tdef.as_ref(),
                     &self.lsm_env.memory,
-                    Some(self.lsm_env.files.pool()),
+                    // Isolate verification handles from the live query FilePool so temporary
+                    // `.seg` readers never evict hot query descriptors (`ADR-0101`).
+                    None,
                     &check_ctx,
                     &mut report,
                 )?;
@@ -735,7 +761,9 @@ impl EngineInner {
                         idx_def.as_ref(),
                         tdef.as_ref(),
                         &self.lsm_env.memory,
-                        Some(self.lsm_env.files.pool()),
+                        // Isolate background scrub handles from the live query FilePool so
+                        // temporary `.seg` readers never evict hot query descriptors (`ADR-0101`).
+                        None,
                         &check_close,
                         &mut tmp,
                     )?;

@@ -339,8 +339,8 @@ impl SparseGroups {
         }
     }
 
-    /// Raises `*charged` to at least `target` via `crate::budget::charge`; returns `false` if the
-    /// query's memory pool has been exceeded so callers stop allocating immediately.
+    /// Raises `*charged` to at least `target` via `mem`; returns `false` if the query's memory
+    /// pool has been exceeded so callers stop allocating immediately without drifting `*charged`.
     #[inline]
     pub(super) fn charge_to(
         mem: &crate::meter::Meter<'_>,
@@ -349,11 +349,23 @@ impl SparseGroups {
     ) -> bool {
         if target > *charged {
             let delta = target - *charged;
-            mem.charge(delta);
+            if !mem.try_charge(delta) {
+                return false;
+            }
             *charged = target;
             return mem.check().is_ok();
         }
         true
+    }
+
+    /// Lowers `*charged` down to `target` when sparse backing buffers are dropped or shrunk.
+    #[inline]
+    pub(super) fn release_to(mem: &crate::meter::Meter<'_>, charged: &mut usize, target: usize) {
+        if *charged > target {
+            let give = *charged - target;
+            mem.release(give);
+            *charged = target;
+        }
     }
 
     pub(super) fn grow_zero(

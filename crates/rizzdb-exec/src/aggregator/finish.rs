@@ -154,8 +154,11 @@ impl<'q> Aggregator<'q> {
         };
         let sparse = std::mem::take(&mut self.sparse);
         if self.q.group_by.is_empty() || !self.counts.is_empty() {
+            let sparse_charged = sparse.charged();
             self.merge_totals(kernel);
-            self.merge_totals(sparse.totals());
+            let sparse_totals = sparse.totals();
+            self.mem.release(sparse_charged);
+            self.merge_totals(sparse_totals);
             return;
         }
         let sparse_len = match &sparse {
@@ -168,7 +171,11 @@ impl<'q> Aggregator<'q> {
         let sparse_charged = sparse.charged();
         let n = kernel.len() + sparse_len;
         let target = n.saturating_mul(crate::meter::GROUP_BYTES);
-        self.mem.charge(target.saturating_sub(sparse_charged));
+        if target > sparse_charged {
+            self.mem.charge(target - sparse_charged);
+        } else if sparse_charged > target {
+            self.mem.release(sparse_charged - target);
+        }
         if self.mem.check().is_err() {
             return;
         }
@@ -315,6 +322,9 @@ impl<'q> Aggregator<'q> {
             None => Vec::new(),
         };
         let sparse = std::mem::take(&mut self.sparse);
+        let out_bytes_for = |n: usize| -> usize {
+            n.saturating_mul(8usize.saturating_add(q.aggs.len().saturating_mul(16)))
+        };
         match sparse {
             SparseGroups::Zero {
                 mut slots,
@@ -337,12 +347,10 @@ impl<'q> Aggregator<'q> {
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                SparseGroups::charge_to(
-                    self.mem,
-                    &mut charged,
-                    n.saturating_mul(crate::meter::GROUP_BYTES),
-                );
-                self.mem.check()?;
+                let out_bytes = out_bytes_for(n);
+                if !self.mem.try_charge(out_bytes) {
+                    self.mem.check()?;
+                }
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -361,6 +369,8 @@ impl<'q> Aggregator<'q> {
                     debug_assert_eq!(col.data_type(), q.output[1 + a].1);
                     columns.push(col);
                 }
+                drop(slots);
+                SparseGroups::release_to(self.mem, &mut charged, 0);
                 Ok((columns, n))
             }
             SparseGroups::One {
@@ -385,12 +395,10 @@ impl<'q> Aggregator<'q> {
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                SparseGroups::charge_to(
-                    self.mem,
-                    &mut charged,
-                    n.saturating_mul(crate::meter::GROUP_BYTES),
-                );
-                self.mem.check()?;
+                let out_bytes = out_bytes_for(n);
+                if !self.mem.try_charge(out_bytes) {
+                    self.mem.check()?;
+                }
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -439,6 +447,8 @@ impl<'q> Aggregator<'q> {
                     debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
+                drop(slots);
+                SparseGroups::release_to(self.mem, &mut charged, 0);
                 Ok((columns, n))
             }
             SparseGroups::Two {
@@ -464,12 +474,10 @@ impl<'q> Aggregator<'q> {
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                SparseGroups::charge_to(
-                    self.mem,
-                    &mut charged,
-                    n.saturating_mul(crate::meter::GROUP_BYTES),
-                );
-                self.mem.check()?;
+                let out_bytes = out_bytes_for(n);
+                if !self.mem.try_charge(out_bytes) {
+                    self.mem.check()?;
+                }
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -529,6 +537,8 @@ impl<'q> Aggregator<'q> {
                     debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
+                drop(slots);
+                SparseGroups::release_to(self.mem, &mut charged, 0);
                 Ok((columns, n))
             }
             SparseGroups::Many {
@@ -568,13 +578,14 @@ impl<'q> Aggregator<'q> {
                 }
                 drop(slot_of);
                 let n = keys.len();
+                let vecs_bytes =
+                    n.saturating_mul(16usize.saturating_add(sums.len().saturating_mul(16)));
+                SparseGroups::release_to(self.mem, &mut charged, vecs_bytes);
                 crate::kernels::count_group_keys(n);
-                SparseGroups::charge_to(
-                    self.mem,
-                    &mut charged,
-                    n.saturating_mul(crate::meter::GROUP_BYTES),
-                );
-                self.mem.check()?;
+                let out_bytes = out_bytes_for(n);
+                if !self.mem.try_charge(out_bytes) {
+                    self.mem.check()?;
+                }
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for &k in &keys {
@@ -633,6 +644,10 @@ impl<'q> Aggregator<'q> {
                     debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
+                drop(keys);
+                drop(rows);
+                drop(sums);
+                SparseGroups::release_to(self.mem, &mut charged, 0);
                 Ok((columns, n))
             }
             SparseGroups::Empty => unreachable!("finish_sparse_columns called only when non-empty"),

@@ -462,16 +462,9 @@ impl SelectPlan {
                 } else if let Some(fallback) = stop.fallback {
                     return Self::read(t, *fallback, columns, filter, env, storage);
                 } else if let Some(crate::access::Prefilter::Rows(set, _, _)) = &stop.prefilter {
-                    let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
-                    let mut held = Reservation::new(env.rc);
-                    held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                    let ids = crate::access::RowIds::from_candidates(set, env.rc)?;
                     crate::storage::rows_by_ids_with_json(
-                        storage,
-                        t.table,
-                        columns,
-                        projs,
-                        ids,
-                        Some(held),
+                        storage, t.table, columns, projs, ids, None,
                     )
                 } else {
                     storage.scan(t.table, columns, t.scan_filters(env))?
@@ -493,16 +486,7 @@ impl SelectPlan {
                 }
             }
             Read::Rows(ids, _) => {
-                let mut held = Reservation::new(env.rc);
-                held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
-                crate::storage::rows_by_ids_with_json(
-                    storage,
-                    t.table,
-                    columns,
-                    projs,
-                    ids,
-                    Some(held),
-                )
+                crate::storage::rows_by_ids_with_json(storage, t.table, columns, projs, ids, None)
             }
             other @ (Read::Points(_) | Read::Index(..)) => {
                 if projs.is_empty() {
@@ -546,10 +530,8 @@ impl SelectPlan {
                 } else if let Some(fallback) = stop.fallback {
                     return Self::read_rows(t, *fallback, columns, filter, env, storage);
                 } else if let Some(crate::access::Prefilter::Rows(set, _, _)) = &stop.prefilter {
-                    let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
-                    let mut held = Reservation::new(env.rc);
-                    held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
-                    crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))
+                    let ids = crate::access::RowIds::from_candidates(set, env.rc)?;
+                    crate::storage::rows_by_ids(storage, t.table, columns, ids, None)
                 } else {
                     storage.scan(t.table, columns, t.scan_filters(env))?
                 }
@@ -568,11 +550,7 @@ impl SelectPlan {
                 }
                 other => Box::new(std::iter::once(other)),
             },
-            Read::Rows(ids, _) => {
-                let mut held = Reservation::new(env.rc);
-                held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
-                crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))
-            }
+            Read::Rows(ids, _) => crate::storage::rows_by_ids(storage, t.table, columns, ids, None),
         })
     }
 
@@ -732,7 +710,7 @@ impl SelectPlan {
                         .finish_fts_stop_batches(t, f, batches, offset, k, env, storage)
                         .map(Some);
                 }
-                let ids: Vec<RowId> = matched.iter().map(RowId::new).collect();
+                let ids = crate::access::RowIds::from_candidates(&matched, env.rc)?;
                 (
                     Read::Rows(ids, Vec::new()),
                     false,
@@ -948,15 +926,8 @@ impl SelectPlan {
                         }
                     }
                     Read::Rows(ids, _) if !p1_projs.is_empty() => {
-                        let mut held_ids = Reservation::new(env.rc);
-                        held_ids.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                         crate::storage::rows_by_ids_with_json(
-                            storage,
-                            t.table,
-                            &p1_cols,
-                            &p1_projs,
-                            ids,
-                            Some(held_ids),
+                            storage, t.table, &p1_cols, &p1_projs, ids, None,
                         )
                     }
                     other => {

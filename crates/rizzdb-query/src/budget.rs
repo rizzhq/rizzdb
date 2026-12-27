@@ -186,6 +186,9 @@ pub struct Statement {
     /// [`Resources::reserve`] enforces the exact pool limit without latching `Account::exceeded`
     /// so speculative pre-emit plans can fall back to spilling operators on the same statement.
     speculative_depth: AtomicUsize,
+    /// Weak self-reference populated in [`Self::shared`] so [`Resources::tracked_resources`]
+    /// routes [`rizzdb_core::TrackedVec`] allocations back through this statement's account.
+    self_weak: OnceLock<std::sync::Weak<Self>>,
 }
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
@@ -233,6 +236,7 @@ impl Statement {
             // lock: leaf (held only to read/update per-session currval/lastval map)
             seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
             speculative_depth: AtomicUsize::new(0),
+            self_weak: OnceLock::new(),
         }
     }
 
@@ -333,12 +337,14 @@ impl Statement {
             search_path: self.search_path.clone(),
             seq_state: Arc::clone(&self.seq_state),
             speculative_depth: AtomicUsize::new(0),
+            self_weak: OnceLock::new(),
         })
     }
 
     /// This statement as the transaction layer holds it.
     #[must_use]
     pub fn shared(self: &Arc<Self>) -> SharedResources {
+        let _ = self.self_weak.set(Arc::downgrade(self));
         SharedResources::new(Arc::clone(self) as Arc<dyn Resources + Send + Sync>)
     }
 
@@ -562,6 +568,16 @@ impl Resources for Statement {
 
     fn remaining_bytes(&self) -> Option<usize> {
         self.account.as_ref().map(|a| lock(a).remaining_bytes())
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        if let Some(this) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+            return SharedResources::new(this as Arc<dyn Resources + Send + Sync>);
+        }
+        self.account
+            .as_ref()
+            .map(|a| lock(a).pool.tracked_resources())
+            .unwrap_or_default()
     }
 
     fn enter_speculative_raw(&self) {

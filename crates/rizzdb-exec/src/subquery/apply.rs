@@ -644,9 +644,14 @@ impl Correlated {
                 .map(rizzdb_core::query_memory::value_bytes)
                 .sum();
             drop(sub_res);
-            let need = bytes
-                .saturating_add(64)
-                .saturating_add(16usize.saturating_mul(set.len()));
+            let need = match &m {
+                // `InValueSet` retains both the `Vec<Value>` clone and its `HashSet` backing table.
+                Memo::In(_) => bytes
+                    .saturating_mul(2)
+                    .saturating_add(64)
+                    .saturating_add(64usize.saturating_mul(set.len())),
+                Memo::Value(_) => bytes.saturating_add(64),
+            };
             if held.try_grow(need)? {
                 memo.insert(key, m.clone());
             }

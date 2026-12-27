@@ -1623,7 +1623,8 @@ impl crate::Txn<'_> {
         let mut after: Option<Key> = None;
         loop {
             self.check_cancel()?;
-            budget.grow(chunk_ids_bytes(batch))?;
+            let asked_bytes = chunk_ids_bytes(batch);
+            budget.grow(asked_bytes)?;
             let chunk = match reader.index_entries(
                 self.snapshot.read_ts,
                 i,
@@ -1640,10 +1641,15 @@ impl crate::Txn<'_> {
                 rizzdb_core::profile::Counter::OrderedEntries,
                 chunk.entries.len() as u64,
             );
+            let before = row_ids.len();
             for (_, id) in chunk.entries {
                 if !self.has_write(table, id)? {
                     row_ids.push(id);
                 }
+            }
+            let kept_bytes = chunk_ids_bytes(row_ids.len() - before);
+            if asked_bytes > kept_bytes {
+                budget.shrink(asked_bytes - kept_bytes);
             }
             if !chunk.more {
                 break;

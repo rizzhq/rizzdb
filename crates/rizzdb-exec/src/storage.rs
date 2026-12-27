@@ -830,7 +830,7 @@ pub(crate) fn rows_by_ids<'a>(
     storage: &'a dyn Storage,
     t: TableId,
     columns: &'a [ColumnId],
-    ids: Vec<RowId>,
+    ids: impl AsRef<[RowId]> + 'a,
     held: Option<Reservation<'a>>,
 ) -> Batches<'a> {
     rows_by_ids_with_json(storage, t, columns, &[], ids, held)
@@ -842,17 +842,18 @@ pub(crate) fn rows_by_ids_with_json<'a>(
     t: TableId,
     columns: &'a [ColumnId],
     json_projs: &'a [rizzdb_core::JsonPathProj],
-    ids: Vec<RowId>,
+    ids: impl AsRef<[RowId]> + 'a,
     held: Option<Reservation<'a>>,
 ) -> Batches<'a> {
     let mut at = 0;
     Box::new(std::iter::from_fn(move || {
         let _held = &held;
-        if at >= ids.len() {
+        let slice = ids.as_ref();
+        if at >= slice.len() {
             return None;
         }
-        let end = ids.len().min(at + FETCH_ROWS);
-        let chunk = &ids[at..end];
+        let end = slice.len().min(at + FETCH_ROWS);
+        let chunk = &slice[at..end];
         at = end;
         if json_projs.is_empty() {
             Some(storage.rows_by_id(t, chunk, columns))

@@ -75,6 +75,21 @@ impl ReadBudget {
         Ok(true)
     }
 
+    /// Releases `bytes` previously counted against this budget (clamped to [`Self::held`]),
+    /// returning unused pre-reserved capacity when a chunk yields fewer surviving entries than
+    /// requested.
+    pub fn shrink(&mut self, bytes: usize) {
+        let drop_held = bytes.min(self.held);
+        self.held -= drop_held;
+        if self.res.is_some() {
+            let refund = drop_held.min(self.reserved);
+            if refund > 0 {
+                self.reserved -= refund;
+                self.res.get().release(refund);
+            }
+        }
+    }
+
     /// The bytes counted against this budget.
     #[must_use]
     pub fn held(&self) -> usize {

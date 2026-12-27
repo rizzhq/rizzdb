@@ -2774,3 +2774,135 @@ fn batch_stream_json_projection_accounts_extracted_bytes() {
     drop(tx);
     engine.close().unwrap();
 }
+
+#[test]
+fn verify_and_scrub_isolate_seg_handles_from_file_pool_and_wire_cancel_arc() {
+    use rizzdb_core::{BitmapColumn, Error};
+    use std::sync::atomic::AtomicBool;
+
+    let vfs = SimVfs::new(0x50B0_9401);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Column,
+        maintenance: Maintenance::Manual,
+        lsm: rizzdb_txn::LsmConfig {
+            max_open_runs: 3,
+            ..rizzdb_txn::LsmConfig::tiny()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs), cfg).expect("create engine");
+    let (tid, _) = engine.create_table(docs_table()).expect("create docs");
+    let (bm_id, _) = engine
+        .create_bitmap_index(
+            "docs_cat_bm",
+            tid,
+            &[BitmapColumn {
+                column: ColumnId::new(1),
+                bands: None,
+            }],
+        )
+        .expect("create bitmap index");
+    let (json_id, _) = engine
+        .create_json_bitmap_index("docs_meta_jbm", tid, ColumnId::new(3))
+        .expect("create json bitmap index");
+    let (fts_id, _) = engine
+        .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
+        .expect("create fts index");
+
+    for i in 0..96i64 {
+        let mut tx = engine.begin();
+        let doc = format!(r#"{{"tag":"t{}","n":{i}}}"#, i % 6);
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::text(&format!("cat{}", i % 5)),
+                Value::text(&format!("document body alpha{} beta{}", i % 7, i)),
+                Value::Json(Json::parse(&doc).expect("valid json")),
+            ]),
+        )
+        .expect("insert");
+        tx.commit().expect("commit");
+    }
+    for _ in 0..24 {
+        let _ = engine.maintain();
+        let _ = engine.maintain_storage();
+    }
+    engine.checkpoint_flushing().expect("checkpoint");
+    for _ in 0..8 {
+        let _ = engine.maintain();
+        let _ = engine.maintain_storage();
+    }
+    let _ = fts_id;
+
+    // Warm the FilePool with live `.run` and `.seg` handles up to capacity.
+    {
+        let ro = engine.begin_read_only();
+        let mut rows = 0usize;
+        ro.scan_chunks(tid, |chunk| {
+            rows += chunk.len();
+            Ok(true)
+        })
+        .expect("warm scan");
+        assert_eq!(rows, 96);
+        let bm_facets = ro.facet_counts(bm_id).expect("warm bitmap");
+        assert!(!bm_facets.is_empty());
+        let j_hits = ro
+            .json_bitmap_eval(
+                json_id,
+                &[rizzdb_txn::JsonBitmapPred::Values {
+                    path: "tag",
+                    values: &[Value::text("t0")],
+                }],
+            )
+            .expect("warm json");
+        assert!(!j_hits.is_empty());
+        let fts_hits = ro
+            .fts_search("docs_body_fts", "alpha0", None, 100)
+            .expect("warm fts");
+        assert!(fts_hits.total_hits > 0);
+    }
+
+    let evictions_before = engine.lsm_stats().run_file_evictions;
+
+    // 1. Online file-level verify must not evict live FilePool handles.
+    let report = engine
+        .verify(VerifyOptions {
+            check_cross_structures: false,
+            check_orphans: false,
+        })
+        .expect("verify");
+    assert!(report.is_ok(), "unexpected findings: {:?}", report.findings);
+    assert_eq!(
+        engine.lsm_stats().run_file_evictions,
+        evictions_before,
+        "verify() must isolate temporary .seg handles and cause zero live FilePool evictions"
+    );
+
+    // 2. Full background scrub cycle must not evict live FilePool handles.
+    for _ in 0..8 {
+        let step = engine.scrub_step().expect("scrub_step");
+        assert!(
+            step.findings.is_empty(),
+            "unexpected scrub findings: {:?}",
+            step.findings
+        );
+    }
+    assert_eq!(
+        engine.lsm_stats().run_file_evictions,
+        evictions_before,
+        "scrub_step() must isolate temporary .seg handles and cause zero live FilePool evictions"
+    );
+
+    // 3. `verify_cancellable` with cross-structure checks enabled propagates cancellation promptly.
+    let cancel = AtomicBool::new(true);
+    let err = engine
+        .verify_cancellable(VerifyOptions::default(), Some(&cancel))
+        .expect_err("pre-set cancel must abort verify_cancellable");
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+
+    engine.close().expect("close");
+}

@@ -3717,3 +3717,227 @@ fn metered_batch_builder_lazy_set_op_bnl_halving_and_cancel_row() {
 fn metered_batch_builder_lazy_set_op_bnl_halving_and_cancel_column() {
     run_metered_batch_builder_suite("column", " WITH (storage = 'column')");
 }
+
+#[test]
+fn auxiliary_collection_metering_zero_drift_and_tight_budget() {
+    let vfs = Arc::new(SimVfs::new(0x50B0_9501));
+    let engine = Engine::create(vfs, EngineConfig::default()).expect("create engine");
+    let big_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+
+    // 1. SparseGroups::Zero / One / Two / Many (`finish_sparse_columns`) zero drift & tight pool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE sp (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, a BIGINT NOT NULL, b BIGINT NOT NULL, c BIGINT NOT NULL)",
+    )
+    .expect("create sp");
+    // Spread keys > MAX_SPAN so kernel transitions to SparseGroups across all 4 variants.
+    let sp_rows: Vec<String> = (0..600_i64)
+        .map(|i| {
+            let k = (i % 120) * 100_000;
+            format!("({i}, {k}, {}, {}, {})", i + 1, i * 2, i * 3)
+        })
+        .collect();
+    insert_chunked(&engine, "sp", &sp_rows);
+
+    for sql in [
+        "SELECT k, COUNT(*) FROM sp GROUP BY k ORDER BY k",
+        "SELECT k, SUM(a) FROM sp GROUP BY k ORDER BY k",
+        "SELECT k, SUM(a), SUM(b) FROM sp GROUP BY k ORDER BY k",
+        "SELECT k, SUM(a), SUM(b), SUM(c) FROM sp GROUP BY k ORDER BY k",
+    ] {
+        let (want, _, _) = stream_under_pool(&engine, &big_pool, sql);
+        assert_eq!(want.len(), 120);
+        assert_eq!(big_pool.used(), 0, "big_pool drift on `{sql}`");
+
+        let tight = Arc::new(QueryMemoryPool::new(96 * 1024));
+        let (got, _, _) = stream_under_pool(&engine, &tight, sql);
+        assert_eq!(got, want, "sparse mismatch on `{sql}`");
+        assert_eq!(tight.used(), 0, "tight_pool drift on `{sql}`");
+    }
+
+    // 2. Read::Rows (`RowIds` backed by `TrackedVec<RowId>`) via JSON bitmap index:
+    //    succeeds with zero drift on normal pool and fails cleanly with zero drift on tiny pool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE jdocs (id INT PRIMARY KEY, doc JSON NOT NULL)",
+    )
+    .expect("create jdocs");
+    execute_sql(
+        &engine,
+        "CREATE INDEX jdocs_jbm ON jdocs USING BITMAP (doc)",
+    )
+    .expect("create json index");
+    let j_rows: Vec<String> = (0..2_000_i64)
+        .map(|i| {
+            let bucket = if i % 10 == 0 { "hot" } else { "cold" };
+            format!(r#"({i}, '{{"bucket":"{bucket}","n":{i}}}')"#)
+        })
+        .collect();
+    insert_chunked(&engine, "jdocs", &j_rows);
+    let j_sql = "SELECT id FROM jdocs WHERE doc->>'bucket' = 'hot' ORDER BY id";
+    let explain = execute_sql(&engine, &format!("EXPLAIN {j_sql}")).expect("explain j_sql");
+    let explain_txt = format!("{explain:?}");
+    assert!(
+        explain_txt.contains("JsonBitmapScan"),
+        "expected JsonBitmapScan plan for selective JSON predicate, got {explain_txt}"
+    );
+    let (j_want, _, _) = stream_under_pool(&engine, &big_pool, j_sql);
+    assert_eq!(j_want.len(), 200);
+    assert_eq!(big_pool.used(), 0, "big_pool drift on JSON Read::Rows");
+
+    let tiny_rows_pool = QueryMemoryPool::new(512);
+    let prep_j = prepare_sql(j_sql).expect("prepare j_sql");
+    let st_j = Arc::new(Statement::new().metered(Some(&tiny_rows_pool)));
+    // Exhaust per-statement `FREE_BYTES` (256 KiB) so the 200-row `RowIds` (`TrackedVec<RowId>`)
+    // allocation hits `tiny_rows_pool` directly through `Statement::tracked_resources()`.
+    rizzdb_core::ctx::Resources::reserve(st_j.as_ref(), 256 * 1024).expect("drain free allowance");
+    let ro_j = engine.begin_read_only();
+    let j_err = st_j
+        .run(&ro_j, || prep_j.stream_query(&ro_j, &[], |_| Ok(())))
+        .expect_err("tiny pool must reject 200-row JSON candidate RowIds");
+    drop(ro_j);
+    rizzdb_core::ctx::Resources::release(st_j.as_ref(), 256 * 1024);
+    assert!(
+        matches!(j_err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded for Read::Rows, got {j_err:?}"
+    );
+    assert_eq!(
+        tiny_rows_pool.used(),
+        0,
+        "tiny pool leaked after Read::Rows OOM"
+    );
+
+    // 3. Memo::In (`InValueSet`) sizing & zero drift under tight pool.
+    execute_sql(
+        &engine,
+        "CREATE TABLE outer_t (id INT PRIMARY KEY, g INT NOT NULL, v TEXT NOT NULL)",
+    )
+    .expect("create outer_t");
+    execute_sql(
+        &engine,
+        "CREATE TABLE inner_t (id INT PRIMARY KEY, g INT NOT NULL, v TEXT NOT NULL)",
+    )
+    .expect("create inner_t");
+    let pad = "p".repeat(128);
+    let o_rows: Vec<String> = (0..40_i64)
+        .map(|i| format!("({i}, {}, '{pad}-{}')", i % 4, i % 10))
+        .collect();
+    let i_rows: Vec<String> = (0..120_i64)
+        .map(|i| format!("({i}, {}, '{pad}-{}')", i % 4, i % 30))
+        .collect();
+    insert_chunked(&engine, "outer_t", &o_rows);
+    insert_chunked(&engine, "inner_t", &i_rows);
+
+    let in_sql = "SELECT o.id FROM outer_t o WHERE o.v IN (SELECT i.v FROM inner_t i WHERE i.g = o.g) ORDER BY o.id";
+    let (in_want, _, _) = stream_under_pool(&engine, &big_pool, in_sql);
+    assert_eq!(in_want.len(), 40);
+    assert_eq!(big_pool.used(), 0, "big_pool drift on Memo::In");
+    let tight_in = Arc::new(QueryMemoryPool::new(128 * 1024));
+    let (in_got, _, _) = stream_under_pool(&engine, &tight_in, in_sql);
+    assert_eq!(in_got, in_want);
+    assert_eq!(tight_in.used(), 0, "tight_in drift on Memo::In");
+
+    // 4. `fk.rs` auxiliary lookup sets metered under tight pool (ON UPDATE CASCADE + ON DELETE CASCADE)
+    //    with exact zero drift on both OOM and normal completion.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fk_p (id INT PRIMARY KEY, k TEXT UNIQUE NOT NULL)",
+    )
+    .expect("create fk_p");
+    execute_sql(
+        &engine,
+        "CREATE TABLE fk_c (id INT PRIMARY KEY, pk TEXT REFERENCES fk_p(k) ON DELETE CASCADE ON UPDATE CASCADE)",
+    )
+    .expect("create fk_c");
+    let fk_pad = "k".repeat(256);
+    let p_rows: Vec<String> = (0..60_i64)
+        .map(|i| format!("({i}, '{fk_pad}-{i:03}')"))
+        .collect();
+    let c_rows: Vec<String> = (0..60_i64)
+        .map(|i| format!("({i}, '{fk_pad}-{i:03}')"))
+        .collect();
+    insert_chunked(&engine, "fk_p", &p_rows);
+    insert_chunked(&engine, "fk_c", &c_rows);
+
+    let tiny_fk_pool = QueryMemoryPool::new(4 * 1024);
+    let prep_del = prepare_sql("DELETE FROM fk_p").expect("prepare fk delete");
+    let st_del = Arc::new(Statement::new().metered(Some(&tiny_fk_pool)));
+    rizzdb_core::ctx::Resources::reserve(st_del.as_ref(), 256 * 1024)
+        .expect("drain free allowance");
+    let mut rw = engine.begin();
+    let fk_err = {
+        let _guard = st_del.enter(&rw).expect("enter");
+        prep_del
+            .execute_in_txn(&mut rw, &[])
+            .and_then(|_| st_del.finish())
+            .expect_err("tiny pool must reject unmetered FK cascade lookup map")
+    };
+    drop(rw);
+    rizzdb_core::ctx::Resources::release(st_del.as_ref(), 256 * 1024);
+    assert!(
+        matches!(fk_err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded for FK delete cascade, got {fk_err:?}"
+    );
+    assert_eq!(
+        tiny_fk_pool.used(),
+        0,
+        "tiny_fk_pool leaked after FK cascade OOM"
+    );
+
+    let normal_fk_pool = QueryMemoryPool::new(4 * 1024 * 1024);
+    let prep_upd = prepare_sql("UPDATE fk_p SET k = k || '-u' WHERE id < 20").expect("prep upd");
+    let st_upd = Arc::new(Statement::new().metered(Some(&normal_fk_pool)));
+    let mut rw2 = engine.begin();
+    {
+        let _guard = st_upd.enter(&rw2).expect("enter");
+        prep_upd
+            .execute_in_txn(&mut rw2, &[])
+            .expect("fk update cascade");
+        st_upd.finish().expect("finish fk update");
+    }
+    rw2.commit().expect("commit fk update");
+    assert_eq!(
+        normal_fk_pool.used(),
+        0,
+        "normal_fk_pool leaked after FK update cascade"
+    );
+
+    // 5. `ordered.rs::index_read_row_ids` ReadBudget::shrink on shadowed/deleted rows inside a txn.
+    execute_sql(
+        &engine,
+        "CREATE TABLE idx_sh (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL)",
+    )
+    .expect("create idx_sh");
+    execute_sql(&engine, "CREATE INDEX idx_sh_k ON idx_sh (k)").expect("create idx_sh_k");
+    let sh_rows: Vec<String> = (0..400_i64).map(|i| format!("({i}, 1, {i})")).collect();
+    insert_chunked(&engine, "idx_sh", &sh_rows);
+
+    let sh_pool = QueryMemoryPool::new(64 * 1024);
+    let mut tx = engine.begin();
+    // Delete most rows inside the uncommitted txn so index_read_row_ids filters them out and
+    // shrinks its ReadBudget reservation on every chunk.
+    prepare_sql("DELETE FROM idx_sh WHERE id >= 20")
+        .expect("prep del")
+        .execute_in_txn(&mut tx, &[])
+        .expect("delete in txn");
+    let prep_sh = prepare_sql("SELECT id FROM idx_sh WHERE k = 1 ORDER BY id").expect("prep sh");
+    let st_sh = Arc::new(Statement::new().metered(Some(&sh_pool)));
+    let mut seen = 0usize;
+    st_sh
+        .run(&tx, || {
+            prep_sh.stream_query(&tx, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    seen += b.len();
+                }
+                Ok(())
+            })
+        })
+        .expect("shadowed index scan under tight pool");
+    drop(tx);
+    assert_eq!(seen, 20);
+    assert_eq!(
+        sh_pool.used(),
+        0,
+        "sh_pool leaked after shadowed index scan"
+    );
+}

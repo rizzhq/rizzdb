@@ -894,7 +894,7 @@ mod tests {
                 &ro,
                 engine.inner.vfs.as_ref(),
                 &std::collections::HashMap::new(),
-                VerifyCtx::online(Some(&cancel), &engine.inner.close),
+                VerifyCtx::online(Some(&cancel), None, &engine.inner.close),
                 &mut report2,
             )
             .expect_err("cross-structure verify must honour cancellation");

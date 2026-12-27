@@ -137,11 +137,19 @@ fn matching_children(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let lookup: std::collections::HashMap<Vec<rizzdb_core::SqlSetKey>, usize> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k.iter().cloned().map(rizzdb_core::SqlSetKey).collect(), i))
-        .collect();
+    let mut lookup_held = Reservation::new(rc);
+    let mut lookup: std::collections::HashMap<Vec<rizzdb_core::SqlSetKey>, usize> =
+        std::collections::HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        rc.check_cancel()?;
+        let entry_bytes = k
+            .iter()
+            .map(rizzdb_core::query_memory::value_bytes)
+            .sum::<usize>()
+            .saturating_add(64);
+        lookup_held.grow(entry_bytes)?;
+        lookup.insert(k.iter().cloned().map(rizzdb_core::SqlSetKey).collect(), i);
+    }
     let mut out = Vec::new();
     txn.scan_chunks(child.id, |chunk| {
         for (rid, row) in chunk {
@@ -249,6 +257,7 @@ pub(crate) fn parent_deleted(
     let mut held = Reservation::new(rc);
     let mut recheck: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child, fk) in referencing(txn, parent.id) {
+        let mut keys_held = Reservation::new(rc);
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
         for row in deleted {
@@ -256,14 +265,24 @@ pub(crate) fn parent_deleted(
             if let Some(k) = tuple(parent, row, &fk.parent_columns)
                 && seen.insert(k.clone())
             {
+                let kb = k
+                    .iter()
+                    .map(rizzdb_core::query_memory::value_bytes)
+                    .sum::<usize>()
+                    .saturating_mul(2)
+                    .saturating_add(64);
+                keys_held.grow(kb)?;
                 keys.push(k);
             }
         }
+        drop(seen);
         let first_only = matches!(
             fk.on_delete,
             ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
         );
         let matching = matching_children(txn, &child, &fk, &keys, first_only, &mut held, rc)?;
+        drop(keys);
+        drop(keys_held);
         if matching.is_empty() {
             continue;
         }
@@ -272,6 +291,7 @@ pub(crate) fn parent_deleted(
                 return Err(violation(&fk, &child, fk.on_delete));
             }
             ForeignKeyAction::Cascade => {
+                held.grow(matching.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 let ids: Vec<RowId> = matching.iter().map(|(rid, _, _)| *rid).collect();
                 let rows: Vec<Row> = matching.into_iter().map(|(_, row, _)| row).collect();
                 if ids.len() == 1 {
@@ -282,6 +302,7 @@ pub(crate) fn parent_deleted(
                 parent_deleted(txn, &child, &rows, depth + 1, rc)?;
             }
             ForeignKeyAction::SetNull => {
+                held.grow(matching.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 let mut changed = Vec::with_capacity(matching.len());
                 let mut ids = Vec::with_capacity(matching.len());
                 for (rid, old, _) in matching {
@@ -291,6 +312,13 @@ pub(crate) fn parent_deleted(
                         values[c.index()] = Value::Null;
                     }
                     let new = checked_child(&child, values, rc)?;
+                    let new_bytes = new
+                        .values()
+                        .iter()
+                        .map(rizzdb_core::query_memory::value_bytes)
+                        .sum::<usize>()
+                        .saturating_add(std::mem::size_of::<(Row, Row)>());
+                    held.grow(new_bytes)?;
                     txn.update(child.id, rid, new.clone())?;
                     ids.push(rid);
                     changed.push((old, new));
@@ -319,6 +347,7 @@ pub(crate) fn parent_updated(
     let mut held = Reservation::new(rc);
     let mut recheck: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child, fk) in referencing(txn, parent.id) {
+        let mut keys_held = Reservation::new(rc);
         let mut changes: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         for (old, new) in changed {
             rc.check_cancel()?;
@@ -340,6 +369,19 @@ pub(crate) fn parent_updated(
             {
                 continue;
             }
+            let cb = old_key
+                .iter()
+                .map(rizzdb_core::query_memory::value_bytes)
+                .sum::<usize>()
+                .saturating_mul(2)
+                .saturating_add(
+                    new_key
+                        .iter()
+                        .map(rizzdb_core::query_memory::value_bytes)
+                        .sum::<usize>(),
+                )
+                .saturating_add(64);
+            keys_held.grow(cb)?;
             changes.push((old_key, new_key));
         }
         let old_keys: Vec<Vec<Value>> = changes.iter().map(|(o, _)| o.clone()).collect();
@@ -348,6 +390,7 @@ pub(crate) fn parent_updated(
             ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
         );
         let matching = matching_children(txn, &child, &fk, &old_keys, first_only, &mut held, rc)?;
+        drop(old_keys);
         if matching.is_empty() {
             continue;
         }
@@ -357,6 +400,7 @@ pub(crate) fn parent_updated(
         ) {
             return Err(violation(&fk, &child, fk.on_update));
         }
+        held.grow(matching.len().saturating_mul(std::mem::size_of::<RowId>()))?;
         let mut child_changes = Vec::with_capacity(matching.len());
         let mut ids = Vec::with_capacity(matching.len());
         for (rid, old, i) in matching {
@@ -373,10 +417,19 @@ pub(crate) fn parent_updated(
                 }
             }
             let new = checked_child(&child, values, rc)?;
+            let new_bytes = new
+                .values()
+                .iter()
+                .map(rizzdb_core::query_memory::value_bytes)
+                .sum::<usize>()
+                .saturating_add(std::mem::size_of::<(Row, Row)>());
+            held.grow(new_bytes)?;
             txn.update(child.id, rid, new.clone())?;
             ids.push(rid);
             child_changes.push((old, new));
         }
+        drop(changes);
+        drop(keys_held);
         parent_updated(txn, &child, &child_changes, depth + 1, rc)?;
         recheck.push((child, ids));
     }

@@ -683,6 +683,42 @@ impl Facts {
     }
 }
 
+/// Metered candidate row-id list backed by [`rizzdb_core::TrackedVec`], cheaply cloneable across
+/// access-path candidates and automatically releasing its query budget on final drop (`ADR-0080`).
+#[derive(Clone, Debug)]
+pub(crate) struct RowIds(Arc<rizzdb_core::TrackedVec<RowId>>);
+
+impl RowIds {
+    /// Materializes `set` into a query-metered [`RowIds`] buffer.
+    pub(crate) fn from_candidates(
+        set: &Candidates,
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Self> {
+        rc.check_cancel()?;
+        let cap = usize::try_from(set.len()).unwrap_or(usize::MAX);
+        let mut vec =
+            rizzdb_core::TrackedVec::try_with_capacity_query(cap, rc.tracked_resources())?;
+        for id in set.iter() {
+            vec.try_push(RowId::new(id))?;
+        }
+        Ok(Self(Arc::new(vec)))
+    }
+}
+
+impl std::ops::Deref for RowIds {
+    type Target = [RowId];
+
+    fn deref(&self) -> &[RowId] {
+        &self.0
+    }
+}
+
+impl AsRef<[RowId]> for RowIds {
+    fn as_ref(&self) -> &[RowId] {
+        &self.0
+    }
+}
+
 /// The read a path resolved to.
 #[derive(Clone, Debug)]
 pub(crate) enum Read {
@@ -692,7 +728,7 @@ pub(crate) enum Read {
     Index(IndexId, Vec<KeyRange>, IndexKeep),
     Bitmap(BitmapScan),
     /// Rows by id, ascending, the candidates of the JSON-path indexes named.
-    Rows(Vec<RowId>, Vec<IndexId>),
+    Rows(RowIds, Vec<IndexId>),
     /// The rows of each range of an ordered index (including a table's primary-key ordered unique
     /// index), read in its order and kept by the filter until the stop's count of them is reached.
     Stop(IndexId, Vec<KeyRange>, Stop),

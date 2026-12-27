@@ -208,7 +208,7 @@ pub(crate) fn choose_with_base(
         Some(Err(read)) => return Ok((read, base_rows.is_some())),
         Some(Ok(j)) => {
             if base_rows.is_none() && j.cost < best.0 {
-                let ids = j.set.iter().map(RowId::new).collect();
+                let ids = RowIds::from_candidates(&j.set, env.rc)?;
                 best = (j.cost, Read::Rows(ids, j.used.clone()), j.exact);
             }
             cand_rows = Some(CandRows {
@@ -255,7 +255,7 @@ pub(crate) fn choose_with_base(
             is_facet_fetch: false,
         })
         .bitmap;
-        let ids = set.iter().map(RowId::new).collect();
+        let ids = RowIds::from_candidates(&set, env.rc)?;
         best = (base_cost, Read::Rows(ids, used.clone()), exact_base);
         cand_rows = Some(CandRows {
             set: Arc::new(set),
