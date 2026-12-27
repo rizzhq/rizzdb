@@ -37,9 +37,10 @@
 //! file state outside Loom's causal graph and can cause spurious Store-Load reorderings on adjacent
 //! atomics; use `crate::testing::LoomVfs` in Loom concurrency models instead.
 
+use rizzdb_core::FxMap;
 #[cfg(all(shuttle, not(loom)))]
 use shuttle::sync::{Mutex, MutexGuard};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -391,7 +392,7 @@ struct ExtraFaults {
 
 #[derive(Debug)]
 struct Inner {
-    files: HashMap<FileId, FileObj>,
+    files: FxMap<FileId, FileObj>,
     next_id: FileId,
     current: BTreeMap<String, FileId>,
     durable: BTreeMap<String, FileId>,
@@ -409,11 +410,11 @@ struct Inner {
     /// crash model: [`SimVfs::crash`] returns an unlocked instance (the process died).
     locked: bool,
     /// Open handles per file object.
-    handles: HashMap<FileId, usize>,
+    handles: FxMap<FileId, usize>,
     /// Per file object, the directory entries (current and durable) and pending
     /// `Create` and `Rename` operations that refer to it; a file object whose count and
     /// handles are both zero is freed (rule 7) without a scan of every file.
-    refs: HashMap<FileId, u32>,
+    refs: FxMap<FileId, u32>,
     /// Bytes ever appended, per file name.
     appended: BTreeMap<String, u64>,
     /// Hold measurement ([`SimVfs::measure_holds`]): the operation in
@@ -496,8 +497,8 @@ impl Inner {
 
     /// The reference counts of a file system whose current and durable entries are `entries`
     /// and that has no pending operation.
-    fn refs_of(entries: &BTreeMap<String, FileId>) -> HashMap<FileId, u32> {
-        let mut refs = HashMap::new();
+    fn refs_of(entries: &BTreeMap<String, FileId>) -> FxMap<FileId, u32> {
+        let mut refs = FxMap::new();
         for id in entries.values() {
             *refs.entry(*id).or_default() += 2;
         }
@@ -646,11 +647,11 @@ impl SimVfs {
     /// An empty file system whose random choices derive from `seed`.
     pub fn new(seed: u64) -> Self {
         Self::from_inner(Inner {
-            files: HashMap::new(),
+            files: FxMap::new(),
             next_id: 0,
             current: BTreeMap::new(),
             durable: BTreeMap::new(),
-            refs: HashMap::new(),
+            refs: FxMap::new(),
             pending: Vec::new(),
             rng: SimRng::seed_from_u64(seed),
             random: random_stream(seed),
@@ -661,7 +662,7 @@ impl SimVfs {
             ops: 0,
             halt_after: None,
             locked: false,
-            handles: HashMap::new(),
+            handles: FxMap::new(),
             appended: BTreeMap::new(),
             holds: HoldLog::default(),
         })
@@ -992,7 +993,7 @@ impl SimVfs {
         };
         // Avoid unused-mut warning across match arms.
         let _ = &mut entries;
-        let mut files = HashMap::new();
+        let mut files = FxMap::new();
         for (name, id) in &entries {
             if files.contains_key(id) {
                 continue;
@@ -1041,7 +1042,7 @@ impl SimVfs {
             ops: 0,
             halt_after: None,
             locked: false,
-            handles: HashMap::new(),
+            handles: FxMap::new(),
             appended: BTreeMap::new(),
             holds: HoldLog::default(),
         })

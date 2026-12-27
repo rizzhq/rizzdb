@@ -28,7 +28,7 @@
 //!
 //! [`FileHold`]: rizzdb_log::checkpoint::FileHold
 
-use std::collections::HashSet;
+use rizzdb_core::FxSet;
 
 use rizzdb_core::{Error, Result, Timestamp};
 use rizzdb_log::checkpoint::{manifest_name, parse_manifest_name};
@@ -315,7 +315,7 @@ impl EngineInner {
         }
         report.copied_bytes += bytes.len() as u64;
         // What the hold kept that the source no longer references.
-        let current: HashSet<FileId> = {
+        let current: FxSet<FileId> = {
             let (manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
             manifest.current().files().map(|(_, f)| f.id).collect()
         };

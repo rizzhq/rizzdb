@@ -1,7 +1,8 @@
 //! Unit and property tests for segmented bitmap indexes (`ADR-0083`).
 
+use rizzdb_core::FxMap;
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
@@ -51,7 +52,7 @@ fn test_index_def() -> (IndexDef, Vec<PositionHeader>) {
     (def, positions)
 }
 
-type CacheEntries = HashMap<(FileId, u64, u32), Arc<dyn Any + Send + Sync>>;
+type CacheEntries = FxMap<(FileId, u64, u32), Arc<dyn Any + Send + Sync>>;
 
 #[derive(Debug, Default)]
 struct CountingCache {

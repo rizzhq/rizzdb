@@ -7,7 +7,7 @@
 //! `0xFF` escaping one literal byte. Individual values decompress independently in O(output len)
 //! without touching surrounding values.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 /// Escape code: the immediately following byte is emitted verbatim.
 pub(crate) const FSST_ESC: u8 = 255;
@@ -683,7 +683,7 @@ fn make_table(
 ) {
     let min_cnt = ((5 * sample_frac) / 128) as u32;
     let limit = usize::from(CODE_BASE) + st.n_syms;
-    let mut cands: HashMap<(u64, u8), u64> = HashMap::with_capacity(1024);
+    let mut cands: FxMap<(u64, u8), u64> = FxMap::with_capacity(1024);
 
     let mut add_cand = |s: Sym, weighted_count: u64| {
         let gain = weighted_count.saturating_mul(u64::from(s.len));

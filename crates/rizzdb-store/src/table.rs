@@ -411,7 +411,7 @@ pub trait TableReader: Send + Sync {
         ts: Timestamp,
         index: IndexId,
         range: &KeyRange,
-        shadowed: Option<&std::collections::HashSet<RowId>>,
+        shadowed: Option<&rizzdb_core::FxSet<RowId>>,
         res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<u64> {
         if range.is_empty() {
@@ -766,7 +766,7 @@ pub trait Gc: Send + Sync {
     ) -> Result<RetainedBatch>;
 
     /// Appends all `.blb` file ids currently referenced by live or retained versions (`ADR-0089`).
-    fn collect_live_blob_ids(&self, _out: &mut std::collections::HashSet<FileId>) {}
+    fn collect_live_blob_ids(&self, _out: &mut rizzdb_core::FxSet<FileId>) {}
 }
 
 /// Test and measurement probes (ADR-0024 decision 1).

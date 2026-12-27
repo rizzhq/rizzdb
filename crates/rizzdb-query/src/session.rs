@@ -160,7 +160,7 @@ pub struct SessionGucs {
     cur: GucValues,
     defaults: GucValues,
     nest_level: usize,
-    stacks: std::collections::HashMap<GucKey, Vec<GucStackEntry>>,
+    stacks: rizzdb_core::FxMap<GucKey, Vec<GucStackEntry>>,
     pending_reports: Vec<(&'static str, String)>,
 }
 

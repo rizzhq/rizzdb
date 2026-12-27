@@ -1,7 +1,8 @@
 //! Dynamic JSON path bitmap `SegmentFamily` adapter and MVCC query evaluator
 //! (`ADR-0107`, `ADR-0083`, `ADR-0049`).
 
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -639,7 +640,7 @@ impl crate::Txn<'_> {
         table: TableId,
         column: ColumnId,
         budget: &mut rizzdb_core::ReadBudget,
-    ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
+    ) -> Result<(Candidates, FxMap<u64, Option<Value>>)> {
         let table_def = self.table_def_unguarded(table)?;
         self.collect_own_overlay(table, budget, |op, b| {
             let val = match op {
@@ -811,7 +812,7 @@ impl crate::Txn<'_> {
         Candidates,
         Vec<Candidates>,
         Candidates,
-        HashMap<u64, Option<Value>>,
+        FxMap<u64, Option<Value>>,
     )> {
         let (own_bm, own_map) = self.own_json_writes(table, col, budget)?;
         let dirty = snap.dirty_after(self.snapshot.read_ts);
@@ -912,7 +913,7 @@ impl crate::Txn<'_> {
         col: ColumnId,
         recheck: &Candidates,
         own_bm: &Candidates,
-        own_map: HashMap<u64, Option<Value>>,
+        own_map: FxMap<u64, Option<Value>>,
         mut eval_row: impl FnMut(&Value) -> Result<()>,
     ) -> Result<usize> {
         let to_fetch = recheck.and_not(own_bm);

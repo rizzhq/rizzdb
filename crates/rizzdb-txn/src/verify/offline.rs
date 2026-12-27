@@ -1,7 +1,7 @@
 //! Offline read-only consistency verification (`Engine::verify_offline`) and shared
 //! VFS-level file/manifest/WAL verification helpers (`ADR-0101`).
 
-use std::collections::{HashMap, HashSet};
+use rizzdb_core::{FxMap, FxSet};
 use std::sync::Arc;
 
 use rizzdb_core::{Error, IndexDef, IndexId, IndexKind, Result, TableDef, TableId, Timestamp};
@@ -72,8 +72,8 @@ impl Engine {
         verify_manifest_on_vfs(ro_vfs.as_ref(), held, &mut report)?;
 
         let plan_meta = plan.history.meta_at(plan.history.last_ts());
-        let mut known_ids: HashSet<FileId> = HashSet::new();
-        let mut verified_blobs: HashMap<FileId, VerifiedBlob> = HashMap::new();
+        let mut known_ids: FxSet<FileId> = FxSet::new();
+        let mut verified_blobs: FxMap<FileId, VerifiedBlob> = FxMap::new();
         let mut deferred_lsm_runs: Vec<(TableId, Vec<rizzdb_log::manifest::RunRef>)> = Vec::new();
         let mut deferred_index_segs: Vec<(
             IndexId,
@@ -742,7 +742,7 @@ pub(super) fn verify_blob_file_on_vfs(
     fid: FileId,
     fref: FileRef,
     check_cancel: &dyn Fn() -> Result<()>,
-    verified_blobs: &mut HashMap<FileId, VerifiedBlob>,
+    verified_blobs: &mut FxMap<FileId, VerifiedBlob>,
     report: &mut VerifyReport,
 ) -> Result<()> {
     check_cancel()?;
@@ -879,7 +879,7 @@ pub(super) fn verify_wal_on_vfs(
 
 pub(super) fn verify_no_orphans_on_vfs(
     vfs: &dyn Vfs,
-    known_ids: &HashSet<FileId>,
+    known_ids: &FxSet<FileId>,
     report: &mut VerifyReport,
 ) {
     let names = match vfs.list() {

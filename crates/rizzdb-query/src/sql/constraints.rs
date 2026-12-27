@@ -328,7 +328,7 @@ const CHECK_CLAUSE: RowClause<'static> = RowClause {
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
 /// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (ADR-0056).
 pub struct CompiledTableConstraints {
-    defaults: HashMap<ColumnId, (String, RowExpr)>,
+    defaults: FxMap<ColumnId, (String, RowExpr)>,
     checks: Vec<(Option<String>, RowExpr)>,
 }
 
@@ -351,7 +351,7 @@ impl CatalogDefaultContext {
 impl CompiledTableConstraints {
     /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def`.
     pub fn compile(def: &TableDef) -> Result<Self> {
-        let mut defaults = HashMap::with_capacity(def.constraints.default_exprs.len());
+        let mut defaults = FxMap::with_capacity(def.constraints.default_exprs.len());
         for (&cid, expr_sql) in &def.constraints.default_exprs {
             if !def.is_dropped(cid) {
                 let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;

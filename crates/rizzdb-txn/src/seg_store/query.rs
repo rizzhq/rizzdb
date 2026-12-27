@@ -1,7 +1,7 @@
 //! Shared MVCC query, snapshot-acquisition, own-write overlay, and batched dirty-recheck helpers
 //! for [`SegmentedIndexStore`] families (`ADR-0107`, `ADR-0083`).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -71,9 +71,9 @@ impl Txn<'_> {
         table: TableId,
         budget: &mut rizzdb_core::ReadBudget,
         mut map_op: impl FnMut(&WriteOp, &mut rizzdb_core::ReadBudget) -> Result<Option<V>>,
-    ) -> Result<(Candidates, HashMap<u64, Option<V>>)> {
+    ) -> Result<(Candidates, FxMap<u64, Option<V>>)> {
         let mut bm = Candidates::new();
-        let mut map = HashMap::new();
+        let mut map = FxMap::new();
         let mut iter = self.state.overlay.table_iter(table)?;
         let mut seen = 0usize;
         while let Some((id, op)) = iter.next_entry()? {

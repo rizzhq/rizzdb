@@ -21,7 +21,7 @@ use super::{
 pub(super) enum DictMemo<T> {
     Single(Option<(usize, T)>),
     Dense(Vec<Option<T>>),
-    Sparse(std::collections::HashMap<usize, T>),
+    Sparse(rizzdb_core::FxMap<usize, T>),
 }
 
 impl<T> DictMemo<T> {
@@ -31,9 +31,7 @@ impl<T> DictMemo<T> {
         } else if k <= expected_slots.saturating_mul(4) {
             Self::Dense(std::iter::repeat_with(|| None).take(k).collect())
         } else {
-            Self::Sparse(std::collections::HashMap::with_capacity(
-                expected_slots.min(k),
-            ))
+            Self::Sparse(rizzdb_core::FxMap::with_capacity(expected_slots.min(k)))
         }
     }
 
@@ -56,8 +54,8 @@ impl<T> DictMemo<T> {
                 Ok(vec[code].as_ref().expect("populated"))
             }
             Self::Sparse(map) => match map.entry(code) {
-                std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-                std::collections::hash_map::Entry::Vacant(e) => Ok(e.insert(decode()?)),
+                rizzdb_core::FxEntry::Occupied(e) => Ok(e.into_mut()),
+                rizzdb_core::FxEntry::Vacant(e) => Ok(e.insert(decode()?)),
             },
         }
     }

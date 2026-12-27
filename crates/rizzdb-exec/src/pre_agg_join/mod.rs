@@ -32,7 +32,7 @@ use self::stage2::{
     StreamingDimLookup, TopNStage2Iter, TopNStage2Source, estimate_batch_bytes,
     extract_non_null_fk_rows, prescan_dim, push_non_null_fk_batch, stream_reagg_groups,
 };
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, Order};
@@ -183,7 +183,7 @@ pub(super) struct TopNPlan {
     pub(super) order_exprs: Vec<(TypedExpr, Order)>,
 }
 
-type DimMap = HashMap<SqlSetKey, Vec<Value>>;
+type DimMap = FxMap<SqlSetKey, Vec<Value>>;
 
 impl PreAggJoin {
     /// Attempts to plan functional-dependency or star-schema pre-aggregation pushdown for `s` and
@@ -456,7 +456,7 @@ impl PreAggJoin {
         let metered = env.rc.metered();
         let dcount = self.dims.len();
         let gcount = self.dim_groups.len();
-        let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
+        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<ReaggState>)> = Vec::new();
         let soft_rc = crate::ctx::SoftResources(env.rc);
         let match_env = if can_spill {
@@ -907,7 +907,7 @@ impl PreAggJoin {
             } else {
                 0
             };
-            let mut map: DimMap = HashMap::with_capacity(dim_len.min(OUT_BATCH_ROWS));
+            let mut map: DimMap = FxMap::with_capacity(dim_len.min(OUT_BATCH_ROWS));
             for r in 0..dim_len {
                 let mut dim_row = Vec::with_capacity(dim.cols.len());
                 for c in &dim_batch.columns {

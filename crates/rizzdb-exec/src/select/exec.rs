@@ -85,7 +85,7 @@ impl SelectPlan {
                 _ => {
                     // Deduplicate keys across chunks so streaming bounded batches never emit
                     // duplicate rows when the same key appears in multiple chunks (`ADR-0080`).
-                    let mut seen = std::collections::HashSet::with_capacity(keys.len().min(4096));
+                    let mut seen = rizzdb_core::FxSet::with_capacity(keys.len().min(4096));
                     let mut unique = rizzdb_core::TrackedVec::try_with_capacity_query(
                         keys.len().min(4096),
                         env.rc.tracked_resources(),
@@ -381,7 +381,7 @@ impl SelectPlan {
             env,
             storage,
             input,
-            seen: HashSet::new(),
+            seen: FxSet::new(),
             held: Reservation::new(env.rc),
             max_batch_bytes: 0,
             spilled: None,

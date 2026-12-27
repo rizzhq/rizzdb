@@ -238,7 +238,7 @@ impl EngineInner {
             return Ok(bitmap_segments::PreparedBitmapCommit::default());
         }
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
-        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+        let table_map: rizzdb_core::FxMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
         let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
             .iter()
@@ -393,7 +393,7 @@ impl EngineInner {
             return Ok(json_bitmap::PreparedJsonCommit::default());
         }
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
-        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+        let table_map: rizzdb_core::FxMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
         let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
             .iter()
@@ -516,7 +516,7 @@ impl EngineInner {
             return Ok(fts::PreparedFtsCommit::default());
         }
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
-        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+        let table_map: rizzdb_core::FxMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
         let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
             .iter()
@@ -701,7 +701,7 @@ impl EngineInner {
         ch: &pipeline::PendingChunked,
     ) -> Result<()> {
         const APPLY_BATCH_ROWS: usize = 4096;
-        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+        let table_map: rizzdb_core::FxMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
         let mut cur_table: Option<TableId> = None;
         let mut cur_builder: Option<rizzdb_store::ChunkedL0Builder> = None;

@@ -1,7 +1,7 @@
 //! Correlated subquery `Apply` and `CorrelatedLeftJoin` operators with volatility-guarded
 //! memoization and strict RAII `Reservation` ownership.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
@@ -441,7 +441,7 @@ impl ApplyStep {
 
     pub(crate) fn eval_row(
         &self,
-        memo: &mut HashMap<Vec<Value>, Memo>,
+        memo: &mut FxMap<Vec<Value>, Memo>,
         row: &[Value],
         env: Env<'_>,
         storage: &dyn Storage,
@@ -533,7 +533,7 @@ impl Apply {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.steps.len()];
+        let mut memo: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let Some(input) = &self.input else {
             // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily.
@@ -596,7 +596,7 @@ impl Correlated {
 
     pub(crate) fn eval_row(
         &self,
-        memo: &mut HashMap<Vec<Value>, Memo>,
+        memo: &mut FxMap<Vec<Value>, Memo>,
         row: &[Value],
         env: Env<'_>,
         storage: &dyn Storage,
@@ -875,7 +875,7 @@ impl CorrelatedLeftJoin {
         let (right_spool, _right_held) = right_builder.finish_spool()?;
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut left_iter = self.left.run(env, storage)?;
-        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.steps.len()];
+        let mut memo: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
         let mut done = false;
         let mut cur_batch: Option<ResultBatch> = None;
         let mut left_idx = 0usize;

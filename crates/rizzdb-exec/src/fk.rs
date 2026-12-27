@@ -138,17 +138,16 @@ fn matching_children(
         return Ok(Vec::new());
     }
     let mut lookup_held = Reservation::new(rc);
-    let mut lookup: std::collections::HashMap<Vec<rizzdb_core::SqlSetKey>, usize> =
-        std::collections::HashMap::new();
+    let mut lookup: rizzdb_core::TrackedHashMap<Vec<rizzdb_core::SqlSetKey>, usize> =
+        rizzdb_core::TrackedHashMap::new_query(rc.tracked_resources());
     for (i, k) in keys.iter().enumerate() {
         rc.check_cancel()?;
         let entry_bytes = k
             .iter()
             .map(rizzdb_core::query_memory::value_bytes)
-            .sum::<usize>()
-            .saturating_add(64);
+            .sum::<usize>();
         lookup_held.grow(entry_bytes)?;
-        lookup.insert(k.iter().cloned().map(rizzdb_core::SqlSetKey).collect(), i);
+        lookup.try_insert(k.iter().cloned().map(rizzdb_core::SqlSetKey).collect(), i)?;
     }
     let mut out = Vec::new();
     txn.scan_chunks(child.id, |chunk| {
@@ -258,19 +257,18 @@ pub(crate) fn parent_deleted(
     let mut recheck: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child, fk) in referencing(txn, parent.id) {
         let mut keys_held = Reservation::new(rc);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rizzdb_core::TrackedHashSet::new_query(rc.tracked_resources());
         let mut keys = Vec::new();
         for row in deleted {
             rc.check_cancel()?;
             if let Some(k) = tuple(parent, row, &fk.parent_columns)
-                && seen.insert(k.clone())
+                && seen.try_insert(k.clone())?
             {
                 let kb = k
                     .iter()
                     .map(rizzdb_core::query_memory::value_bytes)
                     .sum::<usize>()
-                    .saturating_mul(2)
-                    .saturating_add(64);
+                    .saturating_mul(2);
                 keys_held.grow(kb)?;
                 keys.push(k);
             }

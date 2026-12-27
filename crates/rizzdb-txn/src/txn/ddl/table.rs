@@ -434,7 +434,7 @@ impl<'e> Txn<'e> {
                     .staged_ddl
                     .as_deref()
                     .map_or(0, |s| s.staged_unique_bytes);
-                let mut seen: HashSet<Key> = HashSet::new();
+                let mut seen: FxSet<Key> = FxSet::new();
 
                 if !is_created_in_txn {
                     let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(ix.columns().len());
@@ -908,7 +908,7 @@ impl<'e> Txn<'e> {
     pub fn transitive_dependent_views(&self, seeds: Vec<String>) -> Vec<String> {
         let all_views = self.live_views();
         let mut out: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
         for s in seeds {
             let key = s.to_ascii_lowercase();
             if seen.insert(key) {

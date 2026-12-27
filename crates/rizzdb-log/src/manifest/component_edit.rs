@@ -207,8 +207,7 @@ impl ComponentEdit {
                         return Err(format!("AddL0Runs to full-state table {table}"));
                     }
                 };
-                let named: std::collections::HashSet<FileId> =
-                    e.runs().map(|r| r.file.id).collect();
+                let named: rizzdb_core::FxSet<FileId> = e.runs().map(|r| r.file.id).collect();
                 let old = e.replay_from;
                 // Below `replay_from` (a flush install moved the entry past `ts` between the
                 // checkpoint's write and its install), every run of the edit is already

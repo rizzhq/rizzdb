@@ -1,7 +1,7 @@
 //! The `durability` mutex and the manifest: `impl DurableComponent`, the installs and
 //! retire.
 
-use std::collections::HashSet;
+use rizzdb_core::FxSet;
 
 use rizzdb_core::{Error, Result, TableDef, Timestamp};
 use rizzdb_log::Checkpointer;
@@ -288,7 +288,7 @@ impl LsmAuthority {
             match self.env.open_run(run, *tree, id, &self.schema().format) {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                    let opened: FxSet<FileId> = handles.iter().map(|h| h.id()).collect();
                     self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
                     return Err(e);
                 }
@@ -331,7 +331,7 @@ impl LsmAuthority {
                 .filter(|(t, _)| listed(t))
                 .map(|(t, r)| (t.kind(), r.clone()))
                 .collect();
-            let mut needed_blob_ids: HashSet<FileId> = HashSet::new();
+            let mut needed_blob_ids: FxSet<FileId> = FxSet::new();
             for h in &handles {
                 if listed(&h.tree()) {
                     for &bid in h.blob_ids() {
@@ -340,7 +340,7 @@ impl LsmAuthority {
                 }
             }
             if !d.uninstalled.is_empty() {
-                let uninstalled_run_ids: HashSet<FileId> = d
+                let uninstalled_run_ids: FxSet<FileId> = d
                     .uninstalled
                     .iter()
                     .flat_map(|u| u.runs.iter())
@@ -491,7 +491,7 @@ impl LsmAuthority {
     /// flush, swap in O(1).
     pub(super) fn installed_locked(&self, entry: &LsmEntry, fresh: &[Handle], remove: Option<u64>) {
         rizzdb_sync::locks::assert_held(rank::MANIFEST, "LsmAuthority::installed_locked");
-        let named: HashSet<FileId> = entry.runs().map(|r| r.file.id).collect();
+        let named: FxSet<FileId> = entry.runs().map(|r| r.file.id).collect();
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list
         // adopted after the swap's build; the test hook below sits in that window.

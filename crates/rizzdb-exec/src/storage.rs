@@ -1094,8 +1094,8 @@ impl Writer for Txn<'_> {
         rows: &[Vec<Value>],
         rc: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<Vec<RowId>> {
-        let mut wanted: std::collections::HashMap<&[Value], usize> =
-            std::collections::HashMap::with_capacity(rows.len());
+        let mut wanted: rizzdb_core::FxMap<&[Value], usize> =
+            rizzdb_core::FxMap::with_capacity(rows.len());
         for r in rows {
             *wanted.entry(r.as_slice()).or_default() += 1;
         }

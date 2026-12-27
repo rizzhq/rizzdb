@@ -3,7 +3,7 @@
 //! A history is one fully deterministic interleaving of transactions on the `items` table.
 //! Differential tests replay the same [`Op`]s against the engine and compare [`OpResult`]s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
@@ -2111,7 +2111,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut jbm_live: Option<bool> = None;
     let mut extra_live = false;
     let mut extra_schema = ExtraGenSchema::default();
-    let mut extra_writers: HashSet<u32> = HashSet::new();
+    let mut extra_writers: BTreeSet<u32> = BTreeSet::new();
     let mut bulk_next_key: i64 = 1_000;
     if cfg.id_index {
         ops.push(Op::CreateIdIndex);
@@ -3268,7 +3268,7 @@ pub fn execute_steps<T: HistoryTarget>(
         target.create_lines_indexes(lines);
     }
     // Transactions that write; the others begin read-only.
-    let writers: HashSet<u32> = ops
+    let writers: BTreeSet<u32> = ops
         .iter()
         .filter_map(|op| match op {
             Op::Insert { txn, .. }
@@ -3286,7 +3286,7 @@ pub fn execute_steps<T: HistoryTarget>(
             _ => None,
         })
         .collect();
-    let mut open: HashMap<u32, T::Txn> = HashMap::new();
+    let mut open: BTreeMap<u32, T::Txn> = BTreeMap::new();
     let mut results = Vec::with_capacity(ops.len());
     let mut extra_table_id: Option<TableId> = None;
     // A slot's table.
@@ -3995,7 +3995,7 @@ mod tests {
             (0f64, 0f64, 0f64, 0f64);
         let indicator = |b: bool| f64::from(u8::from(b));
         for seed in 0..600 {
-            let mut writes: HashMap<u32, bool> = HashMap::new();
+            let mut writes: BTreeMap<u32, bool> = BTreeMap::new();
             for op in &generate(seed, &cfg) {
                 let kind = match op {
                     Op::Begin { txn } => {

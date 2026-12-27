@@ -1,6 +1,6 @@
 //! Virtual `pg_catalog` and `information_schema` row and batch materializers.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::{Batch, Column, ColumnId, DataType, Result, RowId, TableDef, TableId, Value};
 use rizzdb_exec::fk_display_name;
@@ -343,7 +343,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::PgConstraint => {
-                let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
+                let by_id: FxMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
@@ -894,7 +894,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::InfoReferentialConstraints => {
-                let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
+                let by_id: FxMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;

@@ -1,6 +1,7 @@
 //! Streaming WAL segment reader, verification, and chunked-transaction frame reader.
 
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 
 use rizzdb_core::{Error, Result, Timestamp, TxnId};
 
@@ -332,7 +333,7 @@ pub struct WalReader<'a> {
     lost_after_tear: u64,
     last_segment: Option<(Timestamp, String)>,
     /// Indexed `KIND_TXN_CHUNK` locations by `(txn_id, chunk_no)` for in-flight chunked txns.
-    chunk_index: HashMap<TxnId, BTreeMap<u32, ChunkLoc>>,
+    chunk_index: FxMap<TxnId, BTreeMap<u32, ChunkLoc>>,
     /// Highest `TxnId` observed in any valid WAL frame (including uncommitted chunks and aborts,
     /// `ADR-0081`), so recovery never reuses a transaction id whose orphan chunks remain on disk.
     max_seen_txn_id: Option<TxnId>,
@@ -379,7 +380,7 @@ impl<'a> WalReader<'a> {
             discarded_tail_bytes: 0,
             lost_after_tear: 0,
             last_segment: None,
-            chunk_index: HashMap::new(),
+            chunk_index: FxMap::new(),
             max_seen_txn_id: None,
             check_cancel: None,
         })

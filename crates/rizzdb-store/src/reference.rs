@@ -1281,10 +1281,7 @@ impl Gc for RefAuthority {
             .live_bytes
     }
 
-    fn collect_live_blob_ids(
-        &self,
-        out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
-    ) {
+    fn collect_live_blob_ids(&self, out: &mut rizzdb_core::FxSet<rizzdb_log::files::FileId>) {
         let v = self.locks.read(&self.versions, LockClass::Authority);
         for chain in v.rows.values() {
             for ver in chain {

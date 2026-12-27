@@ -1562,7 +1562,7 @@ fn cancel_keys_are_random_and_wrong_key_is_ignored() {
     .expect("ok");
     let addr = handle.local_addr();
 
-    let mut keys = std::collections::HashSet::new();
+    let mut keys = std::collections::BTreeSet::new();
     let mut clients = Vec::new();
     for _ in 0..8 {
         let c = ExtClient::connect_plain(addr, "app", None).expect("connect");

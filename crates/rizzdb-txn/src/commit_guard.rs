@@ -35,7 +35,7 @@ pub(crate) struct CommitSection {
     /// until every tracked index reaches `IndexReady` or is dropped/failed, so no duplicate can
     /// race `Phase::Flag` (including across crash recovery or when background workers are 0).
     pub staged_unique_building:
-        std::collections::HashMap<TableId, std::collections::HashSet<rizzdb_core::IndexId>>,
+        rizzdb_core::FxMap<TableId, rizzdb_core::FxSet<rizzdb_core::IndexId>>,
 }
 
 impl CommitSection {
@@ -60,9 +60,7 @@ impl CommitSection {
     /// Releases the unique-build fence for `index` on `table` (when it becomes ready, fails, or is
     /// dropped).
     pub(crate) fn unfence_unique_build(&mut self, table: TableId, index: rizzdb_core::IndexId) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) =
-            self.staged_unique_building.entry(table)
-        {
+        if let rizzdb_core::FxEntry::Occupied(mut e) = self.staged_unique_building.entry(table) {
             e.get_mut().remove(&index);
             if e.get().is_empty() {
                 e.remove();

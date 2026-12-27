@@ -3,7 +3,7 @@ id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
 status: accepted
 created: 2026-12-24
-issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q]
+issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q, IS-jksd]
 ---
 
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
@@ -132,3 +132,25 @@ eliminate the lint blind spots that allowed memory-accounting and FD-pooling byp
 3. **Ratchet `direct_vfs_handles` and `mem_bounded` (`// mem-bounded:` count in production lines)**
    per subsystem in `docs/project/health-baseline.json` via `cargo xtask health --check` so raw
    `vfs.open_read()` leaks outside `FilePool` and escape-hatch comment counts cannot grow silently.
+
+### 2026-12-27, IS-jksd
+
+Closed the remaining collection-accounting and hash-determinism gaps without waiting for unstable
+`allocator_ext` or adding external hash-table dependencies:
+
+1. **Fallible tracked collections (`crates/rizzdb-core/src/memory/collections.rs`):** Added
+   `TrackedString` (UTF-8 wrapper over `TrackedVec<u8>`, confining the single
+   `str::from_utf8_unchecked` to `TrackedUtf8::as_str` in `memory/alloc.rs`), deterministic
+   open-addressing `TrackedHashMap<K, V>` and `TrackedHashSet<K>` (fixed-seed `FxHasher::folded()`,
+   1-byte H2 control tags, `TrackedVec`-backed `ctrl`/`slots` with exact byte accounting, OOM-safe
+   growth rollback, and drop-safe `TrackedHashMapDrain`), and `TrackedArc<T>` (pre-reserving exact
+   `ArcInner` layout plus optional extra bytes via `MemoryGuard` or `SharedResources`).
+2. **Deterministic `FxMap`/`FxSet` & `clippy.toml` ban:** Replaced `FxMap`'s `std::collections::HashMap`
+   alias in `crates/rizzdb-core/src/hash.rs` with zero-`unsafe`, `no_std`/`alloc`-ready
+   `FxMap`/`FxSet`, banned `std::collections::hash_map::RandomState`, `std::collections::HashMap`,
+   and `std::collections::HashSet` in `clippy.toml` (allowing `RandomState` solely in
+   `StdVfs::random_u64`), wired `Statement::random_u64` to `Vfs::random_u64` (with SplitMix64
+   fallback for standalone `Resources`), and included `FxMap`/`FxSet` in `xtask`
+   `RAW_COLLECTION_TYPES` / `WITH_CAPACITY_TYPES` so deterministic maps remain subject to
+   `ADR-0113` memory-accounting enforcement.
+

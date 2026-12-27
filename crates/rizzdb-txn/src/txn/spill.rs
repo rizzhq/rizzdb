@@ -7,8 +7,9 @@
 //! [`MAX_SPILL_RUNS`] runs are merged into one. Dropping [`SpilledWriteSet`] deletes all private
 //! files, and crash recovery deletes any leftovers via `is_txn_spill_name`.
 
+use rizzdb_core::FxMap;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use rizzdb_core::{ColumnId, Error, Key, Result, RowId, TableId, Timestamp, TxnId};
@@ -864,7 +865,7 @@ impl SpilledWriteSet {
     pub(crate) fn spill(
         &mut self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
     ) -> Result<()> {
         self.spill_above(writes, own_keys, 0, 0)
     }
@@ -874,7 +875,7 @@ impl SpilledWriteSet {
     pub(crate) fn spill_above(
         &mut self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
         min_write_merge: usize,
         min_key_merge: usize,
     ) -> Result<()> {
@@ -891,7 +892,7 @@ impl SpilledWriteSet {
     pub(crate) fn spill_no_compact(
         &mut self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
     ) -> Result<()> {
         let write_run = if !writes.is_empty() {
             let file = self.alloc_name();
@@ -1061,7 +1062,7 @@ impl SpilledWriteSet {
     pub(crate) fn materialize_into(
         &self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
         max_bytes: usize,
     ) -> Result<usize> {
         let mut merged_writes = BTreeMap::new();
@@ -1079,7 +1080,7 @@ impl SpilledWriteSet {
                 }
             }
         }
-        let mut merged_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>> = HashMap::new();
+        let mut merged_keys: FxMap<TableId, FxMap<Key, (u32, RowId)>> = FxMap::new();
         for run in &self.key_runs {
             let mut cursor = run.cursor(&self.pool);
             while let Some((t, key, cnt, rid)) = cursor.next_item()? {

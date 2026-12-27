@@ -9,7 +9,7 @@
 //!   while `Vfs::open_read` and `file.len()` execute outside the shard mutex.
 //! - Evicted and forgotten `Arc<dyn VfsReadFile>` handles are always dropped outside locks.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::sync::{Arc, PoisonError};
 
 use rizzdb_core::{Error, Result};
@@ -172,7 +172,7 @@ struct Node {
 /// O(1) intrusive doubly-linked LRU map backed by a `Vec` slab (zero `unsafe`).
 #[derive(Default)]
 struct LruMap {
-    map: HashMap<FileKey, usize>,
+    map: FxMap<FileKey, usize>,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     head: Option<usize>,
@@ -309,7 +309,7 @@ impl LruMap {
 #[derive(Default)]
 struct ShardState {
     lru: LruMap,
-    inflight: HashMap<FileKey, Arc<Inflight>>,
+    inflight: FxMap<FileKey, Arc<Inflight>>,
 }
 
 struct Shard {

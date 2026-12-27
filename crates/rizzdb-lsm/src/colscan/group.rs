@@ -42,7 +42,7 @@ pub(super) struct GroupSource {
     /// Raw chunk bytes prefetched across consecutive non-excluded groups of the current
     /// multi-group cluster by [`RunHandle::read_cluster_column_bytes`]; each group's slice is
     /// removed on consumption and the map is cleared when leaving the cluster or advancing runs.
-    pub(super) cluster_prefetch: std::collections::HashMap<(usize, ChunkId), Arc<[u8]>>,
+    pub(super) cluster_prefetch: rizzdb_core::FxMap<(usize, ChunkId), Arc<[u8]>>,
     /// Exclusive upper group bound of the cluster whose slices live in `cluster_prefetch`.
     pub(super) prefetch_cluster_end: usize,
     /// Total live bytes currently held in `cluster_prefetch`.

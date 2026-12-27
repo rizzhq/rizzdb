@@ -4,7 +4,7 @@
 //! `MATCH ... AGAINST`, `bm25`) is a column computed for the rows read. The index a call
 //! names is resolved at each run, against the indexes the snapshot has.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, IndexDef, Result, RowId, TableDef};
@@ -230,7 +230,7 @@ enum Computed {
     /// Whether the row is in the set; `None` matches no row.
     Match(Option<Candidates>),
     /// The row's score, `0.0` when it has none.
-    Score(Option<HashMap<RowId, f32>>),
+    Score(Option<FxMap<RowId, f32>>),
 }
 
 /// Resolves the intersection of all `WHERE` full-text match conjuncts to an exact `Candidates`
@@ -310,8 +310,8 @@ pub(crate) fn decorate_batch(
     for id in &batch.row_ids {
         win_set.insert(id.sequence);
     }
-    let mut sets: HashMap<&Spec, Candidates> = HashMap::new();
-    let mut scores: HashMap<&Spec, HashMap<RowId, f32>> = HashMap::new();
+    let mut sets: FxMap<&Spec, Candidates> = FxMap::new();
+    let mut scores: FxMap<&Spec, FxMap<RowId, f32>> = FxMap::new();
     for (call, s) in fts.calls.iter().zip(&specs) {
         match (call.kind, s) {
             (Kind::Match, Some(s)) if !sets.contains_key(s) => {
@@ -513,7 +513,7 @@ pub(crate) fn open<'a>(
             Err(e) => return Err(e),
         }
     }
-    let mut sets: HashMap<&Spec, Candidates> = HashMap::new();
+    let mut sets: FxMap<&Spec, Candidates> = FxMap::new();
     for (call, s) in fts.calls.iter().zip(&specs) {
         if let (Kind::Match, Some(s)) = (call.kind, s)
             && !sets.contains_key(s)
@@ -529,7 +529,7 @@ pub(crate) fn open<'a>(
             None => set,
         });
     }
-    let mut scores: HashMap<&Spec, HashMap<RowId, f32>> = HashMap::new();
+    let mut scores: FxMap<&Spec, FxMap<RowId, f32>> = FxMap::new();
     for (call, s) in fts.calls.iter().zip(&specs) {
         if let (Kind::Bm25, Some(s)) = (call.kind, s)
             && !scores.contains_key(s)
@@ -568,7 +568,7 @@ pub(crate) fn open<'a>(
 fn empty(kind: Kind) -> Computed {
     match kind {
         Kind::Match => Computed::Match(None),
-        Kind::Bm25 => Computed::Score(Some(HashMap::new())),
+        Kind::Bm25 => Computed::Score(Some(FxMap::new())),
     }
 }
 
@@ -692,7 +692,7 @@ fn cols_index<'i>(
 
 /// The rows of `batch` (in `RowId` order) in `order`, those it lacks left out.
 fn in_order(batch: Batch, order: &[RowId]) -> Batch {
-    let at: HashMap<RowId, usize> = batch
+    let at: FxMap<RowId, usize> = batch
         .row_ids
         .iter()
         .enumerate()

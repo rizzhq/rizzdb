@@ -1,7 +1,7 @@
 //! Connection lifecycle, event-driven idle/timeout polling, and connection-boundary panic
 //! teardown (`ADR-0110`, `ADR-0105`).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -397,9 +397,9 @@ fn handle_post_startup(
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
         sql: SqlSession::new(Arc::downgrade(&runtime.engine), gucs),
-        statements: HashMap::new(),
+        statements: FxMap::new(),
         statements_bytes: 0,
-        portals: HashMap::new(),
+        portals: FxMap::new(),
         row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
         cancel_flag,

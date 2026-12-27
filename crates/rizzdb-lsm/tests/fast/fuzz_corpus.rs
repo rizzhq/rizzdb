@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ fn spec_from_code(code: u8) -> ColumnSpec {
 #[test]
 fn committed_lsm_run_corpus_covers_all_eleven_value_chunk_encodings() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/lsm_run");
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let mut files = 0usize;
     for entry in std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("missing committed corpus {}: {e}", dir.display()))

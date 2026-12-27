@@ -2,7 +2,8 @@
 //! [`LsmHooks`]), staged-DDL [`EphemeralTable`], and [`ReaderSource`] adapter over
 //! [`rizzdb_store::table`] (ADR-0024, ADR-0091).
 
-use std::collections::{BTreeSet, HashSet};
+use rizzdb_core::FxSet;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -929,7 +930,7 @@ impl Gc for EphemeralTable {
         Ok(RetainedBatch::default())
     }
 
-    fn collect_live_blob_ids(&self, _out: &mut HashSet<FileId>) {}
+    fn collect_live_blob_ids(&self, _out: &mut FxSet<FileId>) {}
 }
 
 impl TableProbe for EphemeralTable {

@@ -30,8 +30,6 @@
 //! the shards (the shard is chosen by the whole key). Nothing decoded is held: a point read
 //! decodes the values it hands out.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use rizzdb_log::files::FileId;
@@ -51,46 +49,6 @@ pub fn charge(block: &Block) -> u64 {
 /// `(file id, block or group offset, part)`: part 0 is an entries block, `1 + c` chunk `c` of a
 /// group.
 type Key = (FileId, u64, u32);
-
-/// Fast non-cryptographic hasher for internal `(FileId, u64, u32)` cache keys (not attacker-facing).
-#[derive(Default)]
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct KeyHashBuilder;
-
-impl BuildHasher for KeyHashBuilder {
-    type Hasher = KeyHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> KeyHasher {
-        KeyHasher(0)
-    }
-}
 
 /// A cached entry: an entries block (its charge may grow), a checked chunk (fixed), a custom
 /// decoded segment block (fixed charge, e.g. derived index segment blocks, ADR-0083), or run
@@ -151,7 +109,7 @@ struct Node {
 /// (`head` = LRU, `tail` = MRU), inspired by SQLite `pcache1.c` and RocksDB `lru_cache.cc`.
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Shard {
-    map: HashMap<Key, usize, KeyHashBuilder>,
+    map: rizzdb_core::FxMap<Key, usize>,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     head: usize,
@@ -164,7 +122,7 @@ struct Shard {
 impl Default for Shard {
     fn default() -> Self {
         Self {
-            map: HashMap::with_hasher(KeyHashBuilder),
+            map: rizzdb_core::FxMap::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: NONE,

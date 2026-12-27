@@ -26,7 +26,7 @@ impl Insert {
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut affected = 0;
         // The rows this statement inserted or updated: `DO UPDATE` may not touch one twice.
-        let mut targets: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+        let mut targets: rizzdb_core::FxSet<RowId> = rizzdb_core::FxSet::new();
         let track = self.conflict.as_ref().is_some_and(|c| c.update.is_some());
         let has_fks = !def.constraints.foreign_keys.is_empty();
         let parent_refs = self.conflict.as_ref().is_some_and(|c| c.referenced);
@@ -70,7 +70,7 @@ impl Insert {
         }
         let resolve = |values: Vec<Value>,
                        writer: &dyn Writer,
-                       seen_targets: &std::collections::HashSet<RowId>|
+                       seen_targets: &rizzdb_core::FxSet<RowId>|
          -> Result<Resolved> {
             let row = self.finish_row(values, &env)?;
             let Some(c) = &self.conflict else {
@@ -128,7 +128,7 @@ impl Insert {
         let mut apply_resolved = |res: Resolved,
                                   writer: &mut dyn Writer,
                                   reprobe_insert: bool,
-                                  targets: &mut std::collections::HashSet<RowId>|
+                                  targets: &mut rizzdb_core::FxSet<RowId>|
          -> Result<bool> {
             match res {
                 Resolved::Skip => Ok(false),
@@ -192,7 +192,7 @@ impl Insert {
         };
 
         let mut prep_held = rizzdb_core::ctx::Reservation::new(env.rc);
-        let mut pre_targets: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+        let mut pre_targets: rizzdb_core::FxSet<RowId> = rizzdb_core::FxSet::new();
         let mut pre_writes: Vec<Resolved> = Vec::new();
         let mut live_rows: Vec<Vec<Value>> = Vec::new();
         let mut write_to_ret: Vec<Option<usize>> = Vec::new();

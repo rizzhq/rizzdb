@@ -1,6 +1,6 @@
 //! The ordered-index trees: their states, the backfill and its install.
 
-use std::collections::HashSet;
+use rizzdb_core::FxSet;
 
 use rizzdb_core::{Error, Result, Timestamp};
 use rizzdb_log::Checkpointer;
@@ -223,7 +223,7 @@ impl LsmAuthority {
             {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                    let opened: FxSet<FileId> = handles.iter().map(|h| h.id()).collect();
                     self.retire(
                         runs.iter()
                             .map(|r| r.file.id)

@@ -7,7 +7,7 @@
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rizzdb_core::{
     CatalogVersion, ConflictTarget, DataType, Error, Key, Row, RowId, TableId, Timestamp, Value,
@@ -54,7 +54,7 @@ struct Shadow {
     last_ts: Timestamp,
     commits: Vec<Commit>,
     next_sequence: u64,
-    txns: HashMap<u32, Txn>,
+    txns: BTreeMap<u32, Txn>,
 }
 
 impl Shadow {
@@ -63,7 +63,7 @@ impl Shadow {
             last_ts: Timestamp::new(1),
             commits: Vec::new(),
             next_sequence: 0,
-            txns: HashMap::new(),
+            txns: BTreeMap::new(),
         }
     }
 

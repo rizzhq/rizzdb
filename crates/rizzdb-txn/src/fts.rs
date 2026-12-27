@@ -1,7 +1,8 @@
 //! Full-Text Search `SegmentFamily` adapter, parallel/spilling base builder, and 64-bit MVCC
 //! BM25 query evaluator (`ADR-0107`, `ADR-0083`, `ADR-0046`).
 
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -937,7 +938,7 @@ impl crate::Txn<'_> {
         &self,
         table: TableId,
         budget: &mut rizzdb_core::ReadBudget,
-    ) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
+    ) -> Result<(Candidates, FxMap<u64, Option<Row>>)> {
         self.collect_own_overlay(table, budget, |op, b| {
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
@@ -1209,7 +1210,7 @@ impl crate::Txn<'_> {
                     .len()
                     .saturating_mul(std::mem::size_of::<RowId>()),
             )?;
-            let mut by_id: HashMap<RowId, Row> = HashMap::new();
+            let mut by_id: FxMap<RowId, Row> = FxMap::new();
             if !sorted_ids.is_empty() {
                 let conform = self.conformer(table)?;
                 let reader = self.reader_of(table);

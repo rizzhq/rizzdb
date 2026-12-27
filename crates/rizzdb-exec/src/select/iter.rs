@@ -325,7 +325,7 @@ pub(super) struct UnionRows<'a> {
     pub(super) current: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
     pub(super) env: Env<'a>,
     pub(super) storage: &'a dyn Storage,
-    pub(super) seen: HashSet<Vec<SqlSetKey>>,
+    pub(super) seen: FxSet<Vec<SqlSetKey>>,
     pub(super) held: Reservation<'a>,
     pub(super) max_batch_bytes: usize,
     pub(super) spilled: Option<crate::spill::SpilledDistinctIter<'a>>,
@@ -502,7 +502,7 @@ pub(crate) struct Rows<'a> {
     pub(super) env: Env<'a>,
     pub(super) storage: &'a dyn Storage,
     pub(super) input: Input<'a>,
-    pub(super) seen: HashSet<Vec<SqlSetKey>>,
+    pub(super) seen: FxSet<Vec<SqlSetKey>>,
     pub(super) held: Reservation<'a>,
     pub(super) max_batch_bytes: usize,
     pub(super) spilled: Option<crate::spill::SpilledDistinctIter<'a>>,
@@ -1048,7 +1048,7 @@ impl Ord for LateTopEntry {
 
 /// Reorders a `RowId`-sorted `Batch` into the exact sequence of `order`.
 pub(super) fn in_order_batch(batch: Batch, order: &[RowId]) -> Batch {
-    let at: std::collections::HashMap<RowId, usize> = batch
+    let at: rizzdb_core::FxMap<RowId, usize> = batch
         .row_ids
         .iter()
         .enumerate()
@@ -1062,10 +1062,7 @@ pub(super) fn in_order_batch(batch: Batch, order: &[RowId]) -> Batch {
 }
 
 /// Remaps depth-0 input column slots in `e` according to `slot_map` (for Phase-1 projection).
-pub(super) fn remap_slot_map(
-    e: &mut TypedExpr,
-    slot_map: &std::collections::HashMap<usize, usize>,
-) {
+pub(super) fn remap_slot_map(e: &mut TypedExpr, slot_map: &rizzdb_core::FxMap<usize, usize>) {
     if let TypedExpr::Column(b) = e
         && b.depth == 0
         && let Some(&mapped) = slot_map.get(&b.slot.0)

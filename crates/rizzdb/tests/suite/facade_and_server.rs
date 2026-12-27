@@ -1851,7 +1851,7 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         assert_eq!(res.total_hits, 2);
         let col_names: Vec<&str> = res.rows.columns().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(col_names, vec!["id", "title", "attrs", "tier"]);
-        let mut by_id = std::collections::HashMap::new();
+        let mut by_id = std::collections::BTreeMap::new();
         for i in 0..res.rows.len() {
             let r = res.rows.row(i);
             let id = r.get_i64("id").unwrap().unwrap();

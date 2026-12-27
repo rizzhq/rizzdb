@@ -132,6 +132,10 @@ impl Resources for QueryCtxBudget {
         self.statement.get().statement_micros()
     }
 
+    fn random_u64(&self) -> u64 {
+        self.statement.get().random_u64()
+    }
+
     fn enter_speculative_raw(&self) {
         self.statement.get().enter_speculative_raw();
     }
@@ -261,6 +265,10 @@ impl Resources for QueryCtx {
             Some(clock) if !self.budget.statement.is_some() => clock(),
             _ => self.budget.statement.get().statement_micros(),
         })
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.budget.random_u64()
     }
 
     fn enter_speculative_raw(&self) {

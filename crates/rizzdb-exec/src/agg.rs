@@ -2,8 +2,8 @@
 //! `MAX`, their `DISTINCT` forms and `STRING_AGG` (ADR-0062), one implementation for both
 //! engines.
 
+use rizzdb_core::FxSet;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use rizzdb_core::ast::AggFunc;
 use rizzdb_core::ctx::Reservation;
@@ -199,9 +199,9 @@ impl AggState {
 #[derive(Clone)]
 enum Kind {
     Count(i64),
-    CountDistinct(HashSet<SqlSetKey>),
+    CountDistinct(FxSet<SqlSetKey>),
     Sum {
-        distinct: Option<HashSet<SqlSetKey>>,
+        distinct: Option<FxSet<SqlSetKey>>,
         acc: Option<Value>,
         /// Every input so far was `Int64`: the sum is `int8` and may pass `i64` only on the way
         /// (ADR-0058, amended).
@@ -211,7 +211,7 @@ enum Kind {
         out_type: Option<DataType>,
     },
     Avg {
-        distinct: Option<HashSet<SqlSetKey>>,
+        distinct: Option<FxSet<SqlSetKey>>,
         acc: AvgAcc,
         /// The argument's static type: a decimal average has the scale `AVG` of it states.
         input: Option<DataType>,
@@ -223,14 +223,14 @@ enum Kind {
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
     ArrayAgg {
-        distinct: Option<HashSet<SqlSetKey>>,
+        distinct: Option<FxSet<SqlSetKey>>,
         order: Vec<rizzdb_core::ast::Order>,
         items: Vec<(Value, Vec<Value>)>,
         elem_is_array: bool,
         elem_type: Option<rizzdb_core::ArrayElemType>,
     },
     StringAgg {
-        distinct: Option<HashSet<String>>,
+        distinct: Option<FxSet<String>>,
         buf: Option<String>,
         order: Vec<rizzdb_core::ast::Order>,
         ordered: Vec<(String, Option<String>, Vec<Value>)>,
@@ -249,7 +249,7 @@ impl Kind {
     fn new(func: AggFunc) -> Self {
         match func {
             AggFunc::Count => Self::Count(0),
-            AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
+            AggFunc::CountDistinct => Self::CountDistinct(FxSet::new()),
             AggFunc::Sum => Self::Sum {
                 distinct: None,
                 acc: None,
@@ -257,7 +257,7 @@ impl Kind {
                 out_type: None,
             },
             AggFunc::SumDistinct => Self::Sum {
-                distinct: Some(HashSet::new()),
+                distinct: Some(FxSet::new()),
                 acc: None,
                 ints: true,
                 out_type: None,
@@ -268,7 +268,7 @@ impl Kind {
                 input: None,
             },
             AggFunc::AvgDistinct => Self::Avg {
-                distinct: Some(HashSet::new()),
+                distinct: Some(FxSet::new()),
                 acc: AvgAcc::default(),
                 input: None,
             },
@@ -290,7 +290,7 @@ impl Kind {
                 elem_type: None,
             },
             AggFunc::ArrayAggDistinct => Self::ArrayAgg {
-                distinct: Some(HashSet::new()),
+                distinct: Some(FxSet::new()),
                 order: Vec::new(),
                 items: Vec::new(),
                 elem_is_array: false,
@@ -303,7 +303,7 @@ impl Kind {
                 ordered: Vec::new(),
             },
             AggFunc::StringAggDistinct => Self::StringAgg {
-                distinct: Some(HashSet::new()),
+                distinct: Some(FxSet::new()),
                 buf: None,
                 order: Vec::new(),
                 ordered: Vec::new(),
@@ -324,7 +324,7 @@ impl Kind {
             rizzdb_sql::PlanAgg::StringAgg {
                 distinct, order_by, ..
             } => Self::StringAgg {
-                distinct: distinct.then(HashSet::new),
+                distinct: distinct.then(FxSet::new),
                 buf: None,
                 order: order_by.iter().map(|o| o.order).collect(),
                 ordered: Vec::new(),

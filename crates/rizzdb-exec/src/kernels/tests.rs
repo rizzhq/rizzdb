@@ -297,7 +297,7 @@ fn the_table_of_groups_equals_a_map() {
     for _ in 0..40 {
         let mut table = GroupTable::default();
         let mut keys: Vec<(u64, u64)> = Vec::new(); // (hash, key), by group
-        let mut map: std::collections::HashMap<(u64, u64), u32> = Default::default();
+        let mut map: rizzdb_core::FxMap<(u64, u64), u32> = Default::default();
         assert_eq!(table.find(7, |_| true), None);
         let low_bits = rng.random_range(1..12);
         for _ in 0..rng.random_range(0..3000) {

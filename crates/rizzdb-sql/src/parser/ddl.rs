@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
             let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
             let mut type_bounds: Vec<(String, ColumnTypeBound)> = Vec::new();
             let mut auto_sequences: Vec<AutoSequenceCol> = Vec::new();
-            let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut seen_cols: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
             let mut constraint_count = 0usize;
             loop {
                 self.bump_nodes(1)?;

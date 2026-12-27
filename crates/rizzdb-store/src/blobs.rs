@@ -1,6 +1,7 @@
 //! Out-of-row blob catalog and pure row-blob helpers (`ADR-0089`).
 
-use std::collections::{BTreeMap, HashSet};
+use rizzdb_core::FxSet;
+use std::collections::BTreeMap;
 
 use rizzdb_core::{
     BlobKind, BlobReader, ColumnId, Error, MAX_VALUE_BYTES, Result, Row, TableDef, Timestamp, Value,
@@ -278,7 +279,7 @@ impl BlobCatalog {
     }
 
     /// Returns committed `BlobEntry` records for `ids` known to this catalog (in `FileId` order).
-    pub fn entries_for_ids(&self, ids: &HashSet<FileId>) -> Vec<BlobEntry> {
+    pub fn entries_for_ids(&self, ids: &FxSet<FileId>) -> Vec<BlobEntry> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -347,7 +348,7 @@ impl BlobCatalog {
     /// blob ids whose `observed_dead_ts <= safe_ts` (eligible for `EditOp::RemoveBlobs`).
     pub fn collect_reclaimable(
         &self,
-        live_ids: &HashSet<FileId>,
+        live_ids: &FxSet<FileId>,
         scan_ts: Timestamp,
         safe_ts: Timestamp,
         manifested: &BTreeMap<FileId, BlobEntry>,
@@ -396,8 +397,8 @@ impl BlobCatalog {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use rizzdb_core::FxMap;
     use std::borrow::Cow;
-    use std::collections::HashMap;
 
     use rizzdb_core::{
         BlobRef, ColumnDef, DataType, Evolution, Json, TableConstraints, TableId, TableStorage,
@@ -406,7 +407,7 @@ mod tests {
 
     use super::*;
 
-    struct MapBlobReader(HashMap<(u64, u64), Value>);
+    struct MapBlobReader(FxMap<(u64, u64), Value>);
 
     impl BlobReader for MapBlobReader {
         fn read_blob(&self, _kind: BlobKind, bref: BlobRef) -> Result<Value> {
@@ -512,7 +513,7 @@ mod tests {
             len: 3,
             crc: 2,
         };
-        let mut map = HashMap::new();
+        let mut map = FxMap::new();
         map.insert((10, 16), Value::text("hello"));
         map.insert((10, 64), Value::Bytes(vec![9, 8, 7].into()));
         let reader = MapBlobReader(map);
@@ -570,7 +571,7 @@ mod tests {
         assert_eq!(cat.pending_add_entries(), vec![b1, b2]);
         assert_eq!(cat.all_entries(), vec![b1, b2]);
 
-        let ids: HashSet<FileId> = [FileId(11), FileId(99)].into_iter().collect();
+        let ids: FxSet<FileId> = [FileId(11), FileId(99)].into_iter().collect();
         assert_eq!(cat.entries_for_ids(&ids), vec![b2]);
         assert_eq!(cat.entries_up_to(Timestamp::new(5)), vec![b1]);
         assert_eq!(cat.entries_up_to(Timestamp::new(8)), vec![b1, b2]);
@@ -586,7 +587,7 @@ mod tests {
             [(FileId(10), b1), (FileId(11), b2), (FileId(12), b3)]
                 .into_iter()
                 .collect();
-        let live: HashSet<FileId> = [FileId(11)].into_iter().collect();
+        let live: FxSet<FileId> = [FileId(11)].into_iter().collect();
 
         // While a backup GC hold is active, nothing is reclaimable.
         let hold = cat.acquire_gc_hold();

@@ -522,8 +522,7 @@ impl Sub {
         mut held: rizzdb_core::ctx::Reservation<'a>,
     ) -> Result<SubEval<'a>> {
         let mut vals = Vec::new();
-        let mut seen: std::collections::HashSet<rizzdb_core::SqlSetKey> =
-            std::collections::HashSet::new();
+        let mut seen: rizzdb_core::FxSet<rizzdb_core::SqlSetKey> = rizzdb_core::FxSet::new();
         let mut has_null = false;
         let mut spill_oom: Option<Option<Error>> = None;
         let mut max_batch_bytes = 0usize;

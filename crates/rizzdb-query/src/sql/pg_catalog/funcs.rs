@@ -1,6 +1,6 @@
 //! PostgreSQL catalog helper functions (`pg_get_indexdef`, `pg_get_constraintdef`, `CatalogFnSnapshot`).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::{ColumnId, ForeignKeyAction, IndexDef, TableDef, TableId, Value};
 
@@ -145,19 +145,19 @@ pub(super) fn format_fk_constraintdef(
 /// `pg_table_is_visible`, `current_schema(s)`, `pg_get_serial_sequence`, and sequence functions
 /// (ADR-0057).
 pub(in crate::sql) struct CatalogFnSnapshot {
-    constraint_defs: HashMap<i64, String>,
-    index_defs: HashMap<i64, String>,
-    index_cols: HashMap<i64, Vec<String>>,
+    constraint_defs: FxMap<i64, String>,
+    index_defs: FxMap<i64, String>,
+    index_cols: FxMap<i64, Vec<String>>,
     /// OID -> canonical internal key (`"tbl"` in `public`, `"schema.tbl"` otherwise).
-    table_names: HashMap<i64, String>,
+    table_names: FxMap<i64, String>,
     /// OID -> `(schema_lower, bare_name_lower)` for tables, views, sequences, and indexes.
-    rel_schemas: HashMap<i64, (String, String)>,
+    rel_schemas: FxMap<i64, (String, String)>,
     /// Live user schemas (excluding implicit `public`).
     schemas: Vec<String>,
     /// Session `search_path` list.
     search_path: Vec<String>,
     /// `(table_key_lower, col_lower)` -> canonical sequence key for `pg_get_serial_sequence`.
-    serial_sequences: HashMap<(String, String), String>,
+    serial_sequences: FxMap<(String, String), String>,
     /// Live sequence keys (lowercased) for name resolution.
     seq_keys: std::collections::BTreeSet<String>,
     /// `'static` handle to advance/set sequences against the transaction.
@@ -169,14 +169,14 @@ pub(in crate::sql) struct CatalogFnSnapshot {
 impl Default for CatalogFnSnapshot {
     fn default() -> Self {
         Self {
-            constraint_defs: HashMap::new(),
-            index_defs: HashMap::new(),
-            index_cols: HashMap::new(),
-            table_names: HashMap::new(),
-            rel_schemas: HashMap::new(),
+            constraint_defs: FxMap::new(),
+            index_defs: FxMap::new(),
+            index_cols: FxMap::new(),
+            table_names: FxMap::new(),
+            rel_schemas: FxMap::new(),
             schemas: Vec::new(),
             search_path: vec!["public".to_owned()],
-            serial_sequences: HashMap::new(),
+            serial_sequences: FxMap::new(),
             seq_keys: std::collections::BTreeSet::new(),
             seq_accessor: None,
             // lock: leaf (held only to read/update per-session currval/lastval map)
@@ -194,7 +194,7 @@ impl CatalogFnSnapshot {
         let views = reader.live_views();
         let sequences = reader.live_sequences();
         let schemas = reader.live_schemas();
-        let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
+        let by_id: FxMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
         let mut snap = CatalogFnSnapshot {
             schemas,
             seq_accessor: reader.sequence_accessor(),

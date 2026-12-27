@@ -23,8 +23,8 @@ use super::{Source, marked, walk};
 
 const MANDATORY_METHODS: [&str; 3] = ["reserve_mandatory", "grow_mandatory", "resize_mandatory"];
 
-const RAW_COLLECTION_TYPES: [&str; 6] = [
-    "Vec", "HashMap", "BTreeMap", "VecDeque", "HashSet", "BTreeSet",
+const RAW_COLLECTION_TYPES: [&str; 8] = [
+    "Vec", "HashMap", "BTreeMap", "VecDeque", "HashSet", "BTreeSet", "FxMap", "FxSet",
 ];
 
 fn statement_start(t: &[Tok], i: usize) -> usize {
@@ -372,7 +372,7 @@ pub(crate) fn untracked_struct_collections(src: &Source) -> BTreeSet<usize> {
     visitor.hits
 }
 
-const WITH_CAPACITY_TYPES: [&str; 3] = ["Vec", "VecDeque", "HashMap"];
+const WITH_CAPACITY_TYPES: [&str; 4] = ["Vec", "VecDeque", "HashMap", "FxMap"];
 
 fn is_upper_const_ident(ident: &syn::Ident) -> bool {
     let s = ident.to_string();

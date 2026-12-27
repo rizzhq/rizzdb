@@ -329,7 +329,7 @@ fn fuzz_sql_str(sql: &str) {
     struct FuzzCatalog {
         items: TableDef,
         orders: TableDef,
-        views: std::collections::HashMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
+        views: rizzdb_core::FxMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
     }
 
     impl CatalogLookup for FuzzCatalog {
@@ -486,7 +486,7 @@ fn fuzz_sql_str(sql: &str) {
             evolution: Evolution::default(),
             constraints: Default::default(),
         };
-        let mut views = std::collections::HashMap::new();
+        let mut views = rizzdb_core::FxMap::new();
         for level in 0..15u32 {
             let name = format!("v{level}");
             let next = format!("v{}", level + 1);
@@ -576,7 +576,7 @@ mod tests {
     fn binder_rejects_exponential_view_dag_and_respects_cancellation() {
         struct DagCatalog {
             base: TableDef,
-            views: std::collections::HashMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
+            views: rizzdb_core::FxMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
         }
         impl CatalogLookup for DagCatalog {
             fn table_id(&self, name: &str) -> Result<TableId> {
@@ -614,7 +614,7 @@ mod tests {
             evolution: Evolution::default(),
             constraints: Default::default(),
         };
-        let mut views = std::collections::HashMap::new();
+        let mut views = rizzdb_core::FxMap::new();
         for level in 0..14u32 {
             let name = format!("v{level}");
             let next = format!("v{}", level + 1);

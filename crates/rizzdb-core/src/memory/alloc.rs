@@ -908,6 +908,13 @@ impl<T> TrackedVec<T> {
         }
     }
 
+    /// Creates an empty unbounded tracked vector (backed by an empty [`SharedResources`]), useful
+    /// when deterministic layout/API is desired outside a budgeted query or engine manager.
+    #[must_use]
+    pub fn new_unbounded() -> Self {
+        Self::new_query(SharedResources::default())
+    }
+
     /// Creates a vector with at least `capacity` elements reserved against `manager` / `class`.
     ///
     /// # Errors
@@ -1329,6 +1336,127 @@ impl<'a, T> IntoIterator for &'a mut TrackedVec<T> {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.inner.iter_mut()
+    }
+}
+
+/// Private UTF-8 invariant core for [`super::TrackedString`] keeping the sole `from_utf8_unchecked`
+/// call inside `memory/alloc.rs` (`ADR-0113`).
+pub(super) struct TrackedUtf8 {
+    bytes: TrackedVec<u8>,
+}
+
+impl TrackedUtf8 {
+    #[inline]
+    pub(super) fn from_empty(bytes: TrackedVec<u8>) -> Self {
+        assert!(
+            bytes.is_empty(),
+            "TrackedUtf8::from_empty requires an empty buffer"
+        );
+        Self { bytes }
+    }
+
+    pub(super) fn from_utf8(
+        bytes: TrackedVec<u8>,
+    ) -> std::result::Result<Self, (TrackedVec<u8>, std::str::Utf8Error)> {
+        match std::str::from_utf8(bytes.as_slice()) {
+            Ok(_) => Ok(Self { bytes }),
+            Err(err) => Err((bytes, err)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        // SAFETY: `TrackedUtf8` only accepts empty buffers, UTF-8 validated buffers, `&str`
+        // appends, and char-boundary truncations/pops, so `self.bytes` is always valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(self.bytes.as_slice()) }
+    }
+
+    #[inline]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    #[inline]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.bytes.allocated_bytes()
+    }
+
+    #[inline]
+    pub(super) fn try_reserve(&mut self, additional: usize) -> Result<()> {
+        self.bytes.try_reserve(additional)
+    }
+
+    #[inline]
+    pub(super) fn try_reserve_exact(&mut self, additional: usize) -> Result<()> {
+        self.bytes.try_reserve_exact(additional)
+    }
+
+    #[inline]
+    pub(super) fn try_reserve_or_full(&mut self, additional: usize) -> Result<bool> {
+        self.bytes.try_reserve_or_full(additional)
+    }
+
+    #[inline]
+    pub(super) fn try_push_str(&mut self, s: &str) -> Result<()> {
+        self.bytes.try_extend_from_slice(s.as_bytes())
+    }
+
+    #[inline]
+    pub(super) fn try_push_str_or_full(&mut self, s: &str) -> Result<bool> {
+        self.bytes.try_extend_from_slice_or_full(s.as_bytes())
+    }
+
+    #[inline]
+    pub(super) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            bytes: self.bytes.try_clone()?,
+        })
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    #[inline]
+    pub(super) fn truncate(&mut self, new_len: usize) {
+        if new_len < self.bytes.len() {
+            assert!(self.as_str().is_char_boundary(new_len));
+            self.bytes.truncate(new_len);
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<char> {
+        let ch = self.as_str().chars().next_back()?;
+        let new_len = self.bytes.len() - ch.len_utf8();
+        self.bytes.truncate(new_len);
+        Some(ch)
+    }
+
+    #[inline]
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+    }
+
+    #[inline]
+    pub(super) fn clear_and_release(&mut self) {
+        self.bytes.clear_and_release();
+    }
+
+    #[inline]
+    pub(super) fn into_bytes(self) -> TrackedVec<u8> {
+        self.bytes
     }
 }
 

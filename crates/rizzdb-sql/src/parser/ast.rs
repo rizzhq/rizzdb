@@ -769,10 +769,10 @@ impl Drop for SqlExpr {
 #[derive(Debug)]
 pub struct InValueSet {
     values: Vec<Value>,
-    hashed: std::collections::HashSet<rizzdb_core::SqlSetKey>,
+    hashed: rizzdb_core::FxSet<rizzdb_core::SqlSetKey>,
     /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
     /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
-    dec_as_f64: std::sync::OnceLock<std::collections::HashSet<rizzdb_core::F64>>,
+    dec_as_f64: std::sync::OnceLock<rizzdb_core::FxSet<rizzdb_core::F64>>,
     data_type: Option<DataType>,
     has_null: bool,
 }
@@ -790,7 +790,7 @@ impl InValueSet {
     pub fn new(data_type: Option<DataType>) -> Self {
         Self {
             values: Vec::new(),
-            hashed: std::collections::HashSet::new(),
+            hashed: rizzdb_core::FxSet::new(),
             dec_as_f64: std::sync::OnceLock::new(),
             data_type,
             has_null: false,

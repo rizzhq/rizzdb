@@ -9,7 +9,8 @@
 //! with an entry in the generation, set before the root covering the entry is published) lets
 //! a fetch skip the runs for rows the log does not hold.
 
-use std::collections::{BTreeSet, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -404,7 +405,7 @@ pub struct DeltaWriter {
     runs: Arc<[Arc<SortedRun>]>,
     text: ArenaWriter<Arc<str>>,
     /// Strings interned: arena index.
-    text_codes: HashMap<Arc<str>, u64>,
+    text_codes: FxMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
     bytes: ArenaWriter<Arc<[u8]>>,
     i128s: ArenaWriter<i128>,
@@ -447,7 +448,7 @@ impl DeltaWriter {
             tail: Vec::new(),
             runs: Arc::new([]),
             text: ArenaWriter::new(chunk_entries),
-            text_codes: HashMap::new(),
+            text_codes: FxMap::new(),
             json: ArenaWriter::new(chunk_entries),
             bytes: ArenaWriter::new(chunk_entries),
             i128s: ArenaWriter::new(chunk_entries),

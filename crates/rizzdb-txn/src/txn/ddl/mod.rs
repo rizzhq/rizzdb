@@ -12,7 +12,8 @@
 //! one `CatalogChange::Batch` WAL v7 frame; mixed DDL+DML transactions commit in one
 //! `KIND_CATALOG_AND_COMMIT` WAL frame and raise `visible_ts` atomically past both records.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use rizzdb_core::{FxMap, FxSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,7 +75,7 @@ pub(crate) struct StagedCatalog {
     pub(crate) unique_index_tables: BTreeSet<TableId>,
     /// Committed non-NULL unique-index tuples scanned when staging `CREATE UNIQUE INDEX` on an
     /// existing table, keyed by `(index_id, encoded_prefix) -> committed owner RowId`.
-    pub(crate) staged_unique_existing: HashMap<(IndexId, Key), RowId>,
+    pub(crate) staged_unique_existing: FxMap<(IndexId, Key), RowId>,
     /// Cumulative estimated heap bytes retained across all entries in `staged_unique_existing`.
     pub(crate) staged_unique_bytes: usize,
     /// Engine `MemoryManager` (`TxnSpill`) reservation tracking `staged_unique_existing` bytes
@@ -300,7 +301,7 @@ impl<'e> Txn<'e> {
                 ops: Vec::new(),
                 created_tables: BTreeSet::new(),
                 unique_index_tables: BTreeSet::new(),
-                staged_unique_existing: HashMap::new(),
+                staged_unique_existing: FxMap::new(),
                 staged_unique_bytes: 0,
                 staged_unique_guard: rizzdb_core::MemoryGuard::empty(
                     Arc::clone(&self.engine.lsm_env.memory),

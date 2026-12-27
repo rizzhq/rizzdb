@@ -162,8 +162,7 @@ fn run_from(
         let mut attempted = c.current().clone();
         let applies = edit.apply_to(&mut attempted).is_ok();
         let new_files: Vec<(FileId, FileKind)> = {
-            let before: std::collections::HashSet<_> =
-                c.current().files().map(|(_, f)| f.id).collect();
+            let before: rizzdb_core::FxSet<_> = c.current().files().map(|(_, f)| f.id).collect();
             attempted
                 .files()
                 .filter(|(_, f)| !before.contains(&f.id))

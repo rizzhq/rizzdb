@@ -7,8 +7,9 @@
 //! - [`hash_key_values`] / [`partition_of`]: canonical `SqlSetKey` hashing shared by distinct,
 //!   partitioned hash aggregate, and Grace hash join.
 
+use rizzdb_core::FxSet;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 use std::hash::{Hash, Hasher};
 
 use rizzdb_core::ast::Order;
@@ -1040,7 +1041,7 @@ enum DistinctPart<'a> {
     /// Streaming rows from one hash partition while inserting into an in-memory `HashSet`.
     Hash {
         reader: OwnedSpillReader,
-        seen: HashSet<Vec<SqlSetKey>>,
+        seen: FxSet<Vec<SqlSetKey>>,
         held: Reservation<'a>,
         depth: usize,
     },
@@ -1077,7 +1078,7 @@ impl<'a> SpilledDistinctIter<'a> {
     pub(crate) fn new(
         visible: usize,
         types: Vec<DataType>,
-        emitted_keys: HashSet<Vec<SqlSetKey>>,
+        emitted_keys: FxSet<Vec<SqlSetKey>>,
         buffered_batch: Option<(&ResultBatch, usize)>,
         remaining: &mut dyn Iterator<Item = Result<ResultBatch>>,
         rc: &'a dyn Resources,
@@ -1147,7 +1148,7 @@ impl<'a> SpilledDistinctIter<'a> {
         let reader = sf.into_reader()?;
         self.current = Some(DistinctPart::Hash {
             reader,
-            seen: HashSet::new(),
+            seen: FxSet::new(),
             held: Reservation::new(self.rc),
             depth,
         });
@@ -1159,7 +1160,7 @@ impl<'a> SpilledDistinctIter<'a> {
     /// drained and dropped so peak RSS never doubles during the transition (`ADR-0080`).
     fn repartition_current(
         &mut self,
-        seen: HashSet<Vec<SqlSetKey>>,
+        seen: FxSet<Vec<SqlSetKey>>,
         mut reader: OwnedSpillReader,
         held: Reservation<'a>,
         trigger_emitted: bool,

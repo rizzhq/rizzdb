@@ -841,7 +841,7 @@ mod tests {
     fn random_cancel_keys_are_nonzero_and_unpredictable() {
         let keys: Vec<u32> = (0..32).map(|_| random_cancel_key()).collect();
         assert!(keys.iter().all(|&k| k != 0));
-        let unique: std::collections::HashSet<u32> = keys.iter().copied().collect();
+        let unique: rizzdb_core::FxSet<u32> = keys.iter().copied().collect();
         assert!(unique.len() >= 30, "keys should be random: {keys:?}");
     }
 

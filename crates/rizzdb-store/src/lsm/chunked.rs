@@ -8,8 +8,9 @@
 //! any non-empty pre-commit memtable (`< commit_ts`) is frozen and flushed first so every
 //! installed L0 run strictly preserves L0 timestamp order.
 
+use rizzdb_core::{FxMap, FxSet};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rizzdb_core::{Error, IndexId, Result, Timestamp};
@@ -445,9 +446,9 @@ pub struct ChunkedL0Builder {
     target_bytes: u64,
     row_writer: Option<RunWriter>,
     row_runs: Vec<RunRef>,
-    index_sorters: HashMap<IndexId, ChunkedIndexSorter>,
+    index_sorters: FxMap<IndexId, ChunkedIndexSorter>,
     files: Vec<FileId>,
-    blob_ids: HashSet<FileId>,
+    blob_ids: FxSet<FileId>,
     max_seq: u64,
     added_live_bytes: u64,
     removed_prev_bytes: u64,
@@ -564,7 +565,7 @@ impl LsmAuthority {
                     .reserve_mandatory(rizzdb_core::MemoryClass::MaintenanceRecovery, min_total)
             }
         };
-        let mut index_sorters = HashMap::with_capacity(attached.len());
+        let mut index_sorters = FxMap::with_capacity(attached.len());
         for idx_id in attached {
             index_sorters.insert(
                 idx_id,
@@ -588,7 +589,7 @@ impl LsmAuthority {
             row_runs: Vec::new(),
             index_sorters,
             files: Vec::new(),
-            blob_ids: HashSet::new(),
+            blob_ids: FxSet::new(),
             max_seq: 0,
             added_live_bytes: 0,
             removed_prev_bytes: 0,
@@ -812,7 +813,7 @@ impl ChunkedL0Builder {
                 .collect();
             let mut needed_blob_ids = self.blob_ids.clone();
             if !d.uninstalled.is_empty() {
-                let uninstalled_run_ids: HashSet<FileId> = d
+                let uninstalled_run_ids: FxSet<FileId> = d
                     .uninstalled
                     .iter()
                     .flat_map(|u| u.runs.iter())

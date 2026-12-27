@@ -4,8 +4,9 @@
 //! Both `writes` and `spilled` are private to this module so no read, scan, index, facet, or FK
 //! path can inspect only in-memory writes while silently bypassing spilled runs.
 
+use rizzdb_core::FxMap;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rizzdb_core::{Key, Result, RowId, TableId, TxnId};
@@ -285,7 +286,7 @@ impl WriteOverlay {
         &mut self,
         pool: Arc<rizzdb_log::FilePool>,
         txn_id: TxnId,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
     ) -> Result<()> {
         let spilled = self
             .spilled
@@ -297,7 +298,7 @@ impl WriteOverlay {
         &mut self,
         pool: Arc<rizzdb_log::FilePool>,
         txn_id: TxnId,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
         min_write_merge: usize,
         min_key_merge: usize,
     ) -> Result<()> {
@@ -309,7 +310,7 @@ impl WriteOverlay {
 
     pub(super) fn materialize_into_mem(
         &mut self,
-        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
         max_bytes: usize,
     ) -> Result<Option<usize>> {
         let Some(spilled) = self.spilled.as_ref() else {

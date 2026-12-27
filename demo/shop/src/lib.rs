@@ -3,6 +3,7 @@
 //!
 //! Dogfoods RizzDB across OLTP (transactional checkout, order lifecycle, inventory), faceted
 //! catalog search + BM25 full-text search, SQL analytics, and observability.
+#![allow(clippy::disallowed_types)] // Demo HTTP web app outside deterministic engine core (ADR-0011)
 
 pub mod facets;
 pub mod http_server;

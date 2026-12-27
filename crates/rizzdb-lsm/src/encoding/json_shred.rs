@@ -124,8 +124,8 @@ impl ValueChunk {
                     let mut tmp = Column::with_capacity(sc.data_type, j_end - j_start);
                     sc.chunk
                         .decode_range_with_blobs(j_start..j_end, &mut tmp, None, blobs)?;
-                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
-                        std::collections::HashMap::new();
+                    let mut memo: rizzdb_core::FxMap<(usize, usize), Value> =
+                        rizzdb_core::FxMap::new();
                     let mut lj = 0usize;
                     for i in r {
                         if !self.is_valid(i) {
@@ -151,8 +151,8 @@ impl ValueChunk {
                     };
                     let mut tmp = Column::with_capacity(DataType::Json, j_end - j_start);
                     res_chunk.decode_range_with_blobs(j_start..j_end, &mut tmp, None, blobs)?;
-                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
-                        std::collections::HashMap::new();
+                    let mut memo: rizzdb_core::FxMap<(usize, usize), Value> =
+                        rizzdb_core::FxMap::new();
                     let mut lj = 0usize;
                     for i in r {
                         if !self.is_valid(i) {
@@ -172,8 +172,7 @@ impl ValueChunk {
         }
         let mut raw = Column::with_capacity(DataType::Json, r.len());
         self.decode_range_with_blobs(r, &mut raw, None, blobs)?;
-        let mut memo: std::collections::HashMap<(usize, usize), Value> =
-            std::collections::HashMap::new();
+        let mut memo: rizzdb_core::FxMap<(usize, usize), Value> = rizzdb_core::FxMap::new();
         for idx in 0..raw.len() {
             let v = raw.get(idx);
             push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
@@ -232,8 +231,8 @@ impl ValueChunk {
                     }
                     let mut tmp = Column::with_capacity(sc.data_type, data_sel.len());
                     sc.chunk.gather_with_blobs(&data_sel, &mut tmp, blobs)?;
-                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
-                        std::collections::HashMap::new();
+                    let mut memo: rizzdb_core::FxMap<(usize, usize), Value> =
+                        rizzdb_core::FxMap::new();
                     let mut lj = 0usize;
                     for &slot in sel {
                         if !self.is_valid(slot as usize) {
@@ -266,8 +265,8 @@ impl ValueChunk {
                     }
                     let mut tmp = Column::with_capacity(DataType::Json, data_sel.len());
                     res_chunk.gather_with_blobs(&data_sel, &mut tmp, blobs)?;
-                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
-                        std::collections::HashMap::new();
+                    let mut memo: rizzdb_core::FxMap<(usize, usize), Value> =
+                        rizzdb_core::FxMap::new();
                     let mut lj = 0usize;
                     for &slot in sel {
                         if !self.is_valid(slot as usize) {
@@ -287,8 +286,7 @@ impl ValueChunk {
         }
         let mut raw = Column::with_capacity(DataType::Json, sel.len());
         self.gather_with_blobs(sel, &mut raw, blobs)?;
-        let mut memo: std::collections::HashMap<(usize, usize), Value> =
-            std::collections::HashMap::new();
+        let mut memo: rizzdb_core::FxMap<(usize, usize), Value> = rizzdb_core::FxMap::new();
         for idx in 0..raw.len() {
             let v = raw.get(idx);
             push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
@@ -439,7 +437,7 @@ fn value_heap_bytes(v: &Value) -> usize {
 fn push_coerced_bounded(
     v: &Value,
     target: DataType,
-    memo: &mut std::collections::HashMap<(usize, usize), Value>,
+    memo: &mut rizzdb_core::FxMap<(usize, usize), Value>,
     sink: &mut crate::decode_sink::BoundedDecodeSink,
     out: &mut Column,
 ) -> Result<(), String> {
@@ -474,7 +472,7 @@ fn push_extracted_bounded(
     v: &Value,
     norm: &str,
     target: DataType,
-    memo: &mut std::collections::HashMap<(usize, usize), Value>,
+    memo: &mut rizzdb_core::FxMap<(usize, usize), Value>,
     sink: &mut crate::decode_sink::BoundedDecodeSink,
     out: &mut Column,
 ) -> Result<(), String> {

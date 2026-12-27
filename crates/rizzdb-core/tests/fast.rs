@@ -134,3 +134,100 @@ fn streaming_json_validation_and_extraction_use_o_depth_heap() {
     drop(tape);
     assert_eq!(mem.used(MemoryClass::Query), 0);
 }
+
+#[test]
+fn tracked_collections_exact_counting_alloc_and_determinism() {
+    use rizzdb_core::{
+        Error, MemoryShares, TrackedArc, TrackedHashMap, TrackedHashSet, TrackedString,
+    };
+
+    // Warm up TLS slot once.
+    let _ = measure_thread_alloc(|| {});
+
+    // 1. TrackedString: exact 0 B drift vs CountingAlloc.
+    let mem = MemoryManager::with_shares(1 << 20, MemoryShares::unlimited().with_query(64 * 1024));
+    let (s, snap) = measure_thread_alloc(|| {
+        let mut s = TrackedString::try_with_capacity(128, Arc::clone(&mem), MemoryClass::Query)
+            .expect("fit");
+        for i in 0..40 {
+            s.try_push_str("rizzdb-").expect("fit");
+            if i % 5 == 0 {
+                s.try_push('⚡').expect("fit");
+            }
+        }
+        s
+    });
+    assert_eq!(snap.live_bytes as usize, s.allocated_bytes());
+    assert_eq!(mem.used(MemoryClass::Query) as usize, s.allocated_bytes());
+    drop(s);
+    assert_eq!(mem.used(MemoryClass::Query), 0);
+
+    // 2. TrackedHashMap: exact 0 B drift vs CountingAlloc + identical deterministic iteration order.
+    let ((m1, m2), snap) = measure_thread_alloc(|| {
+        let mut m1 = TrackedHashMap::<u64, u64>::new(Arc::clone(&mem), MemoryClass::Query);
+        let mut m2 = TrackedHashMap::<u64, u64>::new(Arc::clone(&mem), MemoryClass::Query);
+        for i in 0..500u64 {
+            assert_eq!(
+                m1.try_insert(i.wrapping_mul(2654435761), i).expect("fit"),
+                None
+            );
+            assert_eq!(
+                m2.try_insert(i.wrapping_mul(2654435761), i).expect("fit"),
+                None
+            );
+        }
+        (m1, m2)
+    });
+    let expected_map_bytes = m1.allocated_bytes() + m2.allocated_bytes();
+    assert_eq!(
+        snap.live_bytes as usize, expected_map_bytes,
+        "TrackedHashMap ctrl+slots must match CountingAlloc to the exact byte"
+    );
+    assert_eq!(mem.used(MemoryClass::Query) as usize, expected_map_bytes);
+    let seq1: Vec<(u64, u64)> = m1.iter().map(|(&k, &v)| (k, v)).collect();
+    let seq2: Vec<(u64, u64)> = m2.iter().map(|(&k, &v)| (k, v)).collect();
+    assert_eq!(
+        seq1, seq2,
+        "TrackedHashMap iteration order must be deterministic"
+    );
+    drop(m1);
+    drop(m2);
+    assert_eq!(mem.used(MemoryClass::Query), 0);
+
+    // 3. TrackedHashSet: exact 0 B drift vs CountingAlloc.
+    let (set, snap) = measure_thread_alloc(|| {
+        let mut set = TrackedHashSet::<u64>::new(Arc::clone(&mem), MemoryClass::Query);
+        for i in 0..300u64 {
+            assert!(set.try_insert(i).expect("fit"));
+        }
+        set
+    });
+    assert_eq!(snap.live_bytes as usize, set.allocated_bytes());
+    assert_eq!(mem.used(MemoryClass::Query) as usize, set.allocated_bytes());
+    drop(set);
+    assert_eq!(mem.used(MemoryClass::Query), 0);
+
+    // 4. TrackedArc: exact 0 B drift vs CountingAlloc + OOM allocates 0 heap bytes.
+    let (arc, snap) = measure_thread_alloc(|| {
+        TrackedArc::try_new([42u64; 8], Arc::clone(&mem), MemoryClass::Query).expect("fit")
+    });
+    assert_eq!(
+        snap.live_bytes as usize,
+        arc.allocated_bytes(),
+        "TrackedArc must match CountingAlloc ArcInner layout to the exact byte"
+    );
+    assert_eq!(mem.used(MemoryClass::Query) as usize, arc.allocated_bytes());
+    drop(arc);
+    assert_eq!(mem.used(MemoryClass::Query), 0);
+
+    let tiny = MemoryManager::with_shares(1 << 20, MemoryShares::unlimited().with_query(8));
+    let (res, snap) = measure_thread_alloc(|| {
+        TrackedArc::try_new([1u64; 8], Arc::clone(&tiny), MemoryClass::Query)
+    });
+    assert!(matches!(res, Err(Error::MemoryBudgetExceeded { .. })));
+    assert_eq!(
+        snap.peak_live_bytes, 0,
+        "rejected TrackedArc::try_new must allocate 0 heap bytes"
+    );
+    assert_eq!(tiny.used(MemoryClass::Query), 0);
+}

@@ -1,6 +1,6 @@
 //! The `flush` mutex: the in-progress flush, the uninstalled flushes and the idle marks.
 
-use std::collections::HashSet;
+use rizzdb_core::FxSet;
 
 use rizzdb_core::{Result, Timestamp};
 use rizzdb_log::Checkpointer;
@@ -60,13 +60,13 @@ pub(super) struct FlushState {
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct IdleMarks {
     /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
-    flushed: std::collections::HashMap<Tree, u64>,
+    flushed: rizzdb_core::FxMap<Tree, u64>,
     /// The trees an explicit
     /// `Engine::checkpoint_flushing` marked idle. Such a tree counts as idle without the
     /// volume interval and the cost limit until its next run-writing flush, its next write
     /// (the traffic flag, seen by its next pick) or its next idle push-down from level 0,
     /// which consumes the mark: one bypass per explicit checkpoint.
-    pub(super) explicit: HashSet<Tree>,
+    pub(super) explicit: FxSet<Tree>,
 }
 
 /// `backoff × 2^(failures − 1)` after `now`.

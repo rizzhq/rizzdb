@@ -328,10 +328,7 @@ impl Gc for LsmAuthority {
         self.live_bytes.load(Ordering::Relaxed)
     }
 
-    fn collect_live_blob_ids(
-        &self,
-        out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
-    ) {
+    fn collect_live_blob_ids(&self, out: &mut rizzdb_core::FxSet<rizzdb_log::files::FileId>) {
         let root = self.load();
         for &id in root.mem.rows.blob_ids() {
             out.insert(rizzdb_log::files::FileId(id));

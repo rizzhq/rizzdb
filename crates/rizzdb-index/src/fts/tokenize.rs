@@ -376,15 +376,13 @@ pub(crate) fn parse_query(text: &str) -> ParsedQuery {
     const MAX_QUERY_FREE_TOKENS: usize = 64;
     const MAX_QUERY_PHRASES: usize = 32;
     const MAX_PHRASE_TERMS: usize = 32;
-    let mut seen_free: std::collections::HashSet<(String, bool, bool)> =
-        std::collections::HashSet::with_capacity(
-            parsed.free_tokens.len().min(MAX_QUERY_FREE_TOKENS),
-        );
+    let mut seen_free: rizzdb_core::FxSet<(String, bool, bool)> =
+        rizzdb_core::FxSet::with_capacity(parsed.free_tokens.len().min(MAX_QUERY_FREE_TOKENS));
     parsed
         .free_tokens
         .retain(|t| seen_free.len() < MAX_QUERY_FREE_TOKENS && seen_free.insert(t.clone()));
-    let mut seen_phrases: std::collections::HashSet<Vec<String>> =
-        std::collections::HashSet::with_capacity(parsed.phrases.len().min(MAX_QUERY_PHRASES));
+    let mut seen_phrases: rizzdb_core::FxSet<Vec<String>> =
+        rizzdb_core::FxSet::with_capacity(parsed.phrases.len().min(MAX_QUERY_PHRASES));
     for p in &mut parsed.phrases {
         p.truncate(MAX_PHRASE_TERMS);
     }

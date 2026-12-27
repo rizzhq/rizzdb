@@ -435,7 +435,7 @@ pub(crate) struct ServerRuntime {
     pub(crate) max_pre_auth_connections: Option<usize>,
     pub(crate) backup_root: Option<PathBuf>,
     pub(crate) allow_maintenance: bool,
-    pub(crate) active_cancels: Mutex<std::collections::HashMap<u32, (u32, Arc<AtomicBool>)>>,
+    pub(crate) active_cancels: Mutex<rizzdb_core::FxMap<u32, (u32, Arc<AtomicBool>)>>,
     pub(crate) streaming_portals: Arc<AtomicUsize>,
     pub(crate) metrics: ServerMetrics,
 }
@@ -764,7 +764,7 @@ impl Server {
             max_pre_auth_connections: config.max_pre_auth_connections,
             backup_root: config.backup_root,
             allow_maintenance: config.allow_maintenance,
-            active_cancels: Mutex::new(std::collections::HashMap::new()),
+            active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
             streaming_portals: Arc::new(AtomicUsize::new(0)),
             metrics: ServerMetrics::default(),
         });
@@ -1090,7 +1090,7 @@ pub fn fuzz_pgwire_bytes(
         max_pre_auth_connections: None,
         backup_root: None,
         allow_maintenance,
-        active_cancels: Mutex::new(std::collections::HashMap::new()),
+        active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
         streaming_portals: Arc::new(AtomicUsize::new(0)),
         metrics: ServerMetrics::default(),
     });

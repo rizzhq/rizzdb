@@ -10,7 +10,7 @@
 //! - **Probes** record, per written row and unique index, whether the uniqueness probe ran
 //!   with the index complete (ADR-0030 decision 4).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::{CatalogVersion, IndexId, Key, Row, RowId, TableDef, TableId, Value};
 
@@ -446,12 +446,12 @@ impl crate::Txn<'_> {
                 return Ok(0);
             }
             let table_def = self.def_of(table)?;
-            let mut shadowed: Option<std::collections::HashSet<RowId>> = None;
+            let mut shadowed: Option<rizzdb_core::FxSet<RowId>> = None;
             let mut own_in_range = 0u64;
             let mut budget = rizzdb_core::ReadBudget::new(self.statement());
             if self.has_writes_for_table(table) {
                 let ix = OrderedIx::new(def, table_def);
-                let mut set = std::collections::HashSet::new();
+                let mut set = rizzdb_core::FxSet::new();
                 self.for_each_table_write(table, |id, op| {
                     if !matches!(op, crate::txn::WriteOp::Cancelled) && set.insert(id) {
                         budget.grow(std::mem::size_of::<RowId>() * 2)?;
@@ -815,8 +815,8 @@ impl crate::Txn<'_> {
                     .map(|(_, id, _)| *id)
                     .collect();
                 ids.sort_unstable();
-                let mut pass: std::collections::HashSet<RowId> =
-                    std::collections::HashSet::with_capacity(ids.len());
+                let mut pass: rizzdb_core::FxSet<RowId> =
+                    rizzdb_core::FxSet::with_capacity(ids.len());
                 if !ids.is_empty() {
                     let batch = self.fetch_from_store(authority, def, &ids, predicate_columns)?;
                     let mut values = vec![Value::Null; def.columns.len()];
@@ -870,7 +870,7 @@ impl crate::Txn<'_> {
                     .collect();
                 chunk_budget.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 ids.sort_unstable();
-                let mut fetched: HashMap<RowId, Row> = HashMap::new();
+                let mut fetched: FxMap<RowId, Row> = FxMap::new();
                 let stmt = self.statement();
                 for chunk_ids in ids.chunks(batch_size) {
                     self.check_cancel()?;
@@ -1039,7 +1039,7 @@ impl crate::Txn<'_> {
                 })
                 .map(|(_, id, _)| *id)
                 .collect();
-            let mut pass: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+            let mut pass: rizzdb_core::FxSet<RowId> = rizzdb_core::FxSet::new();
             if !ids.is_empty() {
                 if predicate_columns.is_empty() {
                     let empty = Row::new(vec![Value::Null; def.columns.len()]);
@@ -1890,7 +1890,7 @@ impl crate::Txn<'_> {
         let conform = self.conformer(table)?;
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
-        let mut fetched: HashMap<RowId, Row> = HashMap::new();
+        let mut fetched: FxMap<RowId, Row> = FxMap::new();
         for chunk_ids in ids.chunks(batch.max(1)) {
             self.check_cancel()?;
             for (id, _, row) in reader
@@ -1972,7 +1972,7 @@ impl crate::Txn<'_> {
             .index_def(self.effective_catalog_version(), i)?;
         let table_def = self.def_of(table)?;
         let ix = OrderedIx::new(def, table_def);
-        let fetched: HashMap<RowId, Row> = self
+        let fetched: FxMap<RowId, Row> = self
             .reader_of(table)
             .multi_get(
                 self.snapshot.read_ts,

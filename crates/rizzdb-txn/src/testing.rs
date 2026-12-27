@@ -762,7 +762,7 @@ mod faulty {
             ts: Timestamp,
             index: IndexId,
             range: &rizzdb_core::KeyRange,
-            shadowed: Option<&std::collections::HashSet<RowId>>,
+            shadowed: Option<&rizzdb_core::FxSet<RowId>>,
             res: &dyn rizzdb_core::ctx::Resources,
         ) -> Result<u64> {
             self.faults.check_op(ReadOp::IndexScan)?;
@@ -885,10 +885,7 @@ mod faulty {
             self.faults.check_op(ReadOp::RetainedValues)?;
             self.gc.retained_values(horizon, column, default, rows, max)
         }
-        fn collect_live_blob_ids(
-            &self,
-            out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
-        ) {
+        fn collect_live_blob_ids(&self, out: &mut rizzdb_core::FxSet<rizzdb_log::files::FileId>) {
             self.gc.collect_live_blob_ids(out);
         }
     }

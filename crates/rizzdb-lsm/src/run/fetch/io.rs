@@ -1,7 +1,7 @@
 //! Run block/chunk cache access, coalesced range prefetch, verification, and block decoding.
 
+use rizzdb_core::{FxMap, FxSet};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rizzdb_core::{Error, Result, Timestamp};
@@ -783,11 +783,11 @@ impl RunHandle {
     pub(crate) fn prefetch_group_chunks(
         &self,
         items: &[(usize, ChunkId)],
-    ) -> Result<HashMap<(usize, ChunkId), Arc<CheckedChunk>>> {
+    ) -> Result<FxMap<(usize, ChunkId), Arc<CheckedChunk>>> {
         let index = self.load_index()?;
         let dir = self.load_dir_as(true)?;
-        let mut seen = HashSet::with_capacity(items.len());
-        let mut out = HashMap::with_capacity(items.len());
+        let mut seen = FxSet::with_capacity(items.len());
+        let mut out = FxMap::with_capacity(items.len());
         let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
         for &(g, c) in items {
             if !seen.insert((g, c)) {
@@ -844,7 +844,7 @@ impl RunHandle {
         bytes: Vec<u8>,
         index: &Index,
         dir: &GroupDir,
-        out: &mut HashMap<(usize, ChunkId), Arc<CheckedChunk>>,
+        out: &mut FxMap<(usize, ChunkId), Arc<CheckedChunk>>,
     ) -> Result<()> {
         let want = (span.end - span.start) as usize;
         if bytes.len() != want {
@@ -894,16 +894,16 @@ impl RunHandle {
     ) -> Result<
         Vec<(
             rizzdb_log::files::FileId,
-            HashMap<(usize, ChunkId), Arc<CheckedChunk>>,
+            FxMap<(usize, ChunkId), Arc<CheckedChunk>>,
         )>,
     > {
         if per_run.len() == 1 {
             let (run, items) = &per_run[0];
             return Ok(vec![(run.id(), run.prefetch_group_chunks(items)?)]);
         }
-        let mut maps: Vec<HashMap<(usize, ChunkId), Arc<CheckedChunk>>> = per_run
+        let mut maps: Vec<FxMap<(usize, ChunkId), Arc<CheckedChunk>>> = per_run
             .iter()
-            .map(|(_, items)| HashMap::with_capacity(items.len()))
+            .map(|(_, items)| FxMap::with_capacity(items.len()))
             .collect();
         let mut run_meta: Vec<(Arc<Index>, Arc<GroupDir>)> = Vec::with_capacity(per_run.len());
         let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
@@ -912,7 +912,7 @@ impl RunHandle {
             let index = run.load_index()?;
             let dir = run.load_dir_as(true)?;
             let out = &mut maps[run_idx];
-            let mut seen = HashSet::with_capacity(items.len());
+            let mut seen = FxSet::with_capacity(items.len());
             let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
             for &(g, c) in items {
                 if !seen.insert((g, c)) {

@@ -14,8 +14,8 @@
 //! - Wait-free O(1) `FtsSnapshot` evaluation with exact global BM25 statistics summed over
 //!   segments, exact prefix/typo/phrase parity, and 64-bit Block-Max WAND scoring.
 
+use rizzdb_core::FxMap;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -786,7 +786,7 @@ impl FtsDelta {
         let mut applied = 0u64;
 
         if strictly_unique {
-            let mut term_adds: HashMap<TermKey, Vec<BatchTermPosting>> = HashMap::new();
+            let mut term_adds: FxMap<TermKey, Vec<BatchTermPosting>> = FxMap::new();
             for ch in changes {
                 let row_id = ch.row_id;
                 let local_prev = self.remove_local_doc(row_id);
@@ -863,7 +863,7 @@ impl FtsDelta {
         &mut self,
         row_id: u64,
         doc: &PreparedFtsDoc,
-        term_adds: &mut HashMap<TermKey, Vec<BatchTermPosting>>,
+        term_adds: &mut FxMap<TermKey, Vec<BatchTermPosting>>,
     ) {
         self.written.insert(row_id);
         self.doc_lengths.insert(row_id, doc.doc_len);

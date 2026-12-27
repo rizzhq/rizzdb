@@ -5,7 +5,7 @@
 // ADR-0011 allows real threads in non-deterministic stress tests.
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -238,7 +238,7 @@ fn verify(records: &[TxnRecord]) -> Model {
             "a commit is decided at the previous timestamp"
         );
     }
-    let mut last_own: HashMap<usize, Timestamp> = HashMap::new();
+    let mut last_own: BTreeMap<usize, Timestamp> = BTreeMap::new();
     for r in records {
         let last = last_own.entry(r.thread).or_insert(Timestamp::ZERO);
         assert!(
@@ -276,7 +276,7 @@ fn verify(records: &[TxnRecord]) -> Model {
 
     let mut model = Model::new();
     model.create_table(items_table()).unwrap();
-    let mut open: HashMap<usize, ModelTxn> = HashMap::new();
+    let mut open: BTreeMap<usize, ModelTxn> = BTreeMap::new();
     for (_, i, step) in events {
         let r = &records[i];
         match step {

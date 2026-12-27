@@ -325,7 +325,7 @@ impl SelectPlan {
                         current: None,
                         env: *env,
                         storage,
-                        seen: HashSet::new(),
+                        seen: FxSet::new(),
                         held: Reservation::new(env.rc),
                         max_batch_bytes: 0,
                         spilled: None,
@@ -761,7 +761,7 @@ impl SelectPlan {
                         env,
                         storage,
                         input,
-                        seen: HashSet::new(),
+                        seen: FxSet::new(),
                         held: Reservation::new(env.rc),
                         max_batch_bytes: 0,
                         spilled: None,
@@ -789,7 +789,7 @@ impl SelectPlan {
                     env,
                     storage,
                     input: Input::Table(charged(batches, env.rc)),
-                    seen: HashSet::new(),
+                    seen: FxSet::new(),
                     held: Reservation::new(env.rc),
                     max_batch_bytes: 0,
                     spilled: None,
@@ -861,8 +861,8 @@ impl SelectPlan {
             .iter()
             .map(|&i| t.scan.projs[i].clone())
             .collect();
-        let mut slot_map: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::with_capacity(needed_slots.len());
+        let mut slot_map: rizzdb_core::FxMap<usize, usize> =
+            rizzdb_core::FxMap::with_capacity(needed_slots.len());
         for (compact, &orig) in p1_col_slots.iter().enumerate() {
             slot_map.insert(orig, compact);
         }
@@ -1194,8 +1194,8 @@ impl SelectPlan {
                                 .iter()
                                 .map(|&i| t.scan.projs[i].clone())
                                 .collect();
-                            let mut slot_map: std::collections::HashMap<usize, usize> =
-                                std::collections::HashMap::with_capacity(tie_slots.len());
+                            let mut slot_map: rizzdb_core::FxMap<usize, usize> =
+                                rizzdb_core::FxMap::with_capacity(tie_slots.len());
                             for (compact, &orig) in p1_col_slots.iter().enumerate() {
                                 slot_map.insert(orig, compact);
                             }
@@ -1388,7 +1388,7 @@ impl SelectPlan {
             env,
             storage,
             input,
-            seen: HashSet::new(),
+            seen: FxSet::new(),
             held: Reservation::new(env.rc),
             max_batch_bytes: 0,
             spilled: None,

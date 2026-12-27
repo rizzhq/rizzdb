@@ -125,8 +125,8 @@ impl EngineInner {
         );
         // The catalog in DDL order, with the versions and timestamps of the history.
         let mut store = CatalogSnapshot::default();
-        let mut transactional_unique_ids: std::collections::HashSet<rizzdb_core::IndexId> =
-            std::collections::HashSet::new();
+        let mut transactional_unique_ids: rizzdb_core::FxSet<rizzdb_core::IndexId> =
+            rizzdb_core::FxSet::new();
         for r in history.records() {
             let is_batch = matches!(r.change, CatalogChange::Batch(_));
             for op in r.change.ops() {
@@ -336,10 +336,10 @@ impl EngineInner {
             };
         let background = AtomicBool::new(executor.is_some());
         let maintenance = std::collections::BTreeMap::new();
-        let mut staged_unique_building: std::collections::HashMap<
+        let mut staged_unique_building: rizzdb_core::FxMap<
             TableId,
-            std::collections::HashSet<rizzdb_core::IndexId>,
-        > = std::collections::HashMap::new();
+            rizzdb_core::FxSet<rizzdb_core::IndexId>,
+        > = rizzdb_core::FxMap::new();
         {
             let latest = catalog.catalog.latest_catalog_version();
             for entry in &catalog.catalog.indexes {

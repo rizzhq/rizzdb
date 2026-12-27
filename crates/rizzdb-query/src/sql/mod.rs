@@ -17,7 +17,8 @@ mod catalog_storage;
 mod pg_catalog;
 mod row_expr;
 
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 
 use rizzdb_core::{
     CheckConstraint, ColumnId, DataType, Error, Result, TableDef, TableDefInput, Value,

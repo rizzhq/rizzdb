@@ -264,6 +264,7 @@ struct DictCache {
 }
 
 /// One `DISTINCT` aggregate's seen values.
+// mem-bounded: accounted via Meter on Distinct::insert*
 #[derive(Default)]
 pub struct Distinct {
     /// The (group, value key) pairs seen (dense bitset when small span, else hash set).
@@ -890,14 +891,14 @@ fn text_key(texts: &mut FxMap<Arc<str>, u64>, s: &Arc<str>, mem: &crate::meter::
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use rizzdb_core::FxSet;
 
     use rizzdb_core::{Column, DataType, Dict, Value};
 
     use super::*;
 
     fn reference_distinct(batches: &[(Column, Vec<u32>)]) -> Vec<(usize, usize, u32)> {
-        let mut seen: HashSet<(u32, Value)> = HashSet::new();
+        let mut seen: FxSet<(u32, Value)> = FxSet::new();
         let mut out = Vec::new();
         for (bi, (col, groups)) in batches.iter().enumerate() {
             for (r, &g) in groups.iter().enumerate() {

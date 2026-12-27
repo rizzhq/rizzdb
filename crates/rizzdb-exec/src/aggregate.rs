@@ -2,8 +2,8 @@
 //! by a plan of the `FROM` and `WHERE` alone) folded into one row per group,
 //! `[groups..., aggs...]`, which the select list, `HAVING`, sort and limit then read.
 
+use rizzdb_core::FxMap;
 use rizzdb_core::profile::{self, Counter, Phase};
-use std::collections::HashMap;
 
 use rizzdb_core::ast::{BoundAgg, BoundQuery};
 use rizzdb_core::ctx::Reservation;
@@ -866,7 +866,7 @@ impl Aggregate {
         let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
-        let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
+        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut max_batch_bytes = 0usize;
         let input = match self.open_input(env, storage, keys) {
@@ -1259,7 +1259,7 @@ impl<'a> SpilledAggregateIter<'a> {
     ) -> Result<Option<FinishedGroupsIter<'a>>> {
         let mut held = Reservation::new(self.rc);
         let metered = self.rc.metered();
-        let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
+        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut reader = sf.reader()?;
         let mut rows_seen = 0u64;

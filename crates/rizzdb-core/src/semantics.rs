@@ -932,14 +932,14 @@ pub fn parse_pg_array_elements(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use crate::hash::FxSet;
 
     use super::*;
     use crate::types::{Date, Decimal};
 
     #[test]
     fn sql_set_key_unifies_numeric_neg_zero_nan_and_date_timestamp() {
-        let mut set: HashSet<SqlSetKey> = HashSet::new();
+        let mut set: FxSet<SqlSetKey> = FxSet::new();
         assert!(set.insert(SqlSetKey(Value::Int64(1))));
         assert!(!set.insert(SqlSetKey(Value::float(1.0))));
         assert!(!set.insert(SqlSetKey(Value::Decimal(Decimal::new(100, 2).unwrap()))));

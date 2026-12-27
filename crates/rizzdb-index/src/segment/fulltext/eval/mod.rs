@@ -4,8 +4,9 @@
 //! - Exact 64-bit Okapi BM25 Block-Max WAND scoring (`k1 = 1.2`, `b = 0.75`, 2× title weight,
 //!   0.75 prefix boost, 0.55 typo boost, bit-identical to brute-force Okapi BM25).
 
+use rizzdb_core::FxMap;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Bound;
 use std::sync::Arc;
 

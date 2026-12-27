@@ -656,7 +656,7 @@ pub(super) fn filter_phrases64(
     res: &dyn Resources,
     held: &mut Reservation<'_>,
 ) -> Result<Candidates> {
-    let mut pos_cache: HashMap<&str, Arc<PositionList64>> = HashMap::new();
+    let mut pos_cache: FxMap<&str, Arc<PositionList64>> = FxMap::new();
     let mut matched_bytes = usize::try_from(matched.heap_bytes()).unwrap_or(usize::MAX);
     for phrase in phrases {
         if matched.is_empty() {

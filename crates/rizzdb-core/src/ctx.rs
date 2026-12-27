@@ -4,6 +4,19 @@
 
 use crate::{Error, Result};
 
+/// Deterministic SplitMix64 fallback stream used by [`Resources::random_u64`] when no engine VFS
+/// or explicit RNG source is attached (`ADR-0011`).
+#[must_use]
+pub fn default_random_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut z = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// What a statement lends the code it runs: a memory account, a cancel state and a clock
 /// fixed for the statement. The query engine's context implements it; a crate below the
 /// engine takes `&dyn Resources` and never names the engine.
@@ -84,14 +97,12 @@ pub trait Resources {
     fn statement_micros(&self) -> i64;
 
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
+    ///
+    /// Production statements wire this to `Vfs::random_u64` (`StdVfs` OS entropy or `SimVfs`
+    /// seeded stream; `ADR-0011`). Standalone resources without a VFS fall back to
+    /// [`default_random_u64`].
     fn random_u64(&self) -> u64 {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        RandomState::new().hash_one(seq)
+        default_random_u64()
     }
 
     /// Enters a speculative execution scope where hitting the memory budget returns

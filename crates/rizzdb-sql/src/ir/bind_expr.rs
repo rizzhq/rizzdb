@@ -818,7 +818,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 
     pub(super) fn resolve_window_over(&self, over: &SqlWindowOver) -> Result<SqlWindowSpec> {
-        let mut visiting = std::collections::HashSet::new();
+        let mut visiting = rizzdb_core::FxSet::new();
         match over {
             SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut visiting),
             SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut visiting),
@@ -828,7 +828,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     pub(super) fn resolve_named_window<'b>(
         &'b self,
         name: &'b str,
-        visiting: &mut std::collections::HashSet<&'b str>,
+        visiting: &mut rizzdb_core::FxSet<&'b str>,
     ) -> Result<SqlWindowSpec> {
         if !visiting.insert(name) {
             return Err(invalid(format!(
@@ -848,7 +848,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     pub(super) fn merge_window_spec<'b>(
         &'b self,
         spec: &'b SqlWindowSpec,
-        visiting: &mut std::collections::HashSet<&'b str>,
+        visiting: &mut rizzdb_core::FxSet<&'b str>,
     ) -> Result<SqlWindowSpec> {
         let Some(base_name) = &spec.base_window else {
             return Ok(spec.clone());

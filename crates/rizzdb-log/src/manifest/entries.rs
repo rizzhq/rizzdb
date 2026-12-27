@@ -654,7 +654,7 @@ impl ManifestV2 {
                 ));
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rizzdb_core::FxSet::new();
         for (_, f) in self.files() {
             if f.id.0 == 0 {
                 return Err("file id 0".to_owned());
@@ -679,7 +679,7 @@ impl ManifestV2 {
 /// ordered by timestamps (each run's `min_ts` above the next, older, run's `max_ts`); levels
 /// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.
 pub(super) fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rizzdb_core::FxSet::new();
     for (kind, tree) in e.trees() {
         let name = kind.to_string();
         if let Some(l0) = tree.levels.first() {

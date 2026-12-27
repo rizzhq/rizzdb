@@ -36,4 +36,7 @@ fn main() {
     thread::scope(|_| ());
     let _ = std::time::Instant::now();
     let _ = std::time::SystemTime::now();
+    let _ = std::collections::hash_map::RandomState::new();
+    let _: std::collections::HashMap<u64, u64> = Default::default();
+    let _: std::collections::HashSet<u64> = Default::default();
 }

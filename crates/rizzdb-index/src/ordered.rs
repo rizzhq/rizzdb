@@ -3,7 +3,8 @@
 //! (`OrderedIx`), a transaction's index bookkeeping, the uniqueness probe's inputs, and the
 //! deltas and tuples a commit carries (`IndexDelta`, `replay_deltas`).
 
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 
 use rizzdb_core::{
     ColumnId, IndexColumn, IndexDef, IndexId, IndexKind, Key, Row, RowId, TableDef, TableId, Value,
@@ -185,9 +186,9 @@ struct IndexUndo {
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct TxnIndexes {
     old: BTreeMap<(TableId, RowId), Vec<OldEntry>>,
-    own: HashMap<(TableId, IndexId, Key), RowId>,
-    tuples_of: HashMap<(TableId, RowId), Vec<(IndexId, Key)>>,
-    probes: HashMap<(TableId, RowId), Vec<(IndexId, bool)>>,
+    own: FxMap<(TableId, IndexId, Key), RowId>,
+    tuples_of: FxMap<(TableId, RowId), Vec<(IndexId, Key)>>,
+    probes: FxMap<(TableId, RowId), Vec<(IndexId, bool)>>,
     undo: Vec<IndexUndo>,
 }
 
@@ -518,7 +519,7 @@ impl TxnIndexes {
             return;
         }
         let tail = self.undo.split_off(start);
-        let mut seen: HashMap<(TableId, RowId), usize> = HashMap::new();
+        let mut seen: FxMap<(TableId, RowId), usize> = FxMap::new();
         for entry in tail {
             let key = (entry.table, entry.id);
             if let Some(&pos) = seen.get(&key) {

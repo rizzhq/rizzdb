@@ -1053,7 +1053,7 @@ pub(crate) fn open(
         let current_blobs = &c.current().blobs;
         let mut discovered = std::mem::take(&mut target.wal_blobs);
         for (&table_id, recovered) in &target.tables {
-            let mut live_ids = std::collections::HashSet::new();
+            let mut live_ids = rizzdb_core::FxSet::new();
             recovered.table.gc.collect_live_blob_ids(&mut live_ids);
             for fid in live_ids {
                 discovered

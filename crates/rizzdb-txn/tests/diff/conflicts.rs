@@ -83,7 +83,7 @@ fn row(rng: &mut ChaCha8Rng, key: i64) -> Row {
 /// from the durable state, while the model also skipped the sequences of aborted inserts, so
 /// new rows may get different ids; rows are matched by the insert that created them.
 #[derive(Default)]
-struct Ids(std::collections::HashMap<(TableId, RowId), RowId>);
+struct Ids(std::collections::BTreeMap<(TableId, RowId), RowId>);
 
 impl Ids {
     fn map(&self, table: TableId, id: RowId) -> RowId {

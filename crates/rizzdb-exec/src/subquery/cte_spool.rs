@@ -1,7 +1,7 @@
 //! Shared spillable CTE spools (`CteSpool`, `CteSpoolBuilder`), RAII `Reservation`-owning
 //! batch iterators (`SpillableBatchIter`), and materialized / recursive CTE evaluation.
 
-use std::collections::{HashMap, HashSet};
+use rizzdb_core::{FxMap, FxSet};
 use std::sync::Arc;
 
 use rizzdb_core::ast::Order;
@@ -441,7 +441,7 @@ fn write_batch_to_spill(sf: &mut SpillFile, b: &ResultBatch) -> Result<()> {
     Ok(())
 }
 
-pub(crate) type CteTables = HashMap<String, Arc<CteSpool>>;
+pub(crate) type CteTables = FxMap<String, Arc<CteSpool>>;
 
 /// Evaluates a list of materialized and/or recursive CTEs in declaration order, returning the
 /// map of shared [`CteSpool`]s and their live [`Reservation`]s.
@@ -450,7 +450,7 @@ pub(crate) fn eval_ctes<'a>(
     env: Env<'a>,
     storage: &'a dyn Storage,
 ) -> Result<(CteTables, Vec<Reservation<'a>>)> {
-    let mut tables: HashMap<String, Arc<CteSpool>> = env.cte_tables.cloned().unwrap_or_default();
+    let mut tables: FxMap<String, Arc<CteSpool>> = env.cte_tables.cloned().unwrap_or_default();
     let mut reservations: Vec<Reservation<'a>> = Vec::new();
 
     for cte in ctes {
@@ -498,11 +498,11 @@ fn eval_one_recursive<'a>(
     union_all: bool,
     anchor: &Statement,
     step: &Statement,
-    tables: &mut HashMap<String, Arc<CteSpool>>,
+    tables: &mut FxMap<String, Arc<CteSpool>>,
     env: Env<'a>,
     storage: &'a dyn Storage,
 ) -> Result<(Arc<CteSpool>, Reservation<'a>)> {
-    let mut seen: Option<HashSet<Vec<SqlSetKey>>> = (!union_all).then(HashSet::new);
+    let mut seen: Option<FxSet<Vec<SqlSetKey>>> = (!union_all).then(FxSet::new);
     let mut seen_held = Reservation::new(env.rc);
     let mut total = CteSpoolBuilder::new(env.rc, storage);
     let mut seen_spill: Option<SpillFile> = None;
@@ -592,7 +592,7 @@ fn collect_recursive_step<'a>(
     step_env: Env<'_>,
     rc: &'a dyn Resources,
     union_all: bool,
-    seen: &mut Option<HashSet<Vec<SqlSetKey>>>,
+    seen: &mut Option<FxSet<Vec<SqlSetKey>>>,
     seen_held: &mut Reservation<'_>,
     seen_spill: &mut Option<SpillFile>,
     seen_spill_sorted: &mut bool,

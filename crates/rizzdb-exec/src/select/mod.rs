@@ -1,8 +1,8 @@
 //! A `SELECT` over at most one base table: its plan (source with an access path, filter,
 //! projection, distinct, sort, offset and limit) and the pipeline that runs it (ADR-0078).
 
+use rizzdb_core::FxSet;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use rizzdb_core::ast::Order;

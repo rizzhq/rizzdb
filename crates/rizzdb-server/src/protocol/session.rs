@@ -1,6 +1,6 @@
 //! Per-connection session state, prepared statements, and portals (`ADR-0110`).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,9 +188,9 @@ pub(super) struct SessionState {
     pub(super) engine: Arc<Engine>,
     pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
     pub(super) sql: SqlSession,
-    pub(super) statements: HashMap<String, StoredStatement>,
+    pub(super) statements: FxMap<String, StoredStatement>,
     pub(super) statements_bytes: usize,
-    pub(super) portals: HashMap<String, StoredPortal>,
+    pub(super) portals: FxMap<String, StoredPortal>,
     /// Reusable per-row wire encoding buffer.
     pub(super) row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.

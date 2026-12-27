@@ -165,7 +165,7 @@ impl EngineInner {
         // Capture `scan_ts` BEFORE scanning live blob ids so any commit publishing after `scan_ts`
         // has `created_ts > scan_ts` and is never falsely marked dead.
         let scan_ts = self.visible_ts();
-        let mut live_ids = std::collections::HashSet::new();
+        let mut live_ids = rizzdb_core::FxSet::new();
         for table in self.tables() {
             table.gc.collect_live_blob_ids(&mut live_ids);
         }

@@ -9,8 +9,8 @@
 //! - `INTERSECT [ALL]` and `EXCEPT [ALL]` sort both inputs externally via [`RunSorter`] and run
 //!   an $O(1)$-RAM sorted merge (PostgreSQL `nodeSetOp.c` `SETOP_SORTED` model).
 
+use rizzdb_core::FxSet;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::{Reservation, Resources};
@@ -117,7 +117,7 @@ struct UnionDistinctIter<'a> {
 enum UnionDistinctState<'a> {
     InMem {
         input: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
-        seen: HashSet<Vec<SqlSetKey>>,
+        seen: FxSet<Vec<SqlSetKey>>,
         held: Reservation<'a>,
         max_batch_bytes: usize,
     },
@@ -134,7 +134,7 @@ impl<'a> UnionDistinctIter<'a> {
         Self {
             state: UnionDistinctState::InMem {
                 input,
-                seen: HashSet::new(),
+                seen: FxSet::new(),
                 held: Reservation::new(rc),
                 max_batch_bytes: 0,
             },

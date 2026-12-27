@@ -17,15 +17,14 @@
 //!   row by key: the first table is read in order a window at a time.
 //! - Hashed sides are held against the statement's memory, and each batch polls cancellation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::BuildHasherDefault;
+use std::collections::VecDeque;
 
 use rizzdb_core::ast::{CmpOp, Order};
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::query_memory::columns_bytes;
 use rizzdb_core::{
-    Column, ColumnId, ColumnVec, DataType, Error, IndexKind, Result, ResultBatch, SqlSetKey,
+    Column, ColumnId, ColumnVec, DataType, Error, FxSet, IndexKind, Result, ResultBatch, SqlSetKey,
     TableDef, TableId, Value,
 };
 use rizzdb_sql::{
@@ -34,7 +33,6 @@ use rizzdb_sql::{
 };
 
 use crate::expr::Env;
-use crate::kernels::FxHasher;
 use crate::select::{self, SelectPlan, walk};
 use crate::storage::Storage;
 use crate::vector::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
@@ -56,8 +54,6 @@ pub(super) const CONJUNCT_SELECTIVITY: f64 = 0.1;
 
 /// Probe pairs a joined batch holds at most (one probe row's matches may pass it).
 pub(super) const CHUNK_PAIRS: usize = 4096;
-
-pub(super) type Fx = BuildHasherDefault<FxHasher>;
 
 /// No build row: a `LEFT JOIN`'s `NULL` side.
 pub(super) const NONE: usize = usize::MAX;
@@ -522,7 +518,7 @@ pub(super) fn collect_upto<'a>(
 
 /// The distinct non-`NULL` values of `cols`.
 pub(super) fn key_values(cols: &[&Column]) -> Vec<Value> {
-    let mut seen = HashSet::new();
+    let mut seen = FxSet::new();
     let mut values = Vec::new();
     for col in cols {
         for i in 0..col.len() {
@@ -570,18 +566,19 @@ pub(super) fn i64_at(col: &Column, i: usize) -> Option<i64> {
 }
 
 /// Build rows grouped by key: group `g`'s rows are `rows[start[g]..start[g + 1]]`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct Groups<K> {
-    pub(super) map: HashMap<K, u32, Fx>,
+    pub(super) map: rizzdb_core::TrackedHashMap<K, u32>,
     pub(super) start: rizzdb_core::TrackedVec<usize>,
     pub(super) rows: rizzdb_core::TrackedVec<usize>,
-    /// Bytes reserved in the owning `Build`'s `Reservation` for `map` buckets + key heap storage.
+    /// Bytes reserved in the owning `Build`'s `Reservation` for per-key heap storage beyond
+    /// `map`'s allocator-tracked buckets.
     pub(super) map_bytes: usize,
 }
 
 impl<K: std::hash::Hash + Eq> Groups<K> {
-    /// Groups the rows `0..len` by `key` (`None`: the row has no key), reserving `HashMap` bucket
-    /// capacity and per-key heap bytes against `held` *before* allocating.
+    /// Groups the rows `0..len` by `key` (`None`: the row has no key), tracking table buckets via
+    /// [`rizzdb_core::TrackedHashMap`] and reserving per-key heap bytes against `held` *before*
+    /// storing them.
     pub(super) fn new(
         env: &Env<'_>,
         len: usize,
@@ -594,9 +591,8 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
         group.try_resize(len, u32::MAX)?;
         let mut counts: rizzdb_core::TrackedVec<usize> =
             rizzdb_core::TrackedVec::new_query(res.clone());
-        let mut map: HashMap<K, u32, Fx> = HashMap::with_hasher(Fx::default());
-        let entry_bytes = std::mem::size_of::<K>().saturating_add(8);
-        let mut cap_bytes = 0usize;
+        let mut map: rizzdb_core::TrackedHashMap<K, u32> =
+            rizzdb_core::TrackedHashMap::new_query(res.clone());
         let mut heap_bytes = 0usize;
         for (i, g) in group.iter_mut().enumerate() {
             if i & 0xfff == 0 {
@@ -609,31 +605,15 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
                     continue;
                 }
                 let next = u32::try_from(counts.len()).expect("fewer groups than rows");
-                if map.len() >= map.capacity() {
-                    let next_cap = map.capacity().max(4).saturating_mul(2);
-                    let next_cap_bytes = next_cap.saturating_mul(entry_bytes);
-                    if next_cap_bytes > cap_bytes {
-                        held.grow(next_cap_bytes - cap_bytes)?;
-                        cap_bytes = next_cap_bytes;
-                    }
-                }
                 let extra = extra_key_bytes(&k);
                 if extra > 0 {
                     held.grow(extra)?;
                     heap_bytes = heap_bytes.saturating_add(extra);
                 }
-                map.insert(k, next);
+                map.try_insert(k, next)?;
                 counts.try_push(1)?;
                 *g = next;
             }
-        }
-        let actual_cap_bytes = map.capacity().saturating_mul(entry_bytes);
-        if actual_cap_bytes > cap_bytes {
-            held.grow(actual_cap_bytes - cap_bytes)?;
-            cap_bytes = actual_cap_bytes;
-        } else if cap_bytes > actual_cap_bytes {
-            held.shrink(cap_bytes - actual_cap_bytes);
-            cap_bytes = actual_cap_bytes;
         }
         let mut start = rizzdb_core::TrackedVec::try_with_capacity_query(
             counts.len().saturating_add(1),
@@ -659,7 +639,7 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
             map,
             start,
             rows,
-            map_bytes: cap_bytes.saturating_add(heap_bytes),
+            map_bytes: heap_bytes,
         })
     }
 

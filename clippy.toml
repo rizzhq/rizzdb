@@ -31,7 +31,11 @@ disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "use EngineConfig::clock; wall-clock time decides nothing (ADR-0017, Phase 10 spec)" },
 ]
 
-# ADR-0011: OS randomness only through Vfs::random_u64 (StdVfs).
+# ADR-0011 / ADR-0113: OS randomness only through Vfs::random_u64 (StdVfs); deterministic engine
+# tables use TrackedHashMap/TrackedHashSet, FxMap/FxSet, or BTreeMap/BTreeSet.
 disallowed-types = [
   { path = "rand::rngs::OsRng", reason = "use Vfs::random_u64 or a seeded RNG (ADR-0011)", allow-invalid = true },
+  { path = "std::collections::hash_map::RandomState", reason = "use FxHasher or a seeded hasher; OS entropy only through Vfs::random_u64 (ADR-0011)" },
+  { path = "std::collections::HashMap", reason = "use TrackedHashMap, FxMap, or BTreeMap for deterministic hashing and memory accounting (ADR-0011, ADR-0113)" },
+  { path = "std::collections::HashSet", reason = "use TrackedHashSet, FxSet, or BTreeSet for deterministic hashing and memory accounting (ADR-0011, ADR-0113)" },
 ]

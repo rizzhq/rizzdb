@@ -7,7 +7,8 @@ mod read;
 pub(crate) mod spill;
 mod write;
 pub(crate) use overlay::TableWriteIter;
-use std::collections::{BTreeMap, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -197,7 +198,7 @@ pub(crate) struct TxnMutableState {
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows and
     /// lowest `RowId`. Changed with `overlay`, by `insert`, `update`, `update_columns` and
     /// `delete` only.
-    pub(crate) own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    pub(crate) own_keys: FxMap<TableId, FxMap<Key, (u32, RowId)>>,
     /// Ordered-index bookkeeping of the write set (`crate::ordered`).
     pub(crate) indexes: rizzdb_index::ordered::TxnIndexes,
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
@@ -206,7 +207,7 @@ pub(crate) struct TxnMutableState {
     /// Exact tracked heap bytes of `key_refs` (`64 + key.as_bytes().len()` per entry).
     pub(crate) key_refs_bytes: usize,
     /// Per-`(TableId, IndexId)` count of entries in `key_refs` for `O(1)` overflow promotion.
-    pub(crate) key_ref_counts: HashMap<(TableId, rizzdb_core::IndexId), usize>,
+    pub(crate) key_ref_counts: FxMap<(TableId, rizzdb_core::IndexId), usize>,
     /// Parent `(TableId, IndexId)` pairs promoted from exact `key_refs` to conservative
     /// index-level tracking once they exceed `MAX_TXN_KEY_REFS_PER_INDEX` (`ADR-0081`).
     pub(crate) key_ref_overflow: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId)>,
@@ -244,11 +245,11 @@ impl TxnMutableState {
             total_write_bytes: 31,
             delete_preimages: BTreeMap::new(),
             delete_preimages_bytes: 0,
-            own_keys: HashMap::new(),
+            own_keys: FxMap::new(),
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
             key_refs_bytes: 0,
-            key_ref_counts: HashMap::new(),
+            key_ref_counts: FxMap::new(),
             key_ref_overflow: std::collections::BTreeSet::new(),
             staged_ddl: None,
             savepoints: Vec::new(),
@@ -1089,7 +1090,7 @@ impl<'e> Txn<'e> {
     pub(super) fn current_tracked_write_heap(&self) -> usize {
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
-        let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
+        let own_key_entries: usize = self.state.own_keys.values().map(FxMap::len).sum();
         self.state
             .writes_bytes
             .saturating_add(
@@ -1193,7 +1194,7 @@ impl<'e> Txn<'e> {
             );
         }
 
-        let own_key_entries: usize = self.state.own_keys.values().map(HashMap::len).sum();
+        let own_key_entries: usize = self.state.own_keys.values().map(FxMap::len).sum();
         let spillable_heap = self
             .state
             .writes_bytes
@@ -1367,7 +1368,7 @@ impl<'e> Txn<'e> {
             return Ok(());
         }
 
-        type OwnKeysMap = HashMap<TableId, HashMap<Key, (u32, RowId)>>;
+        type OwnKeysMap = FxMap<TableId, FxMap<Key, (u32, RowId)>>;
         type KeyEndEntry = ((TableId, Key), Option<(u32, RowId)>);
         let k = self.state.savepoints.len();
         let m = k - first_unpinned;
@@ -1375,7 +1376,7 @@ impl<'e> Txn<'e> {
         let mut cur_keys = self.state.own_keys.clone();
         let mut level_writes: Vec<BTreeMap<(TableId, RowId), WriteOp>> =
             (0..=m).map(|_| BTreeMap::new()).collect();
-        let mut level_keys: Vec<OwnKeysMap> = (0..=m).map(|_| HashMap::new()).collect();
+        let mut level_keys: Vec<OwnKeysMap> = (0..=m).map(|_| FxMap::new()).collect();
 
         for j in (1..=m).rev() {
             let sp_idx = first_unpinned + j - 1;
@@ -1888,10 +1889,8 @@ impl<'e> Txn<'e> {
             return;
         };
         let tail = self.state.undo.split_off(top.undo_len);
-        let mut seen_writes: std::collections::HashSet<(TableId, RowId)> =
-            std::collections::HashSet::new();
-        let mut seen_keys: std::collections::HashSet<(TableId, Key)> =
-            std::collections::HashSet::new();
+        let mut seen_writes: rizzdb_core::FxSet<(TableId, RowId)> = rizzdb_core::FxSet::new();
+        let mut seen_keys: rizzdb_core::FxSet<(TableId, Key)> = rizzdb_core::FxSet::new();
         let mut tail_bytes = 0usize;
         for entry in tail {
             match entry {
@@ -2305,6 +2304,14 @@ impl<'e> Txn<'e> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         })
+    }
+
+    /// Returns a random `u64` source backed by the engine's [`rizzdb_log::Vfs::random_u64`]
+    /// (`StdVfs` OS entropy in production, seeded deterministic stream under `SimVfs`; `ADR-0011`).
+    #[must_use]
+    pub fn random_u64_source(&self) -> std::sync::Arc<dyn Fn() -> u64 + Send + Sync> {
+        let vfs = std::sync::Arc::clone(&self.engine.vfs);
+        std::sync::Arc::new(move || vfs.random_u64())
     }
 
     /// Polls the running statement's cancellation.

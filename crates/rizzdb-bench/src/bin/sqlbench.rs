@@ -26,7 +26,7 @@
 //! statements are measured; the line then has `"background": {"done": n, "s": seconds}`).
 
 // Measurement code: the wall clock and the caller's own files (ADR-0011 binds the engine).
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};

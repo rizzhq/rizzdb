@@ -1,7 +1,8 @@
 //! Bounded cross-structure verification comparing live table rows against `.blb` references,
 //! PK/secondary ordered indexes, and ready bitmap, JSON bitmap, and full-text indexes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rizzdb_core::{FxMap, FxSet};
+use std::collections::BTreeMap;
 
 use rizzdb_core::{
     ColumnId, Error, IndexColumn as KeyIndexColumn, IndexDef, IndexKind, Key, KeyRange,
@@ -23,7 +24,7 @@ type OrderedIndexInfo<'a> = (&'a IndexDef, Vec<KeyIndexColumn>, bool);
 
 struct TableCrossSamples {
     bitmap: Vec<BTreeMap<Value, usize>>,
-    json_probe_sets: Vec<HashSet<(String, Value)>>,
+    json_probe_sets: Vec<FxSet<(String, Value)>>,
     json_probes: Vec<Vec<(String, Value)>>,
     fts: Vec<BTreeMap<String, usize>>,
     fts_title_buf: String,
@@ -34,7 +35,7 @@ impl TableCrossSamples {
     fn new(bitmap_len: usize, json_len: usize, fts_len: usize) -> Self {
         Self {
             bitmap: vec![BTreeMap::new(); bitmap_len],
-            json_probe_sets: vec![HashSet::new(); json_len],
+            json_probe_sets: vec![FxSet::new(); json_len],
             json_probes: vec![Vec::new(); json_len],
             fts: vec![BTreeMap::new(); fts_len],
             fts_title_buf: String::new(),
@@ -48,7 +49,7 @@ impl EngineInner {
         &self,
         ro: &Txn,
         _blob_vfs: &dyn Vfs,
-        verified_blobs: &HashMap<FileId, VerifiedBlob>,
+        verified_blobs: &FxMap<FileId, VerifiedBlob>,
         ctx: VerifyCtx<'_>,
         report: &mut VerifyReport,
     ) -> rizzdb_core::Result<()> {
@@ -239,7 +240,7 @@ fn verify_row_blob_bounds(
     table_def: &TableDef,
     rid: RowId,
     raw_row: &Row,
-    verified_blobs: &HashMap<FileId, VerifiedBlob>,
+    verified_blobs: &FxMap<FileId, VerifiedBlob>,
     report: &mut VerifyReport,
 ) -> bool {
     let mut raw_blob_failed = false;
@@ -422,7 +423,7 @@ fn sample_row_derived_indexes(
             &mut samples.fts_title_buf,
             &mut samples.fts_body_buf,
         );
-        let mut seen_terms: HashSet<String> = HashSet::new();
+        let mut seen_terms: FxSet<String> = FxSet::new();
         for tok in tokenize(&samples.fts_title_buf, true)
             .into_iter()
             .chain(tokenize(&samples.fts_body_buf, true))
@@ -893,7 +894,7 @@ mod tests {
             .verify_cross_structures_with_vfs(
                 &ro,
                 engine.inner.vfs.as_ref(),
-                &std::collections::HashMap::new(),
+                &rizzdb_core::FxMap::new(),
                 VerifyCtx::online(Some(&cancel), None, &engine.inner.close),
                 &mut report2,
             )
@@ -1153,7 +1154,7 @@ mod tests {
             .verify_cross_structures_with_vfs(
                 &ro,
                 engine.inner.vfs.as_ref(),
-                &std::collections::HashMap::new(),
+                &rizzdb_core::FxMap::new(),
                 VerifyCtx::offline(),
                 &mut report,
             )

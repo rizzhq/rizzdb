@@ -1,6 +1,6 @@
 //! The per-tree compaction mutexes: picking, stepping and installing compactions.
 
-use std::collections::HashSet;
+use rizzdb_core::FxSet;
 
 use rizzdb_core::{Error, Result, Timestamp};
 use rizzdb_log::Checkpointer;
@@ -623,7 +623,7 @@ impl LsmAuthority {
                 match self.env.open_run(run, tree, id, &self.schema().format) {
                     Ok(h) => handles.push(h),
                     Err(e) => {
-                        let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                        let opened: FxSet<FileId> = handles.iter().map(|h| h.id()).collect();
                         self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
                         return Err(e);
                     }

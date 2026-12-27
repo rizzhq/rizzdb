@@ -2,7 +2,7 @@
 //! `INSERT VALUES`) using the single-authority short-circuit guard extractor (`split.rs`) and
 //! volatility-guarded [`ApplyStep`] memoization (`apply.rs`).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 
 use rizzdb_core::{Result, TableId, Value};
 use rizzdb_sql::TypedExpr;
@@ -84,7 +84,7 @@ impl RowExprPlan {
         if self.steps.is_empty() {
             return crate::expr::eval_row(&self.expr, input, &[], env);
         }
-        let mut memos: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.steps.len()];
+        let mut memos: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         self.eval_cached(input, env, storage, &mut memos, &mut held)
     }
@@ -94,7 +94,7 @@ impl RowExprPlan {
         input: &[Value],
         env: &Env<'_>,
         storage: &dyn Storage,
-        memos: &mut [HashMap<Vec<Value>, Memo>],
+        memos: &mut [FxMap<Vec<Value>, Memo>],
         held: &mut rizzdb_core::ctx::Reservation<'_>,
     ) -> Result<Value> {
         if self.steps.is_empty() {
@@ -113,14 +113,14 @@ impl RowExprPlan {
 /// Evaluates a slice of [`RowExprPlan`]s with per-step memoization across rows of a DML
 /// statement (`UPDATE`, `INSERT VALUES`, `RETURNING`).
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
-pub(crate) struct RowExprMemos(Vec<Vec<HashMap<Vec<Value>, Memo>>>);
+pub(crate) struct RowExprMemos(Vec<Vec<FxMap<Vec<Value>, Memo>>>);
 
 impl RowExprMemos {
     pub(crate) fn new<'a>(plans: impl IntoIterator<Item = &'a RowExprPlan>) -> Self {
         Self(
             plans
                 .into_iter()
-                .map(|p| vec![HashMap::new(); p.steps.len()])
+                .map(|p| vec![FxMap::new(); p.steps.len()])
                 .collect(),
         )
     }

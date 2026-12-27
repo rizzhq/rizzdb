@@ -780,7 +780,7 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
 
     let verify_recovered = |reopened: &Engine| {
         let tx = reopened.begin_read_only();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         let mut after = None;
         loop {
             let chunk = tx.scan_chunk(t, after, 1024).unwrap();

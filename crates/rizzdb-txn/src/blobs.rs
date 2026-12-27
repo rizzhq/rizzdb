@@ -1,6 +1,7 @@
 //! Out-of-row blob file staging, engine catalog, and MVCC garbage collection (`ADR-0089`).
 
-use std::collections::{BTreeMap, HashSet};
+use rizzdb_core::FxSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rizzdb_core::{
@@ -144,7 +145,7 @@ impl StagedBlobs {
             return;
         }
         let dropped: Vec<FileId> = self.all_files.split_off(mark.all_files_len);
-        let dropped_set: HashSet<FileId> = dropped.iter().copied().collect();
+        let dropped_set: FxSet<FileId> = dropped.iter().copied().collect();
         self.active.retain(|_, w| !dropped_set.contains(&w.id()));
         self.finished.retain(|e| !dropped_set.contains(&e.file.id));
         self.torn_errors

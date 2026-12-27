@@ -26,9 +26,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, OnceLock};
 
 pub mod alloc;
+pub mod collections;
 pub use alloc::{
     AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, QueryAllocPauseGuard,
     QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedBuf, TrackedVec,
+};
+pub use collections::{
+    TrackedArc, TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter,
+    TrackedString,
 };
 
 use crate::{Error, Result};

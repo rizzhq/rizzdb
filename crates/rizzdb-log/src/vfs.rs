@@ -620,6 +620,7 @@ impl Vfs for StdVfs {
             .map_err(|e| io_error("sync_dir", "", e))
     }
 
+    #[allow(clippy::disallowed_types)] // ADR-0011: StdVfs::random_u64 is the sole OS entropy boundary
     fn random_u64(&self) -> u64 {
         use std::collections::hash_map::RandomState;
         use std::hash::BuildHasher;

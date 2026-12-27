@@ -195,10 +195,7 @@ pub struct Aggregator<'q> {
     /// One string for each text a key column of dictionary codes has given
     /// ([`Aggregator::groups_by_hash`]): keys pushed from there hold these, so a row's key
     /// and a group's are one text when they are one pointer, without reading the text.
-    pub(super) strings: std::collections::HashSet<
-        std::sync::Arc<str>,
-        std::hash::BuildHasherDefault<crate::kernels::FxHasher>,
-    >,
+    pub(super) strings: rizzdb_core::FxSet<std::sync::Arc<str>>,
     /// Per key column, what `groups_by_hash` knows of the codes of the last dictionary it
     /// saw there, kept while batches bring that dictionary.
     pub(super) code_texts: Vec<Option<CodeTexts>>,
@@ -301,30 +298,12 @@ pub(super) enum SparseGroups {
         charged: usize,
     },
     Many {
-        slot_of: std::collections::HashMap<i64, u32, std::hash::BuildHasherDefault<KeyHasher>>,
+        slot_of: rizzdb_core::FxMap<i64, u32>,
         keys: Vec<i64>,
         rows: Vec<u64>,
         sums: Vec<Vec<i128>>,
         charged: usize,
     },
-}
-
-/// A multiplicative hash of one `i64` key (`SparseGroups::Many`; order is never read).
-#[derive(Default)]
-pub(super) struct KeyHasher(u64);
-
-impl std::hash::Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-    fn write_i64(&mut self, v: i64) {
-        self.0 = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
 }
 
 impl SparseGroups {

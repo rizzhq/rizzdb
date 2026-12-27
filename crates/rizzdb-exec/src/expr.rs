@@ -30,7 +30,7 @@ pub struct Env<'a> {
     pub scans: &'a [std::cell::OnceCell<crate::storage::ScanFilters>],
     /// Materialized and recursive CTE spools keyed by CTE name.
     pub cte_tables:
-        Option<&'a std::collections::HashMap<String, std::sync::Arc<crate::subquery::CteSpool>>>,
+        Option<&'a rizzdb_core::FxMap<String, std::sync::Arc<crate::subquery::CteSpool>>>,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

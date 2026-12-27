@@ -13,7 +13,8 @@
 //!    PK and secondary ordered indexes (forward presence + exact count + uniqueness), and ready
 //!    bitmap, JSON bitmap, and full-text indexes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rizzdb_core::{FxMap, FxSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -223,7 +224,7 @@ impl ScrubTarget {
 
 #[derive(Default)]
 struct ScrubCursor {
-    scrubbed_in_cycle: HashSet<String>,
+    scrubbed_in_cycle: FxSet<String>,
     last_end: Option<MonoTime>,
     next_due: Option<MonoTime>,
 }
@@ -514,8 +515,8 @@ impl EngineInner {
         let cat_snap = self.catalog_snapshot();
 
         // Track every known file id and verified blob file sizes for orphan & row-ref checks.
-        let mut known_ids: HashSet<FileId> = HashSet::new();
-        let mut verified_blobs: HashMap<FileId, VerifiedBlob> = HashMap::new();
+        let mut known_ids: FxSet<FileId> = FxSet::new();
+        let mut verified_blobs: FxMap<FileId, VerifiedBlob> = FxMap::new();
 
         // 2. Verify all manifest-referenced files + committed uncheckpointed `.blb` files.
         // 2a. System file (.sys).
@@ -693,7 +694,7 @@ impl EngineInner {
 
         let batch: Vec<ScrubTarget> = {
             let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
-            let live_names: HashSet<String> =
+            let live_names: FxSet<String> =
                 all_targets.iter().map(ScrubTarget::display_name).collect();
             cur.scrubbed_in_cycle
                 .retain(|name| live_names.contains(name));
@@ -769,7 +770,7 @@ impl EngineInner {
                     )?;
                 }
                 ScrubTarget::Blob(fref) => {
-                    let mut ignored = HashMap::new();
+                    let mut ignored = FxMap::new();
                     verify_blob_file_on_vfs(
                         self.vfs.as_ref(),
                         fref.id,
@@ -987,7 +988,7 @@ impl EngineInner {
                 });
             }
         }
-        let mut seen_blobs: HashSet<FileId> = HashSet::new();
+        let mut seen_blobs: FxSet<FileId> = FxSet::new();
         for (&fid, e) in &held.blobs {
             if seen_blobs.insert(fid) {
                 q.push(ScrubTarget::Blob(e.file));
@@ -1017,8 +1018,8 @@ impl EngineInner {
 
     fn verify_no_orphans(
         &self,
-        known_ids: &HashSet<FileId>,
-        transient_ids: &HashSet<FileId>,
+        known_ids: &FxSet<FileId>,
+        transient_ids: &FxSet<FileId>,
         report: &mut VerifyReport,
     ) {
         let names = match self.vfs.list() {
@@ -1037,7 +1038,7 @@ impl EngineInner {
         // during the directory listing are never falsely flagged as orphans (`ADR-0018`, `ADR-0092`).
         let (session_first_id, allocated_next_id, latest_transient, latest_known) = {
             let (cp, _rank) = lock_manifest(&self.checkpoint.manifest);
-            let latest_known: HashSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();
+            let latest_known: FxSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();
             (
                 cp.session_first_id(),
                 cp.allocated_next_id(),

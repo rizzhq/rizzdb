@@ -2,7 +2,8 @@
 //! per primary key, written and read inside the commit section only, so commit validation does
 //! not depend on any authority.
 
-use std::collections::{HashMap, VecDeque};
+use rizzdb_core::FxMap;
+use std::collections::VecDeque;
 
 use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
@@ -42,19 +43,19 @@ const MAX_CHUNKED_KEY_REFS_PER_INDEX: usize = 4_096;
 pub(crate) struct ChunkedCommitConflict {
     pub commit_ts: Timestamp,
     /// Per-table roaring bitmap of modified `RowId.sequence` values (`<= u32::MAX`).
-    pub rows: HashMap<TableId, roaring::RoaringBitmap>,
+    pub rows: FxMap<TableId, roaring::RoaringBitmap>,
     /// Tables with any modified `RowId.sequence > u32::MAX` (conservative row-conflict fallback).
-    pub overflow_tables: std::collections::HashSet<TableId>,
+    pub overflow_tables: rizzdb_core::FxSet<TableId>,
     /// Tables where primary keys or unique-index tuples were touched (conservative key-conflict
     /// filter; false positives are safe under FCW).
-    pub key_tables: std::collections::HashSet<TableId>,
+    pub key_tables: rizzdb_core::FxSet<TableId>,
     /// Exact referenced parent keys per `(parent_table, parent_index)` asserted by foreign-key
     /// child writes in this chunked commit (`ADR-0017`, `ADR-0090`), up to
     /// [`MAX_CHUNKED_KEY_REFS_PER_INDEX`] per index.
-    pub key_refs: HashMap<(TableId, IndexId), std::collections::HashSet<Key>>,
+    pub key_refs: FxMap<(TableId, IndexId), rizzdb_core::FxSet<Key>>,
     /// Parent `(table, index)` pairs whose `key_refs` exceeded [`MAX_CHUNKED_KEY_REFS_PER_INDEX`]
     /// (conservative index-level FK conflict fallback; false positives are safe under FCW).
-    pub ref_indexes: std::collections::HashSet<(TableId, IndexId)>,
+    pub ref_indexes: rizzdb_core::FxSet<(TableId, IndexId)>,
     /// Approximate heap bytes for O(1) `ConflictTable::heap_bytes` accounting.
     pub approx_bytes: usize,
 }
@@ -63,11 +64,11 @@ impl ChunkedCommitConflict {
     pub(crate) fn new(commit_ts: Timestamp) -> Self {
         Self {
             commit_ts,
-            rows: HashMap::new(),
-            overflow_tables: std::collections::HashSet::new(),
-            key_tables: std::collections::HashSet::new(),
-            key_refs: HashMap::new(),
-            ref_indexes: std::collections::HashSet::new(),
+            rows: FxMap::new(),
+            overflow_tables: rizzdb_core::FxSet::new(),
+            key_tables: rizzdb_core::FxSet::new(),
+            key_refs: FxMap::new(),
+            ref_indexes: rizzdb_core::FxSet::new(),
             approx_bytes: 0,
         }
     }
@@ -149,18 +150,18 @@ impl ChunkedCommitConflict {
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
-    rows: HashMap<(TableId, RowId), Timestamp>,
+    rows: FxMap<(TableId, RowId), Timestamp>,
     /// Last `commit_ts` per encoded primary key (and per unique-index tuple), per table and
     /// key space (looked up by reference; a recorded key shares the commit's allocation,
     /// ADR-0025).
-    keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
+    keys: FxMap<(TableId, KeySpace), FxMap<Key, Timestamp>>,
     /// Live entries across all inner `keys` maps (`O(1)` heap accounting).
     key_entries: usize,
     /// Shared `Arc<[u8]>` heap payload bytes of non-inline keys across `keys`.
     key_payload_bytes: usize,
     /// Last direct-run `bulk_load` timestamp per table (ADR-0051): any transaction with
     /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
-    bulk_loaded: HashMap<TableId, Timestamp>,
+    bulk_loaded: FxMap<TableId, Timestamp>,
     /// Compact conflict summaries of chunked commits, in commit order (`ADR-0081`).
     chunked: VecDeque<ChunkedCommitConflict>,
     /// Approximate heap bytes across `chunked`.
@@ -608,7 +609,7 @@ impl ConflictTable {
     /// Number of rows and keys recorded (tests).
     #[cfg(feature = "testing")]
     pub fn len(&self) -> (usize, usize) {
-        (self.rows.len(), self.keys.values().map(HashMap::len).sum())
+        (self.rows.len(), self.keys.values().map(FxMap::len).sum())
     }
 
     /// Prunes that stopped at their budget with prunable entries left (tests).

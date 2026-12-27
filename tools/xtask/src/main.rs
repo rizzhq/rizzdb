@@ -6,7 +6,7 @@
 //!
 //! Not part of the engine: this tool reads the working tree with `std::fs` and runs `cargo`
 //! and `git`, which ADR-0011 keeps out of engine code.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 mod count;
 mod health;

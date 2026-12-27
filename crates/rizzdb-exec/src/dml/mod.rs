@@ -38,7 +38,7 @@ pub(crate) struct Insert {
     overridden_slots: Vec<ColumnId>,
     source: InsertSource,
     /// The default expression of each column that has one.
-    defaults: std::collections::HashMap<ColumnId, (String, TypedExpr)>,
+    defaults: rizzdb_core::FxMap<ColumnId, (String, TypedExpr)>,
     checks: Vec<(Option<String>, RowSlots)>,
     conflict: Option<Conflict>,
     returning: Option<Returning>,

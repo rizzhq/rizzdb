@@ -1,6 +1,6 @@
 //! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters.
 
-use std::collections::HashMap;
+use crate::hash::FxMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -130,7 +130,7 @@ pub struct Dict {
     /// One code per slot; a NULL slot's code is unspecified (check validity first).
     pub codes: Vec<u32>,
     /// Code of each `extra` string.
-    extra_codes: HashMap<Arc<str>, u32>,
+    extra_codes: FxMap<Arc<str>, u32>,
     /// Optional shared open-addressing lookup table (`slot -> code in 0..dict.len()`, `u32::MAX`
     /// empty) for O(1) `code_of_str` on medium/large shared dictionaries.
     dict_lookup: Option<Arc<[u32]>>,
@@ -144,7 +144,7 @@ impl Dict {
             dict,
             extra: Vec::new(),
             codes: Vec::new(),
-            extra_codes: HashMap::new(),
+            extra_codes: FxMap::new(),
             dict_lookup: None,
         }
     }
@@ -173,7 +173,7 @@ impl Dict {
             dict,
             extra: Vec::new(),
             codes: Vec::with_capacity(capacity),
-            extra_codes: HashMap::new(),
+            extra_codes: FxMap::new(),
             dict_lookup: lookup,
         }
     }
@@ -923,7 +923,7 @@ impl Column {
             .collect();
         distinct.sort_unstable();
         distinct.dedup();
-        let code_of: HashMap<&str, u32> = distinct
+        let code_of: FxMap<&str, u32> = distinct
             .iter()
             .enumerate()
             .map(|(i, s)| (&***s, u32::try_from(i).expect("codes fit in u32")))

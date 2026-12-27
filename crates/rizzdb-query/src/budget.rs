@@ -189,6 +189,8 @@ pub struct Statement {
     /// Weak self-reference populated in [`Self::shared`] so [`Resources::tracked_resources`]
     /// routes [`rizzdb_core::TrackedVec`] allocations back through this statement's account.
     self_weak: OnceLock<std::sync::Weak<Self>>,
+    /// Random `u64` source bound to the engine's `Vfs::random_u64` on [`Self::enter`] (`ADR-0011`).
+    rng: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
@@ -237,6 +239,7 @@ impl Statement {
             seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
+            rng: OnceLock::new(),
         }
     }
 
@@ -338,6 +341,11 @@ impl Statement {
             seq_state: Arc::clone(&self.seq_state),
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
+            rng: self
+                .rng
+                .get()
+                .map(|r| OnceLock::from(Arc::clone(r)))
+                .unwrap_or_default(),
         })
     }
 
@@ -375,6 +383,7 @@ impl Statement {
         txn: &rizzdb_txn::Txn<'_>,
     ) -> Result<rizzdb_txn::StatementGuard> {
         self.check_now()?;
+        let _ = self.rng.get_or_init(|| txn.random_u64_source());
         Ok(txn.enter_statement(self.shared()))
     }
 
@@ -593,6 +602,14 @@ impl Resources for Statement {
         *self.micros.get_or_init(system_utc_micros)
     }
 
+    fn random_u64(&self) -> u64 {
+        if let Some(rng) = self.rng.get() {
+            rng()
+        } else {
+            rizzdb_core::ctx::default_random_u64()
+        }
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -614,7 +631,11 @@ pub(crate) fn system_utc_micros() -> i64 {
 
 /// The statement entered on `txn`, or a new unmetered one entered until the guard drops.
 pub(crate) fn ensure(txn: &rizzdb_txn::Txn<'_>) -> Option<rizzdb_txn::StatementGuard> {
-    (!txn.statement().is_some()).then(|| txn.enter_statement(Arc::new(Statement::new()).shared()))
+    (!txn.statement().is_some()).then(|| {
+        let st = Arc::new(Statement::new());
+        let _ = st.rng.set(txn.random_u64_source());
+        txn.enter_statement(st.shared())
+    })
 }
 
 /// Bytes an operator's working buffer holds, reserved from the statement and returned when it

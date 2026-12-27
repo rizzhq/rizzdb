@@ -583,8 +583,7 @@ impl BitmapBulkBuilder {
                 self.merge_entry(p_idx, Value::Bool(true), t_bm);
             }
             (None, rizzdb_core::DataType::Int64, ColumnVec::Int64(v)) => {
-                let mut local: std::collections::HashMap<i64, Candidates> =
-                    std::collections::HashMap::new();
+                let mut local: rizzdb_core::FxMap<i64, Candidates> = rizzdb_core::FxMap::new();
                 for ((&x, &valid), &rid) in v.iter().zip(validity.iter()).zip(row_ids.iter()) {
                     if valid {
                         local.entry(x).or_default().insert(rid);

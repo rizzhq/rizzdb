@@ -620,7 +620,7 @@ impl<'e> Txn<'e> {
             old_indexes: Vec<IndexDef>,
             new_def: TableDef,
             new_indexes: Vec<IndexDef>,
-            slot_map: HashMap<ColumnId, ColumnId>,
+            slot_map: FxMap<ColumnId, ColumnId>,
         }
 
         let (plans, next_table_after, next_index_after) = {
@@ -630,8 +630,7 @@ impl<'e> Txn<'e> {
 
             // Deduplicate targets and verify all exist.
             let mut closure: Vec<TableId> = Vec::new();
-            let mut closure_set: std::collections::HashSet<TableId> =
-                std::collections::HashSet::new();
+            let mut closure_set: rizzdb_core::FxSet<TableId> = rizzdb_core::FxSet::new();
             for &t in targets {
                 let _ = store.catalog.table_def(ver, t)?;
                 if closure_set.insert(t) {
@@ -709,15 +708,15 @@ impl<'e> Txn<'e> {
             );
 
             let mut old_defs: Vec<TableDef> = Vec::with_capacity(closure.len());
-            let mut new_tids: HashMap<TableId, TableId> = HashMap::with_capacity(closure.len());
-            let mut slot_maps: HashMap<TableId, HashMap<ColumnId, ColumnId>> =
-                HashMap::with_capacity(closure.len());
-            let mut new_cols_by_table: HashMap<TableId, Vec<ColumnDef>> =
-                HashMap::with_capacity(closure.len());
+            let mut new_tids: FxMap<TableId, TableId> = FxMap::with_capacity(closure.len());
+            let mut slot_maps: FxMap<TableId, FxMap<ColumnId, ColumnId>> =
+                FxMap::with_capacity(closure.len());
+            let mut new_cols_by_table: FxMap<TableId, Vec<ColumnDef>> =
+                FxMap::with_capacity(closure.len());
 
             for &old_tid in &closure {
                 let old_def = store.catalog.table_def(ver, old_tid)?.clone();
-                let mut slot_map: HashMap<ColumnId, ColumnId> = HashMap::new();
+                let mut slot_map: FxMap<ColumnId, ColumnId> = FxMap::new();
                 let mut new_columns: Vec<ColumnDef> = Vec::new();
                 for (old_cid, col_def) in old_def.live_columns() {
                     let new_cid =
@@ -979,7 +978,7 @@ impl<'e> Txn<'e> {
 
         let pairs: Vec<(TableId, TableId)> =
             plans.iter().map(|p| (p.old_table, p.new_def.id)).collect();
-        let remap_lookup: HashMap<TableId, (TableId, HashMap<ColumnId, ColumnId>, String)> = plans
+        let remap_lookup: FxMap<TableId, (TableId, FxMap<ColumnId, ColumnId>, String)> = plans
             .iter()
             .map(|p| {
                 (

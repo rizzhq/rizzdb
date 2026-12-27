@@ -227,7 +227,7 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         Vec::with_capacity(ct.auto_sequences.len());
     if !ct.auto_sequences.is_empty() {
         let (tbl_schema, tbl_bare) = rizzdb_core::split_schema_name(&canonical_name);
-        let mut used_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut used_keys: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
         for auto in &ct.auto_sequences {
             let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
             let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &base_bare);
@@ -707,7 +707,7 @@ fn prepare_create_table_ddl(
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
     rizzdb_sql::Limit::Columns.check(columns.len(), || format!("table {name:?}"))?;
-    let col_index: HashMap<&str, ColumnId> = columns
+    let col_index: FxMap<&str, ColumnId> = columns
         .iter()
         .enumerate()
         .map(|(pos, c)| {
@@ -730,9 +730,9 @@ fn prepare_create_table_ddl(
     // leave a partial table behind.
     let mut resolved_uniques: Vec<(String, Vec<ColumnId>)> =
         Vec::with_capacity(unique_constraints.len());
-    let mut used_unique_names: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(unique_constraints.len());
-    let mut base_counters: HashMap<String, usize> = HashMap::new();
+    let mut used_unique_names: rizzdb_core::FxSet<String> =
+        rizzdb_core::FxSet::with_capacity(unique_constraints.len());
+    let mut base_counters: FxMap<String, usize> = FxMap::new();
     for (opt_name, cols) in unique_constraints {
         if cols.is_empty() {
             return Err(Error::InvalidQuery {
@@ -1187,7 +1187,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
             dst.0.clone_from(name);
         }
     }
-    let mut seen = std::collections::HashSet::with_capacity(cols.len());
+    let mut seen = rizzdb_core::FxSet::with_capacity(cols.len());
     for (cname, _) in &cols {
         if !seen.insert(cname.to_ascii_lowercase()) {
             return Err(Error::InvalidQuery {
@@ -1237,7 +1237,7 @@ fn exec_drop_views_in_txn(
     cascade: bool,
 ) -> Result<()> {
     let mut targets: Vec<String> = Vec::new();
-    let mut target_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut target_keys: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
     for name in names {
         if let Some(resolved) = resolve_view_key(txn, name) {
             let key = resolved.to_ascii_lowercase();

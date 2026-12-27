@@ -13,7 +13,7 @@
 //! A [`Version`] is immutable and shared (`Arc`) by every root that names it; installs build a
 //! new one (O(runs), outside the root-publication mutex).
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::sync::Arc;
 
 use rizzdb_core::{Error, Result, TableId, Timestamp};
@@ -36,7 +36,7 @@ pub struct Levels {
     /// Run id → (level, index): [`Levels::find`] in O(1), so a rebuild resolving every run of
     /// the manifest through the current version is O(runs), not O(runs²) (it runs under the
     /// manifest mutex).
-    index: HashMap<FileId, (usize, usize)>,
+    index: FxMap<FileId, (usize, usize)>,
     /// Tree-wide key bounds across all runs (O(1) out-of-range skip for point reads and
     /// bulk-load uniqueness probes).
     min_key: Option<Box<[u8]>>,
@@ -86,7 +86,7 @@ fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
             format!("{} levels, at most {LEVELS}", levels.len()),
         ));
     }
-    let mut seen = HashMap::new();
+    let mut seen = FxMap::new();
     for (l, level) in levels.iter().enumerate() {
         for run in level {
             if seen.insert(run.file.id, l).is_some() {
@@ -128,7 +128,7 @@ impl Levels {
             tree,
             table,
             levels: vec![Vec::new(); LEVELS],
-            index: HashMap::new(),
+            index: FxMap::new(),
             min_key: None,
             max_key: None,
         }
@@ -869,14 +869,14 @@ impl Levels {
     /// A block's `StorageCorrupted` or `Io`.
     pub fn verify_source_order(&self) -> Result<std::result::Result<(), String>> {
         // Per key, the smallest ts seen in newer sources.
-        let mut oldest_newer: HashMap<Box<[u8]>, Timestamp> = HashMap::new();
+        let mut oldest_newer: FxMap<Box<[u8]>, Timestamp> = FxMap::new();
         let sources: Vec<Vec<&Arc<RunHandle>>> = self.levels[0]
             .iter()
             .map(|r| vec![r])
             .chain(self.levels[1..].iter().map(|l| l.iter().collect()))
             .collect();
         for (s, runs) in sources.iter().enumerate() {
-            let mut here: HashMap<Box<[u8]>, Timestamp> = HashMap::new();
+            let mut here: FxMap<Box<[u8]>, Timestamp> = FxMap::new();
             for run in runs {
                 let mut c = RunCursor::seek((*run).clone(), Seek::First)?;
                 while let Some(e) = c.entry() {

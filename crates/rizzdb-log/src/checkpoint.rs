@@ -3,7 +3,8 @@
 //! manifest that holds a database's data. The full-state writer path is test support
 //! (`crate::testing`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rizzdb_core::FxMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError};
 
 use rizzdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
@@ -202,7 +203,7 @@ struct OpenLog {
 #[derive(Clone, Debug)]
 struct HeldFile {
     manifest_n: u64,
-    files: std::collections::HashSet<FileId>,
+    files: rizzdb_core::FxSet<FileId>,
     wal_min_replay_from: Timestamp,
 }
 
@@ -389,7 +390,7 @@ pub struct Checkpointer {
     known: BTreeSet<u64>,
     /// Every file the current manifest references, with its kind and reference (the
     /// "referenced once" and "same reference" rules in O(edit)).
-    referenced: HashMap<FileId, (FileKind, FileRef)>,
+    referenced: FxMap<FileId, (FileKind, FileRef)>,
     /// A file rolls once its edits reach `max(roll_min, snapshot bytes)`.
     roll_min: u64,
     /// Hard cap on the manifest file length and on the resulting snapshot length (`ADR-0036`).
@@ -429,7 +430,7 @@ fn remove_counted(vfs: &dyn Vfs, name: &str) -> Result<bool> {
 }
 
 /// The reference index of `m`.
-fn index_of(m: &ManifestV2) -> HashMap<FileId, (FileKind, FileRef)> {
+fn index_of(m: &ManifestV2) -> FxMap<FileId, (FileKind, FileRef)> {
     m.files().map(|(kind, f)| (f.id, (kind, f))).collect()
 }
 
@@ -624,8 +625,8 @@ impl Checkpointer {
 
     /// File IDs that legitimately exist on disk outside the current manifest while awaiting
     /// deferred cleanup (retired, stranded, or deferred orphans from recovery).
-    pub fn transient_file_ids(&self) -> std::collections::HashSet<FileId> {
-        let mut ids: std::collections::HashSet<FileId> = self
+    pub fn transient_file_ids(&self) -> rizzdb_core::FxSet<FileId> {
+        let mut ids: rizzdb_core::FxSet<FileId> = self
             .retired
             .queued()
             .into_iter()
@@ -917,12 +918,12 @@ impl Checkpointer {
     fn check_applied(&self, undo: &EditUndo) -> Result<FilesDelta> {
         let name = self.target_name();
         let fail = |reason: String| Err(corrupted(&name, reason));
-        let before: HashMap<FileId, (FileKind, FileRef)> = undo
+        let before: FxMap<FileId, (FileKind, FileRef)> = undo
             .files_before()
             .into_iter()
             .map(|(k, f)| (f.id, (k, f)))
             .collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rizzdb_core::FxSet::new();
         let mut new_files = Vec::new();
         for (kind, f) in undo.files_after(&self.current) {
             if !seen.insert(f.id) {
@@ -1308,9 +1309,9 @@ impl Checkpointer {
             holds
                 .wal_holds
                 .retain(|_, h| h.release_at.is_none_or(|ts| current_min_replay < ts));
-            let manifests: std::collections::HashSet<u64> =
+            let manifests: rizzdb_core::FxSet<u64> =
                 holds.file_holds.values().map(|h| h.manifest_n).collect();
-            let files: std::collections::HashSet<FileId> = holds
+            let files: rizzdb_core::FxSet<FileId> = holds
                 .file_holds
                 .values()
                 .flat_map(|h| h.files.iter().copied())

@@ -34,6 +34,7 @@ pub use blob::{
 };
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, DecodeError, Error, FormatKind, Result};
+pub use hash::{FxEntry, FxHasher, FxMap, FxSet};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
@@ -55,8 +56,9 @@ pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
     AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, CountingAlloc, MemoryClass,
     MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, ProcessAllocatedHook,
-    QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedBuf,
-    TrackedVec,
+    QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedArc,
+    TrackedBuf, TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter,
+    TrackedString, TrackedVec,
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};

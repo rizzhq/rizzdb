@@ -18,8 +18,7 @@
 //! - `RowCache::set_effective_capacity` dynamically shrinks/grows capacity and evicts excess
 //!   entries immediately when `EngineInner::reconcile_memory_budget` observes resident pressure.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::Hasher;
 
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicUsize, fence as atomic_fence};
@@ -65,18 +64,6 @@ impl Hasher for BytesHasher {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct BytesHashBuilder;
-
-impl BuildHasher for BytesHashBuilder {
-    type Hasher = BytesHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> BytesHasher {
-        BytesHasher(0x9e37_79b9_7f4a_7c15)
-    }
-}
-
 /// Invokes `f` with `[table_id_le: 4][key]` using a 64-byte stack buffer for normal keys
 /// (avoiding heap allocation on hot point reads and batch lookups).
 #[inline]
@@ -109,7 +96,7 @@ struct Node {
 
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct Shard {
-    map: HashMap<Box<[u8]>, usize, BytesHashBuilder>,
+    map: rizzdb_core::FxMap<Box<[u8]>, usize>,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     head: usize,
@@ -120,7 +107,7 @@ struct Shard {
 impl Default for Shard {
     fn default() -> Self {
         Self {
-            map: HashMap::with_hasher(BytesHashBuilder),
+            map: rizzdb_core::FxMap::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: NONE,

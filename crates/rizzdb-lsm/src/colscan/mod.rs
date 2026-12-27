@@ -573,7 +573,7 @@ impl LsmColumnScan {
                     hinted: (0, 0),
                     last_dicts: Vec::new(),
                     keep: false,
-                    cluster_prefetch: std::collections::HashMap::new(),
+                    cluster_prefetch: rizzdb_core::FxMap::new(),
                     prefetch_cluster_end: 0,
                     prefetch_bytes: 0,
                 }));

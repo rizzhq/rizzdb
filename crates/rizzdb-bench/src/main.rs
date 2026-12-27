@@ -3,7 +3,12 @@
 //! Runs: `correctness --rows N --seconds S`.
 
 // The bench measures with `Instant::now` (measurement code).
-#![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 
 #[cfg(feature = "verify")]
 use std::sync::Arc;

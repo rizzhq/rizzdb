@@ -157,7 +157,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<Vec<BoundCte>> {
         let mut bound_ctes = Vec::with_capacity(select.ctes.len());
-        let mut seen_cte_names = std::collections::HashSet::with_capacity(select.ctes.len());
+        let mut seen_cte_names = rizzdb_core::FxSet::with_capacity(select.ctes.len());
         for cte in &select.ctes {
             if !seen_cte_names.insert(cte.name.clone()) {
                 return Err(Error::InvalidQuery {

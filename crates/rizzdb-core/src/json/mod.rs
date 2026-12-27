@@ -4,7 +4,9 @@
 mod parser;
 mod tape;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::hash::FxMap;
 use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
@@ -581,7 +583,7 @@ fn split_object_tape(
     obj: TapeValue<'_, '_>,
     depth: usize,
     prefix: &mut String,
-    path_index: &HashMap<&str, usize>,
+    path_index: &FxMap<&str, usize>,
     row_vals: &mut [Option<Value>],
     out: &mut String,
 ) -> bool {
@@ -830,7 +832,7 @@ fn try_shred_flat_json_batch(docs: &[&Json], max_paths: usize) -> Option<Shredde
     let q = docs.len();
     let mut uniform: Vec<(&str, crate::DataType)> = Vec::with_capacity(stats.len());
     let mut columns: Vec<crate::Column> = Vec::with_capacity(stats.len());
-    let mut path_index: HashMap<&str, usize> = HashMap::with_capacity(stats.len());
+    let mut path_index: FxMap<&str, usize> = FxMap::with_capacity(stats.len());
     for (idx, (path, state)) in stats.into_iter().enumerate() {
         let PathState::Uniform(dt, _) = state else {
             return None;
@@ -926,7 +928,7 @@ pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<Shred
         .iter()
         .map(|(_, dt, _)| crate::Column::with_capacity(*dt, q))
         .collect();
-    let path_index: HashMap<&str, usize> = uniform
+    let path_index: FxMap<&str, usize> = uniform
         .iter()
         .enumerate()
         .map(|(i, (path, _, _))| (path.as_str(), i))

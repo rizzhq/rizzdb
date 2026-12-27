@@ -1,6 +1,6 @@
 //! WAL segment header classification, windowed framing scan, torn-tail detection, and segment listing.
 
-use std::collections::HashMap;
+use rizzdb_core::FxMap;
 use std::sync::{Arc, PoisonError};
 
 use rizzdb_core::{Error, Result, Timestamp, TxnId};
@@ -228,7 +228,7 @@ struct SegmentListState {
     segments: Vec<(Timestamp, String, Timestamp)>,
     /// In-flight chunked transactions mapped to the earliest segment's `first_commit_ts` holding
     /// one of their chunks (removed on commit or abort).
-    in_flight_chunks: HashMap<TxnId, Timestamp>,
+    in_flight_chunks: FxMap<TxnId, Timestamp>,
 }
 
 /// `first_commit_ts`: seeded by the writer's listing at create or recovery, appended at each
@@ -259,7 +259,7 @@ impl SegmentList {
         // lock: leaf (WAL segment reader cache)
         Self(Arc::new(Mutex::new(SegmentListState {
             segments: entries,
-            in_flight_chunks: HashMap::new(),
+            in_flight_chunks: FxMap::new(),
         })))
     }
 

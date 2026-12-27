@@ -8,7 +8,8 @@
 //! `WaiterNode::state`). Every acquire, release, cancel, and deadlock check holds at most **one**
 //! shard lock at a time — zero multi-shard or stop-the-world lock acquisitions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use rizzdb_core::{FxMap, FxSet};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use rizzdb_core::ctx::SharedResources;
@@ -216,7 +217,7 @@ impl WaiterNode {
 #[derive(Debug, Default)]
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct WaitGraph {
-    edges: HashMap<TxnId, Vec<TxnId>>,
+    edges: FxMap<TxnId, Vec<TxnId>>,
 }
 
 #[derive(Debug)]
@@ -231,14 +232,14 @@ struct Waiter<M> {
 #[derive(Debug)]
 // mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct LockEntry<M> {
-    holders: HashMap<TxnId, M>,
+    holders: FxMap<TxnId, M>,
     waiters: VecDeque<Waiter<M>>,
 }
 
 impl<M> Default for LockEntry<M> {
     fn default() -> Self {
         Self {
-            holders: HashMap::new(),
+            holders: FxMap::new(),
             waiters: VecDeque::new(),
         }
     }
@@ -445,8 +446,8 @@ fn row_shard_index(table: TableId, row: RowId, shard_count: usize) -> usize {
     (x as usize) % shard_count
 }
 
-type TableShardMap = HashMap<TableId, LockEntry<TableLockMode>>;
-type RowShardMap = HashMap<(TableId, RowId), LockEntry<LockMode>>;
+type TableShardMap = FxMap<TableId, LockEntry<TableLockMode>>;
+type RowShardMap = FxMap<(TableId, RowId), LockEntry<LockMode>>;
 
 /// Engine-wide sharded multi-granularity lock table (`ADR-0082`).
 #[derive(Debug)]
@@ -490,11 +491,11 @@ impl RowLockTable {
         debug_assert!(table_shard_count > 0 && row_shard_count > 0);
         let mut table_shards = Vec::with_capacity(table_shard_count.min(1024));
         for _ in 0..table_shard_count {
-            table_shards.push(Mutex::new(HashMap::new()));
+            table_shards.push(Mutex::new(FxMap::new()));
         }
         let mut row_shards = Vec::with_capacity(row_shard_count.min(1024));
         for _ in 0..row_shard_count {
-            row_shards.push(Mutex::new(HashMap::new()));
+            row_shards.push(Mutex::new(FxMap::new()));
         }
         Self {
             table_shards: table_shards.into_boxed_slice(),
@@ -1089,11 +1090,11 @@ impl RowLockTable {
 }
 
 /// Iterative DFS checking whether `target` can reach itself via >= 1 directed edges in `adj`.
-fn has_cycle_to(adj: &HashMap<TxnId, Vec<TxnId>>, target: TxnId) -> bool {
+fn has_cycle_to(adj: &FxMap<TxnId, Vec<TxnId>>, target: TxnId) -> bool {
     let Some(starts) = adj.get(&target) else {
         return false;
     };
-    let mut visited: HashSet<TxnId> = HashSet::new();
+    let mut visited: FxSet<TxnId> = FxSet::new();
     let mut stack: Vec<TxnId> = starts.clone();
     while let Some(cur) = stack.pop() {
         if cur == target {
@@ -1126,14 +1127,14 @@ pub(crate) struct TxnLocks {
     txn: TxnId,
     lock_table: std::sync::Arc<RowLockTable>,
     /// Row locks held by this transaction: `(table, row) -> mode`.
-    rows: HashMap<(TableId, RowId), LockMode>,
+    rows: FxMap<(TableId, RowId), LockMode>,
     /// Per-table list of row IDs locked by this transaction (for O(k) escalation cleanup).
-    per_table: HashMap<TableId, Vec<RowId>>,
+    per_table: FxMap<TableId, Vec<RowId>>,
     /// Per-table count of `Exclusive` row locks held by this transaction (so escalating to table
     /// lock or removing a skipped row knows in O(1) whether `IntentExclusive` is still needed).
-    exclusive_rows: HashMap<TableId, usize>,
+    exclusive_rows: FxMap<TableId, usize>,
     /// Table-level locks held by this transaction (`IS`, `IX`, `S`, or `X`).
-    tables: HashMap<TableId, TableLockMode>,
+    tables: FxMap<TableId, TableLockMode>,
     /// Memory reservations charged for row locks against statements' `SharedResources`,
     /// released on escalation or transaction end.
     reserved: Vec<(SharedResources, usize)>,
@@ -1150,10 +1151,10 @@ impl TxnLocks {
         Self {
             txn,
             lock_table,
-            rows: HashMap::new(),
-            per_table: HashMap::new(),
-            exclusive_rows: HashMap::new(),
-            tables: HashMap::new(),
+            rows: FxMap::new(),
+            per_table: FxMap::new(),
+            exclusive_rows: FxMap::new(),
+            tables: FxMap::new(),
             reserved: Vec::new(),
         }
     }

@@ -1075,7 +1075,7 @@ impl TableReader for LsmAuthority {
         ts: Timestamp,
         index: rizzdb_core::IndexId,
         range: &rizzdb_core::KeyRange,
-        shadowed: Option<&std::collections::HashSet<RowId>>,
+        shadowed: Option<&rizzdb_core::FxSet<RowId>>,
         res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<u64> {
         assert_outside_commit_section();

@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -184,7 +184,7 @@ fn fuzz_corpus_lsm_run_replay_and_mutations() {
     let files = load_or_sync_corpus("lsm_run", &expected);
 
     // Assert every VC seed decodes cleanly and all 11 ValueChunk encodings are covered.
-    let mut seen_encodings = HashSet::new();
+    let mut seen_encodings = BTreeSet::new();
     for (name, bytes) in &expected {
         if bytes.starts_with(&VALUE_CHUNK_SEED_MAGIC) {
             let enc = decode_tagged_value_chunk_seed(bytes)

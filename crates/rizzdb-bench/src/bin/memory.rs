@@ -34,7 +34,7 @@
 
 #![allow(clippy::print_stdout)]
 // The harness drives its own threads (as the library does); the engine runs on its Executor.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::Arc;
 use std::time::Duration;

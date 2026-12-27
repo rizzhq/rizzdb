@@ -5,13 +5,12 @@
 //! `binder`, `expr_eval`, `vec_expr`, and `subquery` with one integer-indexed (`ScopeId`,
 //! `SlotId`, `ColumnBinding`) frontend representation.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
-    BinaryTypeCoercer, CastTarget, ColumnId, DataType, Error, Result, TableDef, TableId, Value,
-    ViewDep,
+    BinaryTypeCoercer, CastTarget, ColumnId, DataType, Error, FxMap, Result, TableDef, TableId,
+    Value, ViewDep,
 };
 
 use crate::CatalogLookup;
@@ -111,12 +110,12 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     resources: Option<&'a dyn rizzdb_core::ctx::Resources>,
     next_scope_id: u32,
     scope_stack: Vec<BindScope>,
-    cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
+    cte_schemas: FxMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
     view_stack: Vec<String>,
     view_expansions: usize,
     bound_nodes: usize,
-    window_defs: HashMap<String, SqlWindowSpec>,
+    window_defs: FxMap<String, SqlWindowSpec>,
     in_window: bool,
     /// When enabled for `CREATE VIEW` (`ADR-0099`), collects direct catalog dependencies of the
     /// view definition (entries inside nested views are excluded via `view_stack.is_empty()`).
@@ -136,12 +135,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             resources: None,
             next_scope_id: 0,
             scope_stack: Vec::new(),
-            cte_schemas: HashMap::new(),
+            cte_schemas: FxMap::new(),
             outer_ref_stack: Vec::new(),
             view_stack: Vec::new(),
             view_expansions: 0,
             bound_nodes: 0,
-            window_defs: HashMap::new(),
+            window_defs: FxMap::new(),
             in_window: false,
             dep_sink: None,
             star_expansions: None,

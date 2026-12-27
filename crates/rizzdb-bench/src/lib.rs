@@ -4,7 +4,7 @@
 //! The harness spawns threads (ADR-0011 amendment) and measures with `Instant::now`; it is not
 //! engine code.
 
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod backup;
 pub mod chunked_dml;
