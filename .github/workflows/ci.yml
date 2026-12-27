@@ -7,10 +7,10 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - "demo/**"
       - "experimental/**"
       - "tests/**"
       - "tools/**"
-      - "web/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -47,15 +47,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version-file: web/.nvmrc
+          node-version-file: demo/web/.nvmrc
           cache: npm
-          cache-dependency-path: web/package-lock.json
-      - working-directory: web
+          cache-dependency-path: demo/web/package-lock.json
+      - working-directory: demo/web
         run: npm ci
-      - working-directory: web
+      - working-directory: demo/web
         run: npm run check
       - run: |
-          for f in web/dist/shop/app.js web/dist/shop/styles.css web/dist/otel/app.js web/dist/otel/styles.css; do
+          for f in demo/web/dist/shop/app.js demo/web/dist/shop/styles.css demo/web/dist/otel/app.js demo/web/dist/otel/styles.css; do
             test -s "$f" || { echo "missing or empty frontend artifact: $f"; exit 1; }
           done
 

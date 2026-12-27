@@ -5,8 +5,8 @@ tests/fixtures/disallowed/Cargo.lock
 .claude/worktrees/
 __pycache__/
 docs/records/experiments/raw/
-web/node_modules/
-web/dist/
+demo/web/node_modules/
+demo/web/dist/
 fuzz/Cargo.lock
 fuzz/artifacts/
 experimental/Cargo.lock

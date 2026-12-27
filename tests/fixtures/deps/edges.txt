@@ -39,10 +39,10 @@ rizzdb-lsm -> rizzdb-txn (normal) // VIOLATION: lsm sits below txn
 rizzdb-query -> rizzdb-lsm (normal) // VIOLATION: query goes through txn, not lsm directly
 rizzdb-model -> rizzdb-query (normal) // VIOLATION: model must stay below log/txn/query
 rizzdb-demo-shop -> rizzdb (normal)
-rizzdb-demo-shop -> rizzdb-events (normal)
-rizzdb-demo-shop -> rizzdb-otel (normal)
-rizzdb-demo-shop -> rizzdb-http (normal)
-rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb and experimental crates
+rizzdb-demo-shop -> rizzdb-events (normal) // VIOLATION: demo-shop must not depend on experimental crates
+rizzdb-demo-shop -> rizzdb-otel (normal) // VIOLATION: demo-shop must not depend on experimental crates
+rizzdb-demo-shop -> rizzdb-http (normal) // VIOLATION: demo-shop must not depend on experimental crates
+rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb only
 rizzdb-server -> rizzdb (normal)
 rizzdb -> rizzdb-server (normal) // VIOLATION: embedded facade must not depend on server
 rizzdb-server -> rizzdb-lsm (normal) // VIOLATION: server sits above facade/query/txn, not lsm

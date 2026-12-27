@@ -7,16 +7,48 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rizzdb_http::{HttpRequest, HttpResponse, HttpServer, HttpServerConfig};
 use serde_json::json;
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
-use crate::http::resolve_shop_asset_path;
+use crate::http_server::{HttpRequest, HttpResponse, HttpServer, HttpServerConfig, percent_decode};
 use crate::pg_pool::{PgConfig, PgPool, PgResult, PgRow};
 use crate::seed::BRANDS;
+
+static STARTED_UNIX_NS: OnceLock<u64> = OnceLock::new();
+static OPEN_MS: OnceLock<f64> = OnceLock::new();
+
+/// Records how long this process took to open/connect, reported by `GET /api/memory`.
+pub fn record_open_ms(ms: f64) {
+    OPEN_MS.get_or_init(|| ms);
+}
+
+/// Resolves the default frontend assets root (`RIZZDB_ASSETS_DIR`, or `demo/web/dist`).
+#[must_use]
+pub fn default_assets_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("RIZZDB_ASSETS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from("demo/web/dist")
+}
+
+/// Resolves a shop frontend bundle filename under `assets_dir` (`shop/<name>` or `<name>`).
+pub(crate) fn resolve_shop_asset_path(assets_dir: &Path, filename: &str) -> PathBuf {
+    let nested = assets_dir.join("shop").join(filename);
+    if nested.is_file() {
+        return nested;
+    }
+    let direct = assets_dir.join(filename);
+    if direct.is_file() || assets_dir.file_name().is_some_and(|n| n == "shop") {
+        return direct;
+    }
+    nested
+}
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 
@@ -97,6 +129,9 @@ pub struct PgShopApp {
     next_item_id: AtomicI64,
     next_cart_id: AtomicI64,
     next_review_id: AtomicI64,
+    next_movement_id: AtomicI64,
+    next_order_event_id: AtomicI64,
+    next_prod_event_id: AtomicI64,
 }
 
 impl PgShopApp {
@@ -116,6 +151,9 @@ impl PgShopApp {
             next_item_id: AtomicI64::new(1),
             next_cart_id: AtomicI64::new(1),
             next_review_id: AtomicI64::new(1),
+            next_movement_id: AtomicI64::new(1),
+            next_order_event_id: AtomicI64::new(1),
+            next_prod_event_id: AtomicI64::new(1),
         }
     }
 
@@ -153,10 +191,19 @@ impl PgShopApp {
         let items = max_id("order_items")?;
         let cart = max_id("cart_items")?;
         let reviews = max_id("reviews")?;
+        let movements = max_id("inventory_movements")?;
+        let order_events = max_id("order_events")?;
+        let prod_events = max_id("product_events")?;
         self.next_order_id.store(orders + 1, Ordering::Relaxed);
         self.next_item_id.store(items + 1, Ordering::Relaxed);
         self.next_cart_id.store(cart + 1, Ordering::Relaxed);
         self.next_review_id.store(reviews + 1, Ordering::Relaxed);
+        self.next_movement_id
+            .store(movements + 1, Ordering::Relaxed);
+        self.next_order_event_id
+            .store(order_events + 1, Ordering::Relaxed);
+        self.next_prod_event_id
+            .store(prod_events + 1, Ordering::Relaxed);
         self.watermarks_ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -2480,6 +2527,430 @@ impl PgShopApp {
         )?;
         Ok(json!({ "id": id, "status": status, "queries": ctx.query_json }))
     }
+
+    fn admin_inventory(
+        &self,
+        query_str: &str,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let qs = parse_query_params(query_str);
+        let low_stock = matches!(qs.get("low_stock").map(String::as_str), Some("true" | "1"));
+        let q = qs
+            .get("q")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let limit = qs
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(25)
+            .clamp(1, 200);
+        let mov_limit = qs
+            .get("mov_limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(25)
+            .clamp(1, 200);
+
+        let wh_res = self.timed_query(
+            "/api/inventory",
+            "SELECT id, code, name, city, country FROM warehouses ORDER BY id",
+            ctx,
+        )?;
+        let warehouses: Vec<serde_json::Value> = wh_res
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_i64("id").unwrap_or(0),
+                    "code": r.get_str("code").unwrap_or(""),
+                    "name": r.get_str("name").unwrap_or(""),
+                    "city": r.get_str("city").unwrap_or(""),
+                    "country": r.get_str("country").unwrap_or(""),
+                })
+            })
+            .collect();
+
+        let mut conds = Vec::new();
+        if low_stock {
+            conds.push("stock <= 10".to_owned());
+        }
+        if let Some(term) = q {
+            let esc = sql_escape(&term);
+            conds.push(format!("(fts_match('{esc}') OR sku = '{esc}')"));
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let stock_res = self.timed_query(
+            "/api/inventory",
+            &format!(
+                "SELECT id, sku, name, brand, category_id, price_cents, stock, rating_tenths, color, warranty_months \
+                 FROM products {where_sql} ORDER BY stock ASC, id ASC LIMIT {limit}"
+            ),
+            ctx,
+        )?;
+        let items: Vec<serde_json::Value> = stock_res.rows.iter().map(product_row_json).collect();
+
+        let wh_filter = qs
+            .get("warehouse_id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|w| format!("WHERE warehouse_id = {w}"))
+            .unwrap_or_default();
+        let mov_res = self.timed_query(
+            "/api/inventory",
+            &format!(
+                "SELECT id, product_id, warehouse_id, delta_qty, reason, ref_order_id, created_at_ms \
+                 FROM inventory_movements {wh_filter} ORDER BY created_at_ms DESC, id DESC LIMIT {mov_limit}"
+            ),
+            ctx,
+        )?;
+        let movements: Vec<serde_json::Value> = mov_res
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_i64("id").unwrap_or(0),
+                    "product_id": r.get_i64("product_id").unwrap_or(0),
+                    "warehouse_id": r.get_i64("warehouse_id").unwrap_or(0),
+                    "delta_qty": r.get_i64("delta_qty").unwrap_or(0),
+                    "reason": r.get_str("reason").unwrap_or(""),
+                    "ref_order_id": r.get_i64("ref_order_id").unwrap_or(0),
+                    "created_at_ms": r.get_i64("created_at_ms").unwrap_or(0),
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "warehouses": warehouses,
+            "items": items,
+            "movements": movements,
+            "queries": ctx.query_json,
+        }))
+    }
+
+    fn admin_adjust_inventory(
+        &self,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        self.ensure_watermarks().map_err(|e| (500, e))?;
+        let Some(product_id) = body.get("product_id").and_then(serde_json::Value::as_i64) else {
+            return Err((400, "missing integer 'product_id'".to_owned()));
+        };
+        let warehouse_id = body
+            .get("warehouse_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(1);
+        let Some(delta_qty) = body.get("delta_qty").and_then(serde_json::Value::as_i64) else {
+            return Err((400, "missing integer 'delta_qty'".to_owned()));
+        };
+        let reason = body
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("manual_adjustment")
+            .trim();
+        if reason.len() > 200 {
+            return Err((
+                400,
+                "inventory adjustment reason exceeds length limit".to_owned(),
+            ));
+        }
+
+        let mut conn = self.pool.get().map_err(|e| (500, e))?;
+        conn.query("BEGIN").map_err(|e| (500, e))?;
+        let cur = match conn.query(&format!(
+            "SELECT stock FROM products WHERE id = {product_id}"
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err((500, e));
+            }
+        };
+        let Some(old_stock) = cur.rows.first().and_then(|r| r.get_i64("stock")) else {
+            let _ = conn.query("ROLLBACK");
+            return Err((404, format!("product {product_id} not found")));
+        };
+        let new_stock = old_stock + delta_qty;
+        if new_stock < 0 {
+            let _ = conn.query("ROLLBACK");
+            return Err((
+                409,
+                format!("cannot adjust stock below zero (current={old_stock}, delta={delta_qty})"),
+            ));
+        }
+        if let Err(e) = conn.query(&format!(
+            "UPDATE products SET stock = {new_stock} WHERE id = {product_id}"
+        )) {
+            let _ = conn.query("ROLLBACK");
+            return Err((500, e));
+        }
+        let mov_id = self.next_movement_id.fetch_add(1, Ordering::Relaxed);
+        let now = now_unix_ms() as i64;
+        if let Err(e) = conn.query(&format!(
+            "INSERT INTO inventory_movements (id, product_id, warehouse_id, delta_qty, reason, ref_order_id, created_at_ms) \
+             VALUES ({mov_id}, {product_id}, {warehouse_id}, {delta_qty}, '{}', 0, {now})",
+            sql_escape(reason)
+        )) {
+            let _ = conn.query("ROLLBACK");
+            return Err((500, e));
+        }
+        conn.query("COMMIT").map_err(|e| (500, e))?;
+        Ok(json!({
+            "product_id": product_id,
+            "warehouse_id": warehouse_id,
+            "old_stock": old_stock,
+            "new_stock": new_stock,
+            "delta_qty": delta_qty,
+            "movement_id": mov_id,
+            "queries": ctx.query_json,
+        }))
+    }
+
+    fn admin_list_shipments(
+        &self,
+        query_str: &str,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let qs = parse_query_params(query_str);
+        let limit = qs
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(25)
+            .clamp(1, 200);
+        let mut conds = Vec::new();
+        if let Some(st) = qs.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            conds.push(format!("status = '{}'", sql_escape(st)));
+        }
+        if let Some(c) = qs
+            .get("carrier")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            conds.push(format!("carrier = '{}'", sql_escape(c)));
+        }
+        if let Some(wh) = qs.get("warehouse_id").and_then(|s| s.parse::<i64>().ok()) {
+            conds.push(format!("warehouse_id = {wh}"));
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let res = self.timed_query(
+            "/api/shipments",
+            &format!(
+                "SELECT id, order_id, warehouse_id, carrier, tracking_no, status, shipped_at_ms, delivered_at_ms, updated_at_ms \
+                 FROM shipments {where_sql} ORDER BY updated_at_ms DESC, id DESC LIMIT {limit}"
+            ),
+            ctx,
+        )?;
+        let shipments: Vec<serde_json::Value> = res
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_i64("id").unwrap_or(0),
+                    "order_id": r.get_i64("order_id").unwrap_or(0),
+                    "warehouse_id": r.get_i64("warehouse_id").unwrap_or(0),
+                    "carrier": r.get_str("carrier").unwrap_or(""),
+                    "tracking_no": r.get_str("tracking_no").unwrap_or(""),
+                    "status": r.get_str("status").unwrap_or(""),
+                    "shipped_at_ms": r.get_i64("shipped_at_ms").unwrap_or(0),
+                    "delivered_at_ms": r.get_i64("delivered_at_ms").unwrap_or(0),
+                    "updated_at_ms": r.get_i64("updated_at_ms").unwrap_or(0),
+                })
+            })
+            .collect();
+        Ok(json!({ "shipments": shipments, "items": shipments, "queries": ctx.query_json }))
+    }
+
+    fn admin_update_shipment(
+        &self,
+        id: i64,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        self.ensure_watermarks()?;
+        let Some(status) = body.get("status").and_then(serde_json::Value::as_str) else {
+            return Err("missing string 'status'".to_owned());
+        };
+        let actor = body
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("logistics");
+        let note = body
+            .get("note")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if status.len() > 32 || actor.len() > 64 || note.len() > 512 {
+            return Err("shipment update field exceeds length limit".to_owned());
+        }
+        let existing = self.timed_query(
+            "/api/shipments/:id/status",
+            &format!("SELECT order_id, status FROM shipments WHERE id = {id}"),
+            ctx,
+        )?;
+        let Some(row) = existing.rows.first() else {
+            return Err(format!("shipment {id} not found"));
+        };
+        let order_id = row.get_i64("order_id").unwrap_or(0);
+        let prev_status = row.get_str("status").unwrap_or("").to_owned();
+        let now = now_unix_ms() as i64;
+        let delivered_sql = if status == "delivered" {
+            format!(", delivered_at_ms = {now}")
+        } else {
+            String::new()
+        };
+        self.timed_query(
+            "/api/shipments/:id/status",
+            &format!(
+                "UPDATE shipments SET status = '{}', updated_at_ms = {now}{delivered_sql} WHERE id = {id}",
+                sql_escape(status)
+            ),
+            ctx,
+        )?;
+        let ev_id = self.next_order_event_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.timed_query(
+            "/api/shipments/:id/status",
+            &format!(
+                "INSERT INTO order_events (id, order_id, from_status, to_status, actor, note, created_at_ms) \
+                 VALUES ({ev_id}, {order_id}, '{}', '{}', '{}', '{}', {now})",
+                sql_escape(&prev_status),
+                sql_escape(status),
+                sql_escape(actor),
+                sql_escape(note),
+            ),
+            ctx,
+        );
+        Ok(json!({
+            "id": id,
+            "order_id": order_id,
+            "status": status,
+            "updated_at_ms": now,
+            "queries": ctx.query_json,
+        }))
+    }
+
+    fn admin_list_reviews(
+        &self,
+        query_str: &str,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let qs = parse_query_params(query_str);
+        let limit = qs
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(25)
+            .clamp(1, 200);
+        let mut conds = Vec::new();
+        if let Some(st) = qs.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            conds.push(format!("status = '{}'", sql_escape(st)));
+        }
+        if let Some(min_r) = qs.get("min_rating").and_then(|s| s.parse::<i64>().ok()) {
+            conds.push(format!("rating >= {min_r}"));
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let res = self.timed_query(
+            "/api/reviews",
+            &format!(
+                "SELECT id, product_id, user_id, rating, title, body, verified_purchase, status, created_at_ms \
+                 FROM reviews {where_sql} ORDER BY created_at_ms DESC, id DESC LIMIT {limit}"
+            ),
+            ctx,
+        )?;
+        let reviews: Vec<serde_json::Value> = res
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_i64("id").unwrap_or(0),
+                    "product_id": r.get_i64("product_id").unwrap_or(0),
+                    "user_id": r.get_i64("user_id").unwrap_or(0),
+                    "rating": r.get_i64("rating").unwrap_or(0),
+                    "title": r.get_str("title").unwrap_or(""),
+                    "body": r.get_str("body").unwrap_or(""),
+                    "verified_purchase": r.get_bool("verified_purchase").unwrap_or(false),
+                    "status": r.get_str("status").unwrap_or("published"),
+                    "created_at_ms": r.get_i64("created_at_ms").unwrap_or(0),
+                })
+            })
+            .collect();
+        Ok(json!({ "reviews": reviews, "items": reviews, "queries": ctx.query_json }))
+    }
+
+    fn track_product_event(
+        &self,
+        body: &serde_json::Value,
+        ctx: &mut RequestTraceCtx,
+    ) -> Result<serde_json::Value, String> {
+        let Some(event_type) = body.get("event_type").and_then(serde_json::Value::as_str) else {
+            return Err("missing string 'event_type'".to_owned());
+        };
+        let session_id = body
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("anon");
+        let user_id = body
+            .get("user_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(42);
+        let page_path = body
+            .get("page_path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("/")
+            .trim();
+        let category_id = body
+            .get("category_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let product_id = body
+            .get("product_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let order_id = body
+            .get("order_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let detail_json = body
+            .get("detail")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "{}".to_owned());
+        if event_type.len() > 64
+            || session_id.len() > 128
+            || page_path.len() > 256
+            || detail_json.len() > 4096
+        {
+            return Err("event payload exceeds length limit".to_owned());
+        }
+        if !is_safe_relative_path(page_path) {
+            return Err(
+                "invalid page_path: must be a safe relative path starting with '/'".to_owned(),
+            );
+        }
+        self.ensure_watermarks()?;
+        let ev_id = self.next_prod_event_id.fetch_add(1, Ordering::Relaxed);
+        let now = now_unix_ms() as i64;
+        self.timed_query(
+            "/api/events/track",
+            &format!(
+                "INSERT INTO product_events (id, session_id, user_id, event_type, page_path, category_id, product_id, order_id, detail_json, created_at_ms) \
+                 VALUES ({ev_id}, '{}', {user_id}, '{}', '{}', {category_id}, {product_id}, {order_id}, '{}', {now})",
+                sql_escape(session_id),
+                sql_escape(event_type),
+                sql_escape(page_path),
+                sql_escape(&detail_json),
+            ),
+            ctx,
+        )?;
+        Ok(json!({ "ok": true, "id": ev_id }))
+    }
 }
 
 struct RequestTraceCtx {
@@ -2489,22 +2960,114 @@ struct RequestTraceCtx {
     query_json: Vec<serde_json::Value>,
 }
 
+/// Validates that a tracked `page_path` is a safe same-origin relative path (starts with `'/'`,
+/// not `"//"`, no backslashes, whitespace, or ASCII control characters, and `<= 256` bytes),
+/// blocking stored `javascript:` / `data:` / protocol-relative URL injection.
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && path.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\'' && b != b'<' && b != b'>'
+        })
+}
+
+fn admin_token_authorized(req: &HttpRequest, expected: Option<&str>) -> bool {
+    let Some(expected) = expected.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let provided = req.header("x-admin-token").or_else(|| {
+        req.header("authorization").and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+    });
+    let Some(provided) = provided else {
+        return false;
+    };
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn forbidden_admin_resp() -> HttpResponse {
+    HttpResponse::json(
+        403,
+        "Forbidden",
+        json!({
+            "error": "admin write endpoint requires authorization (X-Admin-Token or Authorization: Bearer matching RIZZDB_ADMIN_TOKEN)"
+        })
+        .to_string(),
+    )
+}
+
+fn memory_json() -> serde_json::Value {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = |key: &str| {
+        status.lines().find_map(|l| {
+            l.strip_prefix(key)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|v| v * 1024)
+        })
+    };
+    let started = STARTED_UNIX_NS.get().copied().unwrap_or(0);
+    json!({
+        "mode": "pgwire",
+        "rss_bytes": kib("VmRSS:"),
+        "peak_rss_bytes": kib("VmHWM:"),
+        "instance": format!("{}-{started}", std::process::id()),
+        "open_ms": OPEN_MS.get().copied(),
+        "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
+    })
+}
+
 /// Running stateless `demo-shop` HTTP server connected to `rizzdb-server` over `pgwire`.
 pub struct PgDemoHttpServer {
     inner: HttpServer,
 }
 
 impl PgDemoHttpServer {
-    /// Binds and starts the stateless `demo-shop` HTTP server on `addr`.
+    /// Binds and starts the stateless `demo-shop` HTTP server on `addr`, honoring optional
+    /// `RIZZDB_ADMIN_TOKEN` from the environment.
     pub fn bind_with_assets(
         addr: &str,
         app: Arc<PgShopApp>,
         assets_dir: PathBuf,
     ) -> io::Result<Self> {
+        let admin_token = std::env::var("RIZZDB_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self::bind_with_options(addr, app, assets_dir, admin_token)
+    }
+
+    /// Binds and starts the server with an explicit optional admin token (`Some(secret)` enforces
+    /// `X-Admin-Token` / `Authorization: Bearer` on admin write routes; `None` allows public
+    /// interactive demo edits).
+    pub fn bind_with_options(
+        addr: &str,
+        app: Arc<PgShopApp>,
+        assets_dir: PathBuf,
+        admin_token: Option<String>,
+    ) -> io::Result<Self> {
+        STARTED_UNIX_NS.get_or_init(now_unix_ns);
         let assets = Arc::new(assets_dir);
+        let token = Arc::new(admin_token.filter(|s| !s.is_empty()));
         let config = HttpServerConfig::default();
         let inner = HttpServer::bind(addr, config, move |req: &HttpRequest| {
-            handle_pg_request(req, &app, &assets)
+            handle_pg_request(req, &app, &assets, token.as_deref())
         })?;
         Ok(Self { inner })
     }
@@ -2515,7 +3078,12 @@ impl PgDemoHttpServer {
     }
 }
 
-fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> HttpResponse {
+fn handle_pg_request(
+    req: &HttpRequest,
+    app: &PgShopApp,
+    assets_dir: &Path,
+    admin_token: Option<&str>,
+) -> HttpResponse {
     let path = req.path.as_str();
     let method = req.method.as_str();
     let query_str = req.target.split_once('?').map_or("", |(_, qs)| qs);
@@ -2618,7 +3186,7 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
         ),
         ("GET", "/api/memory") => (
             "/api/memory",
-            HttpResponse::json(200, "OK", json!({ "mode": "pgwire" }).to_string()),
+            HttpResponse::json(200, "OK", memory_json().to_string()),
         ),
         ("GET", "/api/categories") => ("/api/categories", json_res(app.categories(&mut ctx))),
         ("GET", "/api/suggest") => {
@@ -2669,26 +3237,30 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             ("/api/products/:id/reviews", resp)
         }
         ("PATCH", p) if p.starts_with("/api/products/") => {
-            let id_str = p
-                .trim_start_matches("/api/products/")
-                .split('/')
-                .next()
-                .unwrap_or("");
-            let resp = match (
-                id_str.parse::<i64>(),
-                serde_json::from_slice::<serde_json::Value>(&req.body),
-            ) {
-                (Ok(id), Ok(v)) => json_res(app.patch_product(id, &v, &mut ctx)),
-                (Err(_), _) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": "invalid product id" }).to_string(),
-                ),
-                (_, Err(e)) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": e.to_string() }).to_string(),
-                ),
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                let id_str = p
+                    .trim_start_matches("/api/products/")
+                    .split('/')
+                    .next()
+                    .unwrap_or("");
+                match (
+                    id_str.parse::<i64>(),
+                    serde_json::from_slice::<serde_json::Value>(&req.body),
+                ) {
+                    (Ok(id), Ok(v)) => json_res(app.patch_product(id, &v, &mut ctx)),
+                    (Err(_), _) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid product id" }).to_string(),
+                    ),
+                    (_, Err(e)) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
             };
             ("/api/products/:id", resp)
         }
@@ -2736,6 +3308,27 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             };
             ("/api/cart/items", resp)
         }
+        ("DELETE", p) if p.starts_with("/api/cart/items/") => {
+            let id_str = p
+                .trim_start_matches("/api/cart/items/")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let qs = parse_query_params(query_str);
+            let uid = qs
+                .get("user_id")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1);
+            let resp = match id_str.parse::<i64>() {
+                Ok(pid) => json_res(app.upsert_cart_item(uid, pid, 0, &mut ctx)),
+                Err(_) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid product id" }).to_string(),
+                ),
+            };
+            ("/api/cart/items/:id", resp)
+        }
         ("POST", "/api/checkout") => {
             let resp = match serde_json::from_slice::<serde_json::Value>(&req.body) {
                 Ok(v) => json_res(app.checkout(&v, &mut ctx)),
@@ -2748,24 +3341,28 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             ("/api/checkout", resp)
         }
         ("POST", p) if p.starts_with("/api/orders/") && p.ends_with("/transition") => {
-            let id_str = p
-                .trim_start_matches("/api/orders/")
-                .trim_end_matches("/transition");
-            let resp = match (
-                id_str.parse::<i64>(),
-                serde_json::from_slice::<serde_json::Value>(&req.body),
-            ) {
-                (Ok(id), Ok(v)) => json_res(app.transition_order(id, &v, &mut ctx)),
-                (Err(_), _) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": "invalid order id" }).to_string(),
-                ),
-                (_, Err(e)) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": e.to_string() }).to_string(),
-                ),
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                let id_str = p
+                    .trim_start_matches("/api/orders/")
+                    .trim_end_matches("/transition");
+                match (
+                    id_str.parse::<i64>(),
+                    serde_json::from_slice::<serde_json::Value>(&req.body),
+                ) {
+                    (Ok(id), Ok(v)) => json_res(app.transition_order(id, &v, &mut ctx)),
+                    (Err(_), _) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid order id" }).to_string(),
+                    ),
+                    (_, Err(e)) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
             };
             ("/api/orders/:id/transition", resp)
         }
@@ -2804,26 +3401,30 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             json_res(app.list_orders(query_str, &mut ctx)),
         ),
         ("PATCH", p) if p.starts_with("/api/customers/") => {
-            let id_str = p
-                .trim_start_matches("/api/customers/")
-                .split('/')
-                .next()
-                .unwrap_or("");
-            let resp = match (
-                id_str.parse::<i64>(),
-                serde_json::from_slice::<serde_json::Value>(&req.body),
-            ) {
-                (Ok(id), Ok(v)) => json_res(app.patch_customer(id, &v, &mut ctx)),
-                (Err(_), _) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": "invalid customer id" }).to_string(),
-                ),
-                (_, Err(e)) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": e.to_string() }).to_string(),
-                ),
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                let id_str = p
+                    .trim_start_matches("/api/customers/")
+                    .split('/')
+                    .next()
+                    .unwrap_or("");
+                match (
+                    id_str.parse::<i64>(),
+                    serde_json::from_slice::<serde_json::Value>(&req.body),
+                ) {
+                    (Ok(id), Ok(v)) => json_res(app.patch_customer(id, &v, &mut ctx)),
+                    (Err(_), _) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid customer id" }).to_string(),
+                    ),
+                    (_, Err(e)) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
             };
             ("/api/customers/:id", resp)
         }
@@ -2847,25 +3448,93 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
             "/api/customers",
             json_res(app.list_customers(query_str, &mut ctx)),
         ),
+        ("GET", "/api/inventory") => (
+            "/api/inventory",
+            json_res(app.admin_inventory(query_str, &mut ctx)),
+        ),
+        ("POST", "/api/inventory/adjust") => {
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                    Ok(v) => match app.admin_adjust_inventory(&v, &mut ctx) {
+                        Ok(out) => HttpResponse::json(200, "OK", out.to_string()),
+                        Err((st, msg)) => {
+                            let reason = match st {
+                                404 => "Not Found",
+                                409 => "Conflict",
+                                500 => "Internal Server Error",
+                                _ => "Bad Request",
+                            };
+                            HttpResponse::json(st, reason, json!({ "error": msg }).to_string())
+                        }
+                    },
+                    Err(e) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
+            };
+            ("/api/inventory/adjust", resp)
+        }
+        ("GET", "/api/shipments") => (
+            "/api/shipments",
+            json_res(app.admin_list_shipments(query_str, &mut ctx)),
+        ),
+        ("POST", p) if p.starts_with("/api/shipments/") && p.ends_with("/status") => {
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                let id_str = p
+                    .trim_start_matches("/api/shipments/")
+                    .trim_end_matches("/status");
+                match (
+                    id_str.parse::<i64>(),
+                    serde_json::from_slice::<serde_json::Value>(&req.body),
+                ) {
+                    (Ok(id), Ok(v)) => json_res(app.admin_update_shipment(id, &v, &mut ctx)),
+                    (Err(_), _) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid shipment id" }).to_string(),
+                    ),
+                    (_, Err(e)) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
+            };
+            ("/api/shipments/:id/status", resp)
+        }
+        ("GET", "/api/reviews") => (
+            "/api/reviews",
+            json_res(app.admin_list_reviews(query_str, &mut ctx)),
+        ),
         ("POST", p) if p.starts_with("/api/reviews/") && p.ends_with("/moderate") => {
-            let id_str = p
-                .trim_start_matches("/api/reviews/")
-                .trim_end_matches("/moderate");
-            let resp = match (
-                id_str.parse::<i64>(),
-                serde_json::from_slice::<serde_json::Value>(&req.body),
-            ) {
-                (Ok(id), Ok(v)) => json_res(app.moderate_review(id, &v, &mut ctx)),
-                (Err(_), _) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": "invalid review id" }).to_string(),
-                ),
-                (_, Err(e)) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": e.to_string() }).to_string(),
-                ),
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                let id_str = p
+                    .trim_start_matches("/api/reviews/")
+                    .trim_end_matches("/moderate");
+                match (
+                    id_str.parse::<i64>(),
+                    serde_json::from_slice::<serde_json::Value>(&req.body),
+                ) {
+                    (Ok(id), Ok(v)) => json_res(app.moderate_review(id, &v, &mut ctx)),
+                    (Err(_), _) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid review id" }).to_string(),
+                    ),
+                    (_, Err(e)) => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": e.to_string() }).to_string(),
+                    ),
+                }
             };
             ("/api/reviews/:id/moderate", resp)
         }
@@ -2877,10 +3546,21 @@ fn handle_pg_request(req: &HttpRequest, app: &PgShopApp, assets_dir: &Path) -> H
                 json_res(app.session_customer(uid, &mut ctx)),
             )
         }
-        ("POST", "/api/events/track" | "/api/cart/event") => (
-            "/api/events/track",
+        ("POST", "/api/cart/event") => (
+            "/api/cart/event",
             HttpResponse::json(200, "OK", json!({ "ok": true }).to_string()),
         ),
+        ("POST", "/api/events/track") => {
+            let resp = match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                Ok(v) => json_res(app.track_product_event(&v, &mut ctx)),
+                Err(e) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+            ("/api/events/track", resp)
+        }
         (
             "GET",
             "/api/analytics"
@@ -3095,43 +3775,6 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn parse_query_params(qs: &str) -> HashMap<String, String> {

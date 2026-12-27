@@ -198,25 +198,6 @@ def run_checks(binaries: Path, scratch: Path) -> int:
         "--storage",
         "lsm",
     )
-    check(
-        "events-cohort",
-        exp,
-        "events-cohort",
-        "--dir",
-        scratch_dir("events-cohort"),
-        "--users",
-        "200",
-        "--cohorts",
-        "4",
-        "--window",
-        "4",
-        "--batch",
-        "100",
-        "--reps",
-        "20",
-        "--storage",
-        "lsm",
-    )
 
     if failed:
         return 1

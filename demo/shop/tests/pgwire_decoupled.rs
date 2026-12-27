@@ -8,9 +8,8 @@
 
 use std::sync::Arc;
 
-use rizzdb_demo_shop::http::default_assets_dir;
 use rizzdb_demo_shop::pg_pool::PgConfig;
-use rizzdb_demo_shop::pg_shop::{PgDemoHttpServer, PgShopApp};
+use rizzdb_demo_shop::pg_shop::{PgDemoHttpServer, PgShopApp, default_assets_dir};
 use rizzdb_demo_shop::seed::{Scale, seed_database};
 use rizzdb_server::{AuthConfig, Server, ServerConfig};
 
@@ -43,10 +42,8 @@ fn post_json(url: &str, body: serde_json::Value) -> serde_json::Value {
 fn decoupled_demo_shop_serves_storefront_checkout_analytics_and_otel_over_pgwire() {
     // 1. Seed a small demo dataset in memory (fast under parallel CI) and hand it to `rizzdb-server`.
     let db = rizzdb::Database::in_memory().unwrap();
-    let events = Arc::new(rizzdb_events::EventStore::open(db.engine_arc(), "events").unwrap());
-    let _ = seed_database(&db, &events, Scale::Small).unwrap();
+    let _ = seed_database(&db, Scale::Small).unwrap();
     rizzdb_demo_shop::seed::ensure_extended_seed(&db).unwrap();
-    drop(events);
 
     // 2. Start standalone `rizzdb-server` with SCRAM-SHA-256 auth and HTTP `/metrics`.
     let srv = Server::start(
@@ -330,10 +327,9 @@ fn lazy_demo_shop_starts_before_db_and_recovers_across_server_restart() {
     // 1. Seed a persistent demo database on disk so data survives a full `rizzdb-server` restart.
     let dir = tempfile::tempdir().unwrap();
     {
-        let (db, events) = rizzdb_demo_shop::seed::open_or_create(dir.path()).unwrap();
-        let _ = seed_database(&db, &events, Scale::Small).unwrap();
+        let db = rizzdb_demo_shop::seed::open_or_create(dir.path()).unwrap();
+        let _ = seed_database(&db, Scale::Small).unwrap();
         rizzdb_demo_shop::seed::ensure_extended_seed(&db).unwrap();
-        drop(events);
         db.close().unwrap();
     }
 

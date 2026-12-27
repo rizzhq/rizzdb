@@ -6,5 +6,5 @@ refs/
 docs/
 scripts/
 tests/fixtures/
-web/node_modules/
-web/dist/
+demo/web/node_modules/
+demo/web/dist/

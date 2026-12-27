@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -311,3 +311,11 @@ spawn a live `rizzdb-server` in-process to verify the stateless `pgwire` storefr
 analytics, and OTel `/metrics` stack without adding `rizzdb-server` to production `demo-shop`
 binaries.
 
+### 2026-12-27, IS-6h4b
+
+Moved `rizzdb-demo-shop` from `crates/rizzdb-demo-shop` to `demo/shop` (retaining root workspace
+membership so CI and deploy builds share `target/`), inlined its bounded HTTP/1.1 server into
+`demo/shop/src/http_server.rs`, and retired `experimental/rizzdb-events` (`ADR-0114`). Updated
+`WORKSPACE_DAG` in `tools/xtask/src/lint/deps_rules.rs` and `tests/fixtures/deps/edges.txt` so
+`rizzdb-demo-shop` depends solely on `rizzdb` (dev: `rizzdb-server`) with zero experimental
+dependencies, and removed `rizzdb-bench -> rizzdb-events`.

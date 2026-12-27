@@ -79,18 +79,6 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         "chunked-dml",
         &["--dir", "--rows", "--memory-budget-mib", "--json"],
     ),
-    (
-        "events-cohort",
-        &[
-            "--dir",
-            "--storage",
-            "--users",
-            "--cohorts",
-            "--window",
-            "--batch",
-            "--reps",
-        ],
-    ),
     ("facet-plan", &["--products", "--ops", "--rounds"]),
     ("facet-sel", &["--rows", "--iterations", "--multi"]),
     (
@@ -695,24 +683,6 @@ fn main() {
             } else {
                 print!("{}", report.render());
             }
-        }
-        Some("events-cohort") => {
-            let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
-            let storage_val = str_arg("--storage");
-            let opts = rizzdb_bench::events_cohort::EventsCohortOpts {
-                dir: std::path::PathBuf::from(dir),
-                users: usize::try_from(arg("--users", 20_000)).expect("users"),
-                cohorts: usize::try_from(arg("--cohorts", 12)).expect("cohorts"),
-                window: usize::try_from(arg("--window", 8)).expect("window"),
-                batch_size: usize::try_from(arg("--batch", 2_000)).expect("batch"),
-                reps: usize::try_from(arg("--reps", 200)).expect("reps"),
-                storage: rizzdb_bench::parse_storage(
-                    storage_val.as_deref(),
-                    rizzdb_txn::RowStorage::Lsm,
-                ),
-            };
-            let report = rizzdb_bench::events_cohort::run_events_cohort(&opts);
-            print!("{}", report.render(&opts));
         }
         Some("fts-probe") => {
             let dir = str_arg("--dir").expect("--dir <directory for fts-probe>");

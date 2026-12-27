@@ -582,7 +582,6 @@ dependencies = [
  "rizzdb",
  "rizzdb-bench",
  "rizzdb-core",
- "rizzdb-events",
  "rizzdb-log",
  "rizzdb-lsm",
  "rizzdb-model",
@@ -612,27 +611,12 @@ name = "rizzdb-demo-shop"
 version = "0.1.0"
 dependencies = [
  "rizzdb",
- "rizzdb-events",
- "rizzdb-http",
- "rizzdb-otel",
  "rizzdb-server",
  "rustls",
  "rustls-pki-types",
  "serde_json",
  "tempfile",
  "ureq",
-]
-
-[[package]]
-name = "rizzdb-events"
-version = "0.1.0"
-dependencies = [
- "rizzdb-core",
- "rizzdb-http",
- "rizzdb-log",
- "rizzdb-txn",
- "roaring",
- "serde_json",
 ]
 
 [[package]]

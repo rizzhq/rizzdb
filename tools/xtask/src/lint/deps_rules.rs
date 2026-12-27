@@ -218,17 +218,12 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
         ],
         &[],
     ),
-    (
-        "rizzdb-demo-shop",
-        &["rizzdb", "rizzdb-events", "rizzdb-http", "rizzdb-otel"],
-        &["rizzdb-server"],
-    ),
+    ("rizzdb-demo-shop", &["rizzdb"], &["rizzdb-server"]),
     (
         "rizzdb-bench",
         &[
             "rizzdb",
             "rizzdb-core",
-            "rizzdb-events",
             "rizzdb-log",
             "rizzdb-lsm",
             "rizzdb-model",

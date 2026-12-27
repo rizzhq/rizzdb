@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 rizzdb = { path = "../crates/rizzdb", features = ["testing"] }
-rizzdb-http = { path = "../experimental/rizzdb-http" }
+rizzdb-demo-shop = { path = "../demo/shop" }
 rizzdb-server = { path = "../crates/rizzdb-server" }
 rizzdb-sql = { path = "../crates/rizzdb-sql" }
 rizzdb-txn = { path = "../crates/rizzdb-txn", features = ["testing"] }

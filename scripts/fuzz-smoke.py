@@ -39,7 +39,7 @@ EXPECTED_TARGETS: tuple[str, ...] = (
 TARGET_SUITES: tuple[tuple[str, str, str], ...] = (
     ("rizzdb-query", "fast", "sql_frontend_fuzz_corpus_replay_and_mutations"),
     ("rizzdb", "suite", "fuzz_corpus_sql_structured_replay_and_mutations"),
-    ("rizzdb-http", "fast", "fuzz_corpus_http_request_replay_and_mutations"),
+    ("rizzdb-demo-shop", "suite", "fuzz_corpus_http_request_replay_and_mutations"),
     ("rizzdb-server", "suite", "fuzz_corpus_pgwire_protocol_replay_and_mutations"),
     ("rizzdb-txn", "fast", "fuzz_corpus_"),
 )
@@ -123,8 +123,6 @@ def build_commands(skip_cargo_fuzz_check: bool) -> list[list[str]]:
         )
     for pkg, test_bin, test_filter in TARGET_SUITES:
         cmd = ["cargo", "test"]
-        if pkg == "rizzdb-http":
-            cmd.extend(["--manifest-path", "experimental/Cargo.toml"])
         cmd.extend(
             [
                 "--profile",

@@ -1064,7 +1064,7 @@ impl Lint<'_> {
             &memory_method_bans,
         )?;
         let bench = self.root.join("crates/rizzdb-bench");
-        let demo = self.root.join("crates/rizzdb-demo-shop");
+        let demo = self.root.join("demo/shop");
         let defining = [
             self.root.join("crates/rizzdb-core/src/memory/mod.rs"),
             self.root.join("crates/rizzdb-query/src/budget.rs"),

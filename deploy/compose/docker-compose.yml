@@ -9,7 +9,7 @@ services:
   rizzdb-seed:
     build:
       context: ../..
-      dockerfile: crates/rizzdb-demo-shop/Dockerfile
+      dockerfile: demo/shop/Dockerfile
     user: "10001:10001"
     entrypoint: ["/usr/local/bin/rizzdb-demo-shop"]
     command: ["--dir", "/data", "--scale", "${RIZZDB_SEED_SCALE:-medium}", "--seed-only"]
@@ -61,7 +61,7 @@ services:
   demo-shop:
     build:
       context: ../..
-      dockerfile: crates/rizzdb-demo-shop/Dockerfile
+      dockerfile: demo/shop/Dockerfile
     depends_on:
       rizzdb-server:
         condition: service_healthy

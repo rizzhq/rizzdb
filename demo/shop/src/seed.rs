@@ -1,11 +1,19 @@
 //! Schema definition and deterministic realistic e-shop data generator.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rizzdb::{Database, Durability, Result, Value};
-use rizzdb_events::EventStore;
+use rizzdb::{Database, Result, Value};
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES};
+
+#[allow(clippy::disallowed_methods)] // demo seeder wall-clock timestamps outside deterministic sim
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 /// Preset dataset scale for the demo e-shop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +78,6 @@ pub struct SeedSummary {
     pub orders: usize,
     /// Number of order line items inserted.
     pub order_items: usize,
-    /// Number of distinct behavioral event marks recorded in `EventStore`.
-    pub event_marks: usize,
 }
 
 /// Categories in the demo store: `(id, slug, display_name)`.
@@ -437,7 +443,6 @@ pub fn count_rows(db: &Database) -> Result<SeedSummary> {
         users: table("users")?,
         orders: table("orders")?,
         order_items: table("order_items")?,
-        event_marks: count_of("SELECT SUM(card) AS c FROM events")?,
     })
 }
 
@@ -445,11 +450,7 @@ pub fn count_rows(db: &Database) -> Result<SeedSummary> {
 ///
 /// Idempotent: if `categories` already has rows, skips seeding and returns `None` (the
 /// tables are not counted: a scan of each would be most of a start's work; [`count_rows`]).
-pub fn seed_database(
-    db: &Database,
-    events: &Arc<EventStore>,
-    scale: Scale,
-) -> Result<Option<SeedSummary>> {
+pub fn seed_database(db: &Database, scale: Scale) -> Result<Option<SeedSummary>> {
     ensure_tables(db)?;
 
     let existing = db
@@ -626,13 +627,11 @@ pub fn seed_database(
 
     // 4. Orders + Order Items + matching customer journey events in `product_events`
     //    (distributed across the last 90 days with realistic recency growth).
-    let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
+    let now_ms = now_unix_ms();
     const DAY_MS: i64 = 86_400_000;
     let mut next_item_id = 1i64;
     let mut next_prod_ev_id = 1i64;
     let mut order_items_total = 0usize;
-    let mut event_marks_buf: Vec<(&'static str, i64, u64)> =
-        Vec::with_capacity(num_users * 5 + num_orders * 2);
     let mut orders_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders);
     let mut items_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders * 3);
     let mut prod_ev_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders * 3);
@@ -746,42 +745,13 @@ pub fn seed_database(
             ]);
             next_prod_ev_id += 1;
         }
-
-        if status != "cancelled" {
-            event_marks_buf.push(("purchase", week, user_id as u64));
-        }
     }
     drop(prod_meta);
     db.bulk_load("orders", orders_rows)?;
     db.bulk_load("order_items", items_rows)?;
     db.bulk_load("product_events", prod_ev_rows)?;
 
-    // 5. Behavioral funnel + cohort events in EventStore (signup, view, cart, purchase)
-    for (idx, &sw) in user_signup_week.iter().enumerate() {
-        let uid = (idx + 1) as u64;
-        event_marks_buf.push(("signup", sw, uid));
-        event_marks_buf.push(("view", sw, uid));
-        if rng.range(100) < 62 {
-            event_marks_buf.push(("cart", sw, uid));
-        }
-        for w in 1..8i64 {
-            let ret_pct = 58usize.saturating_sub((w as usize) * 6);
-            if rng.range(100) < ret_pct {
-                event_marks_buf.push(("view", sw + w, uid));
-                if rng.range(100) < 42 {
-                    event_marks_buf.push(("cart", sw + w, uid));
-                }
-            }
-        }
-    }
-
-    let mut total_marks = 0usize;
-    for chunk in event_marks_buf.chunks(4_000) {
-        total_marks += events.mark_batch(chunk)?;
-    }
-    events.flush()?;
-
-    // 6. Extended operational tables (warehouses, user profiles, shipments, order events,
+    // 5. Extended operational tables (warehouses, user profiles, shipments, order events,
     //    inventory movements, and product reviews).
     ensure_extended_seed(db)?;
 
@@ -820,7 +790,6 @@ pub fn seed_database(
         users: num_users,
         orders: num_orders,
         order_items: order_items_total,
-        event_marks: total_marks,
     }))
 }
 
@@ -1084,7 +1053,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
         .unwrap_or(0);
 
     let mut rng = Rng::new(0x5249_5A5A_5052_4F44);
-    let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
+    let now_ms = now_unix_ms();
     const SAMPLE_FILTERS: &[(&str, &str)] = &[
         ("brand", "NordTech"),
         ("brand", "Aether"),
@@ -1284,42 +1253,30 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
 /// The demo's query memory limit (`DatabaseConfig::query_memory_limit`).
 pub const QUERY_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 
-/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`
-/// using up to 4 background maintenance workers matching host CPU parallelism.
-pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
+/// Opens (or creates) the demo e-shop database at `dir` using up to 4 background maintenance
+/// workers matching host CPU parallelism.
+pub fn open_or_create(dir: &std::path::Path) -> Result<Database> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .clamp(1, 4);
     open_or_create_with_workers(dir, workers)
 }
 
-/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`
-/// with an explicit background worker count (`workers`).
-pub fn open_or_create_with_workers(
-    dir: &std::path::Path,
-    workers: usize,
-) -> Result<(Database, Arc<EventStore>)> {
+/// Opens (or creates) the demo e-shop database at `dir` with an explicit background worker count
+/// (`workers`).
+pub fn open_or_create_with_workers(dir: &std::path::Path, workers: usize) -> Result<Database> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
     cfg.workers = workers;
-    // Unified engine budget safe in Cloud Run's 512 MiB: 128 MiB for the query memory pool plus
-    // 128 MiB for block/row caches, write buffers, and index deltas (~55 MiB block cache holds
-    // the storefront's, analytics page's, and playground presets' chunks together).
     cfg.memory_budget = Some(256 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
-    // The engine's read-ahead hints served by parallel reads on the deployed disk
-    // (`readahead`; MS-0006 E2).
-    let vfs = || -> Result<Arc<dyn rizzdb::vfs::Vfs>> {
-        let inner = Arc::new(rizzdb::vfs::StdVfs::new(dir)?);
-        Ok(Arc::new(crate::readahead::ReadAheadVfs::new(inner)))
-    };
+    let vfs =
+        || -> Result<Arc<dyn rizzdb::vfs::Vfs>> { Ok(Arc::new(rizzdb::vfs::StdVfs::new(dir)?)) };
     let db = match Database::open_with_vfs(vfs()?, cfg.clone()) {
         Ok(d) => d,
         Err(_) => Database::create_with_vfs(vfs()?, cfg)?,
     };
-    let events =
-        Arc::new(EventStore::open(db.engine_arc(), "events")?.with_durability(Durability::Async));
-    Ok((db, events))
+    Ok(db)
 }
 
 #[cfg(test)]
@@ -1330,8 +1287,8 @@ mod tests {
     fn slow_seed_small_and_reopen_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = {
-            let (db, events) = open_or_create(dir.path()).expect("create");
-            let s = seed_database(&db, &events, Scale::Small)
+            let db = open_or_create(dir.path()).expect("create");
+            let s = seed_database(&db, Scale::Small)
                 .expect("seed")
                 .expect("seeded");
             assert_eq!(s.categories, CATEGORIES.len());
@@ -1339,27 +1296,19 @@ mod tests {
             assert_eq!(s.users, 1_000);
             assert_eq!(s.orders, 3_000);
             assert!(s.order_items >= 3_000);
-            assert!(s.event_marks > 2_000);
-            drop(events);
             db.close().expect("close");
             s
         };
 
         // Reopen: the seed does nothing, and the tables hold what was seeded.
-        let (db, events) = open_or_create(dir.path()).expect("reopen");
-        assert!(
-            seed_database(&db, &events, Scale::Small)
-                .expect("re-seed")
-                .is_none()
-        );
+        let db = open_or_create(dir.path()).expect("reopen");
+        assert!(seed_database(&db, Scale::Small).expect("re-seed").is_none());
         let second = count_rows(&db).expect("count");
         assert_eq!(second.categories, first.categories);
         assert_eq!(second.products, first.products);
         assert_eq!(second.users, first.users);
         assert_eq!(second.order_items, first.order_items);
         assert_eq!(second.orders, first.orders);
-        assert_eq!(second.event_marks, first.event_marks);
-        drop(events);
         db.close().expect("close 2");
     }
 }
