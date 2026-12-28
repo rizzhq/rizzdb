@@ -582,7 +582,6 @@ impl LsmAuthority {
             self.retire(job.take_files());
             return Ok(false);
         }
-        let files = job.files().to_vec();
         let (kind, level) = (job.plan().kind, job.plan().level);
         let out = job.finish();
         let files = out.files;
