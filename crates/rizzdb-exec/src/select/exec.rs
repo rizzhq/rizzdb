@@ -4,10 +4,13 @@ use super::*;
 
 impl SelectPlan {
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
+        let count_calls = |c: &Count| matches!(c, Count::Expr(e) if calls_expr(e, names));
         self.outputs
             .iter()
             .chain(self.filter.iter())
             .any(|e| calls_expr(e, names))
+            || self.limit.as_ref().is_some_and(count_calls)
+            || count_calls(&self.offset)
             || match &self.source {
                 Source::Aggregate(a) => a.calls(names),
                 Source::Window(w) => w.calls(names),

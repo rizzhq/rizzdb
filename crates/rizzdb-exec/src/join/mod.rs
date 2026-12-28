@@ -217,7 +217,7 @@ pub(super) fn equi_join_pair<'a>(
     else {
         return None;
     };
-    if !equi_key_types_compat(lhs, rhs) {
+    if !equi_key_types_compat(lhs, rhs) || lhs.is_volatile() || rhs.is_volatile() {
         return None;
     }
     let (mut ls, mut rs) = (Vec::new(), Vec::new());

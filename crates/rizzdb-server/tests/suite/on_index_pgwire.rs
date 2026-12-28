@@ -496,3 +496,61 @@ fn volatile_join_spill_strictly_once_over_pgwire() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn blind_audit_exec_p1_fixes_over_pgwire() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            memory_budget: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(256 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = connect_pg(handle.local_addr());
+
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE p1_pg (id BIGINT PRIMARY KEY, x BIGINT NOT NULL); \
+         INSERT INTO p1_pg VALUES (1, 10), (2, 20), (3, 30), (4, 40); \
+         CREATE SEQUENCE p1_pg_lim; \
+         CREATE SEQUENCE p1_pg_win;",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+
+    // 1. LIMIT nextval() and window frame bound nextval() over live pgwire.
+    send_simple_query(
+        &mut s,
+        "SELECT id FROM p1_pg ORDER BY id LIMIT nextval('p1_pg_lim') + 1",
+    );
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "LIMIT nextval() failed over pgwire"
+    );
+    send_simple_query(
+        &mut s,
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN nextval('p1_pg_win') PRECEDING AND CURRENT ROW) \
+         FROM p1_pg ORDER BY id",
+    );
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "window frame bound nextval() failed over pgwire"
+    );
+    assert_transient_zero(&mgr, "LIMIT/window nextval over pgwire");
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

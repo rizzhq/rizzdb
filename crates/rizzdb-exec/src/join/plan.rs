@@ -501,10 +501,7 @@ impl JoinPlan {
             spilled_stream: None,
         };
         let can_spill = storage.create_spill_file().is_some();
-        let any_leaf_volatile = self
-            .leaves
-            .iter()
-            .any(|l| l.plan().calls(rizzdb_sql::VOLATILE_FUNC_NAMES));
+        let any_leaf_volatile = self.calls(rizzdb_sql::VOLATILE_FUNC_NAMES);
         if !any_leaf_volatile
             && let Some((order, want)) = &self.window
             && self.window_keys(&steps)

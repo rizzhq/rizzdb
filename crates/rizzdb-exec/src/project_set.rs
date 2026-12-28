@@ -159,10 +159,10 @@ impl ProjectSet {
 
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         self.input.calls(names)
-            || self
-                .calls
-                .iter()
-                .any(|c| c.args.iter().any(|a| select::calls_expr(a, names)))
+            || self.calls.iter().any(|c| {
+                names.iter().any(|n| c.name.eq_ignore_ascii_case(n))
+                    || c.args.iter().any(|a| select::calls_expr(a, names))
+            })
     }
 
     pub(crate) fn number_scans(&mut self, next: &mut usize) {

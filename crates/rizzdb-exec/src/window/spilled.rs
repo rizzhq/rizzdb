@@ -1014,7 +1014,10 @@ fn eval_spilled_sliding_rows_ring(
         }
         let mut agg_mem = Reservation::new(env.rc);
         let mut state = AggState::new(agg_func).with_input(input_ty);
-        for (_, v) in &ring {
+        for (k, (_, v)) in ring.iter().enumerate() {
+            if k.is_multiple_of(256) {
+                env.rc.check_cancel()?;
+            }
             if let Some(val) = v {
                 if is_star {
                     state.push_star();

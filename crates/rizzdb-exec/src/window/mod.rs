@@ -22,7 +22,7 @@ use rizzdb_sql::{
 
 use crate::expr::Env;
 use crate::post_proj::{build_order_sort, plan_base_and_outputs};
-use crate::select::{self, SelectPlan, Source, covered, walk};
+use crate::select::{self, SelectPlan, Source, covered};
 use crate::storage::Storage;
 
 use self::spool::WindowSpecStream;
@@ -202,24 +202,24 @@ impl Window {
         if self.input.calls(names) {
             return true;
         }
+        let bound_calls = |b: &rizzdb_sql::WindowFrameBound| match b {
+            rizzdb_sql::WindowFrameBound::Preceding(e)
+            | rizzdb_sql::WindowFrameBound::Following(e) => crate::select::calls_expr(e, names),
+            rizzdb_sql::WindowFrameBound::UnboundedPreceding
+            | rizzdb_sql::WindowFrameBound::CurrentRow
+            | rizzdb_sql::WindowFrameBound::UnboundedFollowing => false,
+        };
         self.calls.iter().any(|c| {
-            let mut hit = false;
-            for e in c
-                .args
+            c.args
                 .iter()
                 .chain(c.filter.iter())
                 .chain(c.over.partition_by.iter())
                 .chain(c.over.order_by.iter().map(|o| &o.expr))
-            {
-                walk(e, |n| {
-                    if let TypedExpr::Func { name, .. } = n
-                        && names.contains(&name.as_str())
-                    {
-                        hit = true;
-                    }
-                });
-            }
-            hit
+                .any(|e| crate::select::calls_expr(e, names))
+                || c.over
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| bound_calls(&f.start) || bound_calls(&f.end))
         })
     }
 

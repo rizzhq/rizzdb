@@ -738,6 +738,7 @@ fn collect_recursive_step<'a>(
 
     if let Some((types, cand_sorter)) = raw_overflow {
         total.spill_if_in_mem()?;
+        out.spill_if_in_mem()?;
         merge_spilled_recursive_step(
             &types,
             cand_sorter,
@@ -787,7 +788,9 @@ fn merge_spilled_recursive_step<'a>(
     storage: &'a dyn Storage,
 ) -> Result<()> {
     let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
-    let mut cand_it = cand_sorter.finish()?;
+    // Force `cand_sorter` onto disk so its in-memory reservation does not starve `seen_sorter`
+    // or `MeteredBatchBuilder` when rows are wide relative to `QueryMemoryPool`.
+    let mut cand_it = cand_sorter.finish_on_disk()?;
     let mut seen_it: Box<dyn Iterator<Item = Result<Vec<Value>>> + '_> = if *seen_spill_sorted {
         if let Some(sf) = seen_spill.as_ref() {
             let mut reader = sf.reader()?;

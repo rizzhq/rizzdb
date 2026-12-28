@@ -4133,3 +4133,264 @@ fn volatile_join_spill_and_srf_dedup_evaluate_strictly_once_row() {
 fn volatile_join_spill_and_srf_dedup_evaluate_strictly_once_column() {
     run_volatile_join_spill_and_srf_dedup(rizzdb_txn::RowStorage::Column);
 }
+
+fn run_blind_audit_exec_p1_fixes(mode: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(0x6117));
+    let engine = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            row_storage: mode,
+            ..Default::default()
+        },
+    )
+    .expect("create engine");
+
+    // 1. `SelectPlan::calls` includes `LIMIT` / `OFFSET` expressions, and `Window::calls`
+    //    includes `WindowFrameBound` expressions, so catalog functions like `nextval()` work.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_t (id INT PRIMARY KEY, x INT NOT NULL)",
+    )
+    .expect("t");
+    execute_sql(
+        &engine,
+        "INSERT INTO p1_t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)",
+    )
+    .expect("ins");
+    execute_sql(&engine, "CREATE SEQUENCE p1_lim_seq").expect("seq lim");
+    execute_sql(&engine, "CREATE SEQUENCE p1_win_seq").expect("seq win");
+
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM p1_t ORDER BY id LIMIT nextval('p1_lim_seq') + 1",
+        ),
+        vec![vec![Value::Int32(1)], vec![Value::Int32(2)]],
+        "LIMIT nextval() must route catalog_funcs via SelectPlan::calls"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM p1_t ORDER BY id LIMIT 2 OFFSET nextval('p1_lim_seq') - 1",
+        ),
+        vec![vec![Value::Int32(2)], vec![Value::Int32(3)]],
+        "OFFSET nextval() must route catalog_funcs via SelectPlan::calls"
+    );
+    let win_frame_rows = query_rows(
+        &engine,
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN nextval('p1_win_seq') PRECEDING AND CURRENT ROW) \
+         FROM p1_t ORDER BY id",
+    );
+    assert_eq!(win_frame_rows.len(), 5);
+
+    // 2. Volatile `ON` join predicate must NOT be extracted as a hash-join equijoin key, so
+    //    tight-memory Grace spill evaluates `nextval()` the exact same number of times as
+    //    unlimited memory (no extra re-evaluation across partitioning/build/probe).
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_ja (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .expect("ja");
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_jb (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .expect("jb");
+    let jpad = "j".repeat(4000);
+    let ja_vals: Vec<String> = (1..=30).map(|i| format!("({i}, '{jpad}')")).collect();
+    let jb_vals: Vec<String> = (1..=30).map(|i| format!("({i}, '{jpad}')")).collect();
+    insert_chunked(&engine, "p1_ja", &ja_vals);
+    insert_chunked(&engine, "p1_jb", &jb_vals);
+    execute_sql(&engine, "CREATE SEQUENCE p1_on_seq").expect("seq on");
+
+    let vol_on_sql = "SELECT COUNT(*) FROM p1_ja a JOIN p1_jb b \
+                      ON a.id = b.id + (nextval('p1_on_seq') * 0)";
+    execute_sql(&engine, "SELECT setval('p1_on_seq', 1, false)").expect("reset");
+    let expected_on = query_rows(&engine, vol_on_sql);
+    let unlim_next = query_rows(&engine, "SELECT nextval('p1_on_seq')");
+    assert_eq!(expected_on, vec![vec![Value::Int64(30)]]);
+
+    let tight_join = QueryMemoryPool::new(128 * 1024);
+    execute_sql(&engine, "SELECT setval('p1_on_seq', 1, false)").expect("reset");
+    let prep_on = prepare_sql(vol_on_sql).expect("prep on");
+    let st_on = Arc::new(
+        Statement::new()
+            .metered(Some(&tight_join))
+            .without_free_allowance(),
+    );
+    let ro = engine.begin_read_only();
+    let mut got_on: Vec<Vec<Value>> = Vec::new();
+    st_on
+        .run(&ro, || {
+            prep_on.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        got_on.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("volatile ON join under tight pool");
+    drop(ro);
+    assert_eq!(got_on, expected_on);
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('p1_on_seq')"),
+        unlim_next,
+        "volatile ON predicate must evaluate exact same count under spill as unlimited memory"
+    );
+    assert_eq!(tight_join.used(), 0);
+
+    // 3. `FinishedGroupsIter` must transfer `_held` to `MeteredBatchBuilder` as groups emit so
+    //    a single wide group occupying >50% of `QueryMemoryPool` succeeds without spurious OOM.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_agg (id INT PRIMARY KEY, k INT NOT NULL, v TEXT NOT NULL)",
+    )
+    .expect("agg");
+    let v_chunk = "a".repeat(1600);
+    let agg_vals: Vec<String> = (1..=90).map(|i| format!("({i}, 1, '{v_chunk}')")).collect();
+    insert_chunked(&engine, "p1_agg", &agg_vals);
+    let agg_pool = QueryMemoryPool::new(256 * 1024);
+    let prep_agg =
+        prepare_sql("SELECT k, length(STRING_AGG(v, ',')) FROM p1_agg GROUP BY k").expect("prep");
+    let st_agg = Arc::new(
+        Statement::new()
+            .metered(Some(&agg_pool))
+            .without_free_allowance(),
+    );
+    let ro = engine.begin_read_only();
+    let mut agg_out: Vec<Vec<Value>> = Vec::new();
+    st_agg
+        .run(&ro, || {
+            prep_agg.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        agg_out.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("wide single-group STRING_AGG (>50% of pool) must not double-count on emit");
+    drop(ro);
+    assert_eq!(
+        agg_out,
+        vec![vec![Value::Int32(1), Value::Int64(90 * 1600 + 89)]]
+    );
+    assert_eq!(agg_pool.used(), 0);
+
+    // 4. `WindowSpecStream::load_next_partition` wraps `eval_partition_in_mem` in
+    //    `SpeculativeGuard` so hard scalar reservations (`REPEAT`) fall back cleanly to spilled
+    //    window evaluation instead of latching `exceeded`.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_win (id INT PRIMARY KEY, p INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .expect("win");
+    let wpad = "w".repeat(1500);
+    let win_vals: Vec<String> = (1..=40).map(|i| format!("({i}, 1, '{wpad}')")).collect();
+    insert_chunked(&engine, "p1_win", &win_vals);
+    let win_sql = "SELECT id, SUM(LENGTH(REPEAT('a', 60000))) OVER (PARTITION BY p ORDER BY id) \
+                   FROM p1_win ORDER BY id";
+    let expected_win = query_rows(&engine, win_sql);
+    let win_pool = QueryMemoryPool::new(144 * 1024);
+    let prep_win = prepare_sql(win_sql).expect("prep win");
+    let st_win = Arc::new(
+        Statement::new()
+            .metered(Some(&win_pool))
+            .without_free_allowance(),
+    );
+    let ro = engine.begin_read_only();
+    let mut got_win: Vec<Vec<Value>> = Vec::new();
+    st_win
+        .run(&ro, || {
+            prep_win.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        got_win.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("window eval_partition_in_mem scalar OOM must fall back via SpeculativeGuard");
+    drop(ro);
+    assert_eq!(got_win, expected_win);
+    assert_eq!(win_pool.used(), 0);
+
+    // 5. Inner non-invertible window fold loops must poll cooperative cancellation inside wide
+    //    frames (`ROWS BETWEEN 500 PRECEDING AND 500 FOLLOWING`).
+    execute_sql(
+        &engine,
+        "CREATE TABLE p1_wcan (id INT PRIMARY KEY, x DOUBLE PRECISION NOT NULL)",
+    )
+    .expect("wcan");
+    let wcan_vals: Vec<String> = (1..=600).map(|i| format!("({i}, {i}.5)")).collect();
+    insert_chunked(&engine, "p1_wcan", &wcan_vals);
+    let can_pool = QueryMemoryPool::new(4 * 1024 * 1024);
+    let prep_wcan = prepare_sql(
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 500 PRECEDING AND 500 FOLLOWING) \
+         FROM p1_wcan",
+    )
+    .expect("prep wcan");
+    let st_wcan = Arc::new(
+        Statement::new()
+            .metered(Some(&can_pool))
+            .with_cancel_on_index(200),
+    );
+    let ro = engine.begin_read_only();
+    let cancel_err = st_wcan
+        .run(&ro, || prep_wcan.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("wide non-invertible window fold must cancel cooperatively");
+    drop(ro);
+    assert!(
+        matches!(cancel_err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {cancel_err:?}"
+    );
+    assert_eq!(can_pool.used(), 0);
+
+    // 6. Wide-row recursive `UNION` CTE under a tight 128 KiB `without_free_allowance()` pool
+    //    must spill `out` and finish `cand_sorter` on disk before running `seen_sorter`.
+    let rec_pool = QueryMemoryPool::new(128 * 1024);
+    let rec_sql = "WITH RECURSIVE r(n, s) AS ( \
+                       SELECT 1, repeat('r', 20000) \
+                       UNION \
+                       SELECT n + 1, s FROM r WHERE n < 12 \
+                   ) SELECT n, length(s) FROM r ORDER BY n";
+    let expected_rec = query_rows(&engine, rec_sql);
+    let prep_rec = prepare_sql(rec_sql).expect("prep rec");
+    let st_rec = Arc::new(
+        Statement::new()
+            .metered(Some(&rec_pool))
+            .without_free_allowance(),
+    );
+    let ro = engine.begin_read_only();
+    let mut got_rec: Vec<Vec<Value>> = Vec::new();
+    st_rec
+        .run(&ro, || {
+            prep_rec.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        got_rec.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("wide recursive UNION under tight pool must finish cand_sorter on disk");
+    drop(ro);
+    assert_eq!(got_rec, expected_rec);
+    assert_eq!(rec_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "blind_audit_exec_p1_fixes");
+}
+
+#[test]
+fn blind_audit_exec_p1_fixes_row() {
+    run_blind_audit_exec_p1_fixes(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn blind_audit_exec_p1_fixes_column() {
+    run_blind_audit_exec_p1_fixes(rizzdb_txn::RowStorage::Column);
+}

@@ -584,7 +584,7 @@ impl Statement {
             Self::Apply(a) => a.calls(names),
             Self::CorrelatedLeftJoin(j) => j.calls(names),
             Self::TableFunc(f) => {
-                names.contains(&f.name.as_str())
+                names.iter().any(|n| f.name.eq_ignore_ascii_case(n))
                     || f.args.iter().any(|a| select::calls_expr(a, names))
             }
             Self::CteScan { .. } => false,

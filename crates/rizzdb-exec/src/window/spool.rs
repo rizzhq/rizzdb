@@ -354,10 +354,13 @@ impl<'a> WindowSpecStream<'a> {
                 let mut win_cols = Vec::with_capacity(self.calls.len());
                 let mut hit_budget: Option<rizzdb_core::Error> = None;
                 let mut executed_volatile = false;
+                let can_spill = self.storage.create_spill_file().is_some();
                 for call in &self.calls {
                     if call_is_volatile(call) {
                         executed_volatile = true;
                     }
+                    let _spec = (!executed_volatile && can_spill)
+                        .then(|| rizzdb_core::ctx::SpeculativeGuard::new(self.env.rc));
                     match eval_partition_in_mem(call, &rows, &o_keys, &self.env, &mut held) {
                         Ok(col) => win_cols.push(col),
                         Err(e @ rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {

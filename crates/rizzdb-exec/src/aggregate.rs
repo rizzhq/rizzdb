@@ -1151,6 +1151,7 @@ impl Iterator for FinishedGroupsIter<'_> {
                 row
             } else {
                 let Some((key, states)) = self.groups.next() else {
+                    self._held.clear();
                     break;
                 };
                 let mut row = key;
@@ -1162,13 +1163,32 @@ impl Iterator for FinishedGroupsIter<'_> {
                 }
                 row
             };
-            match builder.try_reserve(crate::spill::row_bytes(&row)) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.pending = Some(row);
-                    break;
+            let rb = crate::spill::row_bytes(&row);
+            if builder.len() == 0 {
+                // Transfer ownership of row 0 out of `_held` before hard reservation so a single
+                // wide group near the pool limit never double-counts and trips spurious OOM.
+                self._held.shrink(rb);
+                match builder.try_reserve(rb) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug_assert!(
+                            false,
+                            "first row in empty MeteredBatchBuilder must reserve or error"
+                        );
+                        self.pending = Some(row);
+                        break;
+                    }
+                    Err(e) => return Some(Err(e)),
                 }
-                Err(e) => return Some(Err(e)),
+            } else {
+                match builder.try_reserve(rb) {
+                    Ok(true) => self._held.shrink(rb),
+                    Ok(false) => {
+                        self.pending = Some(row);
+                        break;
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
             }
             if let Err(e) = builder.push_row(&row) {
                 return Some(Err(e));

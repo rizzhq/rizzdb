@@ -594,6 +594,9 @@ fn eval_agg_running(
         for &(gs, ge) in peer_groups {
             env.rc.check_cancel()?;
             for idx in gs..ge {
+                if (idx - gs).is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
                 if let Some(v) = args.get(idx)? {
                     if is_star {
                         state.push_star();
@@ -603,7 +606,10 @@ fn eval_agg_running(
                 }
             }
             let snap = state.peek()?;
-            for _ in gs..ge {
+            for offset in 0..(ge - gs) {
+                if offset.is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
                 push_metered_value(&mut out, snap.clone(), held)?;
             }
         }
@@ -710,6 +716,9 @@ fn eval_agg_general(
         let mut row_charge = SoftCharge(&mut row_mem);
         if let Some((fs, fe)) = b {
             for idx in fs..=fe {
+                if (idx - fs).is_multiple_of(256) {
+                    env.rc.check_cancel()?;
+                }
                 if let Some(v) = args.get(idx)? {
                     if is_star {
                         state.push_star();
