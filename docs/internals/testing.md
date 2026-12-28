@@ -117,8 +117,9 @@ cargo nextest run -p rizzdb-txn --profile ci
 cargo clippy -p rizzdb-txn --all-targets
 cargo xtask check-disallowed && cargo xtask health --check
 
-# Local pre-push gate (1:1 with push ci.yml; split cold builds with --build-only / --no-build)
+# Local pre-push gate (1:1 with push ci.yml; `--changed [--since REF]` scopes to affected crates/smokes; split cold builds with --build-only / --no-build)
 scripts/setup-devbox.py --check || scripts/setup-devbox.py --with-cache
+scripts/check-closeout.py --pre-push --changed && git push origin HEAD:main
 scripts/check-closeout.py --pre-push && git push origin HEAD:main
 
 # Deeper local / hosted verification

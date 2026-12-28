@@ -2,23 +2,19 @@
 """Run RizzDB verification gates (1:1 pre-push with `ci.yml`, scoped matrices, or full closeout).
 
 Usage:
-    scripts/check-closeout.py [--pre-push | --pre-nightly | --differentials | --lsm-tiny | --storage-column] [--cargo-profile PROFILE] [--serial] [--dry-run]
+    scripts/check-closeout.py [--pre-push [--changed [--since REF]] | --pre-nightly | --differentials | --lsm-tiny | --storage-column] [--cargo-profile PROFILE] [--serial] [--dry-run]
 
 Modes:
-- `--pre-push`: fast local gate matching push `.github/workflows/ci.yml` 1:1 (`fast`, `cfg-checks`
-  and `compat-smoke`; supports `--build-only`/`--no-build` to split cold builds).
+- `--pre-push`: fast local gate matching push `.github/workflows/ci.yml` 1:1 (`fast`, `cfg-checks`,
+  `compat-smoke`; supports `--build-only`/`--no-build` and `--changed`/`--since REF` diff scoping).
 - `--pre-nightly`: fast local closeout sweep before `nightly.yml` (`--no-fail-fast` slow tier,
   `rizzdb-query::fast` under `RIZZDB_STORAGE=column`, and `lsm-tiny` smoke under `RIZZDB_LSM_TINY=1`).
 - `--differentials`: release-mode `[profile.differentials]` suite (`tests/diff/`, `column_scan`,
   and unit `mod diff`).
-- `--lsm-tiny`: `RIZZDB_LSM_TINY=1` scoped to storage-dependent crates.
-- `--storage-column`: `RIZZDB_STORAGE=column` scoped to storage-dependent crates.
-- default (no mode flag): full local closeout matrix (pre-push checks + `--no-default-features`,
-  doctests, per-crate checks, `rustdoc (default)`, `loom`, `shuttle`, `check-bench-plain`,
-  `clippy --release`, full workspace nextest, release differentials, `lsm-tiny`, `storage-column`).
+- `--lsm-tiny` / `--storage-column`: storage-scoped matrices (`RIZZDB_LSM_TINY=1` / `RIZZDB_STORAGE=column`).
+- default: full local closeout matrix (all checks, doctests, `loom`, `shuttle`, release clippy, full nextest).
 
-On Linux `x86_64`, when neither `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` nor `RUSTFLAGS`
-is set, automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) if installed.
+On Linux `x86_64`, automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) when unset.
 """
 
 from __future__ import annotations
@@ -37,6 +33,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import closeout_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
@@ -128,23 +130,23 @@ def differentials_cmd(
     """Return the release `[profile.differentials]` build, archive, or run command."""
     if build_only and no_build:
         raise ValueError("build_only and no_build are mutually exclusive")
+    archive = archive_file or DIFFERENTIALS_ARCHIVE
     if no_build or (archive_file and not build_only):
-        archive = archive_file or DIFFERENTIALS_ARCHIVE
         return [
             *_cmd("cargo nextest run --archive-file"),
             archive,
             *_cmd("--workspace-remap . --profile differentials"),
         ]
-    cmd = ["cargo", "nextest", "archive" if build_only else "run"]
-    for pkg in DIFFERENTIAL_CRATES:
-        cmd.extend(["-p", pkg])
-    cmd.extend(_cmd("--lib --test diff --test column_scan --release"))
-    tail = (
-        ["--archive-file", archive_file or DIFFERENTIALS_ARCHIVE]
-        if build_only
-        else ["--profile", "differentials"]
-    )
-    return [*cmd, *tail]
+    pkgs = [a for p in DIFFERENTIAL_CRATES for a in ("-p", p)]
+    tail = ["--archive-file", archive] if build_only else ["--profile", "differentials"]
+    return [
+        "cargo",
+        "nextest",
+        "archive" if build_only else "run",
+        *pkgs,
+        *_cmd("--lib --test diff --test column_scan --release"),
+        *tail,
+    ]
 
 
 def storage_scoped_cmd(
@@ -172,23 +174,13 @@ def cfg_check_steps(*, no_run: bool = False) -> list[Step]:
         "cargo",
         "check",
         *(a for p in LOOM_CRATES for a in ("-p", p)),
-        "--lib",
-        "--profile",
-        "test",
+        *_cmd("--lib --profile test"),
     ]
     shuttle = _cmd("cargo test -p rizzdb-txn --lib shuttle_") + (["--no-run"] if no_run else [])
-    return [
-        (
-            "cargo check (loom)",
-            loom,
-            {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
-        ),
-        (
-            "cargo test (shuttle --no-run)" if no_run else "cargo test (shuttle)",
-            shuttle,
-            {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
-        ),
-    ]
+    loom_env = {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}
+    shuttle_env = {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"}
+    shuttle_label = "cargo test (shuttle --no-run)" if no_run else "cargo test (shuttle)"
+    return [("cargo check (loom)", loom, loom_env), (shuttle_label, shuttle, shuttle_env)]
 
 
 def _bench_ci_cmd(*extra: str) -> list[str]:
@@ -476,6 +468,9 @@ def steps(
         *(a for p in LOOM_CRATES for a in ("-p", p)),
         *_cmd("--release --lib loom_"),
     ]
+    loom_env = {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}
+    shuttle_env = {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"}
+    ws_cmd = [*_cmd("cargo nextest run --workspace --no-fail-fast --cargo-profile"), full_profile]
     plan.extend(
         [
             (
@@ -493,15 +488,11 @@ def steps(
                 _cmd("cargo doc --workspace --no-deps"),
                 {"RUSTDOCFLAGS": "-D warnings"},
             ),
-            (
-                "loom tests",
-                loom_cmd,
-                {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
-            ),
+            ("loom tests", loom_cmd, loom_env),
             (
                 "shuttle tests",
                 _cmd("cargo test -p rizzdb-txn --release --lib shuttle_"),
-                {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
+                shuttle_env,
             ),
             ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
             (
@@ -509,14 +500,7 @@ def steps(
                 _cmd("cargo clippy --workspace --all-targets --release -- -D warnings"),
                 {},
             ),
-            (
-                "nextest (workspace)",
-                [
-                    *_cmd("cargo nextest run --workspace --no-fail-fast --cargo-profile"),
-                    full_profile,
-                ],
-                {},
-            ),
+            ("nextest (workspace)", ws_cmd, {}),
             ("nextest (release differentials)", differentials_cmd(), {}),
             storage_step("RIZZDB_LSM_TINY", "1"),
             storage_step("RIZZDB_STORAGE", "column"),
@@ -701,20 +685,18 @@ def main(argv: list[str] | None = None) -> int:
         ("--no-build", "run prebuilt tests (with --pre-push/--differentials/--pre-nightly)"),
     ):
         build_split.add_argument(flag, action="store_true", help=help_text)
-    parser.add_argument(
-        "--cargo-profile",
-        metavar="PROFILE",
-        help="Cargo build profile for --pre-nightly / --lsm-tiny / --storage-column (default release-checked)",
-    )
-    parser.add_argument(
-        "--archive-file",
-        metavar="PATH",
-        help="nextest archive path for --differentials, --pre-nightly, or storage modes",
-    )
-    parser.add_argument("--serial", action="store_true", help="disable parallel step waves")
-    parser.add_argument(
-        "--dry-run", action="store_true", help="print planned steps without running"
-    )
+    for flag, help_text in (
+        ("--changed", "scope --pre-push to crates and smokes affected since --since / origin/main"),
+        ("--serial", "disable parallel step waves"),
+        ("--dry-run", "print planned steps without running"),
+    ):
+        parser.add_argument(flag, action="store_true", help=help_text)
+    for flag, mv, help_text in (
+        ("--since", "REF", "git base ref for --pre-push --changed (implies --changed)"),
+        ("--cargo-profile", "PROFILE", "Cargo build profile for storage / pre-nightly modes"),
+        ("--archive-file", "PATH", "nextest archive path for differentials/pre-nightly/storage"),
+    ):
+        parser.add_argument(flag, metavar=mv, help=help_text)
     args = parser.parse_args(argv)
     if (args.build_only or args.no_build) and not (
         args.pre_push or args.differentials or args.pre_nightly
@@ -722,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--build-only and --no-build require --pre-push, --differentials, or --pre-nightly"
         )
+    if (args.changed or args.since is not None) and not args.pre_push:
+        parser.error("--changed and --since require --pre-push")
 
     plan = steps(
         pre_push=args.pre_push,
@@ -735,9 +719,20 @@ def main(argv: list[str] | None = None) -> int:
         archive_file=args.archive_file,
         base_env=os.environ,
     )
+    scope_summary: str | None = None
+    if args.changed or args.since is not None:
+        full_count = len(plan)
+        plan, scope, ref_err = closeout_scope.scope_pre_push_plan(
+            plan, root=ROOT, loom_crates=LOOM_CRATES, no_std_crates=NO_STD_CRATES, since=args.since
+        )
+        if ref_err is not None:
+            parser.error(ref_err)
+        scope_summary = scope.summary(len(plan), full_count)
 
     linker_env, _ = detect_fast_linker_env(os.environ, {})
     shm_root = detect_shm_tmpdir(os.environ)
+    if scope_summary is not None:
+        print(scope_summary, flush=True)
     if args.dry_run:
         for i, (label, cmd, extra_env) in enumerate(plan, 1):
             step_env = {**({} if "RUSTFLAGS" in extra_env else linker_env), **extra_env}

@@ -758,6 +758,198 @@ class CheckCloseoutTests(unittest.TestCase):
                 ws, cached, f"checked workspace {ws!r} missing from rust-cache workspaces"
             )
 
+    def test_experimental_deps_match_manifest(self) -> None:
+        import re
+
+        exp_toml = (ROOT / "experimental/Cargo.toml").read_text(encoding="utf-8")
+        found = set(re.findall(r'path\s*=\s*"\.\./crates/([^"]+)"', exp_toml))
+        self.assertEqual(mod.closeout_scope.EXPERIMENTAL_WORKSPACE_DEPS, frozenset(found))
+
+    def test_changed_cli_validation_and_dry_run(self) -> None:
+        for bad_argv in (
+            ["--changed", "--dry-run"],
+            ["--since", "HEAD", "--dry-run"],
+            ["--pre-nightly", "--changed", "--dry-run"],
+            ["--pre-push", "--since", "nonexistent-ref-for-test-9999", "--dry-run"],
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                mod.main(bad_argv)
+            self.assertEqual(cm.exception.code, 2, bad_argv)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.main(["--pre-push", "--changed", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("changed-scope", out.getvalue())
+
+    def test_changed_scoping_across_change_classes(self) -> None:
+        cs = mod.closeout_scope
+        graph = cs.load_workspace_graph(ROOT)
+        full_plan = mod.steps(pre_push=True, base_env={})
+
+        def scoped_for(
+            files: list[str] | None, *, build_only: bool = False, no_build: bool = False
+        ) -> tuple[list[tuple[str, list[str], dict[str, str]]], object]:
+            base = mod.steps(pre_push=True, build_only=build_only, no_build=no_build, base_env={})
+            plan, scope, err = cs.scope_pre_push_plan(
+                base,
+                root=ROOT,
+                loom_crates=mod.LOOM_CRATES,
+                no_std_crates=mod.NO_STD_CRATES,
+                changed_files=files,
+                graph=graph,
+            )
+            self.assertIsNone(err)
+            # Invariant: every `cargo nextest run` step keeps `--workspace` (never `-p`/`--exclude`).
+            for label, cmd, _ in plan:
+                if cmd[:3] == ["cargo", "nextest", "run"]:
+                    self.assertIn("--workspace", cmd, label)
+                    for bad in ("-p", "--package", "--exclude"):
+                        self.assertNotIn(bad, cmd, label)
+            return plan, scope
+
+        # 1. Pure internal docs: only records check.
+        plan, _ = scoped_for(["docs/internals/testing.md"])
+        self.assertEqual([label for label, _, _ in plan], ["records check"])
+
+        # 2. User docs / README: records + xtask (no Rust build/clippy/nextest).
+        plan, _ = scoped_for(["README.md"])
+        self.assertEqual(
+            [label for label, _, _ in plan],
+            [
+                "records check",
+                "build xtask",
+                "xtask check-disallowed",
+                "xtask count-lines",
+                "xtask health --check",
+            ],
+        )
+
+        # 3. `include_str!` user doc: triggers rizzdb-server tests + xtask, skips compat/loom/shuttle.
+        plan, _ = scoped_for(["docs/user/reference/postgresql-compatibility.md"])
+        labels = [label for label, _, _ in plan]
+        self.assertIn("nextest (ci)", labels)
+        self.assertIn("xtask check-disallowed", labels)
+        self.assertNotIn("compat smoke", labels)
+        self.assertNotIn("cargo check (loom)", labels)
+        ci_cmd = {lbl: cmd for lbl, cmd, _ in plan}["nextest (ci)"]
+        self.assertEqual(ci_cmd[ci_cmd.index("-E") + 1], "package(rizzdb-server)")
+
+        # 4. Script edits: closeout script vs compat-smoke script vs bench-smoke script.
+        plan, _ = scoped_for(["scripts/check-closeout.py"])
+        self.assertEqual([lbl for lbl, _, _ in plan], ["records check", "check-closeout tests"])
+        plan, _ = scoped_for(["scripts/compat-smoke.py"])
+        self.assertEqual(
+            [lbl for lbl, _, _ in plan], ["records check", "build runtime bins", "compat smoke"]
+        )
+        plan, _ = scoped_for(["scripts/bench-smoke.py"])
+        self.assertEqual(
+            [lbl for lbl, _, _ in plan],
+            ["records check", "build runtime bins", "bench-smoke (quick)"],
+        )
+
+        # 5. Server lib edit: lib=[rizzdb-server], test=[rizzdb-demo-shop, rizzdb-server]
+        # (demo-shop only dev-depends on rizzdb-server); skips loom/shuttle/no_std/bench/demo-shop release.
+        plan, scope = scoped_for(["crates/rizzdb-server/src/session.rs"])
+        labels = [lbl for lbl, _, _ in plan]
+        by_label = {lbl: cmd for lbl, cmd, _ in plan}
+        self.assertEqual(scope.lib_affected, frozenset({"rizzdb-server"}))
+        self.assertEqual(scope.test_affected, frozenset({"rizzdb-server", "rizzdb-demo-shop"}))
+        self.assertIn("compat smoke", labels)
+        self.assertIn("build runtime bins", labels)
+        for skipped in (
+            "cargo check (release demo-shop)",
+            "cargo check (experimental)",
+            "cargo check (no_std)",
+            "cargo check (loom)",
+            "cargo test (shuttle --no-run)",
+            "cargo test (shuttle)",
+            "nextest (sql::spill column)",
+            "nextest (rizzdb-bench fast)",
+            "bench-smoke (quick)",
+        ):
+            self.assertNotIn(skipped, labels)
+        self.assertEqual(
+            by_label["nextest (ci)"][by_label["nextest (ci)"].index("-E") + 1],
+            "package(rizzdb-demo-shop) | package(rizzdb-server)",
+        )
+        self.assertIn("-p", by_label["rustdoc (all features)"])
+        self.assertNotIn("--workspace", by_label["rustdoc (all features)"])
+
+        # 5b. `rizzdb` lib edit propagates normal-dep to demo-shop, server, and bench.
+        plan, scope = scoped_for(["crates/rizzdb/src/lib.rs"])
+        self.assertIn("rizzdb-demo-shop", scope.lib_affected)
+        self.assertIn("cargo check (release demo-shop)", [lbl for lbl, _, _ in plan])
+
+        # 6. Integration test edit in rizzdb-query: lib_affected empty; skips lib/bins, rustdoc, smokes.
+        plan, scope = scoped_for(["crates/rizzdb-query/tests/fast/sqllogictest.rs"])
+        labels = [lbl for lbl, _, _ in plan]
+        self.assertEqual(scope.lib_affected, frozenset())
+        self.assertEqual(scope.test_affected, frozenset({"rizzdb-query"}))
+        self.assertIn("clippy (all targets)", labels)
+        self.assertIn("nextest (ci)", labels)
+        self.assertIn("nextest (sql::spill column)", labels)
+        for skipped in (
+            "clippy (lib/bins)",
+            "rustdoc (all features)",
+            "cargo check (release demo-shop)",
+            "cargo check (loom)",
+            "cargo test (shuttle)",
+            "build runtime bins",
+            "bench-smoke (quick)",
+            "compat smoke",
+        ):
+            self.assertNotIn(skipped, labels)
+
+        # 7. Bench-only edit: skips nextest (ci) and compat smoke, runs bench fast + bench-smoke.
+        plan, _ = scoped_for(["crates/rizzdb-bench/src/main.rs"])
+        labels = [lbl for lbl, _, _ in plan]
+        self.assertNotIn("nextest (ci)", labels)
+        self.assertNotIn("compat smoke", labels)
+        self.assertIn("nextest (rizzdb-bench fast)", labels)
+        self.assertIn("nextest (rizzdb-bench WideRows smoke)", labels)
+        self.assertIn("bench-smoke (quick)", labels)
+
+        # 8. SQL lib edit: scopes no_std to rizzdb-sql, skips loom/shuttle/experimental.
+        plan, _ = scoped_for(["crates/rizzdb-sql/src/parser.rs"])
+        by_label = {lbl: cmd for lbl, cmd, _ in plan}
+        self.assertIn("cargo check (no_std)", by_label)
+        self.assertIn("rizzdb-sql", by_label["cargo check (no_std)"])
+        self.assertNotIn("rizzdb-wire", by_label["cargo check (no_std)"])
+        self.assertNotIn("cargo check (loom)", by_label)
+        self.assertNotIn("cargo check (experimental)", by_label)
+
+        # 9. Dev-dep crate (`tests/model`): triggers loom/shuttle/bench, skips server compat smoke.
+        plan, scope = scoped_for(["tests/model/src/lib.rs"])
+        labels = [lbl for lbl, _, _ in plan]
+        self.assertIn("cargo check (loom)", labels)
+        self.assertIn("cargo test (shuttle)", labels)
+        self.assertIn("bench-smoke (quick)", labels)
+        self.assertNotIn("compat smoke", labels)
+        self.assertNotIn("rizzdb-server", scope.lib_affected)
+
+        # 10. Fixtures and shared txn test helper propagate to their test consumers.
+        _, fix_scope = scoped_for(["tests/fixtures/wal.bin"])
+        self.assertEqual(fix_scope.test_affected, frozenset({"rizzdb-log", "rizzdb-txn"}))
+        _, common_scope = scoped_for(["crates/rizzdb-txn/tests/common/mod.rs"])
+        self.assertEqual(common_scope.test_affected, frozenset({"rizzdb-txn", "rizzdb-query"}))
+
+        # 11. Build-split compatibility (`--build-only` / `--no-build`).
+        b_plan, _ = scoped_for(["crates/rizzdb-query/tests/fast/foo.rs"], build_only=True)
+        self.assertIn("nextest (ci --no-run)", [lbl for lbl, _, _ in b_plan])
+        self.assertNotIn("build runtime bins", [lbl for lbl, _, _ in b_plan])
+        r_plan, _ = scoped_for(["crates/rizzdb-query/tests/fast/foo.rs"], no_build=True)
+        self.assertEqual(
+            [lbl for lbl, _, _ in r_plan], ["nextest (ci)", "nextest (sql::spill column)"]
+        )
+
+        # 12. Root config files fall back to exact unmodified full `--pre-push`.
+        for root_cfg in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", ".config/nextest.toml"):
+            plan, scope = scoped_for([root_cfg])
+            self.assertIsNotNone(scope.fallback_reason, root_cfg)
+            self.assertEqual(plan, full_plan, root_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
