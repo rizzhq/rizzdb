@@ -135,6 +135,7 @@ pub mod key;
 pub mod like;
 pub mod lock;
 pub mod memory;
+mod open_table;
 #[cfg(feature = "std")]
 pub mod profile;
 pub mod query_memory;

@@ -18,7 +18,6 @@ use core::ops::Deref;
 
 use crate::ctx::SharedResources;
 use crate::error::Result;
-use crate::hash::fx_hash_one;
 
 use super::alloc::{TrackedUtf8, TrackedVec};
 use super::{MemoryClass, MemoryGuard, MemoryManager};
@@ -379,30 +378,14 @@ impl fmt::Write for TrackedString {
 // Deterministic TrackedHashMap<K, V> & TrackedHashSet<K>
 // ---------------------------------------------------------------------------
 
-const CTRL_EMPTY: u8 = 0x00;
-const CTRL_TOMBSTONE: u8 = 0x01;
-const CTRL_OCCUPIED_BIT: u8 = 0x80;
-const MIN_TABLE_CAP: usize = 8;
+use crate::open_table::{
+    CTRL_EMPTY, MIN_TABLE_CAP, OpenTable, impl_open_map_common, impl_open_set_common,
+};
 
-#[inline]
-const fn h2_tag(hash: u64) -> u8 {
-    CTRL_OCCUPIED_BIT | ((hash >> 57) as u8)
-}
-
-#[inline]
-const fn max_load_for_cap(cap: usize) -> usize {
-    // Overflow-free `floor(cap * 7 / 10)` keeps average probe lengths <= ~1.2 slots.
-    (cap / 10) * 7 + ((cap % 10) * 7) / 10
-}
-
-#[inline]
-fn capacity_for_entries(entries: usize) -> Option<usize> {
-    if entries == 0 {
-        return Some(0);
-    }
-    let min_buckets = entries.checked_mul(10)?.div_ceil(7).max(MIN_TABLE_CAP);
-    min_buckets.checked_next_power_of_two()
-}
+pub use crate::open_table::{
+    TableDrain as TrackedHashMapDrain, TableIter as TrackedHashMapIter,
+    TableIterMut as TrackedHashMapIterMut,
+};
 
 /// Deterministic open-addressing hash map backed by [`TrackedVec`] (`ADR-0113`, `ADR-0011`).
 ///
@@ -411,10 +394,7 @@ fn capacity_for_entries(entries: usize) -> Option<usize> {
 /// and slot buffers through the underlying [`MemoryManager`] or [`SharedResources`], and leaves
 /// the map completely untouched with zero leaked bytes if a growth allocation fails.
 pub struct TrackedHashMap<K, V> {
-    ctrl: TrackedVec<u8>,
-    slots: TrackedVec<Option<(K, V)>>,
-    len: usize,
-    tombstones: usize,
+    table: OpenTable<TrackedVec<u8>, TrackedVec<Option<(K, V)>>>,
 }
 
 impl<K, V> TrackedHashMap<K, V> {
@@ -422,10 +402,10 @@ impl<K, V> TrackedHashMap<K, V> {
     #[must_use]
     pub fn new(manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
         Self {
-            ctrl: TrackedVec::new(Arc::clone(&manager), class),
-            slots: TrackedVec::new(manager, class),
-            len: 0,
-            tombstones: 0,
+            table: OpenTable::from_empty_parts(
+                TrackedVec::new(Arc::clone(&manager), class),
+                TrackedVec::new(manager, class),
+            ),
         }
     }
 
@@ -433,10 +413,10 @@ impl<K, V> TrackedHashMap<K, V> {
     #[must_use]
     pub fn new_query(res: SharedResources) -> Self {
         Self {
-            ctrl: TrackedVec::new_query(res.clone()),
-            slots: TrackedVec::new_query(res),
-            len: 0,
-            tombstones: 0,
+            table: OpenTable::from_empty_parts(
+                TrackedVec::new_query(res.clone()),
+                TrackedVec::new_query(res),
+            ),
         }
     }
 
@@ -478,294 +458,56 @@ impl<K, V> TrackedHashMap<K, V> {
         Ok(map)
     }
 
-    /// Number of live entries.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the map has zero live entries.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Maximum entries the current table can hold before rehashing.
-    #[inline]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        max_load_for_cap(self.ctrl.len())
-    }
-
     /// Exact heap bytes accounted by both backing vectors (`ctrl` + `slots`).
     #[inline]
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
-        self.ctrl
+        self.table
+            .ctrl
             .allocated_bytes()
-            .saturating_add(self.slots.allocated_bytes())
-    }
-
-    /// Clears all entries without releasing the backing allocation.
-    pub fn clear(&mut self) {
-        self.ctrl.as_mut_slice().fill(CTRL_EMPTY);
-        for slot in self.slots.as_mut_slice() {
-            *slot = None;
-        }
-        self.len = 0;
-        self.tombstones = 0;
+            .saturating_add(self.table.slots.allocated_bytes())
     }
 
     /// Clears all entries and immediately releases both backing allocations back to the ledger.
     pub fn clear_and_release(&mut self) {
-        self.ctrl.clear_and_release();
-        self.slots.clear_and_release();
-        self.len = 0;
-        self.tombstones = 0;
-    }
-
-    /// Retains only entries satisfying `predicate`.
-    pub fn retain<F>(&mut self, mut predicate: F)
-    where
-        F: FnMut(&K, &mut V) -> bool,
-    {
-        let ctrl = self.ctrl.as_mut_slice();
-        let slots = self.slots.as_mut_slice();
-        for i in 0..ctrl.len() {
-            if (ctrl[i] & CTRL_OCCUPIED_BIT) != 0
-                && let Some((k, v)) = slots[i].as_mut()
-                && !predicate(k, v)
-            {
-                slots[i] = None;
-                ctrl[i] = CTRL_TOMBSTONE;
-                self.len -= 1;
-                self.tombstones += 1;
-            }
-        }
-    }
-
-    /// Deterministic iterator over `(&K, &V)` pairs in bucket order.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.slots
-            .as_slice()
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(k, v)| (k, v)))
-    }
-
-    /// Deterministic iterator over `(&K, &mut V)` pairs in bucket order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
-        self.slots
-            .as_mut_slice()
-            .iter_mut()
-            .filter_map(|slot| slot.as_mut().map(|(k, v)| (&*k, v)))
-    }
-
-    /// Deterministic iterator over keys.
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.iter().map(|(k, _)| k)
-    }
-
-    /// Deterministic iterator over values.
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, v)| v)
-    }
-
-    /// Deterministic iterator over mutable values.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.iter_mut().map(|(_, v)| v)
-    }
-
-    /// Drains all entries in deterministic bucket order while retaining backing capacity.
-    ///
-    /// Dropping the returned iterator early still clears all remaining entries so the map stays
-    /// empty and consistent.
-    pub fn drain(&mut self) -> TrackedHashMapDrain<'_, K, V> {
-        let remaining = self.len;
-        self.ctrl.as_mut_slice().fill(CTRL_EMPTY);
-        self.len = 0;
-        self.tombstones = 0;
-        TrackedHashMapDrain {
-            slots: self.slots.as_mut_slice(),
-            idx: 0,
-            remaining,
-        }
-    }
-}
-
-/// Drop-safe draining iterator over a [`TrackedHashMap`].
-pub struct TrackedHashMapDrain<'a, K, V> {
-    slots: &'a mut [Option<(K, V)>],
-    idx: usize,
-    remaining: usize,
-}
-
-impl<K, V> Iterator for TrackedHashMapDrain<'_, K, V> {
-    type Item = (K, V);
-
-    fn next(&mut self) -> Option<(K, V)> {
-        if self.remaining == 0 {
-            return None;
-        }
-        while self.idx < self.slots.len() {
-            let cur = self.idx;
-            self.idx += 1;
-            if let Some(pair) = self.slots[cur].take() {
-                self.remaining -= 1;
-                return Some(pair);
-            }
-        }
-        None
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<K, V> ExactSizeIterator for TrackedHashMapDrain<'_, K, V> {}
-
-impl<K, V> Drop for TrackedHashMapDrain<'_, K, V> {
-    fn drop(&mut self) {
-        if self.remaining == 0 {
-            return;
-        }
-        for slot in &mut self.slots[self.idx..] {
-            let _ = slot.take();
-        }
+        self.table.ctrl.clear_and_release();
+        self.table.slots.clear_and_release();
+        self.table.len = 0;
+        self.table.tombstones = 0;
     }
 }
 
 impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
-    fn find_slot<Q>(&self, key: &Q) -> Option<usize>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let cap = self.ctrl.len();
-        if cap == 0 || self.len == 0 {
-            return None;
-        }
-        let hash = fx_hash_one(key);
-        let tag = h2_tag(hash);
-        let mask = cap - 1;
-        let ctrl = self.ctrl.as_slice();
-        let slots = self.slots.as_slice();
-        let mut idx = (hash as usize) & mask;
-        for _ in 0..cap {
-            let c = ctrl[idx];
-            if c == CTRL_EMPTY {
-                return None;
-            }
-            if c == tag
-                && let Some((k, _)) = slots[idx].as_ref()
-                && k.borrow() == key
-            {
-                return Some(idx);
-            }
-            idx = (idx + 1) & mask;
-        }
-        None
-    }
-
-    /// Computes the target power-of-two bucket count for inserting `additional` more entries:
-    /// - `Ok(None)`: current table already has room (including `cap == 0 && additional == 0`).
-    /// - `Ok(Some(new_cap))`: rehash to `new_cap >= MIN_TABLE_CAP`.
-    /// - `Err(MemoryBudgetExceeded)`: `self.len + additional` overflows addressable capacity.
-    fn target_rehash_cap(&self, additional: usize) -> Result<Option<usize>> {
-        let cap = self.ctrl.len();
-        if additional == 0 && cap == 0 {
-            return Ok(None);
-        }
-        let needed_live =
-            self.len
-                .checked_add(additional)
-                .ok_or(crate::Error::MemoryBudgetExceeded {
-                    used: usize::MAX,
-                    budget: 0,
-                })?;
-        let needed_used = needed_live.saturating_add(self.tombstones);
-        if cap > 0 && needed_used <= max_load_for_cap(cap) {
-            return Ok(None);
-        }
-        let mut new_cap =
-            capacity_for_entries(needed_live).ok_or(crate::Error::MemoryBudgetExceeded {
-                used: needed_live,
-                budget: 0,
-            })?;
-        if cap > 0 && needed_live > cap / 2 {
-            let doubled = cap
-                .checked_mul(2)
-                .ok_or(crate::Error::MemoryBudgetExceeded {
-                    used: needed_live,
-                    budget: 0,
-                })?;
-            new_cap = new_cap.max(doubled);
-        } else if cap > 0 {
-            // Tombstone-heavy table: rehash in place at same capacity to purge tombstones.
-            new_cap = new_cap.max(cap);
-        }
-        Ok(Some(new_cap))
-    }
-
     fn rehash(&mut self, new_cap: usize) -> Result<()> {
         debug_assert!(new_cap.is_power_of_two() && new_cap >= MIN_TABLE_CAP);
-        let mut new_ctrl = self.ctrl.new_empty_like();
+        let mut new_ctrl = self.table.ctrl.new_empty_like();
         new_ctrl.try_reserve_exact(new_cap)?;
         new_ctrl.try_resize(new_cap, CTRL_EMPTY)?;
 
-        let mut new_slots = self.slots.new_empty_like();
+        let mut new_slots = self.table.slots.new_empty_like();
         new_slots.try_reserve_exact(new_cap)?;
         new_slots.try_resize_with(new_cap, || None)?;
 
-        self.install_rehashed(new_ctrl, new_slots);
+        self.table.install_rehashed(new_ctrl, new_slots);
         Ok(())
     }
 
     fn try_rehash_or_full(&mut self, new_cap: usize) -> Result<bool> {
         debug_assert!(new_cap.is_power_of_two() && new_cap >= MIN_TABLE_CAP);
-        let mut new_ctrl = self.ctrl.new_empty_like();
+        let mut new_ctrl = self.table.ctrl.new_empty_like();
         if !new_ctrl.try_reserve_or_full(new_cap)? {
             return Ok(false);
         }
         new_ctrl.try_resize(new_cap, CTRL_EMPTY)?;
 
-        let mut new_slots = self.slots.new_empty_like();
+        let mut new_slots = self.table.slots.new_empty_like();
         if !new_slots.try_reserve_or_full(new_cap)? {
             return Ok(false);
         }
         new_slots.try_resize_with(new_cap, || None)?;
 
-        self.install_rehashed(new_ctrl, new_slots);
+        self.table.install_rehashed(new_ctrl, new_slots);
         Ok(true)
-    }
-
-    /// Infallibly moves all live entries from `self` into pre-allocated `new_ctrl` + `new_slots`.
-    fn install_rehashed(
-        &mut self,
-        mut new_ctrl: TrackedVec<u8>,
-        mut new_slots: TrackedVec<Option<(K, V)>>,
-    ) {
-        let mask = new_ctrl.len() - 1;
-        let ctrl_slice = new_ctrl.as_mut_slice();
-        let slots_slice = new_slots.as_mut_slice();
-        for slot in self.slots.as_mut_slice() {
-            let Some((k, v)) = slot.take() else {
-                continue;
-            };
-            let hash = fx_hash_one(&k);
-            let tag = h2_tag(hash);
-            let mut idx = (hash as usize) & mask;
-            while ctrl_slice[idx] != CTRL_EMPTY {
-                idx = (idx + 1) & mask;
-            }
-            ctrl_slice[idx] = tag;
-            slots_slice[idx] = Some((k, v));
-        }
-        self.ctrl = new_ctrl;
-        self.slots = new_slots;
-        self.tombstones = 0;
     }
 
     /// Ensures capacity for at least `additional` more entries without rehashing.
@@ -774,7 +516,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
     ///
     /// Returns [`crate::Error::QueryCancelled`] or [`crate::Error::MemoryBudgetExceeded`].
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
-        if let Some(new_cap) = self.target_rehash_cap(additional)? {
+        if let Some(new_cap) = self.table.target_rehash_cap(additional)? {
             self.rehash(new_cap)?;
         }
         Ok(())
@@ -787,59 +529,13 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
     ///
     /// Returns [`crate::Error::QueryCancelled`] when cancelled.
     pub fn try_reserve_or_full(&mut self, additional: usize) -> Result<bool> {
-        let new_cap = match self.target_rehash_cap(additional) {
+        let new_cap = match self.table.target_rehash_cap(additional) {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(true),
             Err(crate::Error::MemoryBudgetExceeded { .. }) => return Ok(false),
             Err(e) => return Err(e),
         };
         self.try_rehash_or_full(new_cap)
-    }
-
-    fn insert_within_capacity(&mut self, key: K, value: V) -> Option<V> {
-        let cap = self.ctrl.len();
-        debug_assert!(cap > 0);
-        let hash = fx_hash_one(&key);
-        let tag = h2_tag(hash);
-        let mask = cap - 1;
-        let ctrl = self.ctrl.as_mut_slice();
-        let slots = self.slots.as_mut_slice();
-        let mut idx = (hash as usize) & mask;
-        let mut first_tombstone: Option<usize> = None;
-
-        for _ in 0..cap {
-            let c = ctrl[idx];
-            if c == CTRL_EMPTY {
-                let dst = first_tombstone.unwrap_or(idx);
-                if first_tombstone.is_some() {
-                    self.tombstones -= 1;
-                }
-                ctrl[dst] = tag;
-                slots[dst] = Some((key, value));
-                self.len += 1;
-                return None;
-            }
-            if c == CTRL_TOMBSTONE {
-                if first_tombstone.is_none() {
-                    first_tombstone = Some(idx);
-                }
-            } else if c == tag
-                && let Some((existing_k, existing_v)) = slots[idx].as_mut()
-                && *existing_k == key
-            {
-                return Some(core::mem::replace(existing_v, value));
-            }
-            idx = (idx + 1) & mask;
-        }
-        // Guaranteed unreachable when `target_rehash_cap(1)` was satisfied before calling,
-        // unless every non-matching slot was a tombstone.
-        if let Some(dst) = first_tombstone {
-            self.tombstones -= 1;
-            ctrl[dst] = tag;
-            slots[dst] = Some((key, value));
-            self.len += 1;
-        }
-        None
     }
 
     /// Inserts `(key, value)` fallibly, returning the previous value if `key` was present.
@@ -851,13 +547,14 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
     ///
     /// Returns [`crate::Error::QueryCancelled`] or [`crate::Error::MemoryBudgetExceeded`].
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>> {
-        if let Some(idx) = self.find_slot(&key)
-            && let Some((_, existing)) = self.slots.as_mut_slice()[idx].as_mut()
+        if let Some(idx) = self.table.find_slot(&key)
+            && let Some((_, existing)) = self.table.slot_mut(idx)
         {
             return Ok(Some(core::mem::replace(existing, value)));
         }
         self.try_reserve(1)?;
-        Ok(self.insert_within_capacity(key, value))
+        let _ = self.table.insert_new_within_capacity(key, value);
+        Ok(None)
     }
 
     /// Inserts `(key, value)` if budget permits: returns `Ok(true)` if inserted/updated, or
@@ -867,8 +564,8 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
     ///
     /// Returns [`crate::Error::QueryCancelled`] when cancelled.
     pub fn try_insert_or_full(&mut self, key: K, value: V) -> Result<bool> {
-        if let Some(idx) = self.find_slot(&key)
-            && let Some((_, existing)) = self.slots.as_mut_slice()[idx].as_mut()
+        if let Some(idx) = self.table.find_slot(&key)
+            && let Some((_, existing)) = self.table.slot_mut(idx)
         {
             *existing = value;
             return Ok(true);
@@ -876,7 +573,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
         if !self.try_reserve_or_full(1)? {
             return Ok(false);
         }
-        let _ = self.insert_within_capacity(key, value);
+        let _ = self.table.insert_new_within_capacity(key, value);
         Ok(true)
     }
 
@@ -890,115 +587,15 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
     where
         F: FnOnce() -> V,
     {
-        let dst = if let Some(idx) = self.find_slot(&key) {
+        let dst = if let Some(idx) = self.table.find_slot(&key) {
             idx
         } else {
             self.try_reserve(1)?;
             // Evaluate `make_value` before mutating table metadata so a panic leaves the map intact.
             let value = make_value();
-            let cap = self.ctrl.len();
-            let hash = fx_hash_one(&key);
-            let tag = h2_tag(hash);
-            let mask = cap - 1;
-            let ctrl = self.ctrl.as_mut_slice();
-            let slots = self.slots.as_mut_slice();
-            let mut idx = (hash as usize) & mask;
-            let mut first_tombstone: Option<usize> = None;
-            let mut chosen = None;
-            for _ in 0..cap {
-                let c = ctrl[idx];
-                if c == CTRL_EMPTY {
-                    chosen = Some((first_tombstone.unwrap_or(idx), first_tombstone.is_some()));
-                    break;
-                }
-                if c == CTRL_TOMBSTONE && first_tombstone.is_none() {
-                    first_tombstone = Some(idx);
-                }
-                idx = (idx + 1) & mask;
-            }
-            let (dst, reused_tombstone) =
-                chosen.unwrap_or_else(|| (first_tombstone.expect("capacity reserved"), true));
-            if reused_tombstone {
-                self.tombstones -= 1;
-            }
-            ctrl[dst] = tag;
-            slots[dst] = Some((key, value));
-            self.len += 1;
-            dst
+            self.table.insert_new_within_capacity(key, value)
         };
-        Ok(&mut self.slots.as_mut_slice()[dst]
-            .as_mut()
-            .expect("entry present")
-            .1)
-    }
-
-    /// Returns a reference to the value corresponding to `key`.
-    #[inline]
-    #[must_use]
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let idx = self.find_slot(key)?;
-        self.slots.as_slice()[idx].as_ref().map(|(_, v)| v)
-    }
-
-    /// Returns a mutable reference to the value corresponding to `key`.
-    #[inline]
-    #[must_use]
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let idx = self.find_slot(key)?;
-        self.slots.as_mut_slice()[idx].as_mut().map(|(_, v)| v)
-    }
-
-    /// Returns the stored `(key, value)` pair for `key`.
-    #[inline]
-    #[must_use]
-    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let idx = self.find_slot(key)?;
-        self.slots.as_slice()[idx].as_ref().map(|(k, v)| (k, v))
-    }
-
-    /// Returns whether `key` is present in the map.
-    #[inline]
-    #[must_use]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.find_slot(key).is_some()
-    }
-
-    /// Removes `key` from the map and returns its value, if present.
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.remove_entry(key).map(|(_, v)| v)
-    }
-
-    /// Removes `key` from the map and returns `(key, value)`, if present.
-    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let idx = self.find_slot(key)?;
-        self.ctrl.as_mut_slice()[idx] = CTRL_TOMBSTONE;
-        self.len -= 1;
-        self.tombstones += 1;
-        self.slots.as_mut_slice()[idx].take()
+        Ok(&mut self.table.slot_mut(dst).expect("entry present").1)
     }
 
     /// Fallibly clones the map under the same budget ledger.
@@ -1011,154 +608,28 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
         K: Clone,
         V: Clone,
     {
-        let ctrl = self.ctrl.try_clone()?;
-        let slots = self.slots.try_clone()?;
+        let ctrl = self.table.ctrl.try_clone()?;
+        let slots = self.table.slots.try_clone()?;
         Ok(Self {
-            ctrl,
-            slots,
-            len: self.len,
-            tombstones: self.tombstones,
+            table: OpenTable {
+                ctrl,
+                slots,
+                len: self.table.len,
+                tombstones: self.table.tombstones,
+            },
         })
     }
 }
 
-impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for TrackedHashMap<K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
-    }
-}
-
-impl<K: Hash + Eq, V: PartialEq> PartialEq for TrackedHashMap<K, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().all(|(k, v)| other.get(k) == Some(v))
-    }
-}
-
-impl<K: Hash + Eq, V: Eq> Eq for TrackedHashMap<K, V> {}
-
-/// Owned deterministic iterator over a [`TrackedHashMap`].
-pub struct TrackedHashMapIntoIter<K, V> {
-    slots: TrackedVec<Option<(K, V)>>,
-    idx: usize,
-    remaining: usize,
-}
-
-impl<K, V> Iterator for TrackedHashMapIntoIter<K, V> {
-    type Item = (K, V);
-
-    fn next(&mut self) -> Option<(K, V)> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let slice = self.slots.as_mut_slice();
-        while self.idx < slice.len() {
-            let cur = self.idx;
-            self.idx += 1;
-            if let Some(pair) = slice[cur].take() {
-                self.remaining -= 1;
-                return Some(pair);
-            }
-        }
-        None
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<K, V> ExactSizeIterator for TrackedHashMapIntoIter<K, V> {}
-
-impl<K, V> IntoIterator for TrackedHashMap<K, V> {
-    type Item = (K, V);
-    type IntoIter = TrackedHashMapIntoIter<K, V>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        TrackedHashMapIntoIter {
-            slots: self.slots,
-            idx: 0,
-            remaining: self.len,
-        }
-    }
-}
-
-/// Borrowing deterministic iterator over a [`TrackedHashMap`].
-pub struct TrackedHashMapIter<'a, K, V> {
-    inner: core::slice::Iter<'a, Option<(K, V)>>,
-    remaining: usize,
-}
-
-impl<'a, K, V> Iterator for TrackedHashMapIter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        if let Some((k, v)) = self.inner.by_ref().flatten().next() {
-            self.remaining -= 1;
-            return Some((k, v));
-        }
-        None
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<K, V> ExactSizeIterator for TrackedHashMapIter<'_, K, V> {}
-
-impl<'a, K, V> IntoIterator for &'a TrackedHashMap<K, V> {
-    type Item = (&'a K, &'a V);
-    type IntoIter = TrackedHashMapIter<'a, K, V>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        TrackedHashMapIter {
-            inner: self.slots.as_slice().iter(),
-            remaining: self.len,
-        }
-    }
-}
-
-/// Mutable borrowing deterministic iterator over a [`TrackedHashMap`].
-pub struct TrackedHashMapIterMut<'a, K, V> {
-    inner: core::slice::IterMut<'a, Option<(K, V)>>,
-    remaining: usize,
-}
-
-impl<'a, K, V> Iterator for TrackedHashMapIterMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        if let Some((k, v)) = self.inner.by_ref().flatten().next() {
-            self.remaining -= 1;
-            return Some((&*k, v));
-        }
-        None
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<K, V> ExactSizeIterator for TrackedHashMapIterMut<'_, K, V> {}
-
-impl<'a, K, V> IntoIterator for &'a mut TrackedHashMap<K, V> {
-    type Item = (&'a K, &'a mut V);
-    type IntoIter = TrackedHashMapIterMut<'a, K, V>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        TrackedHashMapIterMut {
-            inner: self.slots.as_mut_slice().iter_mut(),
-            remaining: self.len,
-        }
-    }
-}
+impl_open_map_common!(
+    map = TrackedHashMap,
+    into_iter = TrackedHashMapIntoIter,
+    iter = TrackedHashMapIter,
+    iter_mut = TrackedHashMapIterMut,
+    drain = TrackedHashMapDrain,
+    slots_wrap = TrackedVec,
+    doc_name = "TrackedHashMap"
+);
 
 /// Deterministic open-addressing hash set backed by [`TrackedHashMap`] (`ADR-0113`, `ADR-0011`).
 pub struct TrackedHashSet<K> {
@@ -1222,27 +693,6 @@ impl<K> TrackedHashSet<K> {
         })
     }
 
-    /// Number of elements in the set.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    /// Whether the set is empty.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    /// Maximum elements held before rehashing.
-    #[inline]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.map.capacity()
-    }
-
     /// Exact heap bytes accounted by the backing table.
     #[inline]
     #[must_use]
@@ -1250,29 +700,10 @@ impl<K> TrackedHashSet<K> {
         self.map.allocated_bytes()
     }
 
-    /// Clears all elements without releasing backing capacity.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.map.clear();
-    }
-
     /// Clears all elements and immediately releases the backing allocation.
     #[inline]
     pub fn clear_and_release(&mut self) {
         self.map.clear_and_release();
-    }
-
-    /// Retains only elements satisfying `predicate`.
-    pub fn retain<F>(&mut self, mut predicate: F)
-    where
-        F: FnMut(&K) -> bool,
-    {
-        self.map.retain(|k, ()| predicate(k));
-    }
-
-    /// Deterministic iterator over elements in bucket order.
-    pub fn iter(&self) -> impl Iterator<Item = &K> {
-        self.map.keys()
     }
 }
 
@@ -1320,48 +751,6 @@ impl<K: Hash + Eq> TrackedHashSet<K> {
         self.map.try_insert_or_full(value, ())
     }
 
-    /// Whether `value` is present in the set.
-    #[inline]
-    #[must_use]
-    pub fn contains<Q>(&self, value: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(value)
-    }
-
-    /// Returns a reference to the stored element matching `value`, if present.
-    #[inline]
-    #[must_use]
-    pub fn get<Q>(&self, value: &Q) -> Option<&K>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get_key_value(value).map(|(k, ())| k)
-    }
-
-    /// Removes `value` from the set; returns `true` if it was present.
-    #[inline]
-    pub fn remove<Q>(&mut self, value: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.remove(value).is_some()
-    }
-
-    /// Removes and returns the stored element equal to `value`, if present.
-    #[inline]
-    pub fn take<Q>(&mut self, value: &Q) -> Option<K>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.remove_entry(value).map(|(k, ())| k)
-    }
-
     /// Fallibly clones the set under the same budget ledger.
     ///
     /// # Errors
@@ -1377,47 +766,12 @@ impl<K: Hash + Eq> TrackedHashSet<K> {
     }
 }
 
-impl<K: fmt::Debug> fmt::Debug for TrackedHashSet<K> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.iter()).finish()
-    }
-}
-
-impl<K: Hash + Eq> PartialEq for TrackedHashSet<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.map == other.map
-    }
-}
-
-impl<K: Hash + Eq> Eq for TrackedHashSet<K> {}
-
-/// Owned deterministic iterator over a [`TrackedHashSet`].
-pub struct TrackedHashSetIntoIter<K>(TrackedHashMapIntoIter<K, ()>);
-
-impl<K> Iterator for TrackedHashSetIntoIter<K> {
-    type Item = K;
-
-    #[inline]
-    fn next(&mut self) -> Option<K> {
-        self.0.next().map(|(k, ())| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K> ExactSizeIterator for TrackedHashSetIntoIter<K> {}
-
-impl<K> IntoIterator for TrackedHashSet<K> {
-    type Item = K;
-    type IntoIter = TrackedHashSetIntoIter<K>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        TrackedHashSetIntoIter(self.map.into_iter())
-    }
-}
+impl_open_set_common!(
+    set = TrackedHashSet,
+    into_iter = TrackedHashSetIntoIter,
+    map_into_iter = TrackedHashMapIntoIter,
+    doc_name = "TrackedHashSet"
+);
 
 // ---------------------------------------------------------------------------
 // TrackedArc<T> (shared payload with exact Arc heap accounting)
@@ -1854,5 +1208,53 @@ mod tests {
             assert_eq!(pm.try_insert(i, i + 1).expect("fit"), None);
         }
         assert_eq!(pm.len(), 64);
+    }
+
+    #[test]
+    fn fx_map_and_tracked_hashmap_share_identical_deterministic_behavior() {
+        let mem =
+            MemoryManager::with_shares(1 << 20, MemoryShares::unlimited().with_query(64 * 1024));
+        let mut fx = crate::FxMap::<u64, u64>::new();
+        let mut tracked = TrackedHashMap::<u64, u64>::new(Arc::clone(&mem), MemoryClass::Query);
+
+        for i in 0..120u64 {
+            assert_eq!(
+                fx.insert(i, i * 7),
+                tracked.try_insert(i, i * 7).expect("fit")
+            );
+        }
+        for i in (0..120u64).step_by(2) {
+            assert_eq!(fx.remove(&i), tracked.remove(&i));
+        }
+        for i in 120..180u64 {
+            assert_eq!(
+                fx.insert(i, i + 1),
+                tracked.try_insert(i, i + 1).expect("fit")
+            );
+        }
+        fx.retain(|k, v| (*k + *v) % 3 != 0);
+        tracked.retain(|k, v| (*k + *v) % 3 != 0);
+
+        let fx_entries: Vec<(u64, u64)> = fx.iter().map(|(&k, &v)| (k, v)).collect();
+        let tr_entries: Vec<(u64, u64)> = tracked.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(fx_entries, tr_entries);
+
+        let fx_ref: Vec<(u64, u64)> = (&fx).into_iter().map(|(&k, &v)| (k, v)).collect();
+        let tr_ref: Vec<(u64, u64)> = (&tracked).into_iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(fx_ref, tr_ref);
+
+        let fx_drained: Vec<(u64, u64)> = fx.drain().collect();
+        let tr_drained: Vec<(u64, u64)> = tracked.drain().collect();
+        assert_eq!(fx_drained, tr_drained);
+        assert!(fx.is_empty() && tracked.is_empty());
+
+        for i in 0..32u64 {
+            fx.insert(i, i);
+            tracked.try_insert(i, i).expect("fit");
+        }
+        let fx_owned: Vec<(u64, u64)> = fx.into_iter().collect();
+        let tr_owned: Vec<(u64, u64)> = tracked.into_iter().collect();
+        assert_eq!(fx_owned, tr_owned);
+        assert_eq!(mem.used(MemoryClass::Query), 0);
     }
 }
