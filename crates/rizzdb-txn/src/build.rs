@@ -519,15 +519,10 @@ impl EngineInner {
             .fold(0u64, u64::saturating_add)
             .saturating_mul(2);
         let mem = &self.lsm_env.memory;
-        let _merge_guard = (est > 0).then(|| {
-            mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est)
-                .or_else(|| {
-                    let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                    (rem > 0).then(|| {
-                        mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est.min(rem))
-                    })?
-                })
-        });
+        let cap = est.min(mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery) / 2);
+        let _merge_guard = (cap > 0)
+            .then(|| mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, cap))
+            .flatten();
         let mut it = lsm.backfill_merge(job.index, batch)?;
         let runs = lsm.backfill_write(
             job.index,

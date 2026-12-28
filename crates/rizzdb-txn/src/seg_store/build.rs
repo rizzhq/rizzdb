@@ -342,16 +342,10 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             .map(|(s, _)| s.file.len)
             .fold(0u64, u64::saturating_add)
             .saturating_mul(3);
-        if est == 0 {
-            return None;
-        }
-        mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est)
-            .or_else(|| {
-                let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                (rem > 0).then(|| {
-                    mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est.min(rem))
-                })?
-            })
+        let cap = est.min(mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery) / 2);
+        (cap > 0)
+            .then(|| mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, cap))
+            .flatten()
     }
 
     fn compact_tier(&mut self) -> Result<()> {

@@ -577,18 +577,11 @@ impl SegmentFamily for FtsFamily {
         // under `MaintenanceRecovery` until the finalized base segment is flushed and dropped.
         let mem = ctx.cache.memory();
         let finalize_est = (builder.estimated_bytes() as u64).saturating_mul(3);
-        let _finalize_guard = (finalize_est > 0).then(|| {
-            mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, finalize_est)
-                .or_else(|| {
-                    let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                    (rem > 0).then(|| {
-                        mem.try_reserve(
-                            rizzdb_core::MemoryClass::MaintenanceRecovery,
-                            finalize_est.min(rem),
-                        )
-                    })?
-                })
-        });
+        let finalize_cap =
+            finalize_est.min(mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery) / 2);
+        let _finalize_guard = (finalize_cap > 0)
+            .then(|| mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, finalize_cap))
+            .flatten();
 
         let base_ref = if spill.is_empty() {
             write_single_base_segment(ctx, |vfs, fid| {
