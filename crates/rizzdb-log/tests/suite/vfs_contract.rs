@@ -54,7 +54,94 @@ fn contract(vfs: &dyn Vfs) {
     vfs.sync_dir().unwrap();
     assert!(vfs.list().unwrap().is_empty());
     assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
-    assert!(vfs.remove("b").is_err());
+    assert!(matches!(
+        vfs.open_read("b"),
+        Err(Error::Io {
+            op: "open_read",
+            ..
+        })
+    ));
+    assert!(matches!(
+        vfs.rename("b", "d"),
+        Err(Error::Io { op: "rename", .. })
+    ));
+    assert!(matches!(
+        vfs.remove("b"),
+        Err(Error::Io { op: "remove", .. })
+    ));
+
+    // Preallocated handle isolation: creator writes sequentially from offset 0 without growing
+    // length until past preallocated size, while a second opened handle appends at EOF without
+    // clobbering the creator's write cursor.
+    let mut pre1 = vfs.create_preallocated("pre", 16).unwrap();
+    assert_eq!(pre1.len().unwrap(), 16);
+    assert!(
+        vfs.create_preallocated("pre", 16).is_err(),
+        "create_preallocated fails on existing name"
+    );
+    pre1.append(b"abcd").unwrap();
+    assert_eq!(pre1.len().unwrap(), 16);
+    let mut pre2 = vfs.open("pre").unwrap();
+    pre2.append(b"XY").unwrap();
+    assert_eq!(pre2.len().unwrap(), 18);
+    pre1.append(b"efgh").unwrap();
+    let mut expected_pre = b"abcdefgh\0\0\0\0\0\0\0\0XY".to_vec();
+    assert_eq!(pre1.read_all().unwrap(), expected_pre);
+    expected_pre.clear();
+    drop((pre1, pre2));
+    vfs.remove("pre").unwrap();
+
+    // Open handles survive `remove` and replacing `rename` (POSIX unlink semantics).
+    let mut u1 = vfs.create("u1").unwrap();
+    u1.append(b"alive-after-remove").unwrap();
+    let r1 = vfs.open_read("u1").unwrap();
+    drop(u1);
+    vfs.remove("u1").unwrap();
+    assert!(!vfs.exists("u1").unwrap());
+    assert_eq!(r1.len().unwrap(), 18);
+    assert_eq!(r1.read_all().unwrap(), b"alive-after-remove");
+    drop(r1);
+
+    let mut u2 = vfs.create("u2").unwrap();
+    u2.append(b"old-target").unwrap();
+    let r2 = vfs.open_read("u2").unwrap();
+    drop(u2);
+    let mut u3 = vfs.create("u3").unwrap();
+    u3.append(b"new-target").unwrap();
+    drop(u3);
+    vfs.rename("u3", "u2").unwrap();
+    assert_eq!(r2.read_all().unwrap(), b"old-target");
+    assert_eq!(
+        vfs.open_read("u2").unwrap().read_all().unwrap(),
+        b"new-target"
+    );
+    drop(r2);
+    vfs.remove("u2").unwrap();
+
+    // `read_many`, `read_many_files`, and `will_need` parity.
+    let mut m1 = vfs.create("m1").unwrap();
+    m1.append(b"0123456789").unwrap();
+    let mut m2 = vfs.create("m2").unwrap();
+    m2.append(b"abcdefghij").unwrap();
+    let mr1: std::sync::Arc<dyn rizzdb_log::VfsReadFile> =
+        std::sync::Arc::from(vfs.open_read("m1").unwrap());
+    let mr2: std::sync::Arc<dyn rizzdb_log::VfsReadFile> =
+        std::sync::Arc::from(vfs.open_read("m2").unwrap());
+    mr1.will_need(0, 10);
+    assert!(mr1.read_many(&[]).unwrap().is_empty());
+    assert_eq!(
+        mr1.read_many(&[(2, 3), (7, 10)]).unwrap(),
+        vec![b"234".to_vec(), b"789".to_vec()]
+    );
+    assert!(mr1.read_many_files(&[]).unwrap().is_empty());
+    assert_eq!(
+        mr1.read_many_files(&[(mr1.clone(), 0, 4), (mr2.clone(), 5, 5)])
+            .unwrap(),
+        vec![b"0123".to_vec(), b"fghij".to_vec()]
+    );
+    drop((m1, m2, mr1, mr2));
+    vfs.remove("m1").unwrap();
+    vfs.remove("m2").unwrap();
 
     read_handles(vfs);
 
@@ -357,4 +444,48 @@ fn std_vfs_export_copies() {
         b"immutable"
     );
     remove_dir(&base);
+}
+
+#[test]
+fn read_only_overlay_vfs_meets_the_contract() {
+    let base = std::sync::Arc::new(SimVfs::new(7));
+    let mem = rizzdb_core::MemoryManager::unlimited();
+    let overlay = rizzdb_log::ReadOnlyOverlayVfs::new(
+        base.clone(),
+        mem.clone(),
+        rizzdb_core::MemoryClass::Cache,
+    );
+    contract(&overlay);
+
+    // Pre-populated base: overlay reads base without mutating it, and normalizes missing error ops.
+    let mut f = base.create("base.dat").unwrap();
+    f.append(b"base-payload").unwrap();
+    f.sync().unwrap();
+    drop(f);
+    let overlay2 =
+        rizzdb_log::ReadOnlyOverlayVfs::new(base.clone(), mem, rizzdb_core::MemoryClass::Cache);
+    assert_eq!(
+        overlay2.open_read("base.dat").unwrap().read_all().unwrap(),
+        b"base-payload"
+    );
+    assert!(matches!(
+        overlay2.open("no-such-base"),
+        Err(Error::Io { op: "open", .. })
+    ));
+    assert!(matches!(
+        overlay2.rename("no-such-base", "dst"),
+        Err(Error::Io { op: "rename", .. })
+    ));
+    overlay2.remove("base.dat").unwrap();
+    assert!(!overlay2.exists("base.dat").unwrap());
+    assert!(
+        base.exists("base.dat").unwrap(),
+        "ReadOnlyOverlayVfs must never mutate base"
+    );
+}
+
+#[test]
+fn loom_vfs_meets_the_contract() {
+    let vfs = rizzdb_log::testing::LoomVfs::new();
+    contract(&vfs);
 }

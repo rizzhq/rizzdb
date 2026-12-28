@@ -2982,4 +2982,26 @@ mod tests {
         );
         assert!(a.liveness_ok);
     }
+
+    #[test]
+    fn sim_auto_clock_meets_clock_contract() {
+        use rizzdb_txn::Clock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inner = SimClock::new();
+        let clock = SimAutoClock(Arc::clone(&inner));
+        let t0 = clock.now();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::SeqCst);
+        });
+        clock.on_advance(Arc::downgrade(&hook));
+        assert_eq!(clock.before_wait(Duration::from_millis(12)), Duration::ZERO);
+        assert_eq!(clock.now(), t0.saturating_add(Duration::from_millis(12)));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(hook);
+        assert_eq!(clock.before_wait(Duration::from_millis(5)), Duration::ZERO);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
 }

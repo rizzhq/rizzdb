@@ -10,7 +10,7 @@
 //! `shuttle::sync` under `--cfg shuttle`, `std::sync` otherwise), keeping every file operation
 //! inside Loom's happens-before graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rizzdb_core::{Error, Result};
@@ -25,7 +25,41 @@ struct State {
     next_id: FileId,
     entries: BTreeMap<String, FileId>,
     files: BTreeMap<FileId, Vec<u8>>,
+    open_handles: BTreeMap<FileId, usize>,
+    unlinked: BTreeSet<FileId>,
     locked: bool,
+}
+
+impl State {
+    fn open_handle(&mut self, id: FileId) {
+        *self.open_handles.entry(id).or_insert(0) += 1;
+    }
+
+    fn close_handle(&mut self, id: FileId) {
+        let remaining = match self.open_handles.get_mut(&id) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                *n
+            }
+            Some(_) => {
+                self.open_handles.remove(&id);
+                0
+            }
+            None => 0,
+        };
+        if remaining == 0 && self.unlinked.remove(&id) {
+            self.files.remove(&id);
+        }
+    }
+
+    fn unlink_id(&mut self, id: FileId) {
+        if self.open_handles.get(&id).copied().unwrap_or(0) == 0 {
+            self.files.remove(&id);
+            self.unlinked.remove(&id);
+        } else {
+            self.unlinked.insert(id);
+        }
+    }
 }
 
 /// Minimal Loom-instrumented in-memory [`Vfs`] for `#[cfg(loom)]` concurrency models.
@@ -90,6 +124,14 @@ struct LoomFile {
     id: FileId,
     name: String,
     write_pos: Option<usize>,
+}
+
+impl Drop for LoomFile {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.close_handle(self.id);
+        }
+    }
 }
 
 impl LoomFile {
@@ -182,6 +224,14 @@ struct LoomReadFile {
     name: String,
 }
 
+impl Drop for LoomReadFile {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.close_handle(self.id);
+        }
+    }
+}
+
 impl VfsReadFile for LoomReadFile {
     fn len(&self) -> Result<u64> {
         let s = self.state.lock().expect("LoomVfs mutex poisoned");
@@ -226,6 +276,7 @@ impl Vfs for LoomVfs {
         s.next_id += 1;
         s.entries.insert(name.to_owned(), id);
         s.files.insert(id, Vec::new());
+        s.open_handle(id);
         Ok(Box::new(LoomFile {
             state: Arc::clone(&self.state),
             id,
@@ -235,11 +286,12 @@ impl Vfs for LoomVfs {
     }
 
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-        let s = self.lock_state();
+        let mut s = self.lock_state();
         let id = *s
             .entries
             .get(name)
             .ok_or_else(|| io_err("open", name, "not found"))?;
+        s.open_handle(id);
         Ok(Box::new(LoomFile {
             state: Arc::clone(&self.state),
             id,
@@ -250,15 +302,16 @@ impl Vfs for LoomVfs {
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
         let cap = usize::try_from(len)
-            .map_err(|_| io_err("create_preallocated", name, "length overflow"))?;
+            .map_err(|_| io_err("preallocate", name, "preallocation size overflows usize"))?;
         let mut s = self.lock_state();
         if s.entries.contains_key(name) {
-            return Err(io_err("create_preallocated", name, "already exists"));
+            return Err(io_err("create", name, "already exists"));
         }
         let id = s.next_id;
         s.next_id += 1;
         s.entries.insert(name.to_owned(), id);
         s.files.insert(id, vec![0u8; cap]);
+        s.open_handle(id);
         Ok(Box::new(LoomFile {
             state: Arc::clone(&self.state),
             id,
@@ -268,11 +321,12 @@ impl Vfs for LoomVfs {
     }
 
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
-        let s = self.lock_state();
+        let mut s = self.lock_state();
         let id = *s
             .entries
             .get(name)
             .ok_or_else(|| io_err("open_read", name, "not found"))?;
+        s.open_handle(id);
         Ok(Box::new(LoomReadFile {
             state: Arc::clone(&self.state),
             id,
@@ -287,12 +341,18 @@ impl Vfs for LoomVfs {
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let mut s = self.lock_state();
+        if from == to {
+            if s.entries.contains_key(from) {
+                return Ok(());
+            }
+            return Err(io_err("rename", from, "not found"));
+        }
         let id = s
             .entries
             .remove(from)
             .ok_or_else(|| io_err("rename", from, "not found"))?;
         if let Some(replaced) = s.entries.insert(to.to_owned(), id) {
-            s.files.remove(&replaced);
+            s.unlink_id(replaced);
         }
         Ok(())
     }
@@ -303,7 +363,7 @@ impl Vfs for LoomVfs {
             .entries
             .remove(name)
             .ok_or_else(|| io_err("remove", name, "not found"))?;
-        s.files.remove(&id);
+        s.unlink_id(id);
         Ok(())
     }
 

@@ -287,16 +287,14 @@ struct FileObj {
     durable: Content,
     /// Byte ranges of `current` that a failed sync made un-persistable.
     lost: Vec<Range<usize>>,
-    /// A preallocated file's write position (rule 11); `None`: appends at the end.
-    write_pos: Option<usize>,
     /// A preallocated file: the lowest offset written since the last successful sync.
     dirty_from: Option<usize>,
 }
 
 impl FileObj {
-    /// Appends `data` (at the write position of a preallocated file).
-    fn write(&mut self, data: &[u8]) {
-        match self.write_pos.as_mut() {
+    /// Appends `data` (at the handle's write position for a preallocated file).
+    fn write(&mut self, write_pos: &mut Option<usize>, data: &[u8]) {
+        match write_pos.as_mut() {
             Some(pos) => {
                 self.current.write_at(*pos, data);
                 self.dirty_from = Some(self.dirty_from.map_or(*pos, |d| d.min(*pos)));
@@ -1021,7 +1019,6 @@ impl SimVfs {
                     current: content.clone(),
                     durable: content,
                     lost: Vec::new(),
-                    write_pos: None,
                     dirty_from: None,
                 },
             );
@@ -1331,8 +1328,8 @@ fn crash_content_torn_prefix(durable: &[u8], current: &[u8], rng: &mut SimRng) -
     out
 }
 
-impl Vfs for SimVfs {
-    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+impl SimVfs {
+    fn create_sim_file(&self, name: &str, write_pos: Option<usize>) -> Result<SimFile> {
         let mut inner = self.state();
         Self::begin(&mut inner, "create", name)?;
         Self::check_fd_limit(&inner, "create", name)?;
@@ -1366,16 +1363,27 @@ impl Vfs for SimVfs {
         });
         inner.add_ref(id);
         *inner.handles.entry(id).or_default() += 1;
-        Ok(Box::new(SimFile {
+        Ok(SimFile {
             vfs: self.clone(),
             id,
-        }))
+            write_pos,
+        })
+    }
+}
+
+impl Vfs for SimVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        Ok(Box::new(self.create_sim_file(name, None)?))
     }
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
-        let len_usize = usize::try_from(len).expect("a simulated file fits in memory");
+        let len_usize = usize::try_from(len).map_err(|_| Error::Io {
+            op: "preallocate",
+            file: name.to_owned(),
+            message: "preallocation size overflows usize".to_owned(),
+        })?;
         Self::check_space(&self.state(), "preallocate", name, len_usize)?;
-        let file = self.create(name)?;
+        let mut file = self.create_sim_file(name, Some(0))?;
         let mut inner = self.state();
         Self::begin(&mut inner, "preallocate", name)?;
         if let Err(e) = Self::check_space(&inner, "preallocate", name, len_usize) {
@@ -1385,14 +1393,14 @@ impl Vfs for SimVfs {
             return Err(e);
         }
         let len = len_usize;
-        let id = *inner.current.get(name).expect("just created");
+        let id = file.id;
         *inner.appended.entry(name.to_owned()).or_default() += len as u64;
         let obj = inner.files.get_mut(&id).expect("just created");
         obj.current = Content::from_bytes(&vec![0; len]);
-        obj.write_pos = Some(0);
         obj.dirty_from = Some(0);
         drop(inner);
-        Ok(file)
+        file.write_pos = Some(0);
+        Ok(Box::new(file))
     }
 
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
@@ -1410,6 +1418,7 @@ impl Vfs for SimVfs {
         Ok(Box::new(SimFile {
             vfs: self.clone(),
             id,
+            write_pos: None,
         }))
     }
 
@@ -1435,6 +1444,7 @@ impl Vfs for SimVfs {
         Ok(Box::new(SimFile {
             vfs: self.clone(),
             id,
+            write_pos: None,
         }))
     }
 
@@ -1606,6 +1616,8 @@ impl Drop for SimLock {
 struct SimFile {
     vfs: SimVfs,
     id: FileId,
+    /// Per-handle write cursor for `create_preallocated`; `None` appends at EOF.
+    write_pos: Option<usize>,
 }
 
 impl VfsFile for SimFile {
@@ -1650,7 +1662,7 @@ impl VfsFile for SimFile {
         SimVfs::begin(&mut inner, "append", &name)?;
         let grow = {
             let f = &inner.files[&self.id];
-            match f.write_pos {
+            match self.write_pos {
                 Some(pos) => pos
                     .saturating_add(data.len())
                     .saturating_sub(f.current.len()),
@@ -1669,7 +1681,7 @@ impl VfsFile for SimFile {
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         match written {
             Some(n) => {
-                file.write(&data[..n]);
+                file.write(&mut self.write_pos, &data[..n]);
                 Err(Error::Io {
                     op: "append",
                     file: name,
@@ -1677,7 +1689,7 @@ impl VfsFile for SimFile {
                 })
             }
             None => {
-                file.write(data);
+                file.write(&mut self.write_pos, data);
                 let len = file.current.len();
                 inner.holds.len = len;
                 Ok(())
@@ -1702,6 +1714,7 @@ impl VfsFile for SimFile {
         Ok(Box::new(SimSyncHandle(SimFile {
             vfs: self.vfs.clone(),
             id: self.id,
+            write_pos: None,
         })))
     }
 }

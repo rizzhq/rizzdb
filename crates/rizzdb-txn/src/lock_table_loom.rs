@@ -514,3 +514,27 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
         assert!(lt.is_empty(), "lock table must drain completely");
     });
 }
+
+#[test]
+fn loom_clock_meets_clock_contract() {
+    check_model("loom_clock_meets_clock_contract", 1, || {
+        let clock = LoomClock::new();
+        let t0 = clock.now();
+        assert_eq!(
+            clock.before_wait(std::time::Duration::from_millis(3)),
+            std::time::Duration::from_millis(3)
+        );
+        let wakes = Arc::new(rizzdb_sync::sync::AtomicU64::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::SeqCst);
+        });
+        clock.on_advance(std::sync::Arc::downgrade(&hook));
+        clock.advance_ns(1_000_000);
+        assert!(clock.now() > t0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(hook);
+        clock.advance_ns(1_000_000);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    });
+}

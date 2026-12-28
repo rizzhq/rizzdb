@@ -39,6 +39,7 @@ struct State {
     rng: u64,
     steps: u64,
     panics: Vec<String>,
+    shutdown: bool,
 }
 
 impl State {
@@ -91,6 +92,7 @@ impl SeededExecutor {
                     rng: seed,
                     steps: 0,
                     panics: Vec::new(),
+                    shutdown: false,
                 }),
                 clock,
             }),
@@ -231,6 +233,11 @@ impl Executor for SeededExecutor {
     fn spawn(&self, name: TaskName, task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
         let id = {
             let mut state = self.shared.lock();
+            if state.shutdown {
+                drop(state);
+                drop(task);
+                return TaskHandle::new(|| {});
+            }
             let id = state.next_id;
             state.next_id += 1;
             state.tasks.insert(
@@ -287,9 +294,13 @@ impl Executor for SeededExecutor {
         )
     }
 
-    /// Drops every task (the executor runs nothing in the background).
+    /// Drops every task and latches shutdown so subsequent `spawn` calls drop their task immediately.
     fn shutdown(&self) {
-        let tasks = std::mem::take(&mut self.shared.lock().tasks);
+        let tasks = {
+            let mut state = self.shared.lock();
+            state.shutdown = true;
+            std::mem::take(&mut state.tasks)
+        };
         drop(tasks);
     }
 }

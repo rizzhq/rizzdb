@@ -458,28 +458,53 @@ pub(super) struct WrapperForwardingSpec {
 pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
     TraitConformanceSpec {
         trait_name: "Vfs",
-        suite_files: &["crates/rizzdb-log/tests/suite/vfs_contract.rs"],
+        suite_files: &[
+            "crates/rizzdb-log/tests/suite/vfs_contract.rs",
+            "crates/rizzdb-store/src/checked_vfs.rs",
+        ],
         enrolled: &[
             ("crates/rizzdb-log/src/vfs.rs", "StdVfs"),
             ("crates/rizzdb-log/src/sim.rs", "SimVfs"),
+            ("crates/rizzdb-log/src/vfs.rs", "ReadOnlyOverlayVfs"),
+            ("crates/rizzdb-store/src/checked_vfs.rs", "CheckedVfs"),
+            ("crates/rizzdb-log/src/testing/mem_vfs.rs", "LoomVfs"),
         ],
-        exempt: &[
-            (
-                "crates/rizzdb-log/src/vfs.rs",
-                "ReadOnlyOverlayVfs",
-                "pending deterministic-seams conformance expansion",
-            ),
-            (
-                "crates/rizzdb-store/src/checked_vfs.rs",
-                "CheckedVfs",
-                "pending deterministic-seams conformance expansion",
-            ),
-            (
-                "crates/rizzdb-log/src/testing/mem_vfs.rs",
-                "LoomVfs",
-                "pending deterministic-seams conformance expansion",
-            ),
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Clock",
+        suite_files: &[
+            "crates/rizzdb-txn/tests/fast/seam_contracts.rs",
+            "crates/rizzdb-txn/src/executor/sim.rs",
+            "crates/rizzdb-bench/src/sim.rs",
         ],
+        enrolled: &[
+            ("crates/rizzdb-sync/src/clock.rs", "SystemClock"),
+            ("crates/rizzdb-sync/src/clock.rs", "SimClock"),
+            ("crates/rizzdb-txn/src/executor/sim.rs", "SimTime"),
+            ("crates/rizzdb-txn/src/testing.rs", "SimHaltClock"),
+            ("crates/rizzdb-bench/src/sim.rs", "SimAutoClock"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Executor",
+        suite_files: &[
+            "crates/rizzdb-txn/tests/fast/seam_contracts.rs",
+            "crates/rizzdb-txn/src/executor/sim.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-txn/src/executor/pool.rs", "WorkerPool"),
+            ("crates/rizzdb-txn/src/executor/seeded.rs", "SeededExecutor"),
+            ("crates/rizzdb-txn/src/executor/sim.rs", "SimExecutor"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "EventSink",
+        suite_files: &["crates/rizzdb-txn/tests/fast/seam_contracts.rs"],
+        enrolled: &[("crates/rizzdb-txn/src/events.rs", "StderrSink")],
+        exempt: &[],
     },
     TraitConformanceSpec {
         trait_name: "BlobReader",
@@ -518,9 +543,8 @@ pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
         trait_name: "VfsReadFile",
         wrapper_file: "crates/rizzdb-store/src/checked_vfs.rs",
         wrapper_type: "CheckedReadFile",
-        // `is_empty` / `read_all` are pure derived defaults calling `len()` / `read_at()`;
-        // `will_need` is removed once deterministic-seams issue wires forwarding.
-        allowed_omissions: &["is_empty", "read_all", "will_need"],
+        // `is_empty` / `read_all` are pure derived defaults calling `len()` / `read_at()`.
+        allowed_omissions: &["is_empty", "read_all"],
     },
     WrapperForwardingSpec {
         trait_file: "crates/rizzdb-core/src/blob.rs",

@@ -560,6 +560,11 @@ impl Executor for SimExecutor {
     fn spawn(&self, name: TaskName, task: BoxedTask) -> TaskHandle {
         let id = {
             let mut state = self.shared.lock();
+            if state.shutdown {
+                drop(state);
+                drop(task);
+                return TaskHandle::new(|| {});
+            }
             let id = state.next_id;
             state.next_id += 1;
             state.tasks.insert(
@@ -649,7 +654,12 @@ impl Executor for SimExecutor {
     }
 
     fn concurrent_workers(&self) -> usize {
-        self.shared.config.workers
+        let me = shuttle::current::get_current_task();
+        if me.is_some() && self.shared.lock().tasks.values().any(|e| e.fiber == me) {
+            0
+        } else {
+            self.shared.config.workers
+        }
     }
 }
 
@@ -967,5 +977,70 @@ mod tests {
             assert_eq!(net.recv_due(n2).len(), 1);
         });
         assert_eq!(report_a, report_b);
+    }
+
+    #[test]
+    fn shuttle_sim_executor_and_sim_time_meet_contracts() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // `SimConfig::new` defaults to 2 workers; `sim.clock()` returns `SimTime`.
+        SimExecutor::run(SimConfig::new(19), |sim| {
+            // SimTime clock contract: monotonic, bounded before_wait, on_advance fires.
+            let clock = sim.clock();
+            let t0 = clock.now();
+            assert_eq!(
+                clock.before_wait(Duration::from_millis(5)),
+                Duration::from_millis(5)
+            );
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let wakes_c = Arc::clone(&wakes);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                wakes_c.fetch_add(1, Ordering::SeqCst);
+            });
+            clock.on_advance(Arc::downgrade(&hook));
+            sim.sleep(Duration::from_millis(5));
+            assert!(clock.now() >= t0.saturating_add(Duration::from_millis(5)));
+            assert!(wakes.load(Ordering::SeqCst) >= 1);
+            drop(hook);
+
+            // SimExecutor::concurrent_workers reports `workers` outside a task fiber and 0 inside.
+            assert_eq!(sim.concurrent_workers(), 2);
+            let seen_inside = Arc::new(AtomicUsize::new(usize::MAX));
+            let seen_inside_c = Arc::clone(&seen_inside);
+            let sim_c = Arc::clone(sim);
+            let h = sim.spawn(
+                TaskName::Gc,
+                Box::new(move || {
+                    seen_inside_c.store(sim_c.concurrent_workers(), Ordering::SeqCst);
+                    Step::Done
+                }),
+            );
+            sim.sleep(Duration::from_millis(20));
+            assert_eq!(seen_inside.load(Ordering::SeqCst), 0);
+            drop(h);
+
+            // Shutdown latches: post-shutdown spawn drops task immediately and never runs it.
+            sim.shutdown();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let ran = Arc::new(AtomicBool::new(false));
+            struct DropSpy(Arc<AtomicBool>);
+            impl Drop for DropSpy {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let spy = DropSpy(Arc::clone(&dropped));
+            let ran_c = Arc::clone(&ran);
+            let _dead = sim.spawn(
+                TaskName::Gc,
+                Box::new(move || {
+                    let _keep = &spy;
+                    ran_c.store(true, Ordering::SeqCst);
+                    Step::Done
+                }),
+            );
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(!ran.load(Ordering::SeqCst));
+        });
     }
 }

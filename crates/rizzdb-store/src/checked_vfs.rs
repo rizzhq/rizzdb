@@ -286,6 +286,11 @@ impl VfsReadFile for CheckedReadFile {
         self.inner.read_into(offset, buf)
     }
 
+    fn will_need(&self, offset: u64, len: u64) {
+        self.check.op("will_need", Some(&self.name));
+        self.inner.will_need(offset, len);
+    }
+
     fn supports_parallel_reads(&self) -> bool {
         self.inner.supports_parallel_reads()
     }
@@ -301,8 +306,16 @@ impl VfsReadFile for CheckedReadFile {
         &self,
         requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
     ) -> Result<Vec<Vec<u8>>> {
-        for _ in requests {
-            self.check.op("read_at", Some(&self.name));
+        // Inside a commit section, run each target handle's `read_at` on the calling thread so
+        // every target `CheckedReadFile` validates its own file name under the caller's TLS
+        // commit-section flag (instead of attributing foreign targets to `self.name` or hopping
+        // onto `read_pool` worker threads where `in_commit_section()` is false).
+        if rizzdb_sync::locks::in_commit_section() {
+            let mut out = Vec::with_capacity(requests.len());
+            for (file, offset, len) in requests {
+                out.push(file.read_at(*offset, *len)?);
+            }
+            return Ok(out);
         }
         self.inner.read_many_files(requests)
     }
@@ -592,6 +605,139 @@ mod tests {
             assert!(flagged, "the next section's directory sync is flagged");
         } else {
             assert!(!flagged);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn checked_read_file_forwards_will_need_and_checks_section() {
+        use std::sync::Mutex;
+
+        struct SpyReadFile {
+            calls: Arc<Mutex<Vec<(u64, u64)>>>,
+        }
+        impl VfsReadFile for SpyReadFile {
+            fn len(&self) -> Result<u64> {
+                Ok(16)
+            }
+            fn read_at(&self, _offset: u64, _len: usize) -> Result<Vec<u8>> {
+                Ok(vec![0; 4])
+            }
+            fn will_need(&self, offset: u64, len: u64) {
+                self.calls.lock().unwrap().push((offset, len));
+            }
+        }
+        struct SpyVfs {
+            inner: SimVfs,
+            calls: Arc<Mutex<Vec<(u64, u64)>>>,
+        }
+        impl Vfs for SpyVfs {
+            fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+                self.inner.create(name)
+            }
+            fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+                self.inner.open(name)
+            }
+            fn open_read(&self, _name: &str) -> Result<Box<dyn VfsReadFile>> {
+                Ok(Box::new(SpyReadFile {
+                    calls: Arc::clone(&self.calls),
+                }))
+            }
+            fn list(&self) -> Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn remove(&self, name: &str) -> Result<()> {
+                self.inner.remove(name)
+            }
+            fn sync_dir(&self) -> Result<()> {
+                self.inner.sync_dir()
+            }
+            fn random_u64(&self) -> u64 {
+                self.inner.random_u64()
+            }
+            fn lock(&self) -> Result<Box<dyn rizzdb_log::VfsLock>> {
+                self.inner.lock()
+            }
+            fn exists(&self, name: &str) -> Result<bool> {
+                self.inner.exists(name)
+            }
+            fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+                self.inner.export(name, len, dest, to)
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let counter = Arc::new(AtomicU64::new(0));
+        let vfs = CheckedVfs::wrap(
+            Arc::new(SpyVfs {
+                inner: SimVfs::new(9),
+                calls: Arc::clone(&calls),
+            }),
+            VfsCounters {
+                section_io: Arc::clone(&counter),
+                lists: Arc::default(),
+            },
+        );
+        let r = vfs.open_read("000001.run").unwrap();
+        r.will_need(4096, 8192);
+        assert_eq!(*calls.lock().unwrap(), vec![(4096, 8192)]);
+
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            r.will_need(0, 64);
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(
+                flagged,
+                "non-WAL will_need inside commit section must panic"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn checked_read_many_files_checks_each_target_handle_not_receiver() {
+        let (vfs, counter) = vfs();
+        let mut wal = vfs.create("wal-000001.log").unwrap();
+        wal.append(b"WALDATA!").unwrap();
+        drop(wal);
+        let mut run = vfs.create("000001.run").unwrap();
+        run.append(b"RUNDATA!").unwrap();
+        drop(run);
+
+        let wal_r: Arc<dyn VfsReadFile> = Arc::from(vfs.open_read("wal-000001.log").unwrap());
+        let run_r: Arc<dyn VfsReadFile> = Arc::from(vfs.open_read("000001.run").unwrap());
+
+        // Outside commit section: multi-file batch reads work cleanly.
+        let batch = wal_r
+            .read_many_files(&[(wal_r.clone(), 0, 3), (run_r.clone(), 0, 3)])
+            .unwrap();
+        assert_eq!(batch, vec![b"WAL".to_vec(), b"RUN".to_vec()]);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Inside commit section: receiver is `run_r`, target is `wal_r` -> allowed!
+        {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            let got = run_r.read_many_files(&[(wal_r.clone(), 0, 3)]).unwrap();
+            assert_eq!(got, vec![b"WAL".to_vec()]);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Inside commit section: receiver is `wal_r`, target is `run_r` -> MUST flag!
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            let _ = wal_r.read_many_files(&[(run_r.clone(), 0, 3)]);
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(
+                flagged,
+                "reading a non-WAL target handle via a WAL receiver's read_many_files must fail"
+            );
         }
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }

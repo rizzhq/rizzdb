@@ -1313,13 +1313,23 @@ impl VfsReadFile for OverlayReadFile {
     }
 }
 
+fn remap_io_op(op: &'static str, err: Error) -> Error {
+    match err {
+        Error::Io { file, message, .. } => Error::Io { op, file, message },
+        other => other,
+    }
+}
+
 impl Vfs for ReadOnlyOverlayVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut entries = self.entries();
         let exists = match entries.get(name) {
             Some(OverlayEntry::File(_)) => true,
             Some(OverlayEntry::Deleted) => false,
-            None => self.base.exists(name)?,
+            None => self
+                .base
+                .exists(name)
+                .map_err(|e| remap_io_op("create", e))?,
         };
         if exists {
             return Err(io_error("create", name, "file already exists"));
@@ -1334,7 +1344,10 @@ impl Vfs for ReadOnlyOverlayVfs {
         let exists = match entries.get(name) {
             Some(OverlayEntry::File(_)) => true,
             Some(OverlayEntry::Deleted) => false,
-            None => self.base.exists(name)?,
+            None => self
+                .base
+                .exists(name)
+                .map_err(|e| remap_io_op("create", e))?,
         };
         if exists {
             return Err(io_error("create", name, "file already exists"));
@@ -1355,7 +1368,11 @@ impl Vfs for ReadOnlyOverlayVfs {
             })),
             Some(OverlayEntry::Deleted) => Err(io_error("open", name, "not found")),
             None => {
-                let data = self.base.open_read(name)?.read_all()?;
+                let data = self
+                    .base
+                    .open_read(name)
+                    .and_then(|f| f.read_all())
+                    .map_err(|e| remap_io_op("open", e))?;
                 let buf = self.new_buf(&data);
                 entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
                 Ok(Box::new(OverlayFile { buf, at: None }))
@@ -1403,7 +1420,11 @@ impl Vfs for ReadOnlyOverlayVfs {
             Some(OverlayEntry::File(buf)) => Arc::clone(buf),
             Some(OverlayEntry::Deleted) => return Err(io_error("rename", from, "not found")),
             None => {
-                let data = self.base.open_read(from)?.read_all()?;
+                let data = self
+                    .base
+                    .open_read(from)
+                    .and_then(|f| f.read_all())
+                    .map_err(|e| remap_io_op("rename", e))?;
                 self.new_buf(&data)
             }
         };
@@ -1425,7 +1446,11 @@ impl Vfs for ReadOnlyOverlayVfs {
             }
             Some(OverlayEntry::Deleted) => Err(io_error("remove", name, "not found")),
             None => {
-                if self.base.exists(name)? {
+                if self
+                    .base
+                    .exists(name)
+                    .map_err(|e| remap_io_op("remove", e))?
+                {
                     entries.insert(name.to_owned(), OverlayEntry::Deleted);
                     Ok(())
                 } else {

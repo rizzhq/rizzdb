@@ -410,9 +410,9 @@ pub(crate) struct LiveSegmentIndex<F: SegmentFamily> {
     /// Lock order: `io_lock` (ascending `IndexId`) -> `manifest` -> `state`. Never takes `COMMIT`.
     io_lock: EngineMutex<()>,
     /// Leaf state mutex (in-memory only, never held across VFS I/O or manifest locks).
-    pub(crate) state: EngineMutex<SegmentIndexState<F>>,
+    pub(crate) state: Arc<EngineMutex<SegmentIndexState<F>>>,
     /// Notified when `build_state` transitions to `Live` or `dropped` to `true`.
-    pub(crate) ready_cv: EngineCondvar,
+    pub(crate) ready_cv: Arc<EngineCondvar>,
     /// Family-specific atomic counters (e.g., bitmap `dirty_inserts` / `unchanged_skips`).
     pub(crate) metrics: F::Metrics,
 }
@@ -430,8 +430,8 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
             spec,
             published: RwLock::new(initial_pub),
             io_lock: EngineMutex::new(()),
-            state: EngineMutex::new(state),
-            ready_cv: EngineCondvar::new(),
+            state: Arc::new(EngineMutex::new(state)),
+            ready_cv: Arc::new(EngineCondvar::new()),
             metrics,
         }
     }
@@ -463,26 +463,65 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         self.load_snapshot()
     }
 
-    /// Waits briefly for initial build to complete (returns `None` if dropped, closed, or
-    /// parked in `PendingRetry`).
-    pub(crate) fn wait_ready(&self, closed: &dyn Fn() -> bool) -> Option<Arc<F::Snapshot>> {
+    /// Registers a clock-advance wake hook for `self.ready_cv` (`ADR-0017`).
+    ///
+    /// Acquires `self.state` before `notify_all` so a clock advance concurrent with the waiter's
+    /// predicate check cannot lose its wakeup (safe from deadlock because `before_wait` always
+    /// runs with `self.state` unlocked).
+    fn register_clock_wake(&self, clock: &dyn crate::Clock) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        let cv = Arc::clone(&self.ready_cv);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _guard = engine_lock(&state);
+            cv.notify_all();
+        });
+        clock.on_advance(Arc::downgrade(&wake));
+        wake
+    }
+
+    /// Waits for initial build to complete (returns `None` if dropped, closed, or parked in
+    /// `PendingRetry`), routing wait slices through `clock.before_wait` and `clock.on_advance`.
+    pub(crate) fn wait_ready(
+        &self,
+        clock: &dyn crate::Clock,
+        closed: &dyn Fn() -> bool,
+    ) -> Option<Arc<F::Snapshot>> {
         if let Some(snap) = self.load_snapshot() {
             return Some(snap);
         }
-        let mut st = engine_lock(&self.state);
-        while st.build_state.is_active_scan() && !st.dropped && !closed() {
+        let _wake = self.register_clock_wake(clock);
+        loop {
+            {
+                let st = engine_lock(&self.state);
+                if !st.build_state.is_active_scan() || st.dropped || closed() {
+                    break;
+                }
+            }
+            let slice = clock.before_wait(Duration::from_millis(5));
+            if slice.is_zero() {
+                // Zero-sleep simulated clock (e.g. halted `SimHaltClock` or single-threaded
+                // `SimAutoClock`): yield once rather than hot-spinning or saturating `MonoTime`.
+                #[cfg(all(shuttle, not(loom)))]
+                shuttle::thread::yield_now();
+                #[cfg(not(all(shuttle, not(loom))))]
+                std::thread::yield_now();
+                break;
+            }
+            let st = engine_lock(&self.state);
+            if !st.build_state.is_active_scan() || st.dropped || closed() {
+                break;
+            }
             let (guard, _) = self
                 .ready_cv
-                .wait_timeout(st, Duration::from_millis(5))
+                .wait_timeout(st, slice)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st = guard;
+            drop(guard);
         }
-        drop(st);
         self.load_snapshot()
     }
 
-    /// Parks on `ready_cv` until initial build completes, `timeout` elapses, or `closed()`
-    /// becomes true. Wakes immediately on `ready_cv.notify_all()` without spinning.
+    /// Parks on `ready_cv` until initial build completes, `timeout` elapses on `clock`, or
+    /// `closed()` becomes true. Wakes immediately on `ready_cv.notify_all()` or clock advance.
     pub(crate) fn wait_ready_timeout(
         &self,
         timeout: Duration,
@@ -492,24 +531,45 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         if let Some(snap) = self.load_snapshot() {
             return Some(snap);
         }
+        let _wake = self.register_clock_wake(clock);
         let deadline = clock.now().saturating_add(timeout);
-        let mut st = engine_lock(&self.state);
-        while st.build_state.is_active_scan() && !st.dropped && !closed() {
+        loop {
             if let Some(snap) = self.load_snapshot() {
                 return Some(snap);
             }
-            let now = clock.now();
-            if now >= deadline {
+            let now = {
+                let st = engine_lock(&self.state);
+                if !st.build_state.is_active_scan() || st.dropped || closed() {
+                    break;
+                }
+                let now = clock.now();
+                if now >= deadline {
+                    break;
+                }
+                now
+            };
+            let step = deadline.saturating_since(now).min(Duration::from_millis(5));
+            let slice = clock.before_wait(step);
+            if slice.is_zero() {
+                if clock.now() <= now {
+                    // Guard against a clock that returns zero without advancing simulated time.
+                    break;
+                }
+                continue;
+            }
+            let st = engine_lock(&self.state);
+            if !st.build_state.is_active_scan() || st.dropped || closed() {
                 break;
             }
-            let step = deadline.saturating_since(now).min(Duration::from_millis(5));
+            if clock.now() >= deadline {
+                break;
+            }
             let (guard, _) = self
                 .ready_cv
-                .wait_timeout(st, step)
+                .wait_timeout(st, slice)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st = guard;
+            drop(guard);
         }
-        drop(st);
         self.load_snapshot()
     }
 
@@ -1509,6 +1569,46 @@ mod wait_ready_tests {
         assert!(
             wake_elapsed < Duration::from_secs(1),
             "wait_ready_timeout should wake immediately on notify, took {wake_elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn wait_ready_timeout_routes_through_clock_before_wait_and_on_advance() {
+        let vfs = rizzdb_log::SimVfs::new(42);
+        vfs.halt_after(0);
+        let _ = vfs.list();
+        assert!(vfs.halted());
+        let clock = crate::testing::SimHaltClock::with_step(vfs, Duration::from_secs(5));
+        let def = IndexDef::bitmap(
+            IndexId::new(2),
+            "idx_halt",
+            TableId::new(1),
+            ColumnId::new(0),
+        );
+        let state = SegmentIndexState::<BitmapFamily> {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: BitmapFamily::empty_delta(&Vec::new()),
+            replay_from: Timestamp::ZERO,
+            lower: Timestamp::ZERO,
+            upper: Timestamp::ZERO,
+            build_state: BuildState::ActiveScan {
+                scan_ts: Timestamp::ZERO,
+                staged_deltas: Vec::new(),
+            },
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        let live = LiveSegmentIndex::<BitmapFamily>::new(def, Vec::new(), state);
+        let wall = std::time::Instant::now();
+        let got = live.wait_ready_timeout(Duration::from_secs(60), &*clock, &|| false);
+        assert!(got.is_none());
+        assert!(
+            wall.elapsed() < Duration::from_secs(1),
+            "60s timeout on halted SimHaltClock must resolve via before_wait without sleeping, took {:?}",
+            wall.elapsed()
         );
     }
 }

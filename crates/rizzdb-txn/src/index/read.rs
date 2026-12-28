@@ -229,7 +229,7 @@ impl Txn<'_> {
             })?;
         let closed = || self.engine.close.is_closed();
         let snap = if wait {
-            live.wait_ready(&closed)
+            live.wait_ready(&*self.engine.config.clock, &closed)
         } else {
             live.load_snapshot()
         };
