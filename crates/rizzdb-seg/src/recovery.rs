@@ -54,6 +54,9 @@ pub struct RecoveredSeg<F: SegmentFamily> {
     pub upper: Timestamp,
     /// Total segment bytes read during open.
     pub bytes_read: u64,
+    /// Set when a same-timestamp spilled tail cannot be sealed before a later commit arrives
+    /// (`ENOSPC` / lease exhaustion), deferring this index to `PendingRetry` in Step 5b (`ADR-0107`).
+    pub force_pending_retry: bool,
 }
 
 /// Finalized recovered segmented index handed from `recovery::open` to `EngineInner::from_parts`.
@@ -182,6 +185,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             lower,
             upper: entry.replay_from,
             bytes_read,
+            force_pending_retry: false,
         })
     }
 
@@ -328,6 +332,12 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     ) -> Result<bool> {
         let mut blocked = false;
         for seg in self.active.values_mut() {
+            if seg.force_pending_retry {
+                continue;
+            }
+            if !seal_same_ts_tail_before(seg, ts, vfs, manifest, cache)? {
+                continue;
+            }
             if seg.active.is_empty() || !seg.active.min_ts().is_some_and(|m| m < ts) {
                 continue;
             }
@@ -384,6 +394,17 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             let tid = run[0].table;
             if last_run_for_table.insert(tid, run_idx).is_some() || run.len() > SUB_BATCH {
                 multi_step_tables.insert(tid);
+            }
+        }
+        // Single-authority monotonicity guard: before merging `ts` into any touched index's
+        // `seg.active`, seal any unflushed `[T1, T1]` tail (`T1 < ts`) whose `T1` already appears
+        // in `seg.spilled.last()`. Otherwise merging `ts` would turn `seg.active` into `[T1, ts]`
+        // right after `delta[T1, T1]`, violating `IndexSegmentsEntry::check()` (`ADR-0083`).
+        for &tid in last_run_for_table.keys() {
+            for idx_id in self.target_indexes_for_run(tid, ts) {
+                if let Some(seg) = self.active.get_mut(&idx_id) {
+                    let _ = seal_same_ts_tail_before(seg, ts, vfs, manifest, cache)?;
+                }
             }
         }
         let mut mid_spill_allowed: BTreeSet<IndexId> = BTreeSet::new();
@@ -467,7 +488,9 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     fn target_indexes_for_run(&self, table_id: TableId, ts: Timestamp) -> Vec<IndexId> {
         self.active
             .iter()
-            .filter(|(_, s)| s.def.table == table_id && s.replay_from < ts)
+            .filter(|(_, s)| {
+                !s.force_pending_retry && s.def.table == table_id && s.replay_from < ts
+            })
             .map(|(&id, _)| id)
             .collect()
     }
@@ -504,6 +527,9 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             let Some(seg) = self.active.get_mut(&idx_id) else {
                 continue;
             };
+            if seg.force_pending_retry {
+                continue;
+            }
             let mut changes = Vec::with_capacity(resolved.len());
             for (rid, old_v, new_v) in resolved {
                 if let Some(ch) = F::extract_recovery_change(
@@ -520,6 +546,14 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             if changes.is_empty() {
                 continue;
             }
+            debug_assert!(
+                seg.spilled.last().is_none_or(|(r, _)| {
+                    seg.active
+                        .min_ts()
+                        .is_none_or(|m| m > r.max_ts || (m == r.max_ts && m == ts))
+                }),
+                "active delta min_ts overlaps prior spilled segment max_ts across distinct timestamps"
+            );
             seg.active.apply_row_changes(ts, &changes);
             seg.upper = seg.upper.max(ts);
             let can_spill = !derived_spill_blocked
@@ -806,6 +840,29 @@ fn finalize_loaded_seg<F: SegmentFamily>(
     let key = RepKey::Index(idx_id);
     acc.bytes_read = acc.bytes_read.saturating_add(seg.bytes_read);
     let spilled = std::mem::take(&mut seg.spilled);
+
+    if seg.force_pending_retry {
+        discard_spilled_items::<F>(vfs, spilled);
+        acc.derived_rebuilt.push((
+            key,
+            "tight-disk ENOSPC sealing spilled segment tail".to_owned(),
+        ));
+        acc.derived_rebuild_kinds
+            .push((key, DerivedRebuildKind::IoError));
+        let empty = F::empty_delta(&seg.spec);
+        return Ok(RecoveredSegLive {
+            def: seg.def,
+            spec: seg.spec,
+            base: None,
+            deltas: Vec::new(),
+            active: empty,
+            replay_from: seg.replay_from,
+            lower: visible_ts,
+            upper: visible_ts,
+            pending_retry: true,
+            stale_manifest_replay_from: Some(seg.replay_from),
+        });
+    }
 
     if seg.active.is_empty() {
         stage_spilled_items::<F>(idx_id, def.table, spilled, &mut seg, acc);
@@ -1111,6 +1168,46 @@ fn check_next_segment_monotonic<F: SegmentFamily>(
         }
     }
     Ok(())
+}
+
+/// Seals `seg.active` as a single-timestamp `[T1, T1]` delta when it holds an unflushed tail
+/// sharing `T1 = seg.spilled.last().max_ts` (`< ts`). Never allows `ts > T1` to merge into such
+/// a tail (which would emit `[T1, ts]` after `delta[T1, T1]`, violating
+/// `IndexSegmentsEntry::check()`). If sealing fails under `ENOSPC` or lease exhaustion, discards
+/// partial spills, clears `seg.active`, and sets `seg.force_pending_retry = true` (`ADR-0107`).
+fn seal_same_ts_tail_before<F: SegmentFamily>(
+    seg: &mut RecoveredSeg<F>,
+    ts: Timestamp,
+    vfs: &dyn Vfs,
+    manifest: &ManifestMutex,
+    cache: &Arc<dyn SegmentCache>,
+) -> Result<bool> {
+    if seg.force_pending_retry {
+        return Ok(false);
+    }
+    let Some(active_min) = seg.active.min_ts() else {
+        return Ok(true);
+    };
+    if active_min >= ts {
+        return Ok(true);
+    }
+    if !seg
+        .spilled
+        .last()
+        .is_some_and(|(r, _)| r.max_ts == active_min)
+    {
+        return Ok(true);
+    }
+    let sealed =
+        lease_has_room(manifest) && try_spill_recovered_seg(seg, vfs, manifest, cache, false)?;
+    if !sealed {
+        let spilled = std::mem::take(&mut seg.spilled);
+        discard_spilled_items::<F>(vfs, spilled);
+        seg.active = F::empty_delta(&seg.spec);
+        seg.force_pending_retry = true;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn try_spill_recovered_seg<F: SegmentFamily>(

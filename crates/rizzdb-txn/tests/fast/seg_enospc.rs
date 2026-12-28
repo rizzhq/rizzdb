@@ -877,10 +877,11 @@ fn count_seg_files(vfs: &SimVfs) -> usize {
 fn run_non_chunked_mid_commit_spill_case(row_storage: RowStorage, with_prior_active_commit: bool) {
     let mut create_cfg = test_cfg(Maintenance::Manual);
     create_cfg.row_storage = row_storage;
-    // Keep `write_set_spill_bytes` large so the 280-row commit is strictly NON-chunked
-    // (`in_chunked_commit == false`).
+    // Keep `write_set_spill_bytes` and `memory_budget` large during create so the 280-row commit
+    // is strictly NON-chunked (`in_chunked_commit == false`) and stays in WAL without auto-flushing
+    // derived deltas before `vfs.crash()`.
     create_cfg.write_set_spill_bytes = 16 * 1024 * 1024;
-    create_cfg.lsm.memory_budget = 4 * 1024 * 1024;
+    create_cfg.lsm.memory_budget = 64 * 1024 * 1024;
 
     // On reopen, `memory_budget = 512 KiB` sets `replay_spill_bytes = 256 KiB` so sub-batch 1
     // (`256` rows) crosses `replay_spill_bytes` mid-commit and sub-batch 2 (`24` rows) follows.
@@ -934,9 +935,9 @@ fn run_non_chunked_mid_commit_spill_case(row_storage: RowStorage, with_prior_act
                 id % 3,
             );
             let mut body = format!("alpha_{cat} item_{id} commonterm");
-            for k in 0..28 {
+            for k in 0..16 {
                 use std::fmt::Write as _;
-                let _ = write!(body, " tok_{id}_{k}");
+                let _ = write!(body, " tok{id}x{k}");
             }
             tx.insert(
                 t,
@@ -984,5 +985,123 @@ fn run_non_chunked_mid_commit_spill_case(row_storage: RowStorage, with_prior_act
     // Second reopen confirms the installed manifest passes strict `IndexSegmentsEntry::check()`.
     let reopened2 = Engine::open(shared(&crashed), open_cfg).unwrap();
     assert_all_three_exact(&reopened2, t, bm, jbm, total_rows);
+    reopened2.close().unwrap();
+}
+
+/// Regression tests for sealing an unflushed `[T1, T1]` tail after a mid-commit spill (`delta[T1, T1]`)
+/// before any subsequent WAL commit `T2 > T1` touches the same table (`ADR-0083`, `ADR-0107`):
+/// tests both chunked (`write_set_spill_bytes = 4 KiB`) and non-chunked (`16 MiB`) `T1` commits
+/// followed by a small normal commit `T2 > T1` across both `RowStorage::Lsm` and `RowStorage::Column`.
+#[test]
+fn seg_replay_seals_spilled_tail_before_followup_commit_lsm() {
+    for chunked_t1 in [false, true] {
+        run_spilled_tail_followed_by_commit_case(RowStorage::Lsm, chunked_t1);
+    }
+}
+
+#[test]
+fn seg_replay_seals_spilled_tail_before_followup_commit_column() {
+    for chunked_t1 in [false, true] {
+        run_spilled_tail_followed_by_commit_case(RowStorage::Column, chunked_t1);
+    }
+}
+
+fn run_spilled_tail_followed_by_commit_case(row_storage: RowStorage, chunked_t1: bool) {
+    let mut create_cfg = test_cfg(Maintenance::Manual);
+    create_cfg.row_storage = row_storage;
+    create_cfg.write_set_spill_bytes = if chunked_t1 {
+        4 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    // Keep `create_cfg` memory budget large so `T1` stays in WAL and is not flushed before crash.
+    create_cfg.lsm.memory_budget = 64 * 1024 * 1024;
+
+    let mut open_cfg = create_cfg.clone();
+    open_cfg.lsm.memory_budget = 512 * 1024;
+
+    let seed = 0x8272_0000 ^ (row_storage as u64) ^ (u64::from(chunked_t1) << 8);
+    let vfs = SimVfs::new(seed);
+    let engine = Engine::create(shared(&vfs), create_cfg).unwrap();
+    let (t, _) = engine.create_table(multi_family_table("items")).unwrap();
+    let (bm, jbm, _fts) = create_all_three_indexes(&engine, t);
+
+    // Checkpoint an initial 10-row base at T0.
+    {
+        let mut tx = engine.begin();
+        for id in 0..10i64 {
+            tx.insert(t, sample_row(id)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint().unwrap();
+
+    // T1: 280 rows (> SUB_BATCH=256) with 16 unique alphanumeric tokens per row (~520 KiB FTS
+    // delta in sub-batch 1 > 256 KiB `replay_spill_bytes`), so sub-batch 1 spills `delta[T1, T1]`
+    // during replay while sub-batch 2 (24 rows) remains in `seg.active = [T1, T1]`.
+    {
+        let mut tx = engine.begin();
+        for offset in 0..280i64 {
+            let id = 10 + offset;
+            let cat = if id % 2 == 0 { "even" } else { "odd" };
+            let doc = format!(
+                r#"{{"cat":"{cat}","bucket":{},"k_{id}_a":"va","k_{id}_b":"vb"}}"#,
+                id % 3,
+            );
+            let mut body = format!("alpha_{cat} item_{id} commonterm");
+            for k in 0..16 {
+                use std::fmt::Write as _;
+                let _ = write!(body, " tok{id}x{k}");
+            }
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::Json(Json::parse(&doc).unwrap()),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // T2 > T1: a small normal 6-row commit touching the same table. Replay MUST seal `[T1, T1]`
+    // before merging `T2` into `seg.active` so it never emits `[T1, T2]` after `delta[T1, T1]`.
+    {
+        let mut tx = engine.begin();
+        for id in 290..296i64 {
+            tx.insert(t, sample_row(id)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let crashed = vfs.crash(seed ^ 0xAA);
+    let segs_before = count_seg_files(&crashed);
+    drop(engine);
+
+    let reopened = Engine::open(shared(&crashed), open_cfg.clone()).expect(
+        "WAL replay must seal unflushed [T1, T1] tail before applying subsequent commit T2 > T1",
+    );
+    // Expect at least 5 new `.seg` files: 2 sealed `[T1, T1]` FTS deltas + 1 `[T2, T2]` FTS delta
+    // + 1 bitmap delta + 1 json_bitmap delta.
+    let segs_after = count_seg_files(&crashed);
+    assert!(
+        segs_after >= segs_before + 5,
+        "{row_storage:?} (chunked={chunked_t1}): expected >= 5 new .seg files (spilled [T1, T1] + sealed [T1, T1] + [T2, T2] + other families), before={segs_before}, after={segs_after}"
+    );
+    assert_all_three_exact(&reopened, t, bm, jbm, 296);
+    let vrep = reopened.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        vrep.is_ok(),
+        "{row_storage:?} (chunked={chunked_t1}): verify findings: {:?}",
+        vrep.findings
+    );
+    reopened.close().unwrap();
+
+    // Second reopen confirms the installed manifest passes strict `IndexSegmentsEntry::check()`.
+    let reopened2 = Engine::open(shared(&crashed), open_cfg).unwrap();
+    assert_all_three_exact(&reopened2, t, bm, jbm, 296);
     reopened2.close().unwrap();
 }
