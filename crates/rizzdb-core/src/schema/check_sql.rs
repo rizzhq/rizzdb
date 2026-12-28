@@ -1,5 +1,9 @@
 //! `CHECK` expression token scanning, column-reference analysis, renaming, and payload size caps.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::types::DataType;
 use crate::value::Value;

@@ -8,6 +8,10 @@
     clippy::arithmetic_side_effects
 )]
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{Error, Result};
 
 use crate::limits::Limit;

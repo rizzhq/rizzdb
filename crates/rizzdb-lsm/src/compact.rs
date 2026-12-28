@@ -1115,18 +1115,19 @@ impl Compaction {
                 self.last_written_ts = None;
                 self.kept_at_or_below = false;
             }
-            let keep = if e.ts > h {
-                true
-            } else if self.kept_at_or_below {
-                false
-            } else {
-                self.kept_at_or_below = true;
-                let drop_tombstone = !e.is_put() && self.plan.at_base(e.key);
-                if drop_tombstone {
-                    self.stats.tombstones_dropped += 1;
-                }
-                !drop_tombstone
-            };
+            let at_base = !e.is_put() && self.plan.at_base(e.key);
+            let (keep, next_kept, dropped_tombstone) =
+                rizzdb_wire::mvcc::should_keep_compaction_version(
+                    e.ts.get(),
+                    h.get(),
+                    self.kept_at_or_below,
+                    e.is_put(),
+                    at_base,
+                );
+            self.kept_at_or_below = next_kept;
+            if dropped_tombstone {
+                self.stats.tombstones_dropped += 1;
+            }
             if !keep {
                 self.stats.entries_dropped += 1;
                 cursor.advance()?;

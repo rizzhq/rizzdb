@@ -1,6 +1,10 @@
 //! [`Date`], [`TimestampMicros`], UUID, and PostgreSQL float text/binary helpers (`ADR-0026`).
 
-use std::fmt;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::fmt;
 
 use crate::error::{Error, Result};
 

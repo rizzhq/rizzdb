@@ -1,5 +1,9 @@
 //! Native PostgreSQL array parsing, canonical formatting, subscripting, and v3 binary wire codecs.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::semantics::format_pg_array_element;
 use crate::types::DataType;

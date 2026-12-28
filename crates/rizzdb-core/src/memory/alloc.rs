@@ -8,523 +8,539 @@
 //! `Layout::size()` deltas so live capacity tracking cannot drift on growth, shrink, or drop.
 #![allow(unsafe_code)]
 
-use std::alloc::{AllocError, Allocator, Global, GlobalAlloc, Layout, System};
-use std::fmt;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::alloc::{AllocError, Allocator, Global, Layout};
+use alloc::sync::Arc;
+use core::fmt;
+use core::ops::{Deref, DerefMut, Index, IndexMut};
+use core::ptr::NonNull;
+use core::slice::SliceIndex;
+#[cfg(feature = "std")]
 use std::io;
-use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::ptr::NonNull;
-use std::slice::SliceIndex;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 
 use crate::ctx::SharedResources;
 use crate::error::{Error, Result};
 
 use super::{MemoryClass, MemoryManager};
 
-// ---------------------------------------------------------------------------
-// Generic CountingAlloc<A> (ADR-0028, ADR-0113)
-// ---------------------------------------------------------------------------
+#[cfg(feature = "std")]
+mod std_alloc {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use std::alloc::{GlobalAlloc, Layout, System};
 
-/// A `GlobalAlloc` wrapper that delegates unchanged to `A` (default [`System`]), counting exact
-/// live allocated bytes, a resettable peak watermark, and an optional one-shot hard cap
-/// (`ADR-0028`, `ADR-0113`).
-///
-/// Generic over `A: GlobalAlloc` so binaries can swap the backing allocator without changing
-/// accounting or telemetry. Uses `std::sync::atomic::AtomicUsize` directly (never `loom` atomics)
-/// because a `GlobalAlloc` executes outside user scheduling models.
-#[derive(Debug)]
-pub struct CountingAlloc<A = System> {
-    inner: A,
-    live: AtomicUsize,
-    peak: AtomicUsize,
-    /// Encoded live byte ceiling: `0` means uncapped; `n > 0` means cap is `n - 1` bytes so
-    /// `set_cap(Some(0))` enforces a real 0-byte ceiling.
-    cap_plus_one: AtomicUsize,
-}
+    // ---------------------------------------------------------------------------
+    // Generic CountingAlloc<A> (ADR-0028, ADR-0113)
+    // ---------------------------------------------------------------------------
 
-impl Default for CountingAlloc<System> {
-    fn default() -> Self {
-        Self::new()
+    /// A `GlobalAlloc` wrapper that delegates unchanged to `A` (default [`System`]), counting exact
+    /// live allocated bytes, a resettable peak watermark, and an optional one-shot hard cap
+    /// (`ADR-0028`, `ADR-0113`).
+    ///
+    /// Generic over `A: GlobalAlloc` so binaries can swap the backing allocator without changing
+    /// accounting or telemetry. Uses `std::sync::atomic::AtomicUsize` directly (never `loom` atomics)
+    /// because a `GlobalAlloc` executes outside user scheduling models.
+    #[derive(Debug)]
+    pub struct CountingAlloc<A = System> {
+        inner: A,
+        live: AtomicUsize,
+        peak: AtomicUsize,
+        /// Encoded live byte ceiling: `0` means uncapped; `n > 0` means cap is `n - 1` bytes so
+        /// `set_cap(Some(0))` enforces a real 0-byte ceiling.
+        cap_plus_one: AtomicUsize,
     }
-}
 
-impl CountingAlloc<System> {
-    /// Creates a counting allocator backed by [`System`] with zero counts (for a `static`).
-    #[must_use]
-    pub const fn new() -> Self {
-        Self::wrapping(System)
-    }
-}
-
-impl<A> CountingAlloc<A> {
-    /// Creates a counting allocator wrapping any `GlobalAlloc` `inner` with zero counts.
-    #[must_use]
-    pub const fn wrapping(inner: A) -> Self {
-        Self {
-            inner,
-            live: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            cap_plus_one: AtomicUsize::new(0),
+    impl Default for CountingAlloc<System> {
+        fn default() -> Self {
+            Self::new()
         }
     }
 
-    /// Makes the first allocation that would take [`CountingAlloc::live`] past `cap` bytes fail
-    /// (return null); that failure atomically disarms the cap so panic/abort reporting can still
-    /// allocate. `None` removes the cap.
-    pub fn set_cap(&self, cap: Option<usize>) {
-        let encoded = match cap {
-            None => 0,
-            Some(c) => c.saturating_add(1),
-        };
-        self.cap_plus_one.store(encoded, StdOrdering::Release);
-    }
-
-    /// Returns whether adding `bytes > 0` would take live bytes past the cap; if so, atomically
-    /// disarms the cap with CAS so only the tripping allocation fails and concurrent `set_cap`
-    /// updates are never clobbered.
-    #[inline]
-    fn over_cap(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return false;
-        }
-        let encoded = self.cap_plus_one.load(StdOrdering::Acquire);
-        if encoded == 0 {
-            return false;
-        }
-        let cap = encoded - 1;
-        if self.live().saturating_add(bytes) <= cap {
-            return false;
-        }
-        self.cap_plus_one
-            .compare_exchange(encoded, 0, StdOrdering::AcqRel, StdOrdering::Relaxed)
-            .is_ok()
-    }
-
-    /// Bytes currently allocated and not yet freed.
-    #[inline]
-    #[must_use]
-    pub fn live(&self) -> usize {
-        self.live.load(StdOrdering::Relaxed)
-    }
-
-    /// Highest [`CountingAlloc::live`] observed since the last [`CountingAlloc::reset_peak`].
-    #[inline]
-    #[must_use]
-    pub fn peak(&self) -> usize {
-        self.peak.load(StdOrdering::Relaxed)
-    }
-
-    /// Resets the peak watermark to the current live byte count.
-    #[inline]
-    pub fn reset_peak(&self) {
-        self.peak.store(self.live(), StdOrdering::Relaxed);
-    }
-
-    #[inline]
-    fn grew(&self, bytes: usize) {
-        let now = self
-            .live
-            .fetch_add(bytes, StdOrdering::Relaxed)
-            .wrapping_add(bytes);
-        self.peak.fetch_max(now, StdOrdering::Relaxed);
-        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
-            record_query_alloc(bytes as u64);
+    impl CountingAlloc<System> {
+        /// Creates a counting allocator backed by [`System`] with zero counts (for a `static`).
+        #[must_use]
+        pub const fn new() -> Self {
+            Self::wrapping(System)
         }
     }
 
-    #[inline]
-    fn shrank(&self, bytes: usize) {
-        self.live.fetch_sub(bytes, StdOrdering::Relaxed);
-        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
-            record_query_dealloc(bytes as u64);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Per-query real allocation telemetry (QueryAllocScope / PauseScope; ADR-0113)
-// ---------------------------------------------------------------------------
-
-/// Global count of live [`QueryAllocScope`] guards across all threads. When `0`, [`CountingAlloc`]
-/// skips TLS access completely on a single relaxed atomic load.
-static ACTIVE_QUERY_SCOPES: AtomicUsize = AtomicUsize::new(0);
-
-/// Thread-local batch flush thresholds (16 KiB or 64 ops) so hot inner loops avoid per-allocation
-/// atomic RMW contention on the shared [`QueryAllocStats`] (`ADR-0113`).
-const QUERY_ALLOC_FLUSH_OPS: u64 = 64;
-const QUERY_ALLOC_FLUSH_BYTES: u64 = 16 * 1024;
-
-/// Point-in-time snapshot of real heap allocations observed for one query under [`CountingAlloc`]
-/// (`ADR-0113`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QueryAllocSnapshot {
-    /// Cumulative bytes allocated while the query's [`QueryAllocScope`] was active (unpaused).
-    pub alloc_bytes: u64,
-    /// Cumulative bytes deallocated while the query's [`QueryAllocScope`] was active (unpaused).
-    pub dealloc_bytes: u64,
-    /// Cumulative allocation calls (`alloc` / `alloc_zeroed` / growing `realloc`).
-    pub alloc_count: u64,
-    /// Signed net live byte delta (`alloc_bytes - dealloc_bytes`, may be negative if this query
-    /// freed objects allocated before entering the scope).
-    pub live_bytes: i64,
-    /// Peak positive live byte watermark observed during the query (including intra-batch spikes).
-    pub peak_live_bytes: u64,
-}
-
-/// Shared lock-free accumulator for real per-query allocation telemetry (`ADR-0113`).
-///
-/// Wrapped in `Arc<QueryAllocStats>` so a connection thread and a background streaming worker
-/// thread (such as `rizzdb-server`'s `portal_stream`) attribute allocations to the same query.
-/// Uses `std::sync::atomic::*` directly because [`CountingAlloc`] executes outside `loom`.
-#[derive(Debug, Default)]
-pub struct QueryAllocStats {
-    alloc_bytes: std::sync::atomic::AtomicU64,
-    dealloc_bytes: std::sync::atomic::AtomicU64,
-    alloc_count: std::sync::atomic::AtomicU64,
-    live_bytes: std::sync::atomic::AtomicI64,
-    peak_live_bytes: std::sync::atomic::AtomicU64,
-}
-
-impl QueryAllocStats {
-    /// Creates a zeroed accumulator shared across one query's thread(s).
-    #[must_use]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Flushes any pending thread-local batch on the calling thread and returns a snapshot of the
-    /// accumulated real allocation telemetry.
-    #[must_use]
-    pub fn snapshot(&self) -> QueryAllocSnapshot {
-        QueryAllocScope::flush_current();
-        QueryAllocSnapshot {
-            alloc_bytes: self.alloc_bytes.load(StdOrdering::Relaxed),
-            dealloc_bytes: self.dealloc_bytes.load(StdOrdering::Relaxed),
-            alloc_count: self.alloc_count.load(StdOrdering::Relaxed),
-            live_bytes: self.live_bytes.load(StdOrdering::Relaxed),
-            peak_live_bytes: self.peak_live_bytes.load(StdOrdering::Relaxed),
-        }
-    }
-
-    fn flush_batch(
-        &self,
-        alloc_bytes: u64,
-        dealloc_bytes: u64,
-        alloc_count: u64,
-        live_delta: i64,
-        peak_delta: i64,
-    ) {
-        if alloc_bytes > 0 {
-            self.alloc_bytes
-                .fetch_add(alloc_bytes, StdOrdering::Relaxed);
-        }
-        if dealloc_bytes > 0 {
-            self.dealloc_bytes
-                .fetch_add(dealloc_bytes, StdOrdering::Relaxed);
-        }
-        if alloc_count > 0 {
-            self.alloc_count
-                .fetch_add(alloc_count, StdOrdering::Relaxed);
-        }
-        let prev_live = if live_delta != 0 {
-            self.live_bytes.fetch_add(live_delta, StdOrdering::Relaxed)
-        } else {
-            self.live_bytes.load(StdOrdering::Relaxed)
-        };
-        let batch_peak = prev_live.saturating_add(peak_delta.max(live_delta));
-        if batch_peak > 0 {
-            self.peak_live_bytes
-                .fetch_max(batch_peak as u64, StdOrdering::Relaxed);
-        }
-    }
-}
-
-struct QueryAllocTls {
-    active: Option<Arc<QueryAllocStats>>,
-    paused: u32,
-    pending_alloc_bytes: u64,
-    pending_dealloc_bytes: u64,
-    pending_alloc_count: u64,
-    pending_live_delta: i64,
-    pending_peak_delta: i64,
-}
-
-impl QueryAllocTls {
-    const fn new() -> Self {
-        Self {
-            active: None,
-            paused: 0,
-            pending_alloc_bytes: 0,
-            pending_dealloc_bytes: 0,
-            pending_alloc_count: 0,
-            pending_live_delta: 0,
-            pending_peak_delta: 0,
-        }
-    }
-
-    fn flush(&mut self) {
-        if let Some(stats) = &self.active
-            && (self.pending_alloc_bytes != 0
-                || self.pending_dealloc_bytes != 0
-                || self.pending_alloc_count != 0
-                || self.pending_live_delta != 0)
-        {
-            stats.flush_batch(
-                self.pending_alloc_bytes,
-                self.pending_dealloc_bytes,
-                self.pending_alloc_count,
-                self.pending_live_delta,
-                self.pending_peak_delta,
-            );
-        }
-        self.pending_alloc_bytes = 0;
-        self.pending_dealloc_bytes = 0;
-        self.pending_alloc_count = 0;
-        self.pending_live_delta = 0;
-        self.pending_peak_delta = 0;
-    }
-
-    #[inline]
-    fn maybe_flush(&mut self) {
-        if self.pending_alloc_count >= QUERY_ALLOC_FLUSH_OPS
-            || self
-                .pending_alloc_bytes
-                .saturating_add(self.pending_dealloc_bytes)
-                >= QUERY_ALLOC_FLUSH_BYTES
-        {
-            self.flush();
-        }
-    }
-}
-
-// thread-local: per-thread CountingAlloc query telemetry observer; holds no SQL or transaction state and is RAII-cleared on drop (ADR-0080, ADR-0113)
-thread_local! {
-    static QUERY_ALLOC_REENTRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static QUERY_ALLOC_SLOT: std::cell::UnsafeCell<QueryAllocTls> = const { std::cell::UnsafeCell::new(QueryAllocTls::new()) };
-}
-
-struct QueryAllocReentrantReset;
-
-impl Drop for QueryAllocReentrantReset {
-    #[inline]
-    fn drop(&mut self) {
-        let _ = QUERY_ALLOC_REENTRANT.try_with(|flag| flag.set(false));
-    }
-}
-
-/// Runs `f` on the current thread's [`QueryAllocTls`] while preventing allocator re-entrancy
-/// (e.g., during TLS init or `Arc` drop) and handling thread teardown without panicking.
-#[inline]
-fn with_tls_slot<R>(f: impl FnOnce(&mut QueryAllocTls) -> R) -> Option<R> {
-    let entered = QUERY_ALLOC_REENTRANT
-        .try_with(|flag| {
-            if flag.get() {
-                false
-            } else {
-                flag.set(true);
-                true
+    impl<A> CountingAlloc<A> {
+        /// Creates a counting allocator wrapping any `GlobalAlloc` `inner` with zero counts.
+        #[must_use]
+        pub const fn wrapping(inner: A) -> Self {
+            Self {
+                inner,
+                live: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                cap_plus_one: AtomicUsize::new(0),
             }
-        })
-        .unwrap_or(false);
-    if !entered {
-        return None;
+        }
+
+        /// Makes the first allocation that would take [`CountingAlloc::live`] past `cap` bytes fail
+        /// (return null); that failure atomically disarms the cap so panic/abort reporting can still
+        /// allocate. `None` removes the cap.
+        pub fn set_cap(&self, cap: Option<usize>) {
+            let encoded = match cap {
+                None => 0,
+                Some(c) => c.saturating_add(1),
+            };
+            self.cap_plus_one.store(encoded, StdOrdering::Release);
+        }
+
+        /// Returns whether adding `bytes > 0` would take live bytes past the cap; if so, atomically
+        /// disarms the cap with CAS so only the tripping allocation fails and concurrent `set_cap`
+        /// updates are never clobbered.
+        #[inline]
+        fn over_cap(&self, bytes: usize) -> bool {
+            if bytes == 0 {
+                return false;
+            }
+            let encoded = self.cap_plus_one.load(StdOrdering::Acquire);
+            if encoded == 0 {
+                return false;
+            }
+            let cap = encoded - 1;
+            if self.live().saturating_add(bytes) <= cap {
+                return false;
+            }
+            self.cap_plus_one
+                .compare_exchange(encoded, 0, StdOrdering::AcqRel, StdOrdering::Relaxed)
+                .is_ok()
+        }
+
+        /// Bytes currently allocated and not yet freed.
+        #[inline]
+        #[must_use]
+        pub fn live(&self) -> usize {
+            self.live.load(StdOrdering::Relaxed)
+        }
+
+        /// Highest [`CountingAlloc::live`] observed since the last [`CountingAlloc::reset_peak`].
+        #[inline]
+        #[must_use]
+        pub fn peak(&self) -> usize {
+            self.peak.load(StdOrdering::Relaxed)
+        }
+
+        /// Resets the peak watermark to the current live byte count.
+        #[inline]
+        pub fn reset_peak(&self) {
+            self.peak.store(self.live(), StdOrdering::Relaxed);
+        }
+
+        #[inline]
+        fn grew(&self, bytes: usize) {
+            let now = self
+                .live
+                .fetch_add(bytes, StdOrdering::Relaxed)
+                .wrapping_add(bytes);
+            self.peak.fetch_max(now, StdOrdering::Relaxed);
+            if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
+                record_query_alloc(bytes as u64);
+            }
+        }
+
+        #[inline]
+        fn shrank(&self, bytes: usize) {
+            self.live.fetch_sub(bytes, StdOrdering::Relaxed);
+            if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) != 0 {
+                record_query_dealloc(bytes as u64);
+            }
+        }
     }
-    let _reset = QueryAllocReentrantReset;
-    QUERY_ALLOC_SLOT
-        .try_with(|cell| {
-            // SAFETY: `QUERY_ALLOC_REENTRANT` is `true` for the entire execution of `f` on this
-            // thread, preventing any nested call from reaching `cell.get()` while `&mut QueryAllocTls`
-            // is live; `thread_local!` guarantees single-thread access.
-            let slot = unsafe { &mut *cell.get() };
-            f(slot)
-        })
-        .ok()
-}
 
-#[inline]
-fn record_query_alloc(bytes: u64) {
-    let _ = with_tls_slot(|slot| {
-        if slot.paused != 0 || slot.active.is_none() {
-            return;
+    // ---------------------------------------------------------------------------
+    // Per-query real allocation telemetry (QueryAllocScope / PauseScope; ADR-0113)
+    // ---------------------------------------------------------------------------
+
+    /// Global count of live [`QueryAllocScope`] guards across all threads. When `0`, [`CountingAlloc`]
+    /// skips TLS access completely on a single relaxed atomic load.
+    static ACTIVE_QUERY_SCOPES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Thread-local batch flush thresholds (16 KiB or 64 ops) so hot inner loops avoid per-allocation
+    /// atomic RMW contention on the shared [`QueryAllocStats`] (`ADR-0113`).
+    const QUERY_ALLOC_FLUSH_OPS: u64 = 64;
+    const QUERY_ALLOC_FLUSH_BYTES: u64 = 16 * 1024;
+
+    /// Point-in-time snapshot of real heap allocations observed for one query under [`CountingAlloc`]
+    /// (`ADR-0113`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct QueryAllocSnapshot {
+        /// Cumulative bytes allocated while the query's [`QueryAllocScope`] was active (unpaused).
+        pub alloc_bytes: u64,
+        /// Cumulative bytes deallocated while the query's [`QueryAllocScope`] was active (unpaused).
+        pub dealloc_bytes: u64,
+        /// Cumulative allocation calls (`alloc` / `alloc_zeroed` / growing `realloc`).
+        pub alloc_count: u64,
+        /// Signed net live byte delta (`alloc_bytes - dealloc_bytes`, may be negative if this query
+        /// freed objects allocated before entering the scope).
+        pub live_bytes: i64,
+        /// Peak positive live byte watermark observed during the query (including intra-batch spikes).
+        pub peak_live_bytes: u64,
+    }
+
+    /// Shared lock-free accumulator for real per-query allocation telemetry (`ADR-0113`).
+    ///
+    /// Wrapped in `Arc<QueryAllocStats>` so a connection thread and a background streaming worker
+    /// thread (such as `rizzdb-server`'s `portal_stream`) attribute allocations to the same query.
+    /// Uses `std::sync::atomic::*` directly because [`CountingAlloc`] executes outside `loom`.
+    #[derive(Debug, Default)]
+    pub struct QueryAllocStats {
+        alloc_bytes: core::sync::atomic::AtomicU64,
+        dealloc_bytes: core::sync::atomic::AtomicU64,
+        alloc_count: core::sync::atomic::AtomicU64,
+        live_bytes: core::sync::atomic::AtomicI64,
+        peak_live_bytes: core::sync::atomic::AtomicU64,
+    }
+
+    impl QueryAllocStats {
+        /// Creates a zeroed accumulator shared across one query's thread(s).
+        #[must_use]
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
         }
-        slot.pending_alloc_bytes = slot.pending_alloc_bytes.saturating_add(bytes);
-        slot.pending_alloc_count = slot.pending_alloc_count.saturating_add(1);
-        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
-        slot.pending_live_delta = slot.pending_live_delta.saturating_add(delta);
-        if slot.pending_live_delta > slot.pending_peak_delta {
-            slot.pending_peak_delta = slot.pending_live_delta;
+
+        /// Flushes any pending thread-local batch on the calling thread and returns a snapshot of the
+        /// accumulated real allocation telemetry.
+        #[must_use]
+        pub fn snapshot(&self) -> QueryAllocSnapshot {
+            QueryAllocScope::flush_current();
+            QueryAllocSnapshot {
+                alloc_bytes: self.alloc_bytes.load(StdOrdering::Relaxed),
+                dealloc_bytes: self.dealloc_bytes.load(StdOrdering::Relaxed),
+                alloc_count: self.alloc_count.load(StdOrdering::Relaxed),
+                live_bytes: self.live_bytes.load(StdOrdering::Relaxed),
+                peak_live_bytes: self.peak_live_bytes.load(StdOrdering::Relaxed),
+            }
         }
-        slot.maybe_flush();
-    });
-}
 
-#[inline]
-fn record_query_dealloc(bytes: u64) {
-    let _ = with_tls_slot(|slot| {
-        if slot.paused != 0 || slot.active.is_none() {
-            return;
-        }
-        slot.pending_dealloc_bytes = slot.pending_dealloc_bytes.saturating_add(bytes);
-        let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
-        slot.pending_live_delta = slot.pending_live_delta.saturating_sub(delta);
-        slot.maybe_flush();
-    });
-}
-
-/// RAII guard attaching a [`QueryAllocStats`] accumulator to the current thread so
-/// [`CountingAlloc`] attributes real heap allocations/deallocations to this query (`ADR-0113`).
-///
-/// Nesting is supported: dropping an inner scope flushes its batch and restores the outer scope.
-/// Intentionally `!Send + !Sync` so a guard always restores the thread that entered it.
-pub struct QueryAllocScope {
-    prev: Option<Arc<QueryAllocStats>>,
-    _not_send: std::marker::PhantomData<*mut ()>,
-}
-
-impl QueryAllocScope {
-    /// Enters a per-query allocation telemetry scope on the current thread.
-    #[must_use]
-    pub fn enter(stats: Arc<QueryAllocStats>) -> Self {
-        ACTIVE_QUERY_SCOPES.fetch_add(1, StdOrdering::Relaxed);
-        let prev = with_tls_slot(|slot| {
-            slot.flush();
-            slot.active.replace(stats)
-        })
-        .flatten();
-        Self {
-            prev,
-            _not_send: std::marker::PhantomData,
+        fn flush_batch(
+            &self,
+            alloc_bytes: u64,
+            dealloc_bytes: u64,
+            alloc_count: u64,
+            live_delta: i64,
+            peak_delta: i64,
+        ) {
+            if alloc_bytes > 0 {
+                self.alloc_bytes
+                    .fetch_add(alloc_bytes, StdOrdering::Relaxed);
+            }
+            if dealloc_bytes > 0 {
+                self.dealloc_bytes
+                    .fetch_add(dealloc_bytes, StdOrdering::Relaxed);
+            }
+            if alloc_count > 0 {
+                self.alloc_count
+                    .fetch_add(alloc_count, StdOrdering::Relaxed);
+            }
+            let prev_live = if live_delta != 0 {
+                self.live_bytes.fetch_add(live_delta, StdOrdering::Relaxed)
+            } else {
+                self.live_bytes.load(StdOrdering::Relaxed)
+            };
+            let batch_peak = prev_live.saturating_add(peak_delta.max(live_delta));
+            if batch_peak > 0 {
+                self.peak_live_bytes
+                    .fetch_max(batch_peak as u64, StdOrdering::Relaxed);
+            }
         }
     }
 
-    /// Returns a clone of the currently active thread-local [`QueryAllocStats`], if any (used to
-    /// propagate attribution into worker threads such as streaming portals).
-    #[must_use]
-    pub fn current() -> Option<Arc<QueryAllocStats>> {
-        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+    struct QueryAllocTls {
+        active: Option<Arc<QueryAllocStats>>,
+        paused: u32,
+        pending_alloc_bytes: u64,
+        pending_dealloc_bytes: u64,
+        pending_alloc_count: u64,
+        pending_live_delta: i64,
+        pending_peak_delta: i64,
+    }
+
+    impl QueryAllocTls {
+        const fn new() -> Self {
+            Self {
+                active: None,
+                paused: 0,
+                pending_alloc_bytes: 0,
+                pending_dealloc_bytes: 0,
+                pending_alloc_count: 0,
+                pending_live_delta: 0,
+                pending_peak_delta: 0,
+            }
+        }
+
+        fn flush(&mut self) {
+            if let Some(stats) = &self.active
+                && (self.pending_alloc_bytes != 0
+                    || self.pending_dealloc_bytes != 0
+                    || self.pending_alloc_count != 0
+                    || self.pending_live_delta != 0)
+            {
+                stats.flush_batch(
+                    self.pending_alloc_bytes,
+                    self.pending_dealloc_bytes,
+                    self.pending_alloc_count,
+                    self.pending_live_delta,
+                    self.pending_peak_delta,
+                );
+            }
+            self.pending_alloc_bytes = 0;
+            self.pending_dealloc_bytes = 0;
+            self.pending_alloc_count = 0;
+            self.pending_live_delta = 0;
+            self.pending_peak_delta = 0;
+        }
+
+        #[inline]
+        fn maybe_flush(&mut self) {
+            if self.pending_alloc_count >= QUERY_ALLOC_FLUSH_OPS
+                || self
+                    .pending_alloc_bytes
+                    .saturating_add(self.pending_dealloc_bytes)
+                    >= QUERY_ALLOC_FLUSH_BYTES
+            {
+                self.flush();
+            }
+        }
+    }
+
+    // thread-local: per-thread CountingAlloc query telemetry observer; holds no SQL or transaction state and is RAII-cleared on drop (ADR-0080, ADR-0113)
+    thread_local! {
+        static QUERY_ALLOC_REENTRANT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static QUERY_ALLOC_SLOT: core::cell::UnsafeCell<QueryAllocTls> = const { core::cell::UnsafeCell::new(QueryAllocTls::new()) };
+    }
+
+    struct QueryAllocReentrantReset;
+
+    impl Drop for QueryAllocReentrantReset {
+        #[inline]
+        fn drop(&mut self) {
+            let _ = QUERY_ALLOC_REENTRANT.try_with(|flag| flag.set(false));
+        }
+    }
+
+    /// Runs `f` on the current thread's [`QueryAllocTls`] while preventing allocator re-entrancy
+    /// (e.g., during TLS init or `Arc` drop) and handling thread teardown without panicking.
+    #[inline]
+    fn with_tls_slot<R>(f: impl FnOnce(&mut QueryAllocTls) -> R) -> Option<R> {
+        let entered = QUERY_ALLOC_REENTRANT
+            .try_with(|flag| {
+                if flag.get() {
+                    false
+                } else {
+                    flag.set(true);
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !entered {
             return None;
         }
-        with_tls_slot(|slot| slot.active.clone()).flatten()
+        let _reset = QueryAllocReentrantReset;
+        QUERY_ALLOC_SLOT
+            .try_with(|cell| {
+                // SAFETY: `QUERY_ALLOC_REENTRANT` is `true` for the entire execution of `f` on this
+                // thread, preventing any nested call from reaching `cell.get()` while `&mut QueryAllocTls`
+                // is live; `thread_local!` guarantees single-thread access.
+                let slot = unsafe { &mut *cell.get() };
+                f(slot)
+            })
+            .ok()
     }
 
-    /// Temporarily pauses per-query allocation attribution on the current thread until the
-    /// returned guard drops (used around shared `BlockCache` / `RowCache` allocations/evictions).
     #[inline]
-    #[must_use]
-    pub fn pause() -> QueryAllocPauseGuard {
-        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
-            return QueryAllocPauseGuard {
-                active: false,
-                _not_send: std::marker::PhantomData,
-            };
-        }
-        let active = with_tls_slot(|slot| {
-            slot.paused = slot.paused.saturating_add(1);
-            true
-        })
-        .unwrap_or(false);
-        QueryAllocPauseGuard {
-            active,
-            _not_send: std::marker::PhantomData,
-        }
+    fn record_query_alloc(bytes: u64) {
+        let _ = with_tls_slot(|slot| {
+            if slot.paused != 0 || slot.active.is_none() {
+                return;
+            }
+            slot.pending_alloc_bytes = slot.pending_alloc_bytes.saturating_add(bytes);
+            slot.pending_alloc_count = slot.pending_alloc_count.saturating_add(1);
+            let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+            slot.pending_live_delta = slot.pending_live_delta.saturating_add(delta);
+            if slot.pending_live_delta > slot.pending_peak_delta {
+                slot.pending_peak_delta = slot.pending_live_delta;
+            }
+            slot.maybe_flush();
+        });
     }
 
-    /// Flushes any batched thread-local counts into the active [`QueryAllocStats`].
-    pub fn flush_current() {
-        if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
-            return;
-        }
-        let _ = with_tls_slot(QueryAllocTls::flush);
-    }
-}
-
-impl Drop for QueryAllocScope {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        // Drop the replaced `Arc` outside the re-entrancy guard after restoring `prev`.
-        let dropped = with_tls_slot(|slot| {
-            slot.flush();
-            std::mem::replace(&mut slot.active, prev)
-        })
-        .flatten();
-        ACTIVE_QUERY_SCOPES.fetch_sub(1, StdOrdering::Relaxed);
-        drop(dropped);
-    }
-}
-
-/// RAII guard returned by [`QueryAllocScope::pause`] that suspends per-query attribution around
-/// shared cache mutations (`ADR-0113`). Intentionally `!Send + !Sync`.
-pub struct QueryAllocPauseGuard {
-    active: bool,
-    _not_send: std::marker::PhantomData<*mut ()>,
-}
-
-impl Drop for QueryAllocPauseGuard {
     #[inline]
-    fn drop(&mut self) {
-        if self.active {
-            let _ = with_tls_slot(|slot| {
-                slot.paused = slot.paused.saturating_sub(1);
-            });
-        }
-    }
-}
-
-// SAFETY: Every method forwards its arguments unchanged to `self.inner`, which upholds the
-// `GlobalAlloc` contract, and returns `self.inner`'s result; counting touches only lock-free
-// atomics and re-entrancy-guarded thread-local batching, and never unwinds.
-unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if self.over_cap(layout.size()) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: Caller upholds `GlobalAlloc::alloc`'s non-zero layout precondition.
-        let ptr = unsafe { self.inner.alloc(layout) };
-        if !ptr.is_null() {
-            self.grew(layout.size());
-        }
-        ptr
+    fn record_query_dealloc(bytes: u64) {
+        let _ = with_tls_slot(|slot| {
+            if slot.paused != 0 || slot.active.is_none() {
+                return;
+            }
+            slot.pending_dealloc_bytes = slot.pending_dealloc_bytes.saturating_add(bytes);
+            let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
+            slot.pending_live_delta = slot.pending_live_delta.saturating_sub(delta);
+            slot.maybe_flush();
+        });
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // Subtract before returning the block to `self.inner` so another thread reusing the freed
-        // block cannot transiently double-count it in `live`/`peak`.
-        self.shrank(layout.size());
-        // SAFETY: `ptr` was allocated by `self.inner` with `layout` per caller contract.
-        unsafe { self.inner.dealloc(ptr, layout) };
+    /// RAII guard attaching a [`QueryAllocStats`] accumulator to the current thread so
+    /// [`CountingAlloc`] attributes real heap allocations/deallocations to this query (`ADR-0113`).
+    ///
+    /// Nesting is supported: dropping an inner scope flushes its batch and restores the outer scope.
+    /// Intentionally `!Send + !Sync` so a guard always restores the thread that entered it.
+    pub struct QueryAllocScope {
+        prev: Option<Arc<QueryAllocStats>>,
+        _not_send: core::marker::PhantomData<*mut ()>,
     }
 
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if self.over_cap(layout.size()) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s non-zero layout precondition.
-        let ptr = unsafe { self.inner.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            self.grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if new_size > layout.size() && self.over_cap(new_size - layout.size()) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: `ptr` was allocated by `self.inner` with `layout` and `new_size` meets the
-        // `GlobalAlloc::realloc` contract.
-        let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            let old = layout.size();
-            if new_size > old {
-                self.grew(new_size - old);
-            } else if new_size < old {
-                self.shrank(old - new_size);
+    impl QueryAllocScope {
+        /// Enters a per-query allocation telemetry scope on the current thread.
+        #[must_use]
+        pub fn enter(stats: Arc<QueryAllocStats>) -> Self {
+            ACTIVE_QUERY_SCOPES.fetch_add(1, StdOrdering::Relaxed);
+            let prev = with_tls_slot(|slot| {
+                slot.flush();
+                slot.active.replace(stats)
+            })
+            .flatten();
+            Self {
+                prev,
+                _not_send: core::marker::PhantomData,
             }
         }
-        new_ptr
+
+        /// Returns a clone of the currently active thread-local [`QueryAllocStats`], if any (used to
+        /// propagate attribution into worker threads such as streaming portals).
+        #[must_use]
+        pub fn current() -> Option<Arc<QueryAllocStats>> {
+            if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+                return None;
+            }
+            with_tls_slot(|slot| slot.active.clone()).flatten()
+        }
+
+        /// Temporarily pauses per-query allocation attribution on the current thread until the
+        /// returned guard drops (used around shared `BlockCache` / `RowCache` allocations/evictions).
+        #[inline]
+        #[must_use]
+        pub fn pause() -> QueryAllocPauseGuard {
+            if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+                return QueryAllocPauseGuard {
+                    active: false,
+                    _not_send: core::marker::PhantomData,
+                };
+            }
+            let active = with_tls_slot(|slot| {
+                slot.paused = slot.paused.saturating_add(1);
+                true
+            })
+            .unwrap_or(false);
+            QueryAllocPauseGuard {
+                active,
+                _not_send: core::marker::PhantomData,
+            }
+        }
+
+        /// Flushes any batched thread-local counts into the active [`QueryAllocStats`].
+        pub fn flush_current() {
+            if ACTIVE_QUERY_SCOPES.load(StdOrdering::Relaxed) == 0 {
+                return;
+            }
+            let _ = with_tls_slot(QueryAllocTls::flush);
+        }
     }
-}
+
+    impl Drop for QueryAllocScope {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            // Drop the replaced `Arc` outside the re-entrancy guard after restoring `prev`.
+            let dropped = with_tls_slot(|slot| {
+                slot.flush();
+                core::mem::replace(&mut slot.active, prev)
+            })
+            .flatten();
+            ACTIVE_QUERY_SCOPES.fetch_sub(1, StdOrdering::Relaxed);
+            drop(dropped);
+        }
+    }
+
+    /// RAII guard returned by [`QueryAllocScope::pause`] that suspends per-query attribution around
+    /// shared cache mutations (`ADR-0113`). Intentionally `!Send + !Sync`.
+    pub struct QueryAllocPauseGuard {
+        active: bool,
+        _not_send: core::marker::PhantomData<*mut ()>,
+    }
+
+    impl Drop for QueryAllocPauseGuard {
+        #[inline]
+        fn drop(&mut self) {
+            if self.active {
+                let _ = with_tls_slot(|slot| {
+                    slot.paused = slot.paused.saturating_sub(1);
+                });
+            }
+        }
+    }
+
+    // SAFETY: Every method forwards its arguments unchanged to `self.inner`, which upholds the
+    // `GlobalAlloc` contract, and returns `self.inner`'s result; counting touches only lock-free
+    // atomics and re-entrancy-guarded thread-local batching, and never unwinds.
+    unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if self.over_cap(layout.size()) {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: Caller upholds `GlobalAlloc::alloc`'s non-zero layout precondition.
+            let ptr = unsafe { self.inner.alloc(layout) };
+            if !ptr.is_null() {
+                self.grew(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // Subtract before returning the block to `self.inner` so another thread reusing the freed
+            // block cannot transiently double-count it in `live`/`peak`.
+            self.shrank(layout.size());
+            // SAFETY: `ptr` was allocated by `self.inner` with `layout` per caller contract.
+            unsafe { self.inner.dealloc(ptr, layout) };
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if self.over_cap(layout.size()) {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s non-zero layout precondition.
+            let ptr = unsafe { self.inner.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                self.grew(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if new_size > layout.size() && self.over_cap(new_size - layout.size()) {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: `ptr` was allocated by `self.inner` with `layout` and `new_size` meets the
+            // `GlobalAlloc::realloc` contract.
+            let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                let old = layout.size();
+                if new_size > old {
+                    self.grew(new_size - old);
+                } else if new_size < old {
+                    self.shrank(old - new_size);
+                }
+            }
+            new_ptr
+        }
+    }
+} // mod std_alloc
+
+#[cfg(feature = "std")]
+pub use std_alloc::{
+    CountingAlloc, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats,
+};
 
 // ---------------------------------------------------------------------------
 // AccountingAlloc (eviction / backpressure classes; infallible Global forward)
@@ -583,13 +599,13 @@ impl AccountingAlloc {
 // `MemoryClass`, so memory allocated through one handle may be deallocated through any clone.
 // Accounting uses only lock-free atomics and never unwinds.
 unsafe impl Allocator for AccountingAlloc {
-    fn allocate(&self, layout: Layout) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    fn allocate(&self, layout: Layout) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
         self.record_add(layout.size());
         Ok(ptr)
     }
 
-    fn allocate_zeroed(&self, layout: Layout) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    fn allocate_zeroed(&self, layout: Layout) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate_zeroed(layout)?;
         self.record_add(layout.size());
         Ok(ptr)
@@ -606,7 +622,7 @@ unsafe impl Allocator for AccountingAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         // SAFETY: Caller upholds `Allocator::grow` preconditions (`new_layout.size() >= old_layout.size()`).
         let new_ptr = unsafe { Global.grow(ptr, old_layout, new_layout) }?;
         self.record_add(new_layout.size().saturating_sub(old_layout.size()));
@@ -618,7 +634,7 @@ unsafe impl Allocator for AccountingAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         // SAFETY: Caller upholds `Allocator::grow_zeroed` preconditions.
         let new_ptr = unsafe { Global.grow_zeroed(ptr, old_layout, new_layout) }?;
         self.record_add(new_layout.size().saturating_sub(old_layout.size()));
@@ -630,7 +646,7 @@ unsafe impl Allocator for AccountingAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         // SAFETY: Caller upholds `Allocator::shrink` preconditions (`new_layout.size() <= old_layout.size()`).
         let new_ptr = unsafe { Global.shrink(ptr, old_layout, new_layout) }?;
         self.record_sub(old_layout.size().saturating_sub(new_layout.size()));
@@ -676,6 +692,18 @@ impl BoundedAlloc {
     }
 
     #[inline]
+    fn no_unwind<R>(f: impl FnOnce() -> R) -> Option<R> {
+        #[cfg(feature = "std")]
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Some(f())
+        }
+    }
+
+    #[inline]
     fn try_claim(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
@@ -683,12 +711,7 @@ impl BoundedAlloc {
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
                 // Guard against a panicking `ProcessAllocatedHook` unwinding across `Allocator`.
-                matches!(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        manager.try_claim_bounded(*class, bytes as u64)
-                    })),
-                    Ok(true)
-                )
+                Self::no_unwind(|| manager.try_claim_bounded(*class, bytes as u64)) == Some(true)
             }
             BoundedBacking::Query(res) => {
                 if !res.is_some() {
@@ -696,10 +719,8 @@ impl BoundedAlloc {
                 }
                 // Guard against a panicking `Resources` impl unwinding across `Allocator`.
                 matches!(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        res.get().try_reserve(bytes)
-                    })),
-                    Ok(Ok(true))
+                    Self::no_unwind(|| res.get().try_reserve(bytes)),
+                    Some(Ok(true))
                 )
             }
         }
@@ -740,9 +761,7 @@ impl BoundedAlloc {
                 if res.is_some() {
                     // Never unwind after `Global.shrink` / `Global.deallocate` has freed the old
                     // block — unwinding across `Allocator::shrink` would cause UAF/double-free.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        res.get().release(bytes);
-                    }));
+                    let _ = Self::no_unwind(|| res.get().release(bytes));
                 }
             }
         }
@@ -788,7 +807,7 @@ impl BoundedAlloc {
 // through any clone. On `Global` failure after a claim, the exact claimed delta is immediately
 // rolled back; no path unwinds.
 unsafe impl Allocator for BoundedAlloc {
-    fn allocate(&self, layout: Layout) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    fn allocate(&self, layout: Layout) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let size = layout.size();
         if size > 0 && !self.try_claim(size) {
             return Err(AllocError);
@@ -802,7 +821,7 @@ unsafe impl Allocator for BoundedAlloc {
         }
     }
 
-    fn allocate_zeroed(&self, layout: Layout) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    fn allocate_zeroed(&self, layout: Layout) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let size = layout.size();
         if size > 0 && !self.try_claim(size) {
             return Err(AllocError);
@@ -827,7 +846,7 @@ unsafe impl Allocator for BoundedAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let delta = new_layout.size().saturating_sub(old_layout.size());
         if delta > 0 && !self.try_claim(delta) {
             return Err(AllocError);
@@ -847,7 +866,7 @@ unsafe impl Allocator for BoundedAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         let delta = new_layout.size().saturating_sub(old_layout.size());
         if delta > 0 && !self.try_claim(delta) {
             return Err(AllocError);
@@ -867,7 +886,7 @@ unsafe impl Allocator for BoundedAlloc {
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
-    ) -> std::result::Result<NonNull<[u8]>, AllocError> {
+    ) -> core::result::Result<NonNull<[u8]>, AllocError> {
         // SAFETY: Caller upholds `Allocator::shrink` preconditions (`new_layout.size() <= old_layout.size()`).
         let new_ptr = unsafe { Global.shrink(ptr, old_layout, new_layout) }?;
         self.release(old_layout.size().saturating_sub(new_layout.size()));
@@ -951,7 +970,7 @@ impl<T> TrackedVec<T> {
 
     #[inline]
     fn reserve_growth_bytes(&self, additional: usize, exact: bool) -> usize {
-        let elem = std::mem::size_of::<T>();
+        let elem = core::mem::size_of::<T>();
         if elem == 0 {
             return 0;
         }
@@ -1180,7 +1199,7 @@ impl<T> TrackedVec<T> {
     pub fn allocated_bytes(&self) -> usize {
         self.inner
             .capacity()
-            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_mul(core::mem::size_of::<T>())
     }
 
     /// Immutable slice view.
@@ -1253,7 +1272,7 @@ impl<T> TrackedVec<T> {
         }
         let mut fresh = Vec::new_in(self.inner.allocator().clone());
         if fresh.try_reserve_exact(target).is_ok() {
-            let old = std::mem::replace(&mut self.inner, fresh);
+            let old = core::mem::replace(&mut self.inner, fresh);
             // `fresh` already has `capacity >= target >= old.len()`, so `extend` cannot allocate.
             self.inner.extend(old);
         }
@@ -1321,7 +1340,7 @@ impl<T: Eq> Eq for TrackedVec<T> {}
 
 impl<'a, T> IntoIterator for &'a TrackedVec<T> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter = core::slice::Iter<'a, T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -1331,7 +1350,7 @@ impl<'a, T> IntoIterator for &'a TrackedVec<T> {
 
 impl<'a, T> IntoIterator for &'a mut TrackedVec<T> {
     type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
+    type IntoIter = core::slice::IterMut<'a, T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -1357,8 +1376,8 @@ impl TrackedUtf8 {
 
     pub(super) fn from_utf8(
         bytes: TrackedVec<u8>,
-    ) -> std::result::Result<Self, (TrackedVec<u8>, std::str::Utf8Error)> {
-        match std::str::from_utf8(bytes.as_slice()) {
+    ) -> core::result::Result<Self, (TrackedVec<u8>, core::str::Utf8Error)> {
+        match core::str::from_utf8(bytes.as_slice()) {
             Ok(_) => Ok(Self { bytes }),
             Err(err) => Err((bytes, err)),
         }
@@ -1368,7 +1387,7 @@ impl TrackedUtf8 {
     pub(super) fn as_str(&self) -> &str {
         // SAFETY: `TrackedUtf8` only accepts empty buffers, UTF-8 validated buffers, `&str`
         // appends, and char-boundary truncations/pops, so `self.bytes` is always valid UTF-8.
-        unsafe { std::str::from_utf8_unchecked(self.bytes.as_slice()) }
+        unsafe { core::str::from_utf8_unchecked(self.bytes.as_slice()) }
     }
 
     #[inline]
@@ -1702,6 +1721,7 @@ impl PartialEq<[u8]> for TrackedBuf {
 
 impl Eq for TrackedBuf {}
 
+#[cfg(feature = "std")]
 impl io::Write for TrackedBuf {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.try_extend_from_slice(buf)
@@ -1800,7 +1820,7 @@ impl<T> AccountingVec<T> {
     pub fn allocated_bytes(&self) -> usize {
         self.inner
             .capacity()
-            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_mul(core::mem::size_of::<T>())
     }
 
     /// Clears elements without releasing capacity (retained capacity stays accounted).
@@ -2021,6 +2041,7 @@ impl PartialEq<[u8]> for AccountingBuf {
 
 impl Eq for AccountingBuf {}
 
+#[cfg(feature = "std")]
 impl io::Write for AccountingBuf {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.extend_from_slice(buf);
@@ -2037,7 +2058,8 @@ mod tests {
     use super::*;
     use crate::ctx::Resources;
     use crate::memory::MemoryShares;
-    use std::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as StdOrdering};
+    use std::alloc::GlobalAlloc;
 
     #[derive(Debug)]
     struct TestQueryRes {
@@ -2253,7 +2275,7 @@ mod tests {
             assert!(!p.is_null());
             assert_eq!((a.live(), a.peak()), (100, 100));
             let z = a.alloc_zeroed(l);
-            assert_eq!(std::slice::from_raw_parts(z, 100), [0; 100].as_slice());
+            assert_eq!(core::slice::from_raw_parts(z, 100), [0; 100].as_slice());
             assert_eq!((a.live(), a.peak()), (200, 200));
             let p = a.realloc(p, l, 300);
             assert_eq!((a.live(), a.peak()), (400, 400));
@@ -2396,7 +2418,7 @@ mod tests {
 
     #[test]
     fn tracked_buf_reclaims_cache_under_soft_process_limit() {
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
         let mgr = MemoryManager::new(1024 * 1024);
         let simulated_live = Arc::new(AtomicU64::new(3 * 1024));
@@ -2427,7 +2449,7 @@ mod tests {
 
     #[test]
     fn tracked_buf_amortized_try_push_reclaims_cache_under_soft_process_limit() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use core::sync::atomic::{AtomicU64, Ordering};
         let mgr = MemoryManager::new(1024 * 1024);
         let simulated_live = Arc::new(AtomicU64::new(0));
         {

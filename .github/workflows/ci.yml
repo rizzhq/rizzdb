@@ -149,6 +149,11 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo check (no_std)
+        run: cargo check --no-default-features -p rizzdb-wire -p rizzdb-core -p rizzdb-sql
+        env:
+          RUSTFLAGS: -D warnings
+          CARGO_TARGET_DIR: target/no_std
       - name: cargo check (loom)
         run: cargo check -p rizzdb-core -p rizzdb-log -p rizzdb-store -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
         env:

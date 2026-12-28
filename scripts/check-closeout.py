@@ -64,6 +64,7 @@ def _cmd(text: str) -> list[str]:
 
 
 LOOM_CRATES = tuple(_cmd("rizzdb-core rizzdb-log rizzdb-store rizzdb-txn rizzdb-lsm rizzdb-index"))
+NO_STD_CRATES = tuple(_cmd("rizzdb-wire rizzdb-core rizzdb-sql"))
 PER_CRATE_CHECKS = tuple(
     _cmd(
         "rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-txn "
@@ -88,7 +89,12 @@ PARALLEL_GROUPS: tuple[tuple[frozenset[str], int | None], ...] = (
     (frozenset({"xtask check-disallowed", "xtask count-lines", "xtask health --check"}), None),
     (
         frozenset(
-            {"cargo check (experimental)", "cargo check (loom)", "cargo test (shuttle --no-run)"}
+            {
+                "cargo check (experimental)",
+                "cargo check (no_std)",
+                "cargo check (loom)",
+                "cargo test (shuttle --no-run)",
+            }
         ),
         2,
     ),
@@ -366,6 +372,11 @@ def pre_push_steps(
             "cargo check (experimental)",
             _cmd("cargo check --manifest-path experimental/Cargo.toml --all-targets"),
             {},
+        ),
+        (
+            "cargo check (no_std)",
+            _cmd("cargo check --no-default-features -p rizzdb-wire -p rizzdb-core -p rizzdb-sql"),
+            {"RUSTFLAGS": "-D warnings", "CARGO_TARGET_DIR": "target/no_std"},
         ),
         loom_check,
         shuttle_build,

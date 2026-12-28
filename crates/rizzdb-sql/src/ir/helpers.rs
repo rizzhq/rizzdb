@@ -1,5 +1,9 @@
 //! Binder helpers: `EmptyCatalog`, parameter inference, literal coercion, and column naming.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 /// Empty catalog stub for binding expressions against an already materialized
@@ -13,7 +17,7 @@ impl CatalogLookup for EmptyCatalog {
         })
     }
 
-    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
+    fn table_def(&self, table: TableId) -> Result<alloc::sync::Arc<TableDef>> {
         Err(Error::UnknownTable { table })
     }
 }
@@ -612,7 +616,7 @@ pub(crate) fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> O
     if bs.unions.is_empty() {
         return first;
     }
-    let dts = std::iter::once(first).chain(
+    let dts = core::iter::once(first).chain(
         bs.unions
             .iter()
             .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
@@ -666,7 +670,7 @@ pub(crate) fn bound_select_col_type(bs: &BoundSelect, col_idx: usize) -> Option<
     if bs.unions.is_empty() {
         return first;
     }
-    let dts = std::iter::once(first).chain(
+    let dts = core::iter::once(first).chain(
         bs.unions
             .iter()
             .map(|ub| bound_select_col_type(&ub.select, col_idx)),

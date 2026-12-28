@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -337,3 +337,12 @@ outgoing dependency allow-list (`INDEX_OUT` in `tools/xtask/src/lint/deps_rules.
 container headers, footers, and block trailers decode via zero-copy, compile-time-sized layouts
 (`ADR-0116`) alongside `.run` (`rizzdb-lsm`), WAL (`rizzdb-log`), and `pgwire` (`rizzdb-server`).
 
+### 2026-12-27, IS-c47c
+
+Added the Tier-1 pure `#![no_std]` (zero `alloc`) crate `crates/rizzdb-wire` (`rizzdb-wire -> {}`
+in workspace DAG, depending solely on `zerocopy` with `default-features = false`) holding the
+panic-free zero-copy binary wire decoders (`.run`, `.seg`, WAL headers/frames, `BloomView`) and
+pure MVCC version-retention kernels (`ADR-0117`). Allowed `rizzdb-wire` as a normal dependency of
+`rizzdb-log`, `rizzdb-lsm`, and `rizzdb-index` (updating `WORKSPACE_DAG` and `INDEX_OUT` in
+`tools/xtask/src/lint/deps_rules.rs` and assigning `rizzdb-wire` to `storage` in
+`tools/xtask/src/health.rs`).

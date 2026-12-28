@@ -1,5 +1,9 @@
 //! Bound `SELECT`, `FROM`/`JOIN`, CTE, ordering, and row-lock IR structures.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 /// A bound relation source in `FROM` or `JOIN`.
@@ -10,7 +14,7 @@ pub enum BoundFrom {
         /// Catalog table identifier.
         table_id: TableId,
         /// Snapshot table definition.
-        def: std::sync::Arc<TableDef>,
+        def: alloc::sync::Arc<TableDef>,
         /// Effective table qualifier (alias or bare table name).
         qualifier: String,
     },

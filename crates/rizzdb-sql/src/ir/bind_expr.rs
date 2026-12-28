@@ -1,5 +1,9 @@
 //! Expression, cast, function, aggregate, window, and subquery binding.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -14,7 +18,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let id = scope.scope_id;
         self.next_scope_id = self.next_scope_id.max(id.0.wrapping_add(1));
         self.scope_stack
-            .push(std::mem::replace(scope, BindScope::new(id)));
+            .push(core::mem::replace(scope, BindScope::new(id)));
         let res = self.bind_expr_inner(expr, params);
         *scope = self.scope_stack.pop().expect("the lent scope is on top");
         res

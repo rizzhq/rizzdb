@@ -4,6 +4,23 @@
 //! ADR-0041) so SQL parsing, binding, and logical lowering stay decoupled from physical storage
 //! and execution.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod alloc_prelude {
+    pub use alloc::borrow::ToOwned;
+    pub use alloc::boxed::Box;
+    pub use alloc::string::{String, ToString};
+    pub use alloc::vec::Vec;
+    pub use alloc::{format, vec};
+}
+
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 pub mod bound;
 pub mod coercion;
 pub mod describe;
@@ -55,7 +72,7 @@ pub enum ResolvedRelation {
     /// A persisted user view, with its canonical schema name.
     View {
         /// Resolved view definition.
-        def: std::sync::Arc<rizzdb_core::ViewDef>,
+        def: alloc::sync::Arc<rizzdb_core::ViewDef>,
         /// Canonical schema name (`"public"` or user schema).
         schema: String,
     },
@@ -69,9 +86,9 @@ pub trait CatalogLookup {
     /// Resolves a table name to its [`TableId`].
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// Returns the snapshot's [`TableDef`] for `table`.
-    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>>;
+    fn table_def(&self, table: TableId) -> Result<alloc::sync::Arc<TableDef>>;
     /// Returns the snapshot's [`rizzdb_core::ViewDef`] for `name`, if one exists.
-    fn view_def(&self, _name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+    fn view_def(&self, _name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
         None
     }
     /// Cooperative cancellation hook polled by [`SqlBinder`] during view expansion and binding.
@@ -316,7 +333,7 @@ pub fn fuzz_sql_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_SQL_BYTES {
         return;
     }
-    match std::str::from_utf8(data) {
+    match core::str::from_utf8(data) {
         Ok(sql) => fuzz_sql_str(sql),
         Err(_) if data.len() <= 4096 => fuzz_sql_str(&String::from_utf8_lossy(data)),
         Err(_) => {}
@@ -324,15 +341,13 @@ pub fn fuzz_sql_bytes(data: &[u8]) {
 }
 
 fn fuzz_sql_str(sql: &str) {
-    use std::sync::OnceLock;
-
     use rizzdb_core::schema::{ColumnDef, Evolution, TableStorage};
     use rizzdb_core::{ColumnId, DataType, Error, Timestamp};
 
     struct FuzzCatalog {
         items: TableDef,
         orders: TableDef,
-        views: rizzdb_core::FxMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
+        views: rizzdb_core::FxMap<String, alloc::sync::Arc<rizzdb_core::ViewDef>>,
     }
 
     impl CatalogLookup for FuzzCatalog {
@@ -348,23 +363,22 @@ fn fuzz_sql_str(sql: &str) {
             }
         }
 
-        fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
+        fn table_def(&self, table: TableId) -> Result<alloc::sync::Arc<TableDef>> {
             if table == self.items.id {
-                Ok(std::sync::Arc::new(self.items.clone()))
+                Ok(alloc::sync::Arc::new(self.items.clone()))
             } else if table == self.orders.id {
-                Ok(std::sync::Arc::new(self.orders.clone()))
+                Ok(alloc::sync::Arc::new(self.orders.clone()))
             } else {
                 Err(Error::UnknownTable { table })
             }
         }
 
-        fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        fn view_def(&self, name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
             self.views.get(&name.to_ascii_lowercase()).cloned()
         }
     }
 
-    static CATALOG: OnceLock<FuzzCatalog> = OnceLock::new();
-    let cat = CATALOG.get_or_init(|| {
+    let build_cat = || -> FuzzCatalog {
         let mut items_evo = Evolution::default();
         items_evo
             .dropped
@@ -496,7 +510,7 @@ fn fuzz_sql_str(sql: &str) {
             let sql = format!("SELECT a.id FROM {next} a JOIN {next} b ON a.id = b.id");
             views.insert(
                 name.clone(),
-                std::sync::Arc::new(rizzdb_core::ViewDef {
+                alloc::sync::Arc::new(rizzdb_core::ViewDef {
                     name,
                     sql,
                     columns: vec![("id".to_owned(), DataType::Int64)],
@@ -506,7 +520,7 @@ fn fuzz_sql_str(sql: &str) {
         }
         views.insert(
             "v15".to_owned(),
-            std::sync::Arc::new(rizzdb_core::ViewDef {
+            alloc::sync::Arc::new(rizzdb_core::ViewDef {
                 name: "v15".to_owned(),
                 sql: "SELECT id FROM items".to_owned(),
                 columns: vec![("id".to_owned(), DataType::Int64)],
@@ -518,7 +532,16 @@ fn fuzz_sql_str(sql: &str) {
             orders,
             views,
         }
-    });
+    };
+    #[cfg(feature = "std")]
+    let cat: &FuzzCatalog = {
+        static CATALOG: std::sync::OnceLock<FuzzCatalog> = std::sync::OnceLock::new();
+        CATALOG.get_or_init(build_cat)
+    };
+    #[cfg(not(feature = "std"))]
+    let cat_owned = build_cat();
+    #[cfg(not(feature = "std"))]
+    let cat: &FuzzCatalog = &cat_owned;
 
     if let Ok(parsed) = parse(sql) {
         let _ = describe::describe(cat, &parsed, &[]);
@@ -579,7 +602,7 @@ mod tests {
     fn binder_rejects_exponential_view_dag_and_respects_cancellation() {
         struct DagCatalog {
             base: TableDef,
-            views: rizzdb_core::FxMap<String, std::sync::Arc<rizzdb_core::ViewDef>>,
+            views: rizzdb_core::FxMap<String, alloc::sync::Arc<rizzdb_core::ViewDef>>,
         }
         impl CatalogLookup for DagCatalog {
             fn table_id(&self, name: &str) -> Result<TableId> {
@@ -591,14 +614,14 @@ mod tests {
                     })
                 }
             }
-            fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
+            fn table_def(&self, table: TableId) -> Result<alloc::sync::Arc<TableDef>> {
                 if table == self.base.id {
-                    Ok(std::sync::Arc::new(self.base.clone()))
+                    Ok(alloc::sync::Arc::new(self.base.clone()))
                 } else {
                     Err(Error::UnknownTable { table })
                 }
             }
-            fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+            fn view_def(&self, name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
                 self.views.get(&name.to_ascii_lowercase()).cloned()
             }
         }
@@ -623,7 +646,7 @@ mod tests {
             let next = format!("v{}", level + 1);
             views.insert(
                 name.clone(),
-                std::sync::Arc::new(rizzdb_core::ViewDef {
+                alloc::sync::Arc::new(rizzdb_core::ViewDef {
                     name,
                     sql: format!("SELECT a.id FROM {next} a JOIN {next} b ON a.id = b.id"),
                     columns: vec![("id".to_owned(), DataType::Int64)],
@@ -633,7 +656,7 @@ mod tests {
         }
         views.insert(
             "v14".to_owned(),
-            std::sync::Arc::new(rizzdb_core::ViewDef {
+            alloc::sync::Arc::new(rizzdb_core::ViewDef {
                 name: "v14".to_owned(),
                 sql: "SELECT id FROM base".to_owned(),
                 columns: vec![("id".to_owned(), DataType::Int64)],

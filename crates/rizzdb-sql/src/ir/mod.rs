@@ -5,7 +5,11 @@
 //! `binder`, `expr_eval`, `vec_expr`, and `subquery` with one integer-indexed (`ScopeId`,
 //! `SlotId`, `ColumnBinding`) frontend representation.
 
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
@@ -48,8 +52,8 @@ pub enum JoinKind {
     Anti,
 }
 
-impl std::fmt::Display for JoinKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for JoinKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Inner => f.write_str("Inner"),
             Self::Left => f.write_str("Left"),
@@ -72,8 +76,8 @@ pub enum SetOp {
     Except,
 }
 
-impl std::fmt::Display for SetOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SetOp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Union => f.write_str("UNION"),
             Self::Intersect => f.write_str("INTERSECT"),
@@ -114,7 +118,7 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     resources: Option<&'a dyn rizzdb_core::ctx::Resources>,
     next_scope_id: u32,
     scope_stack: Vec<BindScope>,
-    cte_schemas: FxMap<String, std::sync::Arc<[(String, DataType)]>>,
+    cte_schemas: FxMap<String, alloc::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
     view_stack: Vec<String>,
     view_expansions: usize,
@@ -405,7 +409,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if r.table.is_none() && !entry.coalesce_with.is_empty() {
                     let expr = entry.to_expr(depth);
                     let outer = if depth > 0 {
-                        std::iter::once(entry.binding)
+                        core::iter::once(entry.binding)
                             .chain(entry.coalesce_with.iter().copied())
                             .map(|mut b| {
                                 b.depth = depth;

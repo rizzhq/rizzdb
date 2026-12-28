@@ -1,8 +1,12 @@
 //! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::hash::FxMap;
-use std::ops::Bound;
-use std::sync::Arc;
+use alloc::sync::Arc;
+use core::ops::Bound;
 
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, RowId};
@@ -153,7 +157,7 @@ impl Dict {
     pub fn build_lookup(dict: &[Arc<str>]) -> Arc<[u32]> {
         let cap = (dict.len().saturating_mul(2)).next_power_of_two().max(16);
         let mask = cap - 1;
-        let mut table: Arc<[u32]> = std::iter::repeat_n(u32::MAX, cap).collect();
+        let mut table: Arc<[u32]> = core::iter::repeat_n(u32::MAX, cap).collect();
         let slice = Arc::get_mut(&mut table).expect("fresh Arc<[u32]> is unique");
         for (i, s) in dict.iter().enumerate() {
             let mut slot = dict_hash(s) & mask;
@@ -510,7 +514,7 @@ impl Column {
     /// that `value` is `NULL` or admitted by this column's logical [`DataType`] (catching both
     /// cross-physical-type and same-width logical mismatches without panicking).
     #[inline]
-    pub fn try_push(&mut self, value: &Value) -> std::result::Result<(), String> {
+    pub fn try_push(&mut self, value: &Value) -> core::result::Result<(), String> {
         if *value != Value::Null && !self.data_type.admits(value) {
             return Err(format!(
                 "row slot value {value:?} does not match column type {:?}",
@@ -829,7 +833,7 @@ impl Column {
     /// # Panics
     ///
     /// If `r` is not within `0..src.len()`, or the physical types differ.
-    pub fn append(&mut self, src: &Column, r: std::ops::Range<usize>) {
+    pub fn append(&mut self, src: &Column, r: core::ops::Range<usize>) {
         debug_assert_eq!(self.data_type, src.data_type, "same type");
         assert!(
             r.start <= r.end && r.end <= src.len(),

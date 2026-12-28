@@ -1,7 +1,11 @@
 //! Primary-key ranges (ranges of encoded keys, ADR-0025 decision 4) and ordered-index ranges
 //! (ADR-0029: [`KeyRange::index`]).
 
-use std::ops::Bound;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::ops::Bound;
 
 use crate::error::{Error, Result};
 use crate::key::{IndexColumn, Key, key_column_error};
@@ -465,7 +469,7 @@ mod tests {
     use Bound::{Excluded, Included, Unbounded};
 
     mod encoded {
-        use std::collections::BTreeSet;
+        use alloc::collections::BTreeSet;
 
         use proptest::prelude::*;
 
@@ -638,7 +642,7 @@ mod tests {
     mod index {
         use proptest::prelude::*;
 
-        use std::ops::RangeBounds;
+        use core::ops::RangeBounds;
 
         use super::*;
         use crate::ids::RowId;
@@ -735,7 +739,7 @@ mod tests {
             assert!(matches!(
                 KeyRange::index(
                     &[c],
-                    std::slice::from_ref(&one),
+                    core::slice::from_ref(&one),
                     Bound::Included(&one),
                     Bound::Unbounded
                 ),

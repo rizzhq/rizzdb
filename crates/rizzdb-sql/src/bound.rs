@@ -7,6 +7,9 @@
 //! type ([`check_final_types`]): execution never repairs a type from the values it meets
 //! (target architecture principles 1 and 2).
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::{Box, String, ToOwned, Vec, format, vec};
+
 use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::coercion::bind_and_coerce_select;
@@ -159,7 +162,8 @@ impl Parsed {
     /// A conservative estimate of the heap bytes this statement holds, for memory budgets.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(crate::estimate::estimate_stmt_bytes(&self.stmt))
+        core::mem::size_of::<Self>()
+            .saturating_add(crate::estimate::estimate_stmt_bytes(&self.stmt))
     }
 
     /// For an `UPDATE` or `DELETE`: the statement with the integer, text and boolean literals it
@@ -206,7 +210,7 @@ impl Parsed {
                         | Value::Bool(_)
                 )
             {
-                literals.push(std::mem::replace(v, Value::Null));
+                literals.push(core::mem::replace(v, Value::Null));
                 *e = SqlExpr::Param(first + literals.len());
             }
         };
@@ -257,7 +261,7 @@ pub struct BoundDelete {
     /// The table.
     pub table: rizzdb_core::TableId,
     /// Its definition in the catalog the statement was bound against.
-    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    pub def: alloc::sync::Arc<rizzdb_core::TableDef>,
     /// `SELECT * FROM table WHERE ...`, coerced like a query.
     pub target: BoundSelect,
     /// The `RETURNING` list over each removed row.
@@ -273,7 +277,7 @@ pub struct BoundUpdate {
     /// The table.
     pub table: rizzdb_core::TableId,
     /// Its definition in the catalog the statement was bound against.
-    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    pub def: alloc::sync::Arc<rizzdb_core::TableDef>,
     /// `SELECT * FROM table WHERE ...`, coerced like a query.
     pub target: BoundSelect,
     /// Each assigned column and its new value, in statement order.
@@ -292,7 +296,7 @@ pub struct BoundInsert {
     /// The table.
     pub table: rizzdb_core::TableId,
     /// Its definition in the catalog the statement was bound against.
-    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    pub def: alloc::sync::Arc<rizzdb_core::TableDef>,
     /// The columns the source fills, in order.
     pub slots: Vec<rizzdb_core::ColumnId>,
     /// Optional `OVERRIDING {SYSTEM | USER} VALUE` modifier.
@@ -517,7 +521,7 @@ pub fn bind_view_definition(
         }
     }
     // Splice right-to-left so earlier byte offsets stay valid.
-    expansions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    expansions.sort_by_key(|a| core::cmp::Reverse(a.0));
     let mut expanded_sql = sql.to_owned();
     let mut last_start = usize::MAX;
     for (start, end, replacement) in expansions {
@@ -569,7 +573,7 @@ fn target_select(
 type Target<X> = (
     BoundSelect,
     rizzdb_core::TableId,
-    std::sync::Arc<rizzdb_core::TableDef>,
+    alloc::sync::Arc<rizzdb_core::TableDef>,
     X,
     Vec<DataType>,
 );
@@ -1292,7 +1296,7 @@ fn finalize_select(bs: &mut BoundSelect) {
             && p.data_type.decimal_scale_ge(dt)
         {
             let expr =
-                std::mem::replace(&mut p.expr, TypedExpr::Literal(Value::Null, ExprType::Null));
+                core::mem::replace(&mut p.expr, TypedExpr::Literal(Value::Null, ExprType::Null));
             p.expr = TypedExpr::Cast {
                 expr: Box::new(expr),
                 target: rizzdb_core::CastTarget::scalar(p.data_type),
@@ -1695,8 +1699,8 @@ fn expr_has_locking(e: &crate::parser::SqlExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
     use rizzdb_core::{ColumnDef, ColumnId, TableDef, TableId, TableStorage};
-    use std::sync::Arc;
 
     /// One table `t(id Int64, price Decimal(10, 2), tag Text)`.
     struct OneTable(Arc<TableDef>);
@@ -1799,7 +1803,7 @@ mod tests {
     #[test]
     fn union_arms_have_the_column_type() {
         let q = query("SELECT 1 UNION SELECT 1.0", &[]).unwrap();
-        for arm in std::iter::once(&q.select).chain(q.select.unions.iter().map(|u| &u.select)) {
+        for arm in core::iter::once(&q.select).chain(q.select.unions.iter().map(|u| &u.select)) {
             assert_eq!(arm.projections[0].expr.data_type(), Some(q.columns[0].1));
         }
     }

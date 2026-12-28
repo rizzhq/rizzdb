@@ -19,17 +19,24 @@
 //! All accounting uses lock-free atomics so any layer (including inside `CommitSection`, `Drop`,
 //! and `loom`/`shuttle` schedules) can update counters in O(1) without introducing lock ranks.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use ::alloc::sync::Arc;
+#[cfg(not(loom))]
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-#[cfg(not(loom))]
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 pub mod alloc;
 pub mod collections;
+pub use alloc::{AccountingAlloc, AccountingBuf, AccountingVec, TrackedBuf, TrackedVec};
+#[cfg(feature = "std")]
 pub use alloc::{
-    AccountingAlloc, AccountingBuf, AccountingVec, CountingAlloc, QueryAllocPauseGuard,
-    QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedBuf, TrackedVec,
+    CountingAlloc, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats,
 };
 pub use collections::{
     TrackedArc, TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter,
@@ -369,11 +376,13 @@ impl MemorySnapshot {
 }
 
 /// Callback invoked outside `CommitSection` to reconcile evictable caches against their share.
+#[cfg(feature = "std")]
 pub type ReclaimHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Callback returning live process-wide allocated bytes (for example `CountingAlloc::live()` in
 /// `rizzdb-server`), used for drift telemetry (`rizzdb_memory_untracked_bytes`) and optional soft
 /// admission control (`ADR-0113`).
+#[cfg(feature = "std")]
 pub type ProcessAllocatedHook = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Engine-wide lock-free memory manager enforcing fixed shares across caches, write buffers,
@@ -388,29 +397,34 @@ pub struct MemoryManager {
     peak_total: AtomicU64,
     active_consumers: [AtomicUsize; MemoryClass::COUNT],
     reclaims: AtomicU64,
+    #[cfg(feature = "std")]
     reclaim_hook: OnceLock<ReclaimHook>,
+    #[cfg(feature = "std")]
     process_allocated_hook: OnceLock<ProcessAllocatedHook>,
     soft_process_limit: AtomicU64,
     /// Transient extra headroom requested during a soft-limit reclaim pass so
     /// [`Self::cache_target`] shrinks evictable caches enough to admit the pending reservation.
     soft_reclaim_pressure: AtomicU64,
+    #[cfg(feature = "std")]
     reclaiming: AtomicBool,
     fail_allocations: AtomicBool,
 }
 
-impl std::fmt::Debug for MemoryManager {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for MemoryManager {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MemoryManager")
             .field("snapshot", &self.snapshot())
             .finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "std")]
 struct ReclaimReset<'a> {
     reclaiming: &'a AtomicBool,
     pressure: &'a AtomicU64,
 }
 
+#[cfg(feature = "std")]
 impl Drop for ReclaimReset<'_> {
     fn drop(&mut self) {
         self.pressure.store(0, Ordering::Release);
@@ -436,16 +450,19 @@ impl MemoryManager {
         Arc::new(Self {
             total_budget,
             shares,
-            used: std::array::from_fn(|_| AtomicI64::new(0)),
+            used: core::array::from_fn(|_| AtomicI64::new(0)),
             total_used: AtomicI64::new(0),
-            peak: std::array::from_fn(|_| AtomicU64::new(0)),
+            peak: core::array::from_fn(|_| AtomicU64::new(0)),
             peak_total: AtomicU64::new(0),
-            active_consumers: std::array::from_fn(|_| AtomicUsize::new(0)),
+            active_consumers: core::array::from_fn(|_| AtomicUsize::new(0)),
             reclaims: AtomicU64::new(0),
+            #[cfg(feature = "std")]
             reclaim_hook: OnceLock::new(),
+            #[cfg(feature = "std")]
             process_allocated_hook: OnceLock::new(),
             soft_process_limit: AtomicU64::new(0),
             soft_reclaim_pressure: AtomicU64::new(0),
+            #[cfg(feature = "std")]
             reclaiming: AtomicBool::new(false),
             fail_allocations: AtomicBool::new(false),
         })
@@ -506,18 +523,20 @@ impl MemoryManager {
 
     /// Registers the cache-reclamation hook invoked when the cache exceeds its own fixed share
     /// or when the optional soft process limit is reached. Subsequent calls are ignored.
+    #[cfg(feature = "std")]
     pub fn set_reclaim_hook(&self, hook: ReclaimHook) {
         let _ = self.reclaim_hook.set(hook);
     }
 
     /// Registers an optional callback reporting live process-wide allocated bytes (for example
     /// `CountingAlloc::live()` in `rizzdb-server`, `ADR-0113`). Subsequent calls are ignored.
+    #[cfg(feature = "std")]
     pub fn set_process_allocated_hook(&self, hook: ProcessAllocatedHook) {
         let _ = self.process_allocated_hook.set(hook);
     }
 
     /// Sets the optional soft admission-control ceiling on live process-wide allocated bytes
-    /// (`0` disables the ceiling). When enabled alongside a [`ProcessAllocatedHook`], bounded
+    /// (`0` disables the ceiling). When enabled alongside a `ProcessAllocatedHook`, bounded
     /// reservations trigger cache reclaim and then reject cleanly with
     /// [`Error::MemoryBudgetExceeded`] before live allocated memory crosses `limit_bytes`
     /// (`ADR-0113`).
@@ -533,12 +552,19 @@ impl MemoryManager {
         self.soft_process_limit.load(Ordering::Acquire)
     }
 
-    /// Current live process-wide allocated bytes from the installed [`ProcessAllocatedHook`],
+    /// Current live process-wide allocated bytes from the installed `ProcessAllocatedHook`,
     /// or `None` when no hook is installed.
     #[inline]
     #[must_use]
     pub fn process_allocated_bytes(&self) -> Option<u64> {
-        self.process_allocated_hook.get().map(|hook| hook())
+        #[cfg(feature = "std")]
+        {
+            self.process_allocated_hook.get().map(|hook| hook())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            None
+        }
     }
 
     /// Live untracked bytes (`process_allocated_bytes - total_used`, saturating at `0`), or `0`
@@ -600,7 +626,7 @@ impl MemoryManager {
     /// Point-in-time snapshot of all class shares, live usage, peaks, and optional allocator drift.
     #[must_use]
     pub fn snapshot(&self) -> MemorySnapshot {
-        let used = std::array::from_fn(|i| clamp_non_neg(self.used[i].load(Ordering::Relaxed)));
+        let used = core::array::from_fn(|i| clamp_non_neg(self.used[i].load(Ordering::Relaxed)));
         let total_used = used.iter().copied().fold(0u64, u64::saturating_add);
         let process_allocated_bytes = self.process_allocated_bytes();
         let untracked_bytes =
@@ -609,7 +635,7 @@ impl MemoryManager {
             total_budget: self.total_budget,
             shares: self.shares.as_array(),
             used,
-            peak: std::array::from_fn(|i| self.peak[i].load(Ordering::Relaxed)),
+            peak: core::array::from_fn(|i| self.peak[i].load(Ordering::Relaxed)),
             peak_total: self.peak_total.load(Ordering::Relaxed),
             reclaims: self.reclaims.load(Ordering::Relaxed),
             process_allocated_bytes,
@@ -694,24 +720,29 @@ impl MemoryManager {
     }
 
     fn reclaim_with_pressure(&self, needed_bytes: u64) {
-        let Some(hook) = self.reclaim_hook.get() else {
-            return;
-        };
-        if self
-            .reclaiming
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        #[cfg(not(feature = "std"))]
+        let _ = needed_bytes;
+        #[cfg(feature = "std")]
         {
-            return;
+            let Some(hook) = self.reclaim_hook.get() else {
+                return;
+            };
+            if self
+                .reclaiming
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            self.soft_reclaim_pressure
+                .store(needed_bytes, Ordering::Release);
+            let _reset = ReclaimReset {
+                reclaiming: &self.reclaiming,
+                pressure: &self.soft_reclaim_pressure,
+            };
+            self.reclaims.fetch_add(1, Ordering::Relaxed);
+            hook();
         }
-        self.soft_reclaim_pressure
-            .store(needed_bytes, Ordering::Release);
-        let _reset = ReclaimReset {
-            reclaiming: &self.reclaiming,
-            pressure: &self.soft_reclaim_pressure,
-        };
-        self.reclaims.fetch_add(1, Ordering::Relaxed);
-        hook();
     }
 
     /// Triggers [`Self::reclaim`] only when evictable caches themselves exceed their own fixed

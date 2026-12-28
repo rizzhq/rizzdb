@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["std"]
+# Enables OS/std hooks (`profile`, `CountingAlloc<System>`, `QueryAllocScope`, `OnceLock` hooks,
+# `io::Write`). Disabled under `--no-default-features` to verify `#![no_std]` + `alloc`.
+std = []
 # `Column::push` checks that each value is admitted by its column's type in release builds too
 # (the type and value agreement oracle; enabled by `rizzdb-query`'s `testing`).
 type-oracle = []

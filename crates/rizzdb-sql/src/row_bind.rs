@@ -5,6 +5,10 @@
 //! rules of `SELECT`. The clause restrictions (no column outside the row, no aggregate, no
 //! subquery, parameters only where allowed) are checked here, once, for every DML clause.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Result, TableDef};
 
 use crate::coercion::TypeCoercer;
@@ -91,7 +95,7 @@ impl BoundRowExpr {
 /// The binder scope of one row, built once and reused for every expression of a statement.
 pub struct RowBinder<'a> {
     scope: RowScope<'a>,
-    bind_scope: std::cell::RefCell<BindScope>,
+    bind_scope: core::cell::RefCell<BindScope>,
     /// The column id of each target slot (the `EXCLUDED` slots follow, in the same order).
     ids: Vec<ColumnId>,
 }
@@ -154,7 +158,7 @@ impl<'a> RowBinder<'a> {
         };
         Ok(Self {
             scope,
-            bind_scope: std::cell::RefCell::new(bind_scope),
+            bind_scope: core::cell::RefCell::new(bind_scope),
             ids,
         })
     }

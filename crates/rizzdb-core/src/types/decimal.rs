@@ -1,6 +1,10 @@
 //! Exact base-10 [`Decimal`] arithmetic, scaling, parsing, and formatting (`ADR-0026`).
 
-use std::fmt;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::fmt;
 
 use crate::error::{Error, Result};
 
@@ -378,7 +382,7 @@ impl Decimal {
         }
         self.to_string()
             .parse::<f64>()
-            .unwrap_or_else(|_| u as f64 / 10_f64.powi(i32::from(scale)))
+            .unwrap_or_else(|_| u as f64 / crate::f64_math::pow10_i32(i32::from(scale)))
     }
 
     /// Normalizes a scientific-notation decimal string (`[-+][digits][.digits][eE][+-]?digits`)
@@ -518,7 +522,7 @@ impl Decimal {
         let mut units: i128 = 0;
         let padded = frac
             .bytes()
-            .chain(std::iter::repeat(b'0'))
+            .chain(core::iter::repeat(b'0'))
             .take(usize::from(scale));
         for b in int.bytes().chain(padded) {
             units = units
@@ -576,7 +580,7 @@ impl Decimal {
         let kept_frac = frac_raw
             .bytes()
             .take(target_scale)
-            .chain(std::iter::repeat(b'0'))
+            .chain(core::iter::repeat(b'0'))
             .take(target_scale);
         for b in int_trimmed.bytes().chain(kept_frac) {
             units = units
@@ -992,7 +996,7 @@ impl Decimal {
     /// truncated payload, out-of-range digits) or [`Error::NumericOverflow`] if the value exceeds
     /// 38 decimal digits.
     pub fn decode_pg_binary(bytes: &[u8]) -> Result<Decimal> {
-        use std::fmt::Write as _;
+        use core::fmt::Write as _;
 
         const NUMERIC_POS: u16 = 0x0000;
         const NUMERIC_NEG: u16 = 0x4000;
@@ -1183,7 +1187,7 @@ impl Decimal {
 
     /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=38`)
     /// without intermediate overflow (`ADR-0026`).
-    pub fn cmp_mixed(self, other: Decimal) -> std::cmp::Ordering {
+    pub fn cmp_mixed(self, other: Decimal) -> core::cmp::Ordering {
         let a_u = self.units();
         let b_u = other.units();
         if self.scale == other.scale {

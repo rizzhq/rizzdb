@@ -1,5 +1,9 @@
 //! `SELECT`, `WITH`, set-operation, `FROM`/`JOIN`, and table-reference parsing.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 impl<'a> Parser<'a> {
@@ -104,7 +108,7 @@ impl<'a> Parser<'a> {
                     && let Some((_, _, last_rhs)) = out.last_mut()
                 {
                     if has_branch_modifiers(last_rhs) {
-                        let prev = std::mem::replace(last_rhs, wrap_as_derived_placeholder());
+                        let prev = core::mem::replace(last_rhs, wrap_as_derived_placeholder());
                         *last_rhs = wrap_as_derived(prev);
                     }
                     last_rhs.unions.push((SetOp::Intersect, all, rhs));
@@ -308,8 +312,8 @@ impl<'a> Parser<'a> {
                 || first.limit_expr.is_some()
                 || first.offset_expr.is_some())
         {
-            let outer_ctes = std::mem::take(&mut first.ctes);
-            let outer_rec = std::mem::replace(&mut first.recursive, false);
+            let outer_ctes = core::mem::take(&mut first.ctes);
+            let outer_rec = core::mem::replace(&mut first.recursive, false);
             *first = wrap_as_derived(*first);
             first.ctes = outer_ctes;
             first.recursive = outer_rec;

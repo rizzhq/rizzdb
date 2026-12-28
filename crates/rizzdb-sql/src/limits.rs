@@ -6,6 +6,10 @@
 //! tree, within a small stack, and keep the work a statement can ask for proportional to its
 //! text (cf. SQLite's `SQLITE_MAX_*` and PostgreSQL's `check_stack_depth()`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{Error, Result};
 
 /// One bound on a statement's shape.
@@ -336,7 +340,7 @@ mod tests {
             fn table_def(
                 &self,
                 table: rizzdb_core::TableId,
-            ) -> rizzdb_core::Result<std::sync::Arc<rizzdb_core::TableDef>> {
+            ) -> rizzdb_core::Result<alloc::sync::Arc<rizzdb_core::TableDef>> {
                 Err(Error::UnknownTable { table })
             }
         }

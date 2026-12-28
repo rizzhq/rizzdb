@@ -1,5 +1,9 @@
 //! [`DataType`] PostgreSQL OID/typmod metadata, wire codecs, and coercion/pushdown rules (`ADR-0026`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 #[cfg(doc)]
 use crate::error::Error;
 use crate::error::Result;

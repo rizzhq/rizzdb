@@ -646,6 +646,7 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-seed",
  "rizzdb-sync",
+ "rizzdb-wire",
  "roaring",
  "zerocopy",
 ]
@@ -663,6 +664,7 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-model",
  "rizzdb-seed",
+ "rizzdb-wire",
  "rustix",
  "shuttle",
  "stats_alloc",
@@ -681,6 +683,7 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-lsm",
  "rizzdb-seed",
+ "rizzdb-wire",
  "stats_alloc",
  "zerocopy",
 ]
@@ -793,6 +796,13 @@ dependencies = [
  "roaring",
  "shuttle",
  "stats_alloc",
+]
+
+[[package]]
+name = "rizzdb-wire"
+version = "0.1.0"
+dependencies = [
+ "zerocopy",
 ]
 
 [[package]]

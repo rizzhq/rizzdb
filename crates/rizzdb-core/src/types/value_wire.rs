@@ -1,5 +1,9 @@
 //! [`Value`] PostgreSQL text/binary encoding, physical mapping, and SQL ordering/hashing (`ADR-0026`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::value::{F64, Value};
 
@@ -196,19 +200,27 @@ impl Value {
 
     /// Appends `self` in PostgreSQL v3 text wire format to `out`, returning `false` for SQL `NULL`.
     pub fn write_pg_text(&self, out: &mut Vec<u8>) -> bool {
-        use std::io::Write as _;
+        struct VecFmt<'a>(&'a mut Vec<u8>);
+        impl core::fmt::Write for VecFmt<'_> {
+            #[inline]
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+        use core::fmt::Write as _;
         match self {
             Value::Null => return false,
             Value::Bool(true) => out.push(b't'),
             Value::Bool(false) => out.push(b'f'),
             Value::Int16(n) => {
-                let _ = write!(out, "{n}");
+                let _ = write!(VecFmt(out), "{n}");
             }
             Value::Int32(n) => {
-                let _ = write!(out, "{n}");
+                let _ = write!(VecFmt(out), "{n}");
             }
             Value::Int64(n) => {
-                let _ = write!(out, "{n}");
+                let _ = write!(VecFmt(out), "{n}");
             }
             Value::Float32(f) => {
                 out.extend_from_slice(format_pg_f32(f.get()).as_bytes());
@@ -219,10 +231,10 @@ impl Value {
             Value::Text(s) => out.extend_from_slice(s.as_bytes()),
             Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
             Value::Decimal(d) => {
-                let _ = write!(out, "{d}");
+                let _ = write!(VecFmt(out), "{d}");
             }
             Value::Date(d) => {
-                let _ = write!(out, "{d}");
+                let _ = write!(VecFmt(out), "{d}");
             }
             Value::Timestamp(t) => {
                 out.extend_from_slice(t.format_pg().as_bytes());
@@ -503,7 +515,7 @@ impl Value {
     ///
     /// Returns `Error::InvalidQuery` when `self` and `other` are non-NULL values of incompatible
     /// [`TypeKind`]s.
-    pub fn sql_cmp_mixed(&self, other: &Self) -> Result<Option<std::cmp::Ordering>> {
+    pub fn sql_cmp_mixed(&self, other: &Self) -> Result<Option<core::cmp::Ordering>> {
         if *self == Value::Null || *other == Value::Null {
             return Ok(None);
         }
@@ -517,7 +529,7 @@ impl Value {
             return Ok(cmp_i64_f64(i, f));
         }
         if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
-            return Ok(cmp_i64_f64(i, f).map(std::cmp::Ordering::reverse));
+            return Ok(cmp_i64_f64(i, f).map(core::cmp::Ordering::reverse));
         }
         if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
             let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
@@ -567,7 +579,7 @@ impl Value {
     /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s and
     /// cross-numeric values numerically while falling back to `Ord::cmp` for all other variants
     /// (`ADR-0026`).
-    pub fn sql_order_cmp(&self, other: &Self) -> std::cmp::Ordering {
+    pub fn sql_order_cmp(&self, other: &Self) -> core::cmp::Ordering {
         if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
             return a.cmp(&b);
         }
@@ -583,12 +595,12 @@ impl Value {
             return d.cmp_mixed(id);
         }
         if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
-            return cmp_i64_f64(i, f).unwrap_or(std::cmp::Ordering::Equal);
+            return cmp_i64_f64(i, f).unwrap_or(core::cmp::Ordering::Equal);
         }
         if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
             return cmp_i64_f64(i, f)
-                .map(std::cmp::Ordering::reverse)
-                .unwrap_or(std::cmp::Ordering::Equal);
+                .map(core::cmp::Ordering::reverse)
+                .unwrap_or(core::cmp::Ordering::Equal);
         }
         if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
             return cmp_decimal_f64(*d, f);
@@ -635,16 +647,16 @@ impl Value {
             return d.canonical_key() == (0, i128::from(i));
         }
         if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
-            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+            return cmp_i64_f64(i, f) == Some(core::cmp::Ordering::Equal);
         }
         if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
-            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+            return cmp_i64_f64(i, f) == Some(core::cmp::Ordering::Equal);
         }
         if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
-            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == core::cmp::Ordering::Equal;
         }
         if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
-            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == core::cmp::Ordering::Equal;
         }
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
@@ -664,8 +676,8 @@ impl Value {
     /// Scale- and numeric-representation-invariant hash consistent with [`Self::sql_set_eq`] for
     /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`ADR-0026`).
     #[allow(clippy::cast_precision_loss)]
-    pub fn sql_set_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use std::hash::Hash;
+    pub fn sql_set_hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        use core::hash::Hash;
         match self {
             Value::Int16(i) => {
                 0xDE_u8.hash(state);

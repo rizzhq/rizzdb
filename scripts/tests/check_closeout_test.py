@@ -61,6 +61,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "rustdoc (all features)",
                 "cargo check (release demo-shop)",
                 "cargo check (experimental)",
+                "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
                 "nextest (ci)",
@@ -89,6 +90,11 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("package(rizzdb-query) & test(sql::spill)", spill_cmd)
         for skipped in ("diff", "slow", "column_scan"):
             self.assertNotIn(skipped, cmd)
+        cmd, env = by_label["cargo check (no_std)"]
+        self.assertEqual(env["RUSTFLAGS"], "-D warnings")
+        self.assertIn("--no-default-features", cmd)
+        for pkg in mod.NO_STD_CRATES:
+            self.assertIn(pkg, cmd)
         cmd, env = by_label["cargo check (loom)"]
         self.assertEqual(env["RUSTFLAGS"], "--cfg loom -D warnings")
         for pkg in mod.LOOM_CRATES:
@@ -123,7 +129,12 @@ class CheckCloseoutTests(unittest.TestCase):
             ["xtask check-disallowed", "xtask count-lines", "xtask health --check"], wave_sets
         )
         self.assertIn(
-            ["cargo check (experimental)", "cargo check (loom)", "cargo test (shuttle --no-run)"],
+            [
+                "cargo check (experimental)",
+                "cargo check (no_std)",
+                "cargo check (loom)",
+                "cargo test (shuttle --no-run)",
+            ],
             wave_sets,
         )
         self.assertIn(["cargo test (shuttle)", "bench-smoke (quick)", "compat smoke"], wave_sets)
@@ -187,6 +198,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "rustdoc (all features)",
                 "cargo check (release demo-shop)",
                 "cargo check (experimental)",
+                "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
                 "nextest (ci --no-run)",

@@ -1,5 +1,9 @@
 //! Row lock modes and wait policies (`ADR-0082`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 /// Lock mode for a row or table lock (`ADR-0082`).
 ///
 /// The four SQL locking strengths map to two modes:

@@ -1,6 +1,10 @@
 //! Scope and column-binding types (`BindScope`, `ColumnBinding`, `ExprType`) — single
 //! authority for `FROM`/`JOIN` scoping rules (`ADR-0068`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 /// Logical scope identifier allocated monotonically by [`SqlBinder`] within a bound query tree.
@@ -303,7 +307,7 @@ impl BindScope {
         &mut self,
         qualifier: Option<String>,
         cols: Vec<(String, DataType)>,
-    ) -> Result<std::ops::Range<usize>> {
+    ) -> Result<core::ops::Range<usize>> {
         let slots = self.push_cols(qualifier, cols, |_| false)?;
         self.star_order.extend(slots.clone());
         Ok(slots)
@@ -418,7 +422,7 @@ impl BindScope {
     /// Stamps base catalog `(TableId, ColumnId)` origins onto `slots` from `def`'s live columns.
     pub(crate) fn stamp_origins(
         &mut self,
-        slots: std::ops::Range<usize>,
+        slots: core::ops::Range<usize>,
         table_id: TableId,
         def: &TableDef,
     ) {
@@ -450,7 +454,7 @@ impl BindScope {
         qualifier: Option<String>,
         cols: Vec<(String, DataType)>,
         shadow: impl Fn(usize) -> bool,
-    ) -> Result<std::ops::Range<usize>> {
+    ) -> Result<core::ops::Range<usize>> {
         let start = self.entries.len();
         crate::Limit::Columns.check(start.saturating_add(cols.len()), || "query".into())?;
         self.entries.reserve(cols.len());
@@ -561,7 +565,7 @@ pub fn resolve_flat(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinedItem {
     /// The item's slots.
-    pub slots: std::ops::Range<usize>,
+    pub slots: core::ops::Range<usize>,
     /// For `NATURAL`, the `(left slot, right slot)` of each common column.
     pub natural_pairs: Vec<(usize, usize)>,
 }

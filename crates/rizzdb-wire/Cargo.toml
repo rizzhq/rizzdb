@@ -1,0 +1,15 @@
+[package]
+name = "rizzdb-wire"
+version.workspace = true
+description = "Pure no_std, zero-allocation binary wire decoders, BloomView, and MVCC visibility kernels for RizzDB."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zerocopy.workspace = true
+
+[lints]
+workspace = true

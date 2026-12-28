@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
+rizzdb-wire.workspace = true
 zerocopy.workspace = true
 
 # Phase 11, folded in from `rizzdb-column` in Phase 29b: the delta log's atomics and set-once

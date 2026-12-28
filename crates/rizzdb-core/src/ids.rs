@@ -3,7 +3,11 @@
 //! Every identifier is a distinct type so that, for example, a [`TxnId`] can never be compared
 //! with or used as a [`Timestamp`]. Raw integers appear only as fields inside these types.
 
-use std::fmt;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::fmt;
 
 macro_rules! id_newtype {
     ($(#[$doc:meta])* $name:ident($inner:ty)) => {

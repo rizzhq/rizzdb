@@ -1,5 +1,9 @@
 //! `SELECT`, `WITH` CTE, `FROM`/`JOIN`, `GROUP BY`, `HAVING`, and `ORDER BY` binding.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -29,7 +33,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<Box<BoundSelect>> {
         self.check_bind_budget()?;
         let saved_ctes = self.cte_schemas.clone();
-        let saved_in_window = std::mem::replace(&mut self.in_window, false);
+        let saved_in_window = core::mem::replace(&mut self.in_window, false);
         let scope_id = self.alloc_scope_id();
 
         // Push this query's scope (initially empty so CTEs, FROM table functions, and derived
@@ -246,7 +250,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                 }
                 self.cte_schemas
-                    .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                    .insert(cte.name.clone(), alloc::sync::Arc::from(cols.clone()));
                 let mut bound_step = self.bind_select(&rec_step, params)?;
                 if bound_step.output_schema.len() != cols.len() {
                     return Err(Error::InvalidQuery {
@@ -282,7 +286,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 if widened {
                     self.cte_schemas
-                        .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                        .insert(cte.name.clone(), alloc::sync::Arc::from(cols.clone()));
                     bound_step = self.bind_select(&rec_step, params)?;
                     for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
                         propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
@@ -308,7 +312,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                 }
                 self.cte_schemas
-                    .insert(cte.name.clone(), std::sync::Arc::from(cols));
+                    .insert(cte.name.clone(), alloc::sync::Arc::from(cols));
                 bound_ctes.push(BoundCte {
                     name: cte.name.clone(),
                     recursive: false,
@@ -383,7 +387,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let saved_windows = if select.windows.is_empty() && self.window_defs.is_empty() {
             None
         } else {
-            let prev = std::mem::take(&mut self.window_defs);
+            let prev = core::mem::take(&mut self.window_defs);
             for (wname, wspec) in &select.windows {
                 if self.window_defs.contains_key(wname) {
                     self.window_defs = prev;
@@ -791,7 +795,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .get(col_idx)
                     .filter(|p| !is_untyped_text_literal(&p.expr))
                     .and_then(|p| p.expr.expr_type().as_data_type());
-                let branch_dts = std::iter::once(first_dt).chain(
+                let branch_dts = core::iter::once(first_dt).chain(
                     unions
                         .iter()
                         .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
@@ -997,7 +1001,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
         let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
         let scope = if let Some(top) = self.scope_stack.last_mut() {
-            std::mem::replace(top, BindScope::new(scope_id))
+            core::mem::replace(top, BindScope::new(scope_id))
         } else {
             BindScope::new(scope_id)
         };
@@ -1139,8 +1143,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let view_stmt = crate::parser::parse_select_only(&view.sql)?;
                 // Views bind in an isolated lexical scope: outer CTEs and outer query
                 // columns must never leak into a persisted view definition.
-                let saved_ctes = std::mem::take(&mut self.cte_schemas);
-                let saved_scopes = std::mem::take(&mut self.scope_stack);
+                let saved_ctes = core::mem::take(&mut self.cte_schemas);
+                let saved_scopes = core::mem::take(&mut self.scope_stack);
                 self.view_stack.push(key);
                 let bound_res = self.bind_select(&view_stmt, &mut []);
                 self.view_stack.pop();

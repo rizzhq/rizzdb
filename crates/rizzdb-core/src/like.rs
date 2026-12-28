@@ -1,5 +1,9 @@
 //! SQL `LIKE` pattern compilation and fast byte-level matching shared by query and storage layers.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{ColumnId, DataType, Error, Result, Value};
 
 /// A compiled SQL `LIKE` pattern (`%` = 0+ chars, `_` = 1 char; Unicode scalar values; no

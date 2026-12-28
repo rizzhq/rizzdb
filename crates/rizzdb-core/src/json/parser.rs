@@ -6,8 +6,12 @@
 //! semantics) for RFC 8259 acceptance, UTF-16 surrogate-pair unescaping, canonical string
 //! escaping, verbatim number preservation, and finite `f64` formatting.
 
-use std::borrow::Cow;
-use std::fmt::Write as _;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::borrow::Cow;
+use core::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::json::{JsonIndexEvent, JsonScalarRef};
@@ -280,7 +284,7 @@ pub(crate) fn write_json_str(out: &mut String, s: &str) {
                 HEX[(b & 0x0F) as usize],
             ];
             // Safe: all 6 bytes are ASCII.
-            if let Ok(seq) = std::str::from_utf8(&buf) {
+            if let Ok(seq) = core::str::from_utf8(&buf) {
                 out.push_str(seq);
             }
         }

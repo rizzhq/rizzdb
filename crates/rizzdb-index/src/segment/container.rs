@@ -190,106 +190,24 @@ impl SegWriter {
     }
 }
 
-/// Zero-copy, panic-free `.seg` header, footer, and block-trailer decoders (`ADR-0083`).
-#[deny(
-    clippy::indexing_slicing,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unreachable,
-    clippy::arithmetic_side_effects
-)]
+/// Zero-copy, panic-free `.seg` header, footer, and block-trailer decoders (`ADR-0083`), backed
+/// by the pure `#![no_std]` `rizzdb-wire` crate.
 pub mod wire {
-    use std::mem::size_of;
-
     use rizzdb_log::crc32c;
-    use zerocopy::byteorder::little_endian::{U32 as LeU32, U64 as LeU64};
-    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
-
-    use super::{FOOTER_LEN, FOOTER_MAGIC};
-
-    /// Exact 8-byte `.seg` header magic (`RZSEG\0\0\x01`).
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    pub struct SegHeaderWire {
-        /// 8-byte segment file magic.
-        pub magic: [u8; 8],
-    }
-    const _: () = assert!(size_of::<SegHeaderWire>() == 8);
-
-    /// Exact 48-byte `.seg` container trailer (`len - 48`).
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    pub struct SegFooterWire {
-        /// Byte offset of the metadata section.
-        pub meta_offset: LeU64,
-        /// Byte length of the metadata section.
-        pub meta_len: LeU32,
-        /// CRC-32C over the metadata payload.
-        pub meta_crc: LeU32,
-        /// Row count stored in this segment.
-        pub row_count: LeU64,
-        /// Maximum timestamp covered by this segment.
-        pub max_ts: LeU64,
-        /// Number of data blocks in this segment.
-        pub block_count: LeU32,
-        /// Family-specific 4-byte footer flags.
-        pub flags: [u8; 4],
-        /// 4-byte footer magic (`RZSF`).
-        pub magic: [u8; 4],
-        /// CRC-32C over bytes `0..44`.
-        pub footer_crc: LeU32,
-    }
-    const _: () = assert!(size_of::<SegFooterWire>() == FOOTER_LEN);
-
-    /// Exact 4-byte block CRC trailer appended to every `.seg` data block.
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    pub struct SegBlockTrailerWire {
-        /// CRC-32C over the preceding block payload bytes.
-        pub crc: LeU32,
-    }
-    const _: () = assert!(size_of::<SegBlockTrailerWire>() == 4);
-
-    /// Validates an 8-byte `.seg` header magic without panicking or allocating.
-    #[inline]
-    pub fn decode_seg_header<'a>(
-        bytes: &'a [u8],
-        expected_magic: &[u8; 8],
-    ) -> Result<&'a SegHeaderWire, &'static str> {
-        let hdr = SegHeaderWire::ref_from_bytes(bytes).map_err(|_| "bad header magic")?;
-        if &hdr.magic != expected_magic {
-            return Err("bad header magic");
-        }
-        Ok(hdr)
-    }
+    pub use rizzdb_wire::seg::{
+        SegBlockTrailerWire, SegFooterWire, SegHeaderWire, decode_seg_header,
+    };
 
     /// Validates a 48-byte `.seg` footer magic and CRC-32C without panicking or allocating.
     #[inline]
     pub fn decode_seg_footer(bytes: &[u8]) -> Result<(&SegFooterWire, u32), &'static str> {
-        let footer = SegFooterWire::ref_from_bytes(bytes).map_err(|_| "bad footer magic")?;
-        if footer.magic != FOOTER_MAGIC {
-            return Err("bad footer magic");
-        }
-        let body = bytes.get(..44).ok_or("bad footer magic")?;
-        let stored_crc = footer.footer_crc.get();
-        if crc32c(body) != stored_crc {
-            return Err("footer CRC mismatch");
-        }
-        Ok((footer, stored_crc))
+        rizzdb_wire::seg::decode_seg_footer_with_crc(bytes, crc32c)
     }
 
     /// Splits a `[payload || crc32c]` segment block and validates its 4-byte CRC trailer.
     #[inline]
     pub fn decode_crc_block(raw: &[u8], payload_len: usize) -> Result<&[u8], &'static str> {
-        let (payload, trailer_bytes) = raw
-            .split_at_checked(payload_len)
-            .ok_or("short read on segment block")?;
-        let trailer = SegBlockTrailerWire::ref_from_bytes(trailer_bytes)
-            .map_err(|_| "short read on segment block")?;
-        if trailer.crc.get() != crc32c(payload) {
-            return Err("block CRC mismatch");
-        }
-        Ok(payload)
+        rizzdb_wire::seg::decode_crc_block_with_crc(raw, payload_len, crc32c)
     }
 }
 

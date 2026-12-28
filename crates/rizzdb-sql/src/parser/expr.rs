@@ -1,5 +1,9 @@
 //! Expression precedence, comparison/predicate, operator, postfix, and `CASE` parsing.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 impl<'a> Parser<'a> {

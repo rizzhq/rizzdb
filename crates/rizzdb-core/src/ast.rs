@@ -2,6 +2,10 @@
 //! ADR-0010 typing rules. Planning and execution live in `rizzdb-query`; the reference evaluator
 //! lives in `rizzdb-model`, so the two evaluations stay independent without a circular dependency.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::ids::ColumnId;
 use crate::schema::{DataType, TableDef};
@@ -42,8 +46,8 @@ impl CmpOp {
     }
 
     /// Whether `ordering` (left vs right) satisfies the operator.
-    pub fn holds(self, ordering: std::cmp::Ordering) -> bool {
-        use std::cmp::Ordering::{Equal, Greater, Less};
+    pub fn holds(self, ordering: core::cmp::Ordering) -> bool {
+        use core::cmp::Ordering::{Equal, Greater, Less};
         match self {
             Self::Eq => ordering == Equal,
             Self::Ne => ordering != Equal,
@@ -102,7 +106,7 @@ pub enum Expr {
 impl Drop for Expr {
     fn drop(&mut self) {
         fn push_children(e: &mut Expr, stack: &mut Vec<Expr>) {
-            let take = |slot: &mut Expr| std::mem::replace(slot, Expr::Literal(Value::Null));
+            let take = |slot: &mut Expr| core::mem::replace(slot, Expr::Literal(Value::Null));
             match e {
                 Expr::Column(_) | Expr::Literal(_) => {}
                 Expr::Cmp(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
@@ -166,7 +170,7 @@ impl Expr {
     }
 }
 
-impl std::ops::Not for Expr {
+impl core::ops::Not for Expr {
     type Output = Expr;
     /// `NOT self`.
     fn not(self) -> Expr {
@@ -359,8 +363,8 @@ impl Order {
 
     /// Compares two values under this sort direction and `NULL` placement.
     #[inline]
-    pub fn cmp_values(self, a: &Value, b: &Value) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
+    pub fn cmp_values(self, a: &Value, b: &Value) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
         match (a, b) {
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Null, _) => {
@@ -697,7 +701,7 @@ pub enum BoundExpr {
         negated: bool,
     },
     /// `column IN (values)`: what an `OR` of equalities on one column simplifies to.
-    InList(std::sync::Arc<InList>),
+    InList(alloc::sync::Arc<InList>),
 }
 
 impl Drop for BoundExpr {
@@ -714,14 +718,14 @@ impl Drop for BoundExpr {
                     ..
                 } => {
                     let placeholder = BoundExpr::Literal(Value::Null);
-                    stack.push(std::mem::replace(a.as_mut(), placeholder));
-                    stack.push(std::mem::replace(
+                    stack.push(core::mem::replace(a.as_mut(), placeholder));
+                    stack.push(core::mem::replace(
                         b.as_mut(),
                         BoundExpr::Literal(Value::Null),
                     ));
                 }
                 BoundExpr::Not(inner) | BoundExpr::IsNull(inner) => {
-                    stack.push(std::mem::replace(
+                    stack.push(core::mem::replace(
                         inner.as_mut(),
                         BoundExpr::Literal(Value::Null),
                     ));
@@ -746,7 +750,10 @@ pub struct InList {
     values: Vec<Value>,
     has_null: bool,
     /// Built at the first batch: the planner's lists are never probed.
+    #[cfg(feature = "std")]
     ints: std::sync::OnceLock<Option<IntSet>>,
+    #[cfg(not(feature = "std"))]
+    ints: Option<IntSet>,
 }
 
 impl PartialEq for InList {
@@ -756,6 +763,19 @@ impl PartialEq for InList {
             == (other.column, other.data_type, other.has_null)
             && self.values == other.values
     }
+}
+
+fn build_int_set(values: &[Value]) -> Option<IntSet> {
+    let ints: Option<Vec<i64>> = values
+        .iter()
+        .map(|v| match v.physical() {
+            crate::Physical::I16(x) => Some(i64::from(x)),
+            crate::Physical::I32(x) => Some(i64::from(x)),
+            crate::Physical::I64(x) => Some(x),
+            _ => None,
+        })
+        .collect();
+    ints.filter(|v| !v.is_empty()).map(|v| IntSet::new(&v))
 }
 
 impl InList {
@@ -771,12 +791,17 @@ impl InList {
         let has_null = values.len() != before;
         values.sort();
         values.dedup();
+        #[cfg(not(feature = "std"))]
+        let ints = build_int_set(&values);
         Self {
             column,
             data_type,
             values,
             has_null,
+            #[cfg(feature = "std")]
             ints: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "std"))]
+            ints,
         }
     }
 
@@ -807,21 +832,16 @@ impl InList {
 
     /// The set of the values' integers, when every value is stored as one.
     pub fn ints(&self) -> Option<&IntSet> {
-        self.ints
-            .get_or_init(|| {
-                let ints: Option<Vec<i64>> = self
-                    .values
-                    .iter()
-                    .map(|v| match v.physical() {
-                        crate::Physical::I16(x) => Some(i64::from(x)),
-                        crate::Physical::I32(x) => Some(i64::from(x)),
-                        crate::Physical::I64(x) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                ints.filter(|v| !v.is_empty()).map(|v| IntSet::new(&v))
-            })
-            .as_ref()
+        #[cfg(feature = "std")]
+        {
+            self.ints
+                .get_or_init(|| build_int_set(&self.values))
+                .as_ref()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.ints.as_ref()
+        }
     }
 
     /// The same list over another column.
@@ -1099,8 +1119,8 @@ impl BoundExpr {
     }
 }
 
-impl std::fmt::Display for BoundExpr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for BoundExpr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Column(c, _) => write!(f, "#{}", c.get()),
             Self::Literal(v) => write!(f, "{v:?}"),
@@ -1399,7 +1419,7 @@ mod tests {
 
     #[test]
     fn order_nulls_semantics() {
-        use std::cmp::Ordering;
+        use core::cmp::Ordering;
         assert_eq!(Order::sql_default(false), Order::AscNullsLast);
         assert_eq!(Order::sql_default(true), Order::DescNullsFirst);
 

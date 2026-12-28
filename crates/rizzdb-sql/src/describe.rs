@@ -1,6 +1,10 @@
 //! Statement metadata description (`PreparedSql::describe`) for PostgreSQL Extended Query
 //! (`Describe`) and client drivers (`tokio-postgres`, `sqlx`, `psycopg`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::ast::AggFunc;
 use rizzdb_core::{DataType, Result};
 

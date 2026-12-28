@@ -6,6 +6,10 @@
 //! and counts against the statement's account, and the counts return when the budget drops,
 //! so the caller's own count of the finished buffer is not counted twice.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::ctx::SharedResources;
 use crate::{Batch, Column, ColumnVec, Result, Row, Value};
 
@@ -119,13 +123,13 @@ pub const VALUE_OVERHEAD: usize = 48;
 /// About the heap and inline bytes of one [`Value`].
 #[must_use]
 pub fn value_bytes(v: &Value) -> usize {
-    std::mem::size_of::<Value>().saturating_add(v.heap_bytes())
+    core::mem::size_of::<Value>().saturating_add(v.heap_bytes())
 }
 
 /// About the heap and inline bytes of a materialized row of `values`.
 #[must_use]
 pub fn values_bytes(values: &[Value]) -> usize {
-    std::mem::size_of::<Vec<Value>>().saturating_add(values.iter().map(value_bytes).sum::<usize>())
+    core::mem::size_of::<Vec<Value>>().saturating_add(values.iter().map(value_bytes).sum::<usize>())
 }
 
 /// About the bytes of one `(RowId, Row)` entry of a row buffer.
@@ -145,13 +149,13 @@ pub fn columns_bytes(cols: &[Column], rows: usize) -> usize {
         // includes the 16-byte column slot pointer plus `Arc` header and allocator rounding, so
         // `slot_bytes` is `0` to avoid double-counting the inline slice pointer.
         let (slot_bytes, heap): (usize, usize) = match col.data() {
-            ColumnVec::Bool(_) => (std::mem::size_of::<bool>(), 0),
-            ColumnVec::Int16(_) => (std::mem::size_of::<i16>(), 0),
-            ColumnVec::Int32(_) => (std::mem::size_of::<i32>(), 0),
-            ColumnVec::Float32(_) => (std::mem::size_of::<crate::F32>(), 0),
-            ColumnVec::Int64(_) => (std::mem::size_of::<i64>(), 0),
-            ColumnVec::Float64(_) => (std::mem::size_of::<crate::F64>(), 0),
-            ColumnVec::Int128(_) => (std::mem::size_of::<i128>(), 0),
+            ColumnVec::Bool(_) => (core::mem::size_of::<bool>(), 0),
+            ColumnVec::Int16(_) => (core::mem::size_of::<i16>(), 0),
+            ColumnVec::Int32(_) => (core::mem::size_of::<i32>(), 0),
+            ColumnVec::Float32(_) => (core::mem::size_of::<crate::F32>(), 0),
+            ColumnVec::Int64(_) => (core::mem::size_of::<i64>(), 0),
+            ColumnVec::Float64(_) => (core::mem::size_of::<crate::F64>(), 0),
+            ColumnVec::Int128(_) => (core::mem::size_of::<i128>(), 0),
             ColumnVec::Text(v) => (
                 0,
                 v.iter()
@@ -159,7 +163,7 @@ pub fn columns_bytes(cols: &[Column], rows: usize) -> usize {
                     .sum(),
             ),
             ColumnVec::Dict(d) => (
-                std::mem::size_of::<u32>(),
+                core::mem::size_of::<u32>(),
                 d.dict.iter().chain(d.extra().iter()).map(|s| s.len()).sum(),
             ),
             ColumnVec::Json(v) => (
@@ -213,9 +217,9 @@ mod tests {
         let text = Value::Text("abcd".into());
         assert_eq!(
             value_bytes(&text),
-            std::mem::size_of::<Value>() + 4 + VALUE_OVERHEAD
+            core::mem::size_of::<Value>() + 4 + VALUE_OVERHEAD
         );
-        assert_eq!(value_bytes(&Value::Int64(1)), std::mem::size_of::<Value>());
+        assert_eq!(value_bytes(&Value::Int64(1)), core::mem::size_of::<Value>());
         let arr = crate::ArrayVal::from_1d(
             crate::types::ArrayElemType::Int64,
             &[Value::Int64(1), Value::Int64(2)],
@@ -223,7 +227,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             value_bytes(&Value::Array(arr.clone())),
-            std::mem::size_of::<Value>() + arr.byte_len() + VALUE_OVERHEAD
+            core::mem::size_of::<Value>() + arr.byte_len() + VALUE_OVERHEAD
         );
     }
 
@@ -258,7 +262,7 @@ mod tests {
         i128_col.push(&dec);
         assert_eq!(
             columns_bytes(&[i128_col], 2),
-            2 * (std::mem::size_of::<i128>() + 1)
+            2 * (core::mem::size_of::<i128>() + 1)
         );
     }
 }

@@ -2,13 +2,17 @@
 //! accounting, cancellation and the statement time, passed explicitly instead of read from a
 //! thread-local.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{Error, Result};
 
 /// Deterministic SplitMix64 fallback stream used by [`Resources::random_u64`] when no engine VFS
 /// or explicit RNG source is attached (`ADR-0011`).
 #[must_use]
 pub fn default_random_u64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
     let mut z = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
@@ -88,7 +92,7 @@ pub trait Resources {
 
     /// These resources as [`std::any::Any`], so the layer that made them can reach its own
     /// statement state (the plans it reports); none by default.
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
     }
 
@@ -249,10 +253,10 @@ impl Drop for Reservation<'_> {
 /// past a borrow (a cursor, a transaction running the statement): no resources when empty,
 /// so reads outside a statement are neither metered nor cancelled.
 #[derive(Clone, Default)]
-pub struct SharedResources(Option<std::sync::Arc<dyn Resources + Send + Sync>>);
+pub struct SharedResources(Option<alloc::sync::Arc<dyn Resources + Send + Sync>>);
 
-impl std::fmt::Debug for SharedResources {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for SharedResources {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("SharedResources")
             .field(&self.0.is_some())
             .finish()
@@ -261,7 +265,7 @@ impl std::fmt::Debug for SharedResources {
 
 impl SharedResources {
     /// The resources `res`.
-    pub fn new(res: std::sync::Arc<dyn Resources + Send + Sync>) -> Self {
+    pub fn new(res: alloc::sync::Arc<dyn Resources + Send + Sync>) -> Self {
         Self(Some(res))
     }
 
@@ -298,7 +302,7 @@ impl SharedResources {
     #[must_use]
     pub fn same_as(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         }
@@ -354,7 +358,7 @@ impl Resources for Unmetered {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use core::cell::Cell;
 
     use super::*;
 

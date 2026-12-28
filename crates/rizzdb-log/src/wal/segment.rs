@@ -33,113 +33,47 @@ pub(super) enum SegmentClass {
     Invalid,
 }
 
-/// Zero-copy, panic-free WAL segment and frame header decoders (`ADR-0018`, `ADR-0053`).
-#[deny(
-    clippy::indexing_slicing,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unreachable,
-    clippy::arithmetic_side_effects
-)]
+/// Zero-copy, panic-free WAL segment and frame header decoders (`ADR-0018`, `ADR-0053`), backed
+/// by the pure `#![no_std]` `rizzdb-wire` crate.
 pub mod wire {
-    use std::mem::size_of;
-
     use rizzdb_core::Timestamp;
-    use zerocopy::byteorder::little_endian::{U32 as LeU32, U64 as LeU64};
-    use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
-
-    use super::{
-        FRAME_HEADER, HEADER_LEN, LEGACY_NX_SEGMENT_MAGIC, MAX_RECORD, SEGMENT_FORMAT,
-        SEGMENT_MAGIC, SegmentClass, SegmentHeader,
+    pub use rizzdb_wire::wal::{
+        WalFrameHeaderWire, WalSegmentHeaderWire, decode_wal_frame_len as decode_frame_len,
     };
 
-    /// Exact 28-byte WAL segment header (`magic[7] | format | first_commit_ts | salt | header_crc`).
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    pub struct WalSegmentHeaderWire {
-        /// 7-byte segment magic (`RZWAL\0\0` or legacy `NXWAL\0\0`).
-        pub magic: [u8; 7],
-        /// Format version byte (`SEGMENT_FORMAT` for current segments).
-        pub format: u8,
-        /// Commit timestamp of the segment's first record.
-        pub first_commit_ts: LeU64,
-        /// Per-segment salt mixed into every frame CRC.
-        pub salt: LeU64,
-        /// CRC-32C over bytes `0..24`.
-        pub header_crc: LeU32,
-    }
-    const _: () = assert!(size_of::<WalSegmentHeaderWire>() == HEADER_LEN);
-
-    /// Exact 16-byte WAL frame header (`len | crc | synced_through`).
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    pub struct WalFrameHeaderWire {
-        /// Payload byte length (`1..=MAX_RECORD`).
-        pub len: LeU32,
-        /// Frame CRC-32C (`salt || len || synced_through || payload`).
-        pub crc: LeU32,
-        /// Durable WAL timestamp when the frame was appended.
-        pub synced_through: LeU64,
-    }
-    const _: () = assert!(size_of::<WalFrameHeaderWire>() == FRAME_HEADER);
+    use super::{
+        LEGACY_NX_SEGMENT_MAGIC, MAX_RECORD, SEGMENT_FORMAT, SEGMENT_MAGIC, SegmentClass,
+        SegmentHeader,
+    };
 
     /// Zero-copy, panic-free WAL segment header classifier.
     #[inline]
     pub(in crate::wal) fn classify_header(data: &[u8]) -> SegmentClass {
-        let prefix = data.get(..7);
-        let is_current = prefix == Some(SEGMENT_MAGIC.as_slice());
-        let is_legacy_nx = prefix == Some(LEGACY_NX_SEGMENT_MAGIC.as_slice());
-        if !is_current && !is_legacy_nx {
-            return SegmentClass::Invalid;
+        match rizzdb_wire::wal::classify_wal_header_with_crc(
+            data,
+            &SEGMENT_MAGIC,
+            &LEGACY_NX_SEGMENT_MAGIC,
+            SEGMENT_FORMAT,
+            crate::crc32c,
+        ) {
+            rizzdb_wire::wal::WalSegmentKind::Current {
+                format,
+                first_commit_ts,
+                salt,
+            } => SegmentClass::Current(SegmentHeader {
+                format,
+                first_commit_ts: Timestamp::new(first_commit_ts),
+                salt,
+            }),
+            rizzdb_wire::wal::WalSegmentKind::Other(v) => SegmentClass::Other(v),
+            rizzdb_wire::wal::WalSegmentKind::Invalid => SegmentClass::Invalid,
         }
-        let Some(&format) = data.get(7) else {
-            return SegmentClass::Invalid;
-        };
-        if format == 1 {
-            return SegmentClass::Other(format);
-        }
-        let Ok((hdr, _)) = WalSegmentHeaderWire::ref_from_prefix(data) else {
-            return SegmentClass::Invalid;
-        };
-        let Some(crc_body) = data.get(..24) else {
-            return SegmentClass::Invalid;
-        };
-        if hdr.format == 0 || crate::crc32c(crc_body) != hdr.header_crc.get() {
-            return SegmentClass::Invalid;
-        }
-        if is_legacy_nx {
-            return if hdr.format < SEGMENT_FORMAT {
-                SegmentClass::Other(hdr.format)
-            } else {
-                SegmentClass::Invalid
-            };
-        }
-        if hdr.format != SEGMENT_FORMAT {
-            return SegmentClass::Other(hdr.format);
-        }
-        SegmentClass::Current(SegmentHeader {
-            format: hdr.format,
-            first_commit_ts: Timestamp::new(hdr.first_commit_ts.get()),
-            salt: hdr.salt.get(),
-        })
-    }
-
-    /// Parses a 4-byte LE frame length prefix without panicking.
-    #[inline]
-    pub fn decode_frame_len(data: &[u8]) -> Option<u32> {
-        let (len, _) = LeU32::ref_from_prefix(data).ok()?;
-        Some(len.get())
     }
 
     /// Parses and bounds-checks a 16-byte WAL frame header without panicking.
     #[inline]
     pub fn decode_frame_header(data: &[u8]) -> Option<(&WalFrameHeaderWire, &[u8])> {
-        let (hdr, rest) = WalFrameHeaderWire::ref_from_prefix(data).ok()?;
-        let len = hdr.len.get() as usize;
-        if len == 0 || len > MAX_RECORD {
-            return None;
-        }
-        Some((hdr, rest))
+        rizzdb_wire::wal::decode_wal_frame_header(data, MAX_RECORD)
     }
 
     /// Validates a complete WAL frame (`WalFrameHeaderWire || payload`) against `header`.

@@ -1,5 +1,9 @@
 //! Error type shared by all RizzDB crates.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::ids::{ColumnId, IndexId, RowId, SnapshotInterval, TableId, Timestamp};
 use crate::key::Key;
 
@@ -390,8 +394,8 @@ pub enum Error {
     DeadlockDetected,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::WriteConflict { table, target } => {
                 write!(f, "write conflict in table {table} on {target}")
@@ -573,7 +577,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// A physical access path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -599,8 +603,8 @@ pub enum FormatKind {
     RecordPayload,
 }
 
-impl std::fmt::Display for FormatKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FormatKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             FormatKind::Manifest => "manifest",
             FormatKind::WalSegment => "WAL segment",
@@ -630,8 +634,8 @@ pub enum ConflictTarget {
     },
 }
 
-impl std::fmt::Display for ConflictTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ConflictTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ConflictTarget::Row(id) => write!(f, "row {id:?}"),
             ConflictTarget::Key(key) => {
@@ -680,16 +684,16 @@ impl DecodeError {
     }
 }
 
-impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Corrupt(reason) => f.write_str(reason),
-            Self::Error(err) => std::fmt::Display::fmt(err, f),
+            Self::Error(err) => core::fmt::Display::fmt(err, f),
         }
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}
 
 impl From<String> for DecodeError {
     fn from(reason: String) -> Self {
@@ -704,4 +708,4 @@ impl From<Error> for DecodeError {
 }
 
 /// Result alias using [`Error`].
-pub type Result<T, E = Error> = std::result::Result<T, E>;
+pub type Result<T, E = Error> = core::result::Result<T, E>;

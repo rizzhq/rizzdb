@@ -1,5 +1,9 @@
 //! Exact wide-integer [`AvgAcc`], decimal/i32 numeric operators, and u384 exact comparisons (`ADR-0026`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -427,32 +431,32 @@ pub(super) fn canonical_dec_to_f64(d: Decimal) -> f64 {
     d.to_f64()
 }
 
-pub(super) fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+pub(super) fn cmp_i64_f64(i: i64, f: f64) -> Option<core::cmp::Ordering> {
     if f.is_nan() {
-        return Some(std::cmp::Ordering::Less);
+        return Some(core::cmp::Ordering::Less);
     }
     // `-2^63` and `+2^63` are both exact in IEEE-754 f64.
     const MIN_F: f64 = -9_223_372_036_854_775_808.0;
     const MAX_EXCL_F: f64 = 9_223_372_036_854_775_808.0;
     if f < MIN_F {
-        return Some(std::cmp::Ordering::Greater);
+        return Some(core::cmp::Ordering::Greater);
     }
     if f >= MAX_EXCL_F {
-        return Some(std::cmp::Ordering::Less);
+        return Some(core::cmp::Ordering::Less);
     }
     #[allow(clippy::cast_possible_truncation)]
-    let trunc = f.trunc() as i64;
+    let trunc = crate::f64_math::trunc(f) as i64;
     let ord = i.cmp(&trunc);
-    if ord != std::cmp::Ordering::Equal {
+    if ord != core::cmp::Ordering::Equal {
         return Some(ord);
     }
-    let frac = f.fract();
+    let frac = crate::f64_math::fract(f);
     if frac == 0.0 {
-        Some(std::cmp::Ordering::Equal)
+        Some(core::cmp::Ordering::Equal)
     } else if frac > 0.0 {
-        Some(std::cmp::Ordering::Less)
+        Some(core::cmp::Ordering::Less)
     } else {
-        Some(std::cmp::Ordering::Greater)
+        Some(core::cmp::Ordering::Greater)
     }
 }
 
@@ -509,20 +513,20 @@ fn u384_shl(v: &mut [u64; 6], bits: u32) {
     }
 }
 
-fn u384_cmp(a: &[u64; 6], b: &[u64; 6]) -> std::cmp::Ordering {
+fn u384_cmp(a: &[u64; 6], b: &[u64; 6]) -> core::cmp::Ordering {
     for i in (0..6).rev() {
         let ord = a[i].cmp(&b[i]);
-        if ord != std::cmp::Ordering::Equal {
+        if ord != core::cmp::Ordering::Equal {
             return ord;
         }
     }
-    std::cmp::Ordering::Equal
+    core::cmp::Ordering::Equal
 }
 
 /// Exact mathematical comparison between a 38-digit [`Decimal`] (`u / 10^s`) and an IEEE-754
 /// `f64` (`k * 2^p`), with `NaN` ordered greatest (matching [`cmp_i64_f64`] and [`F64::cmp`]).
-pub(super) fn cmp_decimal_f64(d: Decimal, f: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
+pub(super) fn cmp_decimal_f64(d: Decimal, f: f64) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
     if f.is_nan() {
         return Ordering::Less;
     }

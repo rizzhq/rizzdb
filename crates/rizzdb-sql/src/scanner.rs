@@ -6,6 +6,10 @@
 //! strings, `--` line comments, and nested `/* ... */` block comments are handled identically
 //! everywhere.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{Error, Result};
 
 fn scan_err(msg: impl Into<String>) -> Error {

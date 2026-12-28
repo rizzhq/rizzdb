@@ -1,5 +1,9 @@
 //! [`DataType`] predicates, physical mappings, aggregate types, and literal parsing (`ADR-0026`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::value::{F64, Json, Value};
 
@@ -804,7 +808,10 @@ impl DataType {
                 },
                 // The scale of an invalid type (above 38): the same quotient in `f64`.
                 #[allow(clippy::cast_precision_loss)]
-                None => return sum as f64 / (count as f64 * 10f64.powi(i32::from(scale))),
+                None => {
+                    return sum as f64
+                        / (count as f64 * crate::f64_math::pow10_i32(i32::from(scale)));
+                }
             },
             _ => u128::from(count),
         };
@@ -828,9 +835,10 @@ impl DataType {
         let sum_f = (hi as f64) * TWO_128 + (lo as f64);
         match self {
             DataType::Decimal { scale, .. } => {
-                let scale_f = POW10
-                    .get(usize::from(scale))
-                    .map_or_else(|| 10f64.powi(i32::from(scale)), |p| p.unsigned_abs() as f64);
+                let scale_f = POW10.get(usize::from(scale)).map_or_else(
+                    || crate::f64_math::pow10_i32(i32::from(scale)),
+                    |p| p.unsigned_abs() as f64,
+                );
                 sum_f / (count as f64 * scale_f)
             }
             _ => sum_f / (count as f64),
@@ -1095,7 +1103,7 @@ impl DataType {
                 return Err(invalid_value(format!("invalid integer in CAST: {text:?}")));
             }
             let mag = u64::from_str_radix(digits, radix).map_err(|e| {
-                if matches!(e.kind(), std::num::IntErrorKind::PosOverflow) {
+                if matches!(e.kind(), core::num::IntErrorKind::PosOverflow) {
                     Error::NumericOverflow
                 } else {
                     invalid_value(format!("invalid integer in CAST: {text:?}"))
@@ -1113,7 +1121,7 @@ impl DataType {
         s.parse::<i64>().map_err(|e| {
             if matches!(
                 e.kind(),
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                core::num::IntErrorKind::PosOverflow | core::num::IntErrorKind::NegOverflow
             ) {
                 Error::NumericOverflow
             } else {

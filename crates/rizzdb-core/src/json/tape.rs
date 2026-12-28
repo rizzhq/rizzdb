@@ -6,8 +6,12 @@
 //! `BTreeMap`/`String` heap allocations (`10–20x` DOM amplification) while keeping 100% of
 //! transient memory bounded by `QueryMemoryPool` / `MemoryManager`.
 
-use std::borrow::Cow;
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::borrow::Cow;
+use alloc::sync::Arc;
 
 use crate::ctx::SharedResources;
 use crate::error::Result;

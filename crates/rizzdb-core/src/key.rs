@@ -20,8 +20,12 @@
 //! order of `F64`, `f64::total_cmp`). An entry is the tuple's encoding followed by the row's
 //! `RowId.sequence`, 8 bytes big-endian.
 
-use std::fmt;
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
+use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, IndexId, RowId};
@@ -137,9 +141,9 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
-impl std::hash::Hash for Key {
+impl core::hash::Hash for Key {
     #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.bytes().hash(state);
     }
 }
@@ -149,7 +153,7 @@ impl Ord for Key {
     /// big-endian integer first (an `Int64` key in one comparison, since ordered maps of keys
     /// compare many times per lookup), then the rest.
     #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         let (a, b) = (self.bytes(), other.bytes());
         if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
             let o = u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
@@ -164,7 +168,7 @@ impl Ord for Key {
 
 impl PartialOrd for Key {
     #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -865,7 +869,7 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
                 }
                 i += 2;
             }
-            let s = std::str::from_utf8(&text).ok()?;
+            let s = core::str::from_utf8(&text).ok()?;
             Some((Value::text(s), &bytes[i + 2..]))
         }
         PhysicalType::F32
@@ -878,7 +882,7 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cmp::Ordering;
+    use core::cmp::Ordering;
 
     use proptest::prelude::*;
 
@@ -973,7 +977,7 @@ pub(crate) mod tests {
         ) {
             let (ka, kb) = (Key::from_bytes(&a), Key::from_bytes(&b));
             prop_assert_eq!(ka.cmp(&kb), a.cmp(&b));
-            prop_assert_eq!(ka.cmp(&ka), std::cmp::Ordering::Equal);
+            prop_assert_eq!(ka.cmp(&ka), core::cmp::Ordering::Equal);
         }
 
         /// Exit 1: byte order equals tuple order; prefix encodings are byte prefixes; the
@@ -1144,7 +1148,7 @@ pub(crate) mod tests {
         assert_eq!(format!("{:?}", Key::from_bytes(&[0, 0xab])), "Key(00ab)");
         // Item 13b: inline and shared keys compare, hash and order by their bytes alone.
         let hash = |k: &Key| {
-            use std::hash::{BuildHasher, BuildHasherDefault};
+            use core::hash::{BuildHasher, BuildHasherDefault};
             BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(k)
         };
         for n in [0, 1, 8, Key::INLINE - 1, Key::INLINE, Key::INLINE + 1, 64] {
@@ -1160,9 +1164,9 @@ pub(crate) mod tests {
             assert_eq!(k.cmp(&l), bytes.cmp(&longer));
         }
         assert!(
-            std::mem::size_of::<Key>() <= 24,
+            core::mem::size_of::<Key>() <= 24,
             "{}",
-            std::mem::size_of::<Key>()
+            core::mem::size_of::<Key>()
         );
         // A write conflict names the encoded key in hex, a row by its id.
         let conflict = |target| {

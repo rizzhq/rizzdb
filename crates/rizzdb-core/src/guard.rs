@@ -1,6 +1,10 @@
 //! Explicit recursion depth budgets ([`DepthBudget`]) and debug/test obligation drop-bombs
 //! ([`DropBomb`]).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{Error, Result};
 
 /// Default recursion depth budget for SQL expression evaluation, compilation, and AST traversal
@@ -160,8 +164,15 @@ impl DropBomb {
 
 impl Drop for DropBomb {
     fn drop(&mut self) {
-        #[cfg(any(debug_assertions, test))]
+        #[cfg(all(any(debug_assertions, test), feature = "std"))]
         if self.armed && !std::thread::panicking() {
+            panic!(
+                "obligation guard `{}` dropped while armed without completing or disarming",
+                self.label
+            );
+        }
+        #[cfg(all(any(debug_assertions, test), not(feature = "std")))]
+        if self.armed {
             panic!(
                 "obligation guard `{}` dropped while armed without completing or disarming",
                 self.label

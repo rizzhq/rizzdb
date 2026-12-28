@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/rizzhq/rizzdb"
 
 [workspace.dependencies]
+rizzdb-wire = { path = "crates/rizzdb-wire" }
 rizzdb-core = { path = "crates/rizzdb-core" }
 rizzdb-sync = { path = "crates/rizzdb-sync" }
 rizzdb-index = { path = "crates/rizzdb-index" }

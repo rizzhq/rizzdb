@@ -1,12 +1,16 @@
 //! Table schemas, constraints, evolution, indexes, views, sequences, and rows.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 mod check_sql;
 mod objects;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, IndexId, TableId, Timestamp};
@@ -779,7 +783,7 @@ impl TableDef {
     pub fn apply_type_bounds(&self, values: &mut [Value]) -> Result<()> {
         for (&col, &bound) in &self.constraints.type_bounds {
             if let Some(slot) = values.get_mut(col.index()) {
-                let taken = std::mem::replace(slot, Value::Null);
+                let taken = core::mem::replace(slot, Value::Null);
                 *slot = bound.enforce_assignment(taken)?;
             }
         }

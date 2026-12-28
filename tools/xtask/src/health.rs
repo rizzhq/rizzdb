@@ -18,6 +18,7 @@ use std::path::Path;
 use syn::visit::{self, Visit};
 
 const CORE_CRATES: &[&str] = &[
+    "rizzdb-wire",
     "rizzdb-sync",
     "rizzdb-log",
     "rizzdb-lsm",
@@ -343,7 +344,7 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
     let slug = match krate {
         "rizzdb-sync" => "sync",
         "rizzdb-log" => "log",
-        "rizzdb-lsm" | "rizzdb-store" => "storage",
+        "rizzdb-wire" | "rizzdb-lsm" | "rizzdb-store" => "storage",
         "rizzdb-index" => "index-fmt",
         "rizzdb-core" => "core",
         "rizzdb-txn" => {

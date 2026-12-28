@@ -1,6 +1,10 @@
 //! Bounded slices of a table: readers and checkpoints walk a table chunk by chunk, so no lock
 //! is held for more than a bounded number of rows (ADR-0019).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{Row, RowId, Timestamp};
 
 /// A bounded slice of a table at a snapshot, in `RowId` order: each live row with the

@@ -1,13 +1,17 @@
 //! Pure-Rust zero-DOM streaming JSON extractors, `TrackedVec`-backed flat token tape, and
 //! subcolumn shredding/reconstruction (`ADR-0049`, `ADR-0113`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 mod parser;
 mod tape;
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 use crate::hash::FxMap;
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::value::{Json, Value};
@@ -1255,7 +1259,7 @@ pub fn reconstruct_json_row(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use alloc::sync::Arc;
 
     use super::*;
     use crate::ctx::SharedResources;

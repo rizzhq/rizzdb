@@ -2,10 +2,14 @@
 //! ([`FxHasher`]) and `no_std`/`alloc`-compatible deterministic open-addressing tables
 //! ([`FxMap`], [`FxSet`]) with zero OS entropy (`RandomState`-free).
 
-use std::borrow::Borrow;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::Index;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::borrow::Borrow;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::Index;
 
 /// A fast non-cryptographic hasher for group keys and other in-memory tables (FxHash-style
 /// multiply-rotate).
@@ -389,7 +393,7 @@ impl<K: Hash + Eq, V> FxMap<K, V> {
         if let Some(idx) = self.find_slot(&key)
             && let Some((_, existing)) = self.slots[idx].as_mut()
         {
-            return Some(std::mem::replace(existing, value));
+            return Some(core::mem::replace(existing, value));
         }
         self.reserve(1);
         let (idx, tag, reused_tombstone) = self.find_insert_slot(&key);
@@ -547,7 +551,7 @@ impl<'a, K, V> FxOccupiedEntry<'a, K, V> {
 
     /// Replaces the entry's value, returning the old value.
     pub fn insert(&mut self, value: V) -> V {
-        std::mem::replace(self.get_mut(), value)
+        core::mem::replace(self.get_mut(), value)
     }
 
     /// Removes the entry and returns its value.
@@ -711,7 +715,7 @@ impl<K: Hash + Eq, V> Extend<(K, V)> for FxMap<K, V> {
 
 /// Owned deterministic iterator over an [`FxMap`].
 pub struct FxMapIntoIter<K, V> {
-    inner: std::vec::IntoIter<Option<(K, V)>>,
+    inner: alloc::vec::IntoIter<Option<(K, V)>>,
     remaining: usize,
 }
 
@@ -762,7 +766,7 @@ impl<'a, K, V> IntoIterator for &'a FxMap<K, V> {
 
 /// Borrowing deterministic iterator over an [`FxMap`].
 pub struct FxMapIter<'a, K, V> {
-    inner: std::slice::Iter<'a, Option<(K, V)>>,
+    inner: core::slice::Iter<'a, Option<(K, V)>>,
     remaining: usize,
 }
 
@@ -801,7 +805,7 @@ impl<'a, K, V> IntoIterator for &'a mut FxMap<K, V> {
 
 /// Mutable borrowing deterministic iterator over an [`FxMap`].
 pub struct FxMapIterMut<'a, K, V> {
-    inner: std::slice::IterMut<'a, Option<(K, V)>>,
+    inner: core::slice::IterMut<'a, Option<(K, V)>>,
     remaining: usize,
 }
 

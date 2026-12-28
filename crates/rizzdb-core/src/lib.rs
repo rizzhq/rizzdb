@@ -1,5 +1,123 @@
 //! Shared identifiers, schema, values, query AST and errors for RizzDB.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod alloc_prelude {
+    pub use alloc::borrow::ToOwned;
+    pub use alloc::boxed::Box;
+    pub use alloc::string::{String, ToString};
+    pub use alloc::vec::Vec;
+    pub use alloc::{format, vec};
+}
+
+/// Pure IEEE-754 `f64` rounding/power helpers available in both `std` and `#![no_std]` builds.
+pub(crate) mod f64_math {
+    #[inline]
+    pub(crate) fn trunc(x: f64) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            x.trunc()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let bits = x.to_bits();
+            let sign = bits & (1u64 << 63);
+            let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+            let exp = exp_bits - 1023;
+            if exp < 0 {
+                return f64::from_bits(sign);
+            }
+            if exp >= 52 {
+                return x;
+            }
+            let frac_mask = (1u64 << (52 - exp)) - 1;
+            f64::from_bits(bits & !frac_mask)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fract(x: f64) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            x.fract()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            x - trunc(x)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn floor(x: f64) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            x.floor()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let t = trunc(x);
+            if x < t { t - 1.0 } else { t }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ceil(x: f64) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            x.ceil()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let t = trunc(x);
+            if x > t { t + 1.0 } else { t }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn round_ties_even(x: f64) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            x.round_ties_even()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            const TWO_52: f64 = 4_503_599_627_370_496.0;
+            if !x.is_finite() || x.abs() >= TWO_52 {
+                return x;
+            }
+            let magic = TWO_52.copysign(x);
+            ((x + magic) - magic).copysign(x)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pow10_i32(exp: i32) -> f64 {
+        #[cfg(feature = "std")]
+        {
+            10_f64.powi(exp)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut base = 10.0_f64;
+            let mut n = exp.unsigned_abs();
+            let mut acc = 1.0_f64;
+            while n > 0 {
+                if (n & 1) != 0 {
+                    acc *= base;
+                }
+                n >>= 1;
+                if n > 0 {
+                    base *= base;
+                }
+            }
+            if exp < 0 { 1.0 / acc } else { acc }
+        }
+    }
+}
+
 pub mod array;
 pub mod array_val;
 pub mod ast;
@@ -17,6 +135,7 @@ pub mod key;
 pub mod like;
 pub mod lock;
 pub mod memory;
+#[cfg(feature = "std")]
 pub mod profile;
 pub mod query_memory;
 pub mod range;
@@ -56,11 +175,15 @@ pub use key::{IndexColumn, IndexDelta, Key, MAX_ENCODED_KEY_BYTES, check_encoded
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
-    AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, CountingAlloc, MemoryClass,
-    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, ProcessAllocatedHook,
-    QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, TrackedArc,
-    TrackedBuf, TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter,
-    TrackedString, TrackedVec,
+    AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, MemoryClass, MemoryGuard,
+    MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, TrackedArc, TrackedBuf,
+    TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter, TrackedString,
+    TrackedVec,
+};
+#[cfg(feature = "std")]
+pub use memory::{
+    CountingAlloc, ProcessAllocatedHook, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot,
+    QueryAllocStats,
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};

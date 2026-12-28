@@ -1,6 +1,10 @@
 //! Numeric bands (ADR-0033 decision 3): fixed, strictly ascending bounds of one column type,
 //! so a bitmap position can index the band number of a value instead of the value.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{DataType, Error, Result, Value};
 
 /// Most bounds of a band definition: bands `0..=255` fit a `u8`.
@@ -40,11 +44,11 @@ impl Bands {
     pub fn from_decoded(bounds: Vec<Value>) -> Result<Self> {
         let bands = Self { bounds };
         bands.check_count()?;
-        let first = std::mem::discriminant(&bands.bounds[0]);
+        let first = core::mem::discriminant(&bands.bounds[0]);
         if let Some(b) = bands
             .bounds
             .iter()
-            .find(|b| std::mem::discriminant(*b) != first)
+            .find(|b| core::mem::discriminant(*b) != first)
         {
             return Err(Error::InvalidSchema {
                 message: format!(
@@ -256,7 +260,7 @@ mod tests {
             kind in 0u8..4,
         ) {
             // A `BTreeSet` iterates in ascending order.
-            let sorted: Vec<i64> = std::mem::take(&mut raw).into_iter().collect();
+            let sorted: Vec<i64> = core::mem::take(&mut raw).into_iter().collect();
             let (ty, of): (DataType, fn(i64) -> Value) = match kind {
                 0 => (DataType::Int64, Value::Int64),
                 1 => (DataType::decimal(9, 3).unwrap(), |u| Value::decimal(i128::from(u), 3).unwrap()),

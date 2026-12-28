@@ -1,5 +1,9 @@
 //! Recursive-descent SQL parser producing [`Statement`] and [`SqlExpr`] AST nodes.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 mod ast;
 mod ddl;
 mod expr;
@@ -38,6 +42,7 @@ pub(crate) fn parse_sql_counting_params(
     sql: &str,
     max_tokens: usize,
 ) -> Result<(Statement, usize)> {
+    #[cfg(feature = "std")]
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
     let spanned =
         crate::lexer::tokenize_spanned_with_limit(sql, max_tokens.min(Limit::Tokens.max()))?;

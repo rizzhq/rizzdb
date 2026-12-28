@@ -5,6 +5,10 @@
 //! runs keep only a 24-byte [`BlobRef`]. Public [`Value`] stays pure; storage resolves references
 //! lazily at read boundaries through [`BlobReader`].
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::{DataType, Result, Value};
 
 /// Maximum byte length of a single `Text`, `Json`, or `Bytes` value (`1 GiB`, `ADR-0089`).
@@ -176,20 +180,20 @@ pub trait BlobReader: Send + Sync {
 /// Cumulative bytes reserved by this wrapper are released explicitly via [`Self::release_all`]
 /// (e.g., at each chunk boundary of a streaming scan) or automatically on [`Drop`].
 pub struct BudgetedBlobReader {
-    inner: std::sync::Arc<dyn BlobReader>,
+    inner: alloc::sync::Arc<dyn BlobReader>,
     res: crate::ctx::SharedResources,
-    reserved: std::sync::atomic::AtomicUsize,
+    reserved: core::sync::atomic::AtomicUsize,
 }
 
 impl BudgetedBlobReader {
     /// Wraps `inner` so every `.blb` read checks cancellation and reserves bytes against `res`
     /// prior to VFS I/O.
     #[must_use]
-    pub fn new(inner: std::sync::Arc<dyn BlobReader>, res: crate::ctx::SharedResources) -> Self {
+    pub fn new(inner: alloc::sync::Arc<dyn BlobReader>, res: crate::ctx::SharedResources) -> Self {
         Self {
             inner,
             res,
-            reserved: std::sync::atomic::AtomicUsize::new(0),
+            reserved: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -201,7 +205,7 @@ impl BudgetedBlobReader {
 
     /// Releases all bytes currently reserved by this wrapper back to `res`.
     pub fn release_all(&self) {
-        let n = self.reserved.swap(0, std::sync::atomic::Ordering::AcqRel);
+        let n = self.reserved.swap(0, core::sync::atomic::Ordering::AcqRel);
         if n > 0 && self.res.is_some() {
             self.res.get().release(n);
         }
@@ -217,20 +221,20 @@ impl Drop for BudgetedBlobReader {
 impl BlobReader for BudgetedBlobReader {
     fn read_blob(&self, kind: BlobKind, bref: BlobRef) -> Result<Value> {
         self.res.check_cancel()?;
-        let bytes = std::mem::size_of::<Value>()
+        let bytes = core::mem::size_of::<Value>()
             .saturating_add(usize::try_from(bref.len).unwrap_or(usize::MAX));
         let charged = self.res.is_some() && bytes > 0;
         if charged {
             self.res.get().reserve(bytes)?;
             self.reserved
-                .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+                .fetch_add(bytes, core::sync::atomic::Ordering::AcqRel);
         }
         match self.inner.read_blob(kind, bref) {
             Ok(v) => Ok(v),
             Err(e) => {
                 if charged {
                     self.reserved
-                        .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                        .fetch_sub(bytes, core::sync::atomic::Ordering::AcqRel);
                     self.res.get().release(bytes);
                 }
                 Err(e)
@@ -242,8 +246,8 @@ impl BlobReader for BudgetedBlobReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct CountingReader {
         calls: AtomicUsize,

@@ -1,6 +1,10 @@
 //! Grouping rules of an aggregate `SELECT`: output aliases in `GROUP BY` and `HAVING`, which
 //! columns a grouped query may read, and the [`AggregatePlan`] the executor runs (`ADR-0069`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::ir::BindScope;
 use crate::ir::{BoundOrderItem, BoundOrderTarget, BoundSelect, ColumnBinding, SlotId, TypedExpr};
 use crate::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};

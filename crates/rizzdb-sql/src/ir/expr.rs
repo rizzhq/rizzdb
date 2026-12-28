@@ -1,5 +1,9 @@
 //! Typed SQL expression IR (`TypedExpr`), window definitions, and expression type inference.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 /// Typed SQL expression IR where every bound column is an integer [`ColumnBinding`] and every node
@@ -298,7 +302,7 @@ impl Drop for TypedExpr {
         fn take_children(e: &mut TypedExpr, stack: &mut Vec<TypedExpr>) {
             e.for_each_child_mut(|c| {
                 if !is_leaf(c) {
-                    stack.push(std::mem::replace(
+                    stack.push(core::mem::replace(
                         c,
                         TypedExpr::Literal(Value::Null, ExprType::Null),
                     ));

@@ -4,6 +4,10 @@
 //! `select_common_type_opt`, `CastTarget`) so `DESCRIBE`, logical planning, vectorized evaluation,
 //! and row evaluation all observe identically typed expressions.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{CastTarget, DataType, Value};
 
 use crate::CatalogLookup;
@@ -109,7 +113,7 @@ impl TypeCoercer {
         }
 
         // Unify output schema across UNION branches and insert explicit Casts on mismatched arms.
-        let mut output_schema = std::mem::take(&mut select.output_schema);
+        let mut output_schema = core::mem::take(&mut select.output_schema);
         if output_schema.len() == select.projections.len() {
             for ((name, dt), p) in output_schema.iter_mut().zip(&select.projections) {
                 name.clone_from(&p.name);
@@ -129,7 +133,7 @@ impl TypeCoercer {
                     .projections
                     .get(col_idx)
                     .and_then(|p| p.expr.expr_type().as_data_type());
-                let branch_dts = std::iter::once(first_dt).chain(
+                let branch_dts = core::iter::once(first_dt).chain(
                     select
                         .unions
                         .iter()
@@ -212,7 +216,7 @@ impl TypeCoercer {
                 if let Some(lhs_dt) = expr.data_type()
                     && let Some(coerced) = values.try_coerce_lossless(lhs_dt)
                 {
-                    *values = std::sync::Arc::new(coerced);
+                    *values = alloc::sync::Arc::new(coerced);
                 }
             }
             TypedExpr::Case {
@@ -222,13 +226,13 @@ impl TypeCoercer {
                 ..
             } => {
                 let op = operand.take();
-                let br = std::mem::take(branches);
+                let br = core::mem::take(branches);
                 let el = else_expr.take();
                 *expr = Self::coerce_case::<RECURSE>(op, br, el);
             }
             TypedExpr::Func { name, args, .. } => {
-                let n = std::mem::take(name);
-                let a = std::mem::take(args);
+                let n = core::mem::take(name);
+                let a = core::mem::take(args);
                 *expr = Self::coerce_func::<RECURSE>(n, a);
             }
             TypedExpr::Agg {
@@ -298,7 +302,7 @@ impl TypeCoercer {
                     if let ExprType::Known(common_dt) = common {
                         for idx in [0usize, 2usize] {
                             if branch_needs_cast(&args[idx], common_dt) {
-                                let inner = std::mem::replace(
+                                let inner = core::mem::replace(
                                     &mut args[idx],
                                     TypedExpr::Literal(Value::Null, ExprType::Null),
                                 );
@@ -399,7 +403,7 @@ impl TypeCoercer {
         if let ExprType::Known(common_dt) = common {
             for (_, then_expr) in &mut branches {
                 if branch_needs_cast(then_expr, common_dt) {
-                    let inner = std::mem::replace(
+                    let inner = core::mem::replace(
                         then_expr,
                         TypedExpr::Literal(Value::Null, ExprType::Null),
                     );
@@ -409,7 +413,7 @@ impl TypeCoercer {
             if let Some(el) = else_expr.as_deref_mut()
                 && branch_needs_cast(el, common_dt)
             {
-                let inner = std::mem::replace(el, TypedExpr::Literal(Value::Null, ExprType::Null));
+                let inner = core::mem::replace(el, TypedExpr::Literal(Value::Null, ExprType::Null));
                 *el = wrap_with_cast(inner, common_dt);
             }
         }
@@ -433,8 +437,10 @@ impl TypeCoercer {
             if let ExprType::Known(common_dt) = common {
                 for arg in &mut args {
                     if branch_needs_cast(arg, common_dt) {
-                        let inner =
-                            std::mem::replace(arg, TypedExpr::Literal(Value::Null, ExprType::Null));
+                        let inner = core::mem::replace(
+                            arg,
+                            TypedExpr::Literal(Value::Null, ExprType::Null),
+                        );
                         *arg = wrap_with_cast(inner, common_dt);
                     }
                 }
@@ -452,7 +458,7 @@ impl TypeCoercer {
                     && let Some(dt) = args[other].data_type()
                     && dt != DataType::Text
                 {
-                    let inner = std::mem::replace(
+                    let inner = core::mem::replace(
                         &mut args[lit],
                         TypedExpr::Literal(Value::Null, ExprType::Null),
                     );
@@ -713,11 +719,11 @@ mod tests {
                 })
         }
 
-        fn table_def(&self, table: TableId) -> rizzdb_core::Result<std::sync::Arc<TableDef>> {
+        fn table_def(&self, table: TableId) -> rizzdb_core::Result<alloc::sync::Arc<TableDef>> {
             self.tables
                 .iter()
                 .find(|(id, _)| *id == table)
-                .map(|(_, d)| std::sync::Arc::new(d.clone()))
+                .map(|(_, d)| alloc::sync::Arc::new(d.clone()))
                 .ok_or(rizzdb_core::Error::UnknownTable { table })
         }
     }

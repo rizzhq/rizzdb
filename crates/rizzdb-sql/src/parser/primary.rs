@@ -1,5 +1,9 @@
 //! Primary expression, subquery, `CAST`, function call, `WINDOW`, and literal parsing.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use super::*;
 
 impl<'a> Parser<'a> {

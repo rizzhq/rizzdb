@@ -1,6 +1,10 @@
 //! Columnar query results (ADR-0021): [`ResultSet`] and its row views.
 
-use std::fmt;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::fmt;
 
 use crate::batch::{Column, ResultBatch};
 use crate::schema::DataType;
@@ -310,7 +314,7 @@ impl ResultBatch {
     /// Borrowed row views for this batch in row order (no allocation per row).
     pub fn rows(&self) -> Rows<'_> {
         Rows {
-            batches: std::slice::from_ref(self),
+            batches: core::slice::from_ref(self),
             batch: 0,
             row: 0,
             remaining: self.len(),

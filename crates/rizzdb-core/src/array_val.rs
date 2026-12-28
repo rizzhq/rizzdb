@@ -16,9 +16,13 @@
 //!     `units: i128` LE = 17B).
 //!   - Variable-length scalars (`Text`, `Json`, `Bytes`): `len: u32` LE + `len` bytes.
 
-use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 
 use crate::array::{MAX_ARRAY_DIMS, PgArray, parse_pg_array};
 use crate::error::{Error, Result};
@@ -831,12 +835,12 @@ fn decode_elem_unchecked(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Valu
         }
         ArrayElemType::TAG_TEXT => {
             let len = u32::from_le_bytes(take(cursor, 4).try_into().expect("4B")) as usize;
-            let s = std::str::from_utf8(take(cursor, len)).expect("validated UTF-8");
+            let s = core::str::from_utf8(take(cursor, len)).expect("validated UTF-8");
             Value::Text(Arc::from(s))
         }
         ArrayElemType::TAG_JSON => {
             let len = u32::from_le_bytes(take(cursor, 4).try_into().expect("4B")) as usize;
-            let s = std::str::from_utf8(take(cursor, len)).expect("validated UTF-8");
+            let s = core::str::from_utf8(take(cursor, len)).expect("validated UTF-8");
             Value::Json(Json::parse(s).expect("validated JSON"))
         }
         ArrayElemType::TAG_DECIMAL => {
@@ -997,14 +1001,14 @@ fn validate_one_elem(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Result<(
         ArrayElemType::TAG_TEXT => {
             let len = u32::from_le_bytes(take(cursor, 4)?.try_into().expect("4B")) as usize;
             let raw = take(cursor, len)?;
-            if std::str::from_utf8(raw).is_err() {
+            if core::str::from_utf8(raw).is_err() {
                 return Err(bad("invalid UTF-8 text element"));
             }
         }
         ArrayElemType::TAG_JSON => {
             let len = u32::from_le_bytes(take(cursor, 4)?.try_into().expect("4B")) as usize;
             let raw = take(cursor, len)?;
-            let s = std::str::from_utf8(raw).map_err(|_| bad("invalid UTF-8 json element"))?;
+            let s = core::str::from_utf8(raw).map_err(|_| bad("invalid UTF-8 json element"))?;
             let j = Json::parse(s).map_err(|_| bad("invalid json element"))?;
             if j.as_str() != s {
                 return Err(bad("non-normalized json element"));
@@ -1215,7 +1219,7 @@ fn decode_decimal_key_xor(bytes: &[u8], flip: u8) -> Option<(Decimal, &[u8])> {
             if digits.is_empty() {
                 return None;
             }
-            let digits_str = std::str::from_utf8(&digits).ok()?;
+            let digits_str = core::str::from_utf8(&digits).ok()?;
             let mut mag: i128 = digits_str.parse().ok()?;
             let dlen = digits.len() as i16;
             let scale = if exp >= dlen {
@@ -1337,7 +1341,7 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
         }
         ArrayElemType::Text => {
             let (raw, rest) = decode_escaped_bytes_xor(bytes, flip)?;
-            let s = std::str::from_utf8(&raw).ok()?;
+            let s = core::str::from_utf8(&raw).ok()?;
             Some((Value::Text(Arc::from(s)), rest))
         }
         ArrayElemType::Bytes => {
@@ -1395,8 +1399,8 @@ mod tests {
 
     #[test]
     fn value_size_stays_24_bytes() {
-        assert_eq!(std::mem::size_of::<ArrayVal>(), 16);
-        assert_eq!(std::mem::size_of::<Value>(), 24);
+        assert_eq!(core::mem::size_of::<ArrayVal>(), 16);
+        assert_eq!(core::mem::size_of::<Value>(), 24);
     }
 
     #[test]

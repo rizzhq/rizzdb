@@ -1,5 +1,9 @@
 //! [`Value`] coercion, numeric arithmetic, rounding, temporal operations, and casting (`ADR-0026`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -310,7 +314,10 @@ impl Value {
                 let x = val.as_f64().expect("float");
                 const MIN_F: f64 = -9_223_372_036_854_775_808.0;
                 const MAX_EXCL_F: f64 = 9_223_372_036_854_775_808.0;
-                if x.is_finite() && x.fract() == 0.0 && (MIN_F..MAX_EXCL_F).contains(&x) {
+                if x.is_finite()
+                    && crate::f64_math::fract(x) == 0.0
+                    && (MIN_F..MAX_EXCL_F).contains(&x)
+                {
                     let i = x as i64;
                     if (i as f64) == x {
                         return match col_dt {
@@ -519,13 +526,13 @@ impl Value {
                     return Ok(Value::float(x));
                 }
                 let res = if digits == 0 {
-                    x.round_ties_even()
+                    crate::f64_math::round_ties_even(x)
                 } else if digits > 0 {
                     let pow = i32::try_from(digits.min(308)).unwrap_or(308);
-                    let factor = 10_f64.powi(pow);
+                    let factor = crate::f64_math::pow10_i32(pow);
                     let scaled = x * factor;
                     if scaled.is_finite() {
-                        scaled.round_ties_even() / factor
+                        crate::f64_math::round_ties_even(scaled) / factor
                     } else {
                         x
                     }
@@ -534,9 +541,9 @@ impl Value {
                     if abs_digits > 308 {
                         0.0
                     } else {
-                        let factor = 10_f64.powi(abs_digits as i32);
+                        let factor = crate::f64_math::pow10_i32(abs_digits as i32);
                         if factor.is_finite() {
-                            (x / factor).round_ties_even() * factor
+                            crate::f64_math::round_ties_even(x / factor) * factor
                         } else {
                             0.0
                         }
@@ -564,8 +571,8 @@ impl Value {
             Value::Int16(n) => Ok(Value::Int16(n)),
             Value::Int32(n) => Ok(Value::Int32(n)),
             Value::Int64(n) => Ok(Value::Int64(n)),
-            Value::Float32(f) => Ok(Value::float(f64::from(f.get()).floor())),
-            Value::Float64(f) => Ok(Value::float(f.get().floor())),
+            Value::Float32(f) => Ok(Value::float(crate::f64_math::floor(f64::from(f.get())))),
+            Value::Float64(f) => Ok(Value::float(crate::f64_math::floor(f.get()))),
             Value::Decimal(d) => d.floor().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
                 message: format!(
@@ -584,8 +591,8 @@ impl Value {
             Value::Int16(n) => Ok(Value::Int16(n)),
             Value::Int32(n) => Ok(Value::Int32(n)),
             Value::Int64(n) => Ok(Value::Int64(n)),
-            Value::Float32(f) => Ok(Value::float(f64::from(f.get()).ceil())),
-            Value::Float64(f) => Ok(Value::float(f.get().ceil())),
+            Value::Float32(f) => Ok(Value::float(crate::f64_math::ceil(f64::from(f.get())))),
+            Value::Float64(f) => Ok(Value::float(crate::f64_math::ceil(f.get()))),
             Value::Decimal(d) => d.ceil().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
                 message: format!(

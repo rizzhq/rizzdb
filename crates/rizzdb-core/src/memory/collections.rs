@@ -5,12 +5,16 @@
 //! - [`TrackedArc`]: reference-counted shared payload with exact `Arc` heap reservation + optional
 //!   extra payload accounting.
 
-use std::borrow::Borrow;
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::Deref;
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::Deref;
 
 use crate::ctx::SharedResources;
 use crate::error::Result;
@@ -115,7 +119,7 @@ impl TrackedString {
     /// Returns the original `bytes` and UTF-8 error when `bytes` is not valid UTF-8.
     pub fn try_from_utf8(
         bytes: TrackedVec<u8>,
-    ) -> std::result::Result<Self, (TrackedVec<u8>, std::str::Utf8Error)> {
+    ) -> core::result::Result<Self, (TrackedVec<u8>, core::str::Utf8Error)> {
         TrackedUtf8::from_utf8(bytes).map(|inner| Self { inner })
     }
 
@@ -823,7 +827,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
                 && let Some((existing_k, existing_v)) = slots[idx].as_mut()
                 && *existing_k == key
             {
-                return Some(std::mem::replace(existing_v, value));
+                return Some(core::mem::replace(existing_v, value));
             }
             idx = (idx + 1) & mask;
         }
@@ -850,7 +854,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
         if let Some(idx) = self.find_slot(&key)
             && let Some((_, existing)) = self.slots.as_mut_slice()[idx].as_mut()
         {
-            return Ok(Some(std::mem::replace(existing, value)));
+            return Ok(Some(core::mem::replace(existing, value)));
         }
         self.try_reserve(1)?;
         Ok(self.insert_within_capacity(key, value))
@@ -1080,7 +1084,7 @@ impl<K, V> IntoIterator for TrackedHashMap<K, V> {
 
 /// Borrowing deterministic iterator over a [`TrackedHashMap`].
 pub struct TrackedHashMapIter<'a, K, V> {
-    inner: std::slice::Iter<'a, Option<(K, V)>>,
+    inner: core::slice::Iter<'a, Option<(K, V)>>,
     remaining: usize,
 }
 
@@ -1119,7 +1123,7 @@ impl<'a, K, V> IntoIterator for &'a TrackedHashMap<K, V> {
 
 /// Mutable borrowing deterministic iterator over a [`TrackedHashMap`].
 pub struct TrackedHashMapIterMut<'a, K, V> {
-    inner: std::slice::IterMut<'a, Option<(K, V)>>,
+    inner: core::slice::IterMut<'a, Option<(K, V)>>,
     remaining: usize,
 }
 
@@ -1452,16 +1456,16 @@ struct TrackedArcInner<T> {
 
 /// Computes the exact heap allocation size of `Arc<U>` (`#[repr(C)] { strong, weak, data: U }`).
 const fn exact_arc_layout_size<U>() -> usize {
-    let header = std::mem::size_of::<usize>() * 2;
-    let align_u = std::mem::align_of::<U>();
-    let align_usize = std::mem::align_of::<usize>();
+    let header = core::mem::size_of::<usize>() * 2;
+    let align_u = core::mem::align_of::<U>();
+    let align_usize = core::mem::align_of::<usize>();
     let align = if align_u > align_usize {
         align_u
     } else {
         align_usize
     };
     let offset = (header + align - 1) & !(align - 1);
-    let total = offset + std::mem::size_of::<U>();
+    let total = offset + core::mem::size_of::<U>();
     (total + align - 1) & !(align - 1)
 }
 
@@ -1569,7 +1573,7 @@ impl<T> TrackedArc<T> {
     /// # Errors
     ///
     /// Returns `Err(this)` when more than one strong handle exists.
-    pub fn try_unwrap(this: Self) -> std::result::Result<T, Self> {
+    pub fn try_unwrap(this: Self) -> core::result::Result<T, Self> {
         match Arc::try_unwrap(this.inner) {
             Ok(inner) => {
                 let TrackedArcInner { value, charge } = inner;
@@ -1657,8 +1661,8 @@ impl<T: Hash> Hash for TrackedArc<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-    use std::sync::Arc;
+    use alloc::sync::Arc;
+    use core::fmt::Write as _;
 
     use crate::{Error, MemoryClass, MemoryManager, MemoryShares};
 

@@ -1,5 +1,9 @@
 //! Parsed SQL AST types (`Statement`, `SelectStmt`, `SqlExpr`, `InValueSet`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{DataType, Error, Result, Value};
 
@@ -55,12 +59,12 @@ pub(super) fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarg
         (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
             if name == "PG_ARRAY" && !args.is_empty() =>
         {
-            let args = std::mem::take(args)
+            let args = core::mem::take(args)
                 .into_iter()
                 .map(|a| apply_cast_target(a, (*elem_target).clone()))
                 .collect();
             SqlExpr::Func {
-                name: std::mem::take(name),
+                name: core::mem::take(name),
                 args,
             }
         }
@@ -591,7 +595,7 @@ impl SqlExpr {
 
     /// Moves the expression out, leaving a leaf that owns nothing.
     pub fn take(&mut self) -> SqlExpr {
-        std::mem::replace(self, SqlExpr::Param(0))
+        core::mem::replace(self, SqlExpr::Param(0))
     }
 
     /// Calls `f` on each direct child expression, subqueries aside.
@@ -775,6 +779,7 @@ pub struct InValueSet {
     hashed: rizzdb_core::FxSet<rizzdb_core::SqlSetKey>,
     /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
     /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
+    #[cfg(feature = "std")]
     dec_as_f64: std::sync::OnceLock<rizzdb_core::FxSet<rizzdb_core::F64>>,
     data_type: Option<DataType>,
     has_null: bool,
@@ -794,6 +799,7 @@ impl InValueSet {
         Self {
             values: Vec::new(),
             hashed: rizzdb_core::FxSet::new(),
+            #[cfg(feature = "std")]
             dec_as_f64: std::sync::OnceLock::new(),
             data_type,
             has_null: false,
@@ -892,13 +898,24 @@ impl InValueSet {
             } else if let Some(f) = lv.as_f64()
                 && set_dt.is_decimal()
             {
-                let fset = self.dec_as_f64.get_or_init(|| {
+                #[cfg(feature = "std")]
+                {
+                    let fset = self.dec_as_f64.get_or_init(|| {
+                        self.values
+                            .iter()
+                            .filter_map(Value::decimal_to_f64)
+                            .collect()
+                    });
+                    fset.contains(&rizzdb_core::F64::new(f))
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    let target = rizzdb_core::F64::new(f);
                     self.values
                         .iter()
                         .filter_map(Value::decimal_to_f64)
-                        .collect()
-                });
-                fset.contains(&rizzdb_core::F64::new(f))
+                        .any(|x| x == target)
+                }
             } else if mixed_compat || lv_dt == set_dt || set_dt.admits(lv) {
                 self.hashed.contains(&rizzdb_core::SqlSetKey(lv.clone()))
             } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {

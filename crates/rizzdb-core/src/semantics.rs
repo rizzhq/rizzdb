@@ -3,7 +3,11 @@
 //! Higher crates (`rizzdb-sql`, `rizzdb-query`, `rizzdb-index`, `rizzdb-server`) consume this
 //! module instead of maintaining local comparison wrappers, common-type tables, or ad-hoc casts.
 
-use std::hash::{Hash, Hasher};
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use core::hash::{Hash, Hasher};
 
 use crate::error::{Error, Result};
 use crate::json::json_to_scalar;
@@ -78,7 +82,8 @@ pub fn f64_rounding_i64_range(f: F64) -> Option<(i64, i64)> {
     const TWO_53: f64 = (1u64 << 53) as f64;
     const TWO_63: f64 = (1u64 << 63) as f64;
     let fv = f.get();
-    if !fv.is_finite() || fv.fract() != 0.0 || fv < (i64::MIN as f64) || fv > TWO_63 {
+    if !fv.is_finite() || crate::f64_math::fract(fv) != 0.0 || fv < (i64::MIN as f64) || fv > TWO_63
+    {
         return None;
     }
     if fv.abs() < TWO_53 {
@@ -673,7 +678,7 @@ impl CastRegistry {
 
 #[allow(clippy::cast_possible_truncation)]
 fn round_f64_to_i16(x: f64) -> Result<Value> {
-    let r = x.round_ties_even();
+    let r = crate::f64_math::round_ties_even(x);
     if !r.is_finite() || r < f64::from(i16::MIN) || r > f64::from(i16::MAX) {
         return Err(Error::NumericOverflow);
     }
@@ -682,7 +687,7 @@ fn round_f64_to_i16(x: f64) -> Result<Value> {
 
 #[allow(clippy::cast_possible_truncation)]
 fn round_f64_to_i32(x: f64) -> Result<Value> {
-    let r = x.round_ties_even();
+    let r = crate::f64_math::round_ties_even(x);
     if !r.is_finite() || r < f64::from(i32::MIN) || r > f64::from(i32::MAX) {
         return Err(Error::NumericOverflow);
     }
@@ -691,7 +696,7 @@ fn round_f64_to_i32(x: f64) -> Result<Value> {
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn round_f64_to_i64(x: f64) -> Result<Value> {
-    let r = x.round_ties_even();
+    let r = crate::f64_math::round_ties_even(x);
     if !r.is_finite() || r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 {
         return Err(Error::NumericOverflow);
     }
@@ -746,7 +751,7 @@ pub fn parse_pg_array_elements(
     allow_nested: bool,
     ctx: &mut CastContext<'_>,
 ) -> Result<Vec<Option<String>>> {
-    const ELEM_BASE_BYTES: usize = std::mem::size_of::<Option<String>>() + 32;
+    const ELEM_BASE_BYTES: usize = core::mem::size_of::<Option<String>>() + 32;
     let malformed = || {
         let preview: String = raw.chars().take(64).collect();
         Error::InvalidValue {
@@ -957,7 +962,7 @@ mod tests {
 
     #[test]
     fn sql_cmp_mixed_nan_follows_pg_total_order_across_numeric_types() {
-        use std::cmp::Ordering;
+        use core::cmp::Ordering;
         let nan = Value::float(f64::NAN);
         let dec = Value::Decimal(Decimal::new(123, 2).unwrap());
         assert_eq!(dec.sql_cmp_mixed(&nan).unwrap(), Some(Ordering::Less));

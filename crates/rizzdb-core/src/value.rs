@@ -1,9 +1,13 @@
 //! Values and their comparison semantics (ADR-0010).
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
 
 use crate::error::Result;
 use crate::types::{Date, Decimal, TimestampMicros, TypeKind};

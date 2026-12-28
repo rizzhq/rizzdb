@@ -158,21 +158,22 @@ const EXPERIMENTAL_CRATES: [&str; 4] = [
     "rizzlang-slab-cache",
 ];
 
-pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
+pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 18] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
+    ("rizzdb-wire", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
     ("rizzdb-sql", &["rizzdb-core"], &[]),
     ("rizzdb-model", &["rizzdb-core", "rizzdb-seed"], &[]),
     (
         "rizzdb-log",
-        &["rizzdb-core"],
+        &["rizzdb-core", "rizzdb-wire"],
         &["rizzdb-model", "rizzdb-seed"],
     ),
     ("rizzdb-sync", &["rizzdb-core", "rizzdb-log"], &[]),
     (
         "rizzdb-lsm",
-        &["rizzdb-core", "rizzdb-log"],
+        &["rizzdb-core", "rizzdb-log", "rizzdb-wire"],
         &["rizzdb-seed"],
     ),
     (
@@ -182,7 +183,7 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
     ),
     (
         "rizzdb-index",
-        &["rizzdb-sync", "rizzdb-core", "rizzdb-log"],
+        &["rizzdb-sync", "rizzdb-core", "rizzdb-log", "rizzdb-wire"],
         &["rizzdb-seed"],
     ),
     (
@@ -249,10 +250,11 @@ pub(super) fn is_workspace_crate(name: &str) -> bool {
 /// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
-    const INDEX_OUT: [&str; 6] = [
+    const INDEX_OUT: [&str; 7] = [
         "rizzdb-core",
         "rizzdb-log",
         "rizzdb-sync",
+        "rizzdb-wire",
         "roaring",
         "zerocopy",
         "loom",

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
+rizzdb-wire.workspace = true
 crc-fast.workspace = true
 zerocopy.workspace = true
 

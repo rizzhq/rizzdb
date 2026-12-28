@@ -1,6 +1,10 @@
 //! DDL and maintenance statements, as parsed: plain data the execution layer applies to the
 //! catalog (ADR-0079 keeps the syntax tree of queries and writes inside this crate).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use rizzdb_core::{
     CheckConstraint, ColumnDef, ColumnTypeBound, ForeignKeyAction, TableStorage, Value,
 };

@@ -1,6 +1,10 @@
 //! A conservative estimate of the heap bytes a parsed statement holds, which callers charge to
 //! a query's or a connection's memory budget.
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 use crate::parser::{
     ConflictAction, CteDef, InsertSource, InsertValue, JoinClause, OrderItem, OrderTarget,
     SelectItem, SelectStmt, SqlExpr, SqlUpdateExpr, Statement, TableRef,
@@ -17,7 +21,7 @@ fn estimate_str_bytes(s: &str) -> usize {
 
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
-    let base = std::mem::size_of::<SqlExpr>();
+    let base = core::mem::size_of::<SqlExpr>();
     let extra = match expr {
         SqlExpr::Column(c) => c
             .table
@@ -43,7 +47,7 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
                     .fold(0usize, usize::saturating_add)
             })),
         SqlExpr::Window(w) => {
-            let mut b = std::mem::size_of::<crate::parser::SqlWindowCall>()
+            let mut b = core::mem::size_of::<crate::parser::SqlWindowCall>()
                 .saturating_add(estimate_str_bytes(&w.func_name))
                 .saturating_add(
                     w.args
@@ -133,7 +137,7 @@ fn estimate_window_spec_bytes(spec: &crate::parser::SqlWindowSpec) -> usize {
 
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_select_item_bytes(item: &SelectItem) -> usize {
-    let base = std::mem::size_of::<SelectItem>();
+    let base = core::mem::size_of::<SelectItem>();
     let extra = match item {
         SelectItem::Wildcard(_) => 0,
         SelectItem::QualifiedWildcard(t, _) => estimate_str_bytes(t),
@@ -161,7 +165,7 @@ fn estimate_select_item_bytes(item: &SelectItem) -> usize {
 
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
-    let mut b = std::mem::size_of::<TableRef>()
+    let mut b = core::mem::size_of::<TableRef>()
         .saturating_add(estimate_str_bytes(&tr.name))
         .saturating_add(tr.alias.as_deref().map_or(0, estimate_str_bytes));
     if let Some(sub) = &tr.subquery {
@@ -175,7 +179,7 @@ fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
     }
     for col_alias in &tr.column_aliases {
         b = b
-            .saturating_add(std::mem::size_of::<String>())
+            .saturating_add(core::mem::size_of::<String>())
             .saturating_add(estimate_str_bytes(col_alias));
     }
     b
@@ -183,16 +187,16 @@ fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
 
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_select_bytes(select: &SelectStmt) -> usize {
-    let mut b = std::mem::size_of::<SelectStmt>();
+    let mut b = core::mem::size_of::<SelectStmt>();
     for cte in &select.ctes {
         b = b
-            .saturating_add(std::mem::size_of::<CteDef>())
+            .saturating_add(core::mem::size_of::<CteDef>())
             .saturating_add(estimate_str_bytes(&cte.name))
             .saturating_add(estimate_select_bytes(&cte.query));
         if let Some(cols) = &cte.columns {
             for c in cols {
                 b = b
-                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(core::mem::size_of::<String>())
                     .saturating_add(estimate_str_bytes(c));
             }
         }
@@ -205,7 +209,7 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     }
     for jc in &select.joins {
         b = b
-            .saturating_add(std::mem::size_of::<JoinClause>())
+            .saturating_add(core::mem::size_of::<JoinClause>())
             .saturating_add(estimate_table_ref_bytes(&jc.table))
             .saturating_add(jc.on.as_ref().map_or(0, estimate_expr_bytes));
     }
@@ -220,12 +224,12 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     }
     for (name, spec) in &select.windows {
         b = b
-            .saturating_add(std::mem::size_of::<(String, crate::parser::SqlWindowSpec)>())
+            .saturating_add(core::mem::size_of::<(String, crate::parser::SqlWindowSpec)>())
             .saturating_add(estimate_str_bytes(name))
             .saturating_add(estimate_window_spec_bytes(spec));
     }
     for o in &select.order_by {
-        b = b.saturating_add(std::mem::size_of::<OrderItem>());
+        b = b.saturating_add(core::mem::size_of::<OrderItem>());
         match &o.target {
             OrderTarget::Col(c) => {
                 b = b
@@ -255,10 +259,10 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
         b = b.saturating_add(estimate_select_bytes(branch));
     }
     for lc in &select.locking {
-        b = b.saturating_add(std::mem::size_of::<crate::parser::LockClause>());
+        b = b.saturating_add(core::mem::size_of::<crate::parser::LockClause>());
         for t in &lc.of_tables {
             b = b
-                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(core::mem::size_of::<String>())
                 .saturating_add(estimate_str_bytes(t));
         }
     }
@@ -267,12 +271,12 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
 
 fn estimate_update_expr_bytes(expr: &SqlUpdateExpr) -> usize {
     match expr {
-        SqlUpdateExpr::Default => std::mem::size_of::<SqlUpdateExpr>(),
+        SqlUpdateExpr::Default => core::mem::size_of::<SqlUpdateExpr>(),
         SqlUpdateExpr::DecimalLiteral(s) => {
-            std::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_str_bytes(s))
+            core::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_str_bytes(s))
         }
         SqlUpdateExpr::Expr(e) => {
-            std::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_expr_bytes(e))
+            core::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_expr_bytes(e))
         }
     }
 }
@@ -292,7 +296,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             if let Some(cols) = columns {
                 for c in cols {
                     bytes = bytes
-                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(core::mem::size_of::<String>())
                         .saturating_add(estimate_str_bytes(c));
                 }
             }
@@ -300,11 +304,12 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                 InsertSource::Values(rows) => {
                     bytes = bytes.saturating_add(
                         rows.len()
-                            .saturating_mul(std::mem::size_of::<Vec<InsertValue>>()),
+                            .saturating_mul(core::mem::size_of::<Vec<InsertValue>>()),
                     );
                     for row in rows {
                         bytes = bytes.saturating_add(
-                            row.len().saturating_mul(std::mem::size_of::<InsertValue>()),
+                            row.len()
+                                .saturating_mul(core::mem::size_of::<InsertValue>()),
                         );
                         for v in row {
                             match v {
@@ -329,7 +334,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                         target_cols
                             .iter()
                             .map(|c| {
-                                std::mem::size_of::<String>().saturating_add(estimate_str_bytes(c))
+                                core::mem::size_of::<String>().saturating_add(estimate_str_bytes(c))
                             })
                             .fold(0usize, usize::saturating_add),
                     );
@@ -408,7 +413,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             .saturating_add(
                 columns
                     .len()
-                    .saturating_mul(std::mem::size_of::<rizzdb_core::ColumnDef>() + 32),
+                    .saturating_mul(core::mem::size_of::<rizzdb_core::ColumnDef>() + 32),
             )
             .saturating_add(primary_key.len().saturating_mul(40))
             .saturating_add(

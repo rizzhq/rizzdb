@@ -1,6 +1,10 @@
 //! Index, view, sequence definitions, qualified identifier helpers, and [`Row`] representation.
 
-use std::sync::Arc;
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
+use alloc::sync::Arc;
 
 use crate::bands::Bands;
 use crate::error::{Error, Result};
@@ -626,7 +630,7 @@ impl IndexDef {
                 if columns.is_empty() || columns.len() > MAX_BITMAP_COLUMNS {
                     return invalid("a bitmap index has 1 to 16 columns");
                 }
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = alloc::collections::BTreeSet::new();
                 for p in columns {
                     if !seen.insert(p.column) {
                         return invalid("a bitmap index column is repeated");
@@ -661,7 +665,7 @@ impl IndexDef {
                 if desc.len() != columns.len() {
                     return invalid("an ordered index desc length must match its columns");
                 }
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = alloc::collections::BTreeSet::new();
                 for c in columns {
                     if !seen.insert(*c) {
                         return invalid("an ordered index column is repeated");
@@ -703,7 +707,7 @@ impl IndexDef {
                 if columns.is_empty() || columns.len() > MAX_INDEX_COLUMNS {
                     return invalid("a fulltext index has 1 to 16 columns");
                 }
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = alloc::collections::BTreeSet::new();
                 for c in columns {
                     if !seen.insert(*c) {
                         return invalid("a fulltext index column is repeated");
@@ -874,7 +878,7 @@ impl Row {
                 total = total.saturating_add(
                     (bref.len as usize)
                         .saturating_add(crate::query_memory::VALUE_OVERHEAD)
-                        .saturating_add(std::mem::size_of::<Value>()),
+                        .saturating_add(core::mem::size_of::<Value>()),
                 );
             } else if let Some(v) = self.values.get(idx) {
                 total = total.saturating_add(crate::query_memory::value_bytes(v));

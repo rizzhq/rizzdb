@@ -7,6 +7,10 @@
 //! names a `Decimal`, `Date` or `Timestamp` variant (ADR-0026 decision 3,
 //! `cargo xtask check-disallowed`).
 
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use crate::alloc_prelude::*;
+
 mod avg;
 mod coercion;
 mod datatype;
@@ -17,7 +21,7 @@ mod temporal;
 mod tests;
 mod value_wire;
 
-use std::fmt;
+use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::value::{F32, F64, Json, Value};
@@ -401,14 +405,14 @@ impl Decimal {
 
 impl PartialOrd for Decimal {
     #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Decimal {
     #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         (self.scale, self.units()).cmp(&(other.scale, other.units()))
     }
 }
@@ -433,7 +437,7 @@ fn decode_utf8_no_nul<'a>(bytes: &'a [u8], context: &str) -> Result<&'a str> {
             message: format!("invalid byte sequence for encoding \"UTF8\" in {context}: 0x00"),
         });
     }
-    std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+    core::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
         message: format!("invalid byte sequence for encoding \"UTF8\" in {context}: {e}"),
     })
 }

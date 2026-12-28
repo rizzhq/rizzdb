@@ -242,14 +242,9 @@ impl FlushJob {
                 t.key = Some(e.key.into());
                 t.kept_at_or_below = false;
             }
-            let keep = if e.ts > h {
-                true
-            } else if t.kept_at_or_below {
-                false
-            } else {
-                t.kept_at_or_below = true;
-                true
-            };
+            let (keep, next_kept) =
+                rizzdb_wire::mvcc::should_keep_version(e.ts.get(), h.get(), t.kept_at_or_below);
+            t.kept_at_or_below = next_kept;
             if keep {
                 if t.writer.is_none() {
                     let id = allocate()?;
