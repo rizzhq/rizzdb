@@ -22,6 +22,8 @@ pub mod state;
 pub(crate) mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg(kani)]
+mod verify_kani;
 pub mod vfs;
 pub mod wal;
 

@@ -431,7 +431,7 @@ pub(super) fn canonical_dec_to_f64(d: Decimal) -> f64 {
     d.to_f64()
 }
 
-pub(super) fn cmp_i64_f64(i: i64, f: f64) -> Option<core::cmp::Ordering> {
+pub(crate) fn cmp_i64_f64(i: i64, f: f64) -> Option<core::cmp::Ordering> {
     if f.is_nan() {
         return Some(core::cmp::Ordering::Less);
     }

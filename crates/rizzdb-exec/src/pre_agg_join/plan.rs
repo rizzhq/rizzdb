@@ -487,7 +487,7 @@ fn plan_top_n(
     if s.distinct || s.limit_expr.is_some() || s.offset_expr.is_some() || ap.order_by.is_empty() {
         return None;
     }
-    let keep = s.offset.unwrap_or(0).saturating_add(limit);
+    let keep = super::top_n_keep_bound(s.offset, limit);
     let gcount = ap.groups.len();
     let map_stage1_slot = |slot: usize| -> Option<usize> {
         if pk_group_positions.contains(&slot) {

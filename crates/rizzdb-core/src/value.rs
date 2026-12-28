@@ -167,6 +167,11 @@ impl Json {
         Self(Arc::from(text))
     }
 
+    /// Wraps an already-canonical normalized JSON slice produced by internal encoders.
+    pub(crate) fn from_canonical_str(text: &str) -> Self {
+        Self(Arc::from(text))
+    }
+
     /// Returns the normalized text.
     pub fn as_str(&self) -> &str {
         &self.0

@@ -24,7 +24,7 @@ mod score;
 mod search;
 #[cfg(test)]
 mod tests;
-mod wand;
+pub(crate) mod wand;
 
 use score::*;
 use wand::*;

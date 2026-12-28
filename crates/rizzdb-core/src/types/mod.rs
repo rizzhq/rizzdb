@@ -27,6 +27,8 @@ use crate::error::{Error, Result};
 use crate::value::{F32, F64, Json, Value};
 
 pub use avg::AvgAcc;
+#[cfg(kani)]
+pub(crate) use avg::cmp_i64_f64;
 pub use temporal::{
     canonicalize_uuid, format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid,
     parse_uuid_bytes, uuid_to_i128,

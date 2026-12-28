@@ -42,6 +42,8 @@ mod subquery;
 #[doc(hidden)]
 pub use subquery::CteSpool;
 pub mod vector;
+#[cfg(kani)]
+mod verify_kani;
 mod window;
 
 use rizzdb_core::result::ResultSet;

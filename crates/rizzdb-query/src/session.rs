@@ -137,19 +137,166 @@ enum GucValue {
 
 /// PostgreSQL 4-state `GucStack` entry state (`guc.c:2042-2285`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GucStackState {
+pub(crate) enum GucStackState {
     Save,
     Local,
     Set,
     SetLocal,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GucStackEntry<V> {
+    pub(crate) nest_level: usize,
+    pub(crate) state: GucStackState,
+    pub(crate) prior: V,
+    pub(crate) masked: Option<V>,
+}
+
+impl<V> GucStackEntry<V> {
+    /// Creates a new top-of-stack entry for `action` at `nest_level`.
+    #[inline]
+    pub(crate) fn new(nest_level: usize, action: GucAction, prior: V) -> Self {
+        let state = match action {
+            GucAction::Set => GucStackState::Set,
+            GucAction::Local => GucStackState::Local,
+            GucAction::Save => GucStackState::Save,
+        };
+        Self {
+            nest_level,
+            state,
+            prior,
+            masked: None,
+        }
+    }
+
+    /// Updates an existing entry already at the current `nest_level` (`push_old_value`).
+    #[inline]
+    pub(crate) fn update_same_level(&mut self, action: GucAction, cur_val: V) {
+        match action {
+            GucAction::Set => {
+                self.masked = None;
+                self.state = GucStackState::Set;
+            }
+            GucAction::Local => {
+                if self.state == GucStackState::Set {
+                    self.masked = Some(cur_val);
+                    self.state = GucStackState::SetLocal;
+                }
+            }
+            GucAction::Save => {
+                debug_assert_eq!(self.state, GucStackState::Save);
+            }
+        }
+    }
+
+    /// Commits a nested entry (`top.nest_level > 1`) into its immediate parent entry at
+    /// `top.nest_level - 1` (`AtEOXact_GUC` promotion merge).
+    #[inline]
+    pub(crate) fn merge_from_child(&mut self, child: Self) {
+        match child.state {
+            GucStackState::Save => unreachable!("Save handled before promotion"),
+            GucStackState::Set => {
+                self.masked = None;
+                self.state = GucStackState::Set;
+            }
+            GucStackState::Local => {
+                if self.state == GucStackState::Set {
+                    self.masked = Some(child.prior);
+                    self.state = GucStackState::SetLocal;
+                }
+            }
+            GucStackState::SetLocal => {
+                self.masked = child.masked;
+                self.state = GucStackState::SetLocal;
+            }
+        }
+    }
+
+    /// Resolves a top-level (`nest_level == 1`) commit or any abort/save unwind into the value
+    /// to restore (or `None` if the current value survives).
+    #[inline]
+    pub(crate) fn resolve_terminal(self, is_commit: bool) -> Option<V> {
+        if !is_commit || self.state == GucStackState::Save {
+            Some(self.prior)
+        } else {
+            match self.state {
+                GucStackState::SetLocal => self.masked,
+                GucStackState::Set => None,
+                GucStackState::Local | GucStackState::Save => Some(self.prior),
+            }
+        }
+    }
+}
+
+/// Per-GUC 4-state transactional savepoint stack (`refs/postgres/src/backend/utils/misc/guc.c`).
 #[derive(Clone, Debug)]
-struct GucStackEntry {
-    nest_level: usize,
-    state: GucStackState,
-    prior: GucValue,
-    masked: Option<GucValue>,
+pub(crate) struct GucStack<V> {
+    entries: Vec<GucStackEntry<V>>,
+}
+
+impl<V> Default for GucStack<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<V> GucStack<V> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// PostgreSQL `push_old_value` (`guc.c:2042-2116`): records `cur_val` before an assignment at
+    /// `nest_level > 0`.
+    pub(crate) fn push_old(&mut self, nest_level: usize, action: GucAction, cur_val: V) {
+        if nest_level == 0 {
+            return;
+        }
+        if let Some(top) = self.entries.last_mut()
+            && top.nest_level >= nest_level
+        {
+            debug_assert_eq!(top.nest_level, nest_level);
+            top.update_same_level(action, cur_val);
+            return;
+        }
+        self.entries
+            .push(GucStackEntry::new(nest_level, action, cur_val));
+    }
+
+    /// PostgreSQL `AtEOXact_GUC` single-level pop/promote step (`guc.c:2170-2360`), returning the
+    /// final value to restore (if any) after unwinding all entries at `nest_level >= target_level`.
+    pub(crate) fn unwind_step(&mut self, is_commit: bool, target_level: usize) -> Option<V> {
+        let mut restored: Option<V> = None;
+        while let Some(top) = self.entries.pop() {
+            if top.nest_level < target_level {
+                self.entries.push(top);
+                break;
+            }
+            let step_restore =
+                if !is_commit || top.state == GucStackState::Save || top.nest_level == 1 {
+                    top.resolve_terminal(is_commit)
+                } else {
+                    let prev_level = self.entries.last().map_or(0, |e| e.nest_level);
+                    if prev_level < top.nest_level - 1 {
+                        let mut lowered = top;
+                        lowered.nest_level -= 1;
+                        self.entries.push(lowered);
+                        break;
+                    }
+                    let prev = self
+                        .entries
+                        .last_mut()
+                        .expect("prev_level >= top.nest_level - 1 implies non-empty");
+                    prev.merge_from_child(top);
+                    None
+                };
+            if let Some(val) = step_restore {
+                restored = Some(val);
+            }
+        }
+        restored
+    }
 }
 
 /// Per-session PostgreSQL configuration parameters (GUCs), preserving startup `reset_val`s and
@@ -160,7 +307,7 @@ pub struct SessionGucs {
     cur: GucValues,
     defaults: GucValues,
     nest_level: usize,
-    stacks: rizzdb_core::FxMap<GucKey, Vec<GucStackEntry>>,
+    stacks: rizzdb_core::FxMap<GucKey, GucStack<GucValue>>,
     pending_reports: Vec<(&'static str, String)>,
 }
 
@@ -381,39 +528,10 @@ impl SessionGucs {
             return;
         }
         let cur_val = self.get_val(key);
-        let stack = self.stacks.entry(key).or_default();
-        if let Some(top) = stack.last_mut()
-            && top.nest_level >= self.nest_level
-        {
-            debug_assert_eq!(top.nest_level, self.nest_level);
-            match action {
-                GucAction::Set => {
-                    top.masked = None;
-                    top.state = GucStackState::Set;
-                }
-                GucAction::Local => {
-                    if top.state == GucStackState::Set {
-                        top.masked = Some(cur_val);
-                        top.state = GucStackState::SetLocal;
-                    }
-                }
-                GucAction::Save => {
-                    debug_assert_eq!(top.state, GucStackState::Save);
-                }
-            }
-            return;
-        }
-        let state = match action {
-            GucAction::Set => GucStackState::Set,
-            GucAction::Local => GucStackState::Local,
-            GucAction::Save => GucStackState::Save,
-        };
-        stack.push(GucStackEntry {
-            nest_level: self.nest_level,
-            state,
-            prior: cur_val,
-            masked: None,
-        });
+        self.stacks
+            .entry(key)
+            .or_default()
+            .push_old(self.nest_level, action, cur_val);
     }
 
     /// Enters top-level transaction GUC nesting (`GUCNestLevel = 1`, PG `AtStart_GUC`).
@@ -472,62 +590,16 @@ impl SessionGucs {
         updates: &mut Vec<(&'static str, String)>,
     ) {
         for key in GucKey::ALL {
-            while let Some(top) = self.stacks.get_mut(&key).and_then(Vec::pop) {
-                if top.nest_level < target_level {
-                    self.stacks.entry(key).or_default().push(top);
-                    break;
-                }
-                let restore = if !is_commit || top.state == GucStackState::Save {
-                    Some(top.prior)
-                } else if top.nest_level == 1 {
-                    match top.state {
-                        GucStackState::SetLocal => top.masked,
-                        GucStackState::Set => None,
-                        GucStackState::Local | GucStackState::Save => Some(top.prior),
-                    }
-                } else {
-                    let prev_level = self
-                        .stacks
-                        .get(&key)
-                        .and_then(|s| s.last())
-                        .map_or(0, |e| e.nest_level);
-                    if prev_level < top.nest_level - 1 {
-                        let mut lowered = top;
-                        lowered.nest_level -= 1;
-                        self.stacks.entry(key).or_default().push(lowered);
-                        break;
-                    }
-                    let prev = self
-                        .stacks
-                        .get_mut(&key)
-                        .and_then(|s| s.last_mut())
-                        .expect("prev_level >= top.nest_level - 1 implies non-empty");
-                    match top.state {
-                        GucStackState::Save => unreachable!("Save handled above"),
-                        GucStackState::Set => {
-                            prev.masked = None;
-                            prev.state = GucStackState::Set;
-                        }
-                        GucStackState::Local => {
-                            if prev.state == GucStackState::Set {
-                                prev.masked = Some(top.prior);
-                                prev.state = GucStackState::SetLocal;
-                            }
-                        }
-                        GucStackState::SetLocal => {
-                            prev.masked = top.masked;
-                            prev.state = GucStackState::SetLocal;
-                        }
-                    }
-                    None
-                };
-                if let Some(val) = restore
-                    && let Some(upd) = self.apply_val(key, val)
-                {
-                    updates.push(upd);
-                }
+            let restore = self
+                .stacks
+                .get_mut(&key)
+                .and_then(|stack| stack.unwind_step(is_commit, target_level));
+            if let Some(val) = restore
+                && let Some(upd) = self.apply_val(key, val)
+            {
+                updates.push(upd);
             }
-            if self.stacks.get(&key).is_some_and(Vec::is_empty) {
+            if self.stacks.get(&key).is_some_and(GucStack::is_empty) {
                 self.stacks.remove(&key);
             }
         }

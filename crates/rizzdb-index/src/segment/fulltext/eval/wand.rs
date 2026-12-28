@@ -33,23 +33,40 @@ impl PartialOrd for ScoredDoc64 {
 }
 
 #[inline]
-pub(super) fn bm25_norm(dl: u16, avgdl: f32) -> f32 {
+pub(crate) fn bm25_norm(dl: u16, avgdl: f32) -> f32 {
     BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl.max(1)) / avgdl)
 }
 
 #[inline]
-pub(super) fn bm25_term_with_norm(idf: f32, tf_weight: f32, norm: f32) -> f32 {
+pub(crate) fn bm25_term_with_norm(idf: f32, tf_weight: f32, norm: f32) -> f32 {
     (idf * (BM25_K1 + 1.0)) / (1.0 + norm / tf_weight)
 }
 
 #[inline]
-pub(super) fn bm25_term(idf: f32, tf_weight: f32, dl: u16, avgdl: f32) -> f32 {
+pub(crate) fn bm25_term(idf: f32, tf_weight: f32, dl: u16, avgdl: f32) -> f32 {
     bm25_term_with_norm(idf, tf_weight, bm25_norm(dl, avgdl))
 }
 
 #[inline]
-pub(super) fn weighted_tf(tf_all: u16, tf_title: u16) -> f32 {
+pub(crate) fn weighted_tf(tf_all: u16, tf_title: u16) -> f32 {
     (u32::from(tf_all) + u32::from(tf_title)) as f32
+}
+
+/// Computes `(sub_block_idx, sub_start_doc_id, sub_last_doc_id)` for a document `doc_id` inside
+/// a dense `DocLenBlock` covering `[first_doc_id..=end_id]`, without overflowing at `u64::MAX`.
+#[inline]
+pub(crate) fn wand_sub_block_bounds(
+    first_doc_id: u64,
+    end_id: u64,
+    doc_id: u64,
+) -> (usize, u64, u64) {
+    let rel = (doc_id - first_doc_id) as usize;
+    let sub = rel >> WAND_BLOCK_SHIFT;
+    let sub_start = first_doc_id.saturating_add((sub << WAND_BLOCK_SHIFT) as u64);
+    let sub_last = first_doc_id
+        .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
+        .min(end_id);
+    (sub, sub_start, sub_last)
 }
 
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
@@ -128,7 +145,7 @@ impl<'a> TokenScorer64<'a> {
 
 /// Bit-exact largest `dl` (`0..=u16::MAX`) such that `bm25_term(idf, tf_weight, dl, avgdl) >=
 /// threshold`. Returns `0` when even `dl = 1` cannot reach `threshold`.
-pub(super) fn max_competitive_dl(idf: f32, tf_weight: f32, avgdl: f32, threshold: f32) -> u16 {
+pub(crate) fn max_competitive_dl(idf: f32, tf_weight: f32, avgdl: f32, threshold: f32) -> u16 {
     if threshold <= 0.0 {
         return u16::MAX;
     }
@@ -426,7 +443,9 @@ pub(super) fn for_each_doc_len_block64<V: DocLenVisitor>(
             let end_id = dref.last_doc_id;
             if visitor.can_prune_block(dref.min_dl.max(1), doc_id) {
                 block_idx += 1;
-                pending = advance_chunk_iter(&mut iter, hi, end_id.saturating_add(1));
+                pending = end_id
+                    .checked_add(1)
+                    .and_then(|next| advance_chunk_iter(&mut iter, hi, next));
                 continue;
             }
 
@@ -453,13 +472,8 @@ pub(super) fn for_each_doc_len_block64<V: DocLenVisitor>(
                             pending = Some(nlo);
                             break;
                         }
-                        let rel = (d - *first_doc_id) as usize;
-                        let sub = rel >> WAND_BLOCK_SHIFT;
-                        let sub_start =
-                            first_doc_id.saturating_add((sub << WAND_BLOCK_SHIFT) as u64);
-                        let sub_last = first_doc_id
-                            .saturating_add((((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64)
-                            .min(end_id);
+                        let (sub, sub_start, sub_last) =
+                            wand_sub_block_bounds(*first_doc_id, end_id, d);
                         let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
                         if visitor.can_prune_sub_block(sm, sub_start, sub_last, d) {
                             cur_lo = sub_last

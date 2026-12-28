@@ -8,10 +8,10 @@
 //! and a spillable per-partition spool.
 
 mod eval;
-mod frame;
+pub(crate) mod frame;
 mod sliding;
 mod spilled;
-mod spilled_frames;
+pub(crate) mod spilled_frames;
 mod spool;
 
 use rizzdb_core::{DataType, Result, ResultBatch, TableId};

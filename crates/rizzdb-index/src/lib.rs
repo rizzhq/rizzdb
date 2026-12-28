@@ -29,3 +29,5 @@ pub mod rep;
 pub mod segment;
 pub mod source;
 pub mod tracked_roaring;
+#[cfg(kani)]
+mod verify_kani;

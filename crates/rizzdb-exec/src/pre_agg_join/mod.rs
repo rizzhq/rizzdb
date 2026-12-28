@@ -185,6 +185,33 @@ pub(super) struct TopNPlan {
 
 type DimMap = FxMap<SqlSetKey, Vec<Value>>;
 
+/// Computes the total Top-N candidate retention count `offset + limit` without overflow.
+#[inline]
+pub(crate) fn top_n_keep_bound(offset: Option<usize>, limit: usize) -> usize {
+    offset.unwrap_or(0).saturating_add(limit)
+}
+
+/// Evaluates whether a star-schema join's dimension product and fact row estimate satisfy
+/// `PreAggJoin` cost bounds without overflowing on arbitrary `u64` cardinalities.
+#[inline]
+pub(crate) fn star_dim_product_and_cost(
+    dim_rows: &[u64],
+    fact_rows: Option<u64>,
+) -> Option<(u64, bool)> {
+    let mut dim_product: u64 = 1;
+    for &rows in dim_rows {
+        if rows == 0 {
+            return None;
+        }
+        dim_product = dim_product.saturating_mul(rows);
+    }
+    let fact = fact_rows.unwrap_or(dim_product);
+    let cost_ok = (dim_rows.len() == 1 && fact <= dim_product)
+        || (dim_product <= STAR_SCHEMA_MAX_DIM_ROWS
+            && fact >= dim_product.saturating_mul(STAR_SCHEMA_MIN_FANIN));
+    Some((dim_product, cost_ok))
+}
+
 impl PreAggJoin {
     /// Attempts to plan functional-dependency or star-schema pre-aggregation pushdown for `s` and
     /// `ap` (single-join or multi-dimension star joins).
@@ -250,7 +277,7 @@ impl PreAggJoin {
         {
             return true;
         }
-        let mut dim_product: u64 = 1;
+        let mut dim_rows = Vec::with_capacity(self.dims.len());
         let mut prescan_est: usize = 0;
         for d in &self.dims {
             let Some(rows) = storage.table_rows_estimate(d.table) else {
@@ -259,7 +286,7 @@ impl PreAggJoin {
             if rows == 0 {
                 return false;
             }
-            dim_product = dim_product.saturating_mul(rows);
+            dim_rows.push(rows);
             let will_prescan = if d.filter.is_some() {
                 rows <= STAR_SCHEMA_MAX_DIM_ROWS
             } else {
@@ -274,13 +301,10 @@ impl PreAggJoin {
                 );
             }
         }
-        let fact_rows = self
-            .fact_table
-            .and_then(|t| storage.table_rows_estimate(t))
-            .unwrap_or(dim_product);
-        let cost_ok = (self.dims.len() == 1 && fact_rows <= dim_product)
-            || (dim_product <= STAR_SCHEMA_MAX_DIM_ROWS
-                && fact_rows >= dim_product.saturating_mul(STAR_SCHEMA_MIN_FANIN));
+        let fact_rows = self.fact_table.and_then(|t| storage.table_rows_estimate(t));
+        let Some((dim_product, cost_ok)) = star_dim_product_and_cost(&dim_rows, fact_rows) else {
+            return false;
+        };
         if !cost_ok {
             return false;
         }

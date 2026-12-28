@@ -26,8 +26,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
-/// Whether `file` (`crates/<crate>/src/...`) is named as a test file: `*tests.rs` or
-/// `*_loom.rs`, or under a `tests/` or `loom_*/` directory.
+/// Whether `file` (`crates/<crate>/src/...`) is named as a test file: `*tests.rs`,
+/// `*_loom.rs`, or `*_kani.rs`, or under a `tests/` or `loom_*/` directory.
 fn is_test_named(file: &str) -> bool {
     let parts: Vec<&str> = file.split('/').collect();
     if parts.len() < 4 || parts[2] != "src" {
@@ -36,6 +36,7 @@ fn is_test_named(file: &str) -> bool {
     let (dirs, base) = (&parts[3..parts.len() - 1], parts[parts.len() - 1]);
     base.ends_with("tests.rs")
         || base.ends_with("_loom.rs")
+        || base.ends_with("_kani.rs")
         || dirs.iter().any(|d| d.starts_with("loom_") || *d == "tests")
 }
 
@@ -90,7 +91,8 @@ pub(crate) fn test_modules(toks: &[Tok], range: Range<usize>, out: &mut Vec<(usi
             attr_args(toks, attr, "cfg").is_some_and(|args| {
                 names_outside_not(toks, args.clone(), "test")
                     || names_outside_not(toks, args.clone(), "loom")
-                    || names_outside_not(toks, args, "shuttle")
+                    || names_outside_not(toks, args.clone(), "shuttle")
+                    || names_outside_not(toks, args, "kani")
             })
         });
         let groups: Vec<usize> = direct(toks, item.body.clone())

@@ -557,9 +557,9 @@ pub mod wal {
         current_format: u8,
         crc32c: impl FnOnce(&[u8]) -> u32,
     ) -> WalSegmentKind {
-        let prefix = data.get(..7);
-        let is_current = prefix == Some(current_magic.as_slice());
-        let is_legacy = prefix == Some(legacy_magic.as_slice());
+        let prefix = data.first_chunk::<7>();
+        let is_current = prefix == Some(current_magic);
+        let is_legacy = prefix == Some(legacy_magic);
         if !is_current && !is_legacy {
             return WalSegmentKind::Invalid;
         }
@@ -676,6 +676,209 @@ pub mod mvcc {
         }
     }
 }
+
+/// Zero-copy, panic-free portable Roaring bitmap header/container validation and heap estimation
+/// (`ADR-0113`, `ADR-0117`).
+pub mod roaring {
+    /// Per-container slot size in `roaring 0.12`'s `Vec<Container>` (40 bytes on 64-bit targets).
+    pub const CONTAINER_SLOT_BYTES: u64 = 40;
+    /// Minimum `Vec<Container>` allocation size in `roaring`.
+    pub const MIN_CONTAINER_SLOTS: u64 = 4;
+    /// Heap allocation of one bitset container (`Box<[u64; 1024]>` = 8,192 bytes).
+    pub const BITSET_STORE_BYTES: u64 = 8_192;
+
+    const SERIAL_COOKIE_NO_RUN: u32 = 12_346;
+    const SERIAL_COOKIE_RUN: u32 = 12_347;
+    const NO_OFFSET_THRESHOLD: usize = 4;
+    const ARRAY_MAX_CARD: usize = 4_096;
+    const BITMAP_BYTES: usize = 8_192;
+
+    #[inline]
+    fn read_le_u16(bytes: &[u8], pos: usize) -> Option<u16> {
+        let chunk = bytes.get(pos..)?.first_chunk::<2>()?;
+        Some(u16::from_le_bytes(*chunk))
+    }
+
+    #[inline]
+    fn read_le_u32(bytes: &[u8], pos: usize) -> Option<u32> {
+        let chunk = bytes.get(pos..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*chunk))
+    }
+
+    /// Validates a portable Roaring byte slice and returns the worst-case heap byte footprint that
+    /// `RoaringBitmap::deserialize_from` will allocate, **before** allocating anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static diagnostic string if the serialized header, container descriptors,
+    /// offsets, runs, or length are malformed.
+    pub fn validate_roaring_and_estimate_heap(bytes: &[u8]) -> Result<u64, &'static str> {
+        let cookie = read_le_u32(bytes, 0).ok_or("truncated roaring header")?;
+        let (size, has_runs, has_offsets, mut pos) = if cookie == SERIAL_COOKIE_NO_RUN {
+            let size = read_le_u32(bytes, 4).ok_or("truncated roaring size")? as usize;
+            if size == 0 {
+                if bytes.len() != 8 {
+                    return Err("trailing bytes in empty roaring bitmap");
+                }
+                return Ok(0);
+            }
+            (size, false, true, 8usize)
+        } else if (cookie & 0xFFFF) == SERIAL_COOKIE_RUN {
+            let size = (cookie >> 16).saturating_add(1) as usize;
+            (size, true, size >= NO_OFFSET_THRESHOLD, 4usize)
+        } else {
+            return Err("invalid roaring cookie");
+        };
+
+        if size > 65_536 {
+            return Err("too many roaring containers");
+        }
+
+        let run_bits = if has_runs {
+            let n = size.saturating_add(7) >> 3;
+            let end = pos.checked_add(n).ok_or("roaring run bitmap overflow")?;
+            let slice = bytes.get(pos..end).ok_or("truncated roaring run bitmap")?;
+            pos = end;
+            Some(slice)
+        } else {
+            None
+        };
+
+        let desc_bytes = size.checked_mul(4).ok_or("roaring descriptor overflow")?;
+        let desc_end = pos
+            .checked_add(desc_bytes)
+            .ok_or("roaring descriptor overflow")?;
+        let desc = bytes
+            .get(pos..desc_end)
+            .ok_or("truncated roaring descriptors")?;
+        pos = desc_end;
+
+        let mut prev_key = 0u16;
+        for i in 0..size {
+            let off = i.checked_mul(4).ok_or("roaring descriptor overflow")?;
+            let key = read_le_u16(desc, off).ok_or("truncated roaring descriptors")?;
+            if i > 0 && key <= prev_key {
+                return Err("roaring container keys not strictly ascending");
+            }
+            prev_key = key;
+        }
+
+        let offsets = if has_offsets {
+            let off_bytes = size.checked_mul(4).ok_or("roaring offset table overflow")?;
+            let off_end = pos
+                .checked_add(off_bytes)
+                .ok_or("roaring offset table overflow")?;
+            let slice = bytes
+                .get(pos..off_end)
+                .ok_or("truncated roaring offset table")?;
+            pos = off_end;
+            Some(slice)
+        } else {
+            None
+        };
+
+        let mut store_bytes = 0u64;
+        for i in 0..size {
+            let desc_off = i.checked_mul(4).ok_or("roaring descriptor overflow")?;
+            if let Some(offs) = offsets {
+                let declared =
+                    read_le_u32(offs, desc_off).ok_or("truncated roaring offset table")? as usize;
+                if declared != pos {
+                    return Err("roaring container offset mismatch");
+                }
+            }
+            let card_off = desc_off
+                .checked_add(2)
+                .ok_or("roaring descriptor overflow")?;
+            let card_minus_one =
+                read_le_u16(desc, card_off).ok_or("truncated roaring descriptors")?;
+            let card = usize::from(card_minus_one).saturating_add(1);
+            let is_run = run_bits.is_some_and(|rb| {
+                rb.get(i >> 3)
+                    .is_some_and(|&byte| (byte & (1u8 << (i & 7))) != 0)
+            });
+            if is_run {
+                let n_runs = read_le_u16(bytes, pos).ok_or("truncated roaring run count")? as usize;
+                pos = pos.checked_add(2).ok_or("roaring run header overflow")?;
+                if n_runs == 0 {
+                    return Err("empty roaring run container");
+                }
+                let run_bytes = n_runs
+                    .checked_mul(4)
+                    .ok_or("roaring run payload overflow")?;
+                let run_end = pos
+                    .checked_add(run_bytes)
+                    .ok_or("roaring run payload overflow")?;
+                if run_end > bytes.len() {
+                    return Err("truncated roaring run container");
+                }
+                let mut prev_end = 0u32;
+                let mut total_card = 0usize;
+                for r in 0..n_runs {
+                    let start = u32::from(
+                        read_le_u16(bytes, pos).ok_or("truncated roaring run container")?,
+                    );
+                    let len_off = pos.checked_add(2).ok_or("roaring run payload overflow")?;
+                    let run_len = u32::from(
+                        read_le_u16(bytes, len_off).ok_or("truncated roaring run container")?,
+                    );
+                    pos = pos.checked_add(4).ok_or("roaring run payload overflow")?;
+                    if r > 0 && start <= prev_end.saturating_add(1) {
+                        return Err("overlapping, contiguous, or unsorted roaring runs");
+                    }
+                    let end = start.saturating_add(run_len);
+                    if end > 65_535 {
+                        return Err("roaring run exceeds 65535");
+                    }
+                    prev_end = end;
+                    total_card = total_card.saturating_add(run_len.saturating_add(1) as usize);
+                }
+                if total_card != card {
+                    return Err("roaring run container cardinality mismatch");
+                }
+                let decoded_store = (run_bytes as u64).saturating_mul(2);
+                store_bytes = store_bytes.saturating_add(decoded_store);
+            } else if card <= ARRAY_MAX_CARD {
+                let payload_len = card
+                    .checked_mul(2)
+                    .ok_or("roaring array container overflow")?;
+                let end = pos
+                    .checked_add(payload_len)
+                    .ok_or("roaring array container overflow")?;
+                if end > bytes.len() {
+                    return Err("truncated roaring array container");
+                }
+                pos = end;
+                store_bytes = store_bytes.saturating_add(payload_len as u64);
+            } else {
+                let end = pos
+                    .checked_add(BITMAP_BYTES)
+                    .ok_or("roaring bitmap container overflow")?;
+                if end > bytes.len() {
+                    return Err("truncated roaring bitmap container");
+                }
+                pos = end;
+                store_bytes = store_bytes.saturating_add(BITSET_STORE_BYTES);
+            }
+        }
+
+        if pos != bytes.len() {
+            return Err("trailing bytes in roaring bitmap");
+        }
+
+        let containers = size as u64;
+        let container_vec_bytes = if containers <= MIN_CONTAINER_SLOTS {
+            containers.saturating_mul(CONTAINER_SLOT_BYTES)
+        } else {
+            // Exact midpoint factor `40 * 1.25 = 50` bytes per container slot.
+            containers.saturating_mul(50)
+        };
+        Ok(container_vec_bytes.saturating_add(store_bytes))
+    }
+}
+
+#[cfg(kani)]
+mod verify_kani;
 
 #[cfg(test)]
 #[allow(

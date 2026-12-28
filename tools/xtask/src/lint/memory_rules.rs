@@ -119,6 +119,7 @@ fn is_test_or_testing_attr(attrs: &[syn::Attribute]) -> bool {
             .unwrap_or_default();
         let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
         if compact == "test"
+            || compact == "kani"
             || compact == "feature=\"testing\""
             || (compact.contains("test") && !compact.contains("not(test)"))
             || (compact.contains("feature=\"testing\"")

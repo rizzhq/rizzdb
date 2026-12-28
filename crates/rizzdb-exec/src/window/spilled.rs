@@ -233,11 +233,8 @@ fn eval_spilled_lag_lead(
         return emit_repeated_value(&Value::Null, m, env, out);
     };
 
-    let mut is_lead = call.func == WindowFunc::Lead;
-    if raw < 0 {
-        is_lead = !is_lead;
-    }
-    let off = usize::try_from(raw.unsigned_abs()).unwrap_or(m).min(m);
+    let (is_lead, off) =
+        super::frame::normalize_lag_lead_offset(raw, call.func == WindowFunc::Lead, m);
     if off == 0 {
         return eval_spilled_expr_stream(&call.args[0], part_file, base_width, env, out);
     }
@@ -989,8 +986,7 @@ fn eval_spilled_sliding_rows_ring(
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        let lo = i.saturating_sub(n_pre);
-        let hi = i.saturating_add(n_fol).saturating_add(1).min(m);
+        let (lo, hi) = super::frame::sliding_rows_window(i, m, n_pre, n_fol);
         while head_idx < hi {
             if head_idx.is_multiple_of(256) {
                 env.rc.check_cancel()?;

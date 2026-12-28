@@ -470,12 +470,16 @@ fn is_code_line(line: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with("//")
 }
 
-/// Evaluates whether a `#[cfg(...)]` predicate gates an item solely under `test`, `loom`, or `shuttle`.
+/// Evaluates whether a `#[cfg(...)]` predicate gates an item solely under `test`, `loom`,
+/// `shuttle`, or `kani`.
 fn cfg_meta_is_test_only(meta: &syn::Meta) -> bool {
     match meta {
-        syn::Meta::Path(path) => path
-            .get_ident()
-            .is_some_and(|id| matches!(id.to_string().as_str(), "test" | "loom" | "shuttle")),
+        syn::Meta::Path(path) => path.get_ident().is_some_and(|id| {
+            matches!(
+                id.to_string().as_str(),
+                "test" | "loom" | "shuttle" | "kani"
+            )
+        }),
         syn::Meta::NameValue(_) => false,
         syn::Meta::List(list) => {
             if list.path.is_ident("not") {

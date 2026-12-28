@@ -144,6 +144,8 @@ pub mod schema;
 pub mod semantics;
 pub mod types;
 pub mod value;
+#[cfg(kani)]
+mod verify_kani;
 
 pub use array_val::{ArrayIter, ArrayVal};
 pub use bands::{Bands, MAX_BAND_BOUNDS};

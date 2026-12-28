@@ -126,13 +126,7 @@ pub(crate) fn frame_bounds(
         )?,
     };
 
-    let lo = fs.max(0);
-    let hi = fe.min((m as isize) - 1);
-    if lo > hi {
-        Ok(None)
-    } else {
-        Ok(Some((lo as usize, hi as usize)))
-    }
+    Ok(clamp_frame_range(fs, fe, m))
 }
 
 fn eval_bound_offset_index(
@@ -238,6 +232,68 @@ pub(crate) fn eval_range_offset(e: &TypedExpr, cur_row: &[Value], env: &Env<'_>)
     Ok(off)
 }
 
+/// Clamps a SQL integer `ROWS`/`GROUPS` frame offset (`>= 0`) into an `isize` without overflow.
+#[inline]
+pub(crate) fn clamp_nonneg_int_offset(n: i64) -> Option<isize> {
+    if n < 0 {
+        None
+    } else {
+        Some(isize::try_from(n).unwrap_or(isize::MAX / 2))
+    }
+}
+
+/// Clamps raw `(fs, fe)` frame bounds against a partition of `m` rows into an inclusive
+/// `[lo, hi]` range, returning `None` if the frame is empty.
+#[inline]
+pub(crate) fn clamp_frame_range(fs: isize, fe: isize, m: usize) -> Option<(usize, usize)> {
+    if m == 0 {
+        return None;
+    }
+    let last = isize::try_from(m - 1).unwrap_or(isize::MAX);
+    let lo = fs.max(0);
+    let hi = fe.min(last);
+    if lo > hi {
+        None
+    } else {
+        Some((lo as usize, hi as usize))
+    }
+}
+
+/// Computes the target partition row index for `LAG`/`LEAD` without signed or `usize` wraparound.
+#[inline]
+pub(crate) fn lag_lead_target_index(i: usize, off: i64, is_lead: bool, m: usize) -> Option<usize> {
+    let target = if is_lead {
+        (i as i128) + i128::from(off)
+    } else {
+        (i as i128) - i128::from(off)
+    };
+    usize::try_from(target).ok().filter(|&idx| idx < m)
+}
+
+/// Normalizes a signed `LAG`/`LEAD` offset into `(effective_is_lead, clamped_distance <= m)`
+/// without overflowing on `i64::MIN`.
+#[inline]
+pub(crate) fn normalize_lag_lead_offset(raw: i64, is_lead: bool, m: usize) -> (bool, usize) {
+    let eff_lead = if raw < 0 { !is_lead } else { is_lead };
+    let dist = usize::try_from(raw.unsigned_abs()).unwrap_or(m).min(m);
+    (eff_lead, dist)
+}
+
+/// Computes the half-open `[lo, hi)` row slice for a sliding `ROWS BETWEEN n_pre PRECEDING AND
+/// n_fol FOLLOWING` frame at row `i < m`, guaranteeing `lo <= i < hi <= m` and
+/// `hi - lo <= min(m, n_pre + n_fol + 1)`.
+#[inline]
+pub(crate) fn sliding_rows_window(
+    i: usize,
+    m: usize,
+    n_pre: usize,
+    n_fol: usize,
+) -> (usize, usize) {
+    let lo = i.saturating_sub(n_pre);
+    let hi = i.saturating_add(n_fol).saturating_add(1).min(m);
+    (lo, hi)
+}
+
 pub(crate) fn eval_nonneg_int_offset(e: &TypedExpr, row: &[Value], env: &Env<'_>) -> Result<isize> {
     let v = expr::eval_row(e, row, &[], env)?;
     if v == Value::Null {
@@ -248,12 +304,9 @@ pub(crate) fn eval_nonneg_int_offset(e: &TypedExpr, row: &[Value], env: &Env<'_>
     let n = v.as_i64().ok_or_else(|| Error::InvalidQuery {
         message: "ROWS/GROUPS frame offset must be an integer".to_owned(),
     })?;
-    if n < 0 {
-        return Err(Error::InvalidQuery {
-            message: "frame offset must not be negative".to_owned(),
-        });
-    }
-    Ok(isize::try_from(n).unwrap_or(isize::MAX / 2))
+    clamp_nonneg_int_offset(n).ok_or_else(|| Error::InvalidQuery {
+        message: "frame offset must not be negative".to_owned(),
+    })
 }
 
 /// Evaluates a constant non-negative integer frame bound expression (returns `None` if it

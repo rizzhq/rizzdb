@@ -330,7 +330,7 @@ pub(super) fn div_u256_decimal(
 
 impl Decimal {
     #[inline]
-    pub(super) fn from_raw(scale: u8, units: i128) -> Self {
+    pub(crate) fn from_raw(scale: u8, units: i128) -> Self {
         Self {
             scale,
             units: units.to_ne_bytes(),

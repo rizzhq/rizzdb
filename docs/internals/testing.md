@@ -26,7 +26,7 @@ oracles alongside ordinary unit tests.
 | **Local fast** | `cargo nextest run -p <crate> --profile ci` | `dev`, `5 s` timeout | Unit tests (`src/`), `tests/fast/`, `tests/suite/`, `clippy`, `xtask`. |
 | **Push gate** | Every push (`ci.yml`, `records.yml`, `scripts.yml`; local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, `experimental/` check, `records.py check`, fast/suite/SLT, calibration & `alloc_telemetry`, `shuttle_`, `--cfg loom` check, live PG 19 + ORM smoke (`compat-smoke.py`). |
 | **Pre-nightly & diffs** | Local (`--pre-nightly`, `--differentials`) & daily `nightly.yml` | `release-checked` & `[profile.differentials]`, uncapped seeds | `tests/slow/`, `tests/diff/`, `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `resource-cap` hostile SQL oracle. |
-| **Daily deep** | Scheduled daily (`nightly.yml`) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `ltm-oracle`, `fuzz-smoke.py`, 1M-op `sim`, `real-fs-crash.py` (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 (`verify-pg-compat.py`), `verify-blackbox.py`, drivers & ORMs. |
+| **Daily deep** | Scheduled daily (`nightly.yml`) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `cargo-kani` CBMC proofs, `ltm-oracle`, `fuzz-smoke.py`, 1M-op `sim`, `real-fs-crash.py` (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 (`verify-pg-compat.py`), `verify-blackbox.py`, drivers & ORMs. |
 | **Weekly & on-demand** | Weekly (`sim-weekly.yml`, `fuzz-weekly.yml`, `macos-smoke.yml`); manual (`test-strength-weekly.yml`) | Rotating non-overlapping seed windows | `>= 10M`-op `sim` + 300-run `crash-campaign`, sharded deep `cargo-fuzz`, macOS/BSD POSIX smoke; on-demand `llvm-cov --branch` & `cargo-mutants`. |
 
 ## 3. Tools & Oracles Explained
@@ -44,11 +44,17 @@ oracles alongside ordinary unit tests.
 - **`verify_scrub` & `hostile_env`:** Exercises online/offline `VERIFY` under bit-rot, truncated
   files, `EMFILE`, and `ENOSPC` so corruption is caught without misclassifying transient I/O errors.
 
-### Concurrency & Memory Safety
+### Concurrency, Formal Verification & Memory Safety
 - **`Loom` (`--cfg loom`):** Exhaustive atomic memory-ordering model checker for small lock-free
   state machines (`MemoryManager`, locks, commit flags; uses `LoomVfs`, never `SimVfs`).
 - **`Shuttle` + `SimExecutor` (`--cfg shuttle`):** Randomized PCT scheduler scaling to full
   multi-threaded `EngineInner` transactions over `SimVfs` to catch races, livelocks, and deadlocks.
+- **`cargo-kani` (`#[cfg(kani)]`, CBMC):** Bit-precise bounded model checking directly over
+  production kernels (`rizzdb-wire` binary/filter/Roaring decoders & MVCC retention, `rizzdb-core`
+  `Value`/`ArrayVal` `Eq`/`Ord`/`Hash` axioms, `TrackedVec` reclaim & `SpeculativeGuard`,
+  `rizzdb-index` FTS WAND `u64::MAX`/BM25 monotonicity, `rizzdb-exec` window/LAG/LEAD/PreAggJoin
+  boundary math, `rizzdb-query` 4-state `GucStack`, and `rizzdb-log` manifest edit/format gates;
+  `ADR-0118`).
 - **`ASan` / `LSan` / `TSan` & `Miri`:** Nightly sanitizers for bounds/leak/race detection, plus
   `Miri` abstract-machine UB/aliasing checks over low-level allocator code (`memory/alloc.rs`).
 
@@ -108,6 +114,14 @@ scripts/check-closeout.py --differentials     # release [profile.differentials] 
 scripts/check-closeout.py                     # full local matrix (loom, shuttle, doctests)
 scripts/check-scripts.py                      # required when scripts/ changes
 gh workflow run nightly.yml                   # hosted full Linux verification matrix
+
+# Offline CBMC formal verification (install once: `cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup`)
+cargo kani --target-dir target/kani -p rizzdb-wire
+cargo kani --target-dir target/kani-core -p rizzdb-core --no-default-features
+cargo kani --target-dir target/kani -p rizzdb-index
+cargo kani --target-dir target/kani -p rizzdb-exec
+cargo kani --target-dir target/kani -p rizzdb-query
+cargo kani --target-dir target/kani -p rizzdb-log
 
 # Reproducing failures (exact seed, storage/flush mode, memory, concurrency)
 RIZZDB_SEED=<seed> cargo nextest run <test_name>

@@ -38,6 +38,47 @@ pub use alloc::{AccountingAlloc, AccountingBuf, AccountingVec, TrackedBuf, Track
 pub use alloc::{
     CountingAlloc, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats,
 };
+
+/// Pure capacity-doubling and byte-delta calculation for [`TrackedVec`] growth (`ADR-0113`).
+///
+/// Returns `(target_cap, delta_bytes)` matching `alloc::raw_vec` amortized growth so soft-limit
+/// reclamation and budget errors request the exact delta `BoundedAlloc::grow` needs.
+#[inline]
+#[must_use]
+pub(crate) fn compute_reserve_growth_bytes(
+    elem: usize,
+    len: usize,
+    old_cap: usize,
+    additional: usize,
+    exact: bool,
+) -> (usize, usize) {
+    if elem == 0 {
+        return (old_cap, 0);
+    }
+    let required_cap = len.saturating_add(additional);
+    if required_cap <= old_cap {
+        return (old_cap, 0);
+    }
+    let target_cap = if exact {
+        required_cap
+    } else {
+        let min_non_zero = if elem == 1 {
+            8
+        } else if elem <= 1024 {
+            4
+        } else {
+            1
+        };
+        old_cap
+            .saturating_mul(2)
+            .max(required_cap)
+            .max(min_non_zero)
+    };
+    (
+        target_cap,
+        target_cap.saturating_sub(old_cap).saturating_mul(elem),
+    )
+}
 pub use collections::{
     TrackedArc, TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter,
     TrackedString,

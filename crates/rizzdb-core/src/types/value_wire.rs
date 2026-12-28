@@ -634,6 +634,15 @@ impl Value {
     /// midnight promotion from `Date` to `Timestamp`) so equality is reflexive, symmetric,
     /// transitive, and consistent with [`Self::sql_set_hash`].
     pub fn sql_set_eq(&self, other: &Self) -> bool {
+        if let (Value::Array(a), Value::Array(b)) = (self, other) {
+            return a.sql_set_eq(b);
+        }
+        self.sql_set_eq_scalar(other)
+    }
+
+    /// Scalar-only [`Self::sql_set_eq`] (no `Value::Array` recursion) used by both
+    /// [`Self::sql_set_eq`] and [`crate::ArrayVal::sql_set_eq`].
+    pub(crate) fn sql_set_eq_scalar(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
             return a == b;
         }
@@ -659,17 +668,23 @@ impl Value {
             return !f.is_nan() && cmp_decimal_f64(*d, f) == core::cmp::Ordering::Equal;
         }
         match (self, other) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Json(a), Value::Json(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            (Value::Uuid(a), Value::Uuid(b)) => a == b,
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
             (Value::Date(d), Value::Timestamp(t) | Value::Timestamptz(t))
             | (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => {
                 d.to_timestamp_micros() == *t
             }
+            (Value::Date(a), Value::Date(b)) => a == b,
             (
                 Value::Timestamp(a) | Value::Timestamptz(a),
                 Value::Timestamp(b) | Value::Timestamptz(b),
             ) => a == b,
-            (Value::Array(a), Value::Array(b)) => a.sql_set_eq(b),
-            _ => self == other,
+            _ => false,
         }
     }
 
@@ -677,8 +692,24 @@ impl Value {
     /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`ADR-0026`).
     #[allow(clippy::cast_precision_loss)]
     pub fn sql_set_hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        if let Value::Array(a) = self {
+            a.sql_set_hash(state);
+            return;
+        }
+        self.sql_set_hash_scalar(state);
+    }
+
+    /// Scalar-only [`Self::sql_set_hash`] (no `Value::Array` recursion) used by both
+    /// [`Self::sql_set_hash`] and [`crate::ArrayVal::sql_set_hash`].
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn sql_set_hash_scalar<H: core::hash::Hasher>(&self, state: &mut H) {
         use core::hash::Hash;
         match self {
+            Value::Null => 0u8.hash(state),
+            Value::Bool(b) => {
+                1u8.hash(state);
+                b.hash(state);
+            }
             Value::Int16(i) => {
                 0xDE_u8.hash(state);
                 F64::new(f64::from(*i)).hash(state);
@@ -703,6 +734,14 @@ impl Value {
                 0xDE_u8.hash(state);
                 f.hash(state);
             }
+            Value::Text(s) => {
+                7u8.hash(state);
+                s.hash(state);
+            }
+            Value::Json(j) => {
+                8u8.hash(state);
+                j.hash(state);
+            }
             Value::Date(d) => {
                 0xDF_u8.hash(state);
                 d.to_timestamp_micros().hash(state);
@@ -711,8 +750,15 @@ impl Value {
                 0xDF_u8.hash(state);
                 t.hash(state);
             }
-            Value::Array(a) => a.sql_set_hash(state),
-            other => other.hash(state),
+            Value::Bytes(b) => {
+                13u8.hash(state);
+                b.hash(state);
+            }
+            Value::Uuid(u) => {
+                14u8.hash(state);
+                u.hash(state);
+            }
+            Value::Array(_) => unreachable!("scalar sql_set_hash called on Array"),
         }
     }
 

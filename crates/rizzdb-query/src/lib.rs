@@ -56,6 +56,8 @@ mod guc_sql;
 mod reader;
 mod session;
 pub mod sql;
+#[cfg(kani)]
+mod verify_kani;
 
 pub use budget::{
     DisconnectCheck, MemoryReservation, QueryMemoryPool, SessionSeqState, Statement,

@@ -31,7 +31,7 @@ use super::sliding::{InvertibleAgg, MonotonicDeque};
 
 /// Constant integer offset bound for `ROWS` / `GROUPS` frames.
 #[derive(Clone, Copy)]
-enum IntBound {
+pub(crate) enum IntBound {
     UnboundedPreceding,
     Preceding(usize),
     CurrentRow,
@@ -50,7 +50,7 @@ impl IntBound {
         })
     }
 
-    fn eval(self, cur: isize, last: isize) -> isize {
+    pub(crate) fn eval(self, cur: isize, last: isize) -> isize {
         match self {
             Self::UnboundedPreceding => 0,
             Self::CurrentRow => cur,

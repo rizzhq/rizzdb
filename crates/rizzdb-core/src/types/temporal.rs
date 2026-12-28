@@ -77,6 +77,11 @@ impl Date {
         }
     }
 
+    #[inline]
+    pub(crate) const fn from_days_raw(days: i32) -> Date {
+        Date(days)
+    }
+
     /// The civil date `y-m-d`.
     ///
     /// # Errors
@@ -161,6 +166,11 @@ impl TimestampMicros {
                 message: format!("timestamp {micros} µs out of range"),
             })
         }
+    }
+
+    #[inline]
+    pub(crate) const fn from_micros_raw(micros: i64) -> TimestampMicros {
+        TimestampMicros(micros)
     }
 
     /// Microseconds since 1970-01-01T00:00:00.

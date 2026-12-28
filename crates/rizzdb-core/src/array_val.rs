@@ -611,7 +611,9 @@ impl ArrayVal {
         {
             return false;
         }
-        self.iter().zip(other.iter()).all(|(a, b)| a.sql_set_eq(&b))
+        self.iter()
+            .zip(other.iter())
+            .all(|(a, b)| a.sql_set_eq_scalar(&b))
     }
 
     /// Cross-type SQL set hash consistent with [`Self::sql_set_eq`] (`ADR-0026`, `ADR-0104`).
@@ -624,7 +626,7 @@ impl ArrayVal {
                 Value::Null => 0u8.hash(state),
                 other => {
                     1u8.hash(state);
-                    other.sql_set_hash(state);
+                    other.sql_set_hash_scalar(state);
                 }
             }
         }
@@ -635,7 +637,7 @@ impl ArrayVal {
 }
 
 #[inline]
-const fn sql_set_family(tag: u8) -> u8 {
+pub(crate) const fn sql_set_family(tag: u8) -> u8 {
     match tag {
         ArrayElemType::TAG_INT16
         | ArrayElemType::TAG_INT32
@@ -725,14 +727,59 @@ impl Hash for ArrayVal {
         for v in self.iter() {
             match v {
                 Value::Null => 0u8.hash(state),
+                Value::Bool(b) => {
+                    1u8.hash(state);
+                    b.hash(state);
+                }
+                Value::Int16(n) => {
+                    1u8.hash(state);
+                    n.hash(state);
+                }
+                Value::Int32(n) => {
+                    1u8.hash(state);
+                    n.hash(state);
+                }
+                Value::Int64(n) => {
+                    1u8.hash(state);
+                    n.hash(state);
+                }
+                Value::Float32(f) => {
+                    1u8.hash(state);
+                    f.hash(state);
+                }
+                Value::Float64(f) => {
+                    1u8.hash(state);
+                    f.hash(state);
+                }
+                Value::Text(s) => {
+                    1u8.hash(state);
+                    s.hash(state);
+                }
+                Value::Json(j) => {
+                    1u8.hash(state);
+                    j.hash(state);
+                }
                 Value::Decimal(d) => {
                     1u8.hash(state);
                     d.canonical_key().hash(state);
                 }
-                other => {
+                Value::Date(d) => {
                     1u8.hash(state);
-                    other.hash(state);
+                    d.hash(state);
                 }
+                Value::Timestamp(t) | Value::Timestamptz(t) => {
+                    1u8.hash(state);
+                    t.hash(state);
+                }
+                Value::Bytes(b) => {
+                    1u8.hash(state);
+                    b.hash(state);
+                }
+                Value::Uuid(u) => {
+                    1u8.hash(state);
+                    u.hash(state);
+                }
+                Value::Array(_) => unreachable!("ArrayVal elements are scalar"),
             }
         }
         self.ndims().hash(state);
@@ -747,8 +794,21 @@ fn cmp_array_elem(a: &Value, b: &Value) -> Ordering {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Greater, // PG: inner NULL sorts LAST
         (_, Value::Null) => Ordering::Less,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int16(x), Value::Int16(y)) => x.cmp(y),
+        (Value::Int32(x), Value::Int32(y)) => x.cmp(y),
+        (Value::Int64(x), Value::Int64(y)) => x.cmp(y),
+        (Value::Float32(x), Value::Float32(y)) => x.cmp(y),
+        (Value::Float64(x), Value::Float64(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Json(x), Value::Json(y)) => x.cmp(y),
         (Value::Decimal(x), Value::Decimal(y)) => x.cmp_mixed(*y),
-        _ => a.cmp(b),
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (Value::Timestamptz(x), Value::Timestamptz(y)) => x.cmp(y),
+        (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+        (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        _ => unreachable!("ArrayVal::cmp compares arrays of identical elem_tag"),
     }
 }
 
@@ -841,24 +901,24 @@ fn decode_elem_unchecked(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Valu
         ArrayElemType::TAG_JSON => {
             let len = u32::from_le_bytes(take(cursor, 4).try_into().expect("4B")) as usize;
             let s = core::str::from_utf8(take(cursor, len)).expect("validated UTF-8");
-            Value::Json(Json::parse(s).expect("validated JSON"))
+            Value::Json(Json::from_canonical_str(s))
         }
         ArrayElemType::TAG_DECIMAL => {
             let scale = take(cursor, 1)[0];
             let units = i128::from_le_bytes(take(cursor, 16).try_into().expect("16B"));
-            Value::Decimal(Decimal::new(units, scale).expect("validated Decimal"))
+            Value::Decimal(Decimal::from_raw(scale, units))
         }
         ArrayElemType::TAG_DATE => {
             let days = i32::from_le_bytes(take(cursor, 4).try_into().expect("4B"));
-            Value::Date(Date::from_days(days).expect("validated Date"))
+            Value::Date(Date::from_days_raw(days))
         }
         ArrayElemType::TAG_TIMESTAMP => {
             let micros = i64::from_le_bytes(take(cursor, 8).try_into().expect("8B"));
-            Value::Timestamp(TimestampMicros::from_micros(micros).expect("validated Timestamp"))
+            Value::Timestamp(TimestampMicros::from_micros_raw(micros))
         }
         ArrayElemType::TAG_TIMESTAMPTZ => {
             let micros = i64::from_le_bytes(take(cursor, 8).try_into().expect("8B"));
-            Value::Timestamptz(TimestampMicros::from_micros(micros).expect("validated Timestamptz"))
+            Value::Timestamptz(TimestampMicros::from_micros_raw(micros))
         }
         ArrayElemType::TAG_BYTES => {
             let len = u32::from_le_bytes(take(cursor, 4).try_into().expect("4B")) as usize;

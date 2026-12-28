@@ -622,13 +622,20 @@ impl Vfs for StdVfs {
 
     #[allow(clippy::disallowed_types)] // ADR-0011: StdVfs::random_u64 is the sole OS entropy boundary
     fn random_u64(&self) -> u64 {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-        use std::sync::atomic::{AtomicU64, Ordering};
+        #[cfg(kani)]
+        {
+            kani::any()
+        }
+        #[cfg(not(kani))]
+        {
+            use std::collections::hash_map::RandomState;
+            use std::hash::BuildHasher;
+            use std::sync::atomic::{AtomicU64, Ordering};
 
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        RandomState::new().hash_one(seq)
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            RandomState::new().hash_one(seq)
+        }
     }
 
     fn prefers_preallocation(&self) -> bool {

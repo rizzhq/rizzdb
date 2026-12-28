@@ -466,3 +466,46 @@ jobs:
       - name: Run Miri on CountingAlloc
         run: "cargo +nightly miri test -p rizzdb-bench --lib peak::"
 
+  # Offline bit-precise CBMC formal verification across all 5 proof families (`ADR-0118`).
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
+      KANI_VERSION: "0.69.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: kani-${{ env.KANI_VERSION }}
+      - name: Cache kani-verifier toolchain and binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/beta-*
+          key: kani-verifier-${{ runner.os }}-${{ env.KANI_VERSION }}
+      - name: Install and set up kani-verifier
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          fi
+          if [ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]; then
+            cargo kani setup
+          fi
+      - name: Run Kani proofs (rizzdb-wire)
+        run: cargo kani -p rizzdb-wire --target-dir target/kani --output-format terse
+      - name: Run Kani proofs (rizzdb-core)
+        run: cargo kani -p rizzdb-core --no-default-features --target-dir target/kani-core --output-format terse
+      - name: Run Kani proofs (rizzdb-log)
+        run: cargo kani -p rizzdb-log --target-dir target/kani --output-format terse
+      - name: Run Kani proofs (rizzdb-exec)
+        run: cargo kani -p rizzdb-exec --target-dir target/kani --output-format terse
+      - name: Run Kani proofs (rizzdb-index)
+        run: cargo kani -p rizzdb-index --target-dir target/kani --output-format terse
+      - name: Run Kani proofs (rizzdb-query)
+        run: cargo kani -p rizzdb-query --target-dir target/kani --output-format terse

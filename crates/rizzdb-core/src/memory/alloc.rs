@@ -970,33 +970,14 @@ impl<T> TrackedVec<T> {
 
     #[inline]
     fn reserve_growth_bytes(&self, additional: usize, exact: bool) -> usize {
-        let elem = core::mem::size_of::<T>();
-        if elem == 0 {
-            return 0;
-        }
-        let old_cap = self.inner.capacity();
-        let required_cap = self.inner.len().saturating_add(additional);
-        if required_cap <= old_cap {
-            return 0;
-        }
-        let target_cap = if exact {
-            required_cap
-        } else {
-            // Match `alloc::raw_vec` amortized doubling so soft-limit reclamation and error
-            // diagnostics request the full allocation delta `BoundedAlloc::grow` needs.
-            let min_non_zero = if elem == 1 {
-                8
-            } else if elem <= 1024 {
-                4
-            } else {
-                1
-            };
-            old_cap
-                .saturating_mul(2)
-                .max(required_cap)
-                .max(min_non_zero)
-        };
-        target_cap.saturating_sub(old_cap).saturating_mul(elem)
+        super::compute_reserve_growth_bytes(
+            core::mem::size_of::<T>(),
+            self.inner.len(),
+            self.inner.capacity(),
+            additional,
+            exact,
+        )
+        .1
     }
 
     /// Reserves capacity for at least `additional` more elements, failing cleanly on cap breach.

@@ -252,13 +252,7 @@ fn eval_lag_lead(
         let val = match offset_opt {
             None => Value::Null,
             Some(off) => {
-                let target = if is_lead {
-                    (i as i128) + i128::from(off)
-                } else {
-                    (i as i128) - i128::from(off)
-                };
-                if target >= 0 && (target as usize) < m {
-                    let idx = target as usize;
+                if let Some(idx) = super::frame::lag_lead_target_index(i, off, is_lead, m) {
                     if volatile {
                         expr::eval_row(&call.args[0], &rows[idx], &[], env)?
                     } else if let Some(cached) = &cache[idx] {

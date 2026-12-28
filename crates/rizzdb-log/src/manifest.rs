@@ -165,6 +165,46 @@ pub enum ManifestDecode {
     Unsupported(Error),
 }
 
+/// Pure prefix/format classification of raw manifest bytes before CRC/body decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestHeaderClass {
+    /// File length exceeds `MAX_MANIFEST_LEN`.
+    Oversized,
+    /// Shorter than 8 bytes or unrecognized magic prefix (torn fallback).
+    TornNoMagic,
+    /// Format byte `0` (requires whole-file CRC check to tell torn vs unsupported format 0).
+    FormatZeroCheckCrc,
+    /// Legacy `NXMAN\0\0` or foreign non-zero format byte (`1..=9` or `>= 11`).
+    UnsupportedFormat(u8),
+    /// Current format-10 `RZMAN\0\0\x0a` header.
+    CurrentV10,
+}
+
+/// Pure, allocation-free header/format-version gate for manifest files (`ADR-0036`, `ADR-0053`).
+#[inline]
+pub(crate) fn classify_manifest_header(data: &[u8]) -> ManifestHeaderClass {
+    if data.len() > MAX_MANIFEST_LEN {
+        return ManifestHeaderClass::Oversized;
+    }
+    let Some(hdr) = data.first_chunk::<8>() else {
+        return ManifestHeaderClass::TornNoMagic;
+    };
+    let prefix = [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]];
+    let fmt = hdr[7];
+    let current_prefix = prefix == MANIFEST_V10_MAGIC[..7];
+    let legacy_nx = prefix == LEGACY_NX_MANIFEST_PREFIX && fmt < MANIFEST_V10_MAGIC[7];
+    if !current_prefix && !legacy_nx {
+        return ManifestHeaderClass::TornNoMagic;
+    }
+    if fmt == 0 {
+        return ManifestHeaderClass::FormatZeroCheckCrc;
+    }
+    if legacy_nx || fmt != MANIFEST_V10_MAGIC[7] {
+        return ManifestHeaderClass::UnsupportedFormat(fmt);
+    }
+    ManifestHeaderClass::CurrentV10
+}
+
 impl ManifestV2 {
     /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (one
     /// format check, on byte 7 of the magic).
@@ -178,27 +218,33 @@ impl ManifestV2 {
     /// = 0; refusing it would leave a database unopenable after a crash that tore its newest
     /// manifest.
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
-        if data.len() > MAX_MANIFEST_LEN {
-            return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
-        }
-        if data.len() < 8 {
-            return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
-        }
-        let current_prefix = data[..7] == MANIFEST_V10_MAGIC[..7];
-        let legacy_nx = data[..7] == LEGACY_NX_MANIFEST_PREFIX && data[7] < MANIFEST_V10_MAGIC[7];
-        if !current_prefix && !legacy_nx {
-            return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
-        }
-        if data[7] == 0 && check_crc(data).is_none() {
-            return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
-        }
-        if legacy_nx || data[7] != MANIFEST_V10_MAGIC[7] {
-            return ManifestDecode::Unsupported(Error::UnsupportedFormat {
-                file: name.to_owned(),
-                kind: FormatKind::Manifest,
-                found: u32::from(data[7]),
-                expected: u32::from(MANIFEST_V10_MAGIC[7]),
-            });
+        match classify_manifest_header(data) {
+            ManifestHeaderClass::Oversized => {
+                return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
+            }
+            ManifestHeaderClass::TornNoMagic => {
+                return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
+            }
+            ManifestHeaderClass::FormatZeroCheckCrc => {
+                if check_crc(data).is_none() {
+                    return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
+                }
+                return ManifestDecode::Unsupported(Error::UnsupportedFormat {
+                    file: name.to_owned(),
+                    kind: FormatKind::Manifest,
+                    found: 0,
+                    expected: u32::from(MANIFEST_V10_MAGIC[7]),
+                });
+            }
+            ManifestHeaderClass::UnsupportedFormat(found) => {
+                return ManifestDecode::Unsupported(Error::UnsupportedFormat {
+                    file: name.to_owned(),
+                    kind: FormatKind::Manifest,
+                    found: u32::from(found),
+                    expected: u32::from(MANIFEST_V10_MAGIC[7]),
+                });
+            }
+            ManifestHeaderClass::CurrentV10 => {}
         }
         decode_v10(name, data)
     }

@@ -144,6 +144,38 @@ fn apply_level_edit(
     Ok(LsmTree { levels })
 }
 
+/// Pure component-kind transition rule for `ComponentEdit::Replace`: returns `true` iff
+/// replacing `current_is_lsm` (`None` = no existing entry) with `new_is_lsm` for `(table,
+/// entry_table)` is allowed (`ADR-0036`: an existing LSM entry is never replaced, and an LSM
+/// entry can only be created when no entry exists yet).
+#[inline]
+pub(crate) fn is_valid_replace_transition(
+    table: TableId,
+    entry_table: TableId,
+    current_is_lsm: Option<bool>,
+    new_is_lsm: bool,
+) -> bool {
+    if entry_table != table {
+        return false;
+    }
+    match current_is_lsm {
+        Some(true) => false,
+        Some(false) => !new_is_lsm,
+        None => true,
+    }
+}
+
+/// Pure monotonic high-water update for `ComponentEdit::RaiseReplayFrom`.
+#[inline]
+pub(crate) fn raise_replay_from_monotone(
+    cur_ts: Timestamp,
+    cur_seq: u64,
+    edit_ts: Timestamp,
+    edit_seq: u64,
+) -> (Timestamp, u64) {
+    (cur_ts.max(edit_ts), cur_seq.max(edit_seq))
+}
+
 impl ComponentEdit {
     /// The entry of `table` after applying the edit to `current` (the entry in the manifest
     /// current at install time; `None` for a table without one).
@@ -161,18 +193,18 @@ impl ComponentEdit {
     ) -> std::result::Result<TableComponent, String> {
         let next = match self {
             ComponentEdit::Replace(c) => {
-                if c.table() != table {
-                    return Err(format!(
-                        "Replace of table {table} names table {}",
-                        c.table()
-                    ));
-                }
-                if matches!(current, Some(TableComponent::Lsm(_))) {
-                    return Err(format!("Replace of LSM table {table}"));
-                }
-                // 13b: an LSM table's first entry is a checkpoint's creating `Replace`; an
-                // existing entry is only ever edited.
-                if matches!(c, TableComponent::Lsm(_)) && current.is_some() {
+                let current_is_lsm = current.map(|cur| matches!(cur, TableComponent::Lsm(_)));
+                let new_is_lsm = matches!(c, TableComponent::Lsm(_));
+                if !is_valid_replace_transition(table, c.table(), current_is_lsm, new_is_lsm) {
+                    if c.table() != table {
+                        return Err(format!(
+                            "Replace of table {table} names table {}",
+                            c.table()
+                        ));
+                    }
+                    if current_is_lsm == Some(true) {
+                        return Err(format!("Replace of LSM table {table}"));
+                    }
                     return Err(format!(
                         "Replace of table {table} with an LSM entry over an existing entry"
                     ));
@@ -187,8 +219,8 @@ impl ComponentEdit {
                     TableComponent::FullState(e) => (&mut e.replay_from, &mut e.next_sequence),
                     TableComponent::Lsm(e) => (&mut e.replay_from, &mut e.next_sequence),
                 };
-                *replay_from = (*replay_from).max(*ts);
-                *seq = (*seq).max(*next_sequence);
+                (*replay_from, *seq) =
+                    raise_replay_from_monotone(*replay_from, *seq, *ts, *next_sequence);
                 c
             }
             ComponentEdit::AddL0Runs {

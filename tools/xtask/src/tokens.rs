@@ -340,15 +340,15 @@ pub(crate) fn names_outside_not(toks: &[Tok], range: Range<usize>, word: &str) -
     false
 }
 
-/// Whether the item is compiled only for tests: one of its attributes is `cfg(test)` or
-/// `cfg(all(..., test, ...))` (the word `test`, so not `testing`).
+/// Whether the item is compiled only for tests or offline formal verification: one of its
+/// attributes is `cfg(test)`, `cfg(kani)`, or `cfg(all(..., test|kani, ...))` (not `testing`).
 pub(crate) fn test_only(toks: &[Tok], item: &Item) -> bool {
     item.attrs.iter().any(|attr| {
         let Some(args) = attr_args(toks, attr, "cfg") else {
             return false;
         };
         let top = direct(toks, args.clone());
-        if top.len() == 1 && toks[top[0]].is_ident("test") {
+        if top.len() == 1 && (toks[top[0]].is_ident("test") || toks[top[0]].is_ident("kani")) {
             return true;
         }
         if top.len() == 2
@@ -357,7 +357,7 @@ pub(crate) fn test_only(toks: &[Tok], item: &Item) -> bool {
         {
             return direct(toks, top[1] + 1..close)
                 .iter()
-                .any(|&i| toks[i].is_ident("test"));
+                .any(|&i| toks[i].is_ident("test") || toks[i].is_ident("kani"));
         }
         false
     })
