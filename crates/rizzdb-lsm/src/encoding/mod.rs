@@ -1755,7 +1755,18 @@ impl ValueChunk {
                 total
             }
             Data::BlobMixed { blob_rank, .. } => blob_rank.len() * 4,
-            _ => 0,
+            Data::For(_)
+            | Data::Int128(_)
+            | Data::Float32(_)
+            | Data::Float(_)
+            | Data::Bool(_)
+            | Data::DictI64 { .. }
+            | Data::DictText { fsst: None, .. }
+            | Data::Plain { .. }
+            | Data::RleI64 { .. }
+            | Data::RleBool { .. }
+            | Data::Delta2 { .. }
+            | Data::FloatXor { .. } => 0,
         }
     }
 
@@ -1925,6 +1936,7 @@ impl ValueChunk {
                         bref.file_id, bref.offset
                     ))
                 })?;
+            // blob-budget: storage leaf delegates to caller-supplied BudgetedBlobReader
             r.read_blob(kind, bref)
                 .map_err(rizzdb_core::DecodeError::from)
         } else {

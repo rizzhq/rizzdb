@@ -18,6 +18,7 @@ mod runner;
 mod safety_rules;
 #[cfg(test)]
 mod tests;
+mod trait_rules;
 
 pub(crate) use deps_rules::{edge_lines, edge_violates, hidden_calls, lock_reexports};
 pub(crate) use doc_rules::{broken_links, user_doc_leaks};
@@ -34,6 +35,10 @@ pub(crate) use safety_rules::{
     bare_cargo_bin_exe, index_gates, loom_names, model_uses, raw_parts_uses, std_locks,
     test_feature_cfgs, testing_gates, tree_features, unsafe_words,
 };
+#[cfg(test)]
+pub(crate) use trait_rules::{
+    check_trait_impls_in_source, check_wrapper_forwarding_in_source, disallowed_allow_attrs,
+};
 
 use crate::tokens::{Item, Tok, direct, items, lex};
 use std::cell::RefCell;
@@ -45,6 +50,8 @@ use std::rc::Rc;
 pub(crate) type Res<T> = Result<T, String>;
 /// A rule: the lines of a file it reports.
 pub(crate) type Rule<'a> = &'a dyn Fn(&Source) -> BTreeSet<usize>;
+/// A fail-closed rule (`syn`-based): returns `Err` on parse error instead of silently passing.
+pub(crate) type FallibleRule<'a> = &'a dyn Fn(&Source) -> Res<BTreeSet<usize>>;
 
 /// A file read for a rule.
 pub(crate) struct Source {
@@ -257,5 +264,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.user_docs()?;
     lint.memory_accounting()?;
     lint.recursion_budgets()?;
+    lint.disallowed_allows()?;
+    lint.trait_conformance()?;
     lint.foundation()
 }

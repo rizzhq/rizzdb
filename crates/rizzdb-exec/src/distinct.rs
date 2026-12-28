@@ -191,6 +191,7 @@ impl DenseSeen {
 }
 
 #[derive(Default)]
+// mem-bounded: metered explicitly through Distinct mem.charge / spill
 enum Seen {
     #[default]
     Empty,

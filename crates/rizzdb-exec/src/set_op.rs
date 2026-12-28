@@ -114,6 +114,7 @@ struct UnionDistinctIter<'a> {
     storage: &'a dyn Storage,
 }
 
+// mem-bounded: metered explicitly through UnionDistinct Reservation / spill
 enum UnionDistinctState<'a> {
     InMem {
         input: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,

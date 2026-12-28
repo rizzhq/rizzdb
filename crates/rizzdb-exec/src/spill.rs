@@ -871,6 +871,7 @@ impl<'a> RunSorter<'a> {
 }
 
 /// Streaming iterator of rows in stable sort order (either in-memory or K-way merged from disk).
+// mem-bounded: metered explicitly through spill Reservation / TrackedVec
 pub(crate) enum SortedRowIter<'a> {
     InMemory {
         rows: rizzdb_core::TrackedVec<Vec<Value>>,
@@ -1037,6 +1038,7 @@ fn write_distinct_record(sf: &mut SpillFile, emitted: bool, cols: &[Value]) -> R
 }
 
 /// Active work item for [`SpilledDistinctIter`].
+// mem-bounded: metered explicitly through spill partition Reservation
 enum DistinctPart<'a> {
     /// Streaming rows from one hash partition while inserting into an in-memory `HashSet`.
     Hash {

@@ -365,6 +365,7 @@ fn get_or_compile(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+// mem-bounded: bounded by regex compile limit
 enum AstNode {
     Empty,
     StartAnchor,

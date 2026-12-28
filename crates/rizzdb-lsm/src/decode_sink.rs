@@ -120,13 +120,12 @@ impl BoundedDecodeSink {
 #[inline]
 #[must_use]
 pub fn value_decoded_bytes(val: &Value) -> usize {
-    match val {
-        Value::Json(j) => j.as_str().len().max(1),
-        Value::Text(s) => s.len().max(1),
-        Value::Bytes(b) => b.len().max(1),
-        Value::Array(a) => a.byte_len().max(1),
-        Value::Null => 0,
-        _ => 8,
+    if matches!(val, Value::Null) {
+        0
+    } else if val.heap_bytes() > 0 {
+        val.evolved_default_bytes().max(1)
+    } else {
+        8
     }
 }
 

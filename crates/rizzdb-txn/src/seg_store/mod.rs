@@ -317,6 +317,7 @@ impl<F: SegmentFamily> PreparedSegCommit<F> {
 }
 
 /// Post-commit base-build lifecycle state for a segmented derived index (`ADR-0107`).
+// mem-bounded: O(segments) staged delta segment handles
 pub(crate) enum BuildState<F: SegmentFamily> {
     /// Initial base segment is installed; reads are served from `published`.
     Live,

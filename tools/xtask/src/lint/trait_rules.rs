@@ -1,0 +1,628 @@
+//! Static trait-conformance registry, wrapper-forwarding completeness, and
+//! `#[allow(clippy::disallowed_*)]` allowlist enforcement (`ADR-0119`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use syn::visit::{self, Visit};
+
+use super::memory_rules::{is_test_or_testing_attr, parse_syn_file};
+use super::{Res, Source};
+
+/// Returns `true` only for `#[cfg(test)]` (unit-test-only modules/items), keeping
+/// `#[cfg(feature = "testing")]`, `#[cfg(shuttle)]`, and `#[cfg(loom)]` shared test-infra impls
+/// visible to trait discovery.
+fn is_unit_test_attr(attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        let tokens = attr
+            .meta
+            .require_list()
+            .map(|l| l.tokens.to_string())
+            .unwrap_or_default();
+        let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == "test"
+            || compact == "kani"
+            || (compact.contains("test") && !compact.contains("not(test)"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Governed `#[allow(clippy::disallowed_methods | disallowed_types)]`
+// ---------------------------------------------------------------------------
+
+fn attr_allows_disallowed(attr: &syn::Attribute) -> Option<usize> {
+    if !attr.path().is_ident("allow") {
+        return None;
+    }
+    let list = attr.meta.require_list().ok()?;
+    let tokens = list.tokens.to_string();
+    if tokens.contains("disallowed_methods") || tokens.contains("disallowed_types") {
+        Some(attr.pound_token.span.start().line)
+    } else {
+        None
+    }
+}
+
+struct DisallowedAllowVisitor {
+    hits: BTreeSet<usize>,
+}
+
+impl DisallowedAllowVisitor {
+    fn check_attrs(&mut self, attrs: &[syn::Attribute]) {
+        for attr in attrs {
+            if let Some(line) = attr_allows_disallowed(attr) {
+                self.hits.insert(line);
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        self.check_attrs(&node.attrs);
+        visit::visit_file(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_enum(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_item_trait(self, node);
+    }
+
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if let Some(line) = attr_allows_disallowed(node) {
+            self.hits.insert(line);
+        }
+    }
+}
+
+/// `ADR-0119`: flags any production `#![allow(...)]` or `#[allow(...)]` referencing
+/// `disallowed_methods` or `disallowed_types` outside `#[cfg(test)]` / `#[cfg(feature = "testing")]`.
+/// Fails closed on `syn` parse errors.
+pub(crate) fn disallowed_allow_attrs(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = DisallowedAllowVisitor {
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    Ok(visitor.hits)
+}
+
+/// Explicit per-file allowlist for production `#[allow(clippy::disallowed_methods | disallowed_types)]`
+/// (`ADR-0011`, `ADR-0017`, `ADR-0119`). Every file listed here must actively use the allow;
+/// adding a new allow elsewhere in production engine/server crates fails CI.
+pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
+    // Engine OS seams and measurement-only timing hooks.
+    (
+        "crates/rizzdb-core/src/profile.rs",
+        "measurement-only timing",
+    ),
+    (
+        "crates/rizzdb-sync/src/clock.rs",
+        "SystemClock OS time seam",
+    ),
+    (
+        "crates/rizzdb-sync/src/locks.rs",
+        "lock-wait timing measurement",
+    ),
+    (
+        "crates/rizzdb-log/src/vfs.rs",
+        "StdVfs OS filesystem and entropy seam",
+    ),
+    ("crates/rizzdb-log/src/sim.rs", "measurement-only timing"),
+    (
+        "crates/rizzdb-log/src/wal/writer.rs",
+        "WAL sync timing measurement",
+    ),
+    (
+        "crates/rizzdb-txn/src/executor/pool.rs",
+        "WorkerPool OS thread seam",
+    ),
+    (
+        "crates/rizzdb-txn/src/anatomy.rs",
+        "commit latency anatomy measurement",
+    ),
+    (
+        "crates/rizzdb-txn/src/lib.rs",
+        "checkpoint/flush timing measurement",
+    ),
+    (
+        "crates/rizzdb-txn/src/txn/commit.rs",
+        "commit timing measurement",
+    ),
+    (
+        "crates/rizzdb-query/src/budget.rs",
+        "cooperative wall-clock statement timeout",
+    ),
+    (
+        "crates/rizzdb/src/lib.rs",
+        "public facade wall-clock statement timeout",
+    ),
+    // Server OS/network/signal/backup boundary files.
+    (
+        "crates/rizzdb-server/src/bin/rizzdb-server.rs",
+        "CLI secret read and signal escalation thread",
+    ),
+    (
+        "crates/rizzdb-server/src/copy/copy_from.rs",
+        "server COPY wall-clock deadline",
+    ),
+    (
+        "crates/rizzdb-server/src/lib.rs",
+        "server listener/shutdown boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/poll_io.rs",
+        "OS self-pipe and network poll deadline",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/auth.rs",
+        "server auth OS boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/conn.rs",
+        "server socket/timeout boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/control.rs",
+        "server backup-root canonicalization boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/extended.rs",
+        "server extended-query statement_timeout boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/portal_stream.rs",
+        "server portal worker thread and deadline",
+    ),
+    (
+        "crates/rizzdb-server/src/protocol/simple.rs",
+        "server simple-query statement_timeout boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/reactor.rs",
+        "OS network reactor boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/scram.rs",
+        "SCRAM auth randomness boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/wire/frame.rs",
+        "pgwire frame deadline boundary",
+    ),
+    (
+        "crates/rizzdb-server/src/wire/transport.rs",
+        "pgwire TCP transport boundary",
+    ),
+];
+
+// ---------------------------------------------------------------------------
+// 2. Trait conformance discovery & wrapper-forwarding completeness
+// ---------------------------------------------------------------------------
+
+fn self_type_name(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(tp) => tp.path.segments.last().map(|s| s.ident.to_string()),
+        syn::Type::Reference(r) => self_type_name(&r.elem),
+        syn::Type::Group(g) => self_type_name(&g.elem),
+        syn::Type::Paren(p) => self_type_name(&p.elem),
+        _ => None,
+    }
+}
+
+/// Discovered `impl <Trait> for <Type>` record.
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredImpl {
+    pub(crate) trait_name: String,
+    pub(crate) type_name: String,
+    pub(crate) line: usize,
+    pub(crate) methods: BTreeSet<String>,
+}
+
+struct TraitImplVisitor {
+    impls: Vec<DiscoveredImpl>,
+}
+
+impl<'ast> Visit<'ast> for TraitImplVisitor {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_unit_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if is_unit_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_unit_test_attr(&node.attrs) {
+            return;
+        }
+        if let Some((_, trait_path, _)) = &node.trait_
+            && let Some(trait_seg) = trait_path.segments.last()
+            && let Some(type_name) = self_type_name(&node.self_ty)
+        {
+            let mut methods = BTreeSet::new();
+            for item in &node.items {
+                if let syn::ImplItem::Fn(f) = item {
+                    methods.insert(f.sig.ident.to_string());
+                }
+            }
+            self.impls.push(DiscoveredImpl {
+                trait_name: trait_seg.ident.to_string(),
+                type_name,
+                line: node.impl_token.span.start().line,
+                methods,
+            });
+        }
+    }
+}
+
+/// Extracts all non-unit-test `impl <Trait> for <Type>` blocks from `src` (fail-closed).
+pub(crate) fn discover_trait_impls(src: &Source) -> Res<Vec<DiscoveredImpl>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = TraitImplVisitor { impls: Vec::new() };
+    visitor.visit_file(&file);
+    Ok(visitor.impls)
+}
+
+struct TraitDefVisitor<'a> {
+    target: &'a str,
+    methods: Option<BTreeSet<String>>,
+}
+
+impl<'ast> Visit<'ast> for TraitDefVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_unit_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if is_unit_test_attr(&node.attrs) {
+            return;
+        }
+        if node.ident == self.target {
+            let mut methods = BTreeSet::new();
+            for item in &node.items {
+                if let syn::TraitItem::Fn(f) = item {
+                    methods.insert(f.sig.ident.to_string());
+                }
+            }
+            self.methods = Some(methods);
+        }
+    }
+}
+
+/// Extracts every method name (required and defaulted) defined on `trait <trait_name>` in `src`.
+pub(crate) fn trait_methods_in_source(src: &Source, trait_name: &str) -> Res<BTreeSet<String>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = TraitDefVisitor {
+        target: trait_name,
+        methods: None,
+    };
+    visitor.visit_file(&file);
+    visitor.methods.ok_or_else(|| {
+        format!(
+            "{}: trait `{trait_name}` definition not found (moved? update trait_rules.rs)",
+            src.rel
+        )
+    })
+}
+
+/// Fixture helper: reports the `impl` line for any `impl <trait_name> for <Type>` in `src` whose
+/// `Type` is not in `enrolled_types`.
+pub(crate) fn check_trait_impls_in_source(
+    src: &Source,
+    trait_name: &str,
+    enrolled_types: &[&str],
+) -> Res<BTreeSet<usize>> {
+    let impls = discover_trait_impls(src)?;
+    Ok(impls
+        .into_iter()
+        .filter(|i| i.trait_name == trait_name && !enrolled_types.contains(&i.type_name.as_str()))
+        .map(|i| i.line)
+        .collect())
+}
+
+/// Fixture & live helper: verifies `impl <trait_name> for <wrapper_type>` explicitly implements
+/// every method defined on `trait <trait_name>` (minus `allowed_omissions`), returning missing
+/// method names (or errors if `allowed_omissions` is stale).
+pub(crate) fn check_wrapper_forwarding_in_source(
+    trait_src: &Source,
+    trait_name: &str,
+    impl_src: &Source,
+    wrapper_type: &str,
+    allowed_omissions: &[&str],
+) -> Res<Vec<String>> {
+    let required = trait_methods_in_source(trait_src, trait_name)?;
+    let impls = discover_trait_impls(impl_src)?;
+    let found = impls
+        .into_iter()
+        .find(|i| i.trait_name == trait_name && i.type_name == wrapper_type)
+        .ok_or_else(|| {
+            format!(
+                "{}: wrapper `impl {trait_name} for {wrapper_type}` not found (moved? update trait_rules.rs)",
+                impl_src.rel
+            )
+        })?;
+
+    for &omitted in allowed_omissions {
+        if !required.contains(omitted) {
+            return Err(format!(
+                "{}: stale wrapper omission `{omitted}` on `{wrapper_type}` (not a method of `{trait_name}`)",
+                impl_src.rel
+            ));
+        }
+        if found.methods.contains(omitted) {
+            return Err(format!(
+                "{}: stale wrapper omission `{omitted}` on `{wrapper_type}` (method IS implemented; remove from omission list)",
+                impl_src.rel
+            ));
+        }
+    }
+
+    let missing: Vec<String> = required
+        .into_iter()
+        .filter(|m| !found.methods.contains(m) && !allowed_omissions.contains(&m.as_str()))
+        .collect();
+    Ok(missing)
+}
+
+/// Declarative conformance enrollment spec for a regulated contract trait (`ADR-0119`).
+pub(super) struct TraitConformanceSpec {
+    pub(super) trait_name: &'static str,
+    /// Relative paths of conformance test files that exercise the enrolled implementations.
+    pub(super) suite_files: &'static [&'static str],
+    /// `(relative_impl_file, type_name)` pairs enrolled in `suite_files`.
+    pub(super) enrolled: &'static [(&'static str, &'static str)],
+    /// `(relative_impl_file, type_name, reason)` pairs explicitly exempted from the suite.
+    pub(super) exempt: &'static [(&'static str, &'static str, &'static str)],
+}
+
+/// Declarative forwarding completeness spec for a delegating wrapper type (`ADR-0119`).
+pub(super) struct WrapperForwardingSpec {
+    pub(super) trait_file: &'static str,
+    pub(super) trait_name: &'static str,
+    pub(super) wrapper_file: &'static str,
+    pub(super) wrapper_type: &'static str,
+    pub(super) allowed_omissions: &'static [&'static str],
+}
+
+/// Regulated contract traits enforced by `cargo xtask check-disallowed` (`ADR-0119`).
+///
+/// Additional trait families are enrolled as each parameterized contract suite lands.
+pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
+    TraitConformanceSpec {
+        trait_name: "Vfs",
+        suite_files: &["crates/rizzdb-log/tests/suite/vfs_contract.rs"],
+        enrolled: &[
+            ("crates/rizzdb-log/src/vfs.rs", "StdVfs"),
+            ("crates/rizzdb-log/src/sim.rs", "SimVfs"),
+        ],
+        exempt: &[
+            (
+                "crates/rizzdb-log/src/vfs.rs",
+                "ReadOnlyOverlayVfs",
+                "pending deterministic-seams conformance expansion",
+            ),
+            (
+                "crates/rizzdb-store/src/checked_vfs.rs",
+                "CheckedVfs",
+                "pending deterministic-seams conformance expansion",
+            ),
+            (
+                "crates/rizzdb-log/src/testing/mem_vfs.rs",
+                "LoomVfs",
+                "pending deterministic-seams conformance expansion",
+            ),
+        ],
+    },
+    TraitConformanceSpec {
+        trait_name: "BlobReader",
+        suite_files: &[
+            "crates/rizzdb-core/src/blob.rs",
+            "crates/rizzdb-log/src/blob.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-log/src/blob.rs", "VfsBlobReader"),
+            ("crates/rizzdb-core/src/blob.rs", "BudgetedBlobReader"),
+        ],
+        exempt: &[],
+    },
+];
+
+/// Delegating wrappers required to explicitly forward every method of their wrapped trait
+/// (`ADR-0119`), preventing silent inheritance of no-op defaults.
+pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-log/src/vfs.rs",
+        trait_name: "Vfs",
+        wrapper_file: "crates/rizzdb-store/src/checked_vfs.rs",
+        wrapper_type: "CheckedVfs",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-log/src/vfs.rs",
+        trait_name: "VfsFile",
+        wrapper_file: "crates/rizzdb-store/src/checked_vfs.rs",
+        wrapper_type: "CheckedFile",
+        // `is_empty` is a pure derived default calling `self.len()? == 0`.
+        allowed_omissions: &["is_empty"],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-log/src/vfs.rs",
+        trait_name: "VfsReadFile",
+        wrapper_file: "crates/rizzdb-store/src/checked_vfs.rs",
+        wrapper_type: "CheckedReadFile",
+        // `is_empty` / `read_all` are pure derived defaults calling `len()` / `read_at()`;
+        // `will_need` is removed once deterministic-seams issue wires forwarding.
+        allowed_omissions: &["is_empty", "read_all", "will_need"],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-core/src/blob.rs",
+        trait_name: "BlobReader",
+        wrapper_file: "crates/rizzdb-core/src/blob.rs",
+        wrapper_type: "BudgetedBlobReader",
+        allowed_omissions: &[],
+    },
+];
+
+/// Verifies every spec in [`REGULATED_TRAITS`] against all discovered impls in `sources`.
+pub(super) fn verify_regulated_traits(
+    root: &Path,
+    sources: &[std::rc::Rc<Source>],
+) -> Res<(usize, usize)> {
+    let mut by_trait: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+    for src in sources {
+        for imp in discover_trait_impls(src)? {
+            by_trait.entry(imp.trait_name).or_default().push((
+                src.rel.clone(),
+                imp.type_name,
+                imp.line,
+            ));
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut enrolled_total = 0usize;
+
+    for spec in REGULATED_TRAITS {
+        let mut suite_texts = Vec::with_capacity(spec.suite_files.len());
+        for &rel in spec.suite_files {
+            let p = root.join(rel);
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("trait `{}` suite file {rel}: {e}", spec.trait_name))?;
+            suite_texts.push((rel, text));
+        }
+
+        let live = by_trait
+            .get(spec.trait_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        // 1. Every live impl must be enrolled or explicitly exempted.
+        for (rel, ty, line) in live {
+            let is_enrolled = spec
+                .enrolled
+                .iter()
+                .any(|&(f, t)| f == rel.as_str() && t == ty.as_str());
+            let is_exempt = spec
+                .exempt
+                .iter()
+                .any(|&(f, t, _)| f == rel.as_str() && t == ty.as_str());
+            if !is_enrolled && !is_exempt {
+                errors.push(format!(
+                    "{rel}:{line}: unregistered `impl {} for {ty}` — enroll in its conformance suite and tools/xtask/src/lint/trait_rules.rs (ADR-0119)",
+                    spec.trait_name
+                ));
+            }
+        }
+
+        // 2. Every enrolled entry must exist in live code AND be referenced in a suite file.
+        for &(rel, ty) in spec.enrolled {
+            enrolled_total += 1;
+            let exists = live
+                .iter()
+                .any(|(f, t, _)| f.as_str() == rel && t.as_str() == ty);
+            if !exists {
+                errors.push(format!(
+                    "stale enrolled impl `{ty}` for `{}` in {rel} (not found; update trait_rules.rs)",
+                    spec.trait_name
+                ));
+            }
+            let referenced = suite_texts.iter().any(|(_, text)| text.contains(ty));
+            if !referenced {
+                errors.push(format!(
+                    "enrolled impl `{ty}` for `{}` is not referenced in any suite file ({:?})",
+                    spec.trait_name, spec.suite_files
+                ));
+            }
+        }
+
+        // 3. Every exempt entry must still correspond to a live impl (no stale exemptions).
+        for &(rel, ty, _) in spec.exempt {
+            let exists = live
+                .iter()
+                .any(|(f, t, _)| f.as_str() == rel && t.as_str() == ty);
+            if !exists {
+                errors.push(format!(
+                    "stale exempt impl `{ty}` for `{}` in {rel} (not found; remove from trait_rules.rs)",
+                    spec.trait_name
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok((REGULATED_TRAITS.len(), enrolled_total))
+    } else {
+        Err(format!(
+            "trait conformance registry violations (ADR-0119):\n{}",
+            errors.join("\n")
+        ))
+    }
+}

@@ -226,7 +226,7 @@ impl LsmColumnScan {
             .iter()
             .map(|s| match s {
                 Source::Groups(g) => g.prefetch_bytes,
-                _ => 0,
+                Source::Mem(_) | Source::Entries(_) => 0,
             })
             .sum()
     }
@@ -2007,6 +2007,7 @@ fn adopt_dict(target: &mut Column, src: &Column) {
 }
 
 /// A filter slot's values decoded by step 1 of late materialization.
+// mem-bounded: O(batch) decoded column selection
 enum Decoded {
     /// Over the put range (index: put − the range's start).
     Range(Column),

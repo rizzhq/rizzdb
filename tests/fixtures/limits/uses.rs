@@ -11,6 +11,7 @@ fn bad_uses(items: &[u8]) -> Result<()> {
     let cap = rizzdb_sql::limits::MAX_JOINS + 1; // VIOLATION: limit constant by path
     let n = crate::limits::
         MAX_AST_NODES; // VIOLATION: path split over lines
+    let _w = MAX_WINDOWS; // VIOLATION: ad-hoc window limit check
     // Comments naming MAX_COLUMNS and literals like "MAX_CTES" are ignored.
     let _ = "MAX_CTES";
     Limit::Columns.check(items.len(), || "SELECT list".into())?;

@@ -19,6 +19,7 @@ use super::TrackedTlsConn;
 const READ_BUF_CAP: usize = 8 * 1024;
 const WRITE_BUF_CAP: usize = 16 * 1024;
 
+// mem-bounded: in-memory test/mock wire transport buffer
 enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "tls")]

@@ -146,6 +146,7 @@ impl<'e> Txn<'e> {
                                 .chain(&missing_unique_ixs)
                                 .flat_map(|ix| ix.columns().iter().copied())
                                 .collect();
+                            // blob-budget: DDL index rebuild runs outside query ReadBudget
                             let resolved = crate::blobs::resolve_row_slots(
                                 &next_row,
                                 &ix_cols,
@@ -441,6 +442,7 @@ impl<'e> Txn<'e> {
                                 .chain(&missing_unique_ixs)
                                 .flat_map(|ix| ix.columns().iter().copied())
                                 .collect();
+                            // blob-budget: DDL index rebuild runs outside query ReadBudget
                             let resolved = crate::blobs::resolve_row_slots(
                                 &next_row,
                                 &ix_cols,

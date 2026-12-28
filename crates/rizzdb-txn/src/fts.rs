@@ -751,6 +751,7 @@ impl DecodedTextCol64 {
     }
 }
 
+// mem-bounded: O(block) decoded FTS text subcolumns
 enum DecodedFtsCol64 {
     Regular(DecodedTextCol64),
     Shredded {

@@ -517,6 +517,7 @@ pub(super) fn bit_set(bits: &mut [u8], idx: usize) {
     bits[idx >> 3] |= 1u8 << (idx & 7);
 }
 
+// mem-bounded: metered explicitly through HashJoin build Reservation / spill
 enum BuildAttempt<'a> {
     InMemory(Box<Hashed>),
     Spill {

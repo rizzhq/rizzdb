@@ -5,6 +5,7 @@ allow-unwrap-in-tests = true
 disallowed-methods = [
   { path = "std::fs::File::open", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::File::create", reason = "use Vfs (ADR-0011)" },
+  { path = "std::fs::File::options", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::OpenOptions::open", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::read", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::read_to_string", reason = "use Vfs (ADR-0011)" },
@@ -17,6 +18,8 @@ disallowed-methods = [
   { path = "std::fs::read_dir", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::metadata", reason = "use Vfs (ADR-0011)" },
   { path = "std::fs::copy", reason = "use Vfs (ADR-0011)" },
+  { path = "std::fs::canonicalize", reason = "use Vfs (ADR-0011)" },
+  { path = "std::path::Path::exists", reason = "use Vfs (ADR-0011)" },
   { path = "rand::random", reason = "use Vfs::random_u64 or a seeded RNG (ADR-0011)" },
   { path = "rand::rng", reason = "use Vfs::random_u64 or a seeded RNG (ADR-0011)" },
   { path = "rand::random_range", reason = "use Vfs::random_u64 or a seeded RNG (ADR-0011)" },

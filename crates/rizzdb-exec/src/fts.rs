@@ -42,6 +42,7 @@ enum Kind {
 
 /// How a call names its index.
 #[derive(Clone, Debug, PartialEq)]
+// mem-bounded: O(schema) FTS index column list
 enum Index {
     /// The table's one full-text index.
     Single,
@@ -226,6 +227,7 @@ enum Default<'s> {
 }
 
 /// A computed column's values.
+// mem-bounded: bounded by FTS candidate set and query ReadBudget
 enum Computed {
     /// Whether the row is in the set; `None` matches no row.
     Match(Option<Candidates>),

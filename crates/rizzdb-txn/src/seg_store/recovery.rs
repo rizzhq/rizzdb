@@ -889,6 +889,7 @@ fn resolve_proj_row(
 ) -> Result<Vec<Value>> {
     let mut vals = Vec::with_capacity(proj_cols.len());
     for &col in proj_cols {
+        // blob-budget: segment recovery/rebuild runs outside query ReadBudget
         let v = crate::blobs::resolve_slot_cow(row, table_def, col, blob_reader)?;
         vals.push(v.into_owned());
     }

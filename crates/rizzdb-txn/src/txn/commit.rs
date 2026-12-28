@@ -591,6 +591,7 @@ impl<'e> Txn<'e> {
                             if let Some(row) = self.state.delete_preimages.get(&(table_id, rid)) {
                                 let mut vals = Vec::with_capacity(proj_cols.len());
                                 for &c in &proj_cols {
+                                    // blob-budget: commit-path derived-index preimage maintenance
                                     vals.push(
                                         crate::blobs::resolve_slot_cow(row, &def, c, blob_reader)?
                                             .into_owned(),
@@ -687,16 +688,19 @@ impl<'e> Txn<'e> {
                 for &(rid, op) in &ops {
                     let resolved = match op {
                         WriteOp::Insert(r) => WriteOp::Insert(
+                            // blob-budget: commit-path derived-index maintenance
                             crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
                                 .into_owned(),
                         ),
                         WriteOp::Update(r, len) => WriteOp::Update(
+                            // blob-budget: commit-path derived-index maintenance
                             crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
                                 .into_owned(),
                             *len,
                         ),
                         WriteOp::Patch(r, changed, len, base) => {
                             let touched = patch_derived_cols(changed);
+                            // blob-budget: commit-path derived-index maintenance
                             WriteOp::Patch(
                                 crate::blobs::resolve_row_slots(r, &touched, blob_reader)?
                                     .into_owned(),
@@ -1835,6 +1839,7 @@ fn check_write_encoded_key_lens(
                 }
             }
         }
+        // blob-budget: commit-path index key-length check runs outside query ReadBudget
         Some(crate::blobs::resolve_row_slots(
             after,
             &ix_cols,
@@ -1909,6 +1914,7 @@ pub(super) fn row_ordered_index_deltas(
                     }
                 }
             }
+            // blob-budget: commit-path ordered-index delta runs outside query ReadBudget
             Some(crate::blobs::resolve_row_slots(row, &ix_cols, reader)?)
         }
         _ => None,

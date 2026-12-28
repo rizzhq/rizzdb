@@ -17,6 +17,7 @@ use crate::reader::ReaderCatalog;
 /// Shapes kept per engine instance.
 const ENTRIES: usize = 256;
 
+// mem-bounded: O(query params) write-shape cache entry
 struct Entry {
     version: CatalogVersion,
     shape: Parsed,
@@ -26,6 +27,7 @@ struct Entry {
 }
 
 /// Engine-scoped cache of parameterized write shapes (`ADR-0079`, `ADR-0103`).
+// mem-bounded: bounded to ENTRIES (256) write shapes
 pub(super) struct WriteShapeCache {
     // lock: leaf (held only to find or add a shape; planning runs outside it)
     shapes: Mutex<Vec<Entry>>,

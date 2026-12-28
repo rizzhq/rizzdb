@@ -72,6 +72,7 @@ pub(super) struct JsonFact {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(query plan) IN-list literals
 pub(super) enum JsonTest {
     /// A comparison (not `<>`), the operator as seen from the path.
     Cmp(CmpOp, TypedExpr),
@@ -721,6 +722,7 @@ impl AsRef<[RowId]> for RowIds {
 
 /// The read a path resolved to.
 #[derive(Clone, Debug)]
+// mem-bounded: O(query plan) access-path specification
 pub(crate) enum Read {
     Full,
     Nothing,
@@ -750,6 +752,7 @@ pub(crate) struct Stop {
 
 /// The rows an ordered read that runs the filter reads.
 #[derive(Clone, Debug)]
+// mem-bounded: O(query plan) prefilter specification
 pub(crate) enum Prefilter {
     /// The rows of a bitmap scan; with the `bool`, they satisfy the whole filter.
     Bitmap(BitmapScan, bool),

@@ -194,6 +194,7 @@ pub(crate) enum PlannedCte {
 /// A planned query: a select plan, a `WITH` CTE DAG, a statement with uncorrelated subqueries,
 /// or a correlated `Apply` / `CorrelatedLeftJoin`.
 #[derive(Clone, Debug)]
+// mem-bounded: O(query plan) subquery/CTE plan metadata
 pub(crate) enum Statement {
     Plan(Box<SelectPlan>),
     WithSubqueries {
@@ -417,6 +418,7 @@ fn substitute(
     Ok(out)
 }
 
+// mem-bounded: metered explicitly via held Reservation
 enum SubEval<'a> {
     Done(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>),
     SpillIn {

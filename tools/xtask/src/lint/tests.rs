@@ -52,6 +52,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["memory/methods.rs"],
             &memory_method_bans,
         ),
+    ];
+    for &(name, fixtures, rule) in cases {
+        lint.fixture(name, fixtures, rule).unwrap();
+    }
+    let fallible_cases: &[(&str, &[&str], FallibleRule<'_>)] = &[
         (
             "byte-estimator-wildcards",
             &["memory/wildcards.rs"],
@@ -67,10 +72,69 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["memory/with_capacity.rs"],
             &unbounded_with_capacity,
         ),
+        (
+            "disallowed-allows",
+            &["disallowed_allows/uses.rs"],
+            &disallowed_allow_attrs,
+        ),
+        ("trait-conformance", &["traits/conformance.rs"], &|src| {
+            check_trait_impls_in_source(src, "RegulatedTrait", &["EnrolledImpl"])
+        }),
     ];
-    for &(name, fixtures, rule) in cases {
-        lint.fixture(name, fixtures, rule).unwrap();
+    for &(name, fixtures, rule) in fallible_cases {
+        lint.fixture_fallible(name, fixtures, rule).unwrap();
     }
+}
+
+#[test]
+fn syn_based_rules_fail_closed_on_parse_error() {
+    let broken = Source::from_text("broken.rs", "fn unclosed( {");
+    assert!(byte_estimator_wildcards(&broken).is_err());
+    assert!(untracked_struct_collections(&broken).is_err());
+    assert!(unbounded_with_capacity(&broken).is_err());
+    assert!(disallowed_allow_attrs(&broken).is_err());
+    assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());
+}
+
+#[test]
+fn wrapper_forwarding_catches_omitted_default_methods() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = Source::rust(
+        &root,
+        &root.join("tests/fixtures/traits/wrapper_forwarding.rs"),
+    )
+    .unwrap();
+    assert!(
+        check_wrapper_forwarding_in_source(&src, "SampleSeam", &src, "GoodWrapper", &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        check_wrapper_forwarding_in_source(&src, "SampleSeam", &src, "BadWrapper", &[]).unwrap(),
+        vec!["defaulted_hint".to_owned(), "extra_default".to_owned()]
+    );
+    assert!(
+        check_wrapper_forwarding_in_source(
+            &src,
+            "SampleSeam",
+            &src,
+            "BadWrapper",
+            &["defaulted_hint", "extra_default"],
+        )
+        .unwrap()
+        .is_empty()
+    );
+    // Stale omission (method is implemented on GoodWrapper) must fail closed.
+    assert!(
+        check_wrapper_forwarding_in_source(
+            &src,
+            "SampleSeam",
+            &src,
+            "GoodWrapper",
+            &["defaulted_hint"],
+        )
+        .is_err()
+    );
 }
 
 /// What reading tokens adds over reading lines: code in a macro's input, code split over
@@ -272,11 +336,12 @@ fn parse_bytes(b: &[u8]) -> Result<u8, ()> {
 }
 "#;
     assert_eq!(
-        lines(
-            &byte_estimator_wildcards,
-            "crates/rizzdb-core/src/sample.rs",
-            wild_code
-        ),
+        byte_estimator_wildcards(
+            &Source::from_rust("crates/rizzdb-core/src/sample.rs", wild_code).unwrap()
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>(),
         vec![4]
     );
 
@@ -290,11 +355,12 @@ struct Nested {
 }
 "#;
     assert_eq!(
-        lines(
-            &untracked_struct_collections,
-            "crates/rizzdb-exec/src/sample.rs",
-            struct_code
-        ),
+        untracked_struct_collections(
+            &Source::from_rust("crates/rizzdb-exec/src/sample.rs", struct_code).unwrap()
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>(),
         vec![4, 7]
     );
 }

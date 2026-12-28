@@ -38,6 +38,7 @@ pub use eval::*;
 /// its fields.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
+// mem-bounded: O(query plan) compiled vectorized expression
 pub enum CompiledExpr {
     /// Direct column reference.
     Col { idx: usize, dt: DataType },

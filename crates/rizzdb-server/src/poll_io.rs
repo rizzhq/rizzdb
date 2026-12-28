@@ -58,6 +58,7 @@ impl WakeLatch {
             tx.set_nonblocking(true)?;
             Ok(Self {
                 rx,
+                // lock: leaf — non-blocking self-pipe write end
                 tx: std::sync::Mutex::new(tx),
                 signaled: AtomicBool::new(false),
             })

@@ -8,14 +8,18 @@ use std::rc::Rc;
 
 use super::deps_rules::is_workspace_crate;
 use super::query_rules::THREAD_LOCAL_CRATES;
+use super::trait_rules::{
+    DISALLOWED_ALLOW_FILES, FORWARDING_WRAPPERS, check_trait_impls_in_source,
+    check_wrapper_forwarding_in_source, disallowed_allow_attrs, verify_regulated_traits,
+};
 use super::{
-    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links, byte_estimator_wildcards,
-    canonical_semantics, crate_srcs, dispatch_uses, edge_lines, edge_violates, files, has_word,
-    hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
-    memory_method_bans, model_uses, raw_parts_uses, scope_rules, slot_reads, std_locks,
-    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_recursion,
-    unbounded_with_capacity, unbudgeted_blob_reads, unsafe_words, untracked_struct_collections,
-    user_doc_leaks, whole_reads,
+    CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links,
+    byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
+    edge_violates, files, has_word, hidden_calls, index_gates, is_production_name, is_rust,
+    limit_uses, lock_reexports, loom_names, memory_method_bans, model_uses, raw_parts_uses,
+    scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates, thread_locals,
+    tree_features, unbounded_recursion, unbounded_with_capacity, unbudgeted_blob_reads,
+    unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -40,6 +44,16 @@ impl<'a> Lint<'a> {
     /// Runs `rule` on the fixtures and requires exactly their `// VIOLATION:` lines. Returns
     /// `hits/expected` for the summary line.
     pub(super) fn fixture(&self, name: &str, fixtures: &[&str], rule: Rule<'_>) -> Res<String> {
+        self.fixture_fallible(name, fixtures, &|src| Ok(rule(src)))
+    }
+
+    /// Runs fail-closed `rule` on fixtures and requires exactly their `// VIOLATION:` lines.
+    pub(super) fn fixture_fallible(
+        &self,
+        name: &str,
+        fixtures: &[&str],
+        rule: FallibleRule<'_>,
+    ) -> Res<String> {
         let (mut expected, mut hits, mut wrong) = (0, 0, Vec::new());
         for fixture in fixtures {
             let path = self.root.join("tests/fixtures").join(fixture);
@@ -58,7 +72,7 @@ impl<'a> Lint<'a> {
                     src.rel
                 ));
             }
-            let got = rule(&src);
+            let got = rule(&src)?;
             expected += want.len();
             hits += got.intersection(&want).count();
             wrong.extend(got.symmetric_difference(&want).map(|&l| src.report(l)));
@@ -74,10 +88,15 @@ impl<'a> Lint<'a> {
 
     /// Runs a token rule over `paths`; an error lists the reported lines under `message`.
     fn scan(&self, paths: &[PathBuf], message: &str, rule: Rule<'_>) -> Res<()> {
+        self.scan_fallible(paths, message, &|src| Ok(rule(src)))
+    }
+
+    /// Runs a fail-closed `syn`-based rule over `paths`.
+    fn scan_fallible(&self, paths: &[PathBuf], message: &str, rule: FallibleRule<'_>) -> Res<()> {
         let mut report = Vec::new();
         for path in paths {
             let src = self.rust(path)?;
-            report.extend(rule(&src).into_iter().map(|l| src.report(l)));
+            report.extend(rule(&src)?.into_iter().map(|l| src.report(l)));
         }
         if report.is_empty() {
             Ok(())
@@ -203,9 +222,12 @@ impl<'a> Lint<'a> {
         for name in [
             "rizzdb-txn",
             "rizzdb-store",
+            "rizzdb-exec",
             "rizzdb-query",
             "rizzdb-lsm",
             "rizzdb-index",
+            "rizzdb-server",
+            "rizzdb",
         ] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
@@ -775,21 +797,25 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0019: every raw `std::sync::{Mutex, RwLock}` constructor and every `std::sync::RwLock`
-    /// type in engine production code must carry an explicit `// lock: <rank or justification>`
-    /// marker (prefer `rizzdb_sync::sync` or `locks::ranked`).
+    /// ADR-0019 / ADR-0119: every raw `std::sync::{Mutex, RwLock}` constructor and every
+    /// `std::sync::RwLock` type in engine/server production code must carry an explicit
+    /// `// lock: <rank or justification>` marker (prefer `rizzdb_sync::sync` or `locks::ranked`).
     pub(super) fn std_locks(&self) -> Res<()> {
         let fixture = self.fixture("std-locks", &["locks/std_locks.rs"], &std_locks)?;
         let mut dirs = Vec::new();
         for name in [
             "rizzdb-core",
+            "rizzdb-sync",
             "rizzdb-sql",
             "rizzdb-log",
             "rizzdb-lsm",
             "rizzdb-store",
             "rizzdb-index",
             "rizzdb-txn",
+            "rizzdb-exec",
             "rizzdb-query",
+            "rizzdb",
+            "rizzdb-server",
         ] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
@@ -799,17 +825,19 @@ impl Lint<'_> {
             }
             dirs.push(dir);
         }
+        let sync_wrapper = self.root.join("crates/rizzdb-sync/src/sync.rs");
         let paths = self.non_empty(
             "std-locks",
             files(&dirs, &|p| {
                 is_production_name(p)
+                    && p != sync_wrapper
                     && p.file_name().is_none_or(|n| n != "testing.rs")
                     && !p.components().any(|c| c.as_os_str() == "testing")
             })?,
         )?;
         self.scan(
             &paths,
-            "raw std::sync::{Mutex, RwLock} in engine code without a '// lock:' rank/leaf justification (ADR-0019)",
+            "raw std::sync::{Mutex, RwLock} in engine/server code without a '// lock:' rank/leaf justification (ADR-0019)",
             &std_locks,
         )?;
         println!(
@@ -918,12 +946,12 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0067: production code of the crates above `rizzdb-txn` reads ranges through the
-    /// streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
+    /// ADR-0067 / ADR-0119: production code of the crates above `rizzdb-txn` reads ranges through
+    /// the streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
     pub(super) fn whole_range_reads(&self) -> Res<()> {
         let fixture = self.fixture("whole-reads", &["reads/whole.rs"], &whole_reads)?;
         let mut dirs = Vec::new();
-        for name in ["rizzdb-query", "rizzdb-server", "rizzdb"] {
+        for name in ["rizzdb-exec", "rizzdb-query", "rizzdb-server", "rizzdb"] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
                 return Err(format!(
@@ -945,49 +973,54 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0089: query, index, and storage read modules must resolve out-of-row `.blb`
-    /// values through pre-I/O `ReadBudget` helpers rather than raw `.read_blob(`, `.resolve_all(`,
-    /// or unbudgeted `blobs::resolve_*`.
+    /// ADR-0089 / ADR-0119: crate-wide opt-out enforcement across query, execution, index,
+    /// transaction, and storage crates — out-of-row `.blb` values must be resolved through
+    /// pre-I/O `ReadBudget` helpers rather than raw `.read_blob(`, `.resolve_all(`, or unbudgeted
+    /// `blobs::resolve_*`.
     pub(super) fn budgeted_blob_reads(&self) -> Res<()> {
         let fixture = self.fixture(
             "budgeted-blob-reads",
             &["reads/unbudgeted_blobs.rs"],
             &unbudgeted_blob_reads,
         )?;
-        let rels = [
-            "crates/rizzdb-txn/src/ordered.rs",
-            "crates/rizzdb-txn/src/index/read.rs",
-            "crates/rizzdb-txn/src/json_bitmap.rs",
-            "crates/rizzdb-txn/src/facets.rs",
-            "crates/rizzdb-txn/src/fts.rs",
-            "crates/rizzdb-txn/src/txn/read.rs",
-            "crates/rizzdb-txn/src/batch_stream.rs",
-            "crates/rizzdb-txn/src/row_cursor.rs",
-            "crates/rizzdb-txn/src/verify/cross.rs",
-        ];
-        let mut paths = Vec::with_capacity(rels.len());
-        for rel in rels {
-            let p = self.root.join(rel);
-            if !p.is_file() {
-                return Err(format!("budgeted-blob-reads target {rel} does not exist"));
+        let mut dirs = Vec::new();
+        for name in [
+            "rizzdb-lsm",
+            "rizzdb-store",
+            "rizzdb-index",
+            "rizzdb-txn",
+            "rizzdb-exec",
+            "rizzdb-query",
+            "rizzdb",
+            "rizzdb-server",
+        ] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "budgeted-blob-reads directory crates/{name}/src does not exist"
+                ));
             }
-            paths.push(p);
+            dirs.push(dir);
         }
-        let store_dir = self.root.join("crates/rizzdb-store/src");
-        if !store_dir.is_dir() {
-            return Err(
-                "budgeted-blob-reads directory crates/rizzdb-store/src does not exist".into(),
-            );
-        }
-        let store_blobs = self.root.join("crates/rizzdb-store/src/blobs.rs");
-        let store_paths = self.non_empty(
-            "budgeted-blob-reads(store)",
-            files(&[store_dir], &|p| is_production_name(p) && p != store_blobs)?,
+        // Minimal explicit allowlist: files that define budgeted blob helpers or run
+        // offline/maintenance/write-path blob validation outside query ReadBudget.
+        let allowlist = [
+            "crates/rizzdb-store/src/blobs.rs",
+            "crates/rizzdb-txn/src/verify/raw.rs",
+            "crates/rizzdb-txn/src/verify/offline.rs",
+        ];
+        let paths = self.non_empty(
+            "budgeted-blob-reads",
+            files(&dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+                    && !allowlist.iter().any(|rel| p.ends_with(rel))
+            })?,
         )?;
-        paths.extend(store_paths);
         self.scan(
             &paths,
-            "an unbudgeted out-of-row blob read in a query/index/store read module (use resolve_*_budgeted or Txn::resolve_*; ADR-0089)",
+            "an unbudgeted out-of-row blob read in a production crate (use resolve_*_budgeted or Txn::resolve_*; ADR-0089)",
             &unbudgeted_blob_reads,
         )?;
         println!(
@@ -1071,15 +1104,15 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// `ADR-0113`: enforces workspace memory-accounting invariants statically across production
-    /// code:
-    /// 1. Bans `MemoryManager::unlimited`, `QueryMemoryPool::new`, and unmarked `*_mandatory`
-    ///    allocations.
-    /// 2. Forbids `_ =>` wildcards inside integer-returning `*_bytes` / `approx_bytes` estimators
-    ///    in `rizzdb-core` and `rizzdb-index`.
+    /// `ADR-0113` / `ADR-0119`: enforces workspace memory-accounting invariants statically across
+    /// production code (fail-closed on `syn` parse errors):
+    /// 1. Bans `MemoryManager::unlimited`, `MemoryManager::new`, `QueryMemoryPool::new`, and
+    ///    unmarked `*_mandatory` allocations.
+    /// 2. Forbids `_ =>` and catch-all ident wildcards inside integer-returning `*_bytes` /
+    ///    `approx_bytes` estimators across all production crates.
     /// 3. Requires `Tracked*`/`Accounting*` or `// mem-bounded: <reason>` on production `struct`
-    ///    collection fields across `rizzdb-{exec,lsm,txn,store,index,server}` (excluding a small
-    ///    allowlist of non-data-path files).
+    ///    and `enum` collection fields across data-path crates.
+    /// 4. Flags unbounded non-constant `with_capacity(...)` calls in data-path crates.
     pub(super) fn memory_accounting(&self) -> Res<()> {
         // 1. Method bans across all production crates (excluding rizzdb-bench and the defining
         //    impls of `MemoryManager` and `QueryMemoryPool::new`).
@@ -1113,43 +1146,43 @@ impl Lint<'_> {
             &memory_method_bans,
         )?;
 
-        // 2. Exhaustive byte estimators in `rizzdb-core` and `rizzdb-index`.
-        let wild_fixture = self.fixture(
+        // 2. Exhaustive byte estimators across all production engine/server crates.
+        let wild_fixture = self.fixture_fallible(
             "byte-estimator-wildcards",
             &["memory/wildcards.rs"],
             &byte_estimator_wildcards,
         )?;
-        let estimator_dirs = [
-            self.root.join("crates/rizzdb-core/src"),
-            self.root.join("crates/rizzdb-index/src"),
-        ];
         let estimator_paths = self.non_empty(
             "byte-estimator-wildcards",
-            files(&estimator_dirs, &|p| {
+            files(&crate_srcs(self.root)?, &|p| {
                 is_production_name(p)
+                    && !p.starts_with(&bench)
+                    && !p.starts_with(&demo)
                     && p.file_name().is_none_or(|n| n != "testing.rs")
                     && !p.components().any(|c| c.as_os_str() == "testing")
             })?,
         )?;
-        self.scan(
+        self.scan_fallible(
             &estimator_paths,
-            "wildcard `_ =>` inside integer-returning `*_bytes` / `approx_bytes` estimator (ADR-0113)",
+            "wildcard `_ =>` or catch-all ident arm inside integer-returning `*_bytes` / `approx_bytes` estimator (ADR-0113, ADR-0119)",
             &byte_estimator_wildcards,
         )?;
 
-        // 3. Data-path struct collection fields across core runtime crates.
-        let struct_fixture = self.fixture(
+        // 3. Data-path struct and enum collection fields across core runtime crates.
+        let struct_fixture = self.fixture_fallible(
             "struct-collections",
             &["memory/structs.rs"],
             &untracked_struct_collections,
         )?;
         let struct_crates = [
             "rizzdb-exec",
+            "rizzdb-query",
             "rizzdb-lsm",
             "rizzdb-txn",
             "rizzdb-store",
             "rizzdb-index",
             "rizzdb-server",
+            "rizzdb",
         ];
         // Small explicit allowlist of non-data-path files (EXPLAIN formatting, reference test
         // store, offline verification helpers, DST simulation executors, diagnostic event maps).
@@ -1183,26 +1216,26 @@ impl Lint<'_> {
                     && !struct_allowlist.iter().any(|rel| p.ends_with(rel))
             })?,
         )?;
-        self.scan(
+        self.scan_fallible(
             &struct_paths,
-            "untracked std collection field in production struct (use Tracked*/Accounting* or add `// mem-bounded: <reason>`; ADR-0113)",
+            "untracked std/Fx collection field in production struct/enum (use Tracked*/Accounting* or add `// mem-bounded: <reason>`; ADR-0113, ADR-0119)",
             &untracked_struct_collections,
         )?;
 
-        // 4. Non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)` in data-path crates.
-        let with_cap_fixture = self.fixture(
+        // 4. Non-constant `Vec`/`VecDeque`/`HashMap`/`FxMap::with_capacity(...)` in data-path crates.
+        let with_cap_fixture = self.fixture_fallible(
             "with-capacity",
             &["memory/with_capacity.rs"],
             &unbounded_with_capacity,
         )?;
-        self.scan(
+        self.scan_fallible(
             &struct_paths,
-            "unbounded non-constant Vec/VecDeque/HashMap::with_capacity(...) in data-path crate (clamp with `.min(...)`, use Tracked*/Accounting*, or add `// mem-bounded: <reason>`; ADR-0113)",
+            "unbounded non-constant Vec/VecDeque/HashMap/FxMap::with_capacity(...) in data-path crate (clamp with `.min(...)`, use Tracked*/Accounting*, or add `// mem-bounded: <reason>`; ADR-0113)",
             &unbounded_with_capacity,
         )?;
 
         println!(
-            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs: {} files [fixture: {struct_fixture}]; with_capacity: {} files [fixture: {with_cap_fixture}])",
+            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs/enums: {} files [fixture: {struct_fixture}]; with_capacity: {} files [fixture: {with_cap_fixture}])",
             method_paths.len(),
             estimator_paths.len(),
             struct_paths.len(),
@@ -1245,6 +1278,152 @@ impl Lint<'_> {
         println!(
             "check-disallowed: recursion budgets ok ({} files [fixture: {fixture}])",
             paths.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0119: govern production `#[allow(clippy::disallowed_methods | disallowed_types)]`
+    /// escape hatches via an explicit per-file allowlist (matching `unsafe_code`).
+    pub(super) fn disallowed_allows(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "disallowed-allows",
+            &["disallowed_allows/uses.rs"],
+            &disallowed_allow_attrs,
+        )?;
+        let bench = self.root.join("crates/rizzdb-bench");
+        let demo = self.root.join("demo/shop");
+        let all_paths = self.non_empty(
+            "disallowed-allows",
+            files(&crate_srcs(self.root)?, &|p| {
+                is_production_name(p)
+                    && !p.starts_with(&bench)
+                    && !p.starts_with(&demo)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+
+        let mut violations = Vec::new();
+        let mut active_allowlist = BTreeSet::new();
+        for path in &all_paths {
+            let src = self.rust(path)?;
+            let hits = disallowed_allow_attrs(&src)?;
+            if hits.is_empty() {
+                continue;
+            }
+            if DISALLOWED_ALLOW_FILES
+                .iter()
+                .any(|&(rel, _)| rel == src.rel.as_str())
+            {
+                active_allowlist.insert(src.rel.clone());
+            } else {
+                violations.extend(hits.into_iter().map(|l| src.report(l)));
+            }
+        }
+        let stale: Vec<&str> = DISALLOWED_ALLOW_FILES
+            .iter()
+            .filter(|&&(rel, _)| !active_allowlist.contains(rel))
+            .map(|&(rel, _)| rel)
+            .collect();
+        if !violations.is_empty() {
+            return Err(format!(
+                "unallowlisted #[allow(clippy::disallowed_methods|disallowed_types)] in production code (ADR-0119):\n{}",
+                violations.join("\n")
+            ));
+        }
+        if !stale.is_empty() {
+            return Err(format!(
+                "stale entries in DISALLOWED_ALLOW_FILES (no longer use disallowed_methods/types allow; remove from trait_rules.rs):\n{}",
+                stale.join("\n")
+            ));
+        }
+        println!(
+            "check-disallowed: disallowed-methods/types allows ok ({} files, {} allowlisted; fixture: {fixture} flagged)",
+            all_paths.len(),
+            active_allowlist.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0119: fail-closed static trait-conformance registry and wrapper-forwarding completeness
+    /// gate across workspace crates.
+    pub(super) fn trait_conformance(&self) -> Res<()> {
+        let conf_fixture =
+            self.fixture_fallible("trait-conformance", &["traits/conformance.rs"], &|src| {
+                check_trait_impls_in_source(src, "RegulatedTrait", &["EnrolledImpl"])
+            })?;
+        let wrap_fixture_path = self
+            .root
+            .join("tests/fixtures/traits/wrapper_forwarding.rs");
+        let wrap_src = Source::rust(self.root, &wrap_fixture_path)?;
+        let good_missing = check_wrapper_forwarding_in_source(
+            &wrap_src,
+            "SampleSeam",
+            &wrap_src,
+            "GoodWrapper",
+            &[],
+        )?;
+        if !good_missing.is_empty() {
+            return Err(format!(
+                "wrapper-forwarding fixture GoodWrapper unexpectedly flagged: {good_missing:?}"
+            ));
+        }
+        let bad_missing = check_wrapper_forwarding_in_source(
+            &wrap_src,
+            "SampleSeam",
+            &wrap_src,
+            "BadWrapper",
+            &[],
+        )?;
+        if bad_missing != ["defaulted_hint", "extra_default"] {
+            return Err(format!(
+                "wrapper-forwarding fixture BadWrapper expected [defaulted_hint, extra_default], got {bad_missing:?}"
+            ));
+        }
+
+        // Scan all production & shared test-infra files under `crates/*/src/` and `tests/model/src/`.
+        let mut dirs = crate_srcs(self.root)?;
+        let model_src = self.root.join("tests/model/src");
+        if model_src.is_dir() {
+            dirs.push(model_src);
+        }
+        let paths = self.non_empty("trait-conformance", files(&dirs, &is_production_name)?)?;
+        let mut sources = Vec::with_capacity(paths.len());
+        for path in &paths {
+            sources.push(self.rust(path)?);
+        }
+        let (trait_count, enrolled_count) = verify_regulated_traits(self.root, &sources)?;
+
+        let mut wrapper_errors = Vec::new();
+        for spec in FORWARDING_WRAPPERS {
+            let trait_src = self.rust(&self.root.join(spec.trait_file))?;
+            let impl_src = self.rust(&self.root.join(spec.wrapper_file))?;
+            let missing = check_wrapper_forwarding_in_source(
+                &trait_src,
+                spec.trait_name,
+                &impl_src,
+                spec.wrapper_type,
+                spec.allowed_omissions,
+            )?;
+            if !missing.is_empty() {
+                wrapper_errors.push(format!(
+                    "{}: wrapper `{}` for trait `{}` omits method(s): {}",
+                    spec.wrapper_file,
+                    spec.wrapper_type,
+                    spec.trait_name,
+                    missing.join(", ")
+                ));
+            }
+        }
+        if !wrapper_errors.is_empty() {
+            return Err(format!(
+                "wrapper-forwarding completeness violations (ADR-0119):\n{}",
+                wrapper_errors.join("\n")
+            ));
+        }
+        println!(
+            "check-disallowed: trait conformance ok ({trait_count} traits, {enrolled_count} enrolled impls, {} wrappers; fixture: {conf_fixture} flagged)",
+            FORWARDING_WRAPPERS.len()
         );
         Ok(())
     }

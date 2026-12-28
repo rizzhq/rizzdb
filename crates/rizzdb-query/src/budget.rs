@@ -92,6 +92,7 @@ pub type DisconnectCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Per-session sequence state for PostgreSQL `currval(seq)` and `lastval()`.
 #[derive(Clone, Debug, Default)]
+// mem-bounded: O(session sequences) lastval/currval map
 pub struct SessionSeqState {
     /// Last value returned by `nextval` or set by `setval` for each canonical lowercased sequence key.
     pub by_seq: std::collections::BTreeMap<String, i64>,
@@ -166,6 +167,7 @@ pub fn parse_search_path(raw: &str) -> Vec<String> {
 }
 
 /// One SQL statement's memory account, cancellation and time (module docs).
+// mem-bounded: O(search_path) per-statement search path
 pub struct Statement {
     account: Option<Mutex<Account>>,
     deadline: Option<Instant>,
@@ -198,6 +200,7 @@ pub struct Statement {
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
 #[derive(Debug, Default)]
+// mem-bounded: diagnostic EXPLAIN plan capture lines
 pub(crate) struct PlanCapture {
     /// The read line of the last plan run (query stats).
     pub(crate) line: String,

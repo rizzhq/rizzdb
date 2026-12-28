@@ -1077,6 +1077,7 @@ impl Aggregate {
     }
 }
 
+// mem-bounded: metered explicitly via held Reservation
 enum KernelOutcome<'a> {
     Done(Vec<ResultBatch>, Reservation<'a>),
     Overflow,

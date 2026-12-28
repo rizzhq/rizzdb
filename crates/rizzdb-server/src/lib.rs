@@ -750,6 +750,7 @@ impl Server {
             phase: AtomicU8::new(ShutdownPhase::Running as u8),
             drain_wake,
             shutdown_wake,
+            // lock: leaf — condvar mutex signaling active_connections == 0
             active_zero_mu: Mutex::new(()),
             active_zero_cv: Condvar::new(),
             auth: runtime_auth,
@@ -764,6 +765,7 @@ impl Server {
             max_pre_auth_connections: config.max_pre_auth_connections,
             backup_root: config.backup_root,
             allow_maintenance: config.allow_maintenance,
+            // lock: leaf — active backend cancel-key registry
             active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
             streaming_portals: Arc::new(AtomicUsize::new(0)),
             metrics: ServerMetrics::default(),
@@ -1076,6 +1078,7 @@ pub fn fuzz_pgwire_bytes(
         phase: AtomicU8::new(ShutdownPhase::Running as u8),
         drain_wake: Arc::new(drain_wake),
         shutdown_wake: Arc::new(shutdown_wake),
+        // lock: leaf — condvar mutex signaling active_connections == 0
         active_zero_mu: Mutex::new(()),
         active_zero_cv: Condvar::new(),
         auth: runtime_auth,
@@ -1090,6 +1093,7 @@ pub fn fuzz_pgwire_bytes(
         max_pre_auth_connections: None,
         backup_root: None,
         allow_maintenance,
+        // lock: leaf — active backend cancel-key registry
         active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
         streaming_portals: Arc::new(AtomicUsize::new(0)),
         metrics: ServerMetrics::default(),

@@ -38,6 +38,7 @@ pub(crate) enum CopyDirection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(schema) COPY column list
 pub(crate) enum CopySource {
     Table {
         table: String,
@@ -47,6 +48,7 @@ pub(crate) enum CopySource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(schema) COPY FORCE_QUOTE column list
 pub(crate) enum CopyForceQuote {
     None,
     All,

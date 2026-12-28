@@ -649,7 +649,10 @@ impl Zone {
             .flatten()
             .map(|v| match v {
                 ZoneValue::Bytes(b) => b.len(),
-                _ => 0,
+                ZoneValue::Int(_)
+                | ZoneValue::Int128(_)
+                | ZoneValue::Float(_)
+                | ZoneValue::Bool(_) => 0,
             })
             .sum()
     }

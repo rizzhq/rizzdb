@@ -19,13 +19,19 @@ use syn::visit::{self, Visit};
 use crate::tokens::{Kind, Tok, direct, path_sep, test_only};
 
 use super::safety_rules::testing_only;
-use super::{Source, marked, walk};
+use super::{Res, Source, marked, walk};
 
 const MANDATORY_METHODS: [&str; 3] = ["reserve_mandatory", "grow_mandatory", "resize_mandatory"];
 
 const RAW_COLLECTION_TYPES: [&str; 8] = [
     "Vec", "HashMap", "BTreeMap", "VecDeque", "HashSet", "BTreeSet", "FxMap", "FxSet",
 ];
+
+/// Fail-closed `syn` parser shared by AST-based rules (`ADR-0119`).
+pub(crate) fn parse_syn_file(src: &Source) -> Res<syn::File> {
+    let text = src.lines.join("\n");
+    syn::parse_file(&text).map_err(|e| format!("{}: syn parse error: {e}", src.rel))
+}
 
 fn statement_start(t: &[Tok], i: usize) -> usize {
     (0..i)
@@ -107,7 +113,7 @@ pub(crate) fn memory_method_bans(src: &Source) -> BTreeSet<usize> {
 }
 
 /// Returns `true` if `attrs` contains a `#[cfg(test)]` or `#[cfg(feature = "testing")]` gate.
-fn is_test_or_testing_attr(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn is_test_or_testing_attr(attrs: &[syn::Attribute]) -> bool {
     for attr in attrs {
         if !attr.path().is_ident("cfg") {
             continue;
@@ -184,6 +190,20 @@ fn pat_has_wildcard(pat: &syn::Pat) -> Option<Span> {
     match pat {
         syn::Pat::Wild(w) => Some(w.underscore_token.span),
         syn::Pat::Or(or) => or.cases.iter().find_map(pat_has_wildcard),
+        syn::Pat::Reference(r) => pat_has_wildcard(&r.pat),
+        syn::Pat::Paren(p) => pat_has_wildcard(&p.pat),
+        syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+            // A bare lowercase/underscore identifier at arm top-level (e.g., `other => 0`) acts as
+            // a catch-all wildcard, whereas uppercase identifiers are unit variants or constants
+            // (e.g., `None`, `MAX_LEN`).
+            let name = pi.ident.to_string();
+            let first = name.chars().next()?;
+            if first == '_' || first.is_ascii_lowercase() {
+                Some(pi.ident.span())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -238,20 +258,17 @@ impl<'ast> Visit<'ast> for WildcardVisitor {
     }
 }
 
-/// `ADR-0113`: forbids `_ =>` wildcard match arms inside integer-returning `*_bytes` /
-/// `approx_bytes` functions in `rizzdb-core` and `rizzdb-index` so new enum variants cannot
-/// silently default to `0 B`.
-pub(crate) fn byte_estimator_wildcards(src: &Source) -> BTreeSet<usize> {
-    let text = src.lines.join("\n");
-    let Ok(file) = syn::parse_file(&text) else {
-        return BTreeSet::new();
-    };
+/// `ADR-0113` / `ADR-0119`: forbids `_ =>` and catch-all ident (`other => 0`) match arms inside
+/// integer-returning `*_bytes` / `approx_bytes` functions so new enum variants cannot silently
+/// default to `0 B`. Fails closed on `syn` parse errors.
+pub(crate) fn byte_estimator_wildcards(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
     let mut visitor = WildcardVisitor {
         in_estimator: false,
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);
-    visitor.hits
+    Ok(visitor.hits)
 }
 
 /// Returns `Some(span)` if `ty` contains an untracked standard heap collection (`Vec`, `HashMap`,
@@ -303,6 +320,32 @@ struct StructCollectionVisitor<'a> {
     hits: BTreeSet<usize>,
 }
 
+impl StructCollectionVisitor<'_> {
+    fn check_fields(&mut self, fields: &syn::Fields) {
+        for field in fields {
+            let Some(ty_span) = raw_collection_span(&field.ty) else {
+                continue;
+            };
+            let ty_line = ty_span.start().line;
+            let field_line = field
+                .ident
+                .as_ref()
+                .map_or(ty_line, |id| id.span().start().line);
+            let field_first_attr = field
+                .attrs
+                .first()
+                .map_or(field_line, |a| a.pound_token.span.start().line);
+            if has_header_marker(self.src, field_line, "// mem-bounded:")
+                || has_header_marker(self.src, field_first_attr, "// mem-bounded:")
+                || has_header_marker(self.src, ty_line, "// mem-bounded:")
+            {
+                continue;
+            }
+            self.hits.insert(field_line);
+        }
+    }
+}
+
 impl<'ast> Visit<'ast> for StructCollectionVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if is_test_or_testing_attr(&node.attrs) {
@@ -332,45 +375,50 @@ impl<'ast> Visit<'ast> for StructCollectionVisitor<'_> {
         {
             return;
         }
-        for field in &node.fields {
-            let Some(ty_span) = raw_collection_span(&field.ty) else {
-                continue;
-            };
-            let ty_line = ty_span.start().line;
-            let field_line = field
-                .ident
-                .as_ref()
-                .map_or(ty_line, |id| id.span().start().line);
-            let field_first_attr = field
+        self.check_fields(&node.fields);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        let enum_line = node.enum_token.span.start().line;
+        let first_attr_line = node
+            .attrs
+            .first()
+            .map_or(enum_line, |a| a.pound_token.span.start().line);
+        if has_header_marker(self.src, enum_line, "// mem-bounded:")
+            || has_header_marker(self.src, first_attr_line, "// mem-bounded:")
+        {
+            return;
+        }
+        for variant in &node.variants {
+            let var_line = variant.ident.span().start().line;
+            let var_first_attr = variant
                 .attrs
                 .first()
-                .map_or(field_line, |a| a.pound_token.span.start().line);
-            if has_header_marker(self.src, field_line, "// mem-bounded:")
-                || has_header_marker(self.src, field_first_attr, "// mem-bounded:")
-                || has_header_marker(self.src, ty_line, "// mem-bounded:")
+                .map_or(var_line, |a| a.pound_token.span.start().line);
+            if has_header_marker(self.src, var_line, "// mem-bounded:")
+                || has_header_marker(self.src, var_first_attr, "// mem-bounded:")
             {
                 continue;
             }
-            self.hits.insert(field_line);
+            self.check_fields(&variant.fields);
         }
     }
 }
 
-/// `ADR-0113`: requires production `struct` fields of raw `std` collection types (`Vec`,
-/// `HashMap`, `BTreeMap`, `VecDeque`, `HashSet`, `BTreeSet`) in data-path crates to use
-/// `Tracked*`/`Accounting*` wrappers or carry an explicit `// mem-bounded: <reason>` marker
-/// (on the field or on the struct declaration).
-pub(crate) fn untracked_struct_collections(src: &Source) -> BTreeSet<usize> {
-    let text = src.lines.join("\n");
-    let Ok(file) = syn::parse_file(&text) else {
-        return BTreeSet::new();
-    };
+/// `ADR-0113` / `ADR-0119`: requires production `struct` and `enum` fields of raw `std`/`Fx*`
+/// collection types in data-path crates to use `Tracked*`/`Accounting*` wrappers or carry an
+/// explicit `// mem-bounded: <reason>` marker. Fails closed on `syn` parse errors.
+pub(crate) fn untracked_struct_collections(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
     let mut visitor = StructCollectionVisitor {
         src,
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);
-    visitor.hits
+    Ok(visitor.hits)
 }
 
 const WITH_CAPACITY_TYPES: [&str; 4] = ["Vec", "VecDeque", "HashMap", "FxMap"];
@@ -559,20 +607,17 @@ impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
     }
 }
 
-/// `ADR-0113`: flags non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)` calls in
-/// data-path crates unless explicitly clamped (`.min(...)`), linearly sized by an already-resident
-/// `.len()`, using `Tracked*`/`Accounting*`, or carrying an explicit `// mem-bounded: <reason>`
-/// marker.
-pub(crate) fn unbounded_with_capacity(src: &Source) -> BTreeSet<usize> {
-    let text = src.lines.join("\n");
-    let Ok(file) = syn::parse_file(&text) else {
-        return BTreeSet::new();
-    };
+/// `ADR-0113` / `ADR-0119`: flags non-constant `Vec`/`VecDeque`/`HashMap`/`FxMap::with_capacity`
+/// calls in data-path crates unless explicitly clamped (`.min(...)`), linearly sized by an
+/// already-resident `.len()`, using `Tracked*`/`Accounting*`, or carrying an explicit
+/// `// mem-bounded: <reason>` marker. Fails closed on `syn` parse errors.
+pub(crate) fn unbounded_with_capacity(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
     let mut visitor = WithCapacityVisitor {
         src,
         bounded_vars: BTreeSet::new(),
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);
-    visitor.hits
+    Ok(visitor.hits)
 }

@@ -18,6 +18,7 @@ use super::{
 /// Uses an inline zero-allocation slot when `expected_slots <= 1`, a flat `Vec` when
 /// `k <= 4 * expected_slots`, and a sparse `HashMap` otherwise so every dictionary code
 /// referenced in a batch is decoded at most once without allocating an oversized dense table.
+// mem-bounded: O(block dictionary) decode memo table
 pub(super) enum DictMemo<T> {
     Single(Option<(usize, T)>),
     Dense(Vec<Option<T>>),

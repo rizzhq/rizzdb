@@ -7,6 +7,7 @@ use rizzdb_core::{Result, Value};
 use super::{Handle, LsmColumnScan, Out, Source, Winner, row_id};
 
 /// Current decoded block held by an [`EntriesSource`].
+// mem-bounded: O(block) cached block row-id buffer
 pub(super) enum EntriesCurrent {
     /// Block from (or inserted into) the block cache.
     Cached(Vec<u64>, Arc<crate::Block>),
@@ -107,6 +108,7 @@ pub(super) const MAX_ROW_SCAN_DICT: usize = 2_048;
 pub(super) const MAX_ROW_SCAN_DICT_BYTES: usize = 1 << 20;
 
 /// Per-output-column dictionary state for row-primary (`Entries`) scans.
+// mem-bounded: O(batch) pending dictionary strings
 pub(super) enum EntriesTextDict {
     /// Not a `Text` column, or spilled past [`MAX_ROW_SCAN_DICT`].
     Off,

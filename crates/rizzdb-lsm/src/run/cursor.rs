@@ -160,6 +160,7 @@ impl<'a> EntryRef<'a> {
                                 bref.file_id, bref.offset
                             ))
                         })?;
+                        // blob-budget: storage leaf delegates to caller-supplied BudgetedBlobReader
                         let v = reader.read_blob(kind, bref)?;
                         out.push(Some(v));
                     } else {

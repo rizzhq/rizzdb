@@ -36,10 +36,31 @@ struct GoodBorrowed<'a> {
     scratch: &'a mut HashMap<u64, String>,
 }
 
+enum BadEnum {
+    Tuple(Vec<u64>), // VIOLATION: untracked Vec in enum tuple variant
+    Named {
+        items: FxMap<u64, u64>, // VIOLATION: untracked FxMap in enum named variant
+        // mem-bounded: O(schema) bounded variant field
+        ok: Vec<usize>,
+    },
+    // mem-bounded: O(schema) bounded variant
+    BoundedVariant(Vec<u8>),
+    TrackedVariant(TrackedVec<u64>),
+}
+
+// mem-bounded: O(schema) whole enum bounded
+enum GoodWholeEnum {
+    Cols(Vec<usize>),
+}
+
 #[cfg(test)]
 mod tests {
     struct TestOnly {
         items: Vec<u64>,
         map: HashMap<u64, u64>,
+    }
+
+    enum TestEnum {
+        Items(Vec<u64>),
     }
 }

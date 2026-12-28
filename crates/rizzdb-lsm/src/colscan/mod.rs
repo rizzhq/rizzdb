@@ -356,7 +356,14 @@ fn appended_bytes(columns: &[Column], from: usize) -> usize {
                 .iter()
                 .map(|a| a.byte_len())
                 .sum(),
-            _ => 0,
+            ColumnVec::Int16(_)
+            | ColumnVec::Int32(_)
+            | ColumnVec::Int64(_)
+            | ColumnVec::Int128(_)
+            | ColumnVec::Float32(_)
+            | ColumnVec::Float64(_)
+            | ColumnVec::Bool(_)
+            | ColumnVec::Dict(_) => 0,
         };
         bytes = bytes.saturating_add(heap);
         rows = rows.max(col.len().saturating_sub(from));
@@ -366,16 +373,15 @@ fn appended_bytes(columns: &[Column], from: usize) -> usize {
 
 /// About the heap bytes of `v` (its inline size not counted).
 fn value_heap_bytes(v: &Value) -> usize {
-    match v {
-        Value::Text(s) => s.len(),
-        Value::Json(j) => j.as_str().len(),
-        Value::Bytes(b) => b.len(),
-        Value::Array(a) => a.byte_len(),
-        _ => 0,
+    if v.heap_bytes() > 0 {
+        v.evolved_default_bytes()
+    } else {
+        0
     }
 }
 
 /// A sequence's deciding entry in one source (the merge).
+// mem-bounded: O(batch/schema) single-row or batch merge winner
 enum Winner {
     /// A tombstone, or a put the zone excludes: the row is not emitted.
     Hidden,

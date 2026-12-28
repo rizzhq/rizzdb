@@ -197,6 +197,7 @@ impl AggState {
 }
 
 #[derive(Clone)]
+// mem-bounded: metered explicitly through Aggregate mem.charge / Reservation
 enum Kind {
     Count(i64),
     CountDistinct(FxSet<SqlSetKey>),

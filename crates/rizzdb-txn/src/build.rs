@@ -158,6 +158,7 @@ impl BackfillArena {
     }
 }
 
+// mem-bounded: O(spill runs) bulk-build run handles
 enum Phase {
     Start,
     Scan {

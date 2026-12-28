@@ -55,6 +55,7 @@ struct Conflict {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) conflict arbiter index list
 enum Arbiter {
     PrimaryKey,
     UniqueIndex(rizzdb_core::IndexId),
@@ -71,6 +72,7 @@ struct ConflictUpdate {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(query plan) INSERT VALUES expressions
 enum InsertSource {
     Values(Vec<Vec<Assign>>),
     Select(Statement),
@@ -182,6 +184,7 @@ pub(crate) struct Returning {
 }
 
 #[derive(Clone, Debug)]
+// mem-bounded: O(schema) DML projection item
 enum Item {
     /// Every live column.
     Wildcard,

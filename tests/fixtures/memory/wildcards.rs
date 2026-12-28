@@ -29,6 +29,20 @@ impl Holder {
         }
     }
 
+    fn catchall_ident_bytes(&self) -> usize {
+        match self.0 {
+            Kind::A => 16,
+            other => 0, // VIOLATION: catch-all ident wildcard in *_bytes estimator
+        }
+    }
+
+    fn option_bytes(v: Option<usize>) -> usize {
+        match v {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
     // Not a byte estimator (returns Option, not an integer byte count).
     fn from_bytes(b: &[u8]) -> Option<u8> {
         match b.first() {

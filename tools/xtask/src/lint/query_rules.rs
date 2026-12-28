@@ -111,7 +111,7 @@ pub(crate) fn dispatch_uses(src: &Source, exempt_fns: &[&str]) -> BTreeSet<usize
 }
 
 /// The `MAX_*` constants of `crates/rizzdb-sql/src/limits.rs`.
-const LIMIT_CONSTS: [&str; 9] = [
+const LIMIT_CONSTS: [&str; 10] = [
     "MAX_TOKENS",
     "MAX_EXPR_DEPTH",
     "MAX_TREE_DEPTH",
@@ -121,6 +121,7 @@ const LIMIT_CONSTS: [&str; 9] = [
     "MAX_TABLE_CONSTRAINTS",
     "MAX_CTES",
     "MAX_JOINS",
+    "MAX_WINDOWS",
 ];
 
 /// ADR-0066 (query limits): a frontend limit is named outside test code only through
@@ -224,15 +225,16 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
 const UNBUDGETED_BLOB_FNS: [&str; 3] =
     ["resolve_slot_cow", "resolve_row_slots", "resolve_row_owned"];
 
-/// ADR-0089: query, index, and storage read modules must resolve out-of-row `.blb` values
-/// through pre-I/O `ReadBudget` helpers (`resolve_*_budgeted` or `Txn::resolve_*`), never raw
-/// `.read_blob(`, `.resolve_all(`, or unbudgeted `blobs::resolve_slot_cow` / `resolve_row_slots` /
-/// `resolve_row_owned`.
+/// ADR-0089 / ADR-0119: query, index, and storage read modules must resolve out-of-row `.blb`
+/// values through pre-I/O `ReadBudget` helpers (`resolve_*_budgeted` or `Txn::resolve_*`), never
+/// raw `.read_blob(`, `.resolve_all(`, or unbudgeted `blobs::resolve_slot_cow` /
+/// `resolve_row_slots` / `resolve_row_owned` unless justified with `// blob-budget: <reason>`.
 pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
     let mut hits = BTreeSet::new();
+    let mut starts = std::collections::BTreeMap::new();
     walk(t, src.all(), &(), &mut |item, ()| {
-        if test_only(t, item) {
+        if test_only(t, item) || testing_only(t, item) {
             return None;
         }
         for i in direct(t, item.body.clone()) {
@@ -241,7 +243,9 @@ pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
                 && (t[i + 1].is_ident("read_blob") || t[i + 1].is_ident("resolve_all"))
                 && t[i + 2].opens('(').is_some()
             {
-                hits.insert(t[i + 1].line);
+                let line = t[i + 1].line;
+                hits.insert(line);
+                starts.entry(line).or_insert_with(|| statement_start(t, i));
             }
             if i + 1 < t.len()
                 && t[i]
@@ -251,13 +255,27 @@ pub(crate) fn unbudgeted_blob_reads(src: &Source) -> BTreeSet<usize> {
             {
                 let is_method_or_def = i > 0 && (t[i - 1].is_punct('.') || t[i - 1].is_ident("fn"));
                 if !is_method_or_def {
-                    hits.insert(t[i].line);
+                    let line = t[i].line;
+                    hits.insert(line);
+                    starts.entry(line).or_insert_with(|| statement_start(t, i));
                 }
             }
         }
         Some(())
     });
-    hits
+    let marker = "// blob-budget:";
+    hits.iter()
+        .copied()
+        .filter(|&l| {
+            let start = starts.get(&l).copied().unwrap_or(l);
+            let in_statement = (start..l).any(|k| {
+                src.lines
+                    .get(k - 1)
+                    .is_some_and(|text| text.contains(marker))
+            });
+            !(marked(src, l, marker, &hits) || in_statement || marked(src, start, marker, &hits))
+        })
+        .collect()
 }
 
 /// ADR-0080 (explicit query context): no thread-local carries per-statement state; outside

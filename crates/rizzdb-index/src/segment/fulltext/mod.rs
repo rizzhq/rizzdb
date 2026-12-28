@@ -333,6 +333,7 @@ impl PositionList64 {
 /// Decoded chunked document-length block (up to `DOC_LEN_BLOCK_DOCS` = 4,096 documents) cached
 /// in the shared `SegmentCache` (`BlockCache`).
 #[derive(Clone, Debug)]
+// mem-bounded: fixed-size doc-length block (<= DOC_LEN_BLOCK_DOCS)
 pub enum DocLenBlock {
     /// Contiguous range `[first_doc_id .. first_doc_id + lengths.len())` with O(1) indexing.
     Dense {

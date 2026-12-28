@@ -26,6 +26,7 @@ use rizzdb_sync::sync::Ordering;
 
 /// Net effect of a transaction's writes to one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// mem-bounded: O(changed columns) single row write op
 pub(crate) enum WriteOp {
     Insert(Row),
     /// The new row and the encoded length of the committed version it supersedes (the one

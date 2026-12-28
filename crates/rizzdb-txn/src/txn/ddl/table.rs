@@ -536,6 +536,7 @@ impl<'e> Txn<'e> {
                         | WriteOp::Patch(row, ..) => row,
                         WriteOp::Delete(..) | WriteOp::Cancelled => continue,
                     };
+                    // blob-budget: DDL index backfill runs outside query ReadBudget
                     let resolved = crate::blobs::resolve_row_slots(
                         row,
                         ix.columns(),
@@ -601,6 +602,7 @@ impl<'e> Txn<'e> {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
                     WriteOp::Delete(..) | WriteOp::Cancelled => continue,
                 };
+                // blob-budget: DDL index backfill runs outside query ReadBudget
                 let resolved = crate::blobs::resolve_row_slots(
                     row,
                     &resolve_cols,
@@ -632,6 +634,7 @@ impl<'e> Txn<'e> {
                     }
                     if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
                         let conformed = table_def.conform(&base_row);
+                        // blob-budget: DDL index backfill runs outside query ReadBudget
                         let resolved = crate::blobs::resolve_row_slots(
                             &conformed,
                             &ix_cols,

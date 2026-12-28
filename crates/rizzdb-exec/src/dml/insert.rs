@@ -40,14 +40,14 @@ impl Insert {
                 (!def.primary_key.is_empty()).then(|| {
                     def.primary_key
                         .iter()
-                        .map(|k| row.values()[k.index()].clone())
+                        .map(|&k| row.slot(def, k).clone())
                         .collect()
                 })
             });
             if self.returning.is_some() && !returning_has_sub {
                 let live: Vec<Value> = def
                     .live_columns()
-                    .map(|(id, _)| row.values()[id.index()].clone())
+                    .map(|(id, _)| row.slot(def, id).clone())
                     .collect();
                 held.grow(
                     live.iter()
@@ -219,7 +219,7 @@ impl Insert {
             }
             .map(|r| {
                 def.live_columns()
-                    .map(|(id, _)| r.values()[id.index()].clone())
+                    .map(|(id, _)| r.slot(def, id).clone())
                     .collect::<Vec<_>>()
             });
             if let Some(live) = live_opt {
@@ -401,7 +401,7 @@ impl Insert {
             }
             let mut key = Vec::with_capacity(def.primary_key.len());
             for id in &def.primary_key {
-                match &row.values()[id.index()] {
+                match row.slot(def, *id) {
                     Value::Null => return Ok(None),
                     v => key.push(v.clone()),
                 }

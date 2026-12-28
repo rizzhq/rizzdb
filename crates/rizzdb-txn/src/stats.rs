@@ -128,6 +128,7 @@ impl EngineInner {
         loop {
             let chunk = cursor.next_chunk(self.work_batch())?;
             for (rid, ts, row) in chunk.fetched.into_rows() {
+                // blob-budget: diagnostic/test latest_versions dump runs outside query ReadBudget
                 rows.push((rid, ts, crate::blobs::resolve_row_owned(row, reader)?));
             }
             if !chunk.more {

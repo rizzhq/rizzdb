@@ -1149,6 +1149,7 @@ impl<'e> Txn<'e> {
                         .iter()
                         .flat_map(|ix| ix.columns().iter().copied())
                         .collect();
+                    // blob-budget: write-path index maintenance runs outside query ReadBudget
                     let cur_resolved = crate::blobs::resolve_row_slots(
                         current,
                         &ix_cols,
@@ -1806,6 +1807,7 @@ impl<'e> Txn<'e> {
             .flat_map(|ix| ix.columns().iter().copied())
             .collect();
         let current_resolved = match current {
+            // blob-budget: write-path index maintenance runs outside query ReadBudget
             Some(c) => Some(crate::blobs::resolve_row_slots(
                 c,
                 &ix_cols,
@@ -1815,6 +1817,7 @@ impl<'e> Txn<'e> {
         };
         let current = current_resolved.as_deref();
         let after_resolved = match after {
+            // blob-budget: write-path index maintenance runs outside query ReadBudget
             Some(a) => Some(crate::blobs::resolve_row_slots(
                 a,
                 &ix_cols,
@@ -1846,6 +1849,7 @@ impl<'e> Txn<'e> {
                         .iter()
                         .flat_map(|ix| ix.columns().iter().copied())
                         .collect();
+                    // blob-budget: write-path index maintenance runs outside query ReadBudget
                     let base_resolved = crate::blobs::resolve_row_slots(
                         &conformed,
                         &missing_cols,

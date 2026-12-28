@@ -156,6 +156,7 @@ impl<'a> ScanRequest<'a> {
 
 /// Rows of one read, in the projection's shape; ascending `RowId` unless stated.
 #[derive(Debug)]
+// mem-bounded: O(work_batch) single scan chunk
 pub enum Fetched {
     /// `Projection::Rows` or `Projection::FilteredRows`: each visible row with its commit
     /// timestamp.

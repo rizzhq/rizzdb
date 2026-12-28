@@ -5,11 +5,13 @@ use rand::SeedableRng;
 use rand::rngs::{OsRng, StdRng};
 
 use std::fs::{self, File, OpenOptions};
+use std::path::Path;
 use std::thread;
 
 fn main() {
     let _ = File::open("x");
     let _ = File::create("x");
+    let _ = File::options();
     let _ = OpenOptions::new().open("x");
     let _ = fs::read("x");
     let _ = fs::read_to_string("x");
@@ -22,6 +24,8 @@ fn main() {
     let _ = fs::read_dir("x");
     let _ = fs::metadata("x");
     let _ = fs::copy("x", "y");
+    let _ = fs::canonicalize("x");
+    let _ = Path::new("x").exists();
     let _: u64 = rand::random();
     let _ = rand::rng();
     let _: u64 = rand::random_range(0..10);

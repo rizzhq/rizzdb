@@ -44,6 +44,7 @@ impl PlanCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            // lock: leaf — bounded LRU plan cache map
             inner: Mutex::default(),
         }
     }

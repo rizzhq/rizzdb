@@ -53,17 +53,22 @@ pub(crate) fn resolve_write_ops_for_cols(
         let cols = table_cols.entry(t).or_insert_with(|| cols_for_table(t));
         let resolved_op = match op {
             crate::txn::WriteOp::Insert(r) => {
+                // blob-budget: write-path index maintenance uses caller-supplied BlobReader
                 crate::txn::WriteOp::Insert(resolve_row_slots(r, cols, reader)?.into_owned())
             }
             crate::txn::WriteOp::Update(r, len) => {
+                // blob-budget: write-path index maintenance uses caller-supplied BlobReader
                 crate::txn::WriteOp::Update(resolve_row_slots(r, cols, reader)?.into_owned(), *len)
             }
-            crate::txn::WriteOp::Patch(r, changed, len, base) => crate::txn::WriteOp::Patch(
-                resolve_row_slots(r, cols, reader)?.into_owned(),
-                changed.clone(),
-                *len,
-                *base,
-            ),
+            crate::txn::WriteOp::Patch(r, changed, len, base) => {
+                // blob-budget: write-path index maintenance uses caller-supplied BlobReader
+                crate::txn::WriteOp::Patch(
+                    resolve_row_slots(r, cols, reader)?.into_owned(),
+                    changed.clone(),
+                    *len,
+                    *base,
+                )
+            }
             other => other.clone(),
         };
         out.insert((t, id), resolved_op);

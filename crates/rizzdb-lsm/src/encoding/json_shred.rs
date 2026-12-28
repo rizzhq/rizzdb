@@ -425,12 +425,10 @@ const MAX_JSON_SUBCOL_MEMO_ENTRIES: usize = 1024;
 
 #[inline]
 fn value_heap_bytes(v: &Value) -> usize {
-    match v {
-        Value::Text(s) => s.len(),
-        Value::Json(j) => j.as_str().len(),
-        Value::Bytes(b) => b.len(),
-        Value::Array(a) => a.byte_len(),
-        _ => 0,
+    if v.heap_bytes() > 0 {
+        v.evolved_default_bytes()
+    } else {
+        0
     }
 }
 

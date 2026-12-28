@@ -666,6 +666,7 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
 }
 
 /// The build rows by key (`NULL` keys are left out).
+// mem-bounded: metered explicitly through HashJoin mem.charge / spill
 pub(super) enum KeyTable {
     /// No key: every row matches.
     All(rizzdb_core::TrackedVec<usize>),

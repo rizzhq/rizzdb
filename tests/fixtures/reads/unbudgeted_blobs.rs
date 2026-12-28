@@ -20,6 +20,14 @@ fn bad_blob_reads(row: &Row, def: &TableDef, reader: &dyn BlobReader) -> Result<
     let _ = self.resolve_row_slots(row, cols)?;
     let _ = self.resolve_row(row.clone())?;
     let _ = self.resolve_row_budgeted(row.clone(), budget)?;
+    // blob-budget: caller supplies BudgetedBlobReader
+    let _ = reader.read_blob(kind, bref)?;
+    Ok(())
+}
+
+#[cfg(feature = "testing")]
+fn testing_helper_is_exempt(reader: &dyn BlobReader) -> Result<()> {
+    let _ = reader.read_blob(kind, bref)?;
     Ok(())
 }
 

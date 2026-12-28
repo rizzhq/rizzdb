@@ -303,6 +303,7 @@ impl Database {
             engine: Arc::new(engine),
             query_pool,
             statement_timeout: config.statement_timeout,
+            // lock: leaf — per-database session sequence state
             seq_state: Arc::new(std::sync::Mutex::new(
                 rizzdb_query::SessionSeqState::default(),
             )),
@@ -1392,6 +1393,7 @@ impl Connection {
 
 /// Result of [`Database::fts_search`]: BM25-ranked visible rows plus total hit count.
 #[derive(Clone, Debug)]
+// mem-bounded: caller-owned query result payload
 pub struct FtsRows {
     /// Exact total matching documents in the inverted roaring bitmap.
     pub total_hits: u64,
@@ -1405,6 +1407,7 @@ pub struct FtsRows {
 
 /// Materialized query result with column schema and named/typed row accessors.
 #[derive(Clone, Debug, PartialEq)]
+// mem-bounded: caller-owned query result payload
 pub struct QueryRows {
     columns: Vec<(String, DataType)>,
     rows: Vec<Vec<Value>>,

@@ -788,6 +788,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
             }
             let before_resolved = match before {
+                // blob-budget: crash recovery index replay runs outside query ReadBudget
                 Some(r) => Some(crate::blobs::resolve_row_slots(
                     r,
                     &idx_cols,
@@ -796,6 +797,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 None => None,
             };
             let after_resolved = match after {
+                // blob-budget: crash recovery index replay runs outside query ReadBudget
                 Some(r) => Some(crate::blobs::resolve_row_slots(
                     r,
                     &idx_cols,

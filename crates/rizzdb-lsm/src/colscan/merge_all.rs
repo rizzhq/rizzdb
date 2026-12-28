@@ -22,6 +22,7 @@ use super::{
 /// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
 /// the variants' sizes do not matter.
 #[allow(clippy::large_enum_variant)]
+// mem-bounded: O(levels/runs) merge-all scan source list
 enum Source {
     /// A memtable (active or frozen): its root and a cursor over `(sequence, ts, entry)`.
     Mem(Box<MemSource>),
@@ -61,6 +62,7 @@ struct RunBlock {
 }
 
 /// A sequence's newest version at or below the scan's timestamp.
+// mem-bounded: O(schema) single-row merge candidate
 enum Candidate {
     /// A tombstone: the row is hidden.
     Tombstone,

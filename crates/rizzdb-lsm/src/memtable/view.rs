@@ -326,6 +326,7 @@ impl DeltaRoot {
                 offset: bref.offset,
                 reason: "out-of-row memtable blob read without a BlobReader".to_owned(),
             })?;
+            // blob-budget: storage leaf delegates to caller-supplied BudgetedBlobReader
             return reader.read_blob(kind, bref);
         }
         Ok(self.value(c, entry as usize))

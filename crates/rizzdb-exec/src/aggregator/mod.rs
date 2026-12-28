@@ -153,6 +153,7 @@ pub(super) struct DenseIntPairGroups {
 
 /// At most one dense direct-indexed group lookup cache is active for a given `GROUP BY` shape.
 #[derive(Default)]
+// mem-bounded: metered explicitly through Aggregator mem.charge / Reservation
 pub(super) enum DenseGroups {
     #[default]
     None,
@@ -279,6 +280,7 @@ pub(super) struct SparseSlot2 {
 /// together in one 16-, 32-, or 48-byte flat open-addressing slot (`rows == 0` empty sentinel) so
 /// each input row touches a single cache line with 64-ahead prefetch.
 #[derive(Default)]
+// mem-bounded: metered explicitly through Aggregator mem.charge / Reservation
 pub(super) enum SparseGroups {
     #[default]
     Empty,

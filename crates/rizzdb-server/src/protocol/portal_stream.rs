@@ -23,6 +23,7 @@ use super::simple::{
 /// materialization (`ADR-0112`).
 pub(super) const MAX_STREAMING_PORTALS_PER_CONN: usize = 4;
 
+// mem-bounded: O(schema) portal result column metadata
 enum ProducerItem {
     Columns(Vec<(String, DataType)>),
     Batch(ResultBatch),
@@ -44,6 +45,7 @@ struct PortalChannel {
 impl PortalChannel {
     fn new() -> Self {
         Self {
+            // lock: leaf — single-item rendezvous channel state
             state: Mutex::new(ChannelInner {
                 demand: false,
                 item: None,

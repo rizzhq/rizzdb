@@ -144,6 +144,7 @@ pub(super) fn format_fk_constraintdef(
 /// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, `::regclass`,
 /// `pg_table_is_visible`, `current_schema(s)`, `pg_get_serial_sequence`, and sequence functions
 /// (ADR-0057).
+// mem-bounded: O(catalog objects) pg_catalog metadata snapshot
 pub(in crate::sql) struct CatalogFnSnapshot {
     constraint_defs: FxMap<i64, String>,
     index_defs: FxMap<i64, String>,

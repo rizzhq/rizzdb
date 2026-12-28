@@ -454,6 +454,7 @@ fn cmp_values_order(a: &Value, b: &Value, order: Order) -> std::cmp::Ordering {
     }
 }
 
+// mem-bounded: metered explicitly via TopN stage-2 Reservation
 pub(super) enum TopNStage2Source<'a> {
     Spilled(crate::spill::SortedRowIter<'a>),
     SingleBatch {
