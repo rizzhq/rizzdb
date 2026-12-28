@@ -133,6 +133,7 @@ mod wait_ready_tests {
                 scan_ts: Timestamp::ZERO,
                 staged_deltas: Vec::new(),
             },
+            stale_manifest_replay_from: None,
             dropped: false,
             accounted_bytes: 0,
         };
@@ -200,6 +201,7 @@ mod wait_ready_tests {
                 scan_ts: Timestamp::ZERO,
                 staged_deltas: Vec::new(),
             },
+            stale_manifest_replay_from: None,
             dropped: false,
             accounted_bytes: 0,
         };

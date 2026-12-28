@@ -361,12 +361,24 @@ fn verify_segment_family_and_store_contract<F: SegmentFamily>(
         "{family_name}: removed index must release all IndexDelta accounting"
     );
 
-    // 4. `PendingRetry` state reports `MaintainOutcome::NeedsRetry` and surfaces in
-    //    `maintain_live_all`'s pending ID list.
+    // 4. `PendingRetry` state reports `MaintainOutcome::NeedsRetry`, surfaces in
+    //    `maintain_live_all`'s pending ID list, and caps `cap_gc_horizon` at
+    //    `stale_manifest_replay_from` across `PendingRetry`, `ActiveScan` retry, and repeated
+    //    `park_pending_retry` until `finish_building` clears it (`ADR-0083`, `ADR-0107`).
     let retry_id = IndexId::new(matching_def.id.get() + 100);
-    let mut retry_def = matching_def;
+    let mut retry_def = matching_def.clone();
     retry_def.id = retry_id;
-    let _retry_live = store.register_pending_retry(retry_def, spec, Timestamp::new(5));
+    let retry_live = store.register_pending_retry_with_manifest(
+        retry_def,
+        spec.clone(),
+        Timestamp::new(5),
+        Some(Timestamp::new(5)),
+    );
+    assert_eq!(
+        derived.cap_gc_horizon(matching_def.table, Timestamp::new(100)),
+        (Timestamp::new(5), false),
+        "{family_name}: PendingRetry with stale manifest must cap GC horizon without needs_flush"
+    );
     assert_eq!(
         derived
             .maintain_live_by_id(retry_id, vfs.as_ref(), manifest, lsm_env, Timestamp::new(5))
@@ -382,7 +394,48 @@ fn verify_segment_family_and_store_contract<F: SegmentFamily>(
         vec![retry_id],
         "{family_name}: maintain_live_all must report PendingRetry id"
     );
+    // Simulate `retry_pending_seg_build` promoting `PendingRetry` -> `ActiveScan` at a higher ts.
+    {
+        let mut st = retry_live.state.lock();
+        st.replay_from = Timestamp::new(50);
+        st.build_state = rizzdb_seg::BuildState::ActiveScan {
+            scan_ts: Timestamp::new(50),
+            staged_deltas: Vec::new(),
+        };
+    }
+    assert_eq!(
+        derived.cap_gc_horizon(matching_def.table, Timestamp::new(100)),
+        (Timestamp::new(5), false),
+        "{family_name}: ActiveScan retry must keep capping GC horizon at stale_manifest_replay_from"
+    );
+    // Repeated failure back to `PendingRetry` must still preserve the stale manifest cap.
+    store.park_pending_retry(&retry_live, vfs.as_ref(), None);
+    assert_eq!(
+        derived.cap_gc_horizon(matching_def.table, Timestamp::new(100)),
+        (Timestamp::new(5), false),
+        "{family_name}: park_pending_retry must preserve stale_manifest_replay_from cap"
+    );
+    // Completing the build clears `stale_manifest_replay_from` and switches to normal live capping.
+    store.finish_building(&retry_live, None, Vec::new(), Timestamp::new(50));
+    assert_eq!(
+        derived.cap_gc_horizon(matching_def.table, Timestamp::new(100)),
+        (Timestamp::new(50), true),
+        "{family_name}: finish_building must clear stale_manifest_replay_from and resume live watermark"
+    );
     derived.remove_index(retry_id, Some(vfs.as_ref()));
+
+    // A fresh `CREATE INDEX` (`register_building`, no stale manifest entry) must not pin GC.
+    let table_id = matching_def.table;
+    let fresh_id = IndexId::new(matching_def.id.get() + 200);
+    let mut fresh_def = matching_def;
+    fresh_def.id = fresh_id;
+    let _fresh_live = store.register_building(fresh_def, spec, Timestamp::new(5));
+    assert_eq!(
+        derived.cap_gc_horizon(table_id, Timestamp::new(100)),
+        (Timestamp::new(100), false),
+        "{family_name}: brand-new ActiveScan without stale manifest must not pin GC horizon"
+    );
+    derived.remove_index(fresh_id, Some(vfs.as_ref()));
 }
 
 #[test]

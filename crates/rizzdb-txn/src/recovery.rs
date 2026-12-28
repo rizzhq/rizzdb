@@ -1031,9 +1031,17 @@ pub(crate) fn open(
         .tables
         .keys()
         .map(|&tid| {
-            let h = target
+            let mut h = target
                 .derived_replay_from(tid)
                 .map_or(replayed.visible_ts, |d| d.min(replayed.visible_ts));
+            for (&idx_id, entry) in &plan.manifest.index_segments {
+                if entry.table == tid
+                    && !replayed.meta.lifecycle.index_dropped.contains_key(&idx_id)
+                    && !replayed.meta.lifecycle.index_failed.contains_key(&idx_id)
+                {
+                    h = h.min(entry.replay_from);
+                }
+            }
             (tid, h)
         })
         .collect();

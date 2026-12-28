@@ -79,6 +79,9 @@ pub struct RecoveredSegLive<F: SegmentFamily> {
     /// `BuildState::PendingRetry` so `Engine::open` succeeds and background maintenance rebuilds
     /// once disk space is available (`ADR-0107`).
     pub pending_retry: bool,
+    /// When `Some(rf)`, a stale `manifest.index_segments` entry at `replay_from = rf` remains on
+    /// disk while this index is in `PendingRetry`; caps LSM GC until rebuilt (`ADR-0083`).
+    pub stale_manifest_replay_from: Option<Timestamp>,
 }
 
 /// Mutable Step 5b output accumulator shared across all segment families in `recovery::open`.
@@ -366,8 +369,47 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             return Ok(());
         }
         let ts = record.commit_ts;
+        const SUB_BATCH: usize = 256;
+        // Identify each table's final run in this `CommitRecord` and whether any table spans
+        // multiple runs or sub-batches. For non-chunked commits (`!in_chunked_commit`), a mid-commit
+        // spill may only emit a single-timestamp `[ts, ts]` delta (never `[T_prev, ts]` or base
+        // `[0, ts]`) so subsequent spills at `ts` satisfy `IndexSegmentsEntry::check()` (`ADR-0083`).
+        let mut last_run_for_table: BTreeMap<TableId, usize> = BTreeMap::new();
+        let mut multi_step_tables: BTreeSet<TableId> = BTreeSet::new();
+        for (run_idx, run) in record
+            .mutations
+            .chunk_by(|a, b| a.table == b.table)
+            .enumerate()
+        {
+            let tid = run[0].table;
+            if last_run_for_table.insert(tid, run_idx).is_some() || run.len() > SUB_BATCH {
+                multi_step_tables.insert(tid);
+            }
+        }
+        let mut mid_spill_allowed: BTreeSet<IndexId> = BTreeSet::new();
+        if !in_chunked_commit && !multi_step_tables.is_empty() {
+            for &tid in &multi_step_tables {
+                for idx_id in self.target_indexes_for_run(tid, ts) {
+                    let Some(seg) = self.active.get_mut(&idx_id) else {
+                        continue;
+                    };
+                    if !seg.active.is_empty() && !derived_spill_blocked && lease_has_room(manifest)
+                    {
+                        let _ = try_spill_recovered_seg(seg, vfs, manifest, cache, true)?;
+                    }
+                    if !derived_spill_blocked && seg.active.is_empty() {
+                        mid_spill_allowed.insert(idx_id);
+                    }
+                }
+            }
+        }
+
         let mut run_at = 0;
-        for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+        for (run_idx, run) in record
+            .mutations
+            .chunk_by(|a, b| a.table == b.table)
+            .enumerate()
+        {
             let run_prevs = &prevs[run_at..run_at + run.len()];
             let run_images = &images[run_at..run_at + run.len()];
             run_at += run.len();
@@ -381,9 +423,11 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             };
             let proj_cols = self.collect_projected_columns(&target_ids);
             let table_replayed = applies_table(table_id);
-            const SUB_BATCH: usize = 256;
+            let is_last_run_for_table = last_run_for_table.get(&table_id) == Some(&run_idx);
             for start in (0..run.len()).step_by(SUB_BATCH) {
                 let end = (start + SUB_BATCH).min(run.len());
+                let is_final_for_table =
+                    !in_chunked_commit && is_last_run_for_table && end == run.len();
                 let mut mem_guard =
                     MemoryGuard::empty(cache.memory(), MemoryClass::MaintenanceRecovery);
                 let resolved = resolve_run_mutations(
@@ -410,6 +454,8 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                     replay_spill_bytes,
                     derived_spill_blocked,
                     in_chunked_commit,
+                    is_final_for_table,
+                    &mid_spill_allowed,
                 )?;
                 drop(resolved);
                 drop(mem_guard);
@@ -451,6 +497,8 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         replay_spill_bytes: u64,
         derived_spill_blocked: bool,
         in_chunked_commit: bool,
+        is_final_for_table: bool,
+        mid_spill_allowed: &BTreeSet<IndexId>,
     ) -> Result<()> {
         for &idx_id in target_ids {
             let Some(seg) = self.active.get_mut(&idx_id) else {
@@ -474,11 +522,13 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
             }
             seg.active.apply_row_changes(ts, &changes);
             seg.upper = seg.upper.max(ts);
-            if !derived_spill_blocked
+            let can_spill = !derived_spill_blocked
+                && (in_chunked_commit || is_final_for_table || mid_spill_allowed.contains(&idx_id));
+            if can_spill
                 && seg.active.approx_bytes() >= replay_spill_bytes
                 && lease_has_room(manifest)
             {
-                let _ = try_spill_recovered_seg(seg, vfs, manifest, cache, !in_chunked_commit)?;
+                let _ = try_spill_recovered_seg(seg, vfs, manifest, cache, is_final_for_table)?;
             }
         }
         Ok(())
@@ -779,6 +829,7 @@ fn finalize_loaded_seg<F: SegmentFamily>(
             lower: visible_ts,
             upper: visible_ts,
             pending_retry: false,
+            stale_manifest_replay_from: None,
         });
     }
 
@@ -804,6 +855,10 @@ fn finalize_loaded_seg<F: SegmentFamily>(
         Ok((fid, seg_ref, reader)) => {
             stage_spilled_items::<F>(idx_id, def.table, safe_spilled, &mut seg, acc);
             stage_spilled_items::<F>(idx_id, def.table, same_ts_spilled, &mut seg, acc);
+            #[cfg(debug_assertions)]
+            if let Err(reason) = check_next_segment_monotonic(&seg, &seg_ref) {
+                panic!("Step 5b flush violated IndexSegmentsEntry monotonicity: {reason}");
+            }
             acc.staged_seg_files.push(fid);
             acc.bytes_written = acc.bytes_written.saturating_add(seg_ref.file.len);
             if seg_ref.is_base {
@@ -831,10 +886,16 @@ fn finalize_loaded_seg<F: SegmentFamily>(
         }
         Err(Error::Io { .. }) => {
             // A chunked commit at `active_min_ts` spilled earlier chunks to disk but its tail hit
-            // `ENOSPC` (`ADR-0107`). Never advance `replay_from` past a partial chunked commit.
+            // `ENOSPC` (`ADR-0107`). Never advance `replay_from` past a partial chunked commit, and
+            // record the stale manifest `replay_from` so LSM GC preserves pre-images until rebuilt.
             discard_spilled_items::<F>(vfs, same_ts_spilled);
             discard_spilled_items::<F>(vfs, safe_spilled);
-            acc.derived_loaded.push(key);
+            acc.derived_rebuilt.push((
+                key,
+                "tight-disk ENOSPC on chunked-commit segment tail".to_owned(),
+            ));
+            acc.derived_rebuild_kinds
+                .push((key, DerivedRebuildKind::IoError));
             let empty = F::empty_delta(&seg.spec);
             return Ok(RecoveredSegLive {
                 def: seg.def,
@@ -846,6 +907,7 @@ fn finalize_loaded_seg<F: SegmentFamily>(
                 lower: visible_ts,
                 upper: visible_ts,
                 pending_retry: true,
+                stale_manifest_replay_from: Some(seg.replay_from),
             });
         }
         Err(e) => {
@@ -867,6 +929,7 @@ fn finalize_loaded_seg<F: SegmentFamily>(
         lower: visible_ts,
         upper: visible_ts,
         pending_retry: false,
+        stale_manifest_replay_from: None,
     })
 }
 
@@ -973,11 +1036,18 @@ where
                 lower: visible_ts,
                 upper: visible_ts,
                 pending_retry: false,
+                stale_manifest_replay_from: None,
             }))
         }
         Err(Error::Io { .. }) => {
             // Tight-disk fallback (`ADR-0107`): register in `PendingRetry` so reopen succeeds
-            // cleanly, reads return `NotCovered`, and background maintenance retries.
+            // cleanly, reads return `NotCovered`, and background maintenance retries. If an older
+            // `manifest.index_segments` entry still exists on disk, preserve its `replay_from` so
+            // LSM GC cannot compact away pre-images below it before the retry replaces the entry.
+            let stale_rf = plan_manifest
+                .index_segments
+                .get(&idx_id)
+                .map(|e| e.replay_from);
             let empty = F::empty_delta(&spec);
             Ok(Some(RecoveredSegLive {
                 def: def.clone(),
@@ -985,10 +1055,11 @@ where
                 base: None,
                 deltas: Vec::new(),
                 active: empty,
-                replay_from: visible_ts,
+                replay_from: stale_rf.unwrap_or(visible_ts),
                 lower: visible_ts,
                 upper: visible_ts,
                 pending_retry: true,
+                stale_manifest_replay_from: stale_rf,
             }))
         }
         Err(e) => {
@@ -1001,6 +1072,45 @@ where
 fn lease_has_room(manifest: &ManifestMutex) -> bool {
     let c = lock_manifest(manifest);
     c.next_id().get() < c.current().next_file_id.get()
+}
+
+#[cfg(debug_assertions)]
+fn check_next_segment_monotonic<F: SegmentFamily>(
+    seg: &RecoveredSeg<F>,
+    next: &IndexSegmentRef,
+) -> std::result::Result<(), String> {
+    let prev = if let Some((last_ref, _)) = seg.spilled.last() {
+        Some((last_ref.is_base, last_ref.min_ts, last_ref.max_ts))
+    } else if let Some(last_delta) = seg.deltas.last() {
+        let r = last_delta.segment_ref();
+        Some((r.is_base, r.min_ts, r.max_ts))
+    } else if let Some(base) = &seg.base {
+        let r = base.segment_ref();
+        Some((r.is_base, r.min_ts, r.max_ts))
+    } else {
+        None
+    };
+    if next.is_base {
+        if prev.is_some() {
+            return Err("cannot install base segment after existing segments".to_owned());
+        }
+        return Ok(());
+    }
+    if let Some((prev_is_base, prev_min, prev_max)) = prev {
+        let same_single_ts = !prev_is_base
+            && prev_min == prev_max
+            && next.min_ts == next.max_ts
+            && next.min_ts == prev_max;
+        if next.min_ts <= prev_max && !same_single_ts {
+            return Err(format!(
+                "delta [{}, {}] violates monotonicity after {}[{prev_min}, {prev_max}]",
+                next.min_ts,
+                next.max_ts,
+                if prev_is_base { "base" } else { "delta" }
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn try_spill_recovered_seg<F: SegmentFamily>(
@@ -1036,6 +1146,11 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
             return Err(e);
         }
     };
+    #[cfg(debug_assertions)]
+    if let Err(reason) = check_next_segment_monotonic(seg, &seg_ref) {
+        remove_seg_file(vfs, fid);
+        panic!("replay spill violated IndexSegmentsEntry monotonicity: {reason}");
+    }
     match F::open_reader(super::OpenSegParams {
         vfs,
         def: &seg.def,

@@ -478,6 +478,11 @@ pub struct SegmentIndexState<F: SegmentFamily> {
     pub upper: Timestamp,
     /// Current build lifecycle state.
     pub build_state: BuildState<F>,
+    /// When `Some(rf)`, a stale `manifest.index_segments` entry at `replay_from = rf` still exists
+    /// on disk while this index is parked in `PendingRetry` or undergoing an `ActiveScan` retry.
+    /// Caps LSM GC horizon at `rf` until `finish_building` replaces the manifest entry or the
+    /// index is dropped (`ADR-0083`, `ADR-0107`).
+    pub stale_manifest_replay_from: Option<Timestamp>,
     /// `true` after `DROP INDEX` / `DROP TABLE` (set inside `CommitSection` before any manifest
     /// `Remove` edit so concurrent flushes/builds can never resurrect a dropped index).
     pub dropped: bool,
@@ -990,6 +995,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             lower: lower.min(upper),
             upper,
             build_state: BuildState::Live,
+            stale_manifest_replay_from: None,
             dropped: false,
             accounted_bytes: bytes,
         };
@@ -1018,6 +1024,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 scan_ts: at_ts,
                 staged_deltas: Vec::new(),
             },
+            stale_manifest_replay_from: None,
             dropped: false,
             accounted_bytes: 0,
         };
@@ -1033,6 +1040,19 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         spec: F::Spec,
         at_ts: Timestamp,
     ) -> Arc<LiveSegmentIndex<F>> {
+        self.register_pending_retry_with_manifest(def, spec, at_ts, None)
+    }
+
+    /// Like [`Self::register_pending_retry`], additionally recording `stale_manifest_replay_from`
+    /// when an older `manifest.index_segments` entry remains on disk so LSM GC never compacts row
+    /// pre-images below it before the retry build replaces that entry (`ADR-0083`, `ADR-0107`).
+    pub fn register_pending_retry_with_manifest(
+        &self,
+        def: IndexDef,
+        spec: F::Spec,
+        at_ts: Timestamp,
+        stale_manifest_replay_from: Option<Timestamp>,
+    ) -> Arc<LiveSegmentIndex<F>> {
         let active = F::empty_delta(&spec);
         let st = SegmentIndexState {
             base: None,
@@ -1046,6 +1066,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 next_retry: None,
                 attempts: 0,
             },
+            stale_manifest_replay_from,
             dropped: false,
             accounted_bytes: 0,
         };
@@ -1085,6 +1106,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 return;
             }
             st.dropped = true;
+            st.stale_manifest_replay_from = None;
             let old = live.publish_locked(&st);
             live.ready_cv.notify_all();
             old
@@ -1121,6 +1143,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             st.upper = st.upper.max(replay_from);
             st.lower = st.lower.min(st.upper);
             st.build_state = BuildState::Live;
+            st.stale_manifest_replay_from = None;
             let old = live.publish_locked(&st);
             live.ready_cv.notify_all();
             old
@@ -1191,6 +1214,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let (staged, old) = {
             let mut st = removed.state.lock();
             st.dropped = true;
+            st.stale_manifest_replay_from = None;
             let prev_state = std::mem::replace(&mut st.build_state, BuildState::Live);
             let staged = match prev_state {
                 BuildState::ActiveScan { staged_deltas, .. } => staged_deltas,
@@ -1451,7 +1475,20 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let mut needs_flush = false;
         for live in indexes {
             let st = live.state.lock();
-            if st.dropped || st.is_building() {
+            if st.dropped {
+                continue;
+            }
+            if st.is_building() {
+                // A `PendingRetry` or retrying `ActiveScan` index that still has an older
+                // `manifest.index_segments` entry on disk must keep pre-images above that stale
+                // watermark so a crash before rebuild completes never replays compacted runs
+                // (`ADR-0083`, `ADR-0107`). Do not set `needs_flush` since a building index cannot
+                // flush deltas; background retry clears `stale_manifest_replay_from` on install.
+                if let Some(rf) = st.stale_manifest_replay_from
+                    && rf < capped
+                {
+                    capped = rf;
+                }
                 continue;
             }
             if st.replay_from < capped {
@@ -1500,7 +1537,12 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     pub fn install_recovered(&self, recovered: Vec<RecoveredSegLive<F>>) {
         for r in recovered {
             if r.pending_retry {
-                self.register_pending_retry(r.def, r.spec, r.replay_from);
+                self.register_pending_retry_with_manifest(
+                    r.def,
+                    r.spec,
+                    r.replay_from,
+                    r.stale_manifest_replay_from,
+                );
             } else {
                 self.register_live(
                     r.def,

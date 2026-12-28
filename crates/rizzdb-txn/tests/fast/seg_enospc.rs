@@ -523,3 +523,466 @@ fn run_step5b_enospc_nemesis(headrooms: &[usize]) {
         }
     }
 }
+
+/// Regression tests for stale-manifest `PendingRetry` GC safety (`ADR-0083`, `ADR-0107`):
+/// when reopen parks a derived index in `PendingRetry` under `ENOSPC` while its older
+/// `manifest.index_segments` entry remains on disk, subsequent runtime GC, LSM compaction, and
+/// checkpoint before rebuild must NEVER drop row pre-images below the stale manifest `replay_from`,
+/// and `RecoveryReport` must classify the parked index as `DerivedRebuildKind::IoError` under
+/// `derived_rebuilt` (never `derived_loaded`).
+#[test]
+fn seg_enospc_pending_retry_stale_manifest_gc_lsm() {
+    run_stale_manifest_pending_retry_gc_case(RowStorage::Lsm);
+}
+
+#[test]
+fn seg_enospc_pending_retry_stale_manifest_gc_column() {
+    run_stale_manifest_pending_retry_gc_case(RowStorage::Column);
+}
+
+fn run_stale_manifest_pending_retry_gc_case(row_storage: RowStorage) {
+    let mut create_cfg = test_cfg(Maintenance::Manual);
+    create_cfg.row_storage = row_storage;
+    create_cfg.write_set_spill_bytes = 4 * 1024;
+    create_cfg.lsm.memory_budget = 4 * 1024 * 1024;
+
+    let mut open_cfg = create_cfg.clone();
+    // `replay_spill_bytes = memory_budget / 2 = 256 KiB` so the chunked commit spills mid-commit.
+    open_cfg.lsm.memory_budget = 512 * 1024;
+
+    let vfs = SimVfs::new(0xE05C_5001 ^ (row_storage as u64));
+    let engine = Engine::create(shared(&vfs), create_cfg).unwrap();
+    let (t, _) = engine.create_table(multi_family_table("items")).unwrap();
+    let (bm, jbm, fts) = create_all_three_indexes(&engine, t);
+
+    // 1. Insert 20 initial rows with `cat = "old_cat"` / `"oldterm"` and checkpoint so
+    //    `manifest.index_segments` records `replay_from = T0` for all 3 families while keeping the
+    //    T0 `.run` file small (~3 KiB).
+    let init_rows = 20i64;
+    let extra_rows = 420i64;
+    let total_t1_rows = init_rows + extra_rows;
+    let mut row_ids = Vec::with_capacity(init_rows as usize);
+    {
+        let mut tx = engine.begin();
+        for id in 0..init_rows {
+            let doc = format!(r#"{{"cat":"old_cat","bucket":{}}}"#, id % 3);
+            let body = format!("oldterm item_{id} commonterm");
+            let rid = tx
+                .insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text("old_cat"),
+                        Value::Json(Json::parse(&doc).unwrap()),
+                        Value::text(&body),
+                    ]),
+                )
+                .unwrap();
+            row_ids.push(rid);
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint().unwrap();
+
+    // Snapshot right after checkpoint (`needed == false`) for Path A (`rebuild_missing_seg`),
+    // and record one existing `.seg` filename to fault transiently on open.
+    let crashed_at_t0 = vfs.crash(76);
+    let existing_seg = crashed_at_t0
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| matches!(parse_file_name(n), Some((_, FileKind::IndexSegment))))
+        .expect("checkpoint must write at least one .seg file");
+
+    // 2. Commit at T1: update the 20 T0 rows (changing `cat`/`doc`/`body` so WAL replay from T0
+    //    MUST read T0 pre-images at `T1 - 1` to retract `"old_cat"`/`"oldterm"`) AND insert 420
+    //    more rows (440 total): sub-batch 1 (256 rows) spills `same_ts_spilled`, while sub-batch 2
+    //    (184 rows, ~45 KiB FTS tail) exceeds Step 5a's cleanup so Step 5b's tail flush is the
+    //    strict disk-space peak.
+    {
+        let mut tx = engine.begin();
+        for (i, &rid) in row_ids.iter().enumerate() {
+            let id = i as i64;
+            let cat = if id % 2 == 0 { "even" } else { "odd" };
+            let doc = format!(r#"{{"cat":"{cat}","bucket":{},"u_{id}":"v1"}}"#, id % 3);
+            let mut body = format!("alpha_{cat} item_{id} commonterm");
+            for k in 0..24 {
+                use std::fmt::Write as _;
+                let _ = write!(body, " tok1_{id}_{k}");
+            }
+            tx.update(
+                t,
+                rid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::Json(Json::parse(&doc).unwrap()),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        for id in init_rows..total_t1_rows {
+            let cat = if id % 2 == 0 { "even" } else { "odd" };
+            let doc = format!(r#"{{"cat":"{cat}","bucket":{},"u_{id}":"v1"}}"#, id % 3);
+            let mut body = format!("alpha_{cat} item_{id} commonterm");
+            for k in 0..24 {
+                use std::fmt::Write as _;
+                let _ = write!(body, " tok1_{id}_{k}");
+            }
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::Json(Json::parse(&doc).unwrap()),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let crashed = vfs.crash(77);
+    drop(engine);
+
+    let mut deferred_cfg = open_cfg.clone();
+    deferred_cfg.rebuild_backoff = Duration::from_secs(3600);
+
+    // Helper: run post-PendingRetry GC + LSM compaction + checkpoint + crash + Reopen #2,
+    // asserting zero stale `"old_cat"` / `"oldterm"` postings leaked and full `verify()`.
+    let verify_survives_gc_and_reopen = |trial: &SimVfs, reopened: Engine, expected_rows: usize| {
+        for round in 0..2 {
+            let mut tx = reopened.begin();
+            for (i, &rid) in row_ids.iter().enumerate() {
+                let id = i as i64;
+                let cat = if id % 2 == 0 { "even" } else { "odd" };
+                let doc = format!(r#"{{"cat":"{cat}","bucket":{},"r":{round}}}"#, id % 3);
+                let body = format!("alpha_{cat} item_{id} commonterm r{round}");
+                tx.update(
+                    t,
+                    rid,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text(cat),
+                        Value::Json(Json::parse(&doc).unwrap()),
+                        Value::text(&body),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            reopened.gc();
+            for _ in 0..8 {
+                if !reopened.maintain_storage() {
+                    break;
+                }
+            }
+        }
+        reopened.checkpoint().unwrap();
+        let crashed2 = trial.crash(999);
+        drop(reopened);
+
+        // Reopen #2 with `rebuild_backoff = 0`: reloads the stale manifest entry and replays WAL
+        // from T0. Every T0 pre-image MUST still be readable so `"old_cat"` / `"oldterm"` are
+        // cleanly retracted and all 3 derived indexes pass exact parity + `verify()`.
+        let reopened2 = Engine::open(shared(&crashed2), open_cfg.clone()).unwrap();
+        for _ in 0..32 {
+            if !reopened2.maintain_storage() {
+                break;
+            }
+        }
+        assert_all_three_exact(&reopened2, t, bm, jbm, expected_rows);
+        {
+            let ro = reopened2.begin_read_only();
+            let old_fts = ro.fts_search("fts_body", "oldterm", None, 10).unwrap();
+            assert_eq!(
+                old_fts.total_hits, 0,
+                "{row_storage:?}: stale oldterm postings leaked after GC + reopen"
+            );
+            let old_jbm = ro
+                .json_bitmap_eval(
+                    jbm,
+                    &[JsonBitmapPred::Values {
+                        path: "$.cat",
+                        values: &[Value::text("old_cat")],
+                    }],
+                )
+                .unwrap();
+            assert_eq!(
+                old_jbm.len(),
+                0,
+                "{row_storage:?}: stale old_cat JSON postings leaked after GC + reopen"
+            );
+        }
+        let vrep = reopened2.verify(VerifyOptions::default()).unwrap();
+        assert!(
+            vrep.is_ok(),
+            "{row_storage:?}: verify findings after PendingRetry GC + reopen: {:?}",
+            vrep.findings
+        );
+        reopened2.close().unwrap();
+    };
+
+    // Path A (`rebuild_missing_seg` stale-manifest path): transient read fault on an existing
+    // `.seg` file + transient create fault on new `.seg` files (`needed == false`, so no `.sys`
+    // is created) parks that index in `PendingRetry` while leaving its stale `manifest.index_segments`
+    // entry at T0 on disk. Follow-up updates + GC + compaction + crash + reopen #2 must preserve
+    // all T0 pre-images.
+    {
+        let trial = crashed_at_t0.crash(501);
+        trial.fail_opens_matching(&existing_seg);
+        trial.fail_creates_matching("0000");
+        let reopened = Engine::open(shared(&trial), deferred_cfg.clone()).unwrap();
+        trial.fail_opens_matching("__never__");
+        trial.fail_creates_matching("__never__");
+        verify_survives_gc_and_reopen(&trial, reopened, init_rows as usize);
+    }
+
+    // Path B (`finalize_loaded_seg` chunked-commit tail ENOSPC path): binary-search `max_bytes`
+    // between `base_used` and `base_used + new_total` using the clean probe's
+    // `derived_bytes_written` to land directly inside the window where mid-commit spill + Step 5a
+    // succeed and Step 5b's tail flush hits ENOSPC -> `PendingRetry`.
+    let probe = crashed.crash(502);
+    let crashed_names: std::collections::BTreeSet<String> =
+        crashed.list().unwrap().into_iter().collect();
+    let probe_eng = Engine::open(shared(&probe), open_cfg.clone()).unwrap();
+    let probe_derived_written = probe_eng.recovery_report().derived_bytes_written;
+    drop(probe_eng);
+    let mut new_total = 0usize;
+    let mut new_seg_count = 0usize;
+    for name in probe.list().unwrap() {
+        if !crashed_names.contains(&name)
+            && let Ok(len) = probe.open_read(&name).and_then(|f| f.len())
+        {
+            new_total += len as usize;
+            if matches!(parse_file_name(&name), Some((_, FileKind::IndexSegment))) {
+                new_seg_count += 1;
+            }
+        }
+    }
+    assert!(
+        new_seg_count >= 4,
+        "{row_storage:?}: expected >= 4 new .seg files (mid-commit spill + 3 family tails), got {new_seg_count}"
+    );
+    let mut lo = vfs_used_bytes(&crashed);
+    let mut hi = lo + new_total;
+    let mut exercised_finalize_pending_retry = false;
+    for step in 0..10u64 {
+        let cap = lo + (hi - lo) / 2;
+        let trial = crashed.crash(800 + step);
+        trial.set_max_bytes(Some(cap));
+        let Ok(reopened) = Engine::open(shared(&trial), deferred_cfg.clone()) else {
+            lo = cap;
+            continue;
+        };
+        let (bm_pending, jbm_pending, fts_pending) = {
+            let ro = reopened.begin_read_only();
+            let req = FacetRequest {
+                table: t,
+                rows: None,
+                rows_not: None,
+                filters: Vec::new(),
+                selections: Vec::new(),
+                counts: vec![IndexColumn {
+                    index: bm,
+                    position: 0,
+                }],
+            };
+            (
+                matches!(
+                    ro.facet_counts_filtered(&req),
+                    Err(Error::NotCovered { .. })
+                ),
+                matches!(ro.json_bitmap_eval(jbm, &[]), Err(Error::NotCovered { .. })),
+                matches!(
+                    ro.fts_search("fts_body", "commonterm", None, 10),
+                    Err(Error::NotCovered { .. })
+                ),
+            )
+        };
+        if !(bm_pending || jbm_pending || fts_pending) {
+            let wrote = reopened.recovery_report().derived_bytes_written;
+            // Free cap before drop so `Engine::drop` does not emit noisy ENOSPC logs.
+            trial.set_max_bytes(None);
+            drop(reopened);
+            if wrote >= probe_derived_written {
+                hi = cap;
+            } else {
+                lo = cap;
+            }
+            continue;
+        }
+        exercised_finalize_pending_retry = true;
+
+        // Verify `RecoveryReport` classified every PendingRetry index under `derived_rebuilt`
+        // with `DerivedRebuildKind::IoError` and NOT under `derived_loaded`.
+        let rep = reopened.recovery_report();
+        for (pending, id) in [(bm_pending, bm), (jbm_pending, jbm), (fts_pending, fts)] {
+            if pending {
+                let key = rizzdb_log::manifest::RepKey::Index(id);
+                assert!(
+                    !rep.derived_loaded.contains(&key),
+                    "{row_storage:?}: PendingRetry index {id:?} must not be listed in derived_loaded"
+                );
+                assert!(
+                    rep.derived_rebuild_kinds.iter().any(|(k, kind)| *k == key
+                        && *kind == rizzdb_log::recovery::DerivedRebuildKind::IoError),
+                    "{row_storage:?}: PendingRetry index {id:?} must be recorded as DerivedRebuildKind::IoError, got {:?}",
+                    rep.derived_rebuild_kinds
+                );
+            }
+        }
+
+        trial.set_max_bytes(None);
+        verify_survives_gc_and_reopen(&trial, reopened, total_t1_rows as usize);
+        break;
+    }
+
+    assert!(
+        exercised_finalize_pending_retry,
+        "{row_storage:?}: binary search (lo={lo}, hi={hi}) did not hit finalize_loaded_seg ENOSPC -> PendingRetry"
+    );
+}
+
+/// Regression tests for non-chunked large commits (`> 256` rows) crossing `replay_spill_bytes`
+/// mid-commit during WAL recovery (`ADR-0083`):
+/// - Case A: `seg.active` already holds an earlier commit `T_prev < T` (must pre-spill `< T`
+///   before emitting mid-commit `[T, T]` deltas rather than `[T_prev, T]` + `[T, T]`).
+/// - Case B: empty index (`base == None`, `deltas == []`) receives `> 256` rows at `T` (must NOT
+///   flush sub-batch 1 as `base [0, T]` followed by `delta [T, T]`).
+#[test]
+fn seg_non_chunked_mid_commit_spill_lsm() {
+    for with_prior_active_commit in [true, false] {
+        run_non_chunked_mid_commit_spill_case(RowStorage::Lsm, with_prior_active_commit);
+    }
+}
+
+#[test]
+fn seg_non_chunked_mid_commit_spill_column() {
+    for with_prior_active_commit in [true, false] {
+        run_non_chunked_mid_commit_spill_case(RowStorage::Column, with_prior_active_commit);
+    }
+}
+
+fn count_seg_files(vfs: &SimVfs) -> usize {
+    vfs.list()
+        .unwrap()
+        .iter()
+        .filter(|name| matches!(parse_file_name(name), Some((_, FileKind::IndexSegment))))
+        .count()
+}
+
+fn run_non_chunked_mid_commit_spill_case(row_storage: RowStorage, with_prior_active_commit: bool) {
+    let mut create_cfg = test_cfg(Maintenance::Manual);
+    create_cfg.row_storage = row_storage;
+    // Keep `write_set_spill_bytes` large so the 280-row commit is strictly NON-chunked
+    // (`in_chunked_commit == false`).
+    create_cfg.write_set_spill_bytes = 16 * 1024 * 1024;
+    create_cfg.lsm.memory_budget = 4 * 1024 * 1024;
+
+    // On reopen, `memory_budget = 512 KiB` sets `replay_spill_bytes = 256 KiB` so sub-batch 1
+    // (`256` rows) crosses `replay_spill_bytes` mid-commit and sub-batch 2 (`24` rows) follows.
+    let mut open_cfg = create_cfg.clone();
+    open_cfg.lsm.memory_budget = 512 * 1024;
+
+    let seed = 0x5002_0000 ^ (row_storage as u64) ^ (u64::from(with_prior_active_commit) << 8);
+    let vfs = SimVfs::new(seed);
+    let engine = Engine::create(shared(&vfs), create_cfg).unwrap();
+    let (t, _) = engine.create_table(multi_family_table("items")).unwrap();
+    let (bm, jbm, _fts) = create_all_three_indexes(&engine, t);
+
+    let mut total_rows = 0usize;
+    if with_prior_active_commit {
+        // Case A: checkpoint an initial base, then commit a small WAL-only commit at `T_prev < T`
+        // so `seg.active` holds `T_prev` when WAL replay reaches the non-chunked commit at `T`.
+        {
+            let mut tx = engine.begin();
+            for id in 0..10i64 {
+                tx.insert(t, sample_row(id)).unwrap();
+            }
+            tx.commit().unwrap();
+            total_rows += 10;
+        }
+        engine.checkpoint().unwrap();
+
+        {
+            let mut tx = engine.begin();
+            for id in 10..20i64 {
+                tx.insert(t, sample_row(id)).unwrap();
+            }
+            tx.commit().unwrap();
+            total_rows += 10;
+        }
+    } else {
+        // Case B: checkpoint empty indexes (`base == None, deltas == []`) so the non-chunked
+        // commit at `T` is the very first data written to the indexes.
+        engine.checkpoint().unwrap();
+    }
+
+    // Single non-chunked commit of 280 rows (> SUB_BATCH=256) with enough unique tokens and JSON
+    // keys that the first 256 rows exceed `replay_spill_bytes` (256 KiB) mid-commit.
+    let start_id = total_rows as i64;
+    {
+        let mut tx = engine.begin();
+        for offset in 0..280i64 {
+            let id = start_id + offset;
+            let cat = if id % 2 == 0 { "even" } else { "odd" };
+            let doc = format!(
+                r#"{{"cat":"{cat}","bucket":{},"k_{id}_a":"va","k_{id}_b":"vb"}}"#,
+                id % 3,
+            );
+            let mut body = format!("alpha_{cat} item_{id} commonterm");
+            for k in 0..28 {
+                use std::fmt::Write as _;
+                let _ = write!(body, " tok_{id}_{k}");
+            }
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::Json(Json::parse(&doc).unwrap()),
+                    Value::text(&body),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        total_rows += 280;
+    }
+
+    let crashed = vfs.crash(seed ^ 0xFF);
+    let segs_before = count_seg_files(&crashed);
+    drop(engine);
+
+    // Must recover without `CheckpointCorrupted` from `IndexSegmentsEntry::check()`, serve exact
+    // counts across all 3 families, and pass `Engine::verify` cleanly.
+    let reopened = Engine::open(shared(&crashed), open_cfg.clone()).expect(
+        "non-chunked >256-row commit crossing replay_spill_bytes must preserve manifest segment monotonicity",
+    );
+    // Confirm at least one index actually spilled mid-commit (more new `.seg` files than the 3
+    // indexes' single-flush baseline).
+    let segs_after = count_seg_files(&crashed);
+    let min_expected_new = if with_prior_active_commit { 5 } else { 4 };
+    assert!(
+        segs_after >= segs_before + min_expected_new,
+        "{row_storage:?} (prior={with_prior_active_commit}): expected mid-commit spill (>= {} new .seg files), before={segs_before}, after={segs_after}",
+        min_expected_new
+    );
+
+    assert_all_three_exact(&reopened, t, bm, jbm, total_rows);
+    let vrep = reopened.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        vrep.is_ok(),
+        "{row_storage:?} (prior={with_prior_active_commit}): verify findings: {:?}",
+        vrep.findings
+    );
+    reopened.close().unwrap();
+
+    // Second reopen confirms the installed manifest passes strict `IndexSegmentsEntry::check()`.
+    let reopened2 = Engine::open(shared(&crashed), open_cfg).unwrap();
+    assert_all_three_exact(&reopened2, t, bm, jbm, total_rows);
+    reopened2.close().unwrap();
+}
