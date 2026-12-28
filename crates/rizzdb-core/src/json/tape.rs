@@ -767,9 +767,19 @@ impl<'t, 'a> Iterator for TapeObjectIter<'t, 'a> {
 ///
 /// Returns [`crate::Error::InvalidJson`] if `input` is not valid RFC 8259 JSON.
 pub fn normalize_json(input: &str) -> Result<String> {
+    normalize_json_tracked(input, SharedResources::default())
+}
+
+/// [`normalize_json`] with [`JsonTape`] heap allocations charged against `res` (`ADR-0113`).
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidJson`] if `input` is not valid RFC 8259 JSON, or
+/// [`crate::Error::MemoryBudgetExceeded`] if tape allocation exceeds `res`.
+pub fn normalize_json_tracked(input: &str, res: SharedResources) -> Result<String> {
     if is_already_canonical_json(input)? {
         return Ok(input.to_owned());
     }
-    let tape = JsonTape::parse(input)?;
+    let tape = JsonTape::parse_tracked(input, res)?;
     Ok(tape.to_canonical_string())
 }

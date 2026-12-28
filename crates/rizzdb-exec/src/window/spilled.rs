@@ -899,7 +899,7 @@ fn eval_spilled_agg_whole(
         }
         i += 1;
     }
-    let res = state.finish()?;
+    let res = state.finish(&mut agg_mem)?;
     emit_repeated_value(&res, m, env, out)
 }
 
@@ -932,7 +932,8 @@ fn eval_spilled_agg_running(
                     state.push(v, &mut agg_mem)?;
                 }
             }
-            let snap = state.peek()?;
+            let mut peek_mem = Reservation::new(env.rc);
+            let snap = state.peek(&mut peek_mem)?;
             out.append_row(&[snap])?;
             i += 1;
         }
@@ -955,7 +956,8 @@ fn eval_spilled_agg_running(
             Ok(())
         },
         |st, _end, count| {
-            let snap = st.peek()?;
+            let mut peek_mem = Reservation::new(env.rc);
+            let snap = st.peek(&mut peek_mem)?;
             emit_repeated_value(&snap, count, env, out)
         },
     )
@@ -1026,7 +1028,7 @@ fn eval_spilled_sliding_rows_ring(
                 }
             }
         }
-        out.append_row(&[state.finish()?])?;
+        out.append_row(&[state.finish(&mut agg_mem)?])?;
     }
     Ok(())
 }

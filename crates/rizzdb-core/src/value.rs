@@ -145,10 +145,16 @@ pub struct Json(Arc<str>);
 impl Json {
     /// Parses and normalizes JSON text using the pure-Rust RFC 8259 validator and tape normalizer.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_tracked(text, crate::ctx::SharedResources::default())
+    }
+
+    /// [`Self::parse`] with intermediate [`crate::JsonTape`] allocations charged against `res`
+    /// (`ADR-0113`).
+    pub fn parse_tracked(text: &str, res: crate::ctx::SharedResources) -> Result<Self> {
         if crate::json::is_already_canonical_json(text)? {
             return Ok(Self(Arc::from(text)));
         }
-        let canonical = crate::json::normalize_json(text)?;
+        let canonical = crate::json::normalize_json_tracked(text, res)?;
         Ok(Self(Arc::from(canonical)))
     }
 

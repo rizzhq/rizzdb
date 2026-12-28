@@ -44,6 +44,7 @@ pub(crate) enum ApplyStep {
 // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Correlated {
     pub(crate) sub: Sub,
+    pub(crate) sub_scans: usize,
     pub(crate) outer: Vec<usize>,
     pub(crate) own_params: usize,
     pub(crate) guard: Option<TypedExpr>,
@@ -282,13 +283,17 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let sub_column = body_columns.first().map_or(DataType::Int64, |c| c.1);
+    let mut sub_plan = plan(body, &body_columns)?;
+    let mut sub_scans = 0;
+    sub_plan.number_scans(&mut sub_scans);
     Some(Correlated {
         sub: Sub {
             kind,
-            plan: Box::new(plan(body, &body_columns)?),
+            plan: Box::new(sub_plan),
             column: sub_column,
             empty_skip: super::EmptySkip::Never,
         },
+        sub_scans,
         outer,
         own_params,
         guard: None,
@@ -426,9 +431,11 @@ impl ApplyStep {
         }
     }
 
-    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+    pub(crate) fn number_scans(&mut self, _next: &mut usize) {
         if let Self::Sub(c) = self {
-            c.sub.plan.number_scans(next);
+            let mut n = 0;
+            c.sub.plan.number_scans(&mut n);
+            c.sub_scans = n;
         }
     }
 
@@ -717,9 +724,10 @@ impl Correlated {
         let mut params: Vec<Value> = env.params.to_vec();
         params.resize(self.own_params, Value::Null);
         params.extend(key.iter().cloned());
+        let scans = crate::scan_cells(self.sub_scans);
         let inner = Env {
             params: &params,
-            scans: &[],
+            scans: &scans,
             ..env
         };
         let (v, set, sub_res) = self.sub.value(inner, storage)?;

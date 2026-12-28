@@ -57,6 +57,28 @@ pub trait Resources {
     /// Returns `bytes` counted by [`Resources::reserve`].
     fn release(&self, bytes: usize);
 
+    /// Lock-free, non-reentrant atomic admission used inside `BoundedAlloc` (`ADR-0113`).
+    ///
+    /// Production implementations must never acquire a mutex, invoke callbacks, or trigger cache
+    /// reclamation inside this method.
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        self.try_reserve(bytes).unwrap_or(false)
+    }
+
+    /// Lock-free, non-reentrant atomic release used inside `BoundedAlloc` (`ADR-0113`).
+    ///
+    /// Production implementations must never acquire a mutex or unwind.
+    fn release_lock_free(&self, bytes: usize) {
+        self.release(bytes);
+    }
+
+    /// Best-effort soft-limit reclamation invoked *outside* `std::alloc::Allocator` when a
+    /// lock-free `BoundedAlloc` claim is refused (`ADR-0113`). Returns `true` when reclamation
+    /// ran and the caller should retry once.
+    fn try_reclaim_for(&self, _bytes: usize) -> bool {
+        false
+    }
+
     /// Whether [`Resources::reserve`] counts against a limit, so a caller may skip measuring
     /// what it would reserve.
     fn metered(&self) -> bool {
@@ -348,6 +370,13 @@ impl Resources for Unmetered {
         Ok(())
     }
     fn release(&self, _bytes: usize) {}
+    fn try_claim_lock_free(&self, _bytes: usize) -> bool {
+        true
+    }
+    fn release_lock_free(&self, _bytes: usize) {}
+    fn try_reclaim_for(&self, _bytes: usize) -> bool {
+        false
+    }
     fn metered(&self) -> bool {
         false
     }
@@ -568,6 +597,30 @@ impl Resources for OnIndexCancelResources {
         }
     }
 
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self.cancel.trips() > 0 {
+            return false;
+        }
+        self.inner
+            .as_ref()
+            .is_none_or(|i| i.try_claim_lock_free(bytes))
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        if let Some(inner) = &self.inner {
+            inner.release_lock_free(bytes);
+        }
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|i| i.try_reclaim_for(bytes))
+    }
+
     fn metered(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.metered())
     }
@@ -576,8 +629,52 @@ impl Resources for OnIndexCancelResources {
         self.inner.as_ref().and_then(|i| i.remaining_bytes())
     }
 
+    fn observe_scan_batch(&self, bytes: usize) {
+        if let Some(inner) = &self.inner {
+            inner.observe_scan_batch(bytes);
+        }
+    }
+
+    fn scan_batch_headroom(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.scan_batch_headroom())
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.inner
+            .as_ref()
+            .map_or_else(SharedResources::default, |i| i.statement())
+    }
+
+    fn tracked_resources(&self) -> SharedResources {
+        self.inner
+            .as_ref()
+            .map_or_else(SharedResources::default, |i| i.tracked_resources())
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        self.inner.as_ref().and_then(|i| i.as_any())
+    }
+
     fn statement_micros(&self) -> i64 {
         self.inner.as_ref().map_or(0, |i| i.statement_micros())
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or_else(default_random_u64, |i| i.random_u64())
+    }
+
+    fn enter_speculative_raw(&self) {
+        if let Some(inner) = &self.inner {
+            inner.enter_speculative_raw();
+        }
+    }
+
+    fn exit_speculative_raw(&self) {
+        if let Some(inner) = &self.inner {
+            inner.exit_speculative_raw();
+        }
     }
 }
 
@@ -638,5 +735,20 @@ mod tests {
         assert_eq!(acct.held.get(), 0);
         assert!(Reservation::capped(&acct, 20, 10).is_err());
         assert_eq!(acct.held.get(), 0);
+    }
+
+    #[test]
+    fn unmetered_resources_contract() {
+        let u = Unmetered { micros: 0 };
+        u.check_cancel().unwrap();
+        assert!(!u.metered());
+        assert_eq!(u.remaining_bytes(), None);
+        u.reserve(1024).unwrap();
+        assert!(u.try_reserve(1024).unwrap());
+        assert!(u.try_claim_lock_free(1024));
+        u.release(1024);
+        u.release_lock_free(1024);
+        assert!(!u.try_reclaim_for(1024));
+        assert_eq!(u.statement_micros(), 0);
     }
 }

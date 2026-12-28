@@ -200,17 +200,16 @@ pub(super) fn session_statement(
     state: &SessionState,
     deadline: Option<Instant>,
 ) -> Arc<rizzdb_query::Statement> {
-    Arc::new(
-        rizzdb_query::Statement::new()
-            .metered(state.query_pool.as_ref())
-            .with_deadline(deadline)
-            .with_cancel_flag(Arc::clone(&state.cancel_flag))
-            .with_disconnect_check(build_disconnect_hook(state))
-            .with_search_path(rizzdb_query::parse_search_path(
-                state.sql.gucs().search_path(),
-            ))
-            .with_seq_state(Arc::clone(state.sql.seq_state())),
-    )
+    rizzdb_query::Statement::new()
+        .metered(state.query_pool.as_ref())
+        .with_deadline(deadline)
+        .with_cancel_flag(Arc::clone(&state.cancel_flag))
+        .with_disconnect_check(build_disconnect_hook(state))
+        .with_search_path(rizzdb_query::parse_search_path(
+            state.sql.gucs().search_path(),
+        ))
+        .with_seq_state(Arc::clone(state.sql.seq_state()))
+        .into_arc()
 }
 
 pub(super) fn build_disconnect_hook(state: &SessionState) -> Option<rizzdb_query::DisconnectCheck> {
@@ -444,18 +443,17 @@ pub(super) fn execute_prepared_sql(
         state
             .sql
             .execute_prepared(prepared, params, implicit_eligible, |gucs, seq_state| {
-                Arc::new(
-                    rizzdb_query::Statement::new()
-                        .metered(query_pool.as_ref())
-                        .with_deadline(deadline)
-                        .with_cancel_flag(Arc::clone(&cancel_flag))
-                        .with_disconnect_check(build_disconnect_hook_parts(
-                            Arc::clone(&shutdown),
-                            disconnect_tcp.clone(),
-                        ))
-                        .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
-                        .with_seq_state(Arc::clone(seq_state)),
-                )
+                rizzdb_query::Statement::new()
+                    .metered(query_pool.as_ref())
+                    .with_deadline(deadline)
+                    .with_cancel_flag(Arc::clone(&cancel_flag))
+                    .with_disconnect_check(build_disconnect_hook_parts(
+                        Arc::clone(&shutdown),
+                        disconnect_tcp.clone(),
+                    ))
+                    .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
+                    .with_seq_state(Arc::clone(seq_state))
+                    .into_arc()
             })?;
     let result_mem = winning_stmt.keep(sql_result_keep_bytes(&sql_res))?;
     Ok(match sql_res {

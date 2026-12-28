@@ -45,8 +45,8 @@ use rizzdb_core::{
 };
 use rizzdb_sql::{AggregatePlan, BoundFrom, BoundSelect, JoinKind, TypedExpr};
 
-use crate::agg::AggState;
-use crate::aggregate::{Aggregate, SoftCharge};
+use crate::agg::{AggState, SoftCharge};
+use crate::aggregate::Aggregate;
 use crate::expr::{Env, eval_row};
 use crate::select::OUT_BATCH_ROWS;
 use crate::spill::RunSorter;
@@ -129,9 +129,9 @@ impl ReaggState {
         }
     }
 
-    fn finish(self) -> Result<Value> {
+    fn finish(self, mem: &mut dyn crate::agg::Charge) -> Result<Value> {
         match self {
-            Self::Std(s) => s.finish(),
+            Self::Std(s) => s.finish(mem),
             Self::SumWidened { sums, target } => {
                 if sums.non_null == 0 {
                     Ok(Value::Null)

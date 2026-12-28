@@ -2325,6 +2325,12 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// The owning engine's unified [`rizzdb_core::MemoryManager`].
+    #[must_use]
+    pub fn memory_manager(&self) -> std::sync::Arc<rizzdb_core::MemoryManager> {
+        self.engine.memory_manager()
+    }
+
     /// Returns a random `u64` source backed by the engine's [`rizzdb_log::Vfs::random_u64`]
     /// (`StdVfs` OS entropy in production, seeded deterministic stream under `SimVfs`; `ADR-0011`).
     #[must_use]

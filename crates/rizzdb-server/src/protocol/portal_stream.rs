@@ -219,14 +219,13 @@ impl StreamingPortal {
         let join = match builder.spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _alloc_guard = alloc_scope.map(rizzdb_core::QueryAllocScope::enter);
-                let stmt = Arc::new(
-                    rizzdb_query::Statement::new()
-                        .metered(pool_bg.as_ref())
-                        .with_cancel_flag(Arc::clone(&cancel_bg))
-                        .with_disconnect_check(disconnect_check)
-                        .with_search_path(search_path)
-                        .with_seq_state(seq_state),
-                );
+                let stmt = rizzdb_query::Statement::new()
+                    .metered(pool_bg.as_ref())
+                    .with_cancel_flag(Arc::clone(&cancel_bg))
+                    .with_disconnect_check(disconnect_check)
+                    .with_search_path(search_path)
+                    .with_seq_state(seq_state)
+                    .into_arc();
                 stmt.run(&owned_ro, || {
                     prepared.stream_query(&owned_ro, &params, |item| match item {
                         StreamItem::Columns(cols) => {

@@ -812,7 +812,12 @@ pub(super) fn try_eval_spilled_agg_general(
             env.rc.check_cancel()?;
         }
         let res = match frame_opt {
-            None => AggState::new(agg_func).with_input(input_ty).finish()?,
+            None => {
+                let mut empty_mem = Reservation::new(env.rc);
+                AggState::new(agg_func)
+                    .with_input(input_ty)
+                    .finish(&mut empty_mem)?
+            }
             Some((lo, hi)) => {
                 while head_idx < hi {
                     if head_idx.is_multiple_of(256) {
@@ -857,7 +862,7 @@ pub(super) fn try_eval_spilled_agg_general(
                         }
                     }
                 }
-                state.finish()?
+                state.finish(&mut agg_mem)?
             }
         };
         out.append_row(&[res])?;

@@ -3,7 +3,7 @@ id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
 status: accepted
 created: 2026-12-24
-issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q, IS-jksd]
+issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q, IS-jksd, IS-tx04]
 ---
 
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
@@ -153,4 +153,22 @@ Closed the remaining collection-accounting and hash-determinism gaps without wai
    fallback for standalone `Resources`), and included `FxMap`/`FxSet` in `xtask`
    `RAW_COLLECTION_TYPES` / `WITH_CAPACITY_TYPES` so deterministic maps remain subject to
    `ADR-0113` memory-accounting enforcement.
+
+### 2026-12-28, IS-tx04
+
+Enforced a strictly lock-free, non-reentrant `std::alloc::Allocator` boundary on `BoundedAlloc`
+and moved soft-limit reclamation cleanly outside allocator calls:
+
+1. **Lock-free `Resources` allocator boundary (`crates/rizzdb-core/src/ctx.rs`, `memory/alloc.rs`):**
+   Added `Resources::try_claim_lock_free`, `Resources::release_lock_free`, and
+   `Resources::try_reclaim_for`. `BoundedAlloc::{try_claim, release}` invoke only the lock-free
+   atomic methods inside `std::alloc::Allocator`, never acquiring a mutex or triggering cache
+   eviction; `BoundedAlloc::try_reclaim_for` delegates to `Resources::try_reclaim_for` outside the
+   allocator retry boundary for both `BoundedBacking::Manager` and `BoundedBacking::Query`.
+2. **Lock-free `Statement::Account` & `VerifyResources`:** Replaced `Mutex<Account>` in
+   `crates/rizzdb-query/src/budget.rs` and `Mutex<MemoryGuard>` in
+   `crates/rizzdb-txn/src/verify/mod.rs` with atomic counters (`AtomicUsize` + `OnceLock` error
+   latch), split `QueryMemoryPool::try_add_used_no_reclaim` (using `checked_add` instead of
+   `saturating_add`) from `try_reclaim_for`, and wired tracked `JsonTape` parsing
+   (`normalize_json_tracked`, `shred_json_batch_tracked`, `reconstruct_json_row_tracked`).
 

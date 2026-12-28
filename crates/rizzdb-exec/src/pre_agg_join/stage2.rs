@@ -43,8 +43,9 @@ pub(super) fn stream_reagg_groups<'a>(
                     return Some(Err(Error::InvalidQuery { message }));
                 }
             }
+            let mut finish_mem = Reservation::new(rc);
             for (j, st) in states.into_iter().enumerate() {
-                let v = match st.finish() {
+                let v = match st.finish(&mut finish_mem) {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
@@ -52,6 +53,7 @@ pub(super) fn stream_reagg_groups<'a>(
                     return Some(Err(Error::InvalidQuery { message }));
                 }
             }
+            drop(finish_mem);
             count += 1;
         }
         if count == 0 {

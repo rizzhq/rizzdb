@@ -25,7 +25,10 @@ fn is_unit_test_attr(attrs: &[syn::Attribute]) -> bool {
         let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
         if compact == "test"
             || compact == "kani"
-            || (compact.contains("test") && !compact.contains("not(test)"))
+            || (!compact.contains("not(test)")
+                && (compact.contains("(test,")
+                    || compact.contains(",test)")
+                    || compact.contains(",test,")))
         {
             return true;
         }
@@ -518,6 +521,35 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         ],
         exempt: &[],
     },
+    TraitConformanceSpec {
+        trait_name: "Resources",
+        suite_files: &[
+            "crates/rizzdb-core/src/ctx.rs",
+            "crates/rizzdb-txn/src/verify/mod.rs",
+            "crates/rizzdb-exec/src/ctx.rs",
+            "crates/rizzdb-query/tests/fast/resources_contract.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-core/src/ctx.rs", "Unmetered"),
+            ("crates/rizzdb-core/src/ctx.rs", "OnIndexCancelResources"),
+            ("crates/rizzdb-txn/src/verify/mod.rs", "VerifyResources"),
+            ("crates/rizzdb-exec/src/ctx.rs", "QueryCtxBudget"),
+            ("crates/rizzdb-exec/src/ctx.rs", "QueryCtx"),
+            ("crates/rizzdb-exec/src/ctx.rs", "SoftResources"),
+            ("crates/rizzdb-query/src/budget.rs", "Statement"),
+            ("crates/rizzdb-query/src/budget.rs", "QueryMemoryPool"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Charge",
+        suite_files: &["crates/rizzdb-query/tests/fast/resources_contract.rs"],
+        enrolled: &[
+            ("crates/rizzdb-exec/src/agg.rs", "Reservation"),
+            ("crates/rizzdb-exec/src/agg.rs", "SoftCharge"),
+        ],
+        exempt: &[],
+    },
 ];
 
 /// Delegating wrappers required to explicitly forward every method of their wrapped trait
@@ -551,6 +583,20 @@ pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
         trait_name: "BlobReader",
         wrapper_file: "crates/rizzdb-core/src/blob.rs",
         wrapper_type: "BudgetedBlobReader",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-core/src/ctx.rs",
+        trait_name: "Resources",
+        wrapper_file: "crates/rizzdb-exec/src/ctx.rs",
+        wrapper_type: "SoftResources",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-core/src/ctx.rs",
+        trait_name: "Resources",
+        wrapper_file: "crates/rizzdb-core/src/ctx.rs",
+        wrapper_type: "OnIndexCancelResources",
         allowed_omissions: &[],
     },
 ];

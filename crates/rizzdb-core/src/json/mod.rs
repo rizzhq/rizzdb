@@ -18,7 +18,10 @@ use crate::value::{Json, Value};
 
 pub(crate) use parser::is_already_canonical_json;
 pub use parser::{MAX_JSON_NESTING_DEPTH, RawJsonStr, validate_json};
-pub use tape::{JsonTape, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, normalize_json};
+pub use tape::{
+    JsonTape, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, normalize_json,
+    normalize_json_tracked,
+};
 
 use parser::{
     JsonSlice, Scanner, format_json_f64, format_json_f64_string, invalid_json, number_as_f64,
@@ -889,6 +892,15 @@ fn try_shred_flat_json_batch(docs: &[&Json], max_paths: usize) -> Option<Shredde
 ///
 /// Returns `Ok(None)` if `docs` is empty or no uniform scalar path can be shredded.
 pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<ShreddedJson>> {
+    shred_json_batch_tracked(docs, max_paths, crate::ctx::SharedResources::default())
+}
+
+/// [`shred_json_batch`] with [`JsonTape`] heap allocations charged against `res` (`ADR-0113`).
+pub fn shred_json_batch_tracked(
+    docs: &[&Json],
+    max_paths: usize,
+    res: crate::ctx::SharedResources,
+) -> Result<Option<ShreddedJson>> {
     if docs.is_empty() || max_paths == 0 {
         return Ok(None);
     }
@@ -899,7 +911,7 @@ pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<Shred
     let mut stats: BTreeMap<String, PathState> = BTreeMap::new();
     let mut prefix = String::new();
     for doc in docs {
-        let tape = JsonTape::parse(doc.as_str())?;
+        let tape = JsonTape::parse_tracked(doc.as_str(), res.clone())?;
         let root = tape.root();
         if root.is_object() {
             prefix.clear();
@@ -1216,6 +1228,20 @@ pub fn reconstruct_json_row(
     subcol_vals: &[(&str, Value)],
     residual: Option<&Json>,
 ) -> Result<Json> {
+    reconstruct_json_row_tracked(
+        subcol_vals,
+        residual,
+        crate::ctx::SharedResources::default(),
+    )
+}
+
+/// [`reconstruct_json_row`] with residual [`JsonTape`] heap allocations charged against `res`
+/// (`ADR-0113`).
+pub fn reconstruct_json_row_tracked(
+    subcol_vals: &[(&str, Value)],
+    residual: Option<&Json>,
+    res: crate::ctx::SharedResources,
+) -> Result<Json> {
     if residual.is_none()
         && let Some(fast) = try_reconstruct_flat_json_row(subcol_vals)?
     {
@@ -1223,7 +1249,7 @@ pub fn reconstruct_json_row(
     }
     let residual_tape = match residual {
         None => None,
-        Some(r) => Some(JsonTape::parse(r.as_str())?),
+        Some(r) => Some(JsonTape::parse_tracked(r.as_str(), res)?),
     };
     let mut root: BTreeMap<String, MergeNode<'_, '_>> = match &residual_tape {
         None => BTreeMap::new(),

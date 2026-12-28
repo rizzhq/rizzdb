@@ -622,7 +622,9 @@ impl MemoryManager {
     }
 
     #[inline]
-    fn soft_limit_exceeded(&self, delta: u64) -> bool {
+    /// Returns `true` if adding `delta` bytes would exceed the configured soft process limit.
+    #[must_use]
+    pub fn soft_limit_exceeded(&self, delta: u64) -> bool {
         let limit = self.soft_process_limit.load(Ordering::Acquire);
         if limit == 0 || delta == 0 {
             return false;

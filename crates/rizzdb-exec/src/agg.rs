@@ -35,6 +35,48 @@ impl Charge for Reservation<'_> {
     }
 }
 
+/// Non-latching [`Charge`] adapter over a [`Reservation`] (`ADR-0080`): routes charges through
+/// `try_grow` so budget exhaustion sets `hit = true` and returns `MemoryBudgetExceeded` for
+/// spill fallback without latching failure on the underlying `Statement`.
+pub struct SoftCharge<'a, 'b> {
+    pub(crate) held: &'b mut Reservation<'a>,
+    pub(crate) hit: bool,
+}
+
+impl<'a, 'b> SoftCharge<'a, 'b> {
+    /// Wraps `held` in a soft, non-latching charge adapter.
+    pub fn new(held: &'b mut Reservation<'a>) -> Self {
+        Self { held, hit: false }
+    }
+
+    /// Returns `true` if a charge was refused due to budget exhaustion.
+    #[must_use]
+    pub fn hit(&self) -> bool {
+        self.hit
+    }
+}
+
+impl Charge for SoftCharge<'_, '_> {
+    fn metered(&self) -> bool {
+        self.held.resources().metered()
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.held.try_grow(bytes)? {
+            Ok(())
+        } else {
+            self.hit = true;
+            Err(Error::MemoryBudgetExceeded {
+                used: self.held.bytes().saturating_add(bytes),
+                budget: self.held.bytes(),
+            })
+        }
+    }
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidQuery {
         message: message.into(),
@@ -180,9 +222,10 @@ impl AggState {
     ///
     /// # Errors
     ///
-    /// An integer sum past `int8`, or an average that cannot be represented.
-    pub fn finish(self) -> Result<Value> {
-        self.0.finish()
+    /// An integer sum past `int8`, an average that cannot be represented, a value past the string
+    /// size cap, or `mem`'s refusal.
+    pub fn finish(self, mem: &mut dyn Charge) -> Result<Value> {
+        self.0.finish(mem)
     }
 
     /// Snapshots the aggregate's current value without consuming `self` or cloning `DISTINCT`
@@ -191,8 +234,8 @@ impl AggState {
     /// # Errors
     ///
     /// Same as [`Self::finish`].
-    pub fn peek(&self) -> Result<Value> {
-        self.0.peek()
+    pub fn peek(&self, mem: &mut dyn Charge) -> Result<Value> {
+        self.0.peek(mem)
     }
 }
 
@@ -365,21 +408,27 @@ impl Kind {
         } = self
         {
             let metered = mem.metered();
-            if let Some(set) = distinct {
-                let bytes = if metered { value_bytes(&val) + 16 } else { 0 };
-                if !set.insert(SqlSetKey(val.clone())) {
+            let distinct_key = if let Some(set) = distinct {
+                let key = SqlSetKey(val.clone());
+                if set.contains(&key) {
                     return Ok(());
                 }
-                if bytes > 0 {
-                    mem.charge(bytes)?;
-                }
-            }
+                Some(key)
+            } else {
+                None
+            };
             if metered {
                 let mut bytes = value_bytes(&val) + 32;
+                if distinct_key.is_some() {
+                    bytes = bytes.saturating_add(value_bytes(&val) + 16);
+                }
                 for k in &keys {
                     bytes = bytes.saturating_add(value_bytes(k) + 8);
                 }
                 mem.charge(bytes)?;
+            }
+            if let (Some(set), Some(key)) = (distinct, distinct_key) {
+                set.insert(key);
             }
             items.push((val, keys));
             return Ok(());
@@ -392,14 +441,14 @@ impl Kind {
                 *n += 1;
             }
             Self::CountDistinct(set) => {
-                let bytes = if mem.metered() {
-                    value_bytes(&val) + 16
-                } else {
-                    0
-                };
-                if set.insert(SqlSetKey(val)) && bytes > 0 {
-                    mem.charge(bytes)?;
+                let key = SqlSetKey(val);
+                if set.contains(&key) {
+                    return Ok(());
                 }
+                if mem.metered() {
+                    mem.charge(value_bytes(&key.0) + 16)?;
+                }
+                set.insert(key);
             }
             Self::Sum {
                 distinct,
@@ -408,34 +457,34 @@ impl Kind {
                 ..
             } => {
                 if let Some(set) = distinct {
-                    let bytes = if mem.metered() {
-                        value_bytes(&val) + 16
-                    } else {
-                        0
-                    };
-                    if !set.insert(SqlSetKey(val.clone())) {
+                    let key = SqlSetKey(val.clone());
+                    if set.contains(&key) {
                         return Ok(());
                     }
-                    if bytes > 0 {
-                        mem.charge(bytes)?;
+                    if mem.metered() {
+                        mem.charge(value_bytes(&val) + 16)?;
                     }
+                    let next_acc = Value::sum_accum(acc.clone(), &val)?;
+                    set.insert(key);
+                    *ints &= val.as_i64().is_some();
+                    *acc = Some(next_acc);
+                    return Ok(());
                 }
                 *ints &= val.as_i64().is_some();
                 *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
             Self::Avg { distinct, acc, .. } => {
                 if let Some(set) = distinct {
-                    let bytes = if mem.metered() {
-                        value_bytes(&val) + 16
-                    } else {
-                        0
-                    };
-                    if !set.insert(SqlSetKey(val.clone())) {
+                    let key = SqlSetKey(val.clone());
+                    if set.contains(&key) {
                         return Ok(());
                     }
-                    if bytes > 0 {
-                        mem.charge(bytes)?;
+                    if mem.metered() {
+                        mem.charge(value_bytes(&val) + 16)?;
                     }
+                    acc.push(&val)?;
+                    set.insert(key);
+                    return Ok(());
                 }
                 acc.push(&val)?;
             }
@@ -532,22 +581,30 @@ impl Kind {
                 ))
             })?),
         };
-        let metered = mem.metered();
-        if let Some(set) = distinct {
-            if !set.insert(s.clone()) {
-                return Ok(());
-            }
-            if metered {
-                mem.charge(s.len() + 40)?;
-            }
+        if let Some(set) = distinct.as_ref()
+            && set.contains(&s)
+        {
+            return Ok(());
         }
+        let metered = mem.metered();
+        let distinct_bytes = if metered && distinct.is_some() {
+            s.len().saturating_add(40)
+        } else {
+            0
+        };
         if !order.is_empty() {
             if metered {
-                let mut bytes = s.len() + d.as_deref().map_or(0, str::len) + 48;
+                let mut bytes = distinct_bytes
+                    .saturating_add(s.len())
+                    .saturating_add(d.as_deref().map_or(0, str::len))
+                    .saturating_add(48);
                 for k in &keys {
                     bytes = bytes.saturating_add(value_bytes(k) + 8);
                 }
                 mem.charge(bytes)?;
+            }
+            if let Some(set) = distinct {
+                set.insert(s.clone());
             }
             ordered.push((s, d, keys));
             return Ok(());
@@ -561,7 +618,13 @@ impl Kind {
                     });
                 }
                 if metered {
-                    mem.charge(s.len())?;
+                    let charge = distinct_bytes.saturating_add(s.len());
+                    if charge > 0 {
+                        mem.charge(charge)?;
+                    }
+                }
+                if let Some(set) = distinct {
+                    set.insert(s.clone());
                 }
                 *buf = Some(s);
             }
@@ -575,8 +638,14 @@ impl Kind {
                         budget: MAX_SCALAR_STRING_BYTES,
                     });
                 }
-                if metered && added > 0 {
-                    mem.charge(added)?;
+                if metered {
+                    let charge = distinct_bytes.saturating_add(added);
+                    if charge > 0 {
+                        mem.charge(charge)?;
+                    }
+                }
+                if let Some(set) = distinct {
+                    set.insert(s.clone());
                 }
                 if let Some(dl) = d {
                     out.push_str(&dl);
@@ -587,7 +656,147 @@ impl Kind {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
+    fn finish_array_agg_vals(
+        vals: Vec<Value>,
+        elem_is_array: bool,
+        elem_type: Option<rizzdb_core::ArrayElemType>,
+        mem: &mut dyn Charge,
+    ) -> Result<Value> {
+        if elem_is_array || vals.iter().any(|v| matches!(v, Value::Array(_))) {
+            let elem = elem_type
+                .or_else(|| {
+                    vals.iter().find_map(|v| match v {
+                        Value::Array(a) => Some(a.elem_type()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(rizzdb_core::ArrayElemType::Text);
+            let mut sub_dims: Option<Vec<usize>> = None;
+            let mut sub_lbounds: Option<Vec<i32>> = None;
+            let mut flat: Vec<Value> = Vec::new();
+            let mut est_bytes = 0usize;
+            for v in vals {
+                let sub = match v {
+                    Value::Array(a) => a,
+                    Value::Null => {
+                        return Err(invalid(
+                            "cannot accumulate null arrays in multidimensional array_agg",
+                        ));
+                    }
+                    Value::Text(s) => {
+                        if est_bytes.saturating_add(s.len()) > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: est_bytes.saturating_add(s.len()),
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                        if mem.metered() && !s.is_empty() {
+                            mem.charge(s.len())?;
+                        }
+                        rizzdb_core::ArrayVal::parse_pg_text(elem, &s)?
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "cannot accumulate non-array {:?} in multidimensional array_agg",
+                            DataType::of_literal(&other)
+                        )));
+                    }
+                };
+                let d = sub.dims();
+                let elem_count: usize = d.iter().copied().fold(1usize, usize::saturating_mul);
+                if let Some(ref expected) = sub_dims {
+                    if *expected != d {
+                        return Err(invalid(
+                            "cannot accumulate arrays of different dimensionality",
+                        ));
+                    }
+                } else {
+                    sub_dims = Some(d);
+                    sub_lbounds = Some(sub.lbounds());
+                }
+                let sub_bytes = sub.byte_len();
+                let flat_bytes = elem_count.saturating_mul(std::mem::size_of::<Value>());
+                est_bytes = est_bytes.saturating_add(sub_bytes);
+                if est_bytes > MAX_SCALAR_STRING_BYTES {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: est_bytes,
+                        budget: MAX_SCALAR_STRING_BYTES,
+                    });
+                }
+                if mem.metered() {
+                    let charge = sub_bytes.saturating_add(flat_bytes);
+                    if charge > 0 {
+                        mem.charge(charge)?;
+                    }
+                }
+                flat.extend(sub.iter());
+            }
+            let inner_dims = sub_dims.unwrap_or_default();
+            let inner_lbounds = sub_lbounds.unwrap_or_default();
+            if inner_dims.is_empty() {
+                return Ok(Value::Array(rizzdb_core::ArrayVal::empty(elem)));
+            }
+            let outer_len = flat.len() / inner_dims.iter().product::<usize>();
+            let mut dims = Vec::with_capacity(1 + inner_dims.len());
+            dims.push(outer_len);
+            dims.extend_from_slice(&inner_dims);
+            let mut lbounds = Vec::with_capacity(1 + inner_lbounds.len());
+            lbounds.push(1);
+            lbounds.extend_from_slice(&inner_lbounds);
+            let arr = rizzdb_core::ArrayVal::from_values(elem, &dims, &lbounds, &flat)?;
+            if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: arr.byte_len(),
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
+            return Ok(Value::Array(arr));
+        }
+        let elem = elem_type.unwrap_or_else(|| crate::funcs::infer_array_elem_type(&vals));
+        let target_dt = elem.to_data_type();
+        // Pre-validate packed payload cap and charge transient `coerced` + `ArrayVal` buffer
+        // BEFORE allocating `coerced` or calling `cast_scalar` (`ADR-0080`).
+        let mut est_payload = 0usize;
+        let mut charge = 0usize;
+        for v in &vals {
+            let item_payload = if *v == Value::Null {
+                0
+            } else {
+                v.heap_bytes().max(1)
+            };
+            est_payload = est_payload.saturating_add(item_payload);
+            if est_payload > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: est_payload,
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
+            if mem.metered() {
+                charge = charge.saturating_add(value_bytes(v));
+            }
+        }
+        if mem.metered() && charge > 0 {
+            mem.charge(charge)?;
+        }
+        let mut coerced = Vec::with_capacity(vals.len());
+        for v in vals {
+            if v == Value::Null || target_dt.admits(&v) {
+                coerced.push(v);
+            } else {
+                coerced.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
+            }
+        }
+        let arr = rizzdb_core::ArrayVal::from_1d(elem, &coerced)?;
+        if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: arr.byte_len(),
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
+        Ok(Value::Array(arr))
+    }
+
+    fn finish(self, mem: &mut dyn Charge) -> Result<Value> {
         match self {
             Self::Count(n) => Ok(Value::Int64(n)),
             Self::CountDistinct(set) => {
@@ -627,94 +836,7 @@ impl Kind {
                     items.sort_by(|a, b| cmp_order_keys(&a.1, &b.1, &order));
                 }
                 let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
-                if elem_is_array || vals.iter().any(|v| matches!(v, Value::Array(_))) {
-                    let elem = elem_type
-                        .or_else(|| {
-                            vals.iter().find_map(|v| match v {
-                                Value::Array(a) => Some(a.elem_type()),
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or(rizzdb_core::ArrayElemType::Text);
-                    let mut sub_dims: Option<Vec<usize>> = None;
-                    let mut sub_lbounds: Option<Vec<i32>> = None;
-                    let mut flat: Vec<Value> = Vec::new();
-                    let mut est_bytes = 0usize;
-                    for v in vals {
-                        let sub = match v {
-                            Value::Array(a) => a,
-                            Value::Null => {
-                                return Err(invalid(
-                                    "cannot accumulate null arrays in multidimensional array_agg",
-                                ));
-                            }
-                            Value::Text(s) => rizzdb_core::ArrayVal::parse_pg_text(elem, &s)?,
-                            other => {
-                                return Err(invalid(format!(
-                                    "cannot accumulate non-array {:?} in multidimensional array_agg",
-                                    DataType::of_literal(&other)
-                                )));
-                            }
-                        };
-                        let d = sub.dims();
-                        if let Some(ref expected) = sub_dims {
-                            if *expected != d {
-                                return Err(invalid(
-                                    "cannot accumulate arrays of different dimensionality",
-                                ));
-                            }
-                        } else {
-                            sub_dims = Some(d);
-                            sub_lbounds = Some(sub.lbounds());
-                        }
-                        est_bytes = est_bytes.saturating_add(sub.byte_len());
-                        if est_bytes > MAX_SCALAR_STRING_BYTES {
-                            return Err(Error::MemoryBudgetExceeded {
-                                used: est_bytes,
-                                budget: MAX_SCALAR_STRING_BYTES,
-                            });
-                        }
-                        flat.extend(sub.iter());
-                    }
-                    let inner_dims = sub_dims.unwrap_or_default();
-                    let inner_lbounds = sub_lbounds.unwrap_or_default();
-                    if inner_dims.is_empty() {
-                        return Ok(Value::Array(rizzdb_core::ArrayVal::empty(elem)));
-                    }
-                    let outer_len = flat.len() / inner_dims.iter().product::<usize>();
-                    let mut dims = Vec::with_capacity(1 + inner_dims.len());
-                    dims.push(outer_len);
-                    dims.extend_from_slice(&inner_dims);
-                    let mut lbounds = Vec::with_capacity(1 + inner_lbounds.len());
-                    lbounds.push(1);
-                    lbounds.extend_from_slice(&inner_lbounds);
-                    let arr = rizzdb_core::ArrayVal::from_values(elem, &dims, &lbounds, &flat)?;
-                    if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
-                        return Err(Error::MemoryBudgetExceeded {
-                            used: arr.byte_len(),
-                            budget: MAX_SCALAR_STRING_BYTES,
-                        });
-                    }
-                    return Ok(Value::Array(arr));
-                }
-                let elem = elem_type.unwrap_or_else(|| crate::funcs::infer_array_elem_type(&vals));
-                let target_dt = elem.to_data_type();
-                let mut coerced = Vec::with_capacity(vals.len());
-                for v in vals {
-                    if v == Value::Null || target_dt.admits(&v) {
-                        coerced.push(v);
-                    } else {
-                        coerced.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
-                    }
-                }
-                let arr = rizzdb_core::ArrayVal::from_1d(elem, &coerced)?;
-                if arr.byte_len() > MAX_SCALAR_STRING_BYTES {
-                    return Err(Error::MemoryBudgetExceeded {
-                        used: arr.byte_len(),
-                        budget: MAX_SCALAR_STRING_BYTES,
-                    });
-                }
-                Ok(Value::Array(arr))
+                Self::finish_array_agg_vals(vals, elem_is_array, elem_type, mem)
             }
             Self::StringAgg {
                 buf,
@@ -727,7 +849,25 @@ impl Kind {
                         return Ok(Value::Null);
                     }
                     ordered.sort_by(|a, b| cmp_order_keys(&a.2, &b.2, &order));
-                    let mut out = String::new();
+                    let mut total_len = 0usize;
+                    for (idx, (s, d, _)) in ordered.iter().enumerate() {
+                        let d_len = if idx > 0 {
+                            d.as_deref().map_or(0, str::len)
+                        } else {
+                            0
+                        };
+                        total_len = total_len.saturating_add(d_len).saturating_add(s.len());
+                        if total_len > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: total_len,
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                    }
+                    if mem.metered() && total_len > 0 {
+                        mem.charge(total_len)?;
+                    }
+                    let mut out = String::with_capacity(total_len);
                     for (idx, (s, d, _)) in ordered.into_iter().enumerate() {
                         if idx > 0
                             && let Some(dl) = d
@@ -735,12 +875,6 @@ impl Kind {
                             out.push_str(&dl);
                         }
                         out.push_str(&s);
-                        if out.len() > MAX_SCALAR_STRING_BYTES {
-                            return Err(Error::MemoryBudgetExceeded {
-                                used: out.len(),
-                                budget: MAX_SCALAR_STRING_BYTES,
-                            });
-                        }
                     }
                     return Ok(Value::text(&out));
                 }
@@ -749,7 +883,7 @@ impl Kind {
         }
     }
 
-    fn peek(&self) -> Result<Value> {
+    fn peek(&self, mem: &mut dyn Charge) -> Result<Value> {
         match self {
             Self::Count(n) => Ok(Value::Int64(*n)),
             Self::CountDistinct(set) => {
@@ -781,26 +915,111 @@ impl Kind {
                 elem_is_array,
                 elem_type,
                 ..
-            } => Self::ArrayAgg {
-                distinct: None,
-                order: order.clone(),
-                items: items.clone(),
-                elem_is_array: *elem_is_array,
-                elem_type: *elem_type,
+            } => {
+                if items.is_empty() {
+                    return Ok(Value::Null);
+                }
+                if mem.metered() {
+                    let scratch = items.len().saturating_mul(
+                        std::mem::size_of::<usize>() + std::mem::size_of::<Value>(),
+                    );
+                    if scratch > 0 {
+                        mem.charge(scratch)?;
+                    }
+                }
+                let mut idxs: Vec<usize> = (0..items.len()).collect();
+                if !order.is_empty() {
+                    idxs.sort_by(|&a, &b| cmp_order_keys(&items[a].1, &items[b].1, order));
+                }
+                let vals: Vec<Value> = idxs.into_iter().map(|i| items[i].0.clone()).collect();
+                Self::finish_array_agg_vals(vals, *elem_is_array, *elem_type, mem)
             }
-            .finish(),
             Self::StringAgg {
                 buf,
                 order,
                 ordered,
                 ..
-            } => Self::StringAgg {
-                distinct: None,
-                buf: buf.clone(),
-                order: order.clone(),
-                ordered: ordered.clone(),
+            } => {
+                if !order.is_empty() {
+                    if ordered.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    // Pre-validate total output length and charge BEFORE allocating `idxs`/`out`.
+                    let mut total_len = 0usize;
+                    for (s, d, _) in ordered {
+                        total_len = total_len
+                            .saturating_add(d.as_deref().map_or(0, str::len))
+                            .saturating_add(s.len());
+                    }
+                    if let Some((_, first_d, _)) = ordered.first()
+                        && ordered.len() == 1
+                    {
+                        total_len =
+                            total_len.saturating_sub(first_d.as_deref().map_or(0, str::len));
+                    }
+                    if total_len > MAX_SCALAR_STRING_BYTES && ordered.len() <= 1 {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: total_len,
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
+                    let idx_bytes = if ordered.len() > 1 {
+                        ordered.len().saturating_mul(std::mem::size_of::<usize>())
+                    } else {
+                        0
+                    };
+                    if mem.metered() && idx_bytes > 0 {
+                        mem.charge(idx_bytes)?;
+                    }
+                    let mut idxs: Vec<usize> = (0..ordered.len()).collect();
+                    idxs.sort_by(|&a, &b| cmp_order_keys(&ordered[a].2, &ordered[b].2, order));
+                    let mut exact_len = 0usize;
+                    for (pos, &i) in idxs.iter().enumerate() {
+                        let (s, d, _) = &ordered[i];
+                        let d_len = if pos > 0 {
+                            d.as_deref().map_or(0, str::len)
+                        } else {
+                            0
+                        };
+                        exact_len = exact_len.saturating_add(d_len).saturating_add(s.len());
+                        if exact_len > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: exact_len,
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                    }
+                    if mem.metered() && exact_len > 0 {
+                        mem.charge(exact_len)?;
+                    }
+                    let mut out = String::with_capacity(exact_len);
+                    for (pos, &i) in idxs.iter().enumerate() {
+                        let (s, d, _) = &ordered[i];
+                        if pos > 0
+                            && let Some(dl) = d
+                        {
+                            out.push_str(dl);
+                        }
+                        out.push_str(s);
+                    }
+                    return Ok(Value::text(&out));
+                }
+                match buf {
+                    None => Ok(Value::Null),
+                    Some(s) => {
+                        if s.len() > MAX_SCALAR_STRING_BYTES {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: s.len(),
+                                budget: MAX_SCALAR_STRING_BYTES,
+                            });
+                        }
+                        if mem.metered() && !s.is_empty() {
+                            mem.charge(s.len())?;
+                        }
+                        Ok(Value::text(s))
+                    }
+                }
             }
-            .finish(),
         }
     }
 }

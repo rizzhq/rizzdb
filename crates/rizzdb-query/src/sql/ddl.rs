@@ -780,6 +780,7 @@ fn prepare_create_table_ddl(
     }
     let resolved_fks =
         resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
+    let stmt_res = ro.statement();
     let constraints = build_table_constraints(
         name,
         columns,
@@ -787,6 +788,7 @@ fn prepare_create_table_ddl(
         checks,
         resolved_fks,
         type_bounds,
+        stmt_res.get(),
     )?;
     let input = TableDefInput {
         name: name.to_owned(),

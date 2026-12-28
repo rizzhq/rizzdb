@@ -1072,7 +1072,7 @@ impl Connection {
         if let Some(d) = self.sql.gucs().statement_timeout() {
             stmt = stmt.with_deadline(Some(std::time::Instant::now() + d));
         }
-        Arc::new(stmt)
+        stmt.into_arc()
     }
 
     /// Whether an explicit transaction is currently open on this connection.
@@ -1187,14 +1187,13 @@ impl Connection {
         let (res, _stmt) =
             self.sql
                 .execute_prepared(prepared, params, false, |gucs, seq_state| {
-                    Arc::new(
-                        rizzdb_query::Statement::new()
-                            .metered(pool.as_ref())
-                            .with_deadline(deadline)
-                            .with_cancel_flag(Arc::clone(&cancel_flag))
-                            .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
-                            .with_seq_state(Arc::clone(seq_state)),
-                    )
+                    rizzdb_query::Statement::new()
+                        .metered(pool.as_ref())
+                        .with_deadline(deadline)
+                        .with_cancel_flag(Arc::clone(&cancel_flag))
+                        .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
+                        .with_seq_state(Arc::clone(seq_state))
+                        .into_arc()
                 })?;
         Ok(res)
     }
@@ -1597,7 +1596,7 @@ fn new_statement_with_deadline_and_seq(
     if let Some(seq) = seq_state {
         stmt = stmt.with_seq_state(seq);
     }
-    Arc::new(stmt)
+    stmt.into_arc()
 }
 
 fn expand_live_row(

@@ -717,18 +717,15 @@ impl BoundedAlloc {
                 if !res.is_some() {
                     return true;
                 }
-                // Guard against a panicking `Resources` impl unwinding across `Allocator`.
-                matches!(
-                    Self::no_unwind(|| res.get().try_reserve(bytes)),
-                    Some(Ok(true))
-                )
+                // Lock-free atomic admission only: never locks a mutex or triggers reclamation
+                // inside `std::alloc::Allocator` (ADR-0113).
+                Self::no_unwind(|| res.get().try_claim_lock_free(bytes)) == Some(true)
             }
         }
     }
 
-    /// Triggers cache/soft-limit reclamation outside `Allocator::allocate` when a Manager-backed
-    /// reservation fails under a soft process limit or `MemoryClass::Cache`, matching
-    /// `MemoryManager::try_reserve`.
+    /// Triggers cache/soft-limit reclamation outside `Allocator::allocate` when a reservation
+    /// fails under a soft process limit or `MemoryClass::Cache` (`ADR-0113`).
     fn try_reclaim_for(&self, requested: usize) -> bool {
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
@@ -744,7 +741,10 @@ impl BoundedAlloc {
                 }
                 false
             }
-            BoundedBacking::Query(_) => false,
+            BoundedBacking::Query(res) => {
+                res.is_some()
+                    && Self::no_unwind(|| res.get().try_reclaim_for(requested)) == Some(true)
+            }
         }
     }
 
@@ -759,9 +759,9 @@ impl BoundedAlloc {
             }
             BoundedBacking::Query(res) => {
                 if res.is_some() {
-                    // Never unwind after `Global.shrink` / `Global.deallocate` has freed the old
-                    // block — unwinding across `Allocator::shrink` would cause UAF/double-free.
-                    let _ = Self::no_unwind(|| res.get().release(bytes));
+                    // Never lock or unwind after `Global.shrink` / `Global.deallocate` has freed
+                    // the old block — unwinding across `Allocator::shrink` would cause UAF/double-free.
+                    let _ = Self::no_unwind(|| res.get().release_lock_free(bytes));
                 }
             }
         }

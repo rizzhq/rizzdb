@@ -34,56 +34,118 @@ pub struct QueryMemoryPool {
 /// pool bounds the heavy ones; `FREE_BYTES` times the concurrent statements is its slack).
 pub(crate) const FREE_BYTES: usize = 256 * 1024;
 
-/// What a metered statement charged to its pool.
+/// What a metered statement charged to its pool (lock-free atomics; `ADR-0113`).
 #[derive(Debug)]
 struct Account {
     pool: Arc<QueryMemoryPool>,
+    /// Initial free allowance (reset value for `fresh_for_retry`; `FREE_BYTES` unless disabled).
+    initial_free: usize,
     /// What is left of the statement's [`FREE_BYTES`].
-    free: usize,
+    free: AtomicUsize,
     /// Pool bytes the statement holds.
-    charged: usize,
+    charged: AtomicUsize,
     /// The most pool bytes it held at once.
-    peak_charged: usize,
+    peak_charged: AtomicUsize,
     /// The `(used, budget)` pair of the first refused charge.
-    exceeded: Option<(usize, usize)>,
+    exceeded: OnceLock<(usize, usize)>,
 }
 
 impl Account {
+    fn new(pool: Arc<QueryMemoryPool>) -> Self {
+        Self::with_free(pool, FREE_BYTES)
+    }
+
+    fn with_free(pool: Arc<QueryMemoryPool>, initial_free: usize) -> Self {
+        Self {
+            pool,
+            initial_free,
+            free: AtomicUsize::new(initial_free),
+            charged: AtomicUsize::new(0),
+            peak_charged: AtomicUsize::new(0),
+            exceeded: OnceLock::new(),
+        }
+    }
+
     /// Charges `bytes` (from the free allowance first); `latch` records a refusal so every
-    /// later check fails.
-    fn charge(&mut self, bytes: usize, latch: bool) -> Result<()> {
+    /// later check fails. When `allow_reclaim` is false, executes lock-free with no cache
+    /// reclamation so it is safe inside `std::alloc::Allocator` (`ADR-0113`).
+    fn charge(&self, bytes: usize, latch: bool, allow_reclaim: bool) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
-        if let Some((used, budget)) = self.exceeded {
+        if let Some(&(used, budget)) = self.exceeded.get() {
             return Err(Error::MemoryBudgetExceeded { used, budget });
         }
-        let from_free = bytes.min(self.free);
-        let need = bytes - from_free;
-        if need > 0
-            && let Err(err) = self.pool.try_add_used(need)
-        {
-            if latch && let Error::MemoryBudgetExceeded { used, budget } = err {
-                self.exceeded = Some((used, budget));
+        let from_free = {
+            let mut cur = self.free.load(Ordering::Relaxed);
+            loop {
+                let take = cur.min(bytes);
+                if take == 0 {
+                    break 0;
+                }
+                match self.free.compare_exchange_weak(
+                    cur,
+                    cur - take,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break take,
+                    Err(actual) => cur = actual,
+                }
             }
-            return Err(err);
+        };
+        let need = bytes - from_free;
+        if need > 0 {
+            let res = if allow_reclaim {
+                self.pool.try_add_used(need)
+            } else {
+                self.pool.try_add_used_no_reclaim(need)
+            };
+            if let Err(err) = res {
+                if from_free > 0 {
+                    self.free.fetch_add(from_free, Ordering::Relaxed);
+                }
+                if latch && let Error::MemoryBudgetExceeded { used, budget } = err {
+                    let _ = self.exceeded.set((used, budget));
+                }
+                return Err(err);
+            }
+            let after = self
+                .charged
+                .fetch_add(need, Ordering::Relaxed)
+                .saturating_add(need);
+            self.peak_charged.fetch_max(after, Ordering::Relaxed);
         }
-        self.free -= from_free;
-        self.charged += need;
-        self.peak_charged = self.peak_charged.max(self.charged);
         Ok(())
     }
 
-    fn release(&mut self, bytes: usize) {
-        let refund = bytes.min(self.charged);
-        if refund > 0 {
-            self.charged -= refund;
-            self.pool.sub_used(refund);
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
         }
+        let mut cur = self.charged.load(Ordering::Relaxed);
+        let refund = loop {
+            let take = cur.min(bytes);
+            if take == 0 {
+                return;
+            }
+            match self.charged.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.pool.sub_used(refund);
     }
 
     fn remaining_bytes(&self) -> usize {
-        self.free.saturating_add(self.pool.remaining_bytes())
+        self.free
+            .load(Ordering::Relaxed)
+            .saturating_add(self.pool.remaining_bytes())
     }
 }
 
@@ -169,7 +231,7 @@ pub fn parse_search_path(raw: &str) -> Vec<String> {
 /// One SQL statement's memory account, cancellation and time (module docs).
 // mem-bounded: O(search_path) per-statement search path
 pub struct Statement {
-    account: Option<Mutex<Account>>,
+    account: Option<Account>,
     deadline: Option<Instant>,
     cancelled: Option<Arc<AtomicBool>>,
     disconnected: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -188,8 +250,9 @@ pub struct Statement {
     /// [`Resources::reserve`] enforces the exact pool limit without latching `Account::exceeded`
     /// so speculative pre-emit plans can fall back to spilling operators on the same statement.
     speculative_depth: AtomicUsize,
-    /// Weak self-reference populated in [`Self::shared`] so [`Resources::tracked_resources`]
-    /// routes [`rizzdb_core::TrackedVec`] allocations back through this statement's account.
+    /// Weak self-reference eagerly initialized in [`Self::into_arc`] / [`Self::shared`] so
+    /// [`Resources::statement`] and [`Resources::tracked_resources`] route cancellations and
+    /// [`rizzdb_core::TrackedVec`] allocations back through this statement's account.
     self_weak: OnceLock<std::sync::Weak<Self>>,
     /// Random `u64` source bound to the engine's `Vfs::random_u64` on [`Self::enter`] (`ADR-0011`).
     rng: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -251,6 +314,16 @@ impl Statement {
         }
     }
 
+    /// Wraps this statement in an [`Arc`] and eagerly initializes `self_weak` so
+    /// [`Resources::statement`] and [`Resources::tracked_resources`] work immediately even before
+    /// [`Self::shared`] is called.
+    #[must_use]
+    pub fn into_arc(self) -> Arc<Self> {
+        let st = Arc::new(self);
+        let _ = st.self_weak.set(Arc::downgrade(&st));
+        st
+    }
+
     /// Arms a deterministic 1-indexed `OnIndex(k)` cancellation countdown failpoint on this
     /// statement (`k = u64::MAX` counts `check_cancel()` calls without tripping).
     #[cfg(feature = "testing")]
@@ -279,9 +352,10 @@ impl Statement {
     /// fault-injection sweeps).
     #[cfg(feature = "testing")]
     #[must_use]
-    pub fn without_free_allowance(self) -> Self {
-        if let Some(account) = &self.account {
-            lock(account).free = 0;
+    pub fn without_free_allowance(mut self) -> Self {
+        if let Some(account) = &mut self.account {
+            account.initial_free = 0;
+            *account.free.get_mut() = 0;
         }
         self
     }
@@ -315,16 +389,7 @@ impl Statement {
     /// This statement, charging `pool` (none: unmetered).
     #[must_use]
     pub fn metered(mut self, pool: Option<&Arc<QueryMemoryPool>>) -> Self {
-        self.account = pool.map(|pool| {
-            // lock: leaf (held only to count bytes; the pool is atomics)
-            Mutex::new(Account {
-                pool: Arc::clone(pool),
-                free: FREE_BYTES,
-                charged: 0,
-                peak_charged: 0,
-                exceeded: None,
-            })
-        });
+        self.account = pool.map(|pool| Account::new(Arc::clone(pool)));
         self
     }
 
@@ -360,18 +425,12 @@ impl Statement {
     /// accounting and timestamp (ADR-0082 lock-wait retries).
     #[must_use]
     pub fn fresh_for_retry(&self) -> Arc<Self> {
-        let pool = self.account.as_ref().map(|a| Arc::clone(&lock(a).pool));
-        Arc::new(Self {
-            account: pool.map(|pool| {
-                // lock: leaf (held only to count bytes; the pool is atomics)
-                Mutex::new(Account {
-                    pool,
-                    free: FREE_BYTES,
-                    charged: 0,
-                    peak_charged: 0,
-                    exceeded: None,
-                })
-            }),
+        let account = self
+            .account
+            .as_ref()
+            .map(|a| Account::with_free(Arc::clone(&a.pool), a.initial_free));
+        Self {
+            account,
             deadline: self.deadline,
             cancelled: self.cancelled.clone(),
             disconnected: self.disconnected.clone(),
@@ -391,7 +450,8 @@ impl Statement {
                 .unwrap_or_default(),
             #[cfg(feature = "testing")]
             cancel_failpoint: Arc::clone(&self.cancel_failpoint),
-        })
+        }
+        .into_arc()
     }
 
     /// This statement as the transaction layer holds it.
@@ -457,11 +517,10 @@ impl Statement {
     }
 
     fn check_memory(&self) -> Result<()> {
-        if let Some(account) = &self.account {
-            let account = lock(account);
-            if let Some((used, budget)) = account.exceeded {
-                return Err(Error::MemoryBudgetExceeded { used, budget });
-            }
+        if let Some(account) = &self.account
+            && let Some(&(used, budget)) = account.exceeded.get()
+        {
+            return Err(Error::MemoryBudgetExceeded { used, budget });
         }
         Ok(())
     }
@@ -477,14 +536,26 @@ impl Statement {
         let Some(account) = &self.account else {
             return Ok(None);
         };
-        let mut account = lock(account);
-        let moved = bytes.min(account.charged);
-        account.charged -= moved;
+        let mut cur = account.charged.load(Ordering::Relaxed);
+        let moved = loop {
+            let take = cur.min(bytes);
+            if take == 0 {
+                break 0;
+            }
+            match account.charged.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
         let mut reservation = MemoryReservation {
             pool: Arc::clone(&account.pool),
             bytes: moved,
         };
-        drop(account);
         reservation.resize(bytes)?;
         Ok(Some(reservation))
     }
@@ -492,13 +563,17 @@ impl Statement {
     /// The bytes charged so far beyond the free allowance.
     #[must_use]
     pub fn charged(&self) -> usize {
-        self.account.as_ref().map_or(0, |a| lock(a).charged)
+        self.account
+            .as_ref()
+            .map_or(0, |a| a.charged.load(Ordering::Relaxed))
     }
 
     /// Peak bytes charged by this statement against its [`QueryMemoryPool`].
     #[must_use]
     pub fn peak_charged(&self) -> usize {
-        self.account.as_ref().map_or(0, |a| lock(a).peak_charged)
+        self.account
+            .as_ref()
+            .map_or(0, |a| a.peak_charged.load(Ordering::Relaxed))
     }
 
     fn trip(&self, reason: &'static str) -> Error {
@@ -544,13 +619,17 @@ impl Statement {
 
 impl Drop for Statement {
     fn drop(&mut self) {
-        if let Some(account) = &self.account {
-            let mut account = lock(account);
-            let held = account.charged;
-            account.release(held);
+        if let Some(account) = &mut self.account {
+            let held = *account.charged.get_mut();
+            if held > 0 {
+                *account.charged.get_mut() = 0;
+                account.pool.sub_used(held);
+            }
+            let peak = *account.peak_charged.get_mut();
+            let free_left = *account.free.get_mut();
             rizzdb_core::profile::count(
                 rizzdb_core::profile::Counter::MemoryBytes,
-                (account.peak_charged + FREE_BYTES - account.free) as u64,
+                (peak + FREE_BYTES.saturating_sub(free_left)) as u64,
             );
         }
     }
@@ -597,7 +676,7 @@ impl Resources for Statement {
         self.check(false)?;
         let latch = self.speculative_depth.load(Ordering::Acquire) == 0;
         match &self.account {
-            Some(account) => lock(account).charge(bytes, latch),
+            Some(account) => account.charge(bytes, latch, true),
             None => Ok(()),
         }
     }
@@ -605,7 +684,7 @@ impl Resources for Statement {
     fn try_reserve(&self, bytes: usize) -> Result<bool> {
         self.check(false)?;
         match &self.account {
-            Some(account) => match lock(account).charge(bytes, false) {
+            Some(account) => match account.charge(bytes, false, true) {
                 Ok(()) => Ok(true),
                 Err(Error::MemoryBudgetExceeded { .. }) => Ok(false),
                 Err(e) => Err(e),
@@ -616,8 +695,35 @@ impl Resources for Statement {
 
     fn release(&self, bytes: usize) {
         if let Some(account) = &self.account {
-            lock(account).release(bytes);
+            account.release(bytes);
         }
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        if self.tripped.get().is_some()
+            || self
+                .cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        match &self.account {
+            Some(account) => account.charge(bytes, false, false).is_ok(),
+            None => true,
+        }
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        if let Some(account) = &self.account {
+            account.release(bytes);
+        }
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.pool.try_reclaim_for(bytes))
     }
 
     fn metered(&self) -> bool {
@@ -625,7 +731,11 @@ impl Resources for Statement {
     }
 
     fn remaining_bytes(&self) -> Option<usize> {
-        self.account.as_ref().map(|a| lock(a).remaining_bytes())
+        self.account.as_ref().map(Account::remaining_bytes)
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.tracked_resources()
     }
 
     fn tracked_resources(&self) -> SharedResources {
@@ -634,7 +744,7 @@ impl Resources for Statement {
         }
         self.account
             .as_ref()
-            .map(|a| lock(a).pool.tracked_resources())
+            .map(|a| a.pool.tracked_resources())
             .unwrap_or_default()
     }
 
@@ -678,10 +788,11 @@ pub(crate) fn system_utc_micros() -> i64 {
     i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
 }
 
-/// The statement entered on `txn`, or a new unmetered one entered until the guard drops.
+/// The statement entered on `txn`, or a new engine-metered one entered until the guard drops.
 pub(crate) fn ensure(txn: &rizzdb_txn::Txn<'_>) -> Option<rizzdb_txn::StatementGuard> {
     (!txn.statement().is_some()).then(|| {
-        let st = Arc::new(Statement::new());
+        let pool = QueryMemoryPool::from_manager(txn.memory_manager());
+        let st = pool.statement();
         let _ = st.rng.set(txn.random_u64_source());
         txn.enter_statement(st.shared())
     })
@@ -821,12 +932,33 @@ impl Resources for QueryMemoryPool {
         self.sub_used(bytes);
     }
 
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        self.try_add_used_no_reclaim(bytes).is_ok()
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.sub_used(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        if self.manager.soft_limit_exceeded(bytes as u64) {
+            self.manager.reclaim_for_soft_limit(bytes as u64);
+            true
+        } else {
+            false
+        }
+    }
+
     fn metered(&self) -> bool {
         true
     }
 
     fn remaining_bytes(&self) -> Option<usize> {
         Some(self.remaining_bytes())
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.tracked_resources()
     }
 
     fn tracked_resources(&self) -> SharedResources {
@@ -875,10 +1007,10 @@ impl QueryMemoryPool {
         SharedResources::new(Arc::clone(self) as Arc<dyn Resources + Send + Sync>)
     }
 
-    /// A new statement charging this pool.
+    /// A new statement charging this pool, with `self_weak` eagerly initialized.
     #[must_use]
     pub fn statement(self: &Arc<Self>) -> Arc<Statement> {
-        Arc::new(Statement::new().metered(Some(self)))
+        Statement::new().metered(Some(self)).into_arc()
     }
 
     /// The limit in bytes.
@@ -903,12 +1035,30 @@ impl QueryMemoryPool {
     }
 
     fn try_add_used(&self, bytes: usize) -> Result<()> {
+        match self.try_add_used_no_reclaim(bytes) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if self.manager.soft_limit_exceeded(bytes as u64) {
+                    self.manager.reclaim_for_soft_limit(bytes as u64);
+                    return self.try_add_used_no_reclaim(bytes);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn try_add_used_no_reclaim(&self, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let mut cur = self.used.load(Ordering::Relaxed);
         loop {
-            let next = cur.saturating_add(bytes);
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: usize::MAX,
+                    budget: self.limit,
+                });
+            };
             if next > self.limit {
                 return Err(Error::MemoryBudgetExceeded {
                     used: next,
@@ -928,15 +1078,6 @@ impl QueryMemoryPool {
             .manager
             .try_claim_bounded(rizzdb_core::MemoryClass::Query, b)
         {
-            if self.manager.soft_process_limit() > 0 {
-                self.manager.reclaim_for_soft_limit(b);
-                if self
-                    .manager
-                    .try_claim_bounded(rizzdb_core::MemoryClass::Query, b)
-                {
-                    return Ok(());
-                }
-            }
             self.used.fetch_sub(bytes, Ordering::Relaxed);
             return Err(self
                 .manager
@@ -949,9 +1090,24 @@ impl QueryMemoryPool {
         if bytes == 0 {
             return;
         }
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        let mut cur = self.used.load(Ordering::Relaxed);
+        let released = loop {
+            let take = cur.min(bytes);
+            if take == 0 {
+                return;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
         self.manager
-            .sub_bytes(rizzdb_core::MemoryClass::Query, bytes as u64);
+            .sub_bytes(rizzdb_core::MemoryClass::Query, released as u64);
     }
 
     /// The bytes the running queries hold.

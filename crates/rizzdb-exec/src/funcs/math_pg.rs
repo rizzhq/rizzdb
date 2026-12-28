@@ -738,7 +738,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                 }
                 out.push('}');
-                let parsed = rizzdb_core::Json::parse(&out).map(Value::Json);
+                let parsed =
+                    rizzdb_core::Json::parse_tracked(&out, rc.tracked_resources()).map(Value::Json);
                 drop(guard);
                 parsed
             }

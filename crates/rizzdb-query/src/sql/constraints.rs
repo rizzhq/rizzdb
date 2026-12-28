@@ -616,8 +616,8 @@ pub(super) fn build_table_constraints(
     checks: &[CheckConstraint],
     foreign_keys: Vec<ForeignKeyConstraint>,
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
+    statement: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<TableConstraints> {
-    let statement = crate::Statement::new();
     let mut bounds_map = BTreeMap::new();
     for (col_name, bound) in type_bounds {
         let pos = columns
@@ -698,7 +698,7 @@ pub(super) fn build_table_constraints(
                     });
                 }
                 bound
-                    .eval_constant(&statement)?
+                    .eval_constant(statement)?
                     .coerce_for_assignment(col.data_type)?
             };
             if sample != Value::Null && !col.data_type.admits(&sample) {

@@ -14,7 +14,7 @@ use rizzdb_core::{
 use rizzdb_sql::grouping::is_agg_func;
 use rizzdb_sql::{AggregatePlan, BoundProjection, BoundSelect, ExprType, PlanAgg, TypedExpr};
 
-use crate::agg::AggState;
+use crate::agg::{AggState, SoftCharge};
 use crate::aggregator::Aggregator;
 use crate::expr::Env;
 use crate::kernels::Layout;
@@ -1089,32 +1089,6 @@ enum RowsOutcome<'a> {
     Spill,
 }
 
-pub(crate) struct SoftCharge<'a, 'b> {
-    pub(crate) held: &'b mut Reservation<'a>,
-    pub(crate) hit: bool,
-}
-
-impl crate::agg::Charge for SoftCharge<'_, '_> {
-    fn metered(&self) -> bool {
-        self.held.resources().metered()
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if self.held.try_grow(bytes)? {
-            Ok(())
-        } else {
-            self.hit = true;
-            Err(Error::MemoryBudgetExceeded {
-                used: self.held.bytes().saturating_add(bytes),
-                budget: self.held.bytes(),
-            })
-        }
-    }
-}
-
 struct HeldBatches<'a> {
     rows: std::vec::IntoIter<ResultBatch>,
     _held: Reservation<'a>,
@@ -1156,12 +1130,14 @@ impl Iterator for FinishedGroupsIter<'_> {
                     break;
                 };
                 let mut row = key;
+                let mut finish_mem = Reservation::new(self.rc);
                 for s in states {
-                    match s.finish() {
+                    match s.finish(&mut finish_mem) {
                         Ok(v) => row.push(v),
                         Err(e) => return Some(Err(e)),
                     }
                 }
+                drop(finish_mem);
                 row
             };
             let rb = crate::spill::row_bytes(&row);
@@ -1607,7 +1583,7 @@ impl<'a> SortedAggIter<'a> {
 
         let mut out = key;
         for s in states {
-            out.push(s.finish()?);
+            out.push(s.finish(&mut held)?);
         }
         Ok(Some(out))
     }

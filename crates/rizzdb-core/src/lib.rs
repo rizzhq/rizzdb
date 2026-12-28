@@ -171,7 +171,8 @@ pub use json::{
     json_extract_index_text, json_extract_normalized_scalar, json_extract_normalized_typed,
     json_extract_raw, json_extract_scalar, json_extract_text, json_extract_typed, json_field_raw,
     json_field_text, json_flatten_scalars, json_for_each_indexable, json_for_each_scalar,
-    json_from_flat_object, json_to_scalar, normalize_json, reconstruct_json_row, shred_json_batch,
+    json_from_flat_object, json_to_scalar, normalize_json, normalize_json_tracked,
+    reconstruct_json_row, reconstruct_json_row_tracked, shred_json_batch, shred_json_batch_tracked,
     validate_json,
 };
 pub use key::{IndexColumn, IndexDelta, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};

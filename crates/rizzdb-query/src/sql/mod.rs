@@ -146,11 +146,8 @@ impl PreparedSql {
 
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
-        self.execute_with(
-            engine,
-            params,
-            &std::sync::Arc::new(crate::Statement::new()),
-        )
+        let statement = crate::QueryMemoryPool::from_manager(engine.memory_manager()).statement();
+        self.execute_with(engine, params, &statement)
     }
 
     /// [`Self::execute`] as `statement` (ADR-0080): its memory account, cancellation and time.
@@ -463,7 +460,8 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
 ///
 /// DML statements run in their own transaction and commit automatically.
 pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
-    execute_sql_with(engine, sql, &std::sync::Arc::new(crate::Statement::new()))
+    let statement = crate::QueryMemoryPool::from_manager(engine.memory_manager()).statement();
+    execute_sql_with(engine, sql, &statement)
 }
 
 /// [`execute_sql`] as `statement` (ADR-0080): its memory account, cancellation and time.

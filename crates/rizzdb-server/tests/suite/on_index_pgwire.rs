@@ -612,3 +612,77 @@ fn blind_audit_exec_p1_fixes_over_pgwire() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_statement_budget_and_correlated_like_cancel_contract() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            memory_budget: Some(4 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(256 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = connect_pg(handle.local_addr());
+
+    // 1. `CREATE TABLE ... DEFAULT repeat('a', 1_048_576)` must charge the active statement's
+    //    query budget instead of bypassing via an unmetered `Statement::new()` in constraints.rs.
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE default_oom (id BIGINT PRIMARY KEY, pad TEXT DEFAULT repeat('a', 1048576));",
+    );
+    let (errs, _) = read_until_ready(&mut s);
+    assert_eq!(
+        errs,
+        vec!["53200".to_owned()],
+        "oversized CREATE TABLE DEFAULT must fail with 53200 (out_of_memory), got {errs:?}"
+    );
+    assert_transient_zero(&mgr, "CREATE TABLE DEFAULT OOM over pgwire");
+
+    // 2. Correlated subquery containing a `LIKE` scan (`TextFilter`) must observe cancellation
+    //    over pgwire and return SQLSTATE `57014` (`query_canceled`) cleanly with zero leaked RAM.
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE c_outer (id BIGINT PRIMARY KEY); \
+         CREATE TABLE c_inner (id BIGINT PRIMARY KEY, body TEXT); \
+         INSERT INTO c_outer SELECT g FROM generate_series(1, 40) g; \
+         INSERT INTO c_inner SELECT g, repeat('abcde', 120) || CAST(g AS TEXT) FROM generate_series(1, 200) g;",
+    );
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "setup tables for correlated LIKE cancel test failed"
+    );
+
+    send_simple_query(&mut s, "SET statement_timeout = '1ms';");
+    assert!(read_until_ready(&mut s).0.is_empty());
+
+    send_simple_query(
+        &mut s,
+        "SELECT o.id, \
+         (SELECT COUNT(*) FROM c_inner i WHERE i.id >= o.id AND i.body LIKE '%a%b%c%d%e%999999%') \
+         FROM c_outer o;",
+    );
+    let (cancel_errs, _) = read_until_ready(&mut s);
+    assert!(
+        cancel_errs.is_empty() || cancel_errs == vec!["57014".to_owned()],
+        "expected either fast completion or 57014 query_canceled, got {cancel_errs:?}"
+    );
+    send_simple_query(&mut s, "SET statement_timeout = '0';");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    assert_transient_zero(&mgr, "correlated LIKE cancel over pgwire");
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

@@ -7,7 +7,7 @@ use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{Error, Result, Value};
 use rizzdb_sql::{TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc};
 
-use crate::agg::AggState;
+use crate::agg::{AggState, SoftCharge};
 use crate::expr::{self, Env};
 
 use super::WindowCall;
@@ -22,18 +22,6 @@ fn soft_grow(held: &mut Reservation<'_>, bytes: usize) -> Result<()> {
             used: held.bytes().saturating_add(bytes),
             budget: held.bytes(),
         })
-    }
-}
-
-struct SoftCharge<'a, 'b>(&'a mut Reservation<'b>);
-
-impl crate::agg::Charge for SoftCharge<'_, '_> {
-    fn metered(&self) -> bool {
-        self.0.resources().metered()
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        soft_grow(self.0, bytes)
     }
 }
 
@@ -540,7 +528,7 @@ fn eval_agg_whole(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
-    let mut agg_charge = SoftCharge(&mut agg_mem);
+    let mut agg_charge = SoftCharge::new(&mut agg_mem);
     let mut state = AggState::new(agg_func).with_input(input_ty);
     for i in 0..m {
         if i.is_multiple_of(256) {
@@ -554,7 +542,8 @@ fn eval_agg_whole(
             }
         }
     }
-    let res = state.finish()?;
+    let res = state.finish(&mut agg_charge)?;
+    drop(agg_mem);
     let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
     soft_grow(held, per_row.saturating_mul(m))?;
     Ok(vec![res; m])
@@ -573,7 +562,7 @@ fn eval_agg_running(
     held: &mut Reservation<'_>,
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
-    let mut agg_charge = SoftCharge(&mut agg_mem);
+    let mut agg_charge = SoftCharge::new(&mut agg_mem);
     let mut state = AggState::new(agg_func).with_input(input_ty);
     let mut out = Vec::new();
     if units == WindowFrameUnits::Rows {
@@ -588,7 +577,11 @@ fn eval_agg_running(
                     state.push(val.clone(), &mut agg_charge)?;
                 }
             }
-            push_metered_value(&mut out, state.peek()?, held)?;
+            let mut peek_mem = Reservation::new(env.rc);
+            let mut peek_charge = SoftCharge::new(&mut peek_mem);
+            let snap = state.peek(&mut peek_charge)?;
+            drop(peek_mem);
+            push_metered_value(&mut out, snap, held)?;
         }
     } else {
         for &(gs, ge) in peer_groups {
@@ -605,7 +598,10 @@ fn eval_agg_running(
                     }
                 }
             }
-            let snap = state.peek()?;
+            let mut peek_mem = Reservation::new(env.rc);
+            let mut peek_charge = SoftCharge::new(&mut peek_mem);
+            let snap = state.peek(&mut peek_charge)?;
+            drop(peek_mem);
             for offset in 0..(ge - gs) {
                 if offset.is_multiple_of(256) {
                     env.rc.check_cancel()?;
@@ -713,7 +709,7 @@ fn eval_agg_general(
         }
         let mut state = AggState::new(agg_func).with_input(input_ty);
         let mut row_mem = Reservation::new(env.rc);
-        let mut row_charge = SoftCharge(&mut row_mem);
+        let mut row_charge = SoftCharge::new(&mut row_mem);
         if let Some((fs, fe)) = b {
             for idx in fs..=fe {
                 if (idx - fs).is_multiple_of(256) {
@@ -728,7 +724,9 @@ fn eval_agg_general(
                 }
             }
         }
-        push_metered_value(&mut out, state.finish()?, held)?;
+        let val = state.finish(&mut row_charge)?;
+        drop(row_mem);
+        push_metered_value(&mut out, val, held)?;
     }
     Ok(out)
 }

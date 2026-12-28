@@ -348,12 +348,65 @@ impl<'a> VerifyCtx<'a> {
 
 struct VerifyResources {
     memory: std::sync::Arc<rizzdb_core::MemoryManager>,
-    guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
+    held: std::sync::atomic::AtomicU64,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
     #[cfg(feature = "testing")]
     failpoint: Option<std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>>,
     weak: std::sync::Weak<Self>,
+}
+
+impl VerifyResources {
+    fn try_claim_atomic(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let delta = bytes as u64;
+        if !self
+            .memory
+            .try_claim_bounded(rizzdb_core::MemoryClass::MaintenanceRecovery, delta)
+        {
+            return false;
+        }
+        self.held
+            .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    fn release_atomic(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = bytes as u64;
+        let mut cur = self.held.load(std::sync::atomic::Ordering::Relaxed);
+        let released = loop {
+            let take = cur.min(delta);
+            if take == 0 {
+                return;
+            }
+            match self.held.compare_exchange_weak(
+                cur,
+                cur - take,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.memory
+            .sub_bytes(rizzdb_core::MemoryClass::MaintenanceRecovery, released);
+    }
+}
+
+impl Drop for VerifyResources {
+    fn drop(&mut self) {
+        let held = *self.held.get_mut();
+        if held > 0 {
+            self.memory
+                .sub_bytes(rizzdb_core::MemoryClass::MaintenanceRecovery, held);
+        }
+    }
 }
 
 impl rizzdb_core::ctx::Resources for VerifyResources {
@@ -388,17 +441,46 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
         if bytes == 0 {
             return Ok(());
         }
-        let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.try_grow(bytes as u64) {
-            return Err(g.budget_exceeded_error(bytes as u64));
+        if self.try_claim_atomic(bytes) {
+            return Ok(());
         }
-        Ok(())
+        if self.try_reclaim_for(bytes) && self.try_claim_atomic(bytes) {
+            return Ok(());
+        }
+        Err(self
+            .memory
+            .budget_exceeded_error(rizzdb_core::MemoryClass::MaintenanceRecovery, bytes as u64))
     }
 
     fn release(&self, bytes: usize) {
-        if bytes > 0 {
-            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-            g.shrink(bytes as u64);
+        self.release_atomic(bytes);
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        if self
+            .closed
+            .as_ref()
+            .is_some_and(|c| c.load(rizzdb_sync::sync::Ordering::Acquire))
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
+        self.try_claim_atomic(bytes)
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.release_atomic(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        if self.memory.soft_limit_exceeded(bytes as u64) {
+            self.memory.reclaim_for_soft_limit(bytes as u64);
+            true
+        } else {
+            false
         }
     }
 
@@ -410,6 +492,10 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
             .memory
             .used(rizzdb_core::MemoryClass::MaintenanceRecovery);
         Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
+    }
+
+    fn statement(&self) -> rizzdb_core::ctx::SharedResources {
+        self.tracked_resources()
     }
 
     fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
@@ -454,14 +540,9 @@ fn enter_verify_statement_inner(
     >,
 ) -> crate::StatementGuard {
     let mem = std::sync::Arc::clone(memory);
-    let guard = rizzdb_core::MemoryGuard::empty(
-        std::sync::Arc::clone(&mem),
-        rizzdb_core::MemoryClass::MaintenanceRecovery,
-    );
     let res = std::sync::Arc::new_cyclic(|weak| VerifyResources {
         memory: mem,
-        // lock: leaf mutex protecting only this verification's local MemoryGuard
-        guard: std::sync::Mutex::new(guard),
+        held: std::sync::atomic::AtomicU64::new(0),
         cancel,
         closed,
         #[cfg(feature = "testing")]
@@ -1155,5 +1236,74 @@ impl EngineInner {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod verify_resources_tests {
+    use super::*;
+    use rizzdb_core::ctx::Resources;
+    use rizzdb_core::{MemoryClass, MemoryManager, MemoryShares, TrackedVec};
+
+    #[test]
+    fn verify_resources_lock_free_contract() {
+        let shares = MemoryShares::from_budget(64 * 1024).with_maintenance_recovery(4_096);
+        let mgr = MemoryManager::with_shares(64 * 1024, shares);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = std::sync::Arc::new(rizzdb_sync::sync::AtomicBool::new(false));
+        let res = std::sync::Arc::new_cyclic(|weak| VerifyResources {
+            memory: std::sync::Arc::clone(&mgr),
+            held: std::sync::atomic::AtomicU64::new(0),
+            cancel: Some(std::sync::Arc::clone(&cancel)),
+            closed: Some(std::sync::Arc::clone(&closed)),
+            #[cfg(feature = "testing")]
+            failpoint: None,
+            weak: weak.clone(),
+        });
+
+        // `statement()` and `tracked_resources()` must return non-default handles backed by self.
+        assert!(res.statement().is_some());
+        assert!(res.tracked_resources().is_some());
+        assert!(res.metered());
+        assert_eq!(res.remaining_bytes(), Some(4_096));
+
+        // Direct reserve/release + over-release safety.
+        res.reserve(1_024).unwrap();
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 1_024);
+        assert!(matches!(
+            res.reserve(4_000),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 1_024);
+        res.release(5_000); // saturating against held
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+
+        // Lock-free TrackedVec admission and drop refund.
+        {
+            let mut tv: TrackedVec<u8> = TrackedVec::new_query(res.tracked_resources());
+            tv.try_reserve_exact(1_024).unwrap();
+            assert!(mgr.used(MemoryClass::MaintenanceRecovery) >= 1_024);
+            assert!(tv.try_reserve_exact(8_192).is_err());
+        }
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+
+        // Cancel & closed flags propagate through check_cancel, statement(), and try_claim_lock_free.
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            res.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            res.statement().check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(!res.try_claim_lock_free(16));
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+
+        // Drop refunds any unreleased bytes cleanly.
+        res.reserve(512).unwrap();
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 512);
+        drop(res);
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
     }
 }

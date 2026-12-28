@@ -14,16 +14,18 @@ struct QueryCtxBudget {
     used: AtomicUsize,
     cancelled: AtomicBool,
     statement: SharedResources,
+    micros: OnceLock<i64>,
     weak: Weak<Self>,
 }
 
 impl QueryCtxBudget {
-    fn new(limit: usize, statement: SharedResources) -> Arc<Self> {
+    fn new(limit: usize, statement: SharedResources, micros: Option<i64>) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             limit,
             used: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             statement,
+            micros: micros.map_or_else(OnceLock::new, OnceLock::from),
             weak: weak.clone(),
         })
     }
@@ -47,6 +49,28 @@ impl QueryCtxBudget {
             }
         }
     }
+
+    fn sub_local(&self, bytes: usize) -> usize {
+        if bytes == 0 {
+            return 0;
+        }
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let take = cur.min(bytes);
+            if take == 0 {
+                return 0;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return take,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 impl Resources for QueryCtxBudget {
@@ -60,9 +84,7 @@ impl Resources for QueryCtxBudget {
     }
 
     fn reserve(&self, bytes: usize) -> Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return self.check_cancel();
-        }
+        self.check_cancel()?;
         if let Err(used) = self.try_add_local(bytes) {
             return Err(Error::MemoryBudgetExceeded {
                 used,
@@ -70,27 +92,25 @@ impl Resources for QueryCtxBudget {
             });
         }
         if let Err(e) = self.statement.get().reserve(bytes) {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            let _ = self.sub_local(bytes);
             return Err(e);
         }
         Ok(())
     }
 
     fn try_reserve(&self, bytes: usize) -> Result<bool> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            self.check_cancel()?;
-        }
+        self.check_cancel()?;
         if self.try_add_local(bytes).is_err() {
             return Ok(false);
         }
         match self.statement.get().try_reserve(bytes) {
             Ok(true) => Ok(true),
             Ok(false) => {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                let _ = self.sub_local(bytes);
                 Ok(false)
             }
             Err(e) => {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                let _ = self.sub_local(bytes);
                 Err(e)
             }
         }
@@ -100,8 +120,37 @@ impl Resources for QueryCtxBudget {
         if bytes == 0 {
             return;
         }
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = self.sub_local(bytes);
         self.statement.get().release(bytes);
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.try_add_local(bytes).is_err() {
+            return false;
+        }
+        if !self.statement.get().try_claim_lock_free(bytes) {
+            let _ = self.sub_local(bytes);
+            return false;
+        }
+        true
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self.sub_local(bytes);
+        self.statement.get().release_lock_free(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.statement.get().try_reclaim_for(bytes)
     }
 
     fn metered(&self) -> bool {
@@ -118,7 +167,11 @@ impl Resources for QueryCtxBudget {
     }
 
     fn statement(&self) -> SharedResources {
-        self.statement.clone()
+        if self.statement.is_some() {
+            self.statement.clone()
+        } else {
+            self.tracked_resources()
+        }
     }
 
     fn tracked_resources(&self) -> SharedResources {
@@ -129,7 +182,11 @@ impl Resources for QueryCtxBudget {
     }
 
     fn statement_micros(&self) -> i64 {
-        self.statement.get().statement_micros()
+        if let Some(&m) = self.micros.get() {
+            m
+        } else {
+            self.statement.get().statement_micros()
+        }
     }
 
     fn random_u64(&self) -> u64 {
@@ -166,7 +223,7 @@ impl QueryCtx {
     #[must_use]
     pub fn new(limit: usize, micros: i64) -> Self {
         Self {
-            budget: QueryCtxBudget::new(limit, SharedResources::default()),
+            budget: QueryCtxBudget::new(limit, SharedResources::default(), Some(micros)),
             max_scan_batch: AtomicUsize::new(0),
             micros: OnceLock::from(micros),
             clock: None,
@@ -178,7 +235,7 @@ impl QueryCtx {
     #[must_use]
     pub fn over(statement: SharedResources) -> Self {
         Self {
-            budget: QueryCtxBudget::new(usize::MAX, statement),
+            budget: QueryCtxBudget::new(usize::MAX, statement, None),
             max_scan_batch: AtomicUsize::new(0),
             micros: OnceLock::new(),
             clock: None,
@@ -234,6 +291,18 @@ impl Resources for QueryCtx {
 
     fn release(&self, bytes: usize) {
         self.budget.release(bytes);
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        self.budget.try_claim_lock_free(bytes)
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.budget.release_lock_free(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.budget.try_reclaim_for(bytes)
     }
 
     fn metered(&self) -> bool {
@@ -313,6 +382,18 @@ impl Resources for SoftResources<'_> {
         self.0.release(bytes);
     }
 
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        self.0.try_claim_lock_free(bytes)
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.0.release_lock_free(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.0.try_reclaim_for(bytes)
+    }
+
     fn metered(&self) -> bool {
         self.0.metered()
     }
@@ -355,5 +436,76 @@ impl Resources for SoftResources<'_> {
 
     fn exit_speculative_raw(&self) {
         self.0.exit_speculative_raw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::TrackedVec;
+
+    #[test]
+    fn query_ctx_budget_and_soft_resources_contract() {
+        let ctx = QueryCtx::new(256, 123_456);
+        assert!(ctx.metered());
+        assert_eq!(ctx.remaining_bytes(), Some(256));
+        assert_eq!(ctx.statement_micros(), 123_456);
+
+        // `QueryCtx::new().statement()` carries the local budget, micros, and cancel flag rather
+        // than dropping back to an unmetered `SharedResources::default()`.
+        let st = ctx.statement();
+        assert!(st.is_some());
+        assert!(st.get().metered());
+        assert_eq!(st.get().remaining_bytes(), Some(256));
+        assert_eq!(st.get().statement_micros(), 123_456);
+
+        // Direct reserve/release round-trip through QueryCtx and QueryCtxBudget.
+        ctx.reserve(100).unwrap();
+        assert_eq!(ctx.used(), 100);
+        assert_eq!(ctx.remaining_bytes(), Some(156));
+        assert!(!ctx.try_reserve(200).unwrap());
+        assert_eq!(ctx.used(), 100);
+
+        // SoftResources routes reserve through try_reserve without latching failure.
+        let soft = SoftResources(&ctx);
+        assert!(soft.metered());
+        assert_eq!(soft.remaining_bytes(), Some(156));
+        assert_eq!(soft.statement_micros(), 123_456);
+        assert!(matches!(
+            soft.reserve(200),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        ctx.check_cancel().unwrap();
+        soft.reserve(56).unwrap();
+        assert_eq!(ctx.used(), 156);
+        soft.release(56);
+        assert_eq!(ctx.used(), 100);
+
+        // Lock-free TrackedVec admission and release via QueryCtx::tracked_resources().
+        {
+            let mut tv: TrackedVec<u8> = TrackedVec::new_query(ctx.tracked_resources());
+            tv.try_reserve_exact(64).unwrap();
+            assert!(ctx.used() >= 164);
+            assert!(tv.try_reserve_exact(512).is_err());
+        }
+        assert_eq!(ctx.used(), 100);
+        ctx.release(100);
+        assert_eq!(ctx.used(), 0);
+
+        // Cancellation propagates through both QueryCtx, QueryCtxBudget (`statement()`), and SoftResources.
+        ctx.cancel();
+        assert!(matches!(
+            ctx.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            st.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            soft.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(!ctx.try_claim_lock_free(8));
     }
 }
