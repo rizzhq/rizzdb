@@ -7,6 +7,6 @@ Documentation is organized by audience:
 - **[Engine Internals (`internals/`)](internals/README.md)** — for database engineers exploring how
   RizzDB works under the hood, how it is verified, and how to contribute.
 - **[Project Governance (`project/`)](project/roadmap.md)** — active roadmap, development process,
-  subsystem readiness scorecard, reference database study map, and benchmarking guide.
+  [project health scorecard](project/health.md), reference database study map, and benchmarking guide.
 - **[Records & History (`records/`)](records/README.md)** — ADRs, issues, milestones, independent
   reviews, benchmark reports, and historical archive.

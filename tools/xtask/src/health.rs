@@ -7,7 +7,7 @@
 //! and struct-field/call-site `VfsReadFile` tracking, paired with `proc-macro2` 60-token
 //! normalized shingling for DRY clone detection.
 //!
-//! See `docs/project/readiness-rubric.md` for the BARS 1–10 rubric paired with this telemetry.
+//! See `docs/project/health.md` for the continuous Project Health rubric paired with this telemetry.
 
 use crate::count::{SUPPORT_FILES, test_files, working_tree_rust_files};
 use crate::tokens::{Kind, Tok, lex};
@@ -15,6 +15,7 @@ use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::process::Command;
 use syn::visit::{self, Visit};
 
 const CORE_CRATES: &[&str] = &[
@@ -310,8 +311,8 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
 ];
 
 pub(crate) enum HealthMode {
-    Markdown,
-    Json,
+    Markdown { since: Option<String> },
+    Json { since: Option<String> },
     Subsystem(String),
     Check,
     CheckCoverage,
@@ -1397,6 +1398,15 @@ struct SubsystemReport {
     oracles: [&'static str; 7],
     oracle_gaps: usize,
     det_struct: f64,
+    prep_findings: usize,
+    soundness: Option<f64>,
+    design: Option<f64>,
+    reviewed_commit: Option<String>,
+    review_doc: Option<String>,
+    review_churn_lines: Option<usize>,
+    review_churn_pct: Option<f64>,
+    review_due: bool,
+    status: &'static str,
     top_files: Vec<(String, usize, usize)>,
     top_fns_loc: Vec<(String, String, usize, usize, usize)>,
     top_fns_cog: Vec<(String, String, usize, usize, usize)>,
@@ -1405,9 +1415,230 @@ struct SubsystemReport {
 struct FullReport {
     subsystems: Vec<SubsystemReport>,
     top_clone_pairs: Vec<(String, String, usize)>,
+    review_churn_threshold_pct: f64,
+    churn_since_override: Option<String>,
 }
 
-fn build_report(root: &Path) -> Result<FullReport, String> {
+const BASELINE_REL_PATH: &str = "docs/project/health-baseline.json";
+const HEALTH_DOC_REL_PATH: &str = "docs/project/health.md";
+const CODE_FINDINGS_REL_PATH: &str = "docs/project/code-findings.md";
+const HEALTH_DOC_BEGIN_MARKER: &str = "<!-- BEGIN GENERATED SUBSYSTEM SCORECARD -->";
+const HEALTH_DOC_END_MARKER: &str = "<!-- END GENERATED SUBSYSTEM SCORECARD -->";
+const DET_STRUCT_TOLERANCE: f64 = 0.2;
+const DEFAULT_REVIEW_CHURN_THRESHOLD_PCT: f64 = 25.0;
+
+#[derive(Clone, Debug, PartialEq)]
+struct BaselineEntry {
+    det_struct: f64,
+    big_files: usize,
+    direct_vfs_handles: usize,
+    mem_bounded: usize,
+    soundness: f64,
+    design: f64,
+    reviewed_commit: String,
+    review_doc: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BaselineFile {
+    det_struct_tolerance: f64,
+    review_churn_threshold_pct: f64,
+    subsystems: BTreeMap<String, BaselineEntry>,
+}
+
+fn derive_status(
+    soundness: Option<f64>,
+    design: Option<f64>,
+    det_struct: f64,
+    prep_findings: usize,
+) -> &'static str {
+    if let (Some(s), Some(d)) = (soundness, design) {
+        if s < 6.0 && d < 5.5 {
+            "Rewrite"
+        } else if s < 7.0 {
+            "Harden"
+        } else if d < 7.0 || det_struct < 5.5 || prep_findings > 0 {
+            "Prep on touch"
+        } else {
+            "Healthy"
+        }
+    } else if det_struct < 5.5 || prep_findings > 0 {
+        "Prep on touch"
+    } else {
+        "Healthy"
+    }
+}
+
+fn parse_prep_findings(raw: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    let mut in_prep = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            in_prep = heading.trim() == "Prep on touch";
+            continue;
+        }
+        if !in_prep {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        if let Some(open) = rest.find('[')
+            && let Some(close_rel) = rest[open + 1..].find(']')
+        {
+            let slug = rest[open + 1..open + 1 + close_rel].trim();
+            if !slug.is_empty() {
+                *counts.entry(slug.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn load_prep_findings(root: &Path) -> BTreeMap<String, usize> {
+    let path = root.join(CODE_FINDINGS_REL_PATH);
+    std::fs::read_to_string(path)
+        .map(|raw| parse_prep_findings(&raw))
+        .unwrap_or_default()
+}
+
+fn is_test_only_path(rel: &str, test_set: &HashSet<&str>) -> bool {
+    if test_set.contains(rel) {
+        return true;
+    }
+    rel.contains("/tests/")
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("_test.rs")
+        || rel.ends_with("/tests.rs")
+        || rel.ends_with("/test.rs")
+}
+
+fn classify_prod_diff_path(rel: &str, test_set: &HashSet<&str>) -> Option<&'static str> {
+    if !rel.ends_with(".rs") || is_support_file(rel) || is_test_only_path(rel, test_set) {
+        return None;
+    }
+    classify_subsystem(rel)
+}
+
+/// Parses `git diff --numstat -z -M` output into changed line counts (`sum(max(add, del))`)
+/// per core subsystem.
+fn parse_git_numstat_z(bytes: &[u8], test_set: &HashSet<&str>) -> BTreeMap<&'static str, usize> {
+    let mut out = BTreeMap::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(nul_rel) = bytes[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let entry = &bytes[i..i + nul_rel];
+        i += nul_rel + 1;
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(header) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let mut parts = header.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path_part)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (old_path, new_path) = if path_part.is_empty() {
+            // Rename/copy record: followed by two NUL-terminated paths (old, then new).
+            let Some(old_end) = bytes[i..].iter().position(|&b| b == 0) else {
+                break;
+            };
+            let old = std::str::from_utf8(&bytes[i..i + old_end]).unwrap_or("");
+            i += old_end + 1;
+            let Some(new_end) = bytes[i..].iter().position(|&b| b == 0) else {
+                break;
+            };
+            let new = std::str::from_utf8(&bytes[i..i + new_end]).unwrap_or("");
+            i += new_end + 1;
+            (Some(old), new)
+        } else {
+            (None, path_part)
+        };
+        let (Ok(added), Ok(deleted)) = (add_s.parse::<usize>(), del_s.parse::<usize>()) else {
+            continue;
+        };
+        let changed = added.max(deleted);
+        if changed == 0 {
+            continue;
+        }
+        let slug = classify_prod_diff_path(new_path, test_set)
+            .or_else(|| old_path.and_then(|p| classify_prod_diff_path(p, test_set)));
+        if let Some(slug) = slug {
+            *out.entry(slug).or_insert(0) += changed;
+        }
+    }
+    out
+}
+
+fn git_churn_by_subsystem(
+    root: &Path,
+    rev: &str,
+    test_set: &HashSet<&str>,
+    strict: bool,
+) -> Result<Option<BTreeMap<&'static str, usize>>, String> {
+    let verify = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("cat-file")
+        .arg("-e")
+        .arg(format!("{rev}^{{commit}}"))
+        .output()
+        .map_err(|e| format!("git cat-file failed: {e}"))?;
+    if !verify.status.success() {
+        if strict {
+            return Err(format!(
+                "git revision `{rev}` is not present in local history (fetch more history or pass a reachable commit)"
+            ));
+        }
+        return Ok(None);
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            &format!("{rev}..HEAD"),
+            "--",
+            "crates",
+        ])
+        .output()
+        .map_err(|e| format!("git diff --numstat failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if strict {
+            return Err(format!("git diff {rev}..HEAD failed: {}", stderr.trim()));
+        }
+        return Ok(None);
+    }
+    Ok(Some(parse_git_numstat_z(&output.stdout, test_set)))
+}
+
+fn load_optional_baseline(root: &Path) -> Result<Option<BaselineFile>, String> {
+    let path = root.join(BASELINE_REL_PATH);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_baseline(&raw).map(Some)
+}
+
+fn build_report(
+    root: &Path,
+    since_override: Option<&str>,
+    compute_churn: bool,
+) -> Result<FullReport, String> {
+    let tracked = working_tree_rust_files(root)?;
+    let test_set: HashSet<&str> = test_files(&tracked).into_iter().collect();
     let prod_files = collect_prod_files(root)?;
     let mut metrics = Vec::with_capacity(prod_files.len());
     for (rel, sub) in &prod_files {
@@ -1417,6 +1648,25 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
         metrics.push(fm);
     }
     let (dup_pcts, top_clone_pairs) = compute_clones(&metrics, SHINGLE_LEN);
+
+    let baseline = load_optional_baseline(root)?;
+    let threshold_pct = baseline
+        .as_ref()
+        .map_or(DEFAULT_REVIEW_CHURN_THRESHOLD_PCT, |b| {
+            b.review_churn_threshold_pct
+        });
+    let prep_counts = load_prep_findings(root);
+
+    let mut churn_cache: HashMap<String, Option<BTreeMap<&'static str, usize>>> = HashMap::new();
+    let override_churn = if compute_churn {
+        if let Some(rev) = since_override {
+            Some(git_churn_by_subsystem(root, rev, &test_set, true)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut by_sub: BTreeMap<&'static str, Vec<&FileMetrics>> = BTreeMap::new();
     for fm in &metrics {
@@ -1486,6 +1736,38 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             oracle_gaps,
         );
 
+        let base_entry = baseline.as_ref().and_then(|b| b.subsystems.get(sub.slug));
+        let soundness = base_entry.map(|e| e.soundness);
+        let design = base_entry.map(|e| e.design);
+        let reviewed_commit = base_entry.map(|e| e.reviewed_commit.clone());
+        let review_doc = base_entry.map(|e| e.review_doc.clone());
+        let prep_findings = prep_counts.get(sub.slug).copied().unwrap_or(0);
+
+        let review_churn_lines = if !compute_churn {
+            None
+        } else if let Some(ref map_opt) = override_churn {
+            map_opt
+                .as_ref()
+                .map(|m| m.get(sub.slug).copied().unwrap_or(0))
+        } else if let Some(commit) = reviewed_commit.as_deref() {
+            if !churn_cache.contains_key(commit) {
+                let map_opt = git_churn_by_subsystem(root, commit, &test_set, false)?;
+                churn_cache.insert(commit.to_owned(), map_opt);
+            }
+            churn_cache
+                .get(commit)
+                .and_then(Option::as_ref)
+                .map(|m| m.get(sub.slug).copied().unwrap_or(0))
+        } else {
+            None
+        };
+
+        #[allow(clippy::cast_precision_loss)]
+        let review_churn_pct =
+            review_churn_lines.map(|lines| round1(100.0 * lines as f64 / prod_loc.max(1) as f64));
+        let review_due = review_churn_pct.is_some_and(|pct| pct + 1e-9 >= threshold_pct);
+        let status = derive_status(soundness, design, det_struct, prep_findings);
+
         let mut top_files: Vec<(String, usize, usize)> = fms
             .iter()
             .map(|f| (f.rel.clone(), f.prod_loc, f.panics))
@@ -1528,6 +1810,15 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             oracles,
             oracle_gaps,
             det_struct,
+            prep_findings,
+            soundness,
+            design,
+            reviewed_commit,
+            review_doc,
+            review_churn_lines,
+            review_churn_pct,
+            review_due,
+            status,
             top_files,
             top_fns_loc,
             top_fns_cog,
@@ -1537,7 +1828,37 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
     Ok(FullReport {
         subsystems,
         top_clone_pairs,
+        review_churn_threshold_pct: threshold_pct,
+        churn_since_override: since_override.map(str::to_owned),
     })
+}
+
+fn fmt_score_opt(v: Option<f64>) -> String {
+    v.map_or_else(|| "—".to_owned(), |s| format!("{s:.1}"))
+}
+
+fn fmt_churn(r: &SubsystemReport) -> String {
+    match r.review_churn_pct {
+        Some(pct) if r.review_due => format!("**{pct:.1}%**"),
+        Some(pct) => format!("{pct:.1}%"),
+        None if r.reviewed_commit.is_some() => "shallow".to_owned(),
+        None => "—".to_owned(),
+    }
+}
+
+fn fmt_status_cell(r: &SubsystemReport) -> String {
+    if r.review_due {
+        format!("**{}** · *Review due*", r.status)
+    } else {
+        format!("**{}**", r.status)
+    }
+}
+
+fn review_link_from_project_doc(commit: &str, review_doc: &str) -> String {
+    let rel = review_doc
+        .strip_prefix("docs/")
+        .map_or_else(|| review_doc.to_owned(), |rest| format!("../{rest}"));
+    format!("[`{commit}`]({rel})")
 }
 
 fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, String> {
@@ -1563,15 +1884,22 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "### Subsystem Deterministic Health Report (syn AST + 60-token DRY)\n"
+        "### Subsystem Project Health Report (syn AST + 60-token DRY + Review Freshness)\n"
+    );
+    if let Some(ref rev) = report.churn_since_override {
+        let _ = writeln!(
+            out,
+            "_Churn measured since `{rev}` (review threshold: {:.0}%)._\n",
+            report.review_churn_threshold_pct
+        );
+    }
+    let _ = writeln!(
+        out,
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS / MemBnd | Oracle gaps | Det-Struct | Sound | Design | Prep | Churn | Status |"
     );
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | Panics | VFS Hdl | MemBnd | Oracle gaps | Det-Struct |"
-    );
-    let _ = writeln!(
-        out,
-        "| --- | ---: | :---: | --- | :---: | :---: | :---: | ---: | ---: | ---: | :---: | :---: |"
+        "| --- | ---: | :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :--- |"
     );
     for r in &rows {
         let max_name = Path::new(&r.max_file_rel)
@@ -1580,7 +1908,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             .unwrap_or("-");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | {} | {} | **{:.1}** |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | {} | {} | {} | {} | {} |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -1594,11 +1922,15 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             r.fns_high_cog,
             r.dup_intra_pct,
             r.dup_cross_pct,
-            r.panics,
             r.direct_vfs_handles,
             r.mem_bounded,
             r.oracle_gaps,
             r.det_struct,
+            fmt_score_opt(r.soundness),
+            fmt_score_opt(r.design),
+            r.prep_findings,
+            fmt_churn(r),
+            fmt_status_cell(r),
         );
     }
 
@@ -1608,24 +1940,67 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         let tot_big: usize = rows.iter().map(|r| r.big_files).sum();
         let tot_fns100: usize = rows.iter().map(|r| r.fns_gt_100).sum();
         let tot_high_cog: usize = rows.iter().map(|r| r.fns_high_cog).sum();
-        let tot_panics: usize = rows.iter().map(|r| r.panics).sum();
         let tot_vfs: usize = rows.iter().map(|r| r.direct_vfs_handles).sum();
         let tot_mem_bnd: usize = rows.iter().map(|r| r.mem_bounded).sum();
         let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
+        let tot_prep: usize = rows.iter().map(|r| r.prep_findings).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | **{}** | **{}** | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{} / {}** | **{}** | — | — | — | **{}** | — | — |",
             CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
             tot_big,
             tot_fns100,
             tot_high_cog,
-            tot_panics,
             tot_vfs,
             tot_mem_bnd,
             tot_gaps,
+            tot_prep,
         );
+
+        let due: Vec<&SubsystemReport> = rows.iter().copied().filter(|r| r.review_due).collect();
+        let shallow: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.review_churn_pct.is_none() && r.reviewed_commit.is_some())
+            .map(|r| r.slug)
+            .collect();
+        let _ = writeln!(
+            out,
+            "\n### Scoped Review Candidates (churn >= {:.0}%)\n",
+            report.review_churn_threshold_pct
+        );
+        if due.is_empty() {
+            let _ = writeln!(
+                out,
+                "None (all measured subsystems are below the {:.0}% churn threshold).",
+                report.review_churn_threshold_pct
+            );
+        } else {
+            for r in &due {
+                let pct = r.review_churn_pct.unwrap_or(0.0);
+                let lines = r.review_churn_lines.unwrap_or(0);
+                let commit = r.reviewed_commit.as_deref().unwrap_or("—");
+                let _ = writeln!(
+                    out,
+                    "- `{}` ({}): **{pct:.1}%** churn ({} lines) since `{}` (Soundness {}, Design {})",
+                    r.slug,
+                    r.title,
+                    fmt_commas(lines),
+                    report.churn_since_override.as_deref().unwrap_or(commit),
+                    fmt_score_opt(r.soundness),
+                    fmt_score_opt(r.design),
+                );
+            }
+        }
+        if !shallow.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n_Shallow history note: reviewed commit not in local git history for `{}` — run `git fetch --unshallow` for cumulative review churn, or `cargo xtask health --since <milestone-base-commit>` for milestone-scoped churn._",
+                shallow.join("`, `")
+            );
+        }
+
         let _ = writeln!(
             out,
             "\n### Oracle Coverage Matrix (`Y` verified, `.` applicable gap, `-` N/A)\n"
@@ -1650,6 +2025,16 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             }
         }
     } else if let Some(r) = rows.first() {
+        if let (Some(commit), Some(doc)) = (r.reviewed_commit.as_deref(), r.review_doc.as_deref()) {
+            let _ = writeln!(
+                out,
+                "\n#### Independent Review Anchor for `{}`\n- Last review: `{commit}` (`{doc}`), Soundness {}, Design {}, Churn: {}",
+                r.slug,
+                fmt_score_opt(r.soundness),
+                fmt_score_opt(r.design),
+                fmt_churn(r),
+            );
+        }
         let _ = writeln!(out, "\n#### Largest production files in `{}`", r.slug);
         for (rel, loc, panics) in &r.top_files {
             let _ = writeln!(
@@ -1671,6 +2056,91 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             let _ = writeln!(out, "- `{rel}:{line}` `{name}` — {loc} LOC (cog={cog})");
         }
     }
+    Ok(out)
+}
+
+fn format_health_doc_section(report: &FullReport) -> String {
+    let mut out = String::new();
+    let tot_loc: usize = report.subsystems.iter().map(|r| r.prod_loc).sum();
+    let tot_gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
+    let _ = writeln!(
+        out,
+        "Measured via `cargo xtask health` (`syn` AST + 60-token DRY; `{}` core prod LOC, `{tot_gaps}` open oracle gaps), paired with independent blind review calibrations in [`docs/project/health-baseline.json`](health-baseline.json) and deferred debt in [Code & Architectural Findings](code-findings.md). Run `cargo xtask health` or `cargo xtask health --since <milestone-base>` for live per-subsystem review churn.\n",
+        fmt_commas(tot_loc),
+    );
+    let _ = writeln!(
+        out,
+        "| Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | VFS / MemBnd | Oracle gaps | `Det-Struct` | `Soundness` | `Design` | Prep | Last review | Status |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | :---: | :--- |"
+    );
+    for r in &report.subsystems {
+        let rev_cell = match (r.reviewed_commit.as_deref(), r.review_doc.as_deref()) {
+            (Some(commit), Some(doc)) => review_link_from_project_doc(commit, doc),
+            (Some(commit), None) => format!("`{commit}`"),
+            _ => "—".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` {} | {} | {} ({}) | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | **{}** | **{}** | {} | {} | **{}** |",
+            r.slug,
+            r.title,
+            fmt_commas(r.prod_loc),
+            r.files,
+            r.big_files,
+            r.p95_fn_loc,
+            r.fns_gt_100,
+            r.p95_cog,
+            r.fns_high_cog,
+            r.dup_intra_pct,
+            r.dup_cross_pct,
+            r.direct_vfs_handles,
+            r.mem_bounded,
+            r.oracle_gaps,
+            r.det_struct,
+            fmt_score_opt(r.soundness),
+            fmt_score_opt(r.design),
+            r.prep_findings,
+            rev_cell,
+            r.status,
+        );
+    }
+
+    if !report.top_clone_pairs.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Top Measured DRY Clone Pairs (60-token normalized shingles)\n"
+        );
+        let _ = writeln!(out, "| File A | File B | Shared shingles |");
+        let _ = writeln!(out, "| --- | --- | ---: |");
+        for (a, b, c) in report.top_clone_pairs.iter().take(7) {
+            let _ = writeln!(out, "| `{a}` | `{b}` | {} |", fmt_commas(*c));
+        }
+    }
+    out
+}
+
+fn replace_generated_section(doc: &str, generated: &str) -> Result<String, String> {
+    let Some(begin_pos) = doc.find(HEALTH_DOC_BEGIN_MARKER) else {
+        return Err(format!(
+            "{HEALTH_DOC_REL_PATH} is missing `{HEALTH_DOC_BEGIN_MARKER}`"
+        ));
+    };
+    let after_begin = begin_pos + HEALTH_DOC_BEGIN_MARKER.len();
+    let Some(end_rel) = doc[after_begin..].find(HEALTH_DOC_END_MARKER) else {
+        return Err(format!(
+            "{HEALTH_DOC_REL_PATH} is missing `{HEALTH_DOC_END_MARKER}`"
+        ));
+    };
+    let end_pos = after_begin + end_rel;
+    let mut out = String::with_capacity(doc.len() + generated.len());
+    out.push_str(&doc[..after_begin]);
+    out.push('\n');
+    out.push_str(generated.trim_end());
+    out.push('\n');
+    out.push_str(&doc[end_pos..]);
     Ok(out)
 }
 
@@ -1707,6 +2177,15 @@ fn format_json(report: &FullReport) -> Result<String, String> {
                 "oracles": oracles,
                 "oracle_gaps": r.oracle_gaps,
                 "det_struct": r.det_struct,
+                "prep_findings": r.prep_findings,
+                "soundness": r.soundness,
+                "design": r.design,
+                "reviewed_commit": r.reviewed_commit,
+                "review_doc": r.review_doc,
+                "review_churn_lines": r.review_churn_lines,
+                "review_churn_pct": r.review_churn_pct,
+                "review_due": r.review_due,
+                "status": r.status,
             })
         })
         .collect();
@@ -1715,7 +2194,16 @@ fn format_json(report: &FullReport) -> Result<String, String> {
         .iter()
         .map(|(a, b, c)| json!({"file_a": a, "file_b": b, "shared_shingles": c}))
         .collect();
+    let review_candidates: Vec<&str> = report
+        .subsystems
+        .iter()
+        .filter(|r| r.review_due)
+        .map(|r| r.slug)
+        .collect();
     let payload = json!({
+        "review_churn_threshold_pct": report.review_churn_threshold_pct,
+        "churn_since_override": report.churn_since_override,
+        "review_candidates": review_candidates,
         "subsystems": subs,
         "top_clone_pairs": pairs,
         "totals": {
@@ -1731,20 +2219,10 @@ fn format_json(report: &FullReport) -> Result<String, String> {
             "direct_vfs_handles": report.subsystems.iter().map(|r| r.direct_vfs_handles).sum::<usize>(),
             "mem_bounded": report.subsystems.iter().map(|r| r.mem_bounded).sum::<usize>(),
             "oracle_gaps": report.subsystems.iter().map(|r| r.oracle_gaps).sum::<usize>(),
+            "prep_findings": report.subsystems.iter().map(|r| r.prep_findings).sum::<usize>(),
         },
     });
     serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))
-}
-
-const BASELINE_REL_PATH: &str = "docs/project/health-baseline.json";
-const DET_STRUCT_TOLERANCE: f64 = 0.2;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BaselineEntry {
-    det_struct: f64,
-    big_files: usize,
-    direct_vfs_handles: usize,
-    mem_bounded: usize,
 }
 
 fn parse_baseline_usize(
@@ -1759,9 +2237,65 @@ fn parse_baseline_usize(
     usize::try_from(raw).map_err(|_| format!("{BASELINE_REL_PATH}: `{slug}` `{field}` overflow"))
 }
 
-fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> {
+fn parse_baseline_score(
+    obj: &serde_json::Map<String, JsonValue>,
+    slug: &str,
+    field: &str,
+    min: f64,
+    max: f64,
+) -> Result<f64, String> {
+    let val = obj
+        .get(field)
+        .and_then(JsonValue::as_f64)
+        .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing numeric `{field}`"))?;
+    if !val.is_finite() || val < min || val > max {
+        return Err(format!(
+            "{BASELINE_REL_PATH}: `{slug}` `{field}` ({val}) must be in {min:.1}..={max:.1}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_baseline_str(
+    obj: &serde_json::Map<String, JsonValue>,
+    slug: &str,
+    field: &str,
+) -> Result<String, String> {
+    let s = obj
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("{BASELINE_REL_PATH}: `{slug}` missing non-empty string `{field}`")
+        })?;
+    Ok(s.to_owned())
+}
+
+fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
     let parsed: JsonValue =
         serde_json::from_str(raw).map_err(|e| format!("parse {BASELINE_REL_PATH}: {e}"))?;
+    let det_struct_tolerance = parsed
+        .get("det_struct_tolerance")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(DET_STRUCT_TOLERANCE);
+    if !det_struct_tolerance.is_finite() || det_struct_tolerance < 0.0 {
+        return Err(format!(
+            "{BASELINE_REL_PATH}: invalid `det_struct_tolerance` ({det_struct_tolerance})"
+        ));
+    }
+    let review_churn_threshold_pct = parsed
+        .get("review_churn_threshold_pct")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(DEFAULT_REVIEW_CHURN_THRESHOLD_PCT);
+    if !review_churn_threshold_pct.is_finite()
+        || review_churn_threshold_pct <= 0.0
+        || review_churn_threshold_pct > 100.0
+    {
+        return Err(format!(
+            "{BASELINE_REL_PATH}: `review_churn_threshold_pct` ({review_churn_threshold_pct}) must be in (0, 100]"
+        ));
+    }
     let subs = parsed
         .get("subsystems")
         .and_then(JsonValue::as_object)
@@ -1771,13 +2305,21 @@ fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> 
         let obj = val
             .as_object()
             .ok_or_else(|| format!("{BASELINE_REL_PATH}: subsystem `{slug}` must be an object"))?;
-        let det_struct = obj
-            .get("det_struct")
-            .and_then(JsonValue::as_f64)
-            .ok_or_else(|| format!("{BASELINE_REL_PATH}: `{slug}` missing numeric `det_struct`"))?;
+        let det_struct = parse_baseline_score(obj, slug, "det_struct", 0.0, 10.0)?;
         let big_files = parse_baseline_usize(obj, slug, "big_files")?;
         let direct_vfs_handles = parse_baseline_usize(obj, slug, "direct_vfs_handles")?;
         let mem_bounded = parse_baseline_usize(obj, slug, "mem_bounded")?;
+        let soundness = parse_baseline_score(obj, slug, "soundness", 1.0, 10.0)?;
+        let design = parse_baseline_score(obj, slug, "design", 1.0, 10.0)?;
+        let reviewed_commit = parse_baseline_str(obj, slug, "reviewed_commit")?;
+        if !(7..=40).contains(&reviewed_commit.len())
+            || !reviewed_commit.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "{BASELINE_REL_PATH}: `{slug}` `reviewed_commit` ({reviewed_commit:?}) must be 7-40 hex chars"
+            ));
+        }
+        let review_doc = parse_baseline_str(obj, slug, "review_doc")?;
         out.insert(
             slug.clone(),
             BaselineEntry {
@@ -1785,27 +2327,46 @@ fn parse_baseline(raw: &str) -> Result<BTreeMap<String, BaselineEntry>, String> 
                 big_files,
                 direct_vfs_handles,
                 mem_bounded,
+                soundness,
+                design,
+                reviewed_commit,
+                review_doc,
             },
         );
     }
-    Ok(out)
+    Ok(BaselineFile {
+        det_struct_tolerance,
+        review_churn_threshold_pct,
+        subsystems: out,
+    })
 }
 
-fn format_baseline(report: &FullReport) -> Result<String, String> {
+fn format_baseline(report: &FullReport, existing: &BaselineFile) -> Result<String, String> {
     let mut subs = serde_json::Map::new();
     for r in &report.subsystems {
+        let prev = existing.subsystems.get(r.slug).ok_or_else(|| {
+            format!(
+                "{BASELINE_REL_PATH}: missing review metadata for `{}` — seed soundness/design/reviewed_commit/review_doc before running --update-baseline",
+                r.slug
+            )
+        })?;
         subs.insert(
             r.slug.to_owned(),
             json!({
                 "big_files": r.big_files,
+                "design": prev.design,
                 "det_struct": r.det_struct,
                 "direct_vfs_handles": r.direct_vfs_handles,
                 "mem_bounded": r.mem_bounded,
+                "review_doc": prev.review_doc,
+                "reviewed_commit": prev.reviewed_commit,
+                "soundness": prev.soundness,
             }),
         );
     }
     let payload = json!({
-        "det_struct_tolerance": DET_STRUCT_TOLERANCE,
+        "det_struct_tolerance": existing.det_struct_tolerance,
+        "review_churn_threshold_pct": existing.review_churn_threshold_pct,
         "subsystems": subs,
     });
     let mut s = serde_json::to_string_pretty(&payload)
@@ -1816,24 +2377,34 @@ fn format_baseline(report: &FullReport) -> Result<String, String> {
 
 fn evaluate_ratchet(
     report: &FullReport,
-    baseline: &BTreeMap<String, BaselineEntry>,
+    baseline: &BaselineFile,
+    root: Option<&Path>,
 ) -> Result<(), String> {
     let mut violations = Vec::new();
     let mut seen = HashSet::new();
+    let tol = baseline.det_struct_tolerance;
     for r in &report.subsystems {
         seen.insert(r.slug);
-        let Some(base) = baseline.get(r.slug) else {
+        let Some(base) = baseline.subsystems.get(r.slug) else {
             violations.push(format!("- `{}` missing from {BASELINE_REL_PATH}", r.slug));
             continue;
         };
-        if r.det_struct + DET_STRUCT_TOLERANCE + 1e-9 < base.det_struct {
+        if let Some(root) = root
+            && !root.join(&base.review_doc).is_file()
+        {
+            violations.push(format!(
+                "- `{}` review_doc `{}` does not exist",
+                r.slug, base.review_doc
+            ));
+        }
+        if r.det_struct + tol + 1e-9 < base.det_struct {
             violations.push(format!(
                 "- `{}` Det-Struct regressed: {:.1} < {:.1} (baseline {:.1}, max drop {:.1})",
                 r.slug,
                 r.det_struct,
-                base.det_struct - DET_STRUCT_TOLERANCE,
+                base.det_struct - tol,
                 base.det_struct,
-                DET_STRUCT_TOLERANCE,
+                tol,
             ));
         }
         if r.big_files > base.big_files {
@@ -1860,7 +2431,7 @@ fn evaluate_ratchet(
             ));
         }
     }
-    for slug in baseline.keys() {
+    for slug in baseline.subsystems.keys() {
         if !seen.contains(slug.as_str()) {
             violations.push(format!(
                 "- `{slug}` in {BASELINE_REL_PATH} does not match any subsystem"
@@ -1893,10 +2464,10 @@ pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     ))
 }
 
-/// Full push gate: verifies 100% core file coverage, oracle paths, and no structural regression
-/// against [`BASELINE_REL_PATH`].
+/// Full push gate: verifies 100% core file coverage, oracle paths, review metadata, and no
+/// structural regression against [`BASELINE_REL_PATH`].
 pub(crate) fn check_all(root: &Path) -> Result<String, String> {
-    let report = build_report(root)?;
+    let report = build_report(root, None, false)?;
     let baseline_path = root.join(BASELINE_REL_PATH);
     let raw = std::fs::read_to_string(&baseline_path).map_err(|e| {
         format!(
@@ -1905,11 +2476,19 @@ pub(crate) fn check_all(root: &Path) -> Result<String, String> {
         )
     })?;
     let baseline = parse_baseline(&raw)?;
-    evaluate_ratchet(&report, &baseline)?;
+    evaluate_ratchet(&report, &baseline, Some(root))?;
+    let doc_path = root.join(HEALTH_DOC_REL_PATH);
+    let doc_raw = std::fs::read_to_string(&doc_path)
+        .map_err(|e| format!("read {}: {e}", doc_path.display()))?;
+    if !doc_raw.contains(HEALTH_DOC_BEGIN_MARKER) || !doc_raw.contains(HEALTH_DOC_END_MARKER) {
+        return Err(format!(
+            "{HEALTH_DOC_REL_PATH} must contain `{HEALTH_DOC_BEGIN_MARKER}` and `{HEALTH_DOC_END_MARKER}`"
+        ));
+    }
     let files: usize = report.subsystems.iter().map(|r| r.files).sum();
     let gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet ok vs {BASELINE_REL_PATH})\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet & review anchors ok vs {BASELINE_REL_PATH})\n",
         report.subsystems.len(),
         files,
         gaps,
@@ -1917,15 +2496,39 @@ pub(crate) fn check_all(root: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn update_baseline(root: &Path) -> Result<String, String> {
-    let report = build_report(root)?;
-    let encoded = format_baseline(&report)?;
     let baseline_path = root.join(BASELINE_REL_PATH);
+    let existing_raw = std::fs::read_to_string(&baseline_path)
+        .map_err(|e| format!("read {}: {e}", baseline_path.display()))?;
+    let existing = parse_baseline(&existing_raw)?;
+    let report = build_report(root, None, false)?;
+    let encoded = format_baseline(&report, &existing)?;
     std::fs::write(&baseline_path, encoded)
         .map_err(|e| format!("write {}: {e}", baseline_path.display()))?;
-    Ok(format!(
-        "health: updated {BASELINE_REL_PATH} ({} subsystems)\n",
-        report.subsystems.len()
-    ))
+
+    let doc_path = root.join(HEALTH_DOC_REL_PATH);
+    let doc_synced = if doc_path.is_file() {
+        let doc_raw = std::fs::read_to_string(&doc_path)
+            .map_err(|e| format!("read {}: {e}", doc_path.display()))?;
+        let generated = format_health_doc_section(&report);
+        let updated = replace_generated_section(&doc_raw, &generated)?;
+        std::fs::write(&doc_path, updated)
+            .map_err(|e| format!("write {}: {e}", doc_path.display()))?;
+        true
+    } else {
+        false
+    };
+
+    if doc_synced {
+        Ok(format!(
+            "health: updated {BASELINE_REL_PATH} and synced {HEALTH_DOC_REL_PATH} ({} subsystems)\n",
+            report.subsystems.len()
+        ))
+    } else {
+        Ok(format!(
+            "health: updated {BASELINE_REL_PATH} ({} subsystems)\n",
+            report.subsystems.len()
+        ))
+    }
 }
 
 pub(crate) fn run(root: &Path, mode: HealthMode) -> Result<String, String> {
@@ -1933,18 +2536,18 @@ pub(crate) fn run(root: &Path, mode: HealthMode) -> Result<String, String> {
         HealthMode::Check => check_all(root),
         HealthMode::CheckCoverage => check_coverage(root),
         HealthMode::UpdateBaseline => update_baseline(root),
-        HealthMode::Markdown => {
-            let report = build_report(root)?;
+        HealthMode::Markdown { since } => {
+            let report = build_report(root, since.as_deref(), true)?;
             format_markdown(&report, None)
         }
-        HealthMode::Json => {
-            let report = build_report(root)?;
+        HealthMode::Json { since } => {
+            let report = build_report(root, since.as_deref(), true)?;
             let mut s = format_json(&report)?;
             s.push('\n');
             Ok(s)
         }
         HealthMode::Subsystem(slug) => {
-            let report = build_report(root)?;
+            let report = build_report(root, None, true)?;
             format_markdown(&report, Some(&slug))
         }
     }
@@ -2168,60 +2771,196 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
                 oracles: ["-"; 7],
                 oracle_gaps: 0,
                 det_struct,
+                prep_findings: 0,
+                soundness: Some(7.0),
+                design: Some(7.5),
+                reviewed_commit: Some("2cd1fc2".to_owned()),
+                review_doc: Some("docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned()),
+                review_churn_lines: None,
+                review_churn_pct: None,
+                review_due: false,
+                status: "Healthy",
                 top_files: Vec::new(),
                 top_fns_loc: Vec::new(),
                 top_fns_cog: Vec::new(),
             }],
             top_clone_pairs: Vec::new(),
+            review_churn_threshold_pct: DEFAULT_REVIEW_CHURN_THRESHOLD_PCT,
+            churn_since_override: None,
+        }
+    }
+
+    fn sample_existing_baseline(slug: &str) -> BaselineFile {
+        let mut subsystems = BTreeMap::new();
+        subsystems.insert(
+            slug.to_owned(),
+            BaselineEntry {
+                det_struct: 6.2,
+                big_files: 1,
+                direct_vfs_handles: 3,
+                mem_bounded: 5,
+                soundness: 7.0,
+                design: 7.5,
+                reviewed_commit: "2cd1fc2".to_owned(),
+                review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
+            },
+        );
+        BaselineFile {
+            det_struct_tolerance: DET_STRUCT_TOLERANCE,
+            review_churn_threshold_pct: DEFAULT_REVIEW_CHURN_THRESHOLD_PCT,
+            subsystems,
         }
     }
 
     #[test]
     fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
         let base_report = sample_report("seg-orch", 6.2, 1, 3, 5);
-        let raw = format_baseline(&base_report).unwrap();
+        let existing = sample_existing_baseline("seg-orch");
+        let raw = format_baseline(&base_report, &existing).unwrap();
         let baseline = parse_baseline(&raw).unwrap();
         assert_eq!(
-            baseline["seg-orch"],
+            baseline.subsystems["seg-orch"],
             BaselineEntry {
                 det_struct: 6.2,
                 big_files: 1,
                 direct_vfs_handles: 3,
                 mem_bounded: 5,
+                soundness: 7.0,
+                design: 7.5,
+                reviewed_commit: "2cd1fc2".to_owned(),
+                review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
             }
         );
 
         // Improvement and exact -0.2 tolerance boundary pass.
-        evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2, 4), &baseline).unwrap();
-        evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3, 5), &baseline).unwrap();
+        evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2, 4), &baseline, None).unwrap();
+        evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3, 5), &baseline, None).unwrap();
 
         // Drop beyond tolerance (>0.2) fails.
-        let err =
-            evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3, 5), &baseline).unwrap_err();
+        let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3, 5), &baseline, None)
+            .unwrap_err();
         assert!(err.contains("Det-Struct regressed"), "err={err}");
 
         // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
-        let err =
-            evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3, 5), &baseline).unwrap_err();
+        let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3, 5), &baseline, None)
+            .unwrap_err();
         assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
 
         // Any growth in direct VFS handles fails.
-        let err =
-            evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4, 5), &baseline).unwrap_err();
+        let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4, 5), &baseline, None)
+            .unwrap_err();
         assert!(err.contains("direct VFS handles grew: 3 -> 4"), "err={err}");
 
         // Any growth in `// mem-bounded:` markers fails.
-        let err =
-            evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 3, 6), &baseline).unwrap_err();
+        let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 3, 6), &baseline, None)
+            .unwrap_err();
         assert!(
             err.contains("`// mem-bounded:` markers grew: 5 -> 6"),
             "err={err}"
         );
 
         // Missing or stale subsystem slug fails.
-        let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0, 0), &baseline).unwrap_err();
+        let err =
+            evaluate_ratchet(&sample_report("sql", 6.2, 1, 0, 0), &baseline, None).unwrap_err();
         assert!(err.contains("missing from"), "err={err}");
         assert!(err.contains("does not match any subsystem"), "err={err}");
+    }
+
+    #[test]
+    fn parse_baseline_rejects_invalid_review_metadata() {
+        let bad_commit = r#"{
+          "det_struct_tolerance": 0.2,
+          "review_churn_threshold_pct": 25.0,
+          "subsystems": {
+            "core": {
+              "big_files": 0, "det_struct": 7.0, "direct_vfs_handles": 0, "mem_bounded": 0,
+              "soundness": 7.0, "design": 7.0, "reviewed_commit": "not-hex!",
+              "review_doc": "docs/records/reviews/2026-12-26-bars-reaudit.md"
+            }
+          }
+        }"#;
+        let err = parse_baseline(bad_commit).unwrap_err();
+        assert!(err.contains("reviewed_commit"), "err={err}");
+
+        let bad_score = bad_commit
+            .replace("not-hex!", "7f7b426")
+            .replace("\"soundness\": 7.0", "\"soundness\": 11.0");
+        let err = parse_baseline(&bad_score).unwrap_err();
+        assert!(err.contains("soundness"), "err={err}");
+    }
+
+    #[test]
+    fn parse_git_numstat_z_handles_edits_renames_and_non_prod_exclusions() {
+        let mut raw = Vec::new();
+        // Normal edit in core: max(120, 40) = 120
+        raw.extend_from_slice(b"120\t40\tcrates/rizzdb-core/src/hash.rs\0");
+        // Pure rename in sql with 0 edits: 0 churn
+        raw.extend_from_slice(
+            b"0\t0\t\0crates/rizzdb-sql/src/old.rs\0crates/rizzdb-sql/src/new.rs\0",
+        );
+        // Rename with edits in exec-subq: max(30, 50) = 50
+        raw.extend_from_slice(
+            b"30\t50\t\0crates/rizzdb-exec/src/window/a.rs\0crates/rizzdb-exec/src/window/b.rs\0",
+        );
+        // Test-only file and non-core crate must be ignored.
+        raw.extend_from_slice(b"500\t10\tcrates/rizzdb-core/tests/fast.rs\0");
+        raw.extend_from_slice(b"400\t0\tcrates/rizzdb-bench/src/sim.rs\0");
+        raw.extend_from_slice(b"80\t0\tcrates/rizzdb-txn/src/seg_store/shuttle_tests.rs\0");
+        // Binary entry must be skipped cleanly.
+        raw.extend_from_slice(b"-\t-\tcrates/rizzdb-core/src/data.bin\0");
+
+        let test_set = HashSet::new();
+        let churn = parse_git_numstat_z(&raw, &test_set);
+        assert_eq!(churn.get("core"), Some(&120));
+        assert_eq!(churn.get("exec-subq"), Some(&50));
+        assert!(!churn.contains_key("sql"));
+        assert!(!churn.contains_key("seg-orch"));
+    }
+
+    #[test]
+    fn derive_status_covers_all_operational_states() {
+        assert_eq!(derive_status(Some(5.5), Some(5.0), 6.0, 0), "Rewrite");
+        assert_eq!(derive_status(Some(5.5), Some(6.0), 6.0, 0), "Harden");
+        assert_eq!(derive_status(Some(6.9), Some(8.0), 8.0, 0), "Harden");
+        assert_eq!(derive_status(Some(7.0), Some(6.8), 7.5, 0), "Prep on touch");
+        assert_eq!(derive_status(Some(7.0), Some(7.5), 5.4, 0), "Prep on touch");
+        assert_eq!(derive_status(Some(7.0), Some(7.5), 7.5, 1), "Prep on touch");
+        assert_eq!(derive_status(Some(7.0), Some(7.0), 5.5, 0), "Healthy");
+    }
+
+    #[test]
+    fn parse_prep_findings_counts_only_prep_on_touch_section() {
+        let doc = r#"# Code & Architectural Findings
+
+## Open
+
+- 2026-12-28 [core] (IS-1234): open item should not be counted in prep.
+
+## Prep on touch
+
+- 2026-12-27 [storage] (IS-9mcv): first storage note
+  with wrapped continuation line [ignored]
+- 2026-12-28 [exec-core] (IS-cr66): first exec-core note
+- 2026-12-28 [exec-core] (MS-0050): second exec-core note
+"#;
+        let counts = parse_prep_findings(doc);
+        assert_eq!(counts.get("core"), None);
+        assert_eq!(counts.get("storage"), Some(&1));
+        assert_eq!(counts.get("exec-core"), Some(&2));
+    }
+
+    #[test]
+    fn replace_generated_section_swaps_marker_body_and_rejects_missing_markers() {
+        let doc = format!(
+            "# Header\n{HEALTH_DOC_BEGIN_MARKER}\nold body\n{HEALTH_DOC_END_MARKER}\n## Footer\n"
+        );
+        let updated = replace_generated_section(&doc, "new table\n").unwrap();
+        assert!(updated.contains("# Header\n"));
+        assert!(updated.contains("new table\n"));
+        assert!(!updated.contains("old body"));
+        assert!(updated.contains("## Footer\n"));
+
+        assert!(replace_generated_section("# Missing markers", "x").is_err());
     }
 
     #[test]
@@ -2251,12 +2990,16 @@ mod tests {
         assert!(msg.contains("0 unassigned"), "msg={msg}");
         let raw = std::fs::read_to_string(root.join(BASELINE_REL_PATH)).unwrap();
         let baseline = parse_baseline(&raw).unwrap();
-        assert_eq!(baseline.len(), SUBSYSTEMS.len());
+        assert_eq!(baseline.subsystems.len(), SUBSYSTEMS.len());
         for sub in SUBSYSTEMS {
+            let entry = baseline
+                .subsystems
+                .get(sub.slug)
+                .unwrap_or_else(|| panic!("baseline missing {}", sub.slug));
             assert!(
-                baseline.contains_key(sub.slug),
-                "baseline missing {}",
-                sub.slug
+                root.join(&entry.review_doc).is_file(),
+                "missing review_doc {}",
+                entry.review_doc
             );
         }
     }

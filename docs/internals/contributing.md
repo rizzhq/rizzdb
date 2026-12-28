@@ -45,8 +45,8 @@ scratch.
 
 ## Where Project Records & Process Live
 
-- **Direction & readiness:** [Roadmap](../project/roadmap.md) and
-  [Production Readiness Rubric](../project/readiness-rubric.md) (`cargo xtask health`)
+- **Direction & project health:** [Roadmap](../project/roadmap.md) and
+  [Project Health](../project/health.md) (`cargo xtask health`)
 - **Process & agent guide:** [Development Process](../project/development-process.md) and
   [`AGENTS.md`](../../AGENTS.md)
 - **Records:** [ADRs](../records/adr/README.md), [Issues](../records/issues/README.md),
