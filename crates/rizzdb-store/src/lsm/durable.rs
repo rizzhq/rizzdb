@@ -261,7 +261,6 @@ impl LsmAuthority {
         manifest: &ManifestMutex,
         f: &Frozen,
         mut out: FlushOutput,
-        files: &[FileId],
     ) -> Result<()> {
         let id = self.def.id;
         // The run of an index dropped during the flush is not installed.
@@ -272,7 +271,8 @@ impl LsmAuthority {
             .partition(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t));
         out.runs = keep;
         self.retire(gone.iter().map(|(_, r)| r.file.id));
-        let files: Vec<FileId> = files
+        let files: Vec<FileId> = out
+            .files
             .iter()
             .copied()
             .filter(|f| gone.iter().all(|(_, r)| r.file.id != *f))

@@ -1731,6 +1731,97 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
     );
 }
 
+/// Deterministic regression test: if an ordered index is dropped after a compaction finishes
+/// writing its output run(s) and right before `install_compaction`, the install path must retire
+/// the allocated output files and disarm `Compaction`'s `DropBomb` rather than panicking.
+#[test]
+fn install_compaction_on_dropped_index_retires_files_and_disarms_drop_bomb() {
+    let f = Fixture::new(tiny());
+    let index = rizzdb_core::IndexDef {
+        id: rizzdb_core::IndexId::new(1),
+        name: "i".to_owned(),
+        table: f.def.id,
+        kind: rizzdb_core::IndexKind::Ordered {
+            columns: vec![rizzdb_core::ColumnId::new(1)],
+            desc: vec![false],
+            unique: false,
+        },
+    };
+    let tree = Tree::Index(index.id);
+    f.lsm.index_added(&index, &f.def, ts(0)).unwrap();
+    f.lsm.index_backfilled(index.id);
+    f.lsm.set_index_complete(index.id);
+    f.checkpoint(0);
+
+    // Flush enough separate L0 runs into the ordered index tree to trigger a non-trivial merge
+    // compaction (allocating at least one new output file so `Compaction`'s `DropBomb` is armed).
+    for batch in 0..6u64 {
+        for j in 0..4u64 {
+            let t = batch * 4 + j + 1;
+            let s = f.lsm.allocate_sequence();
+            let r = row(i64::try_from(t).unwrap(), t);
+            let m = put(s, r);
+            let mut key = Vec::with_capacity(16);
+            key.extend_from_slice(&j.to_be_bytes());
+            key.extend_from_slice(&s.to_be_bytes());
+            f.lsm.apply(
+                ts(t),
+                &[Applied {
+                    mutation: &m,
+                    row: crate::authority::put_row(&m),
+                    prev: None,
+                    index: &[crate::authority::IndexDelta {
+                        index: index.id,
+                        old: None,
+                        new: Some(Key::from_bytes(&key)),
+                    }],
+                }],
+            );
+        }
+        f.lsm.freeze();
+        f.lsm.flush_oldest(&f.manifest).unwrap();
+    }
+
+    // Plan and step the compaction all the way to `is_done() == true` while the index still exists,
+    // then drop the index right before calling `install_compaction`.
+    let slot = f.lsm.compaction_state(tree);
+    let _guard = slot.lock();
+    let levels = f
+        .lsm
+        .load()
+        .version
+        .get(tree)
+        .expect("ordered index tree present")
+        .clone();
+    let plan = rizzdb_lsm::Picker::level0(&levels, ts(24)).expect("L0 compaction plan");
+    let mut job = rizzdb_lsm::Compaction::new(plan, &f.lsm.config.compaction());
+    while !job.is_done() {
+        job.step(&*f.env.vfs, &mut || LsmAuthority::allocate(&f.manifest))
+            .unwrap();
+    }
+    let allocated = job.files().to_vec();
+    assert!(
+        !allocated.is_empty(),
+        "merge compaction must allocate output run files so Compaction DropBomb is armed"
+    );
+
+    // Simulate `DROP INDEX` committing before `install_compaction` checks live index trees.
+    f.lsm.index_dropped(index.id, ts(25));
+    let installed = f.lsm.install_compaction(tree, &f.manifest, job).unwrap();
+    assert!(!installed, "dropped index compaction must not install");
+    drop(_guard);
+
+    // Every allocated output file must have been queued for retirement and cleaned up.
+    f.manifest.lock().cleanup();
+    for id in allocated {
+        let name = rizzdb_log::files::file_name(id, rizzdb_log::files::FileKind::Run);
+        assert!(
+            !f.vfs.exists(&name).unwrap(),
+            "retired output run {name} must be removed on cleanup"
+        );
+    }
+}
+
 /// Unit-level differential & column-scan oracle tests selected structurally by
 /// `[profile.differentials]` (`test(/::diff::/)`).
 #[path = "."]

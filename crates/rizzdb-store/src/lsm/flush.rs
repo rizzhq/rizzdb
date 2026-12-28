@@ -434,7 +434,6 @@ impl LsmAuthority {
             }
         }
         let active = state.job.take().expect("done");
-        let files = active.job.files().to_vec();
         let out = active.job.finish();
         #[cfg(feature = "testing")]
         {
@@ -445,7 +444,7 @@ impl LsmAuthority {
         }
         let written = out.stats.bytes_written;
         let row_bytes = out.run(Tree::Rows).map_or(0, |r| r.file.len);
-        match self.install_flush(manifest, &f, out, &files) {
+        match self.install_flush(manifest, &f, out) {
             Ok(()) => {
                 state.failures = 0;
                 self.flushes.fetch_add(1, Ordering::Relaxed);

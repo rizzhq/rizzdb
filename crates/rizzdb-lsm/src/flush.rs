@@ -76,6 +76,8 @@ pub struct FlushOutput {
     /// One run per tree with entries, in the memtable's tree order (a tree whose memtable was
     /// empty, or held only dropped entries, has none).
     pub runs: Vec<(Tree, RunRef)>,
+    /// Every file allocated during this flush.
+    pub files: Box<[FileId]>,
     /// Counters.
     pub stats: WriteStats,
 }
@@ -295,6 +297,7 @@ impl FlushJob {
                 .into_iter()
                 .filter_map(|t| Some((t.tree, t.output?)))
                 .collect(),
+            files: self.files.into_boxed_slice(),
             stats: self.stats,
         }
     }

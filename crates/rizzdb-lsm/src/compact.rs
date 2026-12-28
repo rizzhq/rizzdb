@@ -869,6 +869,8 @@ fn expand_l0_same_ts(
 pub struct CompactionOutput {
     /// The edit of the tree (its `added` runs are the outputs, or the moved run).
     pub edit: LevelEdit,
+    /// Every file allocated during this compaction (empty for a trivial move).
+    pub files: Box<[FileId]>,
     /// Counters.
     pub stats: WriteStats,
 }
@@ -1245,6 +1247,7 @@ impl Compaction {
         };
         CompactionOutput {
             edit: self.plan.edit(added),
+            files: self.files.into_boxed_slice(),
             stats: self.stats,
         }
     }
