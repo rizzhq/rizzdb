@@ -264,3 +264,87 @@ fn otel_persists_across_web_restart_supports_fts_otlp_ingest_and_retention_over_
     assert!(ret["deleted_logs"].as_u64().unwrap() >= 3);
     assert!(ret["deleted_metrics"].as_u64().unwrap() >= 1);
 }
+
+#[test]
+fn otel_overview_populates_system_and_storage_metrics_from_server() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = rizzdb::Database::open_or_create(data_dir.path(), rizzdb::DatabaseConfig::embedded())
+        .unwrap();
+    db.execute("CREATE TABLE probe (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO probe VALUES (1, 'ok')").unwrap();
+    let srv = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            data_dir: Some(data_dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pg_addr = srv.local_addr();
+    let metrics_url = format!("http://{}/metrics", srv.metrics_addr().unwrap());
+    let db_url = format!(
+        "postgres://rizzdb@{}:{}/rizzdb?sslmode=disable",
+        pg_addr.ip(),
+        pg_addr.port()
+    );
+    let assets_dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(PgShopApp::new_lazy(
+        PgConfig::parse_url(&db_url).unwrap(),
+        Some(metrics_url),
+    ));
+    let web = PgDemoHttpServer::bind_with_options(
+        "127.0.0.1:0",
+        Arc::clone(&app),
+        assets_dir.path().to_path_buf(),
+        Some(ADMIN_TOKEN.to_owned()),
+    )
+    .unwrap();
+    let base = format!("http://{}", web.local_addr());
+    let http = agent();
+
+    // First overview call seeds the client-side CPU rate baseline.
+    let (st, ov1) = read_json(
+        http.get(&format!("{base}/api/otel/overview?window_secs=900"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(ov1["server_metrics_reachable"], true);
+    assert_eq!(ov1["engine"]["status"], "healthy");
+    assert!(ov1["engine"]["visible_ts"].as_u64().unwrap() > 0);
+    assert!(ov1["engine"]["retention_budget_bytes"].as_u64().unwrap() > 0);
+
+    let sys1 = &ov1["system"];
+    assert!(sys1.is_object(), "expected overview.system object: {ov1}");
+    assert!(sys1["cpu_count"].as_f64().unwrap() > 0.0);
+    assert!(sys1["db_total_bytes"].as_u64().unwrap() > 0);
+    assert!(sys1["db_file_count"].as_u64().unwrap() > 0);
+    assert!(!sys1["history"].as_array().unwrap().is_empty());
+
+    // Wait > 60 ms and poll again so CPU delta % is computed from process_cpu_* counters.
+    std::thread::sleep(std::time::Duration::from_millis(75));
+    let (st, ov2) = read_json(
+        http.get(&format!("{base}/api/otel/overview?window_secs=900"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(st, 200);
+    let sys2 = &ov2["system"];
+    #[cfg(target_os = "linux")]
+    {
+        assert!(sys2["cpu_utilization_pct"].as_f64().is_some(), "{sys2}");
+        assert!(sys2["cpu_user_pct"].as_f64().is_some(), "{sys2}");
+        assert!(sys2["cpu_sys_pct"].as_f64().is_some(), "{sys2}");
+        assert!(sys2["rss_bytes"].as_u64().unwrap() > 0, "{sys2}");
+        assert!(sys2["memory_limit_bytes"].as_u64().unwrap() > 0, "{sys2}");
+        assert!(sys2["disk_total_bytes"].as_u64().unwrap() > 0, "{sys2}");
+        assert!(sys2["open_fds"].as_u64().unwrap() > 0, "{sys2}");
+        assert!(sys2["max_fds"].as_u64().unwrap() > 0, "{sys2}");
+        assert!(sys2["threads"].as_u64().unwrap() > 0, "{sys2}");
+        let src = sys2["memory_source"].as_str().unwrap();
+        assert!(src == "cgroup" || src == "host", "unexpected source: {src}");
+    }
+}

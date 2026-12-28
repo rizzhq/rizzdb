@@ -29,7 +29,7 @@ rustls-pki-types = { workspace = true, optional = true }
 zerocopy.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["event", "net"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "param", "process"] }
 signal-hook.workspace = true
 
 [dev-dependencies]

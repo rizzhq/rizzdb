@@ -40,7 +40,22 @@ When `--metrics-listen <addr>` is configured, `rizzdb-server` serves HTTP/1.1:
 | --- | --- | --- |
 | `GET /healthz` | Liveness probe | `200 OK` while the process is alive |
 | `GET /readyz` | Readiness probe | `200 OK` after WAL recovery; `503` while draining or shutting down |
-| `GET /metrics` | Prometheus scrape | Storage, WAL, MVCC, memory pool, connection, and scrub counters |
+| `GET /metrics` | Prometheus scrape | Storage, WAL, MVCC, memory pool, connection, process, runtime limit, disk footprint, and scrub counters |
+
+## Container-Aware Resource Sizing
+
+On startup, `rizzdb-server` detects effective container cgroup (v2/v1) or host memory and CPU limits
+and automatically sizes its defaults unless overridden on the command line:
+
+- **Engine memory budget (`--memory-budget-mb`):** defaults to `60%` of effective RAM.
+- **Soft heap admission ceiling (`--soft-memory-limit-mb`):** defaults to `80%` of effective RAM
+  when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted, reclaiming caches and
+  rejecting runaway allocations cleanly before the OS OOM killer intervenes.
+- **Background maintenance workers (`--workers`):** defaults to `1..=4` threads based on effective
+  CPU quota.
+
+Resolved ceilings are logged at startup (`event=resource_limits`) and exported on `/metrics`
+(`rizzdb_runtime_*`).
 
 ## Graceful `SIGTERM` Shutdown
 

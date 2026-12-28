@@ -1109,6 +1109,84 @@ fn http_get(addr: SocketAddr, path: &str) -> String {
 }
 
 #[test]
+fn server_metrics_expose_process_runtime_and_storage_telemetry() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_or_create(data_dir.path(), rizzdb::DatabaseConfig::embedded())
+        .expect("open db");
+    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)")
+        .expect("ddl");
+    db.execute("INSERT INTO t VALUES (1, 'hello')")
+        .expect("dml");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            data_dir: Some(data_dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let maddr = handle.metrics_addr().expect("metrics addr");
+
+    let prom = http_get(maddr, "/metrics");
+    assert!(prom.starts_with("HTTP/1.1 200 OK"), "{prom}");
+    for expected in [
+        "process_start_time_seconds",
+        "rizzdb_runtime_info{memory_source=",
+        "rizzdb_runtime_cpu_limit",
+        "rizzdb_storage_db_total_bytes",
+        "rizzdb_storage_db_wal_bytes",
+        "rizzdb_storage_db_files",
+    ] {
+        assert!(prom.contains(expected), "missing {expected} in:\n{prom}");
+    }
+    #[cfg(target_os = "linux")]
+    for expected in [
+        "process_cpu_seconds_total",
+        "process_cpu_user_seconds_total",
+        "process_cpu_system_seconds_total",
+        "process_resident_memory_bytes",
+        "process_open_fds",
+        "process_max_fds",
+        "process_threads",
+        "rizzdb_runtime_memory_limit_bytes",
+        "rizzdb_storage_disk_total_bytes",
+        "rizzdb_storage_disk_available_bytes",
+    ] {
+        assert!(prom.contains(expected), "missing {expected} in:\n{prom}");
+    }
+
+    let json_resp = http_get(maddr, "/metrics.json");
+    assert!(json_resp.starts_with("HTTP/1.1 200 OK"), "{json_resp}");
+    assert!(json_resp.contains("\"process\":{"), "{json_resp}");
+    assert!(json_resp.contains("\"runtime\":{"), "{json_resp}");
+    assert!(
+        json_resp.contains("\"storage\":{\"disk_total_bytes\":"),
+        "{json_resp}"
+    );
+    handle.shutdown().expect("shutdown");
+
+    // In-memory server (data_dir = None) omits storage metrics cleanly.
+    let mem_db = Database::in_memory().expect("in-memory");
+    let mem_handle = Server::start(
+        mem_db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("start mem");
+    let mem_prom = http_get(mem_handle.metrics_addr().unwrap(), "/metrics");
+    assert!(mem_prom.contains("process_start_time_seconds"));
+    assert!(!mem_prom.contains("rizzdb_storage_db_total_bytes"));
+    let mem_json = http_get(mem_handle.metrics_addr().unwrap(), "/metrics.json");
+    assert!(mem_json.contains("\"storage\":null"), "{mem_json}");
+    mem_handle.shutdown().expect("shutdown mem");
+}
+
+#[test]
 fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
     let db = Database::in_memory().expect("ok");
     let handle = Server::start(

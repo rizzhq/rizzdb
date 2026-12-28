@@ -8,7 +8,7 @@
 //!   [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
 //!   [--statement-timeout-secs <n>] [--max-connections <n>]
 //!   [--memory-budget-mb <n>] [--soft-memory-limit-mb <n> | --soft-memory-limit-bytes <n>]
-//!   [--write-set-spill-bytes <n>]`
+//!   [--workers <n>] [--write-set-spill-bytes <n>]`
 //! - Verify: `rizzdb-server verify --data <dir> [--storage row|column] [--json]`
 //!
 //! Environment variable `RIZZDB_PASSWORD` is used when `--password-file` and `--password` are
@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 use rizzdb::{Database, DatabaseConfig, ScrubConfig, StorageKind, VerifyOptions, VerifyReport};
-use rizzdb_server::{AuthConfig, AuthMethod, Server, ServerConfig, TlsConfig};
+use rizzdb_server::{AuthConfig, AuthMethod, ResourceLimits, Server, ServerConfig, TlsConfig};
 
 /// Abort-free process-wide allocator wrapper observing live heap bytes and per-query
 /// `QueryAllocScope` telemetry (`ADR-0113`). Never arms a hard abort cap.
@@ -253,6 +253,7 @@ fn main() {
     let mut scrub = ScrubConfig::default();
     let mut memory_budget: Option<u64> = None;
     let mut explicit_query_limit = false;
+    let mut explicit_workers: Option<usize> = None;
     let mut write_set_spill_bytes: Option<usize> = None;
     let mut server_cfg = ServerConfig::default();
 
@@ -358,6 +359,16 @@ fn main() {
                 server_cfg.query_memory_limit = Some(bytes);
                 explicit_query_limit = true;
             }
+            "--workers" => {
+                let raw = args.next();
+                match raw.as_deref().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) if n <= 64 => explicit_workers = Some(n),
+                    _ => {
+                        eprintln!("invalid --workers value: {raw:?} (expected integer in 0..=64)");
+                        process::exit(2);
+                    }
+                }
+            }
             "--write-set-spill-bytes" => {
                 let raw = args.next();
                 match parse_write_set_spill_bytes(raw.as_deref()) {
@@ -392,9 +403,9 @@ fn main() {
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
                      [--max-pre-auth-connections <n>] [--memory-budget-mb <n>] \
                      [--soft-memory-limit-mb <n> | --soft-memory-limit-bytes <n>] \
-                     [--query-memory-limit-mb <n>] [--write-set-spill-bytes <n>] \
+                     [--query-memory-limit-mb <n>] [--workers <n>] [--write-set-spill-bytes <n>] \
                      [--shutdown-drain-secs <n>]\n  \
-                     rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
+                     rizzdb-server verify --data <dir> [--storage row|column] [--json]\n  \
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
                 return;
@@ -475,12 +486,34 @@ fn main() {
         }
     };
 
+    let limits = ResourceLimits::detect();
+    let auto = limits.auto_sized_defaults();
+    let explicit_memory_budget = memory_budget.is_some();
+    if memory_budget.is_none() {
+        memory_budget = auto.memory_budget_bytes;
+    }
+    if !explicit_memory_budget && server_cfg.soft_memory_limit_bytes.is_none() {
+        server_cfg.soft_memory_limit_bytes = auto.soft_memory_limit_bytes;
+    }
+    let workers = explicit_workers.unwrap_or(auto.workers);
     if memory_budget.is_some() && !explicit_query_limit {
         server_cfg.query_memory_limit = None;
     }
     server_cfg.process_allocated_bytes = Some(Arc::new(|| SERVER_ALLOC.live() as u64));
+    server_cfg.data_dir = data_dir.as_ref().map(PathBuf::from);
+    server_cfg.resource_limits = Some(limits.clone());
+    eprintln!(
+        "rizzdb-server event=resource_limits memory_source={} effective_memory_bytes={} memory_budget_bytes={} soft_memory_limit_bytes={} effective_cpus={:.2} workers={}",
+        limits.memory_source.as_str(),
+        limits.effective_memory_bytes.unwrap_or(0),
+        memory_budget.unwrap_or(0),
+        server_cfg.soft_memory_limit_bytes.unwrap_or(0),
+        limits.effective_cpus,
+        workers,
+    );
     let cfg = DatabaseConfig {
         storage,
+        workers,
         memory_budget,
         query_memory_limit: server_cfg.query_memory_limit,
         scrub,

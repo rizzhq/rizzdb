@@ -1963,9 +1963,9 @@ impl PgShopApp {
         }))
     }
 
-    fn scrape_engine_metrics(&self) -> (HashMap<String, f64>, bool, usize) {
+    fn scrape_engine_metrics(&self) -> crate::otel_pg::ScrapedMetrics {
         let Some(url) = self.metrics_url.as_deref() else {
-            return (HashMap::new(), false, 0);
+            return crate::otel_pg::ScrapedMetrics::default();
         };
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(2)))
@@ -1979,29 +1979,42 @@ impl PgShopApp {
         match body {
             Some(text) => {
                 let bytes = text.len();
-                let mut map = HashMap::new();
+                let mut metrics = HashMap::new();
+                let mut memory_source = "unknown".to_owned();
                 for line in text.lines() {
                     let trimmed = line.trim();
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
+                    if let Some(rest) = trimmed.strip_prefix("rizzdb_runtime_info{")
+                        && let Some(ms) = rest.split("memory_source=\"").nth(1)
+                        && let Some(val) = ms.split('"').next()
+                    {
+                        memory_source = val.to_owned();
+                    }
                     if let Some((k, v)) = trimmed.split_once(' ') {
-                        let name = k.split('{').next().unwrap_or(k);
+                        if k.contains('{') {
+                            continue;
+                        }
                         if let Ok(num) = v.trim().parse::<f64>() {
-                            map.insert(name.to_owned(), num);
+                            metrics.insert(k.to_owned(), num);
                         }
                     }
                 }
-                (map, true, bytes)
+                crate::otel_pg::ScrapedMetrics {
+                    metrics,
+                    memory_source,
+                    reachable: true,
+                    bytes,
+                }
             }
-            None => (HashMap::new(), false, 0),
+            None => crate::otel_pg::ScrapedMetrics::default(),
         }
     }
 
     fn otel_overview(&self, query_str: &str) -> Result<serde_json::Value, String> {
-        let (m, reachable, metrics_bytes) = self.scrape_engine_metrics();
-        self.otel
-            .overview(query_str, (&m, reachable, metrics_bytes))
+        let scraped = self.scrape_engine_metrics();
+        self.otel.overview(query_str, &scraped)
     }
 
     fn otel_traces(&self, query_str: &str) -> Result<serde_json::Value, String> {

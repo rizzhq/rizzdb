@@ -251,6 +251,10 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
         "SCRAM auth randomness boundary",
     ),
     (
+        "crates/rizzdb-server/src/system.rs",
+        "OS cgroup/procfs/statvfs resource detection and Prometheus process telemetry boundary",
+    ),
+    (
         "crates/rizzdb-server/src/wire/frame.rs",
         "pgwire frame deadline boundary",
     ),

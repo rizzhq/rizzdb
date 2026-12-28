@@ -29,9 +29,11 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `--idle-in-txn-timeout-secs <n>` | `300` | Abort idle open transactions so MVCC snapshots are released. |
 | `--statement-timeout-secs <n>` | `30` | Per-statement execution deadline (`57014` on timeout). |
 | `--shutdown-drain-secs <n>` | `30` | Maximum grace period to drain active transactions on `SIGTERM`/`SIGINT`. |
-| `--query-memory-limit-mb <n>` | `32` | Shared memory cap across active query operators (defaults to the engine query memory share). |
-| `--soft-memory-limit-mb <n>` | *(disabled)* | Soft process heap ceiling in MiB that triggers cache eviction and rejects new allocations before OS OOM. |
-| `--soft-memory-limit-bytes <n>` | *(disabled)* | Soft process heap ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
+| `--memory-budget-mb <n>` | *(`60%` of effective RAM)* | Engine memory budget in MiB (auto-sized from cgroup/host RAM when omitted; falls back to `256` MiB if unreadable). |
+| `--query-memory-limit-mb <n>` | *(`12.5%` of budget)* | Shared memory cap across active query operators (defaults to the engine query memory share). |
+| `--soft-memory-limit-mb <n>` | *(`80%` of effective RAM)* | Soft process heap ceiling in MiB that triggers cache eviction and rejects new allocations before OS OOM (auto-sized when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted). |
+| `--soft-memory-limit-bytes <n>` | *(auto-sized)* | Soft process heap ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
+| `--workers <n>` | *(`1..=4` by CPU quota)* | Background maintenance worker threads (`0..=64`; auto-sized from cgroup/host CPU limit when omitted). |
 | `--write-set-spill-bytes <n>` | *(default)* | Per-transaction write-buffer spill threshold in bytes. |
 | `--metrics-listen <addr>` | *(disabled)* | HTTP bind address for `/healthz`, `/readyz`, `/metrics`, and `/metrics.json`. |
 | `--allow-maintenance` | `false` | Permit SQL `CHECKPOINT`, `COMPACT`, and `VERIFY DATABASE` over the wire. |
@@ -56,12 +58,21 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 
 ## Prometheus Metric Families
 
-`/metrics` exports engine and server telemetry covering:
+`/metrics` exports stateless engine, server, process, runtime, and storage telemetry covering:
 
 - **Connections & sessions:** active/total connections, auth failures, statement/idle timeouts.
 - **Transactions & MVCC:** commits, rollbacks, conflicts, active snapshots, GC horizon lag.
 - **Storage & durability:** WAL bytes/syncs, memtable flushes, LSM compactions, cache hit/miss,
   memory pool utilization, and live heap drift (`rizzdb_memory_process_allocated_bytes`,
   `rizzdb_memory_untracked_bytes`, `rizzdb_memory_soft_limit_bytes`).
+- **Process & container runtime:** standard Prometheus `process_*` metrics (`process_start_time_seconds`,
+  `process_cpu_seconds_total`, `process_cpu_user_seconds_total`, `process_cpu_system_seconds_total`,
+  `process_resident_memory_bytes`, `process_resident_memory_peak_bytes`, `process_open_fds`,
+  `process_max_fds`, `process_threads`) and detected container/host ceilings
+  (`rizzdb_runtime_info`, `rizzdb_runtime_cpu_limit`, `rizzdb_runtime_memory_limit_bytes`,
+  `rizzdb_runtime_cgroup_memory_bytes`).
+- **Disk & database footprint (when `--data` is set):** filesystem capacity and headroom
+  (`rizzdb_storage_disk_total_bytes`, `rizzdb_storage_disk_available_bytes`) plus on-disk bytes
+  grouped by data, WAL, indexes, and metadata (`rizzdb_storage_db_*`).
 - **Integrity scrubbing:** `rizzdb_scrub_*` counters for bytes checked, runs completed, and detected
   corruption errors.

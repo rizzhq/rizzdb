@@ -411,17 +411,26 @@ fn real_binary_sigterm_exits_cleanly_with_zero_orphans() {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut listen_addr: Option<SocketAddr> = None;
+    let mut metrics_addr: Option<SocketAddr> = None;
     for _ in 0..5 {
         line.clear();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        if let Some(addr_str) = line.trim().strip_prefix("rizzdb-server listening on ") {
+        let trimmed = line.trim();
+        if let Some(addr_str) = trimmed.strip_prefix("rizzdb-server listening on ") {
             listen_addr = Some(addr_str.parse().expect("parse listen addr"));
+        } else if let Some(rest) = trimmed.strip_prefix("rizzdb-server metrics on http://")
+            && let Some(addr_str) = rest.strip_suffix("/metrics")
+        {
+            metrics_addr = Some(addr_str.parse().expect("parse metrics addr"));
+        }
+        if listen_addr.is_some() && metrics_addr.is_some() {
             break;
         }
     }
     let addr = listen_addr.expect("server did not print listening address");
+    let maddr = metrics_addr.expect("server did not print metrics address");
 
     let (mut c, _, _) = connect_pg(addr);
     send_simple_query(
@@ -431,6 +440,17 @@ fn real_binary_sigterm_exits_cleanly_with_zero_orphans() {
     assert!(read_query_errors(&mut c).is_empty());
     c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
     drop(c);
+
+    // Verify the real CLI binary auto-sized memory limits and wired --data storage telemetry.
+    let (metrics_status, prom) = http_get(maddr, "/metrics");
+    assert_eq!(metrics_status, 200, "{prom}");
+    assert!(prom.contains("process_start_time_seconds"), "{prom}");
+    assert!(prom.contains("rizzdb_storage_db_total_bytes"), "{prom}");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(prom.contains("rizzdb_runtime_memory_limit_bytes"), "{prom}");
+        assert!(prom.contains("rizzdb_memory_soft_limit_bytes"), "{prom}");
+    }
 
     // Send real OS SIGTERM.
     let status = Command::new("kill")

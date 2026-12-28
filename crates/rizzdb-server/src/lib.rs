@@ -11,7 +11,12 @@ mod poll_io;
 mod protocol;
 mod reactor;
 mod scram;
+mod system;
 mod wire;
+
+pub use system::{
+    AutoSizedDefaults, MemorySource, ProcessSnapshot, ResourceLimits, StorageSnapshot,
+};
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -229,6 +234,12 @@ pub struct ServerConfig {
     /// When set alongside `process_allocated_bytes`, bounded reservations trigger cache reclaim
     /// and then reject cleanly with SQLSTATE `53200` before crossing this ceiling.
     pub soft_memory_limit_bytes: Option<u64>,
+    /// Optional database directory path for disk headroom (`statvfs`) and DB file footprint
+    /// metrics on `/metrics` and `/metrics.json` (`ADR-0120`).
+    pub data_dir: Option<PathBuf>,
+    /// Optional pre-probed container/host resource limits (`ADR-0120`). When `None`,
+    /// [`Server::start`] probes the OS once at startup.
+    pub resource_limits: Option<ResourceLimits>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -255,6 +266,8 @@ impl std::fmt::Debug for ServerConfig {
                 &self.process_allocated_bytes.is_some(),
             )
             .field("soft_memory_limit_bytes", &self.soft_memory_limit_bytes)
+            .field("data_dir", &self.data_dir)
+            .field("resource_limits", &self.resource_limits)
             .finish()
     }
 }
@@ -277,6 +290,8 @@ impl Default for ServerConfig {
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             process_allocated_bytes: None,
             soft_memory_limit_bytes: None,
+            data_dir: None,
+            resource_limits: None,
         }
     }
 }
@@ -438,6 +453,7 @@ pub(crate) struct ServerRuntime {
     pub(crate) active_cancels: Mutex<rizzdb_core::FxMap<u32, (u32, Arc<AtomicBool>)>>,
     pub(crate) streaming_portals: Arc<AtomicUsize>,
     pub(crate) metrics: ServerMetrics,
+    pub(crate) system: system::SystemTelemetry,
 }
 
 impl ServerRuntime {
@@ -612,16 +628,18 @@ impl ServerRuntime {
             "Transient accept() errors retried without stopping the listener.",
             s.accept_errors,
         );
+        self.system.write_prometheus(&mut out);
         out
     }
 
     fn render_json(&self) -> String {
         let db_json = self.db_metrics().to_json();
         let s = self.metrics.snapshot();
-        // Inject `"server":{...}` before the final closing `}`.
+        let sys_fields = self.system.render_json_fields();
+        // Inject `"server":{...}` plus process/runtime/storage objects before the final `}`.
         let prefix = db_json.strip_suffix('}').unwrap_or(&db_json);
         format!(
-            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{}}}}}",
+            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{}}}{sys_fields}}}",
             s.connections_active,
             s.connections_total,
             s.auth_failures,
@@ -769,6 +787,12 @@ impl Server {
             active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
             streaming_portals: Arc::new(AtomicUsize::new(0)),
             metrics: ServerMetrics::default(),
+            system: system::SystemTelemetry::new(
+                config
+                    .resource_limits
+                    .unwrap_or_else(ResourceLimits::detect),
+                config.data_dir,
+            ),
         });
 
         let reactor_rt = Arc::clone(&runtime);
@@ -1097,6 +1121,7 @@ pub fn fuzz_pgwire_bytes(
         active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
         streaming_portals: Arc::new(AtomicUsize::new(0)),
         metrics: ServerMetrics::default(),
+        system: system::SystemTelemetry::new(ResourceLimits::unknown(), None),
     });
     let mut stream = wire::ClientStream::memory(data.to_vec());
     let _ = protocol::handle_client_stream(&mut stream, runtime, 42);

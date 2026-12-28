@@ -7,7 +7,7 @@
 
 #![allow(clippy::disallowed_methods)] // demo observability timestamps + background flush thread
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -367,11 +367,100 @@ impl OtelInner {
     }
 }
 
+/// Parsed Prometheus `/metrics` scrape from `rizzdb-server`.
+#[derive(Clone, Debug, Default)]
+pub struct ScrapedMetrics {
+    /// Metric name to numeric value map.
+    pub metrics: HashMap<String, f64>,
+    /// Detected runtime memory source (`"cgroup"`, `"host"`, or `"unknown"`).
+    pub memory_source: String,
+    /// Whether the `/metrics` HTTP scrape succeeded.
+    pub reachable: bool,
+    /// Raw response body size in bytes.
+    pub bytes: usize,
+}
+
+#[derive(Default)]
+struct SystemSampleTracker {
+    prev_cpu: Option<(Instant, f64, f64)>,
+    last_cpu_pct: Option<(f64, f64, f64)>,
+    last_hist_at: Option<Instant>,
+    history: VecDeque<Value>,
+}
+
+const MAX_SYSTEM_HISTORY_POINTS: usize = 120;
+
+impl SystemSampleTracker {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        cpu_user_secs: Option<f64>,
+        cpu_sys_secs: Option<f64>,
+        cpu_count: Option<f64>,
+        mem_pct: Option<f64>,
+        cache_hit_pct: f64,
+    ) -> (Option<f64>, Option<f64>, Option<f64>, Vec<Value>) {
+        let now = Instant::now();
+        if let (Some(u), Some(s)) = (cpu_user_secs, cpu_sys_secs) {
+            if let Some((prev_t, prev_u, prev_s)) = self.prev_cpu {
+                let dt = now.duration_since(prev_t).as_secs_f64();
+                let du = u - prev_u;
+                let ds = s - prev_s;
+                if dt >= 0.05 && du >= 0.0 && ds >= 0.0 {
+                    let cpus = cpu_count.unwrap_or(1.0).max(0.1);
+                    let user_pct = ((du / dt) / cpus * 100.0).clamp(0.0, 100.0);
+                    let sys_pct = ((ds / dt) / cpus * 100.0).clamp(0.0, 100.0);
+                    let total_pct = (user_pct + sys_pct).clamp(0.0, 100.0);
+                    self.last_cpu_pct =
+                        Some((round2(total_pct), round2(user_pct), round2(sys_pct)));
+                    self.prev_cpu = Some((now, u, s));
+                } else if du < 0.0 || ds < 0.0 {
+                    // Server restarted (monotonic counter reset); re-seed baseline.
+                    self.prev_cpu = Some((now, u, s));
+                    self.last_cpu_pct = None;
+                }
+            } else {
+                self.prev_cpu = Some((now, u, s));
+            }
+        }
+
+        let (cpu_pct, cpu_user_pct, cpu_sys_pct) = match self.last_cpu_pct {
+            Some((t, u, s)) => (Some(t), Some(u), Some(s)),
+            None => (None, None, None),
+        };
+
+        let should_push = self
+            .last_hist_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+        if should_push {
+            self.last_hist_at = Some(now);
+            if self.history.len() >= MAX_SYSTEM_HISTORY_POINTS {
+                self.history.pop_front();
+            }
+            self.history.push_back(json!({
+                "ts_ms": now_ms,
+                "cpu_pct": cpu_pct,
+                "mem_pct": mem_pct,
+                "cache_hit_pct": round2(cache_hit_pct),
+            }));
+        }
+
+        (
+            cpu_pct,
+            cpu_user_pct,
+            cpu_sys_pct,
+            self.history.iter().cloned().collect(),
+        )
+    }
+}
+
 /// RizzDB-backed OpenTelemetry storage and query service over `pgwire`.
 pub struct PgOtelStore {
     inner: Arc<OtelInner>,
     tx: SyncSender<WriterMsg>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    // lock: leaf — client-side CPU rate delta and 120-point sparkline ring buffer
+    system_tracker: Mutex<SystemSampleTracker>,
 }
 
 impl PgOtelStore {
@@ -448,6 +537,7 @@ impl PgOtelStore {
             inner,
             tx,
             writer: Mutex::new(handle),
+            system_tracker: Mutex::new(SystemSampleTracker::default()),
         }
     }
 
@@ -693,11 +783,7 @@ impl PgOtelStore {
 
     /// Queries `/api/otel/overview` over RizzDB column-primary tables and merges scraped server
     /// Prometheus `/metrics`.
-    pub fn overview(
-        &self,
-        query_str: &str,
-        scraped_metrics: (&HashMap<String, f64>, bool, usize),
-    ) -> Result<Value, String> {
+    pub fn overview(&self, query_str: &str, scraped: &ScrapedMetrics) -> Result<Value, String> {
         self.flush();
         self.inner.ensure_schema()?;
         let params = parse_query_params(query_str);
@@ -883,8 +969,11 @@ impl PgOtelStore {
             }));
         }
 
-        let (m, reachable, metrics_bytes) = scraped_metrics;
-        let metric_u64 = |k: &str| m.get(k).copied().unwrap_or(0.0) as u64;
+        let m = &scraped.metrics;
+        let reachable = scraped.reachable;
+        let metrics_bytes = scraped.bytes;
+        let metric_u64 = |k: &str| m.get(k).copied().unwrap_or(0.0).max(0.0) as u64;
+        let metric_opt_u64 = |k: &str| m.get(k).copied().map(|v| v.max(0.0) as u64);
         let cache_hits = metric_u64("rizzdb_block_cache_hits_total");
         let cache_misses = metric_u64("rizzdb_block_cache_misses_total");
         let cache_total = cache_hits + cache_misses;
@@ -902,13 +991,280 @@ impl PgOtelStore {
                 (rows_skipped as f64 / (rows_examined + rows_skipped) as f64) * 100.0,
             ))
         };
+        let assigned_ts = metric_u64("rizzdb_assigned_ts");
+        let durable_ts = metric_u64("rizzdb_durable_ts");
+        let visible_ts = metric_u64("rizzdb_visible_ts");
+        let version_horizon = metric_u64("rizzdb_version_horizon");
+        let durability_lag = assigned_ts.saturating_sub(durable_ts);
+        let horizon_lag = visible_ts.saturating_sub(version_horizon);
+        let pins_rw = metric_u64("rizzdb_pins_read_write");
+        let pins_ro = metric_u64("rizzdb_pins_read_only");
+        let ret_retained = metric_u64("rizzdb_retention_retained_bytes");
+        let ret_live = metric_u64("rizzdb_retention_live_bytes");
+        let ret_budget = metric_u64("rizzdb_retention_budget_bytes");
+        let ret_over_budget = ret_budget > 0 && ret_retained > ret_budget;
+        let lsm_stalls = metric_u64("rizzdb_lsm_stalls_total");
+        let lsm_flush_bytes = metric_u64("rizzdb_lsm_flush_bytes_total");
+        let lsm_compaction_bytes = metric_u64("rizzdb_lsm_compaction_bytes_total");
+        let lsm_write_amp = (lsm_flush_bytes > 0).then(|| {
+            round2((lsm_flush_bytes + lsm_compaction_bytes) as f64 / lsm_flush_bytes as f64)
+        });
+
+        let mut status_reasons: Vec<String> = Vec::new();
+        if !reachable {
+            status_reasons.push("metrics endpoint unreachable".to_owned());
+        }
+        if ret_over_budget {
+            status_reasons.push("MVCC retention over budget".to_owned());
+        }
+        if lsm_stalls > 0 {
+            status_reasons.push(format!("{lsm_stalls} LSM write stalls"));
+        }
+
+        // Build `system` payload from scraped server `process_*`, `rizzdb_runtime_*`, and
+        // `rizzdb_storage_*` metrics (`ADR-0120`), computing CPU delta % and sparklines here so
+        // `rizzdb-server` stays stateless.
+        let system_json = if reachable && m.contains_key("process_start_time_seconds") {
+            let now_ms = (now_ns / 1_000_000).max(0) as u64;
+            let now_secs = now_ms / 1_000;
+            let start_secs = metric_u64("process_start_time_seconds");
+            let uptime_secs = now_secs.saturating_sub(start_secs);
+            let cpu_count = m.get("rizzdb_runtime_cpu_limit").copied();
+            let cpu_user_secs = m.get("process_cpu_user_seconds_total").copied();
+            let cpu_sys_secs = m.get("process_cpu_system_seconds_total").copied();
+
+            let rss_bytes = metric_opt_u64("process_resident_memory_bytes");
+            let peak_rss_bytes = metric_opt_u64("process_resident_memory_peak_bytes");
+            let memory_source = if scraped.memory_source.is_empty() {
+                "unknown"
+            } else {
+                scraped.memory_source.as_str()
+            };
+            let memory_limit_bytes = metric_opt_u64("rizzdb_runtime_memory_limit_bytes");
+            let cgroup_used = metric_opt_u64("rizzdb_runtime_cgroup_memory_bytes");
+            let cgroup_peak = metric_opt_u64("rizzdb_runtime_cgroup_memory_peak_bytes");
+            let host_avail = metric_opt_u64("rizzdb_runtime_host_memory_available_bytes");
+
+            let memory_used_bytes = if memory_source == "cgroup" {
+                cgroup_used.or(rss_bytes)
+            } else {
+                rss_bytes
+            };
+            let memory_peak_bytes = if memory_source == "cgroup" {
+                cgroup_peak.or(peak_rss_bytes)
+            } else {
+                peak_rss_bytes
+            };
+            let memory_available_bytes = if memory_source == "cgroup" {
+                memory_limit_bytes
+                    .zip(memory_used_bytes)
+                    .map(|(lim, used)| lim.saturating_sub(used))
+            } else {
+                host_avail.or_else(|| {
+                    memory_limit_bytes
+                        .zip(memory_used_bytes)
+                        .map(|(lim, used)| lim.saturating_sub(used))
+                })
+            };
+            let memory_utilization_pct =
+                memory_used_bytes
+                    .zip(memory_limit_bytes)
+                    .and_then(|(used, lim)| {
+                        (lim > 0).then(|| round2(((used as f64 / lim as f64) * 100.0).min(100.0)))
+                    });
+
+            let disk_total_bytes = metric_opt_u64("rizzdb_storage_disk_total_bytes");
+            let disk_available_bytes = metric_opt_u64("rizzdb_storage_disk_available_bytes");
+            let disk_used_bytes = disk_total_bytes
+                .zip(disk_available_bytes)
+                .map(|(t, a)| t.saturating_sub(a));
+            let disk_utilization_pct = disk_used_bytes.zip(disk_total_bytes).and_then(|(u, t)| {
+                (t > 0).then(|| round2(((u as f64 / t as f64) * 100.0).min(100.0)))
+            });
+            if let Some(dp) = disk_utilization_pct
+                && dp >= 90.0
+            {
+                status_reasons.push(format!("disk {dp:.1}% full"));
+            }
+
+            let has_db_footprint = m.contains_key("rizzdb_storage_db_total_bytes");
+            let db_total_bytes =
+                has_db_footprint.then(|| metric_u64("rizzdb_storage_db_total_bytes"));
+            let db_data_bytes =
+                has_db_footprint.then(|| metric_u64("rizzdb_storage_db_data_bytes"));
+            let db_wal_bytes = has_db_footprint.then(|| metric_u64("rizzdb_storage_db_wal_bytes"));
+            let db_index_bytes =
+                has_db_footprint.then(|| metric_u64("rizzdb_storage_db_index_bytes"));
+            let db_other_bytes =
+                has_db_footprint.then(|| metric_u64("rizzdb_storage_db_other_bytes"));
+            let db_file_count = has_db_footprint.then(|| metric_u64("rizzdb_storage_db_files"));
+
+            let threads = metric_opt_u64("process_threads");
+            let open_fds = metric_opt_u64("process_open_fds");
+            let max_fds = metric_opt_u64("process_max_fds");
+
+            let (cpu_pct, cpu_user_pct, cpu_sys_pct, history) = self
+                .system_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(
+                    now_ms,
+                    cpu_user_secs,
+                    cpu_sys_secs,
+                    cpu_count,
+                    memory_utilization_pct,
+                    cache_hit_pct,
+                );
+
+            Some(json!({
+                "cpu_utilization_pct": cpu_pct,
+                "cpu_user_pct": cpu_user_pct,
+                "cpu_sys_pct": cpu_sys_pct,
+                "cpu_count": cpu_count.map(round2),
+                "rss_bytes": rss_bytes,
+                "peak_rss_bytes": peak_rss_bytes,
+                "memory_used_bytes": memory_used_bytes,
+                "memory_peak_bytes": memory_peak_bytes,
+                "memory_limit_bytes": memory_limit_bytes,
+                "memory_available_bytes": memory_available_bytes,
+                "memory_utilization_pct": memory_utilization_pct,
+                "memory_source": memory_source,
+                "disk_total_bytes": disk_total_bytes,
+                "disk_used_bytes": disk_used_bytes,
+                "disk_available_bytes": disk_available_bytes,
+                "disk_utilization_pct": disk_utilization_pct,
+                "db_total_bytes": db_total_bytes,
+                "db_data_bytes": db_data_bytes,
+                "db_wal_bytes": db_wal_bytes,
+                "db_index_bytes": db_index_bytes,
+                "db_other_bytes": db_other_bytes,
+                "db_file_count": db_file_count,
+                "uptime_secs": uptime_secs,
+                "open_ms": Value::Null,
+                "threads": threads,
+                "open_fds": open_fds,
+                "max_fds": max_fds,
+                "history": history,
+            }))
+        } else {
+            None
+        };
+
+        let status = if status_reasons.is_empty() {
+            "healthy"
+        } else {
+            "warning"
+        };
 
         let mut services: Vec<String> = services_set.into_iter().collect();
         if services.is_empty() {
             services = vec!["rizzdb-demo-shop".to_owned(), "rizzdb-server".to_owned()];
         }
 
-        Ok(json!({
+        let mut eng = Map::new();
+        eng.insert("assigned_ts".into(), json!(assigned_ts));
+        eng.insert("durable_ts".into(), json!(durable_ts));
+        eng.insert("visible_ts".into(), json!(visible_ts));
+        eng.insert("durability_lag".into(), json!(durability_lag));
+        eng.insert(
+            "wal_appended_bytes".into(),
+            json!(metric_u64("rizzdb_wal_appended_bytes_total")),
+        );
+        eng.insert(
+            "wal_retained_bytes".into(),
+            json!(metric_u64("rizzdb_wal_retained_bytes")),
+        );
+        eng.insert(
+            "wal_segment_size_bytes".into(),
+            json!(metric_u64("rizzdb_wal_segment_size_bytes")),
+        );
+        eng.insert(
+            "lsm_flushes".into(),
+            json!(metric_u64("rizzdb_lsm_flushes_total")),
+        );
+        eng.insert("lsm_flush_bytes".into(), json!(lsm_flush_bytes));
+        eng.insert(
+            "lsm_compactions".into(),
+            json!(metric_u64("rizzdb_lsm_compactions_total")),
+        );
+        eng.insert("lsm_compaction_bytes".into(), json!(lsm_compaction_bytes));
+        eng.insert("lsm_write_amp".into(), json!(lsm_write_amp));
+        eng.insert(
+            "lsm_memtable_bytes".into(),
+            json!(metric_u64("rizzdb_lsm_memtable_bytes")),
+        );
+        eng.insert(
+            "lsm_write_buffer_bytes".into(),
+            json!(metric_u64("rizzdb_lsm_write_buffer_bytes")),
+        );
+        eng.insert("lsm_stalls".into(), json!(lsm_stalls));
+        eng.insert(
+            "lsm_open_run_files".into(),
+            json!(metric_u64("rizzdb_lsm_open_run_files")),
+        );
+        eng.insert(
+            "lsm_max_open_runs".into(),
+            json!(metric_u64("rizzdb_lsm_max_open_runs")),
+        );
+        eng.insert("cache_hit_pct".into(), json!(round2(cache_hit_pct)));
+        eng.insert(
+            "cache_bytes".into(),
+            json!(metric_u64("rizzdb_block_cache_bytes")),
+        );
+        eng.insert(
+            "cache_capacity_bytes".into(),
+            json!(metric_u64("rizzdb_block_cache_capacity_bytes")),
+        );
+        eng.insert(
+            "cache_blocks".into(),
+            json!(metric_u64("rizzdb_block_cache_blocks")),
+        );
+        eng.insert("cache_hits".into(), json!(cache_hits));
+        eng.insert("cache_misses".into(), json!(cache_misses));
+        eng.insert(
+            "cache_evictions".into(),
+            json!(metric_u64("rizzdb_block_cache_evictions_total")),
+        );
+        eng.insert(
+            "query_memory_used_bytes".into(),
+            json!(metric_u64("rizzdb_query_memory_used_bytes")),
+        );
+        eng.insert(
+            "query_memory_limit_bytes".into(),
+            json!(metric_opt_u64("rizzdb_query_memory_limit_bytes")),
+        );
+        eng.insert(
+            "index_scans".into(),
+            json!(metric_u64("rizzdb_index_scans_total")),
+        );
+        eng.insert(
+            "index_representation_bytes".into(),
+            json!(metric_u64("rizzdb_index_representation_bytes")),
+        );
+        eng.insert("active_pins".into(), json!(pins_rw + pins_ro));
+        eng.insert("pins_read_write".into(), json!(pins_rw));
+        eng.insert("pins_read_only".into(), json!(pins_ro));
+        eng.insert("horizon_lag".into(), json!(horizon_lag));
+        eng.insert("retention_retained_bytes".into(), json!(ret_retained));
+        eng.insert("retention_live_bytes".into(), json!(ret_live));
+        eng.insert("retention_budget_bytes".into(), json!(ret_budget));
+        eng.insert("retention_over_budget".into(), json!(ret_over_budget));
+        eng.insert(
+            "gc_passes".into(),
+            json!(metric_u64("rizzdb_gc_passes_total")),
+        );
+        eng.insert(
+            "gc_versions_removed".into(),
+            json!(metric_u64("rizzdb_gc_versions_removed_total")),
+        );
+        eng.insert("scan_rows_examined".into(), json!(rows_examined));
+        eng.insert("scan_rows_skipped".into(), json!(rows_skipped));
+        eng.insert("zone_map_skip_pct".into(), json!(zone_map_skip_pct));
+        eng.insert("status".into(), json!(status));
+        eng.insert("status_reasons".into(), json!(status_reasons));
+        let engine_json = Value::Object(eng);
+
+        let mut resp = json!({
             "mode": "pgwire",
             "storage": "rizzdb-column",
             "window_secs": window_secs,
@@ -934,39 +1290,12 @@ impl PgOtelStore {
             },
             "buckets": buckets,
             "routes": routes,
-            "engine": {
-                "wal_appended_bytes": metric_u64("rizzdb_wal_appended_bytes_total"),
-                "wal_retained_bytes": metric_u64("rizzdb_wal_retained_bytes"),
-                "wal_segment_size_bytes": metric_u64("rizzdb_wal_segment_size_bytes"),
-                "lsm_flushes": metric_u64("rizzdb_lsm_flushes_total"),
-                "lsm_flush_bytes": metric_u64("rizzdb_lsm_flush_bytes_total"),
-                "lsm_compactions": metric_u64("rizzdb_lsm_compactions_total"),
-                "lsm_compaction_bytes": metric_u64("rizzdb_lsm_compaction_bytes_total"),
-                "lsm_memtable_bytes": metric_u64("rizzdb_lsm_memtable_bytes"),
-                "lsm_write_buffer_bytes": metric_u64("rizzdb_lsm_write_buffer_bytes"),
-                "lsm_open_run_files": metric_u64("rizzdb_lsm_open_run_files"),
-                "lsm_max_open_runs": metric_u64("rizzdb_lsm_max_open_runs"),
-                "cache_hit_pct": round2(cache_hit_pct),
-                "cache_bytes": metric_u64("rizzdb_block_cache_bytes"),
-                "cache_capacity_bytes": metric_u64("rizzdb_block_cache_capacity_bytes"),
-                "cache_blocks": metric_u64("rizzdb_block_cache_blocks"),
-                "cache_hits": cache_hits,
-                "cache_misses": cache_misses,
-                "cache_evictions": metric_u64("rizzdb_block_cache_evictions_total"),
-                "query_memory_used_bytes": metric_u64("rizzdb_query_memory_used_bytes"),
-                "query_memory_limit_bytes": m.get("rizzdb_query_memory_limit_bytes").map(|v| *v as u64),
-                "index_scans": metric_u64("rizzdb_index_scans_total"),
-                "index_representation_bytes": metric_u64("rizzdb_index_representation_bytes"),
-                "active_pins": metric_u64("rizzdb_server_connections_active"),
-                "gc_passes": metric_u64("rizzdb_gc_passes_total"),
-                "gc_versions_removed": metric_u64("rizzdb_gc_versions_removed_total"),
-                "scan_rows_examined": rows_examined,
-                "scan_rows_skipped": rows_skipped,
-                "zone_map_skip_pct": zone_map_skip_pct,
-                "status": if reachable { "healthy" } else { "warning" },
-                "status_reasons": if reachable { Vec::<&str>::new() } else { vec!["metrics endpoint unreachable"] },
-            },
-        }))
+            "engine": engine_json,
+        });
+        if let (Some(sys), Some(obj)) = (system_json, resp.as_object_mut()) {
+            obj.insert("system".to_owned(), sys);
+        }
+        Ok(resp)
     }
 
     /// Queries `/api/otel/traces` from `otel_spans` over `pgwire`.
