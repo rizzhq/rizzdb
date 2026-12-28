@@ -561,8 +561,8 @@ impl SegmentFamily for FtsFamily {
                     let over_budget = est >= spill_cap || !mem_guard.try_resize(est as u64);
                     if over_budget && !builder.is_empty() {
                         let full = std::mem::take(&mut builder);
-                        mem_guard.clear();
                         push_scattered(&mut spill, full.into_scattered_shard())?;
+                        mem_guard.clear();
                     }
                 }
                 Ok(())
@@ -573,10 +573,10 @@ impl SegmentFamily for FtsFamily {
             return Ok(None);
         }
 
-        // Keep the builder + counting-scatter + segment encode peak accounted under
-        // `MaintenanceRecovery` until the finalized base segment is flushed and dropped.
+        // Keep the builder + counting-scatter postings + dictionary/block encode peak accounted
+        // under `MaintenanceRecovery` until the finalized base segment is flushed and dropped.
         let mem = ctx.cache.memory();
-        let finalize_est = (builder.estimated_bytes() as u64).saturating_mul(2);
+        let finalize_est = (builder.estimated_bytes() as u64).saturating_mul(3);
         let _finalize_guard = (finalize_est > 0).then(|| {
             mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, finalize_est)
                 .or_else(|| {

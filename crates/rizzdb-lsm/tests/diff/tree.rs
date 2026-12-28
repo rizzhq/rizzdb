@@ -252,6 +252,19 @@ struct Harness {
     traffic: bool,
 }
 
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(mut f) = self.flush.take() {
+            f.disarm();
+        }
+        for slot in &mut self.compactions {
+            if let Some(mut r) = slot.take() {
+                r.job.disarm();
+            }
+        }
+    }
+}
+
 impl Harness {
     fn new(config: CompactionConfig) -> Self {
         Self::with_space(config, KEYS, SPACE)
@@ -1706,8 +1719,8 @@ fn every_kind_occurs_in_random_histories() {
         h.horizon = h.now;
         h.settle();
         h.check();
-        for (kind, n) in h.kinds {
-            *total.entry(kind).or_default() += n;
+        for (kind, n) in &h.kinds {
+            *total.entry(kind.clone()).or_default() += *n;
         }
     }
     eprintln!("{total:?}");

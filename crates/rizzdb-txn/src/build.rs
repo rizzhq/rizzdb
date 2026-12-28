@@ -513,6 +513,21 @@ impl EngineInner {
         batch: &[RunRef],
         split: bool,
     ) -> Result<Vec<RunRef>> {
+        let est = batch
+            .iter()
+            .map(|r| r.file.len)
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(2);
+        let mem = &self.lsm_env.memory;
+        let _merge_guard = (est > 0).then(|| {
+            mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est)
+                .or_else(|| {
+                    let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                    (rem > 0).then(|| {
+                        mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est.min(rem))
+                    })?
+                })
+        });
         let mut it = lsm.backfill_merge(job.index, batch)?;
         let runs = lsm.backfill_write(
             job.index,
@@ -523,6 +538,7 @@ impl EngineInner {
             &mut job.files,
         )?;
         drop(it);
+        drop(_merge_guard);
         // The temporary runs are retired here once (the merge's handles have no retire hook).
         let temporary: Vec<FileId> = batch.iter().map(|r| r.file.id).collect();
         job.files.retain(|f| !temporary.contains(f));

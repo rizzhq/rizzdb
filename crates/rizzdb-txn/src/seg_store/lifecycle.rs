@@ -543,13 +543,10 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                     Ok(())
                 }
                 Err(e) => {
-                    let mut ids = Vec::new();
-                    for s in staged.drain(..) {
-                        for (_, seg_ref, reader) in s.flushed_frozen {
-                            drop(reader);
-                            ids.push((seg_ref.file.id, FileKind::IndexSegment));
-                        }
-                    }
+                    let ids: Vec<_> = staged
+                        .drain(..)
+                        .flat_map(StagedSegmentCheckpoint::take_file_ids)
+                        .collect();
                     rizzdb_log::probe::code_probe(F::INSTALL_ERR_PROBE);
                     c.retire_queue().retire_all(ids);
                     c.cleanup();

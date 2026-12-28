@@ -1317,6 +1317,12 @@ fn verify_create_index_and_savepoint_n_vs_4n_drift_oracle() {
                     },
                 )
                 .unwrap();
+                // Warm `BlockCache` before measuring the DDL so `RIZZDB_LSM_TINY=1` (1 KiB blocks)
+                // does not mix cold block-cache hash/LRU node growth into the index-build delta.
+                db.execute(
+                    "SELECT COUNT(id), COUNT(ukey), COUNT(cat), COUNT(body), COUNT(doc) FROM idx_t",
+                )
+                .unwrap();
                 let mgr = db.engine_arc().memory_manager();
                 mgr.reset_peaks();
                 let base_tracked = mgr.total_used();

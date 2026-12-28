@@ -332,11 +332,34 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         })
     }
 
+    fn reserve_merge_guard(
+        &self,
+        segs: &[(IndexSegmentRef, Arc<F::Reader>)],
+    ) -> Option<rizzdb_core::MemoryGuard> {
+        let mem = self.uncached.memory();
+        let est = segs
+            .iter()
+            .map(|(s, _)| s.file.len)
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(3);
+        if est == 0 {
+            return None;
+        }
+        mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est)
+            .or_else(|| {
+                let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                (rem > 0).then(|| {
+                    mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, est.min(rem))
+                })?
+            })
+    }
+
     fn compact_tier(&mut self) -> Result<()> {
         let count = SPILL_MERGE_FANIN.min(self.segs.len());
         if count < 2 {
             return Ok(());
         }
+        let _merge_guard = self.reserve_merge_guard(&self.segs[..count]);
         let readers: Vec<Arc<F::Reader>> = self.segs[..count]
             .iter()
             .map(|(_, r)| Arc::clone(r))
@@ -381,6 +404,7 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
     /// Merges all spilled temporary `.seg` files into the final base `.seg` file and removes all
     /// temporary files.
     pub(crate) fn finish_base(mut self) -> Result<IndexSegmentRef> {
+        let _merge_guard = self.reserve_merge_guard(&self.segs);
         let readers: Vec<Arc<F::Reader>> = self.segs.iter().map(|(_, r)| Arc::clone(r)).collect();
         let fid = alloc_segment_file_id(self.manifest)?;
         let merged = F::merge_temp_segments(super::MergeSegParams {
