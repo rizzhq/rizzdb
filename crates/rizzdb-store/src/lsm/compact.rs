@@ -571,18 +571,18 @@ impl LsmAuthority {
 
     /// The install of a finished compaction (manifest mutex): stale edits retire their
     /// outputs. Returns whether it installed.
-    fn install_compaction(
+    pub(super) fn install_compaction(
         &self,
         tree: Tree,
         manifest: &ManifestMutex,
-        job: Compaction,
+        mut job: Compaction,
     ) -> Result<bool> {
         rizzdb_sync::locks::assert_held(rank::STORAGE_MAINT, "LsmAuthority::install_compaction");
-        let files = job.files().to_vec();
         if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
-            self.retire(files);
+            self.retire(job.take_files());
             return Ok(false);
         }
+        let files = job.files().to_vec();
         let (kind, level) = (job.plan().kind, job.plan().level);
         let out = job.finish();
         let id = self.def.id;

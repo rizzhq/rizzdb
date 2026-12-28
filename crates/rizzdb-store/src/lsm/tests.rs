@@ -2346,3 +2346,68 @@ fn lsm_multi_get_read_cache_no_fill_parity_row_column_and_json() {
         );
     }
 }
+
+#[test]
+fn install_compaction_on_dropped_index_tree_disarms_and_retires_outputs() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    f.checkpoint(0);
+    // Produce two overlapping L0 runs on the key tree so compaction merges into a newly allocated
+    // output file (arming Compaction's DropBomb rather than performing a trivial move).
+    let mut t = 0u64;
+    for round in 0..2u64 {
+        for k in 0..64i64 {
+            t += 1;
+            let s = reference.allocate_sequence();
+            f.lsm.allocate_sequence();
+            let k_val = k * 2 + i64::try_from(round).unwrap();
+            commit(
+                &[&f.lsm, &reference],
+                &reference,
+                ts(t),
+                &[put(s, row(k_val, round))],
+            );
+        }
+        assert!(f.lsm.freeze());
+        assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    }
+    let root = f.lsm.load();
+    let levels = root.version.tree(Tree::Index(PK));
+    let plan = rizzdb_lsm::Picker::level0(levels, ts(t)).expect("level-0 plan");
+    drop(root);
+    let mut job = rizzdb_lsm::Compaction::new(plan, &f.lsm.config.compaction());
+    while !job.is_done() {
+        job.step(&*f.env.vfs, &mut || LsmAuthority::allocate(&f.manifest))
+            .unwrap();
+    }
+    assert!(
+        !job.files().is_empty(),
+        "compaction must allocate at least one output file so DropBomb is armed"
+    );
+    let retired_ids = job.files().to_vec();
+    let dropped_tree = Tree::Index(IndexId::new(99));
+    let slot = f.lsm.compaction_state(dropped_tree);
+    let _guard = slot.lock();
+    let installed = f
+        .lsm
+        .install_compaction(dropped_tree, &f.manifest, job)
+        .unwrap();
+    assert!(!installed, "dropped index tree must not install compaction");
+    drop(_guard);
+    let queued = f.env.retire.queued();
+    for id in &retired_ids {
+        assert!(
+            queued.contains(&(*id, rizzdb_log::files::FileKind::Run)),
+            "aborted compaction output {id:?} must be queued for retirement"
+        );
+    }
+    crate::authority::lock_manifest(&f.manifest).cleanup();
+    let remaining: Vec<String> = f.vfs.list().unwrap();
+    for id in retired_ids {
+        let name = rizzdb_log::files::file_name(id, rizzdb_log::files::FileKind::Run);
+        assert!(
+            !remaining.contains(&name),
+            "aborted compaction output {name} must be deleted after cleanup"
+        );
+    }
+}
