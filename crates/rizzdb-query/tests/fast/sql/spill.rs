@@ -4684,3 +4684,93 @@ fn recursive_merge_cancel_and_with_subqueries_scan_numbering_row() {
 fn recursive_merge_cancel_and_with_subqueries_scan_numbering_column() {
     run_recursive_merge_cancel_and_with_subqueries_scan_numbering(rizzdb_txn::RowStorage::Column);
 }
+
+fn run_ordered_string_agg_and_array_agg_finish_headroom(storage: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(5409_u64.wrapping_add(storage as u64)));
+    let cfg = EngineConfig {
+        row_storage: storage,
+        ..Default::default()
+    };
+    let engine = Engine::create(vfs.clone(), cfg).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE agg_fin (id BIGINT PRIMARY KEY, grp INT NOT NULL, body TEXT NOT NULL)",
+    )
+    .expect("create agg_fin");
+
+    // 720 rows across 6 groups with wide payloads (~420 B/row, ~300 KiB raw payload, ~900 KiB
+    // with DISTINCT + ORDER BY keys). Sweeping tight query budgets without free allowance hits:
+    //  1) in-memory `FinishedGroupsIter` right at the budget edge (relying on `prepare_finish`
+    //     releasing dead DISTINCT/ORDER BY keys and exact per-group reservation release), and
+    //  2) spill fallback triggered by `max_group_finish_extra` for non-DISTINCT ordered aggs
+    //     whose cheap INT sort keys free far less than `finish()`'s output buffer charge.
+    let pad = "p".repeat(400);
+    let vals: Vec<String> = (0..720_i64)
+        .map(|i| {
+            let grp = i % 6;
+            let body = format!("b{:03}-{pad}", i % 180);
+            format!("({i}, {grp}, '{body}')")
+        })
+        .collect();
+    insert_chunked(&engine, "agg_fin", &vals);
+
+    let queries = [
+        "SELECT grp, STRING_AGG(DISTINCT body, '|' ORDER BY body) FROM agg_fin GROUP BY grp",
+        "SELECT grp, STRING_AGG(body, '|' ORDER BY id) FROM agg_fin GROUP BY grp",
+        "SELECT grp, ARRAY_AGG(DISTINCT body ORDER BY body) FROM agg_fin GROUP BY grp",
+        "SELECT grp, ARRAY_AGG(body ORDER BY id) FROM agg_fin GROUP BY grp",
+    ];
+
+    // Sweep from tight budgets (forcing spill / re-partition) up through the exact in-memory
+    // accumulation boundary where `FinishedGroupsIter` runs without spilling.
+    let budgets = [256 * 1024, 384 * 1024, 448 * 1024, 512 * 1024, 640 * 1024];
+
+    for sql in queries {
+        let mut expected = query_rows(&engine, sql);
+        sort_rows_canonical(&mut expected);
+        let prep = prepare_sql(sql).expect("prepare");
+        for &budget in &budgets {
+            let pool = QueryMemoryPool::new(budget);
+            let st = Arc::new(
+                Statement::new()
+                    .metered(Some(&pool))
+                    .without_free_allowance(),
+            );
+            let ro = engine.begin_read_only();
+            let mut got = Vec::new();
+            st.run(&ro, || {
+                prep.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(batch) = item {
+                        for i in 0..batch.len() {
+                            got.push(batch.columns().iter().map(|c| c.get(i)).collect());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap_or_else(|e| panic!("storage={storage:?} budget={budget} failed on {sql}: {e}"));
+            drop(ro);
+            assert_eq!(
+                pool.used(),
+                0,
+                "pool leaked bytes on storage={storage:?} budget={budget} {sql}"
+            );
+            sort_rows_canonical(&mut got);
+            assert_eq!(
+                got, expected,
+                "storage={storage:?} budget={budget} mismatch on {sql}"
+            );
+            assert_no_query_spill_files(&vfs, &format!("{storage:?}:{budget}:{sql}"));
+        }
+    }
+}
+
+#[test]
+fn ordered_string_agg_and_array_agg_finish_headroom_and_pre_free_row() {
+    run_ordered_string_agg_and_array_agg_finish_headroom(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn ordered_string_agg_and_array_agg_finish_headroom_and_pre_free_column() {
+    run_ordered_string_agg_and_array_agg_finish_headroom(rizzdb_txn::RowStorage::Column);
+}

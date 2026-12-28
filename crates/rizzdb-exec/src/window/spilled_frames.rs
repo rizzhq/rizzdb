@@ -862,6 +862,8 @@ pub(super) fn try_eval_spilled_agg_general(
                         }
                     }
                 }
+                let freed = state.prepare_finish();
+                agg_mem.shrink(freed);
                 state.finish(&mut agg_mem)?
             }
         };

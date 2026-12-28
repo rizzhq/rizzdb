@@ -218,6 +218,39 @@ impl AggState {
         self.0.push_string_agg_ordered(val, delim, keys, mem)
     }
 
+    /// Frees dead deduplication sets (`DISTINCT`) and post-sort intra-aggregate `ORDER BY` key
+    /// vectors in-place before [`Self::finish`] allocates its final output buffer, returning the
+    /// exact previously-charged bytes released so callers can shrink their [`Reservation`]
+    /// (`ADR-0080`).
+    ///
+    /// Idempotent: calling `prepare_finish` more than once returns `0` on subsequent calls, and
+    /// [`Self::finish`] preserves the pre-sorted order without re-sorting.
+    pub fn prepare_finish(&mut self) -> usize {
+        self.0.prepare_finish()
+    }
+
+    /// Bytes currently held by `self`'s internal accumulation structures (matching the charges
+    /// made by [`Self::push`] / [`Self::push_ordered`] / [`Self::push_string_agg_ordered`]).
+    ///
+    /// Satisfies `before == self.prepare_finish() + after` across all variants.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.0.held_bytes()
+    }
+
+    /// Exact bytes that [`Self::prepare_finish`] will release without mutating `self`.
+    #[must_use]
+    pub fn pre_finish_free_bytes(&self) -> usize {
+        self.0.pre_finish_free_bytes()
+    }
+
+    /// Conservative upper bound on the transient bytes [`Self::finish`] will charge to `mem`
+    /// while constructing the finalized output value.
+    #[must_use]
+    pub fn finish_charge_bytes(&self) -> usize {
+        self.0.finish_charge_bytes()
+    }
+
     /// The aggregate's value.
     ///
     /// # Errors
@@ -796,6 +829,234 @@ impl Kind {
         Ok(Value::Array(arr))
     }
 
+    fn prepare_finish(&mut self) -> usize {
+        match self {
+            Self::Count(_) | Self::Extreme { .. } | Self::BoolAnd(_) | Self::BoolOr(_) => 0,
+            Self::CountDistinct(set) => {
+                let freed: usize = set
+                    .iter()
+                    .map(|k| value_bytes(&k.0).saturating_add(16))
+                    .sum();
+                let count = i64::try_from(set.len()).unwrap_or(i64::MAX);
+                *self = Self::Count(count);
+                freed
+            }
+            Self::Sum { distinct, .. } | Self::Avg { distinct, .. } => {
+                distinct.take().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                })
+            }
+            Self::ArrayAgg {
+                distinct,
+                order,
+                items,
+                ..
+            } => {
+                let mut freed = distinct.take().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                });
+                if !order.is_empty() && items.iter().any(|(_, keys)| !keys.is_empty()) {
+                    items.sort_by(|a, b| cmp_order_keys(&a.1, &b.1, order));
+                    for (_, keys) in items.iter_mut() {
+                        for k in keys.iter() {
+                            freed = freed.saturating_add(value_bytes(k).saturating_add(8));
+                        }
+                        *keys = Vec::new();
+                    }
+                }
+                freed
+            }
+            Self::StringAgg {
+                distinct,
+                order,
+                ordered,
+                ..
+            } => {
+                let mut freed = distinct.take().map_or(0, |set| {
+                    set.iter().map(|s| s.len().saturating_add(40)).sum()
+                });
+                if !order.is_empty() && ordered.iter().any(|(_, _, keys)| !keys.is_empty()) {
+                    ordered.sort_by(|a, b| cmp_order_keys(&a.2, &b.2, order));
+                    for (_, _, keys) in ordered.iter_mut() {
+                        for k in keys.iter() {
+                            freed = freed.saturating_add(value_bytes(k).saturating_add(8));
+                        }
+                        *keys = Vec::new();
+                    }
+                }
+                freed
+            }
+        }
+    }
+
+    fn pre_finish_free_bytes(&self) -> usize {
+        match self {
+            Self::Count(_) | Self::Extreme { .. } | Self::BoolAnd(_) | Self::BoolOr(_) => 0,
+            Self::CountDistinct(set) => set
+                .iter()
+                .map(|k| value_bytes(&k.0).saturating_add(16))
+                .sum(),
+            Self::Sum { distinct, .. } | Self::Avg { distinct, .. } => {
+                distinct.as_ref().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                })
+            }
+            Self::ArrayAgg {
+                distinct,
+                order,
+                items,
+                ..
+            } => {
+                let mut freed = distinct.as_ref().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                });
+                if !order.is_empty() {
+                    for (_, keys) in items {
+                        for k in keys {
+                            freed = freed.saturating_add(value_bytes(k).saturating_add(8));
+                        }
+                    }
+                }
+                freed
+            }
+            Self::StringAgg {
+                distinct,
+                order,
+                ordered,
+                ..
+            } => {
+                let mut freed = distinct.as_ref().map_or(0, |set| {
+                    set.iter().map(|s| s.len().saturating_add(40)).sum()
+                });
+                if !order.is_empty() {
+                    for (_, _, keys) in ordered {
+                        for k in keys {
+                            freed = freed.saturating_add(value_bytes(k).saturating_add(8));
+                        }
+                    }
+                }
+                freed
+            }
+        }
+    }
+
+    fn held_bytes(&self) -> usize {
+        match self {
+            Self::Count(_) | Self::BoolAnd(_) | Self::BoolOr(_) => 0,
+            Self::CountDistinct(set) => set
+                .iter()
+                .map(|k| value_bytes(&k.0).saturating_add(16))
+                .sum(),
+            Self::Sum { distinct, .. } | Self::Avg { distinct, .. } => {
+                distinct.as_ref().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                })
+            }
+            Self::Extreme { best, .. } => best.as_ref().map_or(0, Value::heap_bytes),
+            Self::ArrayAgg {
+                distinct, items, ..
+            } => {
+                let mut total = distinct.as_ref().map_or(0, |set| {
+                    set.iter()
+                        .map(|k| value_bytes(&k.0).saturating_add(16))
+                        .sum()
+                });
+                for (v, keys) in items {
+                    total = total.saturating_add(value_bytes(v).saturating_add(32));
+                    for k in keys {
+                        total = total.saturating_add(value_bytes(k).saturating_add(8));
+                    }
+                }
+                total
+            }
+            Self::StringAgg {
+                distinct,
+                buf,
+                ordered,
+                ..
+            } => {
+                let mut total = distinct.as_ref().map_or(0, |set| {
+                    set.iter().map(|s| s.len().saturating_add(40)).sum()
+                });
+                if let Some(s) = buf {
+                    total = total.saturating_add(s.len());
+                }
+                for (s, d, keys) in ordered {
+                    total = total
+                        .saturating_add(s.len())
+                        .saturating_add(d.as_deref().map_or(0, str::len))
+                        .saturating_add(48);
+                    for k in keys {
+                        total = total.saturating_add(value_bytes(k).saturating_add(8));
+                    }
+                }
+                total
+            }
+        }
+    }
+
+    fn finish_charge_bytes(&self) -> usize {
+        match self {
+            Self::Count(_)
+            | Self::CountDistinct(_)
+            | Self::Sum { .. }
+            | Self::Avg { .. }
+            | Self::Extreme { .. }
+            | Self::BoolAnd(_)
+            | Self::BoolOr(_) => 0,
+            Self::ArrayAgg {
+                items,
+                elem_is_array,
+                ..
+            } => {
+                if items.is_empty() {
+                    return 0;
+                }
+                if *elem_is_array || items.iter().any(|(v, _)| matches!(v, Value::Array(_))) {
+                    let mut total = 0usize;
+                    for (v, _) in items {
+                        if let Value::Array(a) = v {
+                            let elem_count: usize =
+                                a.dims().into_iter().fold(1usize, usize::saturating_mul);
+                            total = total.saturating_add(a.byte_len()).saturating_add(
+                                elem_count.saturating_mul(std::mem::size_of::<Value>()),
+                            );
+                        } else if let Value::Text(s) = v {
+                            total = total
+                                .saturating_add(s.len().saturating_mul(2))
+                                .saturating_add(std::mem::size_of::<Value>());
+                        }
+                    }
+                    total
+                } else {
+                    items
+                        .iter()
+                        .fold(0usize, |acc, (v, _)| acc.saturating_add(value_bytes(v)))
+                }
+            }
+            Self::StringAgg { order, ordered, .. } => {
+                if !order.is_empty() && !ordered.is_empty() {
+                    ordered.iter().fold(0usize, |acc, (s, d, _)| {
+                        acc.saturating_add(s.len())
+                            .saturating_add(d.as_deref().map_or(0, str::len))
+                    })
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     fn finish(self, mem: &mut dyn Charge) -> Result<Value> {
         match self {
             Self::Count(n) => Ok(Value::Int64(n)),
@@ -832,7 +1093,7 @@ impl Kind {
                 if items.is_empty() {
                     return Ok(Value::Null);
                 }
-                if !order.is_empty() {
+                if !order.is_empty() && items.iter().any(|(_, keys)| !keys.is_empty()) {
                     items.sort_by(|a, b| cmp_order_keys(&a.1, &b.1, &order));
                 }
                 let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
@@ -848,7 +1109,9 @@ impl Kind {
                     if ordered.is_empty() {
                         return Ok(Value::Null);
                     }
-                    ordered.sort_by(|a, b| cmp_order_keys(&a.2, &b.2, &order));
+                    if ordered.iter().any(|(_, _, keys)| !keys.is_empty()) {
+                        ordered.sort_by(|a, b| cmp_order_keys(&a.2, &b.2, &order));
+                    }
                     let mut total_len = 0usize;
                     for (idx, (s, d, _)) in ordered.iter().enumerate() {
                         let d_len = if idx > 0 {
@@ -1052,4 +1315,214 @@ fn cmp_order_keys(a: &[Value], b: &[Value], orders: &[rizzdb_core::ast::Order]) 
         }
     }
     Ordering::Equal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::ast::Order;
+
+    struct TrackingCharge {
+        used: usize,
+        limit: usize,
+    }
+
+    impl TrackingCharge {
+        fn new(limit: usize) -> Self {
+            Self { used: 0, limit }
+        }
+
+        fn shrink(&mut self, bytes: usize) {
+            self.used = self.used.saturating_sub(bytes);
+        }
+    }
+
+    impl Charge for TrackingCharge {
+        fn metered(&self) -> bool {
+            true
+        }
+
+        fn charge(&mut self, bytes: usize) -> Result<()> {
+            let next = self.used.saturating_add(bytes);
+            if next > self.limit {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.limit,
+                });
+            }
+            self.used = next;
+            Ok(())
+        }
+    }
+
+    fn string_agg_ordered(distinct: bool, order: Order) -> AggState {
+        AggState(Kind::StringAgg {
+            distinct: distinct.then(FxSet::new),
+            buf: None,
+            order: vec![order],
+            ordered: Vec::new(),
+        })
+    }
+
+    fn array_agg_ordered(distinct: bool, order: Order) -> AggState {
+        AggState(Kind::ArrayAgg {
+            distinct: distinct.then(FxSet::new),
+            order: vec![order],
+            items: Vec::new(),
+            elem_is_array: false,
+            elem_type: Some(rizzdb_core::ArrayElemType::Text),
+        })
+    }
+
+    #[test]
+    fn prepare_finish_accounting_parity_and_idempotence() {
+        let mut cases: Vec<(&str, AggState, TrackingCharge)> = vec![
+            (
+                "count_distinct",
+                AggState::new(AggFunc::CountDistinct),
+                TrackingCharge::new(usize::MAX),
+            ),
+            (
+                "sum_distinct",
+                AggState::new(AggFunc::SumDistinct),
+                TrackingCharge::new(usize::MAX),
+            ),
+            (
+                "avg_distinct",
+                AggState::new(AggFunc::AvgDistinct),
+                TrackingCharge::new(usize::MAX),
+            ),
+            (
+                "array_agg_distinct_ordered",
+                array_agg_ordered(true, Order::Asc),
+                TrackingCharge::new(usize::MAX),
+            ),
+            (
+                "string_agg_distinct_ordered",
+                string_agg_ordered(true, Order::Desc),
+                TrackingCharge::new(usize::MAX),
+            ),
+            (
+                "string_agg_distinct_unordered",
+                AggState::new(AggFunc::StringAggDistinct),
+                TrackingCharge::new(usize::MAX),
+            ),
+        ];
+
+        for (name, st, mem) in &mut cases {
+            match *name {
+                "count_distinct" | "sum_distinct" | "avg_distinct" => {
+                    for v in [10_i64, 20, 10, 30, 20] {
+                        st.push(Value::Int64(v), mem).unwrap();
+                    }
+                }
+                "array_agg_distinct_ordered" => {
+                    for (s, k) in [("ccc", 3), ("aaa", 1), ("ccc", 2), ("bbb", 2)] {
+                        st.push_ordered(Value::text(s), vec![Value::Int64(k)], mem)
+                            .unwrap();
+                    }
+                }
+                "string_agg_distinct_ordered" => {
+                    for s in [
+                        "alpha-payload",
+                        "gamma-payload",
+                        "alpha-payload",
+                        "beta-payload",
+                    ] {
+                        let v = Value::text(s);
+                        st.push_string_agg_ordered(v.clone(), Value::text("|"), vec![v], mem)
+                            .unwrap();
+                    }
+                }
+                "string_agg_distinct_unordered" => {
+                    for s in ["x1", "x2", "x1", "x3"] {
+                        st.push_string_agg(Value::text(s), Value::text(","), mem)
+                            .unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(
+                st.held_bytes(),
+                mem.used,
+                "{name}: held_bytes must match exact accumulated charges"
+            );
+            let expected_free = st.pre_finish_free_bytes();
+            assert!(
+                expected_free > 0,
+                "{name}: expected non-zero pre_finish_free_bytes"
+            );
+
+            let mut baseline_mem = TrackingCharge::new(usize::MAX);
+            let expected_val = st.clone().finish(&mut baseline_mem).unwrap();
+            let bound = st.finish_charge_bytes();
+            assert!(
+                bound >= baseline_mem.used,
+                "{name}: finish_charge_bytes ({bound}) must bound actual finish charge ({})",
+                baseline_mem.used
+            );
+
+            let before = st.held_bytes();
+            let freed = st.prepare_finish();
+            assert_eq!(
+                freed, expected_free,
+                "{name}: prepare_finish must match estimate"
+            );
+            assert_eq!(
+                before,
+                freed + st.held_bytes(),
+                "{name}: held_bytes conservation violated"
+            );
+            assert_eq!(
+                st.prepare_finish(),
+                0,
+                "{name}: prepare_finish must be idempotent"
+            );
+
+            let mut finish_mem = TrackingCharge::new(usize::MAX);
+            let actual_val = st.clone().finish(&mut finish_mem).unwrap();
+            assert_eq!(
+                actual_val, expected_val,
+                "{name}: finish parity after prepare_finish"
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_distinct_string_agg_finishes_within_accumulation_peak_after_prepare_finish() {
+        let mut probe = string_agg_ordered(true, Order::Asc);
+        let mut unbounded = TrackingCharge::new(usize::MAX);
+        let items: Vec<String> = (0..32)
+            .map(|i| format!("item-{i:03}-{}", "z".repeat(200)))
+            .collect();
+        for s in items.iter().rev() {
+            let v = Value::text(s);
+            probe
+                .push_string_agg_ordered(v.clone(), Value::text("|"), vec![v], &mut unbounded)
+                .unwrap();
+        }
+        let peak_accum = unbounded.used;
+
+        // Without prepare_finish(), finishing at `budget == peak_accum` OOMs because `finish()`
+        // charges `total_len` while dead `distinct` and `order` key bytes remain reserved.
+        let mut no_prep_mem = TrackingCharge::new(peak_accum);
+        no_prep_mem.charge(peak_accum).unwrap();
+        let err = probe
+            .clone()
+            .finish(&mut no_prep_mem)
+            .expect_err("finish without prepare_finish must exceed exact accumulation peak");
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+
+        // With prepare_finish() + shrink(freed), the exact same budget succeeds with room to spare.
+        let mut prep_mem = TrackingCharge::new(peak_accum);
+        prep_mem.charge(peak_accum).unwrap();
+        let freed = probe.prepare_finish();
+        prep_mem.shrink(freed);
+        let val = probe
+            .finish(&mut prep_mem)
+            .expect("finish after prepare_finish must succeed within accumulation peak");
+        let expected = items.join("|");
+        assert_eq!(val, Value::text(&expected));
+    }
 }

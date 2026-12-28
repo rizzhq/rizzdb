@@ -899,6 +899,8 @@ fn eval_spilled_agg_whole(
         }
         i += 1;
     }
+    let freed = state.prepare_finish();
+    agg_mem.shrink(freed);
     let res = state.finish(&mut agg_mem)?;
     emit_repeated_value(&res, m, env, out)
 }
@@ -1028,6 +1030,8 @@ fn eval_spilled_sliding_rows_ring(
                 }
             }
         }
+        let freed = state.prepare_finish();
+        agg_mem.shrink(freed);
         out.append_row(&[state.finish(&mut agg_mem)?])?;
     }
     Ok(())

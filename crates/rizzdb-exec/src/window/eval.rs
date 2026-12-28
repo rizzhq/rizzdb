@@ -542,6 +542,9 @@ fn eval_agg_whole(
             }
         }
     }
+    let freed = state.prepare_finish();
+    agg_mem.shrink(freed);
+    let mut agg_charge = SoftCharge::new(&mut agg_mem);
     let res = state.finish(&mut agg_charge)?;
     drop(agg_mem);
     let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
@@ -724,6 +727,9 @@ fn eval_agg_general(
                 }
             }
         }
+        let freed = state.prepare_finish();
+        row_mem.shrink(freed);
+        let mut row_charge = SoftCharge::new(&mut row_mem);
         let val = state.finish(&mut row_charge)?;
         drop(row_mem);
         push_metered_value(&mut out, val, held)?;
