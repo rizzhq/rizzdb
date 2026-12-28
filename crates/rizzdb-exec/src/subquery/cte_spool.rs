@@ -11,8 +11,7 @@ use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
 use rizzdb_txn::{OwnedSpillReader, SpillFile, SpillReader};
 
 use crate::expr::Env;
-use crate::select::OUT_BATCH_ROWS;
-use crate::spill::{OUT_BATCH_BYTES, RunSorter, row_bytes, rows_to_batch};
+use crate::spill::RunSorter;
 use crate::storage::Storage;
 
 use super::{PlannedCte, Statement};
@@ -71,6 +70,7 @@ impl CteSpool {
                 Ok(Box::new(SpilledCteScan {
                     _spool: self,
                     reader,
+                    peeked: None,
                     types,
                     rc,
                     done: false,
@@ -102,6 +102,7 @@ impl Iterator for InMemCteScan {
 struct SpilledCteScan<'a> {
     _spool: Arc<CteSpool>,
     reader: SpillReader,
+    peeked: Option<Vec<Value>>,
     types: Vec<DataType>,
     rc: &'a dyn Resources,
     done: bool,
@@ -114,7 +115,12 @@ impl Iterator for SpilledCteScan<'_> {
         if self.done {
             return None;
         }
-        match read_spill_batch(&mut self.reader, &self.types, self.rc) {
+        match read_metered_spill_batch(
+            || self.reader.next_row(),
+            &mut self.peeked,
+            &self.types,
+            self.rc,
+        ) {
             Ok(Some(b)) => Some(Ok(b)),
             Ok(None) => {
                 self.done = true;
@@ -128,26 +134,33 @@ impl Iterator for SpilledCteScan<'_> {
     }
 }
 
-fn read_spill_batch(
-    reader: &mut SpillReader,
+/// Single-authority metered batch reader shared by [`SpilledCteScan`] and [`SpillableBatchIter`].
+fn read_metered_spill_batch(
+    mut next_row: impl FnMut() -> Result<Option<Vec<Value>>>,
+    peeked: &mut Option<Vec<Value>>,
     types: &[DataType],
     rc: &dyn Resources,
 ) -> Result<Option<ResultBatch>> {
-    let mut rows = Vec::new();
-    let mut bytes = 0usize;
-    while rows.len() < OUT_BATCH_ROWS && bytes < OUT_BATCH_BYTES {
+    let mut builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+    if let Some(row) = peeked.take() {
         rc.check_cancel()?;
-        let Some(row) = reader.next_row()? else {
+        let ok = builder.try_push_row(&row)?;
+        debug_assert!(
+            ok,
+            "first row in empty MeteredBatchBuilder must reserve or error"
+        );
+    }
+    while !builder.is_full() {
+        rc.check_cancel()?;
+        let Some(row) = next_row()? else {
             break;
         };
-        bytes = bytes.saturating_add(row_bytes(&row));
-        rows.push(row);
+        if !builder.try_push_row(&row)? {
+            *peeked = Some(row);
+            break;
+        }
     }
-    if rows.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(rows_to_batch(&rows, types)))
-    }
+    Ok(builder.finish())
 }
 
 /// Strict RAII batch iterator that keeps its [`Reservation`] (or [`OwnedSpillReader`]) alive
@@ -159,6 +172,7 @@ pub(crate) enum SpillableBatchIter<'a> {
     },
     Spilled {
         reader: OwnedSpillReader,
+        peeked: Option<Vec<Value>>,
         types: Vec<DataType>,
         rc: &'a dyn Resources,
         done: bool,
@@ -173,6 +187,7 @@ impl Iterator for SpillableBatchIter<'_> {
             Self::InMem { iter, .. } => iter.next().map(Ok),
             Self::Spilled {
                 reader,
+                peeked,
                 types,
                 rc,
                 done,
@@ -180,30 +195,16 @@ impl Iterator for SpillableBatchIter<'_> {
                 if *done {
                     return None;
                 }
-                let mut rows = Vec::new();
-                let mut bytes = 0usize;
-                while rows.len() < OUT_BATCH_ROWS && bytes < OUT_BATCH_BYTES {
-                    if let Err(e) = rc.check_cancel() {
+                match read_metered_spill_batch(|| reader.next_row(), peeked, types, *rc) {
+                    Ok(Some(b)) => Some(Ok(b)),
+                    Ok(None) => {
                         *done = true;
-                        return Some(Err(e));
+                        None
                     }
-                    match reader.next_row() {
-                        Ok(Some(row)) => {
-                            bytes = bytes.saturating_add(row_bytes(&row));
-                            rows.push(row);
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            *done = true;
-                            return Some(Err(e));
-                        }
+                    Err(e) => {
+                        *done = true;
+                        Some(Err(e))
                     }
-                }
-                if rows.is_empty() {
-                    *done = true;
-                    None
-                } else {
-                    Some(Ok(rows_to_batch(&rows, types)))
                 }
             }
         }
@@ -254,6 +255,18 @@ impl<'a> CteSpoolBuilder<'a> {
         }
     }
 
+    pub(crate) fn spill_if_in_mem(&mut self) -> Result<()> {
+        if matches!(self.state, BuilderState::InMem { .. })
+            && self.held.bytes() > 0
+            && let Some(mut sf) = self.storage.create_spill_file()
+        {
+            self.flush_in_mem_to_spill(&mut sf)?;
+            self.held.shrink(self.held.bytes());
+            self.state = BuilderState::Spilled { file: sf };
+        }
+        Ok(())
+    }
+
     pub(crate) fn push(&mut self, b: &ResultBatch) -> Result<()> {
         if b.is_empty() {
             return Ok(());
@@ -269,6 +282,7 @@ impl<'a> CteSpoolBuilder<'a> {
                 if self.held.try_grow(need)? {
                     self.push_in_mem(b);
                     let headroom = data_bytes
+                        .saturating_mul(2)
                         .max(self.rc.scan_batch_headroom())
                         .saturating_add(8192);
                     if self.rc.remaining_bytes().is_some_and(|rem| rem < headroom)
@@ -421,6 +435,7 @@ impl<'a> CteSpoolBuilder<'a> {
             }
             BuilderState::Spilled { file } => Ok(SpillableBatchIter::Spilled {
                 reader: file.into_reader()?,
+                peeked: None,
                 types: self.types,
                 rc,
                 done: false,
@@ -521,6 +536,7 @@ fn eval_one_recursive<'a>(
         &mut seen_held,
         &mut seen_spill,
         &mut seen_spill_sorted,
+        &mut total,
         storage,
     )?;
     append_spool_to_builder(&working, &mut total, env.rc)?;
@@ -543,6 +559,9 @@ fn eval_one_recursive<'a>(
                 ),
             });
         }
+        if !union_all && seen.is_none() {
+            total.spill_if_in_mem()?;
+        }
         tables.insert(name.to_owned(), Arc::clone(&working));
         let step_env = Env {
             cte_tables: Some(tables),
@@ -557,11 +576,13 @@ fn eval_one_recursive<'a>(
             &mut seen_held,
             &mut seen_spill,
             &mut seen_spill_sorted,
+            &mut total,
             storage,
         )?;
-        append_spool_to_builder(&next_working, &mut total, env.rc)?;
+        tables.remove(name);
         drop(working);
         drop(working_held);
+        append_spool_to_builder(&next_working, &mut total, env.rc)?;
         working = next_working;
         working_held = next_held;
     }
@@ -596,6 +617,7 @@ fn collect_recursive_step<'a>(
     seen_held: &mut Reservation<'_>,
     seen_spill: &mut Option<SpillFile>,
     seen_spill_sorted: &mut bool,
+    total: &mut CteSpoolBuilder<'_>,
     storage: &'a dyn Storage,
 ) -> Result<(Arc<CteSpool>, Reservation<'a>)> {
     if union_all {
@@ -627,6 +649,7 @@ fn collect_recursive_step<'a>(
         if let Some(set) = seen.as_mut() {
             let mut keep = Vec::new();
             let mut spilled_mid_batch = false;
+            let mut max_row_bytes = 0usize;
             for r in 0..b.len() {
                 let key: Vec<SqlSetKey> = b.columns().iter().map(|c| SqlSetKey(c.get(r))).collect();
                 if set.contains(&key) {
@@ -637,23 +660,22 @@ fn collect_recursive_step<'a>(
                     .map(|k| value_bytes(&k.0))
                     .sum::<usize>()
                     .saturating_add(64);
+                max_row_bytes = max_row_bytes.max(bytes);
                 if seen_held.try_grow(bytes)? {
                     set.insert(key);
                     keep.push(r);
-                } else if let Some(mut sf) = storage.create_spill_file() {
-                    // Flush existing `seen` set to `seen_spill`, free `seen`, and route remaining
-                    // rows of this step through `RunSorter`.
-                    for (drained, k) in set.drain().enumerate() {
-                        if drained.is_multiple_of(256) {
-                            rc.check_cancel()?;
-                        }
-                        let vals: Vec<Value> = k.into_iter().map(|x| x.0).collect();
-                        sf.append_row(&vals)?;
-                    }
-                    sf.finish_write()?;
-                    seen_held.shrink(seen_held.bytes());
-                    *seen_spill = Some(sf);
-                    *seen_spill_sorted = false;
+                } else if storage.create_spill_file().is_some() {
+                    // Flush existing `seen` set (and `total` if still in RAM) to disk so external
+                    // sort/merge runs have the full query memory pool.
+                    flush_seen_set_to_spill(
+                        set,
+                        seen_held,
+                        seen_spill,
+                        seen_spill_sorted,
+                        total,
+                        rc,
+                        storage,
+                    )?;
                     let types: Vec<DataType> = b.columns().iter().map(Column::data_type).collect();
                     let sort_spec: Vec<(usize, Order)> =
                         (0..types.len()).map(|i| (i, Order::Asc)).collect();
@@ -675,12 +697,34 @@ fn collect_recursive_step<'a>(
                 let cols: Vec<Column> = b.columns().iter().map(|c| c.gather(&keep)).collect();
                 out.push(&ResultBatch::new(cols))?;
             }
+            // Preserve enough QueryMemoryPool headroom for subsequent metered spool/scan batches
+            // instead of letting the in-memory `seen` set exhaust the budget before spilling.
+            let headroom = max_row_bytes
+                .saturating_mul(2)
+                .max(rc.scan_batch_headroom())
+                .saturating_add(8192);
+            if !spilled_mid_batch
+                && rc.remaining_bytes().is_some_and(|rem| rem < headroom)
+                && storage.create_spill_file().is_some()
+            {
+                flush_seen_set_to_spill(
+                    set,
+                    seen_held,
+                    seen_spill,
+                    seen_spill_sorted,
+                    total,
+                    rc,
+                    storage,
+                )?;
+                spilled_mid_batch = true;
+            }
             if spilled_mid_batch {
                 *seen = None;
             }
             return Ok(true);
         }
         // Already in spilled-seen mode: push all rows into `RunSorter`.
+        total.spill_if_in_mem()?;
         let types: Vec<DataType> = b.columns().iter().map(Column::data_type).collect();
         let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
         let mut sorter = RunSorter::new(sort_spec, rc, storage);
@@ -693,95 +737,136 @@ fn collect_recursive_step<'a>(
     })?;
 
     if let Some((types, cand_sorter)) = raw_overflow {
-        let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
-        let mut cand_it = cand_sorter.finish()?;
-        let mut seen_it: Box<dyn Iterator<Item = Result<Vec<Value>>> + '_> = if *seen_spill_sorted {
-            if let Some(sf) = seen_spill.as_ref() {
-                let mut reader = sf.reader()?;
-                Box::new(std::iter::from_fn(move || reader.next_row().transpose()))
-            } else {
-                Box::new(std::iter::empty())
-            }
-        } else {
-            let mut seen_sorter = RunSorter::new(sort_spec.clone(), rc, storage);
-            if let Some(sf) = seen_spill.as_ref() {
-                let mut r = sf.reader()?;
-                let mut i = 0usize;
-                while let Some(row) = r.next_row()? {
-                    if i.is_multiple_of(256) {
-                        rc.check_cancel()?;
-                    }
-                    i += 1;
-                    seen_sorter.push(row)?;
-                }
-            }
-            Box::new(seen_sorter.finish()?)
-        };
-        let mut next_seen = seen_it.next().transpose()?;
-        let mut new_seen = storage.create_spill_file().expect("spill support checked");
-        let mut prev_cand: Option<Vec<Value>> = None;
-        let mut batch_rows: Vec<Vec<Value>> = Vec::new();
-        let mut batch_bytes = 0usize;
-        let mut batch_mem = Reservation::new(rc);
-        while let Some(cand) = cand_it.next().transpose()? {
-            rc.check_cancel()?;
-            if prev_cand.as_ref().is_some_and(|p| rows_sql_eq(p, &cand)) {
-                continue;
-            }
-            while let Some(ref s) = next_seen {
-                let ord = crate::spill::cmp_rows(s, &cand, &sort_spec);
-                if ord == std::cmp::Ordering::Less {
-                    new_seen.append_row(s)?;
-                    next_seen = seen_it.next().transpose()?;
-                } else {
-                    break;
-                }
-            }
-            let already = next_seen.as_ref().is_some_and(|s| rows_sql_eq(s, &cand));
-            prev_cand = Some(cand.clone());
-            if !already {
-                new_seen.append_row(&cand)?;
-                let rb = row_bytes(&cand);
-                if !batch_rows.is_empty()
-                    && (batch_rows.len() >= OUT_BATCH_ROWS
-                        || batch_bytes.saturating_add(rb) >= OUT_BATCH_BYTES)
-                {
-                    out.push(&rows_to_batch(&batch_rows, &types))?;
-                    batch_rows.clear();
-                    batch_bytes = 0;
-                    batch_mem.clear();
-                }
-                batch_mem.grow(rb)?;
-                batch_bytes = batch_bytes.saturating_add(rb);
-                batch_rows.push(cand);
-                if batch_rows.len() >= OUT_BATCH_ROWS || batch_bytes >= OUT_BATCH_BYTES {
-                    out.push(&rows_to_batch(&batch_rows, &types))?;
-                    batch_rows.clear();
-                    batch_bytes = 0;
-                    batch_mem.clear();
-                }
-            }
-        }
-        let mut tail = 0usize;
-        while let Some(s) = next_seen {
-            if tail.is_multiple_of(256) {
-                rc.check_cancel()?;
-            }
-            tail += 1;
-            new_seen.append_row(&s)?;
-            next_seen = seen_it.next().transpose()?;
-        }
-        if !batch_rows.is_empty() {
-            out.push(&rows_to_batch(&batch_rows, &types))?;
-            batch_rows.clear();
-            batch_mem.clear();
-        }
-        new_seen.finish_write()?;
-        *seen_spill = Some(new_seen);
-        *seen_spill_sorted = true;
+        total.spill_if_in_mem()?;
+        merge_spilled_recursive_step(
+            &types,
+            cand_sorter,
+            seen_spill,
+            seen_spill_sorted,
+            &mut out,
+            rc,
+            storage,
+        )?;
     }
 
     out.finish_spool()
+}
+
+fn flush_seen_set_to_spill(
+    set: &mut FxSet<Vec<SqlSetKey>>,
+    seen_held: &mut Reservation<'_>,
+    seen_spill: &mut Option<SpillFile>,
+    seen_spill_sorted: &mut bool,
+    total: &mut CteSpoolBuilder<'_>,
+    rc: &dyn Resources,
+    storage: &dyn Storage,
+) -> Result<()> {
+    total.spill_if_in_mem()?;
+    let mut sf = storage.create_spill_file().expect("spill support checked");
+    for (drained, k) in set.drain().enumerate() {
+        if drained.is_multiple_of(256) {
+            rc.check_cancel()?;
+        }
+        let vals: Vec<Value> = k.into_iter().map(|x| x.0).collect();
+        sf.append_row(&vals)?;
+    }
+    sf.finish_write()?;
+    seen_held.shrink(seen_held.bytes());
+    *seen_spill = Some(sf);
+    *seen_spill_sorted = false;
+    Ok(())
+}
+
+fn merge_spilled_recursive_step<'a>(
+    types: &[DataType],
+    cand_sorter: RunSorter<'a>,
+    seen_spill: &mut Option<SpillFile>,
+    seen_spill_sorted: &mut bool,
+    out: &mut CteSpoolBuilder<'_>,
+    rc: &'a dyn Resources,
+    storage: &'a dyn Storage,
+) -> Result<()> {
+    let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
+    let mut cand_it = cand_sorter.finish()?;
+    let mut seen_it: Box<dyn Iterator<Item = Result<Vec<Value>>> + '_> = if *seen_spill_sorted {
+        if let Some(sf) = seen_spill.as_ref() {
+            let mut reader = sf.reader()?;
+            Box::new(std::iter::from_fn(move || reader.next_row().transpose()))
+        } else {
+            Box::new(std::iter::empty())
+        }
+    } else {
+        let mut seen_sorter = RunSorter::new(sort_spec.clone(), rc, storage);
+        if let Some(sf) = seen_spill.as_ref() {
+            let mut r = sf.reader()?;
+            let mut i = 0usize;
+            while let Some(row) = r.next_row()? {
+                if i.is_multiple_of(256) {
+                    rc.check_cancel()?;
+                }
+                i += 1;
+                seen_sorter.push(row)?;
+            }
+        }
+        Box::new(seen_sorter.finish()?)
+    };
+    let mut next_seen = seen_it.next().transpose()?;
+    let mut new_seen = storage.create_spill_file().expect("spill support checked");
+    let mut prev_cand: Option<Vec<Value>> = None;
+    let mut out_builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+    while let Some(cand) = cand_it.next().transpose()? {
+        rc.check_cancel()?;
+        if prev_cand.as_ref().is_some_and(|p| rows_sql_eq(p, &cand)) {
+            continue;
+        }
+        while let Some(ref s) = next_seen {
+            let ord = crate::spill::cmp_rows(s, &cand, &sort_spec);
+            if ord == std::cmp::Ordering::Less {
+                new_seen.append_row(s)?;
+                next_seen = seen_it.next().transpose()?;
+            } else {
+                break;
+            }
+        }
+        let already = next_seen.as_ref().is_some_and(|s| rows_sql_eq(s, &cand));
+        prev_cand = Some(cand.clone());
+        if !already {
+            new_seen.append_row(&cand)?;
+            if !out_builder.try_push_row(&cand)? {
+                if let Some(batch) = out_builder.finish() {
+                    out.push(&batch)?;
+                }
+                out_builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+                let ok = out_builder.try_push_row(&cand)?;
+                debug_assert!(
+                    ok,
+                    "first row in empty MeteredBatchBuilder must reserve or error"
+                );
+            }
+            if out_builder.is_full() {
+                if let Some(batch) = out_builder.finish() {
+                    out.push(&batch)?;
+                }
+                out_builder = crate::spill::MeteredBatchBuilder::new(types, rc);
+            }
+        }
+    }
+    let mut tail = 0usize;
+    while let Some(s) = next_seen {
+        if tail.is_multiple_of(256) {
+            rc.check_cancel()?;
+        }
+        tail += 1;
+        new_seen.append_row(&s)?;
+        next_seen = seen_it.next().transpose()?;
+    }
+    if let Some(batch) = out_builder.finish() {
+        out.push(&batch)?;
+    }
+    new_seen.finish_write()?;
+    *seen_spill = Some(new_seen);
+    *seen_spill_sorted = true;
+    Ok(())
 }
 
 fn rows_sql_eq(a: &[Value], b: &[Value]) -> bool {

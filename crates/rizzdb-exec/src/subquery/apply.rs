@@ -3,7 +3,7 @@
 
 use rizzdb_core::FxMap;
 
-use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, TableId, Value};
+use rizzdb_core::{Column, DataType, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
     BoundFrom, BoundProjection, BoundSelect, ColumnBinding, ExprType, JoinKind, ScopeId, SlotId,
     TypedExpr,
@@ -536,47 +536,143 @@ impl Apply {
         let mut memo: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let Some(input) = &self.input else {
-            // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily.
-            let mut cols: Vec<Column> = Vec::with_capacity(self.steps.len());
+            // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily
+            // and charge the emitted row through MeteredBatchBuilder so oversized scalar/array
+            // subquery results cannot bypass QueryMemoryPool.
+            let out_types: Vec<DataType> = self.steps.iter().map(ApplyStep::data_type).collect();
+            let mut builder = crate::spill::MeteredBatchBuilder::new(&out_types, env.rc);
+            let mut row: Vec<Value> = Vec::with_capacity(self.steps.len());
             for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
-                let row: Vec<Value> = cols.iter().map(|col| col.get(0)).collect();
+                env.rc.check_cancel()?;
                 let v = s.eval_row(memo, &row, env, storage, &mut held)?;
-                let mut out = Column::with_capacity(s.data_type(), 1);
-                out.try_push(&v)
-                    .map_err(|message| Error::InvalidQuery { message })?;
-                cols.push(out);
+                row.push(v);
             }
-            return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
+            push_first_metered_row(&mut builder, &row)?;
+            return Ok(Box::new(builder.finish().into_iter().map(Ok)));
         };
-        let input = input.run(env, storage)?;
-        Ok(Box::new(input.map(move |b| {
-            let b = b?;
-            let n = b.len();
-            let mut cols = b.into_columns();
-            let base_width = cols.len();
-            let mut step_cols: Vec<Column> = self
-                .steps
-                .iter()
-                .map(|s| Column::with_capacity(s.data_type(), n))
-                .collect();
-            let mut row: Vec<Value> = Vec::with_capacity(base_width + self.steps.len());
-            // Evaluate steps row-by-row left-to-right so volatile steps (`nextval`, `random`)
-            // advance in row order while still feeding each step's value into later guards.
-            for i in 0..n {
-                row.clear();
-                for col in &cols {
-                    row.push(col.get(i));
+        let mut input = input.run(env, storage)?;
+        let mut cur_batch: Option<ResultBatch> = None;
+        let mut cur_idx = 0usize;
+        let mut out_types: Option<Vec<DataType>> = None;
+        let mut pending_row: Option<Vec<Value>> = None;
+        let mut row: Vec<Value> = Vec::new();
+        let mut done = false;
+        Ok(Box::new(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let mut builder: Option<crate::spill::MeteredBatchBuilder<'a>> = out_types
+                .as_deref()
+                .map(|ts| crate::spill::MeteredBatchBuilder::new(ts, env.rc));
+            if let Some(pending) = pending_row.take()
+                && let Some(b) = builder.as_mut()
+                && let Err(e) = push_first_metered_row(b, &pending)
+            {
+                done = true;
+                return Some(Err(e));
+            }
+            loop {
+                if builder
+                    .as_ref()
+                    .is_some_and(crate::spill::MeteredBatchBuilder::is_full)
+                {
+                    return builder
+                        .take()
+                        .and_then(crate::spill::MeteredBatchBuilder::finish)
+                        .map(Ok);
                 }
-                for (step_idx, (s, memo)) in self.steps.iter().zip(memo.iter_mut()).enumerate() {
-                    let v = s.eval_row(memo, &row, env, storage, &mut held)?;
-                    step_cols[step_idx]
-                        .try_push(&v)
-                        .map_err(|message| Error::InvalidQuery { message })?;
-                    row.push(v);
+                if cur_batch.as_ref().is_none_or(|b| cur_idx >= b.len()) {
+                    if builder.as_ref().is_some_and(|b| !b.can_pull_upstream()) {
+                        return builder
+                            .take()
+                            .and_then(crate::spill::MeteredBatchBuilder::finish)
+                            .map(Ok);
+                    }
+                    // Drop the consumed upstream batch before pulling the next one so two live
+                    // input batches never overlap in memory.
+                    cur_batch = None;
+                    match input.next() {
+                        Some(Ok(b)) => {
+                            if b.is_empty() {
+                                continue;
+                            }
+                            if out_types.is_none() {
+                                let ts: Vec<DataType> = b
+                                    .columns()
+                                    .iter()
+                                    .map(Column::data_type)
+                                    .chain(self.steps.iter().map(ApplyStep::data_type))
+                                    .collect();
+                                builder = Some(crate::spill::MeteredBatchBuilder::new(&ts, env.rc));
+                                out_types = Some(ts);
+                            }
+                            cur_batch = Some(b);
+                            cur_idx = 0;
+                        }
+                        Some(Err(e)) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                        None => {
+                            done = true;
+                            return builder
+                                .take()
+                                .and_then(crate::spill::MeteredBatchBuilder::finish)
+                                .map(Ok);
+                        }
+                    }
+                }
+                if builder
+                    .as_ref()
+                    .is_some_and(|b| b.len() > 0 && !b.can_pull_upstream())
+                {
+                    return builder
+                        .take()
+                        .and_then(crate::spill::MeteredBatchBuilder::finish)
+                        .map(Ok);
+                }
+                evict_memo_if_tight(&mut memo, &mut held, env.rc);
+                if let Err(e) = env.rc.check_cancel() {
+                    done = true;
+                    return Some(Err(e));
+                }
+                let Some(batch) = cur_batch.as_ref() else {
+                    continue;
+                };
+                row.clear();
+                for col in batch.columns() {
+                    row.push(col.get(cur_idx));
+                }
+                cur_idx += 1;
+                // Evaluate steps row-by-row left-to-right so volatile steps (`nextval`, `random`)
+                // advance in row order while still feeding each step's value into later guards.
+                for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
+                    match s.eval_row(memo, &row, env, storage, &mut held) {
+                        Ok(v) => row.push(v),
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                let Some(b) = builder.as_mut() else {
+                    continue;
+                };
+                match b.try_push_row(&row) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        pending_row = Some(std::mem::take(&mut row));
+                        return builder
+                            .take()
+                            .and_then(crate::spill::MeteredBatchBuilder::finish)
+                            .map(Ok);
+                    }
+                    Err(e) => {
+                        done = true;
+                        return Some(Err(e));
+                    }
                 }
             }
-            cols.extend(step_cols);
-            Ok(ResultBatch::new(cols))
         })))
     }
 }
@@ -652,7 +748,15 @@ impl Correlated {
                     .saturating_add(64usize.saturating_mul(set.len())),
                 Memo::Value(_) => bytes.saturating_add(64),
             };
-            if held.try_grow(need)? {
+            let memo_headroom = need
+                .saturating_mul(2)
+                .saturating_add(env.rc.scan_batch_headroom());
+            if env
+                .rc
+                .remaining_bytes()
+                .is_none_or(|rem| rem > memo_headroom)
+                && held.try_grow(need)?
+            {
                 memo.insert(key, m.clone());
             }
         }
@@ -883,6 +987,7 @@ impl CorrelatedLeftJoin {
         let mut right_batch: Option<ResultBatch> = None;
         let mut right_idx = 0usize;
         let mut matched = false;
+        let mut pending_row: Option<Vec<Value>> = None;
         let mut combined =
             Vec::with_capacity((self.left_width + self.right_width + self.steps.len()).min(4096));
         Ok(Box::new(std::iter::from_fn(move || {
@@ -890,21 +995,23 @@ impl CorrelatedLeftJoin {
             if done {
                 return None;
             }
-            let mut out_cols: Vec<Column> = self
-                .types
-                .iter()
-                .map(|&dt| Column::with_capacity(dt, 64))
-                .collect();
-            let mut out_rows = 0usize;
-            let mut out_bytes = 0usize;
+            let mut builder = crate::spill::MeteredBatchBuilder::new(&self.types, env.rc);
+            if let Some(pending) = pending_row.take()
+                && let Err(e) = push_first_metered_row(&mut builder, &pending)
+            {
+                done = true;
+                return Some(Err(e));
+            }
             let mut probes = 0usize;
             loop {
-                if out_rows >= crate::select::OUT_BATCH_ROWS
-                    || out_bytes >= crate::spill::OUT_BATCH_BYTES
-                {
-                    return Some(Ok(ResultBatch::new(out_cols)));
+                if builder.is_full() {
+                    return builder.finish().map(Ok);
                 }
                 if cur_batch.as_ref().is_none_or(|b| left_idx >= b.len()) {
+                    if !builder.can_pull_upstream() {
+                        return builder.finish().map(Ok);
+                    }
+                    cur_batch = None;
                     match left_iter.next() {
                         Some(Ok(b)) => {
                             cur_batch = Some(b);
@@ -921,11 +1028,13 @@ impl CorrelatedLeftJoin {
                         }
                         None => {
                             done = true;
-                            return (out_rows > 0).then(|| Ok(ResultBatch::new(out_cols)));
+                            return builder.finish().map(Ok);
                         }
                     }
                 }
-                let batch = cur_batch.as_ref().expect("checked above");
+                let Some(batch) = cur_batch.as_ref() else {
+                    continue;
+                };
                 let lcols = batch.columns();
                 if right_iter.is_none() {
                     if let Err(e) = env.rc.check_cancel() {
@@ -945,48 +1054,51 @@ impl CorrelatedLeftJoin {
                     }
                 }
                 if right_batch.as_ref().is_none_or(|rb| right_idx >= rb.len()) {
-                    let next_rb = right_iter.as_mut().expect("opened").next();
-                    match next_rb {
-                        Some(Ok(rb)) => {
-                            if rb.is_empty() {
-                                continue;
-                            }
+                    match right_iter.as_mut().and_then(Iterator::next) {
+                        Some(Ok(rb)) if !rb.is_empty() => {
                             right_batch = Some(rb);
                             right_idx = 0;
                         }
+                        Some(Ok(_)) => continue,
                         Some(Err(e)) => {
                             done = true;
                             return Some(Err(e));
                         }
                         None => {
-                            if !matched {
-                                let mut row_b = 0usize;
-                                for (idx, col) in out_cols.iter_mut().enumerate() {
-                                    let val = if idx < self.left_width {
-                                        lcols[idx].get(left_idx)
-                                    } else {
-                                        Value::Null
-                                    };
-                                    row_b = row_b.saturating_add(
-                                        rizzdb_core::query_memory::value_bytes(&val) + 8,
-                                    );
-                                    if let Err(message) = col.try_push(&val) {
-                                        done = true;
-                                        return Some(Err(Error::InvalidQuery { message }));
-                                    }
-                                }
-                                out_rows += 1;
-                                out_bytes = out_bytes.saturating_add(row_b);
-                            }
+                            let emit_null = !matched;
+                            let unmatched = emit_null.then(|| {
+                                build_unmatched_left_row(
+                                    lcols,
+                                    left_idx,
+                                    self.left_width + self.right_width,
+                                )
+                            });
                             left_idx += 1;
                             right_iter = None;
                             right_batch = None;
                             right_idx = 0;
                             matched = false;
+                            if let Some(r) = unmatched {
+                                match builder.try_push_row(&r) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        pending_row = Some(r);
+                                        return builder.finish().map(Ok);
+                                    }
+                                    Err(e) => {
+                                        done = true;
+                                        return Some(Err(e));
+                                    }
+                                }
+                            }
                             continue;
                         }
                     }
                 }
+                if builder.len() > 0 && !builder.can_pull_upstream() {
+                    return builder.finish().map(Ok);
+                }
+                evict_memo_if_tight(&mut memo, &mut held, env.rc);
                 probes += 1;
                 if probes.is_multiple_of(64)
                     && let Err(e) = env.rc.check_cancel()
@@ -994,78 +1106,123 @@ impl CorrelatedLeftJoin {
                     done = true;
                     return Some(Err(e));
                 }
-                let rbatch = right_batch.as_ref().expect("populated above");
-                let rcols = rbatch.columns();
-                combined.clear();
-                for lc in lcols {
-                    combined.push(lc.get(left_idx));
-                }
-                for rc in rcols {
-                    combined.push(rc.get(right_idx));
-                }
-                right_idx += 1;
-                let mut plain_ok = true;
-                for p in &self.plain_on {
-                    match crate::expr::eval_row(p, &combined, &[], &env)
-                        .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            plain_ok = false;
-                            break;
-                        }
-                        Err(e) => {
-                            done = true;
-                            return Some(Err(e));
-                        }
-                    }
-                }
-                if !plain_ok {
+                let Some(rbatch) = right_batch.as_ref() else {
                     continue;
-                }
-                for (s, m) in self.steps.iter().zip(memo.iter_mut()) {
-                    match s.eval_row(m, &combined, env, storage, &mut held) {
-                        Ok(v) => combined.push(v),
-                        Err(e) => {
-                            done = true;
-                            return Some(Err(e));
+                };
+                let rcols = rbatch.columns();
+                let r_idx = right_idx;
+                right_idx += 1;
+                match self.eval_probe_pair(
+                    lcols,
+                    left_idx,
+                    rcols,
+                    r_idx,
+                    &mut combined,
+                    &mut memo,
+                    &mut held,
+                    env,
+                    storage,
+                ) {
+                    Ok(true) => {
+                        matched = true;
+                        let out_slice = &combined[..self.left_width + self.right_width];
+                        match builder.try_push_row(out_slice) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                pending_row = Some(out_slice.to_vec());
+                                return builder.finish().map(Ok);
+                            }
+                            Err(e) => {
+                                done = true;
+                                return Some(Err(e));
+                            }
                         }
                     }
-                }
-                let mut corr_ok = true;
-                for p in &self.corr_on {
-                    match crate::expr::eval_row(p, &combined, &[], &env)
-                        .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            corr_ok = false;
-                            break;
-                        }
-                        Err(e) => {
-                            done = true;
-                            return Some(Err(e));
-                        }
+                    Ok(false) => {}
+                    Err(e) => {
+                        done = true;
+                        return Some(Err(e));
                     }
-                }
-                if corr_ok {
-                    matched = true;
-                    let mut row_b = 0usize;
-                    for (col, val) in out_cols
-                        .iter_mut()
-                        .zip(&combined[..self.left_width + self.right_width])
-                    {
-                        row_b =
-                            row_b.saturating_add(rizzdb_core::query_memory::value_bytes(val) + 8);
-                        if let Err(message) = col.try_push(val) {
-                            done = true;
-                            return Some(Err(Error::InvalidQuery { message }));
-                        }
-                    }
-                    out_rows += 1;
-                    out_bytes = out_bytes.saturating_add(row_b);
                 }
             }
         })))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_probe_pair(
+        &self,
+        lcols: &[Column],
+        left_idx: usize,
+        rcols: &[Column],
+        right_idx: usize,
+        combined: &mut Vec<Value>,
+        memo: &mut [FxMap<Vec<Value>, Memo>],
+        held: &mut rizzdb_core::ctx::Reservation<'_>,
+        env: Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<bool> {
+        combined.clear();
+        for lc in lcols {
+            combined.push(lc.get(left_idx));
+        }
+        for rc in rcols {
+            combined.push(rc.get(right_idx));
+        }
+        if !eval_join_on_preds(&self.plain_on, combined, &env)? {
+            return Ok(false);
+        }
+        for (s, m) in self.steps.iter().zip(memo.iter_mut()) {
+            let v = s.eval_row(m, combined, env, storage, held)?;
+            combined.push(v);
+        }
+        eval_join_on_preds(&self.corr_on, combined, &env)
+    }
+}
+
+fn evict_memo_if_tight(
+    memo: &mut [FxMap<Vec<Value>, Memo>],
+    held: &mut rizzdb_core::ctx::Reservation<'_>,
+    rc: &dyn rizzdb_core::ctx::Resources,
+) {
+    if held.bytes() > 0
+        && rc
+            .remaining_bytes()
+            .is_some_and(|rem| rem < rc.scan_batch_headroom().saturating_add(8192))
+    {
+        for m in memo {
+            m.clear();
+        }
+        held.clear();
+    }
+}
+
+fn push_first_metered_row(
+    builder: &mut crate::spill::MeteredBatchBuilder<'_>,
+    row: &[Value],
+) -> Result<()> {
+    let ok = builder.try_push_row(row)?;
+    debug_assert!(
+        ok,
+        "first row in empty MeteredBatchBuilder must reserve or error"
+    );
+    Ok(())
+}
+
+fn build_unmatched_left_row(lcols: &[Column], left_idx: usize, width: usize) -> Vec<Value> {
+    let mut r = Vec::with_capacity(width.min(4096));
+    for lc in lcols {
+        r.push(lc.get(left_idx));
+    }
+    r.resize(width, Value::Null);
+    r
+}
+
+fn eval_join_on_preds(preds: &[TypedExpr], combined: &[Value], env: &Env<'_>) -> Result<bool> {
+    for p in preds {
+        let v = crate::expr::eval_row(p, combined, &[], env)?;
+        if !crate::expr::expect_bool_condition(v, "JOIN ON")? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

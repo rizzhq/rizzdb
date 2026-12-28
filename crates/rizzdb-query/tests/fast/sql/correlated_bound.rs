@@ -473,3 +473,209 @@ fn correlated_table_func_params_group_by_and_memo_soft_budget() {
     assert!(count > 0);
     assert_eq!(pool.used(), 0);
 }
+
+fn run_metered_exec_subq_batch_bounds(mode: rizzdb_txn::RowStorage) {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(0x6d3)),
+        EngineConfig {
+            row_storage: mode,
+            ..Default::default()
+        },
+    )
+    .expect("create engine");
+    execute_sql(
+        &e,
+        "CREATE TABLE mb_o (id INT PRIMARY KEY, grp INT, pad TEXT)",
+    )
+    .expect("ok");
+    execute_sql(
+        &e,
+        "CREATE TABLE mb_i (id INT PRIMARY KEY, grp INT, pad TEXT)",
+    )
+    .expect("ok");
+    let wide_pad = "p".repeat(1200);
+    let o_vals: Vec<String> = (1..=60)
+        .map(|i| format!("({i}, {}, 'o{i:03}-{wide_pad}')", i % 4))
+        .collect();
+    let i_vals: Vec<String> = (1..=60)
+        .map(|i| format!("({i}, {}, 'i{i:03}-{wide_pad}')", i % 4))
+        .collect();
+    execute_sql(
+        &e,
+        &format!("INSERT INTO mb_o VALUES {}", o_vals.join(", ")),
+    )
+    .expect("ok");
+    execute_sql(
+        &e,
+        &format!("INSERT INTO mb_i VALUES {}", i_vals.join(", ")),
+    )
+    .expect("ok");
+
+    // 1. Wide-value correlated Apply must split emitted batches via MeteredBatchBuilder and stay
+    //    within a tight QueryMemoryPool while streaming, and reject an oversized single row.
+    let tight = rizzdb_query::QueryMemoryPool::new(160 * 1024);
+    let st = Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(Some(&tight))
+            .without_free_allowance(),
+    );
+    let apply_sql = "SELECT o.id, (SELECT repeat('x', 40000) FROM mb_i i WHERE i.id = o.id LIMIT 1) \
+                     FROM mb_o o";
+    let prep_apply = rizzdb_query::prepare_sql(apply_sql).expect("prepare apply");
+    let ro = e.begin_read_only();
+    let mut rows = 0usize;
+    let mut batches = 0usize;
+    let mut max_batch_rows = 0usize;
+    st.run(&ro, || {
+        prep_apply.stream_query(&ro, &[], |item| {
+            if let rizzdb_query::StreamItem::Batch(b) = item {
+                rows += b.len();
+                batches += 1;
+                max_batch_rows = max_batch_rows.max(b.len());
+            }
+            Ok(())
+        })
+    })
+    .expect("streaming wide correlated Apply must split batches within pool");
+    drop(ro);
+    assert_eq!(rows, 60);
+    assert!(
+        batches >= 10 && max_batch_rows <= 6,
+        "wide correlated Apply must split batches instead of buffering full input (batches={batches}, max_batch_rows={max_batch_rows})"
+    );
+    assert_eq!(tight.used(), 0);
+
+    // Oversized single scalar subquery row (both table-backed and FROM-less) must fail with
+    // MemoryBudgetExceeded instead of bypassing QueryMemoryPool.
+    let tiny = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    for oversized_sql in [
+        "SELECT o.id, (SELECT repeat('x', 200000) FROM mb_i i WHERE i.id = o.id LIMIT 1) \
+         FROM mb_o o WHERE o.id = 1",
+        "SELECT (SELECT repeat('x', 200000))",
+    ] {
+        let st_tiny = Arc::new(
+            rizzdb_query::Statement::new()
+                .metered(Some(&tiny))
+                .without_free_allowance(),
+        );
+        let prep = rizzdb_query::prepare_sql(oversized_sql).expect("prepare oversized");
+        let ro = e.begin_read_only();
+        let err = st_tiny
+            .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+            .expect_err("oversized correlated Apply row must fail under tight QueryMemoryPool");
+        drop(ro);
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{oversized_sql}: expected MemoryBudgetExceeded, got {err:?}"
+        );
+        assert_eq!(tiny.used(), 0, "{oversized_sql}");
+    }
+
+    // 2. Memo-hit loop in Apply::run must observe per-row cooperative cancellation.
+    let cancel_pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
+    let st_cancel = Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(Some(&cancel_pool))
+            .with_cancel_on_index(20),
+    );
+    let prep_memo = rizzdb_query::prepare_sql(
+        "SELECT o.id, (SELECT COUNT(*) FROM mb_i i WHERE i.grp = o.grp) FROM mb_o o",
+    )
+    .expect("prepare memo cancel");
+    let ro = e.begin_read_only();
+    let cancel_err = st_cancel
+        .run(&ro, || prep_memo.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("Apply::run must cancel cooperatively on memo-hit rows");
+    drop(ro);
+    assert!(
+        matches!(cancel_err, rizzdb_core::Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {cancel_err:?}"
+    );
+    assert_eq!(cancel_pool.used(), 0);
+
+    // 3. CorrelatedLeftJoin must emit wide batches via MeteredBatchBuilder and respect tight pools.
+    let clj_sql = "SELECT l.id, r.pad FROM mb_o l LEFT JOIN mb_i r \
+                   ON l.id = r.id AND EXISTS (SELECT 1 FROM mb_o x WHERE x.id = l.id AND x.grp = r.grp) \
+                   ORDER BY l.id";
+    let expected_clj = query_rows(&e, clj_sql);
+    let clj_pool = rizzdb_query::QueryMemoryPool::new(160 * 1024);
+    let st_clj = Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(Some(&clj_pool))
+            .without_free_allowance(),
+    );
+    let prep_clj = rizzdb_query::prepare_sql(clj_sql).expect("prepare clj");
+    let ro = e.begin_read_only();
+    let mut got_clj: Vec<Vec<Value>> = Vec::new();
+    st_clj
+        .run(&ro, || {
+            prep_clj.stream_query(&ro, &[], |item| {
+                if let rizzdb_query::StreamItem::Batch(b) = item {
+                    for r in 0..b.len() {
+                        got_clj.push(b.columns().iter().map(|c| c.get(r)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("streaming CorrelatedLeftJoin must stay within pool");
+    drop(ro);
+    assert_eq!(got_clj, expected_clj);
+    assert_eq!(clj_pool.used(), 0);
+
+    // 4. Spilled materialized CTE + Window PartitionOut (InMem & Spilled) must match baseline
+    //    and stream bounded batches with zero leaked reservations.
+    execute_sql(
+        &e,
+        "CREATE TABLE mb_w (id INT PRIMARY KEY, grp INT, big TEXT)",
+    )
+    .expect("ok");
+    let big_pad = "w".repeat(220);
+    for chunk_start in (1..=2200).step_by(550) {
+        let w_vals: Vec<String> = (chunk_start..(chunk_start + 550))
+            .map(|i| format!("({i}, {}, '{big_pad}')", i % 4))
+            .collect();
+        execute_sql(
+            &e,
+            &format!("INSERT INTO mb_w VALUES {}", w_vals.join(", ")),
+        )
+        .expect("ok");
+    }
+    let win_cte_sql = "WITH m AS MATERIALIZED (SELECT id, grp, big FROM mb_w) \
+                       SELECT id, length(big), COUNT(*) OVER (PARTITION BY grp) FROM m ORDER BY id";
+    let expected_win = query_rows(&e, win_cte_sql);
+    let win_pool = rizzdb_query::QueryMemoryPool::new(384 * 1024);
+    let st_win = Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(Some(&win_pool))
+            .without_free_allowance(),
+    );
+    let prep_win = rizzdb_query::prepare_sql(win_cte_sql).expect("prepare win cte");
+    let ro = e.begin_read_only();
+    let mut got_win: Vec<Vec<Value>> = Vec::new();
+    st_win
+        .run(&ro, || {
+            prep_win.stream_query(&ro, &[], |item| {
+                if let rizzdb_query::StreamItem::Batch(b) = item {
+                    for r in 0..b.len() {
+                        got_win.push(b.columns().iter().map(|c| c.get(r)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("spilled CteSpool + Window PartitionOut must stream within pool");
+    drop(ro);
+    assert_eq!(got_win, expected_win);
+    assert_eq!(win_pool.used(), 0);
+}
+
+#[test]
+fn apply_correlated_left_join_window_and_cte_spool_meter_wide_batches_row() {
+    run_metered_exec_subq_batch_bounds(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn apply_correlated_left_join_window_and_cte_spool_meter_wide_batches_column() {
+    run_metered_exec_subq_batch_bounds(rizzdb_txn::RowStorage::Column);
+}

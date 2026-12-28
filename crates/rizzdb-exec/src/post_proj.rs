@@ -138,24 +138,6 @@ pub(crate) fn empty_columns(types: &[DataType], capacity: usize) -> Vec<Column> 
         .collect()
 }
 
-/// Appends one extended row (base columns followed by computed columns) into `cols`.
-pub(crate) fn push_extended_row(
-    cols: &mut [Column],
-    base: &[Value],
-    computed: &[Value],
-) -> Result<()> {
-    let base_len = base.len();
-    for (c, v) in cols[..base_len].iter_mut().zip(base) {
-        c.try_push(v)
-            .map_err(|message| Error::InvalidQuery { message })?;
-    }
-    for (c, v) in cols[base_len..].iter_mut().zip(computed) {
-        c.try_push(v)
-            .map_err(|message| Error::InvalidQuery { message })?;
-    }
-    Ok(())
-}
-
 /// Packs `rows` (where each row already has `types.len()` values) into a [`ResultBatch`] using
 /// checked [`Column::try_push`].
 #[allow(dead_code)]

@@ -310,3 +310,85 @@ fn on_index_oom_and_cancel_sweep_copy_in_out_over_pgwire() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn wide_correlated_apply_metered_over_pgwire() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            memory_budget: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(512 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = connect_pg(handle.local_addr());
+
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE ap_o (id BIGINT PRIMARY KEY); \
+         CREATE TABLE ap_i (id BIGINT PRIMARY KEY); \
+         INSERT INTO ap_o SELECT generate_series(1, 50); \
+         INSERT INTO ap_i SELECT generate_series(1, 50);",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+
+    // 1. Streaming wide correlated Apply (50 rows * 40 KiB = ~2 MiB > 512 KiB pool) must stream
+    //    cleanly over pgwire via MeteredBatchBuilder with zero leaked reservations.
+    send_simple_query(
+        &mut s,
+        "SELECT o.id, (SELECT repeat('x', 40000) FROM ap_i i WHERE i.id = o.id LIMIT 1) \
+         FROM ap_o o ORDER BY o.id",
+    );
+    let mut row_frames = 0usize;
+    let mut errs = Vec::new();
+    while let Some((tag, body)) = read_frame(&mut s) {
+        match tag {
+            b'D' => row_frames += 1,
+            b'E' => {
+                if let Some(code) = extract_sqlstate(&body) {
+                    errs.push(code);
+                }
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(errs.is_empty(), "wide streaming Apply failed: {errs:?}");
+    assert_eq!(row_frames, 50);
+    assert_transient_zero(&mgr, "streaming wide Apply over pgwire");
+
+    // 2. Single oversized correlated scalar row (~900 KiB > 256 KiB free + 512 KiB pool) must
+    //    fail cleanly with SQLSTATE 53200, keep framing synchronized, and leak 0 bytes.
+    send_simple_query(
+        &mut s,
+        "SELECT o.id, (SELECT repeat('x', 900000) FROM ap_i i WHERE i.id = o.id LIMIT 1) \
+         FROM ap_o o WHERE o.id = 1",
+    );
+    let (oom_errs, _) = read_until_ready(&mut s);
+    assert!(
+        oom_errs.iter().any(|c| c == "53200"),
+        "expected SQLSTATE 53200 for oversized correlated Apply row, got {oom_errs:?}"
+    );
+    send_simple_query(&mut s, "SELECT 1");
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "connection unusable after oversized correlated Apply OOM"
+    );
+    assert_transient_zero(&mgr, "oversized Apply OOM over pgwire");
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

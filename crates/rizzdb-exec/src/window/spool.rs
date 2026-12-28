@@ -12,9 +12,7 @@ use rizzdb_core::{DataType, Result, ResultBatch, Value};
 use rizzdb_txn::{SpillFile, SpillReader};
 
 use crate::expr::{self, Env};
-use crate::post_proj::{empty_columns, push_extended_row};
-use crate::select::OUT_BATCH_ROWS;
-use crate::spill::{OUT_BATCH_BYTES, RunSorter, SortedRowIter, row_bytes};
+use crate::spill::{RunSorter, SortedRowIter, row_bytes};
 use crate::storage::Storage;
 
 use super::WindowCall;
@@ -120,6 +118,7 @@ enum PartitionOut<'a> {
         _col_files: Vec<SpillFile>,
         col_readers: Vec<SpillReader>,
         base_width: usize,
+        peeked: Option<Vec<Value>>,
     },
 }
 
@@ -134,60 +133,94 @@ impl PartitionOut<'_> {
                 rows,
                 win_cols,
                 pos,
-                ..
+                _held,
             } => {
                 if *pos >= rows.len() {
                     return Ok(None);
                 }
-                rc.check_cancel()?;
-                let end = (*pos + OUT_BATCH_ROWS).min(rows.len());
-                let mut cols = empty_columns(out_types, end - *pos);
-                let mut computed = Vec::with_capacity(win_cols.len());
-                for i in *pos..end {
-                    computed.clear();
-                    for wc in win_cols.iter() {
-                        computed.push(wc[i].clone());
+                let mut builder = crate::spill::MeteredBatchBuilder::new(out_types, rc);
+                let mut full_row = Vec::with_capacity(out_types.len());
+                while *pos < rows.len() && !builder.is_full() {
+                    rc.check_cancel()?;
+                    let i = *pos;
+                    let base_b = row_bytes(&rows[i]);
+                    let win_b: usize = win_cols
+                        .iter()
+                        .map(|wc| rizzdb_core::query_memory::value_bytes(&wc[i]) + 8)
+                        .sum();
+                    let row_total_b = base_b.saturating_add(win_b);
+                    if builder.len() == 0 {
+                        // Transfer ownership of row 0 out of `_held` before hard reservation so
+                        // a partition near the pool limit never double-counts or doubles wide rows.
+                        _held.shrink(row_total_b);
+                        full_row.clear();
+                        full_row.extend(std::mem::take(&mut rows[i]));
+                        for wc in win_cols.iter_mut() {
+                            full_row.push(std::mem::replace(&mut wc[i], Value::Null));
+                        }
+                        let ok = builder.try_push_row(&full_row)?;
+                        debug_assert!(
+                            ok,
+                            "first row in empty MeteredBatchBuilder must reserve or error"
+                        );
+                        *pos += 1;
+                    } else {
+                        full_row.clear();
+                        full_row.extend_from_slice(&rows[i]);
+                        for wc in win_cols.iter() {
+                            full_row.push(wc[i].clone());
+                        }
+                        if !builder.try_push_row(&full_row)? {
+                            break;
+                        }
+                        // Release moved source row heap and reservation immediately.
+                        let _ = std::mem::take(&mut rows[i]);
+                        for wc in win_cols.iter_mut() {
+                            let _ = std::mem::replace(&mut wc[i], Value::Null);
+                        }
+                        _held.shrink(row_total_b);
+                        *pos += 1;
                     }
-                    push_extended_row(&mut cols, &rows[i], &computed)?;
                 }
-                *pos = end;
-                Ok(Some(ResultBatch::new(cols)))
+                Ok(builder.finish())
             }
             Self::Spilled {
                 base_reader,
                 col_readers,
                 base_width,
+                peeked,
                 ..
             } => {
-                let mut cols = empty_columns(out_types, OUT_BATCH_ROWS.min(256));
-                let mut rows_in_batch = 0usize;
-                let mut bytes_in_batch = 0usize;
-                let mut computed = Vec::with_capacity(col_readers.len());
-                while rows_in_batch < OUT_BATCH_ROWS && bytes_in_batch < OUT_BATCH_BYTES {
+                let mut builder = crate::spill::MeteredBatchBuilder::new(out_types, rc);
+                if let Some(row) = peeked.take() {
+                    rc.check_cancel()?;
+                    let ok = builder.try_push_row(&row)?;
+                    debug_assert!(
+                        ok,
+                        "first row in empty MeteredBatchBuilder must reserve or error"
+                    );
+                }
+                let mut full_row = Vec::with_capacity(out_types.len());
+                while !builder.is_full() {
                     rc.check_cancel()?;
                     let Some(rec) = base_reader.next_row()? else {
                         break;
                     };
-                    let base = &rec[..*base_width];
-                    computed.clear();
+                    full_row.clear();
+                    full_row.extend(rec.into_iter().take(*base_width));
                     for cr in col_readers.iter_mut() {
                         let v = cr
                             .next_row()?
                             .and_then(|mut r| r.pop())
                             .unwrap_or(Value::Null);
-                        computed.push(v);
+                        full_row.push(v);
                     }
-                    bytes_in_batch = bytes_in_batch
-                        .saturating_add(row_bytes(base))
-                        .saturating_add(row_bytes(&computed));
-                    push_extended_row(&mut cols, base, &computed)?;
-                    rows_in_batch += 1;
+                    if !builder.try_push_row(&full_row)? {
+                        *peeked = Some(std::mem::take(&mut full_row));
+                        break;
+                    }
                 }
-                if rows_in_batch == 0 {
-                    Ok(None)
-                } else {
-                    Ok(Some(ResultBatch::new(cols)))
-                }
+                Ok(builder.finish())
             }
         }
     }
@@ -370,6 +403,7 @@ impl<'a> WindowSpecStream<'a> {
                         _col_files: col_files,
                         col_readers,
                         base_width: self.base_width,
+                        peeked: None,
                     }
                 } else {
                     PartitionOut::InMem {
@@ -403,6 +437,7 @@ impl<'a> WindowSpecStream<'a> {
                     _col_files: col_files,
                     col_readers,
                     base_width: self.base_width,
+                    peeked: None,
                 }
             }
         };
