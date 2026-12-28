@@ -209,8 +209,9 @@ class LivePostgres:
 class LiveRizzDB:
     """Isolated temporary `rizzdb-server` instance on a free loopback port."""
 
-    def __init__(self, server_bin: Path) -> None:
+    def __init__(self, server_bin: Path, *, extra_args: tuple[str, ...] = ()) -> None:
         self.server_bin = server_bin
+        self.extra_args = extra_args
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_f: Any = None
@@ -228,6 +229,7 @@ class LiveRizzDB:
                 str(root / "db"),
                 "--listen",
                 f"127.0.0.1:{self.port}",
+                *self.extra_args,
             ],
             stdout=subprocess.DEVNULL,
             stderr=self._stderr_f,
@@ -2290,16 +2292,28 @@ def main(argv: list[str] | None = None) -> int:
             elif name == "pgwire":
                 r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
             elif name == "sqlsmith":
-                passed, failed, failures, dur = sqlancer_oracles.run_sqlsmith_fuzzer(
-                    psycopg,
-                    tuple_row,
-                    pg.dsn(),
-                    rizz.dsn(),
-                    compare_query_outcome,
-                    rizz.is_alive,
-                    seed=args.seed,
-                    num_queries=args.sqlsmith_queries,
-                )
+                with LiveRizzDB(
+                    args.server_bin,
+                    extra_args=(
+                        "--memory-budget-mb",
+                        "2",
+                        "--query-memory-limit-mb",
+                        "1",
+                        "--write-set-spill-bytes",
+                        "4096",
+                    ),
+                ) as rizz_spill:
+                    passed, failed, failures, dur = sqlancer_oracles.run_sqlsmith_fuzzer(
+                        psycopg,
+                        tuple_row,
+                        pg.dsn(),
+                        rizz.dsn(),
+                        compare_query_outcome,
+                        lambda: rizz.is_alive() and rizz_spill.is_alive(),
+                        seed=args.seed,
+                        num_queries=args.sqlsmith_queries,
+                        rizz_spill_dsn=rizz_spill.dsn(),
+                    )
                 r = SuiteResult(
                     name="sqlsmith",
                     passed=passed,

@@ -6,13 +6,13 @@
 //! 4. Online ordered-index build,
 //! 5. Columnar scan (`RowStorage::Column`).
 //!
-//! Uses a counting global allocator (`stats_alloc`) over `StdVfs` (so on-disk spill/WAL/run files
+//! Uses a counting global allocator (`CountingAlloc`) over `StdVfs` (so on-disk spill/WAL/run files
 //! do not count toward heap). Under `cargo nextest`, each test runs in its own process; a static
 //! mutex also serializes tests under plain `cargo test` so process-wide live-byte readings stay
 //! isolated.
 
 // Uses `StdVfs` over a temporary directory so on-disk spill/WAL/run files do not count toward
-// `stats_alloc` live heap bytes (`ADR-0011` test seam exception for temp dir creation/cleanup).
+// `CountingAlloc` live heap bytes (`ADR-0011` test seam exception for temp dir creation/cleanup).
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::alloc::System;
@@ -20,17 +20,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rizzdb_core::{ColumnDef, ColumnId, DataType, MemoryClass, Row, TableDefInput, Value};
+use rizzdb_core::{
+    ColumnDef, ColumnId, CountingAlloc, DataType, MemoryClass, Row, TableDefInput, Value,
+};
 use rizzdb_log::{StdVfs, Vfs};
 use rizzdb_txn::{Engine, EngineConfig, LsmConfig, Maintenance, RowStorage};
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: CountingAlloc<System> = CountingAlloc::new();
 
-fn live_bytes(region: &Region<'_, System>) -> usize {
-    let s = region.change();
-    s.bytes_allocated.saturating_sub(s.bytes_deallocated)
+struct LiveRegion(usize);
+
+impl LiveRegion {
+    fn new() -> Self {
+        Self(GLOBAL.live())
+    }
+}
+
+fn live_bytes(region: &LiveRegion) -> usize {
+    GLOBAL.live().saturating_sub(region.0)
 }
 
 fn test_table() -> TableDefInput {
@@ -95,9 +103,9 @@ struct ChunkedStats {
 fn run_chunked_and_recovery_workload(dir: &Path, rows: usize) -> ChunkedStats {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let region = Region::new(GLOBAL);
+    let region = LiveRegion::new();
     let mut peak = 0usize;
-    let mut sample = |r: &Region<'_, System>| {
+    let mut sample = |r: &LiveRegion| {
         peak = peak.max(live_bytes(r));
     };
 
@@ -212,9 +220,9 @@ fn run_chunked_and_recovery_workload(dir: &Path, rows: usize) -> ChunkedStats {
 fn run_compaction_and_index_build_workload(dir: &Path, rows: usize) -> usize {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let region = Region::new(GLOBAL);
+    let region = LiveRegion::new();
     let mut peak = 0usize;
-    let mut sample = |r: &Region<'_, System>| {
+    let mut sample = |r: &LiveRegion| {
         peak = peak.max(live_bytes(r));
     };
 
@@ -280,9 +288,9 @@ fn run_compaction_and_index_build_workload(dir: &Path, rows: usize) -> usize {
 fn run_columnar_scan_workload(dir: &Path, rows: usize) -> usize {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let region = Region::new(GLOBAL);
+    let region = LiveRegion::new();
     let mut peak = 0usize;
-    let mut sample = |r: &Region<'_, System>| {
+    let mut sample = |r: &LiveRegion| {
         peak = peak.max(live_bytes(r));
     };
 
@@ -347,8 +355,8 @@ const CEILING_BYTES: usize = 8 << 20;
 const MAX_GROWTH_BYTES: usize = 2 << 20;
 
 // Under `cargo nextest`, each `#[test]` runs in its own OS process; this lock also keeps
-// process-wide `stats_alloc` readings isolated when run via plain `cargo test`.
-// lock: test-only serialization for process-wide stats_alloc readings
+// process-wide `CountingAlloc` readings isolated when run via plain `cargo test`.
+// lock: test-only serialization for process-wide CountingAlloc readings
 static ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn workload_base_dir(name: &str) -> std::path::PathBuf {
@@ -517,7 +525,7 @@ fn run_derived_and_fts_base_build_workload(dir: &Path, storage: RowStorage, rows
     }
     engine.checkpoint().unwrap();
 
-    let region = Region::new(GLOBAL);
+    let region = LiveRegion::new();
     let mut peak = 0usize;
     let (_bm, _) = engine
         .create_index("docs_cat_bm", docs, ColumnId::new(1))

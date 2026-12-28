@@ -1091,6 +1091,14 @@ impl<'e> Txn<'e> {
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
         let own_key_entries: usize = self.state.own_keys.values().map(FxMap::len).sum();
+        let undo_vec_bytes = if self.state.undo.is_empty() {
+            0
+        } else {
+            self.state
+                .undo
+                .capacity()
+                .saturating_mul(std::mem::size_of::<UndoEntry>())
+        };
         self.state
             .writes_bytes
             .saturating_add(
@@ -1104,6 +1112,7 @@ impl<'e> Txn<'e> {
             .saturating_add(self.state.key_refs_bytes)
             .saturating_add(self.state.indexes.approx_bytes())
             .saturating_add(self.state.undo_bytes)
+            .saturating_add(undo_vec_bytes)
     }
 
     /// Ensures `write_mem_guard` covers an impending `added_undo` byte growth in `self.state.undo`
@@ -1206,11 +1215,20 @@ impl<'e> Txn<'e> {
             )
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD))
             .saturating_add(self.state.delete_preimages_bytes);
+        let undo_vec_bytes = if self.state.undo.is_empty() {
+            0
+        } else {
+            self.state
+                .undo
+                .capacity()
+                .saturating_mul(std::mem::size_of::<UndoEntry>())
+        };
         let non_spillable_aux = self
             .state
             .key_refs_bytes
             .saturating_add(self.state.indexes.approx_bytes())
-            .saturating_add(self.state.undo_bytes);
+            .saturating_add(self.state.undo_bytes)
+            .saturating_add(undo_vec_bytes);
         let approx_heap = spillable_heap.saturating_add(non_spillable_aux);
         let projected_total = approx_heap
             .saturating_add(additional_bytes)

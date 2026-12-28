@@ -589,7 +589,6 @@ dependencies = [
  "rizzdb-seed",
  "rizzdb-txn",
  "serde_json",
- "stats_alloc",
  "tempfile",
 ]
 
@@ -667,7 +666,6 @@ dependencies = [
  "rizzdb-wire",
  "rustix",
  "shuttle",
- "stats_alloc",
  "zerocopy",
 ]
 
@@ -684,7 +682,6 @@ dependencies = [
  "rizzdb-lsm",
  "rizzdb-seed",
  "rizzdb-wire",
- "stats_alloc",
  "zerocopy",
 ]
 
@@ -795,7 +792,6 @@ dependencies = [
  "rizzdb-txn",
  "roaring",
  "shuttle",
- "stats_alloc",
 ]
 
 [[package]]
@@ -1040,12 +1036,6 @@ name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
-
-[[package]]
-name = "stats_alloc"
-version = "0.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "subtle"

@@ -1,0 +1,312 @@
+//! Deterministic `OnIndex(k)` `MemoryManager` OOM sweeps over live `pgwire` for `COPY FROM STDIN`,
+//! `COPY TO STDOUT`, `SAVEPOINT`, and `VERIFY`.
+
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use rizzdb::{Database, DatabaseConfig};
+use rizzdb_core::MemoryClass;
+use rizzdb_server::{Server, ServerConfig};
+use tempfile::tempdir;
+
+fn send_startup(stream: &mut TcpStream) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608_i32.to_be_bytes());
+    body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+    let len = i32::try_from(body.len() + 4).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    if stream.read_exact(&mut hdr).is_err() {
+        return None;
+    }
+    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    if stream.read_exact(&mut body).is_err() {
+        return None;
+    }
+    Some((hdr[0], body))
+}
+
+fn extract_sqlstate(body: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while i < body.len() && body[i] != 0 {
+        let code = body[i];
+        i += 1;
+        let end = body[i..].iter().position(|&b| b == 0).unwrap_or(0);
+        let val = String::from_utf8_lossy(&body[i..i + end]).into_owned();
+        i += end + 1;
+        if code == b'C' {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn connect_pg(addr: SocketAddr) -> TcpStream {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    send_startup(&mut s);
+    loop {
+        let (tag, body) = read_frame(&mut s).expect("expected frame during startup");
+        match tag {
+            b'Z' => return s,
+            b'E' => panic!("unexpected startup error: {:?}", extract_sqlstate(&body)),
+            _ => {}
+        }
+    }
+}
+
+fn send_simple_query(stream: &mut TcpStream, sql: &str) {
+    let mut payload = sql.as_bytes().to_vec();
+    payload.push(0);
+    let len = i32::try_from(payload.len() + 4).unwrap();
+    stream.write_all(b"Q").unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&payload).unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_until_ready(stream: &mut TcpStream) -> (Vec<String>, Vec<Vec<u8>>) {
+    let mut errs = Vec::new();
+    let mut copy_data = Vec::new();
+    while let Some((tag, body)) = read_frame(stream) {
+        match tag {
+            b'E' => {
+                if let Some(code) = extract_sqlstate(&body) {
+                    errs.push(code);
+                }
+            }
+            b'd' => copy_data.push(body),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    (errs, copy_data)
+}
+
+fn send_copy_data(stream: &mut TcpStream, data: &[u8]) {
+    let len = i32::try_from(data.len() + 4).unwrap();
+    stream.write_all(b"d").unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(data).unwrap();
+}
+
+fn send_copy_done(stream: &mut TcpStream) {
+    stream.write_all(&[b'c', 0, 0, 0, 4]).unwrap();
+    stream.flush().unwrap();
+}
+
+fn send_copy_fail(stream: &mut TcpStream, msg: &str) {
+    let mut body = msg.as_bytes().to_vec();
+    body.push(0);
+    let len = i32::try_from(body.len() + 4).unwrap();
+    stream.write_all(b"f").unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream.flush().unwrap();
+}
+
+fn assert_transient_zero(mgr: &rizzdb_core::MemoryManager, ctx: &str) {
+    for class in [
+        MemoryClass::Query,
+        MemoryClass::TxnSpill,
+        MemoryClass::MaintenanceRecovery,
+    ] {
+        assert_eq!(
+            mgr.used(class),
+            0,
+            "{ctx}: leaked {} bytes in {class:?}",
+            mgr.used(class)
+        );
+    }
+}
+
+#[test]
+fn on_index_oom_and_cancel_sweep_copy_in_out_over_pgwire() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            memory_budget: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = connect_pg(handle.local_addr());
+
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE copy_fp (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+
+    let pad = "x".repeat(512);
+    let make_tsv = |start_id: i64, count: i64| -> Vec<u8> {
+        let mut buf = Vec::new();
+        for i in start_id..(start_id + count) {
+            buf.extend_from_slice(format!("{i}\trow-{i:04}-{pad}\n").as_bytes());
+        }
+        buf
+    };
+
+    // 1. Measure baseline reservations N_in for COPY FROM STDIN over 40 rows.
+    let base_tsv = make_tsv(1, 40);
+    mgr.arm_oom_on_index(u64::MAX, false);
+    send_simple_query(&mut s, "COPY copy_fp FROM STDIN");
+    let (tag, _) = read_frame(&mut s).unwrap();
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+    for chunk in base_tsv.chunks(4096) {
+        send_copy_data(&mut s, chunk);
+    }
+    send_copy_done(&mut s);
+    let (errs, _) = read_until_ready(&mut s);
+    let n_in = mgr.oom_failpoint_seen();
+    mgr.disarm_oom_failpoint();
+    assert!(errs.is_empty(), "baseline COPY IN failed: {errs:?}");
+    assert!(
+        n_in > 0,
+        "expected >0 MemoryManager reservations during COPY IN"
+    );
+    assert_transient_zero(&mgr, "baseline COPY IN");
+
+    // 2. Sweep sticky OOM k = 1..=min(N_in, 24) on COPY FROM STDIN:
+    //    every step returns clean Ok or SQLSTATE 53200, keeps wire framing synced, leaks 0 bytes.
+    let mut oom_hits = 0u64;
+    for k in 1..=n_in.min(24) {
+        let tsv = make_tsv(10_000 + (k as i64) * 100, 30);
+        mgr.arm_oom_on_index(k, true);
+        send_simple_query(&mut s, "COPY copy_fp FROM STDIN");
+        let (first_tag, first_body) = read_frame(&mut s).unwrap();
+        let errs = if first_tag == b'G' {
+            for chunk in tsv.chunks(4096) {
+                send_copy_data(&mut s, chunk);
+            }
+            send_copy_done(&mut s);
+            read_until_ready(&mut s).0
+        } else if first_tag == b'E' {
+            let mut e = Vec::new();
+            if let Some(code) = extract_sqlstate(&first_body) {
+                e.push(code);
+            }
+            let (mut rest, _) = read_until_ready(&mut s);
+            e.append(&mut rest);
+            e
+        } else {
+            panic!("COPY IN OOM k={k}: unexpected tag {}", first_tag as char);
+        };
+        mgr.disarm_oom_failpoint();
+        if !errs.is_empty() {
+            assert!(
+                errs.iter().all(|c| c == "53200"),
+                "COPY IN OOM k={k}: expected only 53200, got {errs:?}"
+            );
+            oom_hits += 1;
+        }
+        // Wire framing must remain synchronized after every OOM step.
+        send_simple_query(&mut s, "SELECT 1");
+        assert!(
+            read_until_ready(&mut s).0.is_empty(),
+            "COPY IN OOM k={k}: connection unusable after OOM"
+        );
+        assert_transient_zero(&mgr, &format!("COPY IN OOM k={k}"));
+    }
+    assert!(oom_hits > 0, "expected >=1 COPY IN 53200 OOM rejection");
+
+    // 3. Deterministic client cancel via CopyFail mid-stream returns 57014 and leaks 0 bytes.
+    send_simple_query(&mut s, "COPY copy_fp FROM STDIN");
+    let (tag, _) = read_frame(&mut s).unwrap();
+    assert_eq!(tag, b'G');
+    send_copy_data(&mut s, &make_tsv(999_000, 5));
+    send_copy_fail(&mut s, "client aborted copy");
+    let (cancel_errs, _) = read_until_ready(&mut s);
+    assert!(
+        cancel_errs.iter().any(|c| c == "57014"),
+        "expected 57014 from CopyFail, got {cancel_errs:?}"
+    );
+    assert_transient_zero(&mgr, "COPY IN CopyFail");
+
+    // 4. Sweep sticky OOM k = 1..=min(N_out, 24) on COPY TO STDOUT.
+    mgr.arm_oom_on_index(u64::MAX, false);
+    send_simple_query(&mut s, "COPY copy_fp TO STDOUT");
+    let (out_errs, baseline_frames) = read_until_ready(&mut s);
+    let n_out = mgr.oom_failpoint_seen();
+    mgr.disarm_oom_failpoint();
+    assert!(
+        out_errs.is_empty(),
+        "baseline COPY OUT failed: {out_errs:?}"
+    );
+    assert!(!baseline_frames.is_empty());
+    assert!(
+        n_out > 0,
+        "expected >0 MemoryManager reservations during COPY OUT"
+    );
+
+    let mut out_oom_hits = 0u64;
+    for k in 1..=n_out.min(24) {
+        mgr.arm_oom_on_index(k, true);
+        send_simple_query(&mut s, "COPY copy_fp TO STDOUT");
+        let (errs, frames) = read_until_ready(&mut s);
+        mgr.disarm_oom_failpoint();
+        if errs.is_empty() {
+            assert_eq!(
+                frames, baseline_frames,
+                "COPY OUT OOM k={k}: output diverged from baseline"
+            );
+        } else {
+            assert!(
+                errs.iter().all(|c| c == "53200"),
+                "COPY OUT OOM k={k}: expected only 53200, got {errs:?}"
+            );
+            out_oom_hits += 1;
+        }
+        send_simple_query(&mut s, "SELECT 1");
+        assert!(
+            read_until_ready(&mut s).0.is_empty(),
+            "COPY OUT OOM k={k}: connection unusable after OOM"
+        );
+        assert_transient_zero(&mgr, &format!("COPY OUT OOM k={k}"));
+    }
+    assert!(
+        out_oom_hits > 0,
+        "expected >=1 COPY OUT 53200 OOM rejection"
+    );
+
+    // 5. VERIFY and SAVEPOINT over live pgwire after all OOM sweeps stay clean.
+    send_simple_query(&mut s, "BEGIN");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "SAVEPOINT sp_pg");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "INSERT INTO copy_fp VALUES (888888, 'rolled-back')");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "ROLLBACK TO SAVEPOINT sp_pg");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "COMMIT");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "VERIFY");
+    assert!(read_until_ready(&mut s).0.is_empty());
+    assert_transient_zero(&mgr, "post-sweep SAVEPOINT+VERIFY over pgwire");
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

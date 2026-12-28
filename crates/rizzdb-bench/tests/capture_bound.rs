@@ -1,5 +1,5 @@
 //! Bounded checkpoint capture work: the checkpoint capture's work in the commit section does not
-//! depend on the data. The counting global allocator (`stats_alloc`, as `rizzdb-memory`) counts
+//! depend on the data. The counting global allocator (`CountingAlloc`, as `rizzdb-memory`) counts
 //! the allocations made while the capture holds the commit section
 //! (`EngineInner::set_capture_probe`; single-threaded, no executor): the same for 20 rows as for
 //! 20 000 rows with two indexes, one with a large D, so the capture does no row work and copies
@@ -15,28 +15,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
+    ColumnDef, ColumnId, CountingAlloc, DataType, IndexId, QueryAllocScope, QueryAllocStats, Row,
+    TableDefInput, TableId, Timestamp, Value,
 };
 use rizzdb_log::SimVfs;
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
-use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: CountingAlloc<System> = CountingAlloc::new();
 
 /// Allocations and allocated bytes at the probe's `true` call, then their growth until its
 /// `false` call. The engine has no executor and the test one thread, so every allocation
 /// counted is the capture's.
 static AT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-fn probe(on: bool) {
-    let s = GLOBAL.stats();
-    let now = [s.allocations as u64, s.bytes_allocated as u64];
-    for (at, now) in AT.iter().zip(now) {
-        if on {
-            at.store(now, Ordering::Relaxed);
-        } else {
-            at.store(now - at.load(Ordering::Relaxed), Ordering::Relaxed);
+fn make_probe(stats: Arc<QueryAllocStats>) -> impl Fn(bool) + Send + Sync + 'static {
+    move |on: bool| {
+        QueryAllocScope::flush_current();
+        let snap = stats.snapshot();
+        let now = [snap.alloc_count, snap.alloc_bytes];
+        for (at, now) in AT.iter().zip(now) {
+            if on {
+                at.store(now, Ordering::Relaxed);
+            } else {
+                at.store(now - at.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -76,7 +79,9 @@ fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) {
 
 /// Allocations and bytes inside the capture's commit section.
 fn capture_allocs(e: &EngineInner, flushing: bool) -> (u64, u64) {
-    e.set_capture_probe(Some(Arc::new(probe)));
+    let stats = QueryAllocStats::new();
+    let _scope = QueryAllocScope::enter(Arc::clone(&stats));
+    e.set_capture_probe(Some(Arc::new(make_probe(stats))));
     if flushing {
         e.checkpoint_flushing().unwrap();
     } else {

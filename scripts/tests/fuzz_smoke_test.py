@@ -52,6 +52,42 @@ class FuzzSmokeTest(unittest.TestCase):
         self.assertEqual(env["RIZZDB_FUZZ_SMOKE_SECS"], "3")
         self.assertEqual(env["RIZZDB_SEED"], "0x1234")
 
+    def test_evaluate_coverage_gates_passes_and_catches_shallow_corpus(self) -> None:
+        mod = load_fuzz_smoke()
+        sample = {
+            "data": [
+                {
+                    "files": [
+                        {
+                            "filename": "/repo/crates/rizzdb-sql/src/parser.rs",
+                            "summary": {"lines": {"covered": 520, "count": 900}},
+                        },
+                        {
+                            "filename": "/repo/crates/rizzdb-log/src/blob.rs",
+                            "summary": {"lines": {"covered": 12, "count": 200}},
+                        },
+                    ]
+                }
+            ]
+        }
+        gates = (
+            ("sql_frontend", ("crates/rizzdb-sql/src/",), 400),
+            ("blob_decoder", ("crates/rizzdb-log/src/blob.rs",), 40),
+        )
+        report, failures = mod.evaluate_coverage_gates(sample, gates)
+        self.assertEqual(report[0], ("sql_frontend", 520, 900, 400))
+        self.assertEqual(report[1], ("blob_decoder", 12, 200, 40))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("blob_decoder: covered 12/200 lines < required floor 40", failures[0])
+
+    def test_parse_args_supports_coverage_flags(self) -> None:
+        mod = load_fuzz_smoke()
+        args = mod.parse_args(["--seconds-per-target", "2", "--check-coverage"])
+        self.assertTrue(args.check_coverage)
+        self.assertFalse(args.coverage_only)
+        args2 = mod.parse_args(["--coverage-only"])
+        self.assertTrue(args2.coverage_only)
+
 
 if __name__ == "__main__":
     unittest.main()

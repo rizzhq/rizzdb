@@ -948,3 +948,456 @@ fn concurrent_16_txns_under_tight_memory_budget_zero_oom_abort_zero_drift() {
     };
     db.close().unwrap();
 }
+
+/// Checks either `O(1)` streaming boundedness (`delta_actual <= o1_cap`) or `>= 0.75x` linear
+/// tracking ratio (`delta_tracked >= 0.75 * delta_actual`) for streaming DDL/maintenance paths.
+fn check_bounded_or_tracked(
+    failures: &mut Vec<String>,
+    label: &str,
+    actual_n: u64,
+    actual_4n: u64,
+    tracked_n: u64,
+    tracked_4n: u64,
+    o1_cap: u64,
+) {
+    let delta_actual = actual_4n.saturating_sub(actual_n);
+    if delta_actual <= o1_cap {
+        let delta_tracked = tracked_4n.saturating_sub(tracked_n);
+        eprintln!(
+            "[drift-oracle] {label}: O(1)-bounded actual({actual_n} -> {actual_4n}, delta={delta_actual} B <= {o1_cap} B), tracked({tracked_n} -> {tracked_4n}, delta={delta_tracked} B)"
+        );
+        return;
+    }
+    check_drift_ratio(failures, label, actual_n, actual_4n, tracked_n, tracked_4n);
+}
+
+#[test]
+fn extended_sql_operators_n_vs_4n_drift_oracle() {
+    let _serial = ALLOC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+
+    // Build shared benchmark tables for FTS WAND, ARRAY functions, TopN, PreAggJoin, and Window.
+    {
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                storage: StorageKind::Row,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "CREATE TABLE op_docs (\
+                id INT PRIMARY KEY, \
+                grp INT NOT NULL, \
+                dim_id INT NOT NULL, \
+                amt BIGINT NOT NULL, \
+                body TEXT NOT NULL, \
+                tags TEXT[]\
+            )",
+        )
+        .unwrap();
+        db.execute("CREATE TABLE op_dims (id INT PRIMARY KEY, grp_name TEXT NOT NULL)")
+            .unwrap();
+        let dim_rows = (0..1_200).map(|i| {
+            let pad = ((b'a' + (i % 26) as u8) as char).to_string().repeat(240);
+            vec![
+                Value::Int32(i),
+                Value::Text(format!("dim-grp-{i:04}-{pad}").into()),
+            ]
+        });
+        db.insert_rows("op_dims", dim_rows).unwrap();
+
+        let doc_rows = (0..1_600).map(|i| {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            let pad = ch.to_string().repeat(220);
+            let tags = ArrayVal::from_values(
+                ArrayElemType::Text,
+                &[2],
+                &[1],
+                &[
+                    Value::Text(format!("t1-{i:04}-{}", ch.to_string().repeat(48)).into()),
+                    Value::Text(format!("t2-{i:04}-{}", ch.to_string().repeat(48)).into()),
+                ],
+            )
+            .unwrap();
+            vec![
+                Value::Int32(i),
+                Value::Int32(i % 64),
+                Value::Int32(i % 1_200),
+                Value::Int64(i as i64 * 17),
+                Value::Text(format!("alpha beta doc{i:04} {pad}").into()),
+                Value::Array(tags),
+            ]
+        });
+        db.insert_rows("op_docs", doc_rows).unwrap();
+        db.execute("CREATE FULLTEXT INDEX idx_op_docs_fts ON op_docs (body)")
+            .unwrap();
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+
+    let warm_owned: Vec<String> = (0..1_600)
+        .step_by(100)
+        .map(|lo| {
+            format!(
+                "SELECT COUNT(body), COUNT(tags) FROM op_docs WHERE id >= {lo} AND id < {}",
+                lo + 100
+            )
+        })
+        .chain((0..1_200).step_by(100).map(|lo| {
+            format!(
+                "SELECT COUNT(grp_name) FROM op_dims WHERE id >= {lo} AND id < {}",
+                lo + 100
+            )
+        }))
+        .collect();
+    let warm_refs: Vec<&str> = warm_owned.iter().map(String::as_str).collect();
+    let warm = warm_refs.as_slice();
+
+    let operator_cases: &[(&str, &str, &str)] = &[
+        (
+            "fts_wand_topk",
+            "SELECT id, body, bm25() AS sc FROM op_docs WHERE fts_match('alpha beta') ORDER BY bm25() DESC, id ASC LIMIT 250",
+            "SELECT id, body, bm25() AS sc FROM op_docs WHERE fts_match('alpha beta') ORDER BY bm25() DESC, id ASC LIMIT 1000",
+        ),
+        (
+            "array_agg_wide",
+            "SELECT grp, ARRAY_AGG(body ORDER BY id) FROM op_docs WHERE id < 300 GROUP BY grp ORDER BY grp",
+            "SELECT grp, ARRAY_AGG(body ORDER BY id) FROM op_docs WHERE id < 1200 GROUP BY grp ORDER BY grp",
+        ),
+        (
+            "array_cat_append",
+            "SELECT id, ARRAY_CAT(tags, ARRAY_APPEND(tags, 'extra')) FROM op_docs WHERE id < 300 ORDER BY id",
+            "SELECT id, ARRAY_CAT(tags, ARRAY_APPEND(tags, 'extra')) FROM op_docs WHERE id < 1200 ORDER BY id",
+        ),
+        (
+            "array_unnest",
+            "SELECT * FROM UNNEST(('{' || repeat('item-payload-abcdefghij,', 3000) || 'item}')::TEXT[])",
+            "SELECT * FROM UNNEST(('{' || repeat('item-payload-abcdefghij,', 12000) || 'item}')::TEXT[])",
+        ),
+        (
+            "topn_limit_k",
+            "SELECT id, body FROM op_docs ORDER BY body DESC, id ASC LIMIT 300",
+            "SELECT id, body FROM op_docs ORDER BY body DESC, id ASC LIMIT 1200",
+        ),
+        (
+            "pre_agg_join_star",
+            "SELECT d.grp_name, COUNT(*) AS c, SUM(f.amt) AS s \
+             FROM op_docs f INNER JOIN op_dims d ON f.dim_id = d.id \
+             WHERE f.dim_id < 250 GROUP BY d.grp_name ORDER BY d.grp_name",
+            "SELECT d.grp_name, COUNT(*) AS c, SUM(f.amt) AS s \
+             FROM op_docs f INNER JOIN op_dims d ON f.dim_id = d.id \
+             WHERE f.dim_id < 1000 GROUP BY d.grp_name ORDER BY d.grp_name",
+        ),
+    ];
+
+    for &(label, sql_n, sql_4n) in operator_cases {
+        let (a_n, t_n) = measure_query_peak_isolated(dir.path(), StorageKind::Row, warm, sql_n);
+        let (a_4n, t_4n) = measure_query_peak_isolated(dir.path(), StorageKind::Row, warm, sql_4n);
+        check_drift_ratio(&mut failures, label, a_n, a_4n, t_n, t_4n);
+    }
+
+    // Spilled Window: tight 512 KiB QueryMemoryPool forces external spill across N=400 vs 4N=1600
+    // rows while remaining bounded and releasing all Query bytes to 0 on drop.
+    {
+        let measure_spilled_window = |limit_id: usize| -> (u64, u64) {
+            let db = Database::open_with(
+                dir.path(),
+                DatabaseConfig {
+                    storage: StorageKind::Row,
+                    workers: 0,
+                    memory_budget: Some(256 * 1024 * 1024),
+                    query_memory_limit: Some(512 * 1024),
+                    row_cache_bytes: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mgr = db.engine_arc().memory_manager();
+            for w in warm {
+                let _ = db.query(w).unwrap();
+            }
+            let cache_before = mgr.used(MemoryClass::Cache);
+            let base = ALLOC.live();
+            ALLOC.reset_peak();
+            let sql = format!(
+                "SELECT id, grp, \
+                    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY body DESC, id ASC) AS rn, \
+                    SUM(amt) OVER (PARTITION BY grp ORDER BY body DESC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS wsum \
+                 FROM op_docs WHERE id < {limit_id} ORDER BY id"
+            );
+            let rs = db.query(&sql).unwrap();
+            let peak_actual = ALLOC.peak().saturating_sub(base) as u64;
+            let cache_delta = mgr.used(MemoryClass::Cache).saturating_sub(cache_before);
+            let peak_tracked = mgr
+                .snapshot()
+                .peak(MemoryClass::Query)
+                .saturating_add(cache_delta);
+            assert_eq!(rs.len(), limit_id);
+            drop(rs);
+            assert_eq!(
+                mgr.used(MemoryClass::Query),
+                0,
+                "spilled_window leaked Query bytes"
+            );
+            db.close().unwrap();
+            (peak_actual, peak_tracked)
+        };
+        let (a_n, t_n) = measure_spilled_window(400);
+        let (a_4n, t_4n) = measure_spilled_window(1_600);
+        check_bounded_or_tracked(
+            &mut failures,
+            "spilled_window",
+            a_n,
+            a_4n,
+            t_n,
+            t_4n,
+            512 * 1024,
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Extended SQL operator drift oracle found {} blind spot(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn verify_create_index_and_savepoint_n_vs_4n_drift_oracle() {
+    use rizzdb::VerifyOptions;
+
+    let _serial = ALLOC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failures = Vec::new();
+
+    // 1. SAVEPOINT uncommitted write-set N vs 4N (TxnSpill tracked >= 0.75x actual, 0 leak after
+    //    ROLLBACK TO SAVEPOINT). Live pgwire `COPY FROM STDIN` drift lives in
+    //    `crates/rizzdb-server/tests/copy_drift_oracle.rs`.
+    //    ROLLBACK TO SAVEPOINT).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                storage: StorageKind::Row,
+                workers: 0,
+                memory_budget: Some(128 * 1024 * 1024),
+                write_set_spill_bytes: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute("CREATE TABLE sp_ws (id INT PRIMARY KEY, body TEXT NOT NULL)")
+            .unwrap();
+        let mgr = db.engine_arc().memory_manager();
+
+        let measure_sp = |n: usize| -> (u64, u64) {
+            let mut conn = db.connect();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("SAVEPOINT sp1").unwrap();
+            let base = ALLOC.live();
+            for chunk_start in (0..n).step_by(50) {
+                let chunk_end = (chunk_start + 50).min(n);
+                let mut sql = String::from("INSERT INTO sp_ws VALUES ");
+                for i in chunk_start..chunk_end {
+                    if i > chunk_start {
+                        sql.push(',');
+                    }
+                    let fill = (b'a' + (i % 26) as u8) as char;
+                    let _ = write!(sql, "({i}, 'sp-{i:05}-{}')", fill.to_string().repeat(512));
+                }
+                conn.execute(&sql).unwrap();
+            }
+            let actual = ALLOC.live().saturating_sub(base) as u64;
+            let tracked = mgr.used(MemoryClass::TxnSpill);
+            conn.execute("ROLLBACK TO SAVEPOINT sp1").unwrap();
+            assert_eq!(
+                mgr.used(MemoryClass::TxnSpill),
+                0,
+                "SAVEPOINT rollback leaked TxnSpill bytes"
+            );
+            conn.execute("ROLLBACK").unwrap();
+            drop(conn);
+            (actual, tracked)
+        };
+        let _ = measure_sp(100);
+        let (a_n, t_n) = measure_sp(200);
+        let (a_4n, t_4n) = measure_sp(800);
+        check_drift_ratio(
+            &mut failures,
+            "savepoint_writeset_live",
+            a_n,
+            a_4n,
+            t_n,
+            t_4n,
+        );
+        db.close().unwrap();
+    }
+
+    // 3. CREATE [UNIQUE / FTS / BITMAP / JSON] INDEX and online VERIFY at N=300 vs 4N=1200.
+    {
+        let build_db_dir = |n: usize| -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::create_with(
+                dir.path(),
+                DatabaseConfig {
+                    storage: StorageKind::Row,
+                    workers: 0,
+                    memory_budget: Some(128 * 1024 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.execute(
+                "CREATE TABLE idx_t (\
+                    id INT PRIMARY KEY, \
+                    ukey TEXT NOT NULL, \
+                    cat TEXT NOT NULL, \
+                    body TEXT NOT NULL, \
+                    doc JSON\
+                )",
+            )
+            .unwrap();
+            let rows = (0..n).map(|i| {
+                let ch = (b'a' + (i % 26) as u8) as char;
+                let pad = ch.to_string().repeat(160);
+                let cat = ["books", "games", "music", "tools"][i % 4];
+                vec![
+                    Value::Int32(i as i32),
+                    Value::Text(format!("uniq-{i:06}-{}", ch.to_string().repeat(48)).into()),
+                    Value::Text(cat.into()),
+                    Value::Text(format!("term{i:04} alpha {pad}").into()),
+                    Value::Json(
+                        Json::parse(&format!("{{\"cat\":\"{cat}\",\"k\":{}}}", i % 32)).unwrap(),
+                    ),
+                ]
+            });
+            db.insert_rows("idx_t", rows).unwrap();
+            db.checkpoint().unwrap();
+            db.close().unwrap();
+            dir
+        };
+
+        let dir_n = build_db_dir(300);
+        let dir_4n = build_db_dir(1_200);
+
+        let index_ddls = [
+            (
+                "create_unique_index",
+                "CREATE UNIQUE INDEX idx_u_ukey ON idx_t (ukey)",
+            ),
+            (
+                "create_fts_index",
+                "CREATE FULLTEXT INDEX idx_fts_body ON idx_t (body)",
+            ),
+            (
+                "create_bitmap_index",
+                "CREATE INDEX idx_bm_cat ON idx_t USING BITMAP (cat)",
+            ),
+            (
+                "create_json_bitmap_index",
+                "CREATE INDEX idx_jbm_doc ON idx_t USING BITMAP (doc)",
+            ),
+        ];
+
+        for (label, ddl) in index_ddls {
+            let measure_ddl = |path: &std::path::Path| -> (u64, u64) {
+                let db = Database::open_with(
+                    path,
+                    DatabaseConfig {
+                        storage: StorageKind::Row,
+                        workers: 0,
+                        memory_budget: Some(128 * 1024 * 1024),
+                        row_cache_bytes: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mgr = db.engine_arc().memory_manager();
+                mgr.reset_peaks();
+                let base_tracked = mgr.total_used();
+                let base_live = ALLOC.live();
+                ALLOC.reset_peak();
+                db.execute(ddl).unwrap();
+                let peak_actual = ALLOC.peak().saturating_sub(base_live) as u64;
+                let peak_tracked = mgr.snapshot().peak_total.saturating_sub(base_tracked);
+                assert_eq!(
+                    mgr.used(MemoryClass::MaintenanceRecovery),
+                    0,
+                    "{label} leaked MaintenanceRecovery bytes"
+                );
+                db.close().unwrap();
+                (peak_actual, peak_tracked)
+            };
+            let (a_n, t_n) = measure_ddl(dir_n.path());
+            let (a_4n, t_4n) = measure_ddl(dir_4n.path());
+            check_bounded_or_tracked(&mut failures, label, a_n, a_4n, t_n, t_4n, 256 * 1024);
+        }
+
+        // Checkpoint both DBs (now containing all 4 index families) and measure online VERIFY.
+        for path in [dir_n.path(), dir_4n.path()] {
+            let db = Database::open_with(
+                path,
+                DatabaseConfig {
+                    storage: StorageKind::Row,
+                    workers: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.checkpoint().unwrap();
+            db.close().unwrap();
+        }
+        let measure_verify = |path: &std::path::Path| -> (u64, u64) {
+            let db = Database::open_with(
+                path,
+                DatabaseConfig {
+                    storage: StorageKind::Row,
+                    workers: 0,
+                    memory_budget: Some(128 * 1024 * 1024),
+                    row_cache_bytes: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mgr = db.engine_arc().memory_manager();
+            mgr.reset_peaks();
+            let base_tracked = mgr.total_used();
+            let base_live = ALLOC.live();
+            ALLOC.reset_peak();
+            let report = db.verify(VerifyOptions::default()).unwrap();
+            assert!(report.is_ok(), "verify failed: {report:?}");
+            let peak_actual = ALLOC.peak().saturating_sub(base_live) as u64;
+            let peak_tracked = mgr.snapshot().peak_total.saturating_sub(base_tracked);
+            assert_eq!(
+                mgr.used(MemoryClass::MaintenanceRecovery),
+                0,
+                "verify leaked MaintenanceRecovery bytes"
+            );
+            db.close().unwrap();
+            (peak_actual, peak_tracked)
+        };
+        let (a_n, t_n) = measure_verify(dir_n.path());
+        let (a_4n, t_4n) = measure_verify(dir_4n.path());
+        check_bounded_or_tracked(
+            &mut failures,
+            "verify_online_all_indexes",
+            a_n,
+            a_4n,
+            t_n,
+            t_4n,
+            256 * 1024,
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "COPY/VERIFY/CREATE INDEX/SAVEPOINT drift oracle found {} blind spot(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

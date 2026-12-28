@@ -573,6 +573,23 @@ impl SegmentFamily for FtsFamily {
             return Ok(None);
         }
 
+        // Keep the builder + counting-scatter + segment encode peak accounted under
+        // `MaintenanceRecovery` until the finalized base segment is flushed and dropped.
+        let mem = ctx.cache.memory();
+        let finalize_est = (builder.estimated_bytes() as u64).saturating_mul(2);
+        let _finalize_guard = (finalize_est > 0).then(|| {
+            mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, finalize_est)
+                .or_else(|| {
+                    let rem = mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                    (rem > 0).then(|| {
+                        mem.try_reserve(
+                            rizzdb_core::MemoryClass::MaintenanceRecovery,
+                            finalize_est.min(rem),
+                        )
+                    })?
+                })
+        });
+
         let base_ref = if spill.is_empty() {
             write_single_base_segment(ctx, |vfs, fid| {
                 write_fts_bulk_to_segment(
@@ -585,6 +602,7 @@ impl SegmentFamily for FtsFamily {
             }
             spill.finish_base()?
         };
+        drop(_finalize_guard);
 
         finish_base_segment_reader::<Self>(ctx, def, columns, base_ref)
     }

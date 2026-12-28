@@ -676,5 +676,45 @@ class PciScorecardTest(unittest.TestCase):
         self.assertIn("| C12 |", md)
 
 
+class Sqlsmith4WayTest(unittest.TestCase):
+    def test_compositional_sqlsmith_covers_all_types_empty_table_and_unopt_rewrite(self) -> None:
+        so = _MOD.sqlancer_oracles
+        cols = (
+            so.ColumnInfo("id", "bigint"),
+            so.ColumnInfo("age", "bigint"),
+            so.ColumnInfo("tag", "text"),
+            so.ColumnInfo("bal", "numeric"),
+            so.ColumnInfo("active", "boolean"),
+            so.ColumnInfo("flt", "double"),
+            so.ColumnInfo("ts", "timestamptz"),
+            so.ColumnInfo("doc", "json"),
+            so.ColumnInfo("raw", "bytea"),
+            so.ColumnInfo("arr", "int_array"),
+            so.ColumnInfo("pad", "text"),
+        )
+        tables = [
+            so.TableInfo("sm_users", cols),
+            so.TableInfo("sm_items", cols),
+            so.TableInfo("sm_empty", cols),
+        ]
+        qs = so.generate_sqlsmith_queries(tables, seed=42, count=28)
+        self.assertEqual(len(qs), 28)
+        # Reproducible for same seed.
+        self.assertEqual(qs, so.generate_sqlsmith_queries(tables, seed=42, count=28))
+        joined = "\n".join(qs)
+        self.assertIn("sm_empty", joined)
+        self.assertIn("ROW_NUMBER() OVER", joined)
+        self.assertIn("corr_cnt", joined)
+        self.assertNotIn(".pad", joined)
+
+        rewritten = so.rewrite_unoptimized_sql(
+            "WITH base AS (SELECT t0.id FROM sm_users t0) SELECT * FROM base JOIN sm_empty ON base.id = sm_empty.id",
+            {"sm_users": "sm_users_unopt", "sm_empty": "sm_empty_unopt"},
+        )
+        self.assertIn("AS MATERIALIZED (SELECT", rewritten)
+        self.assertIn("sm_users_unopt", rewritten)
+        self.assertIn("sm_empty_unopt", rewritten)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -176,21 +176,23 @@ jobs:
           path: target
       - run: scripts/check-closeout.py --storage-column --archive-file target/release-checked-tests.tar.zst
 
-  # Time-bounded `--profile release-checked` fuzz smoke across all 12 wire and on-disk decoders
-  # plus `fuzz/Cargo.toml` target type-checking.
+  # Time-bounded `--profile release-checked` fuzz smoke + llvm-cov payload penetration gate
+  # across all wire and on-disk decoders plus `fuzz/Cargo.toml` target type-checking.
   fuzz-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install toolchain and llvm-tools-preview from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: mold
-      - name: Run time-bounded decoder and wire-protocol fuzz smoke
-        run: python3 scripts/fuzz-smoke.py --seconds-per-target 5
+      - name: Run time-bounded decoder and wire-protocol fuzz smoke + llvm-cov coverage gate
+        run: python3 scripts/fuzz-smoke.py --seconds-per-target 5 --check-coverage
 
   # Larger-than-memory oracle: 64 MiB unified memory budget over >= 2 GiB (32x) of table,
   # out-of-row blob, ordered, bitmap/facet, JSON bitmap, and full-text data covering load, OLTP,

@@ -104,7 +104,7 @@ jobs:
           --lib --bins --test fast --test suite --test sim_pages --test block_charge
           --test chunked_memory_bound --test pgwire_decoupled
           --test roaring_calibration --test tls_calibration --test alloc_telemetry --test bloom_zero_alloc
-          --test resource
+          --test copy_drift_oracle --test resource
           --profile ci
         env:
           PROPTEST_CASES: "32"

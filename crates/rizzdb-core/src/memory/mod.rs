@@ -449,6 +449,8 @@ pub struct MemoryManager {
     #[cfg(feature = "std")]
     reclaiming: AtomicBool,
     fail_allocations: AtomicBool,
+    #[cfg(feature = "testing")]
+    oom_failpoint: crate::ctx::OnIndexFailpoint,
 }
 
 impl core::fmt::Debug for MemoryManager {
@@ -506,6 +508,8 @@ impl MemoryManager {
             #[cfg(feature = "std")]
             reclaiming: AtomicBool::new(false),
             fail_allocations: AtomicBool::new(false),
+            #[cfg(feature = "testing")]
+            oom_failpoint: crate::ctx::OnIndexFailpoint::new(),
         })
     }
 
@@ -942,6 +946,59 @@ impl MemoryManager {
         self.fail_allocations.load(Ordering::Acquire)
     }
 
+    /// Arms a deterministic 1-indexed `OnIndex(k)` OOM countdown failpoint across all non-zero
+    /// bounded reservations (`try_reserve`, `reserve_hard`, `try_claim_bounded`,
+    /// `MemoryGuard::try_grow`). Pass `k = u64::MAX` to count reservation attempts without tripping.
+    #[cfg(feature = "testing")]
+    pub fn arm_oom_on_index(&self, k: u64, sticky: bool) {
+        self.oom_failpoint.arm(k, sticky);
+    }
+
+    /// Disarms the `OnIndex(k)` OOM failpoint without resetting its counters.
+    #[cfg(feature = "testing")]
+    pub fn disarm_oom_failpoint(&self) {
+        self.oom_failpoint.disarm();
+    }
+
+    /// Number of non-zero bounded reservation attempts observed since [`Self::arm_oom_on_index`].
+    #[cfg(feature = "testing")]
+    #[inline]
+    #[must_use]
+    pub fn oom_failpoint_seen(&self) -> u64 {
+        self.oom_failpoint.seen()
+    }
+
+    /// Number of times the `OnIndex(k)` OOM failpoint fired since [`Self::arm_oom_on_index`].
+    #[cfg(feature = "testing")]
+    #[inline]
+    #[must_use]
+    pub fn oom_failpoint_trips(&self) -> u64 {
+        self.oom_failpoint.trips()
+    }
+
+    /// Resets per-class and total peak watermarks to current live usage so per-operation drift
+    /// oracles isolate one DDL or maintenance step from prior open/recovery peaks.
+    #[cfg(feature = "testing")]
+    pub fn reset_peaks(&self) {
+        for class in MemoryClass::ALL {
+            let cur = self.used(class);
+            self.peak[class.index()].store(cur, Ordering::Relaxed);
+        }
+        self.peak_total.store(self.total_used(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn oom_failpoint_armed(&self) -> bool {
+        #[cfg(feature = "testing")]
+        {
+            self.oom_failpoint.is_armed()
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            false
+        }
+    }
+
     /// Attempts to reserve `bytes` in `class` within `class`'s fixed share
     /// (`used(class) + bytes <= share(class)`), the global cap
     /// (`total_used + bytes <= total_budget`), and any configured [`Self::soft_process_limit`].
@@ -954,7 +1011,8 @@ impl MemoryManager {
         if bytes == 0
             || (self.share(class) == u64::MAX
                 && self.total_budget == u64::MAX
-                && self.soft_process_limit.load(Ordering::Acquire) == 0)
+                && self.soft_process_limit.load(Ordering::Acquire) == 0
+                && !self.oom_failpoint_armed())
         {
             return Some(self.reserve_mandatory(class, bytes));
         }
@@ -1010,6 +1068,10 @@ impl MemoryManager {
             return true;
         }
         if self.fail_allocations.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(feature = "testing")]
+        if self.oom_failpoint.step() {
             return false;
         }
         if self.soft_limit_exceeded(bytes) {

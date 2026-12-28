@@ -1328,15 +1328,32 @@ impl FtsBulkBuilder64 {
     /// Approximate heap memory currently consumed by this builder in bytes.
     pub fn estimated_bytes(&self) -> usize {
         self.vocab_buf
-            .len()
-            .saturating_add(self.vocab_spans.len().saturating_mul(12))
-            .saturating_add(self.hash_table.len().saturating_mul(4))
+            .capacity()
+            .saturating_add(
+                self.vocab_spans
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u16)>()),
+            )
+            .saturating_add(
+                self.term_occ_counts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.hash_table
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
             .saturating_add(
                 self.occurrences
-                    .len()
+                    .capacity()
                     .saturating_mul(std::mem::size_of::<BulkOcc64>()),
             )
-            .saturating_add(self.doc_lengths.len().saturating_mul(12))
+            .saturating_add(
+                self.doc_lengths
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, u16)>()),
+            )
     }
 
     #[inline]

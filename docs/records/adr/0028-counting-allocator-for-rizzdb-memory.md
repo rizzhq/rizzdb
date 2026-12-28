@@ -4,7 +4,7 @@ title: "A counting allocator for `rizzdb-memory`"
 status: accepted
 created: 2026-11-16
 note: "(Phase 22)"
-issues: [IS-vtqh, IS-xmnm]
+issues: [IS-vtqh, IS-xmnm, IS-3pg2]
 ---
 
 # ADR-0028 — A counting allocator for `rizzdb-memory`
@@ -115,3 +115,11 @@ is now a safe re-export with zero `unsafe` code, so `crates/rizzdb-core/src/memo
 `cargo xtask check-disallowed`). Every `unsafe` block and `unsafe impl` delegates unchanged to
 `std::alloc::Global` or the wrapped `GlobalAlloc`, carries a `SAFETY:` comment, never unwinds, and
 accounts exact `Layout::size()` deltas.
+
+### 2026-12-28, IS-3pg2
+
+Migrated the remaining five allocation tests (`sim_pages.rs`, `block_charge.rs`, `column_scan.rs`,
+`chunked_memory_bound.rs`, and `capture_bound.rs`) onto `rizzdb_core::CountingAlloc` and
+`QueryAllocScope`, and removed the `stats_alloc` dependency from workspace `Cargo.toml` and
+`Cargo.lock`. All allocation-bound and drift-oracle suites now share the single exact live/peak/
+realloc accounting implementation in `crates/rizzdb-core/src/memory/alloc.rs`.

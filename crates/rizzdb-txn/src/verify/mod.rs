@@ -280,6 +280,8 @@ pub(super) struct VerifyCtx<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
     cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
     close: Option<&'a crate::close::CloseState>,
+    #[cfg(feature = "testing")]
+    failpoint: Option<&'a rizzdb_core::ctx::OnIndexFailpoint>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -292,7 +294,18 @@ impl<'a> VerifyCtx<'a> {
             cancel,
             cancel_mirror,
             close: Some(close),
+            #[cfg(feature = "testing")]
+            failpoint: None,
         }
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn with_failpoint(
+        mut self,
+        failpoint: Option<&'a rizzdb_core::ctx::OnIndexFailpoint>,
+    ) -> Self {
+        self.failpoint = failpoint;
+        self
     }
 
     pub(super) const fn offline() -> Self {
@@ -300,12 +313,23 @@ impl<'a> VerifyCtx<'a> {
             cancel: None,
             cancel_mirror: None,
             close: None,
+            #[cfg(feature = "testing")]
+            failpoint: None,
         }
     }
 
     pub(super) fn check(self) -> Result<()> {
         if let Some(close) = self.close {
             close.check()?;
+        }
+        #[cfg(feature = "testing")]
+        if self.failpoint.is_some_and(|fp| fp.step()) {
+            if let Some(mirror) = self.cancel_mirror {
+                mirror.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Err(Error::QueryCancelled {
+                reason: "verify cancelled".to_owned(),
+            });
         }
         if self
             .cancel
@@ -327,6 +351,8 @@ struct VerifyResources {
     guard: std::sync::Mutex<rizzdb_core::MemoryGuard>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
+    #[cfg(feature = "testing")]
+    failpoint: Option<std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>>,
     weak: std::sync::Weak<Self>,
 }
 
@@ -338,6 +364,12 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
             .is_some_and(|c| c.load(rizzdb_sync::sync::Ordering::Acquire))
         {
             return Err(Error::Closed);
+        }
+        #[cfg(feature = "testing")]
+        if self.failpoint.as_ref().is_some_and(|fp| fp.step()) {
+            return Err(Error::QueryCancelled {
+                reason: "verify cancelled".to_owned(),
+            });
         }
         if self
             .cancel
@@ -402,6 +434,25 @@ pub(super) fn enter_verify_statement(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
 ) -> crate::StatementGuard {
+    enter_verify_statement_inner(
+        txn,
+        memory,
+        cancel,
+        closed,
+        #[cfg(feature = "testing")]
+        None,
+    )
+}
+
+fn enter_verify_statement_inner(
+    txn: &crate::Txn<'_>,
+    memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
+    #[cfg(feature = "testing")] failpoint: Option<
+        std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
+    >,
+) -> crate::StatementGuard {
     let mem = std::sync::Arc::clone(memory);
     let guard = rizzdb_core::MemoryGuard::empty(
         std::sync::Arc::clone(&mem),
@@ -413,6 +464,8 @@ pub(super) fn enter_verify_statement(
         guard: std::sync::Mutex::new(guard),
         cancel,
         closed,
+        #[cfg(feature = "testing")]
+        failpoint,
         weak: weak.clone(),
     });
     txn.enter_statement(rizzdb_core::ctx::SharedResources::new(res))
@@ -445,7 +498,13 @@ impl EngineInner {
         options: VerifyOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<VerifyReport> {
-        self.verify_cancellable_inner(options, cancel, None)
+        self.verify_cancellable_inner(
+            options,
+            cancel,
+            None,
+            #[cfg(feature = "testing")]
+            None,
+        )
     }
 
     /// Like [`Self::verify_cancellable`], taking an owned `Arc<AtomicBool>` so cooperative
@@ -456,7 +515,24 @@ impl EngineInner {
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
         let cancel_ref = cancel.as_deref();
-        self.verify_cancellable_inner(options, cancel_ref, cancel.clone())
+        self.verify_cancellable_inner(
+            options,
+            cancel_ref,
+            cancel.clone(),
+            #[cfg(feature = "testing")]
+            None,
+        )
+    }
+
+    /// Runs [`Self::verify`] with a deterministic `OnIndex(k)` cancel failpoint stepped at every
+    /// verification checkpoint and snapshot scan cancel check.
+    #[cfg(feature = "testing")]
+    pub fn verify_with_cancel_on_index(
+        &self,
+        options: VerifyOptions,
+        failpoint: std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
+    ) -> Result<VerifyReport> {
+        self.verify_cancellable_inner(options, None, None, Some(failpoint))
     }
 
     fn verify_cancellable_inner(
@@ -464,6 +540,9 @@ impl EngineInner {
         options: VerifyOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        #[cfg(feature = "testing")] failpoint: Option<
+            std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
+        >,
     ) -> Result<VerifyReport> {
         let cancel_arc = cancel_arc.or_else(|| {
             cancel.map(|flag| {
@@ -473,6 +552,8 @@ impl EngineInner {
             })
         });
         let ctx = VerifyCtx::online(cancel, cancel_arc.as_deref(), &self.close);
+        #[cfg(feature = "testing")]
+        let ctx = ctx.with_failpoint(failpoint.as_deref());
         let _gate = self.close.enter()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
@@ -495,11 +576,13 @@ impl EngineInner {
             .check_cross_structures
             .then(|| self.begin_read_only_maintenance(crate::MaintenancePurpose::Verify));
         let _ro_stmt_guard = ro.as_ref().map(|txn| {
-            enter_verify_statement(
+            enter_verify_statement_inner(
                 txn,
                 &self.lsm_env.memory,
                 cancel_arc.clone(),
                 Some(self.close.closed_flag()),
+                #[cfg(feature = "testing")]
+                failpoint.clone(),
             )
         });
         let mut report = VerifyReport {

@@ -22,10 +22,9 @@ fn query_rs(engine: &Engine, sql: &str) -> ResultSet {
 
 #[test]
 fn randomized_sql_differential_smoke() {
-    let mut sqlite = sql_oracle_harness::SqliteOracle::spawn();
     let seed = rizzdb_seed::env_seed().unwrap_or(0xA1D5_0001);
     rizzdb_seed::for_seeds([seed], |s| {
-        sql_oracle_harness::run_differential_seed(s, 7, &mut sqlite);
+        sql_oracle_harness::run_differential_seed(s, 7);
     });
 }
 

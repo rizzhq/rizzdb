@@ -5,10 +5,9 @@
 //! Compares RizzDB row-primary (`RowStorage::Lsm`) and column-primary (`RowStorage::Column`)
 //! tables — across memtable, `CHECKPOINT`, `ALTER TABLE ADD/DROP COLUMN`, secondary index builds
 //! (`ORDERED`, scalar `BITMAP` with `BANDS`, `JSON BITMAP`, `FULLTEXT`), and `COMPACT TABLE` —
-//! against:
-//! 1. A full-scan oracle: `RowStorage::Reference` with `Maintenance::Manual`, whose secondary
-//!    indexes never become readable, so every read scans the reference row store.
-//! 2. SQLite 3 (persistent Python `sqlite3` subprocess) for the portable relational SQL subset.
+//! against a full-scan oracle (`RowStorage::Reference` with `Maintenance::Manual`, whose secondary
+//! indexes never become readable so every read scans the reference row store). External SQL truth
+//! is verified directly against live PostgreSQL 19 over `pgwire`.
 //!
 //! Every query checks all output values, column names, `DataType`, PostgreSQL wire OIDs
 //! (`DataType::pg_oid()`), `PreparedSql::describe` consistency, and `LIMIT 0` empty-result column
@@ -16,396 +15,19 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rizzdb_core::{DataType, Error, Value};
+use rizzdb_core::{Error, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
     QueryMemoryPool, ResultSet, Statement, execute_sql, execute_sql_in_txn, execute_sql_query,
     execute_sql_with, prepare_sql, prepare_sql_with,
 };
 use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage};
-
-const SQLITE_WORKER_PY: &str = r#"
-import json, math, sqlite3, sys
-
-def make_conn():
-    c = sqlite3.connect(":memory:")
-    c.execute("PRAGMA case_sensitive_like = ON")
-    return c
-
-conn = make_conn()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    cmd = req["cmd"]
-    try:
-        if cmd == "reset":
-            conn.close()
-            conn = make_conn()
-            print(json.dumps({"ok": True}), flush=True)
-        elif cmd == "exec":
-            conn.execute(req["sql"])
-            print(json.dumps({"ok": True}), flush=True)
-        elif cmd == "query":
-            import re as _re
-            def _pg_order_for_sqlite(q):
-                out, i, n = [], 0, len(q)
-                for m in _re.finditer(r"\bORDER\s+BY\s+", q, _re.I):
-                    if m.start() < i:
-                        continue
-                    out.append(q[i:m.end()])
-                    j, depth, items, start = m.end(), 0, [], m.end()
-                    while j < n:
-                        ch = q[j]
-                        if ch == "(":
-                            depth += 1
-                        elif ch == ")":
-                            if depth == 0:
-                                break
-                            depth -= 1
-                        elif depth == 0:
-                            if ch == ";":
-                                break
-                            if ch == ",":
-                                items.append(q[start:j].strip())
-                                start = j + 1
-                            elif _re.match(r"(?i)(?:LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b", q[j:]) and (j == m.end() or not q[j - 1].isalnum()):
-                                break
-                        j += 1
-                    tail = q[start:j].strip()
-                    if tail:
-                        items.append(tail)
-                    rewritten = []
-                    for it in items:
-                        if _re.search(r"\bNULLS\s+(FIRST|LAST)\s*$", it, _re.I):
-                            rewritten.append(it)
-                        elif _re.search(r"\bDESC\s*$", it, _re.I):
-                            rewritten.append(it + " NULLS FIRST")
-                        elif _re.search(r"\bASC\s*$", it, _re.I):
-                            rewritten.append(it + " NULLS LAST")
-                        else:
-                            rewritten.append(it + " ASC NULLS LAST")
-                    out.append(", ".join(rewritten))
-                    if j < n and q[j].isalnum():
-                        out.append(" ")
-                    i = j
-                out.append(q[i:])
-                return "".join(out)
-            cur = conn.execute(_pg_order_for_sqlite(req["sql"]))
-            cols = [d[0] for d in (cur.description or [])]
-            rows = []
-            for r in cur.fetchall():
-                out_row = []
-                for v in r:
-                    if v is None:
-                        out_row.append(None)
-                    elif isinstance(v, bool):
-                        out_row.append(["i", 1 if v else 0])
-                    elif isinstance(v, int):
-                        out_row.append(["i", v])
-                    elif isinstance(v, float):
-                        if math.isnan(v) or math.isinf(v):
-                            out_row.append(["s", str(v)])
-                        else:
-                            out_row.append(["f", 0.0 if v == 0.0 else v])
-                    else:
-                        out_row.append(["s", str(v)])
-                rows.append(out_row)
-            print(json.dumps({"ok": True, "cols": cols, "rows": rows}), flush=True)
-    except Exception as exc:
-        print(json.dumps({"ok": False, "err": str(exc)}), flush=True)
-"#;
-
-#[derive(Clone, Debug)]
-enum SqliteCell {
-    Null,
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-pub struct SqliteOracle {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl SqliteOracle {
-    #[allow(clippy::disallowed_methods)]
-    pub fn spawn() -> Self {
-        let mut child = Command::new("python3")
-            .arg("-u")
-            .arg("-c")
-            .arg(SQLITE_WORKER_PY)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn python3 sqlite3 worker");
-        let stdin = child.stdin.take().expect("sqlite worker stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("sqlite worker stdout"));
-        Self {
-            child,
-            stdin,
-            stdout,
-        }
-    }
-
-    fn send(&mut self, json_line: &str) -> String {
-        self.stdin
-            .write_all(json_line.as_bytes())
-            .expect("write sqlite request");
-        self.stdin.write_all(b"\n").expect("write newline");
-        self.stdin.flush().expect("flush sqlite request");
-        let mut resp = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut resp)
-            .expect("read sqlite response");
-        assert!(n > 0, "sqlite worker exited unexpectedly");
-        resp
-    }
-
-    pub fn reset(&mut self) {
-        let resp = self.send(r#"{"cmd":"reset"}"#);
-        assert!(
-            resp.contains(r#""ok": true"#),
-            "sqlite reset failed: {resp}"
-        );
-    }
-
-    pub fn exec(&mut self, sql: &str) {
-        let payload = format!(r#"{{"cmd":"exec","sql":{}}}"#, quote_json_str(sql));
-        let resp = self.send(&payload);
-        assert!(
-            resp.contains(r#""ok": true"#),
-            "sqlite exec failed on:\n{sql}\nresp: {resp}"
-        );
-    }
-
-    fn query(&mut self, sql: &str) -> (usize, Vec<Vec<SqliteCell>>) {
-        let payload = format!(r#"{{"cmd":"query","sql":{}}}"#, quote_json_str(sql));
-        let resp = self.send(&payload);
-        let parsed = rizzdb_core::Json::parse(resp.trim())
-            .unwrap_or_else(|e| panic!("invalid JSON from sqlite worker: {e}\nraw: {resp}"));
-        parse_sqlite_query_response(parsed.as_str(), sql)
-    }
-}
-
-impl Drop for SqliteOracle {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn quote_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Minimal recursive parser over canonical JSON emitted by `SQLITE_WORKER_PY` (zero extra deps).
-fn parse_sqlite_query_response(raw: &str, sql: &str) -> (usize, Vec<Vec<SqliteCell>>) {
-    struct J<'a> {
-        b: &'a [u8],
-        i: usize,
-    }
-    impl<'a> J<'a> {
-        fn ws(&mut self) {
-            while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-                self.i += 1;
-            }
-        }
-        fn eat(&mut self, ch: u8) -> bool {
-            self.ws();
-            if self.b.get(self.i) == Some(&ch) {
-                self.i += 1;
-                true
-            } else {
-                false
-            }
-        }
-        fn expect(&mut self, ch: u8) {
-            assert!(
-                self.eat(ch),
-                "expected '{}' at {} in {}",
-                ch as char,
-                self.i,
-                std::str::from_utf8(self.b).unwrap_or("<bad>")
-            );
-        }
-        fn parse_str(&mut self) -> String {
-            self.expect(b'"');
-            let mut out = String::new();
-            while self.i < self.b.len() {
-                let c = self.b[self.i];
-                self.i += 1;
-                if c == b'"' {
-                    return out;
-                }
-                if c == b'\\' {
-                    let esc = self.b[self.i];
-                    self.i += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).unwrap();
-                            self.i += 4;
-                            let code = u32::from_str_radix(hex, 16).unwrap();
-                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                        }
-                        other => out.push(other as char),
-                    }
-                } else {
-                    // UTF-8 multi-byte sequence
-                    self.i -= 1;
-                    let s = std::str::from_utf8(&self.b[self.i..]).unwrap();
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.i += ch.len_utf8();
-                }
-            }
-            panic!("unterminated JSON string");
-        }
-        fn parse_num_str(&mut self) -> &'a str {
-            self.ws();
-            let start = self.i;
-            while self.i < self.b.len()
-                && matches!(
-                    self.b[self.i],
-                    b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-                )
-            {
-                self.i += 1;
-            }
-            std::str::from_utf8(&self.b[start..self.i]).unwrap()
-        }
-        fn parse_bool(&mut self) -> bool {
-            self.ws();
-            if self.b[self.i..].starts_with(b"true") {
-                self.i += 4;
-                true
-            } else if self.b[self.i..].starts_with(b"false") {
-                self.i += 5;
-                false
-            } else {
-                panic!("expected bool at {}", self.i);
-            }
-        }
-        fn parse_cell(&mut self) -> SqliteCell {
-            self.ws();
-            if self.b[self.i..].starts_with(b"null") {
-                self.i += 4;
-                return SqliteCell::Null;
-            }
-            self.expect(b'[');
-            let tag = self.parse_str();
-            self.expect(b',');
-            let cell = match tag.as_str() {
-                "i" => SqliteCell::Int(self.parse_num_str().parse::<i64>().unwrap()),
-                "f" => SqliteCell::Float(self.parse_num_str().parse::<f64>().unwrap()),
-                "s" => SqliteCell::Text(self.parse_str()),
-                other => panic!("unknown cell tag {other:?}"),
-            };
-            self.expect(b']');
-            cell
-        }
-    }
-
-    let mut p = J {
-        b: raw.as_bytes(),
-        i: 0,
-    };
-    p.expect(b'{');
-    let mut ok = false;
-    let mut err_msg = String::new();
-    let mut col_count = 0usize;
-    let mut rows = Vec::new();
-    loop {
-        if p.eat(b'}') {
-            break;
-        }
-        let key = p.parse_str();
-        p.expect(b':');
-        match key.as_str() {
-            "ok" => ok = p.parse_bool(),
-            "err" => err_msg = p.parse_str(),
-            "cols" => {
-                p.expect(b'[');
-                if !p.eat(b']') {
-                    loop {
-                        let _ = p.parse_str();
-                        col_count += 1;
-                        if p.eat(b']') {
-                            break;
-                        }
-                        p.expect(b',');
-                    }
-                }
-            }
-            "rows" => {
-                p.expect(b'[');
-                if !p.eat(b']') {
-                    loop {
-                        p.expect(b'[');
-                        let mut r = Vec::new();
-                        if !p.eat(b']') {
-                            loop {
-                                r.push(p.parse_cell());
-                                if p.eat(b']') {
-                                    break;
-                                }
-                                p.expect(b',');
-                            }
-                        }
-                        rows.push(r);
-                        if p.eat(b']') {
-                            break;
-                        }
-                        p.expect(b',');
-                    }
-                }
-            }
-            other => panic!("unexpected JSON field {other:?}"),
-        }
-        let _ = p.eat(b',');
-    }
-    assert!(ok, "SQLite query failed: {err_msg}\nSQL: {sql}");
-    (col_count, rows)
-}
 
 struct DifferentialCluster {
     row_engine: Engine,
@@ -449,10 +71,7 @@ impl DifferentialCluster {
         }
     }
 
-    fn exec_all(&self, sql: &str, sqlite: Option<&mut SqliteOracle>) {
-        if let Some(sq) = sqlite {
-            sq.exec(sql);
-        }
+    fn exec_all(&self, sql: &str) {
         for (label, eng) in [
             ("row", &self.row_engine),
             ("col", &self.col_engine),
@@ -468,15 +87,7 @@ impl DifferentialCluster {
         assert!(self.col_engine.settle(Duration::from_secs(15)).unwrap());
     }
 
-    fn verify_query(
-        &self,
-        seed: u64,
-        phase: &str,
-        sql: &str,
-        ordered: bool,
-        float_fuzzy: bool,
-        sqlite: Option<&mut SqliteOracle>,
-    ) {
+    fn verify_query(&self, seed: u64, phase: &str, sql: &str, ordered: bool, float_fuzzy: bool) {
         let ro_row = self.row_engine.begin_read_only();
         let ro_col = self.col_engine.begin_read_only();
         let ro_ref_tx = self.ref_engine.begin_read_only();
@@ -573,20 +184,6 @@ impl DifferentialCluster {
             ordered,
             float_fuzzy,
         );
-
-        // 4. Cross-check against SQLite 3 (both full query and LIMIT 0 column arity).
-        if let Some(sq) = sqlite {
-            let (sq_cols, sq_rows) = sq.query(sql);
-            assert_eq!(
-                sq_cols,
-                rs_row.columns().len(),
-                "seed={seed} [{phase}] SQLite column count mismatch on:\n{sql}"
-            );
-            let (sq_lim0_cols, sq_lim0_rows) = sq.query(&lim0_sql);
-            assert_eq!(sq_lim0_cols, rs_row.columns().len());
-            assert!(sq_lim0_rows.is_empty());
-            assert_matches_sqlite(seed, phase, sql, &rs_row, &sq_rows, ordered);
-        }
     }
 }
 
@@ -636,101 +233,6 @@ fn assert_result_sets_match(
                 eq,
                 "seed={seed} [{phase}] ({label}) mismatch at row {r_idx} col {c_idx} ({:?}):\n  A={va:?}\n  B={vb:?}\nSQL: {sql}",
                 a.columns()[c_idx]
-            );
-        }
-    }
-}
-
-fn canonical_cell_key(v: &Value) -> String {
-    match v {
-        Value::Null => "0:NULL".to_owned(),
-        Value::Bool(b) => format!("1:{}", i32::from(*b)),
-        Value::Int64(n) => format!("2:{n:020}"),
-        Value::Float64(f) => format!("3:{:.8}", if f.get() == 0.0 { 0.0 } else { f.get() }),
-        Value::Text(s) => format!("4:{s}"),
-        other => format!("9:{other:?}"),
-    }
-}
-
-fn canonical_sqlite_cell_key(c: &SqliteCell, expected_dt: DataType) -> String {
-    match (c, expected_dt) {
-        (SqliteCell::Null, _) => "0:NULL".to_owned(),
-        (SqliteCell::Int(n), DataType::Bool) => format!("1:{n}"),
-        (SqliteCell::Int(n), DataType::Float64) => format!("3:{:.8}", *n as f64),
-        (SqliteCell::Int(n), _) => format!("2:{n:020}"),
-        (SqliteCell::Float(f), _) => format!("3:{:.8}", if *f == 0.0 { 0.0 } else { *f }),
-        (SqliteCell::Text(s), _) => format!("4:{s}"),
-    }
-}
-
-fn assert_matches_sqlite(
-    seed: u64,
-    phase: &str,
-    sql: &str,
-    rizz: &ResultSet,
-    sq_rows: &[Vec<SqliteCell>],
-    ordered: bool,
-) {
-    let mut r_rows = rizz.to_rows();
-    assert_eq!(
-        r_rows.len(),
-        sq_rows.len(),
-        "seed={seed} [{phase}] RizzDB vs SQLite row count mismatch ({} vs {}) on:\n{sql}\nRizzDB={r_rows:?}\nSQLite={sq_rows:?}",
-        r_rows.len(),
-        sq_rows.len()
-    );
-    let cols = rizz.columns();
-    let mut s_rows = sq_rows.to_vec();
-    if !ordered {
-        r_rows.sort_by(|a, b| {
-            let ka: Vec<String> = a.iter().map(canonical_cell_key).collect();
-            let kb: Vec<String> = b.iter().map(canonical_cell_key).collect();
-            ka.cmp(&kb)
-        });
-        s_rows.sort_by(|a, b| {
-            let ka: Vec<String> = a
-                .iter()
-                .enumerate()
-                .map(|(i, c)| canonical_sqlite_cell_key(c, cols[i].1))
-                .collect();
-            let kb: Vec<String> = b
-                .iter()
-                .enumerate()
-                .map(|(i, c)| canonical_sqlite_cell_key(c, cols[i].1))
-                .collect();
-            ka.cmp(&kb)
-        });
-    }
-    for (r_idx, (rr, sr)) in r_rows.iter().zip(&s_rows).enumerate() {
-        for (c_idx, (rv, sv)) in rr.iter().zip(sr).enumerate() {
-            let dt = cols[c_idx].1;
-            let ok = match (rv, sv, dt) {
-                (Value::Null, SqliteCell::Null, _) => true,
-                (Value::Bool(b), SqliteCell::Int(n), DataType::Bool) => i64::from(*b) == *n,
-                (v, SqliteCell::Int(b), dt) if dt.is_integer() && v.as_i64().is_some() => {
-                    v.as_i64() == Some(*b)
-                }
-                (Value::Float32(a), SqliteCell::Float(b), DataType::Float32) => {
-                    let av = f64::from(a.get());
-                    (av - *b).abs() <= 1e-5 * (1.0 + av.abs().max(b.abs()))
-                }
-                (Value::Float32(a), SqliteCell::Int(b), DataType::Float32) => {
-                    let av = f64::from(a.get());
-                    (av - (*b as f64)).abs() <= 1e-5 * (1.0 + (*b as f64).abs())
-                }
-                (Value::Float64(a), SqliteCell::Float(b), DataType::Float64) => {
-                    (a.get() - *b).abs() <= 1e-6 * (1.0 + a.get().abs().max(b.abs()))
-                }
-                (Value::Float64(a), SqliteCell::Int(b), DataType::Float64) => {
-                    (a.get() - (*b as f64)).abs() <= 1e-6 * (1.0 + (*b as f64).abs())
-                }
-                (Value::Text(a), SqliteCell::Text(b), DataType::Text) => a.as_ref() == b.as_str(),
-                _ => false,
-            };
-            assert!(
-                ok,
-                "seed={seed} [{phase}] RizzDB vs SQLite cell mismatch at row {r_idx} col {c_idx} ({:?}):\n  RizzDB={rv:?}\n  SQLite={sv:?}\nSQL: {sql}",
-                cols[c_idx]
             );
         }
     }
@@ -953,8 +455,8 @@ fn gen_portable_predicate(
     }
 }
 
-/// Generates a portable relational SQL query `(sql, ordered)` supported identically by RizzDB and
-/// SQLite 3.
+/// Generates a core relational SQL query `(sql, ordered)` checked across Row, Column, and
+/// full-scan reference engines.
 fn gen_portable_query(rng: &mut ChaCha8Rng, state: SchemaState) -> (String, bool) {
     match rng.random_range(0..12) {
         // 0: Single-table `orders` projection with CASE / COALESCE / NULLIF / arithmetic / LIMIT / OFFSET
@@ -1398,23 +900,19 @@ fn gen_extension_query(
 }
 
 /// Runs one full multi-phase differential history for `seed`.
-pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut SqliteOracle) {
+pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    sqlite.reset();
     let cluster = DifferentialCluster::new(seed);
 
-    // Create portable tables on all 4 engines + typed-extension `catalog` on the 3 RizzDB engines.
+    // Create portable tables on all 3 RizzDB engines (`Row`, `Column`, and `ScanOnly`).
     cluster.exec_all(
-        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, region TEXT, score INT, active BOOL NOT NULL, legacy_c TEXT)",
-        Some(sqlite),
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, region TEXT, score INT, active BOOL NOT NULL, legacy_c TEXT)"
     );
     cluster.exec_all(
-        "CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, status TEXT, qty INT, unit_cents INT NOT NULL, discount FLOAT, junk_o INT)",
-        Some(sqlite),
+        "CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, status TEXT, qty INT, unit_cents INT NOT NULL, discount FLOAT, junk_o INT)"
     );
     cluster.exec_all(
-        "CREATE TABLE catalog (id INT PRIMARY KEY, grp TEXT, title TEXT NOT NULL, price_s2 DECIMAL(10, 2), tax_s4 DECIMAL(14, 4), jdoc JSON, obsolete_cat INT)",
-        None,
+        "CREATE TABLE catalog (id INT PRIMARY KEY, grp TEXT, title TEXT NOT NULL, price_s2 DECIMAL(10, 2), tax_s4 DECIMAL(14, 4), jdoc JSON, obsolete_cat INT)"
     );
 
     // Seed initial rows + mutations in memtables.
@@ -1440,10 +938,10 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             "({id}, '{name}_{id}', {reg}, {score}, {act}, 'old_{id}')"
         ));
     }
-    cluster.exec_all(
-        &format!("INSERT INTO customers VALUES {}", cust_rows.join(", ")),
-        Some(sqlite),
-    );
+    cluster.exec_all(&format!(
+        "INSERT INTO customers VALUES {}",
+        cust_rows.join(", ")
+    ));
 
     let mut ord_rows = Vec::new();
     for id in 101..=128i64 {
@@ -1470,10 +968,10 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
         };
         ord_rows.push(format!("({id}, {cid}, {st}, {qty}, {cents}, {disc}, {id})"));
     }
-    cluster.exec_all(
-        &format!("INSERT INTO orders VALUES {}", ord_rows.join(", ")),
-        Some(sqlite),
-    );
+    cluster.exec_all(&format!(
+        "INSERT INTO orders VALUES {}",
+        ord_rows.join(", ")
+    ));
 
     let mut cat_rows = Vec::new();
     for id in 1..=18usize {
@@ -1491,18 +989,15 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             "({id}, {grp}, '{w1} {w2} item {id}', {p2}, {t4}, {jdoc}, {id})"
         ));
     }
-    cluster.exec_all(
-        &format!("INSERT INTO catalog VALUES {}", cat_rows.join(", ")),
-        None,
-    );
+    cluster.exec_all(&format!(
+        "INSERT INTO catalog VALUES {}",
+        cat_rows.join(", ")
+    ));
 
     // Pre-checkpoint UPDATE and DELETE in memtable.
-    cluster.exec_all(
-        "UPDATE orders SET unit_cents = unit_cents + 15 WHERE id <= 108",
-        Some(sqlite),
-    );
-    cluster.exec_all("DELETE FROM orders WHERE id = 127", Some(sqlite));
-    cluster.exec_all("DELETE FROM catalog WHERE id = 17", None);
+    cluster.exec_all("UPDATE orders SET unit_cents = unit_cents + 15 WHERE id <= 108");
+    cluster.exec_all("DELETE FROM orders WHERE id = 127");
+    cluster.exec_all("DELETE FROM catalog WHERE id = 17");
 
     let mut state = SchemaState { evolved: false };
     for q_idx in 0..queries_per_phase {
@@ -1513,92 +1008,52 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             &sql,
             ordered,
             false,
-            Some(sqlite),
         );
         let (esql, eord, efuzzy) = gen_extension_query(&mut rng, state, false);
-        cluster.verify_query(
-            seed,
-            &format!("memtable-ext-{q_idx}"),
-            &esql,
-            eord,
-            efuzzy,
-            None,
-        );
+        cluster.verify_query(seed, &format!("memtable-ext-{q_idx}"), &esql, eord, efuzzy);
     }
 
     // Stage 2: SQL CHECKPOINT + Secondary Indexes + ALTER TABLE ADD/DROP COLUMN + post-ALTER DML.
-    cluster.exec_all("CHECKPOINT", None);
-    cluster.exec_all(
-        "CREATE INDEX idx_cust_active_name ON customers USING BITMAP (active, name)",
-        None,
-    );
+    cluster.exec_all("CHECKPOINT");
+    cluster.exec_all("CREATE INDEX idx_cust_active_name ON customers USING BITMAP (active, name)");
     cluster.exec_all(
         "CREATE INDEX idx_cust_reg_score ON customers USING ORDERED (region ASC, score DESC)",
-        None,
     );
     cluster.exec_all(
         "CREATE INDEX idx_ord_status_cents ON orders USING ORDERED (status ASC, unit_cents DESC)",
-        None,
     );
     cluster.exec_all(
         "CREATE INDEX idx_ord_cents_bands ON orders USING BITMAP (unit_cents BANDS (50, 120, 200))",
-        None,
     );
-    cluster.exec_all(
-        "CREATE INDEX idx_cat_price ON catalog USING ORDERED (price_s2 DESC)",
-        None,
-    );
-    cluster.exec_all(
-        "CREATE INDEX idx_cat_jdoc ON catalog USING BITMAP (jdoc)",
-        None,
-    );
-    cluster.exec_all(
-        "CREATE FULLTEXT INDEX idx_cat_fts ON catalog (title, jdoc)",
-        None,
-    );
+    cluster.exec_all("CREATE INDEX idx_cat_price ON catalog USING ORDERED (price_s2 DESC)");
+    cluster.exec_all("CREATE INDEX idx_cat_jdoc ON catalog USING BITMAP (jdoc)");
+    cluster.exec_all("CREATE FULLTEXT INDEX idx_cat_fts ON catalog (title, jdoc)");
     cluster.settle_lsm();
 
     // Schema evolution: DROP unindexed columns (shifting physical slots vs live schema!) and ADD
     // columns with and without defaults across joined tables.
-    cluster.exec_all("ALTER TABLE customers DROP COLUMN legacy_c", Some(sqlite));
-    cluster.exec_all(
-        "ALTER TABLE customers ADD COLUMN bonus INT NOT NULL DEFAULT 15",
-        Some(sqlite),
-    );
-    cluster.exec_all("ALTER TABLE customers ADD COLUMN note TEXT", Some(sqlite));
+    cluster.exec_all("ALTER TABLE customers DROP COLUMN legacy_c");
+    cluster.exec_all("ALTER TABLE customers ADD COLUMN bonus INT NOT NULL DEFAULT 15");
+    cluster.exec_all("ALTER TABLE customers ADD COLUMN note TEXT");
 
-    cluster.exec_all("ALTER TABLE orders DROP COLUMN junk_o", Some(sqlite));
-    cluster.exec_all(
-        "ALTER TABLE orders ADD COLUMN shipping_cents INT NOT NULL DEFAULT 50",
-        Some(sqlite),
-    );
-    cluster.exec_all(
-        "ALTER TABLE orders ADD COLUMN tag TEXT DEFAULT 'std'",
-        Some(sqlite),
-    );
+    cluster.exec_all("ALTER TABLE orders DROP COLUMN junk_o");
+    cluster.exec_all("ALTER TABLE orders ADD COLUMN shipping_cents INT NOT NULL DEFAULT 50");
+    cluster.exec_all("ALTER TABLE orders ADD COLUMN tag TEXT DEFAULT 'std'");
 
-    cluster.exec_all("ALTER TABLE catalog DROP COLUMN obsolete_cat", None);
-    cluster.exec_all(
-        "ALTER TABLE catalog ADD COLUMN fee_s3 DECIMAL(12, 3) NOT NULL DEFAULT 1.250",
-        None,
-    );
-    cluster.exec_all("ALTER TABLE catalog ADD COLUMN extra_json JSON", None);
+    cluster.exec_all("ALTER TABLE catalog DROP COLUMN obsolete_cat");
+    cluster.exec_all("ALTER TABLE catalog ADD COLUMN fee_s3 DECIMAL(12, 3) NOT NULL DEFAULT 1.250");
+    cluster.exec_all("ALTER TABLE catalog ADD COLUMN extra_json JSON");
     state.evolved = true;
 
     // Post-ALTER DML in memtable overlaid over pre-ALTER L0 runs.
     cluster.exec_all(
-        "INSERT INTO customers VALUES (15, 'Zara_15', 'eu', 77, true, 40, 'vip'), (16, 'Yuki_16', NULL, NULL, false, 10, NULL)",
-        Some(sqlite),
+        "INSERT INTO customers VALUES (15, 'Zara_15', 'eu', 77, true, 40, 'vip'), (16, 'Yuki_16', NULL, NULL, false, 10, NULL)"
     );
+    cluster.exec_all("UPDATE customers SET score = score + 5, bonus = bonus + 5 WHERE id <= 5");
     cluster.exec_all(
-        "UPDATE customers SET score = score + 5, bonus = bonus + 5 WHERE id <= 5",
-        Some(sqlite),
+        "INSERT INTO orders VALUES (129, 15, 'paid', 4, 180, 2.5, 25, 'express'), (130, 2, 'shipped', NULL, 95, NULL, 60, NULL)"
     );
-    cluster.exec_all(
-        "INSERT INTO orders VALUES (129, 15, 'paid', 4, 180, 2.5, 25, 'express'), (130, 2, 'shipped', NULL, 95, NULL, 60, NULL)",
-        Some(sqlite),
-    );
-    cluster.exec_all("DELETE FROM orders WHERE id = 103", Some(sqlite));
+    cluster.exec_all("DELETE FROM orders WHERE id = 103");
     let post_j1 = random_json_literal(&mut rng, 19);
     let post_j2 = random_json_literal(&mut rng, 20);
     cluster.exec_all(
@@ -1606,13 +1061,9 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             "INSERT INTO catalog VALUES \
              (19, 'hw', 'quantum oled flagship', DECIMAL '199.95', DECIMAL '199.9500', {post_j1}, DECIMAL '3.500', JSON '{{\"post\":true}}'), \
              (20, 'sw', 'wireless studio suite', DECIMAL '49.50', DECIMAL '12.1250', {post_j2}, DECIMAL '0.750', NULL)"
-        ),
-        None,
+        )
     );
-    cluster.exec_all(
-        "UPDATE catalog SET title = 'camera ultrabook updated' WHERE id = 2",
-        None,
-    );
+    cluster.exec_all("UPDATE catalog SET title = 'camera ultrabook updated' WHERE id = 2");
 
     for q_idx in 0..queries_per_phase {
         let (sql, ordered) = gen_portable_query(&mut rng, state);
@@ -1622,59 +1073,33 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             &sql,
             ordered,
             false,
-            Some(sqlite),
         );
         let (esql, eord, efuzzy) = gen_extension_query(&mut rng, state, true);
-        cluster.verify_query(
-            seed,
-            &format!("evolved-ext-{q_idx}"),
-            &esql,
-            eord,
-            efuzzy,
-            None,
-        );
+        cluster.verify_query(seed, &format!("evolved-ext-{q_idx}"), &esql, eord, efuzzy);
     }
 
     // Stage 3: SQL COMPACT TABLE (deep row groups + JsonShredded + dropped-slot removal) +
     // CHECKPOINT (.fts / .jbm persistence) + fresh memtable delta writes.
-    cluster.exec_all("COMPACT TABLE customers", None);
-    cluster.exec_all("COMPACT TABLE orders", None);
-    cluster.exec_all("COMPACT TABLE catalog", None);
-    cluster.exec_all("CHECKPOINT", None);
+    cluster.exec_all("COMPACT TABLE customers");
+    cluster.exec_all("COMPACT TABLE orders");
+    cluster.exec_all("COMPACT TABLE catalog");
+    cluster.exec_all("CHECKPOINT");
     cluster.settle_lsm();
 
-    cluster.exec_all(
-        "INSERT INTO orders VALUES (131, 1, 'paid', 3, 210, 0.0, 35, 'delta')",
-        Some(sqlite),
-    );
+    cluster.exec_all("INSERT INTO orders VALUES (131, 1, 'paid', 3, 210, 0.0, 35, 'delta')");
     let post_j3 = random_json_literal(&mut rng, 21);
     cluster.exec_all(
         &format!(
             "INSERT INTO catalog VALUES (21, 'acc', 'mechanical nvme dock', DECIMAL '88.00', DECIMAL '88.0000', {post_j3}, DECIMAL '2.125', NULL)"
-        ),
-        None,
+        )
     );
-    cluster.exec_all("DELETE FROM catalog WHERE id = 5", None);
+    cluster.exec_all("DELETE FROM catalog WHERE id = 5");
 
     for q_idx in 0..queries_per_phase {
         let (sql, ordered) = gen_portable_query(&mut rng, state);
-        cluster.verify_query(
-            seed,
-            &format!("compacted-{q_idx}"),
-            &sql,
-            ordered,
-            false,
-            Some(sqlite),
-        );
+        cluster.verify_query(seed, &format!("compacted-{q_idx}"), &sql, ordered, false);
         let (esql, eord, efuzzy) = gen_extension_query(&mut rng, state, true);
-        cluster.verify_query(
-            seed,
-            &format!("compacted-ext-{q_idx}"),
-            &esql,
-            eord,
-            efuzzy,
-            None,
-        );
+        cluster.verify_query(seed, &format!("compacted-ext-{q_idx}"), &esql, eord, efuzzy);
     }
 }
 
@@ -1682,14 +1107,12 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
 /// boundaries, with interleaved `CHECKPOINT` flushes, post-checkpoint `UPDATE`s introducing new
 /// dictionary values (`Dict::extra`), `DELETE`s, and `COMPACT TABLE`.
 #[allow(dead_code)]
-pub fn run_wide_table_differential_seed(seed: u64, sqlite: &mut SqliteOracle) {
+pub fn run_wide_table_differential_seed(seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    sqlite.reset();
     let cluster = DifferentialCluster::new(seed);
 
     cluster.exec_all(
-        "CREATE TABLE wide_items (id INT PRIMARY KEY, grp TEXT NOT NULL, tag TEXT, label TEXT, amount INT NOT NULL, note TEXT)",
-        Some(sqlite),
+        "CREATE TABLE wide_items (id INT PRIMARY KEY, grp TEXT NOT NULL, tag TEXT, label TEXT, amount INT NOT NULL, note TEXT)"
     );
 
     // Insert 4,500 rows (>512 RANK_SLOTS multiples and >4,096 column-chunk boundary) in batches.
@@ -1728,50 +1151,40 @@ pub fn run_wide_table_differential_seed(seed: u64, sqlite: &mut SqliteOracle) {
             };
             vals.push(format!("({id}, '{grp}', {tag}, {label}, {amount}, {note})"));
         }
-        cluster.exec_all(
-            &format!("INSERT INTO wide_items VALUES {}", vals.join(", ")),
-            Some(sqlite),
-        );
+        cluster.exec_all(&format!(
+            "INSERT INTO wide_items VALUES {}",
+            vals.join(", ")
+        ));
     }
 
     // Flush to disk runs (creating DICT / DICT+FSST chunks with RANK_SLOTS across >4,096 rows).
-    cluster.exec_all("CHECKPOINT", None);
+    cluster.exec_all("CHECKPOINT");
     cluster.settle_lsm();
 
     // Interleaved post-checkpoint UPDATEs (introducing unseen TEXT values so Dict::extra is
     // populated alongside flushed dictionaries), DELETEs, and INSERTs.
     cluster.exec_all(
-        "UPDATE wide_items SET grp = 'grp_extra_a', tag = 'tag_extra_a' WHERE id >= 500 AND id <= 540",
-        Some(sqlite),
+        "UPDATE wide_items SET grp = 'grp_extra_a', tag = 'tag_extra_a' WHERE id >= 500 AND id <= 540"
     );
     cluster.exec_all(
-        "UPDATE wide_items SET grp = 'grp_extra_b', label = 'beta_updated' WHERE id IN (512, 1024, 1536, 2048, 4096, 4097)",
-        Some(sqlite),
+        "UPDATE wide_items SET grp = 'grp_extra_b', label = 'beta_updated' WHERE id IN (512, 1024, 1536, 2048, 4096, 4097)"
     );
-    cluster.exec_all(
-        "DELETE FROM wide_items WHERE id IN (511, 1023, 2047, 4095, 4499)",
-        Some(sqlite),
-    );
+    cluster.exec_all("DELETE FROM wide_items WHERE id IN (511, 1023, 2047, 4095, 4499)");
     cluster.exec_all(
         "INSERT INTO wide_items VALUES \
          (4501, 'grp_new_1', 'tag_new', 'alpha_4501', 777, 'fresh'), \
          (4502, 'grp_new_2', NULL, NULL, -12, NULL)",
-        Some(sqlite),
     );
 
     // Flush a second L0 run, then overlay fresh memtable UPDATEs so scans merge disk + memtable.
-    cluster.exec_all("CHECKPOINT", None);
+    cluster.exec_all("CHECKPOINT");
     cluster.settle_lsm();
     cluster.exec_all(
-        "UPDATE wide_items SET tag = 'mem_extra_tag', note = 'mem_note' WHERE id >= 4080 AND id <= 4120",
-        Some(sqlite),
+        "UPDATE wide_items SET tag = 'mem_extra_tag', note = 'mem_note' WHERE id >= 4080 AND id <= 4120"
     );
-    cluster.exec_all(
-        "UPDATE wide_items SET label = 'gamma_mem_513' WHERE id = 513",
-        Some(sqlite),
-    );
+    cluster.exec_all("UPDATE wide_items SET label = 'gamma_mem_513' WHERE id = 513");
 
-    let run_checks = |phase: &str, rng: &mut ChaCha8Rng, sqlite: &mut SqliteOracle| {
+    let run_checks = |phase: &str, rng: &mut ChaCha8Rng| {
         let targeted: &[(&str, bool)] = &[
             // 2-column TEXT GROUP BY across flushed Dict + post-update Dict::extra.
             (
@@ -1812,7 +1225,6 @@ pub fn run_wide_table_differential_seed(seed: u64, sqlite: &mut SqliteOracle) {
                 sql,
                 ordered,
                 false,
-                Some(sqlite),
             );
         }
 
@@ -1833,28 +1245,20 @@ pub fn run_wide_table_differential_seed(seed: u64, sqlite: &mut SqliteOracle) {
                      WHERE label LIKE '{pat}' AND amount >= {lo} ORDER BY id ASC LIMIT 30"
                 ),
             };
-            cluster.verify_query(
-                seed,
-                &format!("{phase}-rand-{q_idx}"),
-                &sql,
-                true,
-                false,
-                Some(sqlite),
-            );
+            cluster.verify_query(seed, &format!("{phase}-rand-{q_idx}"), &sql, true, false);
         }
     };
 
-    run_checks("wide-mixed", &mut rng, sqlite);
+    run_checks("wide-mixed", &mut rng);
 
     // Compact to deep row groups + fresh post-compact memtable update, then re-verify.
-    cluster.exec_all("COMPACT TABLE wide_items", None);
-    cluster.exec_all("CHECKPOINT", None);
+    cluster.exec_all("COMPACT TABLE wide_items");
+    cluster.exec_all("CHECKPOINT");
     cluster.settle_lsm();
     cluster.exec_all(
-        "UPDATE wide_items SET grp = 'post_compact_grp', label = 'beta_post_compact' WHERE id IN (512, 2048, 4096)",
-        Some(sqlite),
+        "UPDATE wide_items SET grp = 'post_compact_grp', label = 'beta_post_compact' WHERE id IN (512, 2048, 4096)"
     );
-    run_checks("wide-compacted", &mut rng, sqlite);
+    run_checks("wide-compacted", &mut rng);
 }
 
 const ADVERSARIAL_TOKENS: &[&str] = &[

@@ -28,7 +28,7 @@ shuttle.workspace = true
 # `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
 # dev-dependency on itself below, other crates' tests through their dev-dependencies.
 [features]
-testing = ["rizzdb-core/type-oracle"]
+testing = ["rizzdb-core/type-oracle", "rizzdb-core/testing"]
 
 [dev-dependencies]
 rizzdb-log = { path = ".", features = ["testing"] }
@@ -37,7 +37,6 @@ rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-stats_alloc.workspace = true
 
 [lints]
 workspace = true

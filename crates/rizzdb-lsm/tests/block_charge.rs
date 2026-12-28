@@ -8,17 +8,16 @@
 
 use std::alloc::System;
 
-use rizzdb_core::{DataType, Key, Row, TableId, Timestamp, Value};
+use rizzdb_core::{CountingAlloc, DataType, Key, Row, TableId, Timestamp, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_log::files::FileId;
 use rizzdb_lsm::cache::charge;
 use rizzdb_lsm::key::row_key;
 use rizzdb_lsm::run::{encode_owner_value, encode_row_value};
 use rizzdb_lsm::{RunHandle, RunOptions, RunWriter, Tree};
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: CountingAlloc<System> = CountingAlloc::new();
 
 /// Writes `entries` as one run and returns, per full block, (live bytes of the decoded block,
 /// charge).
@@ -41,17 +40,16 @@ fn measure(tree: Tree, entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(i64, u64)
     // The last block may be small; measure the full ones.
     (0..h.block_count() - 1)
         .map(|i| {
-            let bytes_region = Region::new(GLOBAL);
+            let base = GLOBAL.live() as i64;
             let block = h.read_block(i).unwrap();
             // Row-tree values decode lazily; the charge is the upper bound with every value
             // decoded (and the raw bytes kept).
             for j in 0..block.len() {
                 let _ = block.value(j).unwrap();
             }
-            let s = bytes_region.change();
             // Live bytes after the decode (the read buffer is freed by then; reallocations are
             // included in both counters).
-            let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+            let live = GLOBAL.live() as i64 - base;
             let c = charge(&block);
             drop(block);
             (live, c)
@@ -195,13 +193,12 @@ fn column_block_charge_bounds_the_materialized_size() {
     .unwrap();
     assert!(h.block_count() >= 3);
     for i in 0..h.block_count() - 1 {
-        let region = Region::new(GLOBAL);
+        let base = GLOBAL.live() as i64;
         let block = h.read_block(i).unwrap();
         for j in 0..block.len() {
             let _ = block.value(j);
         }
-        let s = region.change();
-        let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+        let live = GLOBAL.live() as i64 - base;
         let c = charge(&block) as i64;
         println!("column block {i}: live {live}, charge {c}");
         assert!(live <= c, "block {i}: live {live} above the charge {c}");
@@ -299,10 +296,9 @@ fn slow_chunk_charge_matches_its_allocation() {
     let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
     ids.extend((0..5).map(ChunkId::Slot));
     for c in ids {
-        let region = Region::new(GLOBAL);
+        let base = GLOBAL.live() as i64;
         let chunk = std::sync::Arc::new(h.read_chunk_unaccounted(g, c).unwrap());
-        let s = region.change();
-        let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+        let live = GLOBAL.live() as i64 - base;
         let charge = chunk.charge() as i64;
         println!("{c:?}: live {live}, charge {charge}");
         // The two `Arc` headers (16 bytes each) and the allocator's rounding are not charged:
@@ -324,12 +320,11 @@ fn slow_run_cursor_holds_one_group() {
     let h = std::sync::Arc::new(h);
     let groups = h.block_count();
     assert!(groups >= 15, "{groups} groups");
-    let region = Region::new(GLOBAL);
+    let base = GLOBAL.live() as i64;
     let one = h.read_block(1).unwrap();
-    let s = region.change();
-    let one_group = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+    let one_group = GLOBAL.live() as i64 - base;
     drop(one);
-    let region = Region::new(GLOBAL);
+    let base = GLOBAL.live() as i64;
     let mut c = rizzdb_lsm::RunCursor::seek_isolated(h.clone(), rizzdb_lsm::Seek::First).unwrap();
     let (mut peak, mut entries, mut sum) = (0i64, 0u64, 0i64);
     while let Some(e) = c.entry() {
@@ -340,8 +335,7 @@ fn slow_run_cursor_holds_one_group() {
         }
         entries += 1;
         c.advance().unwrap();
-        let s = region.change();
-        peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
+        peak = peak.max(GLOBAL.live() as i64 - base);
     }
     assert_eq!(entries, h.props().entries);
     assert!(sum > 0);
@@ -372,12 +366,11 @@ fn slow_row_read_cursor_holds_17_bytes_an_entry() {
     for c in ids {
         h.chunk(0, c).unwrap();
     }
-    let region = Region::new(GLOBAL);
+    let base = GLOBAL.live() as i64;
     let c = rizzdb_lsm::RunCursor::seek(h.clone(), rizzdb_lsm::Seek::First).unwrap();
     let e = c.entry().unwrap();
     assert!(e.value().is_some());
-    let s = region.change();
-    let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+    let live = GLOBAL.live() as i64 - base;
     let per_entry = live as f64 / f64::from(m.entries);
     println!(
         "row-read cursor: {live} bytes for {} entries ({per_entry:.2} an entry)",

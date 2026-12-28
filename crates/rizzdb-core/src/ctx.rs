@@ -356,6 +356,231 @@ impl Resources for Unmetered {
     }
 }
 
+/// Deterministic 1-indexed countdown failpoint (`refs/pebble/internal/dsl/predicates.go`
+/// `OnIndex(n)` + `errorfs.Counter`) for exhaustive `k = 1..=N` OOM and cancellation sweeps.
+#[cfg(feature = "testing")]
+#[derive(Debug)]
+pub struct OnIndexFailpoint {
+    #[cfg(not(loom))]
+    target: core::sync::atomic::AtomicU64,
+    #[cfg(loom)]
+    target: loom::sync::atomic::AtomicU64,
+    #[cfg(not(loom))]
+    seen: core::sync::atomic::AtomicU64,
+    #[cfg(loom)]
+    seen: loom::sync::atomic::AtomicU64,
+    #[cfg(not(loom))]
+    trips: core::sync::atomic::AtomicU64,
+    #[cfg(loom)]
+    trips: loom::sync::atomic::AtomicU64,
+    #[cfg(not(loom))]
+    sticky: core::sync::atomic::AtomicBool,
+    #[cfg(loom)]
+    sticky: loom::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "testing")]
+impl Default for OnIndexFailpoint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl OnIndexFailpoint {
+    /// Creates a disarmed failpoint (`target == 0`).
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(not(loom))]
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        #[cfg(loom)]
+        use loom::sync::atomic::{AtomicBool, AtomicU64};
+        Self {
+            target: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            trips: AtomicU64::new(0),
+            sticky: AtomicBool::new(false),
+        }
+    }
+
+    /// Arms the failpoint to trip on the `k`-th (`1`-indexed) call to [`Self::step`], resetting
+    /// [`Self::seen`] and [`Self::trips`] to `0`. Passing `k == 0` disarms the failpoint.
+    /// When `sticky` is `true`, every subsequent call `>= k` also trips until disarmed; when
+    /// `sticky` is `false`, only the exact `k`-th call trips (allowing spill/retry recovery).
+    pub fn arm(&self, k: u64, sticky: bool) {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        self.seen.store(0, Ordering::Release);
+        self.trips.store(0, Ordering::Release);
+        self.sticky.store(sticky, Ordering::Release);
+        self.target.store(k, Ordering::Release);
+    }
+
+    /// Disarms the failpoint without clearing [`Self::seen`] / [`Self::trips`] counters.
+    pub fn disarm(&self) {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        self.target.store(0, Ordering::Release);
+    }
+
+    /// Whether a non-zero countdown target is currently armed.
+    #[inline]
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        self.target.load(Ordering::Acquire) != 0
+    }
+
+    /// Advances the countdown by one event and returns `true` iff this event trips the failpoint.
+    #[inline]
+    pub fn step(&self) -> bool {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        let target = self.target.load(Ordering::Acquire);
+        if target == 0 {
+            return false;
+        }
+        let n = self.seen.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let hit = if self.sticky.load(Ordering::Acquire) {
+            n >= target
+        } else {
+            n == target
+        };
+        if hit {
+            self.trips.fetch_add(1, Ordering::AcqRel);
+        }
+        hit
+    }
+
+    /// Total events observed since the last [`Self::arm`].
+    #[inline]
+    #[must_use]
+    pub fn seen(&self) -> u64 {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        self.seen.load(Ordering::Acquire)
+    }
+
+    /// Total times the failpoint fired since the last [`Self::arm`].
+    #[inline]
+    #[must_use]
+    pub fn trips(&self) -> u64 {
+        #[cfg(not(loom))]
+        use core::sync::atomic::Ordering;
+        #[cfg(loom)]
+        use loom::sync::atomic::Ordering;
+        self.trips.load(Ordering::Acquire)
+    }
+}
+
+/// Deterministic [`Resources`] implementation whose [`Resources::check_cancel`] trips on the
+/// `k`-th call (`sticky = true`) while optionally forwarding reservations to an inner
+/// [`Resources`] account.
+#[cfg(feature = "testing")]
+pub struct OnIndexCancelResources {
+    cancel: OnIndexFailpoint,
+    inner: Option<alloc::sync::Arc<dyn Resources + Send + Sync>>,
+}
+
+#[cfg(feature = "testing")]
+impl OnIndexCancelResources {
+    /// Creates an unmetered cancel-failpoint [`Resources`] armed to trip on the `k`-th
+    /// `check_cancel()` call (pass `u64::MAX` to count `N` without tripping).
+    #[must_use]
+    pub fn new(k: u64) -> Self {
+        let cancel = OnIndexFailpoint::new();
+        cancel.arm(k, true);
+        Self {
+            cancel,
+            inner: None,
+        }
+    }
+
+    /// Wraps `inner` so every `check_cancel()` / `reserve()` / `try_reserve()` first advances the
+    /// deterministic `OnIndex(k)` cancel countdown.
+    #[must_use]
+    pub fn wrapping(inner: alloc::sync::Arc<dyn Resources + Send + Sync>, k: u64) -> Self {
+        let cancel = OnIndexFailpoint::new();
+        cancel.arm(k, true);
+        Self {
+            cancel,
+            inner: Some(inner),
+        }
+    }
+
+    /// Number of `check_cancel()` probes observed.
+    #[must_use]
+    pub fn seen(&self) -> u64 {
+        self.cancel.seen()
+    }
+
+    /// Number of times cancellation tripped.
+    #[must_use]
+    pub fn trips(&self) -> u64 {
+        self.cancel.trips()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Resources for OnIndexCancelResources {
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.step() {
+            return Err(Error::QueryCancelled {
+                reason: "on-index cancel failpoint".to_owned(),
+            });
+        }
+        if let Some(inner) = &self.inner {
+            inner.check_cancel()?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.check_cancel()?;
+        if let Some(inner) = &self.inner {
+            inner.reserve(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        self.check_cancel()?;
+        match &self.inner {
+            Some(inner) => inner.try_reserve(bytes),
+            None => Ok(true),
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if let Some(inner) = &self.inner {
+            inner.release(bytes);
+        }
+    }
+
+    fn metered(&self) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.metered())
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        self.inner.as_ref().and_then(|i| i.remaining_bytes())
+    }
+
+    fn statement_micros(&self) -> i64 {
+        self.inner.as_ref().map_or(0, |i| i.statement_micros())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::cell::Cell;

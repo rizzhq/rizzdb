@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Time-bounded decoder and wire-protocol fuzz smoke runner for RizzDB.
+"""Time-bounded decoder and wire-protocol fuzz smoke runner and llvm-cov coverage gate for RizzDB.
 
 Verifies that:
 1. Every declared `cargo-fuzz` target in `fuzz/Cargo.toml` has a non-empty committed seed corpus
    under `fuzz/corpus/<target>/` and type-checks cleanly (`cargo check --manifest-path fuzz/Cargo.toml --bins`).
 2. Every fuzz target in `EXPECTED_TARGETS` executes a time-bounded `--profile release-checked`
    mutation campaign with zero panics, assertion failures, or OOMs.
+3. With `--check-coverage`, replays every fuzz suite under `-C instrument-coverage` and verifies
+   via `llvm-profdata` + `llvm-cov` that every decoder family penetrates past header/CRC gates
+   into payload decoding.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -42,6 +48,31 @@ TARGET_SUITES: tuple[tuple[str, str, str], ...] = (
     ("rizzdb-demo-shop", "suite", "fuzz_corpus_http_request_replay_and_mutations"),
     ("rizzdb-server", "suite", "fuzz_corpus_pgwire_protocol_replay_and_mutations"),
     ("rizzdb-txn", "fast", "fuzz_corpus_"),
+)
+
+# `(decoder_family, path_substrings, min_covered_lines)` floors proving seed corpora + mutations
+# penetrate past magic/header/CRC validation into real payload decoding.
+COVERAGE_GATES: tuple[tuple[str, tuple[str, ...], int], ...] = (
+    ("sql_frontend", ("crates/rizzdb-sql/src/",), 2000),
+    ("pgwire_protocol", ("crates/rizzdb-server/src/wire/", "crates/rizzdb-wire/src/"), 300),
+    ("http_request", ("demo/shop/src/",), 100),
+    ("lsm_run", ("crates/rizzdb-lsm/src/run",), 400),
+    ("fts_decoder", ("crates/rizzdb-index/src/segment/fulltext/",), 800),
+    ("jbm_decoder", ("crates/rizzdb-index/src/segment/json_bitmap/",), 400),
+    (
+        "idx_decoder",
+        (
+            "crates/rizzdb-index/src/segment/bitmap.rs",
+            "crates/rizzdb-index/src/segment/container.rs",
+            "crates/rizzdb-index/src/ordered.rs",
+        ),
+        500,
+    ),
+    ("wal_decoder", ("crates/rizzdb-log/src/wal/",), 300),
+    ("manifest_decoder", ("crates/rizzdb-log/src/manifest",), 400),
+    ("blob_decoder", ("crates/rizzdb-log/src/blob.rs",), 150),
+    ("spill_decoder", ("crates/rizzdb-exec/src/spill.rs",), 80),
+    ("core_parsers", ("crates/rizzdb-core/src/",), 1500),
 )
 
 
@@ -122,23 +153,178 @@ def build_commands(skip_cargo_fuzz_check: bool) -> list[list[str]]:
             ]
         )
     for pkg, test_bin, test_filter in TARGET_SUITES:
-        cmd = ["cargo", "test"]
-        cmd.extend(
-            [
-                "--profile",
-                "release-checked",
+        cmd = [
+            "cargo",
+            "test",
+            "--profile",
+            "release-checked",
+            "-p",
+            pkg,
+            "--test",
+            test_bin,
+            test_filter,
+            "--",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        cmds.append(cmd)
+    return cmds
+
+
+def locate_llvm_tools() -> tuple[Path, Path]:
+    """Finds `llvm-profdata` and `llvm-cov` in the active rustc sysroot (or PATH fallback)."""
+    sysroot = subprocess.check_output(
+        ["rustc", "--print", "sysroot"], text=True, cwd=REPO_ROOT
+    ).strip()
+    vv = subprocess.check_output(["rustc", "-vV"], text=True, cwd=REPO_ROOT)
+    host = ""
+    for line in vv.splitlines():
+        if line.startswith("host:"):
+            host = line.split(":", 1)[1].strip()
+            break
+    if host:
+        tool_dir = Path(sysroot) / "lib" / "rustlib" / host / "bin"
+        profdata = tool_dir / "llvm-profdata"
+        cov = tool_dir / "llvm-cov"
+        if profdata.is_file() and cov.is_file():
+            return (profdata, cov)
+    profdata_path = shutil.which("llvm-profdata")
+    cov_path = shutil.which("llvm-cov")
+    if profdata_path and cov_path:
+        return (Path(profdata_path), Path(cov_path))
+    raise RuntimeError(
+        "llvm-profdata / llvm-cov not found; install via `rustup component add llvm-tools-preview`"
+    )
+
+
+def evaluate_coverage_gates(
+    export_json: dict[str, Any],
+    gates: tuple[tuple[str, tuple[str, ...], int], ...] = COVERAGE_GATES,
+) -> tuple[list[tuple[str, int, int, int]], list[str]]:
+    """Evaluates per-decoder covered-line floors against `llvm-cov export --summary-only` JSON.
+
+    Returns `(report_rows, failures)` where each report row is
+    `(family, covered_lines, total_lines, min_required)`.
+    """
+    files = export_json.get("data", [{}])[0].get("files", [])
+    report: list[tuple[str, int, int, int]] = []
+    failures: list[str] = []
+    for family, patterns, min_lines in gates:
+        covered = 0
+        total = 0
+        for entry in files:
+            fname = str(entry.get("filename", "")).replace("\\", "/")
+            if any(pat in fname for pat in patterns):
+                lines = entry.get("summary", {}).get("lines", {})
+                covered += int(lines.get("covered", 0))
+                total += int(lines.get("count", 0))
+        report.append((family, covered, total, min_lines))
+        if covered < min_lines:
+            failures.append(
+                f"{family}: covered {covered}/{total} lines < required floor {min_lines} "
+                f"(patterns={patterns})"
+            )
+    return (report, failures)
+
+
+def run_coverage_gate(root: Path, base_env: dict[str, str], seed: str | None) -> None:
+    """Builds and runs all fuzz suites with `-C instrument-coverage` and enforces `COVERAGE_GATES`."""
+    profdata_bin, cov_bin = locate_llvm_tools()
+    cov_env = dict(base_env)
+    cov_env["RIZZDB_FUZZ_SMOKE_SECS"] = "1"
+    if seed is not None:
+        cov_env["RIZZDB_SEED"] = seed
+    cov_env["CARGO_TARGET_DIR"] = str(root / "target" / "fuzz-cov")
+    flags = "-C instrument-coverage"
+    if sys.platform.startswith("linux"):
+        for linker in ("mold", "lld"):
+            if shutil.which(linker):
+                flags = f"{flags} -C link-arg=-fuse-ld={linker}"
+                break
+    cov_env["RUSTFLAGS"] = flags
+    cov_env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", None)
+
+    with tempfile.TemporaryDirectory(prefix="rizzdb-fuzz-cov-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        cov_env["LLVM_PROFILE_FILE"] = str(tmp / "fuzz-%p-%m.profraw")
+        executables: list[str] = []
+
+        for pkg, test_bin, test_filter in TARGET_SUITES:
+            build_cmd = [
+                "cargo",
+                "test",
+                "--no-run",
+                "--message-format=json",
                 "-p",
                 pkg,
                 "--test",
                 test_bin,
-                test_filter,
-                "--",
-                "--nocapture",
-                "--test-threads=1",
             ]
+            print(f"[fuzz-cov] building: {' '.join(build_cmd)}", flush=True)
+            proc = subprocess.run(
+                build_cmd,
+                cwd=root,
+                env=cov_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            exe_path: str | None = None
+            for raw_line in proc.stdout.splitlines():
+                if not raw_line.startswith("{"):
+                    continue
+                msg = json.loads(raw_line)
+                if (
+                    msg.get("reason") == "compiler-artifact"
+                    and msg.get("target", {}).get("name") == test_bin
+                    and msg.get("executable")
+                ):
+                    exe_path = str(msg["executable"])
+            if not exe_path:
+                raise RuntimeError(f"failed to locate compiled test binary for {pkg}::{test_bin}")
+            executables.append(exe_path)
+
+            run_cmd = [exe_path, test_filter, "--nocapture", "--test-threads=1"]
+            print(f"[fuzz-cov] replaying corpus: {pkg}::{test_bin} ({test_filter})", flush=True)
+            subprocess.run(run_cmd, cwd=root, env=cov_env, check=True)
+
+        profraws = sorted(str(p) for p in tmp.glob("*.profraw"))
+        if not profraws:
+            raise RuntimeError("no .profraw files generated during instrumented fuzz replay")
+        profdata_file = tmp / "merged.profdata"
+        subprocess.run(
+            [str(profdata_bin), "merge", "-sparse", *profraws, "-o", str(profdata_file)],
+            cwd=root,
+            check=True,
         )
-        cmds.append(cmd)
-    return cmds
+
+        cov_cmd = [
+            str(cov_bin),
+            "export",
+            "--summary-only",
+            f"--instr-profile={profdata_file}",
+            executables[0],
+        ]
+        for extra in executables[1:]:
+            cov_cmd.extend(["--object", extra])
+        cov_out = subprocess.check_output(cov_cmd, cwd=root, text=True)
+        export_json = json.loads(cov_out)
+        report, failures = evaluate_coverage_gates(export_json)
+        for family, covered, total, floor in report:
+            pct = (100.0 * covered / total) if total else 0.0
+            print(
+                f"[fuzz-cov] {family:18s}: {covered:5d}/{total:5d} lines ({pct:5.1f}%, floor={floor})",
+                flush=True,
+            )
+        if failures:
+            raise RuntimeError(
+                "fuzz corpus coverage gate failed (corpus did not penetrate payload decoding):\n  "
+                + "\n  ".join(failures)
+            )
+        print(
+            f"[fuzz-cov] ok: all {len(report)} decoder families exceeded payload coverage floors",
+            flush=True,
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -160,6 +346,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip `cargo check --manifest-path fuzz/Cargo.toml --bins`.",
     )
+    parser.add_argument(
+        "--check-coverage",
+        action="store_true",
+        help="Also run `-C instrument-coverage` corpus replay and enforce per-decoder llvm-cov floors.",
+    )
+    parser.add_argument(
+        "--coverage-only",
+        action="store_true",
+        help="Run only layout validation and the llvm-cov coverage gate (skip release-checked fuzz campaign).",
+    )
     args = parser.parse_args(argv)
     if args.seconds_per_target < 1:
         parser.error("--seconds-per-target must be >= 1")
@@ -169,16 +365,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     validate_layout(REPO_ROOT)
-    env = build_env(os.environ.copy(), args.seconds_per_target, args.seed)
-    cmds = build_commands(args.skip_cargo_fuzz_check)
-    for cmd in cmds:
-        print(f"[fuzz-smoke] running: {' '.join(cmd)}", flush=True)
-        subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
-    print(
-        f"[fuzz-smoke] ok: all {len(EXPECTED_TARGETS)} targets passed "
-        f"({args.seconds_per_target}s/target, profile=release-checked)",
-        flush=True,
-    )
+    base_env = os.environ.copy()
+    if not args.coverage_only:
+        env = build_env(base_env, args.seconds_per_target, args.seed)
+        cmds = build_commands(args.skip_cargo_fuzz_check)
+        for cmd in cmds:
+            print(f"[fuzz-smoke] running: {' '.join(cmd)}", flush=True)
+            subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
+        print(
+            f"[fuzz-smoke] ok: all {len(EXPECTED_TARGETS)} targets passed "
+            f"({args.seconds_per_target}s/target, profile=release-checked)",
+            flush=True,
+        )
+    if args.check_coverage or args.coverage_only:
+        run_coverage_gate(REPO_ROOT, base_env, args.seed)
     return 0
 
 

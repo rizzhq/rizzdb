@@ -66,22 +66,33 @@ oracles alongside ordinary unit tests.
   PostgreSQL 19 conformance suites (types, casts, NULL/3VL, joins, aggregates, windows, CTEs, DDL).
 - **`sql_oracle_harness` (`tests/diff/sql_oracle.rs`):** Seed-driven differential sweeps across
   storage layouts, checkpoints, `ALTER TABLE`, indexes, compaction, and adversarial SQL.
-- **SQLancer & SQLsmith (`scripts/sqlancer_oracles.py`):** Generative oracles against live PG 19 —
+- **SQLancer & 4-way SQLsmith (`scripts/sqlancer_oracles.py`):** Generative oracles against live PG 19 —
   *NoREC* (optimized vs. full-scan rewrite), *TLP* (`p` / `NOT p` / `IS NULL` partition union),
-  *DQE* (`SELECT`/`UPDATE`/`DELETE` predicate parity), and *SQLsmith* (random AST differential).
+  *DQE* (`SELECT`/`UPDATE`/`DELETE` predicate parity), and *4-way compositional SQLsmith* across all
+  PG types (`ARRAY`, `DECIMAL`, `TIMESTAMPTZ`, `JSON`, `BYTEA`, `DOUBLE PRECISION` `NaN`/`-0.0`/`±Inf`,
+  `i64::MIN`/`MAX`, `NULL`-heavy, and empty tables) plus DML + `SAVEPOINT` comparing (1) optimized
+  indexed plans, (2) unoptimized/no-index/materialized-barrier plans, (3) tight-memory forced spill,
+  and (4) live PG 19 over `pgwire`.
 - **Hermitage / Elle & `pg_isolation`:** Verifies MVCC Snapshot Isolation anomalies and concurrent
   DDL/DML schedules against PostgreSQL semantics.
 - **Drivers & ORMs (`test-pg-drivers.py`, `verify-orm-compat.py`, `verify-blackbox.py`):** End-to-end
   `pgwire`, SCRAM-SHA-256, TLS, `COPY`, and real clients (`psql`, `psycopg`, `sqlx`, SQLAlchemy,
   Drizzle) plus black-box fault handling.
 
-### Memory, Spill & Resource Bounds
+### Memory, Spill, Failpoints & Resource Bounds
 - **`CountingAlloc` & `QueryAllocScope` (`rizzdb-core`):** Exact live/peak heap accounting with
   optional one-shot hard caps (`set_cap`) and per-query telemetry (`alloc_telemetry`).
 - **Drift & calibration oracles (`drift_oracle`, `roaring_calibration`, `tls_calibration`):**
-  `drift_oracle` runs `O(N)` workloads at `N` and `4N` across every `DataType` under `CountingAlloc`
+  `drift_oracle` runs `O(N)` workloads at `N` and `4N` across every `DataType`, SQL operators
+  (`FTS WAND`, `ARRAY` functions, `TopN`, `PreAggJoin`, spilled `Window`), and maintenance/wire
+  paths (`COPY`, `VERIFY`, `CREATE [UNIQUE/FTS/BITMAP/JSON] INDEX`, `SAVEPOINT`) under `CountingAlloc`
   (`delta_tracked >= 0.75 * delta_actual`, zero post-drop leaks); calibration suites bound wrapped
   third-party crates (`roaring`, `rustls`).
+- **`OnIndex(k)` OOM & Cancel failpoints (`on_index_failpoints`, `on_index_pgwire`):** Deterministic
+  step-by-step countdown failpoints on `MemoryManager` reservations and `Resources`/`Verify` cancel
+  checks sweeping `k = 1..N` across `Spill`, `PreAggJoin`, `Window`, `CREATE INDEX`, `VERIFY`,
+  `COPY`, and `SAVEPOINT` (verifying zero panics, zero leaked reservations, bounded cancel latency,
+  and strict `VERIFY` error classification).
 - **`spill_oracle_harness`, `ltm-oracle` & `resource-cap`:** Verify spilled execution matches
   in-memory results with zero leaked reservations (including larger-than-memory datasets in
   `ltm-oracle`) and keep hostile SQL within RAM/time ceilings.
@@ -89,7 +100,9 @@ oracles alongside ordinary unit tests.
 ### Fuzzing, Static Guardrails & Test Strength
 - **`cargo-fuzz` (`fuzz/`, `fuzz-smoke.py`, `fuzz-weekly.yml`):** Coverage-guided libFuzzer
   targets with committed corpora across SQL, `pgwire`, `core` parsers, WAL, manifest, `.run`,
-  `.seg`, `.blb`, and spill formats.
+  `.seg`, `.blb`, and spill formats, paired with an automated `llvm-cov` coverage gate
+  (`fuzz-smoke.py --check-coverage`) verifying corpora penetrate past header/CRC gates into payload
+  decoding.
 - **Static guardrails (`cargo xtask check-disallowed`, `cargo xtask health --check`):** AST/token
   push gates enforcing `unsafe` confinement, deterministic seams, `ADR-0113` memory rules, crate
   dependency direction, and structural health ratchets.

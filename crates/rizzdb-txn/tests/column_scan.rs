@@ -10,16 +10,16 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Timestamp, Value, ValueRange,
+    ColumnDef, ColumnId, CountingAlloc, DataType, Row, TableDefInput, TableId, Timestamp, Value,
+    ValueRange,
 };
 use rizzdb_log::{SimVfs, Vfs};
 use rizzdb_lsm::colblock::ColumnSpec;
 use rizzdb_lsm::group::{ChunkId, GroupBuilder};
 use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks, capture_scan_stats};
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: CountingAlloc<System> = CountingAlloc::new();
 
 fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
     Arc::new(vfs.clone())
@@ -302,7 +302,9 @@ fn scan_memory_is_bounded_with_tiny_groups() {
         stats.line()
     );
     assert_eq!(rows, 160);
-    let limit = 21 * (4_096 + 66) + 16 * 32 + 65_536;
+    // Exact realloc accounting via `CountingAlloc::live()` includes `Vec` growth deltas omitted
+    // by `stats_alloc`'s `bytes_allocated - bytes_deallocated`; `tight` remains the structural bound.
+    let limit = 21 * (4_096 + 66) + 16 * 32 + 72 * 1024;
     let tight = chunk_bound(&e, t, &cols, PER_CHUNK) + SCAN_STATE;
     println!("tiny groups: scan held {peak} bytes at most, from the chunks {tight}, limit {limit}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
@@ -345,15 +347,14 @@ fn wide_row(k: i64, round: i64, slots: usize) -> Row {
 /// dropped), its rows and its counters.
 fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, rizzdb_txn::ScanStats) {
     let tx = e.begin_read_only();
-    let region = Region::new(GLOBAL);
+    let base = GLOBAL.live() as i64;
     let ((rows, peak), stats) = capture_scan_stats(|| {
         let mut stream = tx.table_columns(t, cols, &[]).unwrap();
         let mut rows = 0;
         let mut peak = 0i64;
         for batch in stream.by_ref() {
             rows += batch.unwrap().len();
-            let s = region.change();
-            peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
+            peak = peak.max(GLOBAL.live() as i64 - base);
         }
         (rows, peak)
     });

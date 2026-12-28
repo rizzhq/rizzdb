@@ -191,6 +191,9 @@ pub struct Statement {
     self_weak: OnceLock<std::sync::Weak<Self>>,
     /// Random `u64` source bound to the engine's `Vfs::random_u64` on [`Self::enter`] (`ADR-0011`).
     rng: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Deterministic `OnIndex(k)` cancel countdown failpoint for fault-injection sweeps.
+    #[cfg(feature = "testing")]
+    cancel_failpoint: Arc<rizzdb_core::ctx::OnIndexFailpoint>,
 }
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
@@ -240,7 +243,44 @@ impl Statement {
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
             rng: OnceLock::new(),
+            #[cfg(feature = "testing")]
+            cancel_failpoint: Arc::new(rizzdb_core::ctx::OnIndexFailpoint::new()),
         }
+    }
+
+    /// Arms a deterministic 1-indexed `OnIndex(k)` cancellation countdown failpoint on this
+    /// statement (`k = u64::MAX` counts `check_cancel()` calls without tripping).
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_cancel_on_index(self, k: u64) -> Self {
+        self.cancel_failpoint.arm(k, true);
+        self
+    }
+
+    /// Number of `check()` / `check_cancel()` probes observed by the `OnIndex(k)` failpoint.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn cancel_failpoint_seen(&self) -> u64 {
+        self.cancel_failpoint.seen()
+    }
+
+    /// Number of times the `OnIndex(k)` cancel failpoint fired.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn cancel_failpoint_trips(&self) -> u64 {
+        self.cancel_failpoint.trips()
+    }
+
+    /// Disables the per-statement `FREE_BYTES` allowance so every reservation hits the backing
+    /// [`QueryMemoryPool`] and [`rizzdb_core::MemoryManager`] immediately (for `OnIndex(k)` OOM
+    /// fault-injection sweeps).
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn without_free_allowance(self) -> Self {
+        if let Some(account) = &self.account {
+            lock(account).free = 0;
+        }
+        self
     }
 
     /// Sets the session `search_path` for unqualified object lookup and DDL creation.
@@ -346,6 +386,8 @@ impl Statement {
                 .get()
                 .map(|r| OnceLock::from(Arc::clone(r)))
                 .unwrap_or_default(),
+            #[cfg(feature = "testing")]
+            cancel_failpoint: Arc::clone(&self.cancel_failpoint),
         })
     }
 
@@ -475,6 +517,10 @@ impl Statement {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
+            return Err(self.trip("statement cancelled"));
+        }
+        #[cfg(feature = "testing")]
+        if self.cancel_failpoint.step() {
             return Err(self.trip("statement cancelled"));
         }
         if self.deadline.is_none() && self.disconnected.is_none() {

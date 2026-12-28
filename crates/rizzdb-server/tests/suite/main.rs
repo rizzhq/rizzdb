@@ -1,6 +1,7 @@
 //! Consolidated `suite` integration test binary for `rizzdb-server`.
 mod fuzz_corpus;
 mod implicit_txn;
+mod on_index_pgwire;
 mod pg_compat_diffs;
 mod pgwire_basic;
 mod pgwire_extended;
