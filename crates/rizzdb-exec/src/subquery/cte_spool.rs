@@ -640,10 +640,7 @@ fn collect_recursive_step<'a>(
             return Ok(true);
         }
         if let Some((_, sorter)) = raw_overflow.as_mut() {
-            for r in 0..b.len() {
-                let row: Vec<Value> = b.columns().iter().map(|c| c.get(r)).collect();
-                sorter.push(row)?;
-            }
+            push_batch_to_sorter(sorter, &b, 0, rc)?;
             return Ok(true);
         }
         if let Some(set) = seen.as_mut() {
@@ -680,10 +677,7 @@ fn collect_recursive_step<'a>(
                     let sort_spec: Vec<(usize, Order)> =
                         (0..types.len()).map(|i| (i, Order::Asc)).collect();
                     let mut sorter = RunSorter::new(sort_spec, rc, storage);
-                    for rr in r..b.len() {
-                        let row: Vec<Value> = b.columns().iter().map(|c| c.get(rr)).collect();
-                        sorter.push(row)?;
-                    }
+                    push_batch_to_sorter(&mut sorter, &b, r, rc)?;
                     raw_overflow = Some((types, sorter));
                     spilled_mid_batch = true;
                     break;
@@ -728,10 +722,7 @@ fn collect_recursive_step<'a>(
         let types: Vec<DataType> = b.columns().iter().map(Column::data_type).collect();
         let sort_spec: Vec<(usize, Order)> = (0..types.len()).map(|i| (i, Order::Asc)).collect();
         let mut sorter = RunSorter::new(sort_spec, rc, storage);
-        for r in 0..b.len() {
-            let row: Vec<Value> = b.columns().iter().map(|c| c.get(r)).collect();
-            sorter.push(row)?;
-        }
+        push_batch_to_sorter(&mut sorter, &b, 0, rc)?;
         raw_overflow = Some((types, sorter));
         Ok(true)
     })?;
@@ -751,6 +742,24 @@ fn collect_recursive_step<'a>(
     }
 
     out.finish_spool()
+}
+
+fn push_batch_to_sorter(
+    sorter: &mut RunSorter<'_>,
+    b: &ResultBatch,
+    start_row: usize,
+    rc: &dyn Resources,
+) -> Result<()> {
+    let batch_bytes = columns_bytes(b.columns(), b.len());
+    for r in start_row..b.len() {
+        let row: Vec<Value> = b.columns().iter().map(|c| c.get(r)).collect();
+        sorter.push(row)?;
+    }
+    sorter.ensure_headroom(
+        batch_bytes
+            .max(rc.scan_batch_headroom())
+            .saturating_add(8192),
+    )
 }
 
 fn flush_seen_set_to_spill(
@@ -811,7 +820,7 @@ fn merge_spilled_recursive_step<'a>(
                 seen_sorter.push(row)?;
             }
         }
-        Box::new(seen_sorter.finish()?)
+        Box::new(seen_sorter.finish_on_disk()?)
     };
     let mut next_seen = seen_it.next().transpose()?;
     let mut new_seen = storage.create_spill_file().expect("spill support checked");

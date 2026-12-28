@@ -4394,3 +4394,147 @@ fn blind_audit_exec_p1_fixes_row() {
 fn blind_audit_exec_p1_fixes_column() {
     run_blind_audit_exec_p1_fixes(rizzdb_txn::RowStorage::Column);
 }
+
+fn run_volatile_join_pushdown_and_recursive_seen_spill(mode: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(0x06c1));
+    let engine = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            row_storage: mode,
+            ..Default::default()
+        },
+    )
+    .expect("create engine");
+
+    // 1. Volatile `ON` predicate must never push down into the right leaf build plan.
+    execute_sql(&engine, "CREATE SEQUENCE vp_on_seq").expect("seq");
+    execute_sql(
+        &engine,
+        "CREATE TABLE vp_a (pk INT PRIMARY KEY, id INT NOT NULL)",
+    )
+    .expect("a");
+    execute_sql(
+        &engine,
+        "CREATE TABLE vp_b (pk INT PRIMARY KEY, id INT NOT NULL)",
+    )
+    .expect("b");
+    execute_sql(&engine, "INSERT INTO vp_a VALUES (1, 1), (2, 1), (3, 1)").expect("ins a");
+    execute_sql(&engine, "INSERT INTO vp_b VALUES (1, 1)").expect("ins b");
+    let left_rows = query_rows(
+        &engine,
+        "SELECT a.id, b.id FROM vp_a a LEFT JOIN vp_b b \
+         ON a.id = b.id AND b.id = nextval('vp_on_seq') ORDER BY a.pk",
+    );
+    assert_eq!(
+        left_rows,
+        vec![
+            vec![Value::Int32(1), Value::Int32(1)],
+            vec![Value::Int32(1), Value::Null],
+            vec![Value::Int32(1), Value::Null],
+        ],
+        "volatile ON conjunct must evaluate per candidate pair, not once on leaf b"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vp_on_seq')"),
+        vec![vec![Value::Int64(4)]]
+    );
+
+    // Empty left side with 5 right rows must advance volatile ON sequence 0 times.
+    execute_sql(
+        &engine,
+        "CREATE TABLE vp_empty (pk INT PRIMARY KEY, id INT NOT NULL)",
+    )
+    .expect("empty");
+    execute_sql(
+        &engine,
+        "INSERT INTO vp_b VALUES (2, 1), (3, 1), (4, 1), (5, 1)",
+    )
+    .expect("ins b2");
+    execute_sql(&engine, "SELECT setval('vp_on_seq', 1, false)").expect("reset");
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a.id, b.id FROM vp_empty a LEFT JOIN vp_b b \
+             ON a.id = b.id AND b.id = nextval('vp_on_seq')",
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vp_on_seq')"),
+        vec![vec![Value::Int64(1)]],
+        "empty left join must not evaluate volatile ON conjunct on right rows"
+    );
+
+    // 2. Volatile `WHERE` predicate must never push down below an INNER JOIN.
+    execute_sql(&engine, "CREATE SEQUENCE vp_wh_seq").expect("wh seq");
+    execute_sql(
+        &engine,
+        "CREATE TABLE vp_wa (pk INT PRIMARY KEY, id INT NOT NULL)",
+    )
+    .expect("wa");
+    execute_sql(
+        &engine,
+        "CREATE TABLE vp_wb (pk INT PRIMARY KEY, id INT NOT NULL)",
+    )
+    .expect("wb");
+    execute_sql(&engine, "INSERT INTO vp_wa VALUES (1, 1)").expect("ins wa");
+    execute_sql(&engine, "INSERT INTO vp_wb VALUES (1, 1), (2, 1), (3, 1)").expect("ins wb");
+    let where_rows = query_rows(
+        &engine,
+        "SELECT a.id, b.id FROM vp_wa a INNER JOIN vp_wb b ON a.id = b.id \
+         WHERE a.id = nextval('vp_wh_seq')",
+    );
+    assert_eq!(
+        where_rows,
+        vec![vec![Value::Int32(1), Value::Int32(1)]],
+        "volatile WHERE conjunct must evaluate per joined row, not once on leaf a"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vp_wh_seq')"),
+        vec![vec![Value::Int64(4)]]
+    );
+
+    // 3. Spilled recursive `UNION` with 16 KiB wide rows under a tight 128 KiB
+    //    `without_free_allowance()` pool must finish `seen_sorter` on disk and preserve
+    //    `raw_overflow` headroom so `MeteredBatchBuilder` never trips spurious OOM.
+    let rec_pool = QueryMemoryPool::new(128 * 1024);
+    let rec_sql = "WITH RECURSIVE r(id, pad) AS ( \
+                       SELECT 1, repeat('a', 16384) \
+                       UNION \
+                       SELECT id + 1, repeat('b', 16384) FROM r WHERE id < 20 \
+                   ) SELECT count(*) FROM r";
+    let prep_rec = prepare_sql(rec_sql).expect("prep rec");
+    let st_rec = Arc::new(
+        Statement::new()
+            .metered(Some(&rec_pool))
+            .without_free_allowance(),
+    );
+    let ro = engine.begin_read_only();
+    let mut got_rec: Vec<Vec<Value>> = Vec::new();
+    st_rec
+        .run(&ro, || {
+            prep_rec.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        got_rec.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("recursive UNION 16 KiB wide rows under 128 KiB pool must succeed");
+    drop(ro);
+    assert_eq!(got_rec, vec![vec![Value::Int64(20)]]);
+    assert_eq!(rec_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "volatile_join_pushdown_and_recursive_seen_spill");
+}
+
+#[test]
+fn volatile_join_pushdown_and_recursive_seen_spill_row() {
+    run_volatile_join_pushdown_and_recursive_seen_spill(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn volatile_join_pushdown_and_recursive_seen_spill_column() {
+    run_volatile_join_pushdown_and_recursive_seen_spill(rizzdb_txn::RowStorage::Column);
+}

@@ -549,7 +549,48 @@ fn blind_audit_exec_p1_fixes_over_pgwire() {
         read_until_ready(&mut s).0.is_empty(),
         "window frame bound nextval() failed over pgwire"
     );
-    assert_transient_zero(&mgr, "LIMIT/window nextval over pgwire");
+
+    // 2. Volatile ON predicate must not be pushed down into the right leaf over live pgwire.
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE p1_la (pk BIGINT PRIMARY KEY, id BIGINT NOT NULL); \
+         CREATE TABLE p1_lb (pk BIGINT PRIMARY KEY, id BIGINT NOT NULL); \
+         INSERT INTO p1_la VALUES (1, 1), (2, 1), (3, 1); \
+         INSERT INTO p1_lb VALUES (1, 1); \
+         CREATE SEQUENCE p1_la_seq;",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(
+        &mut s,
+        "SELECT a.id, b.id FROM p1_la a LEFT JOIN p1_lb b \
+         ON a.id = b.id AND b.id = nextval('p1_la_seq')",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+    send_simple_query(&mut s, "SELECT nextval('p1_la_seq')");
+    let mut seq_after = None;
+    let mut errs = Vec::new();
+    while let Some((tag, body)) = read_frame(&mut s) {
+        match tag {
+            b'D' if body.len() >= 6 => {
+                let col_len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                seq_after = Some(String::from_utf8_lossy(&body[6..6 + col_len]).into_owned());
+            }
+            b'E' => {
+                if let Some(code) = extract_sqlstate(&body) {
+                    errs.push(code);
+                }
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(errs.is_empty(), "nextval check failed: {errs:?}");
+    assert_eq!(
+        seq_after.as_deref(),
+        Some("4"),
+        "volatile ON predicate must evaluate per candidate pair (3 times, next=4)"
+    );
+    assert_transient_zero(&mgr, "LIMIT/window/volatile-ON over pgwire");
 
     drop(s);
     handle.shutdown().unwrap();

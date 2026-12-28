@@ -108,13 +108,19 @@ impl JoinPlan {
             })
             .collect();
         // `WHERE`: each conjunct runs where its columns first exist, never pushed below a join
-        // that can NULL-supply any of its leaves.
+        // that can NULL-supply any of its leaves, and volatile predicates never push below joins.
         let mut parts = Vec::new();
         if let Some(f) = &s.filter {
             conjuncts(f.clone(), &mut parts);
         }
         for c in parts {
             let c = map_slots(&c, &|x| stmt[x]);
+            if c.is_volatile() {
+                if let Some(last_join) = joins.last_mut() {
+                    last_join.after.push(c);
+                }
+                continue;
+            }
             match leaf_set(&c).as_slice() {
                 [] => match last_left_nullable {
                     None => leaves[0].pushed.push(c),
@@ -145,15 +151,15 @@ impl JoinPlan {
                 }
             }
         }
-        // `ON`: a conjunct on the joined table alone runs in its plan unless this join preserves
-        // unmatched right rows (`RIGHT`/`FULL`).
+        // `ON`: a non-volatile conjunct on the joined table alone runs in its plan unless this
+        // join preserves unmatched right rows (`RIGHT`/`FULL`).
         for (j, join) in joins.iter_mut().enumerate() {
             if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
                 continue;
             }
             let mut kept = Vec::new();
             for c in std::mem::take(&mut join.on) {
-                if leaf_set(&c).as_slice() == [j + 1] {
+                if !c.is_volatile() && leaf_set(&c).as_slice() == [j + 1] {
                     let c = local(j + 1, &c);
                     leaves[j + 1].pushed.push(c);
                 } else {
@@ -206,7 +212,14 @@ impl JoinPlan {
                 compile(e, None).ok()?;
             }
         }
-        let free = joins.iter().all(|j| j.kind == JoinKind::Inner);
+        let any_volatile = leaves
+            .iter()
+            .any(|l| l.plan().calls(rizzdb_sql::VOLATILE_FUNC_NAMES))
+            || joins
+                .iter()
+                .flat_map(|j| j.on.iter().chain(&j.after))
+                .any(|e| crate::select::calls_expr(e, rizzdb_sql::VOLATILE_FUNC_NAMES));
+        let free = !any_volatile && joins.iter().all(|j| j.kind == JoinKind::Inner);
         Some(Self {
             leaves,
             owner,
