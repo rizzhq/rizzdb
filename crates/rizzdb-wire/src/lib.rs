@@ -226,7 +226,8 @@ pub mod run {
     /// Minimum valid `.run` file byte length (`header + footer`).
     pub const MIN_RUN_BYTES: u64 = (RUN_HEADER_LEN as u64) + (RUN_FOOTER_LEN as u64);
 
-    /// Exact 32-byte `.run` file header (including Format-4 `header_crc` at bytes `28..32`).
+    /// Exact 32-byte `.run` file header (including non-zero `header_crc` at bytes `28..32` across
+    /// all formats `0`/`2`/`3`/`4`; `ADR-0053`).
     #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
     #[repr(C, packed)]
     pub struct RunHeaderWire {
@@ -244,10 +245,15 @@ pub mod run {
         pub table_id: LeU32,
         /// Index ID (`0` for row tree).
         pub index_id: LeU32,
-        /// Format-4 CRC32C over bytes `0..28`, or `[0; 4]` for earlier formats.
+        /// Non-zero CRC-32C over bytes `0..28` (enforced on Formats 0, 2, 3, and 4; `ADR-0053`).
         pub header_crc: LeU32,
     }
     const _: () = assert!(size_of::<RunHeaderWire>() == RUN_HEADER_LEN);
+    const _: () = assert!(core::mem::offset_of!(RunHeaderWire, tree) == 16);
+    const _: () = assert!(core::mem::offset_of!(RunHeaderWire, format) == 17);
+    const _: () = assert!(core::mem::offset_of!(RunHeaderWire, table_id) == 20);
+    const _: () = assert!(core::mem::offset_of!(RunHeaderWire, index_id) == 24);
+    const _: () = assert!(core::mem::offset_of!(RunHeaderWire, header_crc) == 28);
 
     /// Exact 64-byte `.run` file footer (`len - 64`).
     #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
@@ -399,6 +405,15 @@ pub mod seg {
         pub footer_crc: LeU32,
     }
     const _: () = assert!(size_of::<SegFooterWire>() == SEG_FOOTER_LEN);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, meta_offset) == 0);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, meta_len) == 8);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, meta_crc) == 12);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, row_count) == 16);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, max_ts) == 24);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, block_count) == 32);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, flags) == 36);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, magic) == 40);
+    const _: () = assert!(core::mem::offset_of!(SegFooterWire, footer_crc) == 44);
 
     /// Exact 4-byte block CRC trailer appended to every `.seg` data block.
     #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]

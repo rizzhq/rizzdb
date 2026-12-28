@@ -149,18 +149,114 @@ struct SpillRun {
     bytes: u64,
 }
 
+/// 8-byte `ADR-0053` magic header for transaction spill files (`SpillRun`, `KeySpillRun`,
+/// `IdSpillBuffer`, `RowSpillBuffer`).
+const TXN_SPILL_MAGIC: [u8; 8] = *b"RZSPLT\0\x01";
+/// 8-byte `ADR-0053` magic header for query operator spill files (`SpillFile`).
+const QUERY_SPILL_MAGIC: [u8; 8] = *b"RZSPLQ\0\x01";
+/// Byte length of every spill file's `RZ*` header magic.
+const SPILL_MAGIC_LEN: usize = 8;
 /// Header length per CRC-32C framed spill block: `[payload_len: u32 LE][crc32c: u32 LE]`.
 const SPILL_FRAME_HDR: usize = 8;
 
-fn write_crc_frame(f: &mut Box<dyn rizzdb_log::VfsFile>, bytes: &[u8]) -> Result<u64> {
-    let len = u32::try_from(bytes.len()).expect("spill block fits u32");
-    let crc = rizzdb_log::crc32c(bytes);
-    let mut hdr = [0u8; SPILL_FRAME_HDR];
+const _: () = assert!(TXN_SPILL_MAGIC[0] == b'R' && TXN_SPILL_MAGIC[1] == b'Z');
+const _: () = assert!(QUERY_SPILL_MAGIC[0] == b'R' && QUERY_SPILL_MAGIC[1] == b'Z');
+const _: () = assert!(TXN_SPILL_MAGIC.len() == SPILL_MAGIC_LEN);
+const _: () = assert!(QUERY_SPILL_MAGIC.len() == SPILL_MAGIC_LEN);
+
+#[inline]
+fn spill_frame_crc(len: u32, payload: &[u8]) -> u32 {
+    rizzdb_log::crc32c_append(rizzdb_log::crc32c(&len.to_le_bytes()), payload)
+}
+
+#[inline]
+fn query_spill_chunk_crc(len: u32, row_count: u32, payload: &[u8]) -> u32 {
+    let mut hdr = [0u8; 8];
     hdr[0..4].copy_from_slice(&len.to_le_bytes());
-    hdr[4..8].copy_from_slice(&crc.to_le_bytes());
-    f.append(&hdr)?;
-    f.append(bytes)?;
-    Ok(SPILL_FRAME_HDR as u64 + u64::from(len))
+    hdr[4..8].copy_from_slice(&row_count.to_le_bytes());
+    rizzdb_log::crc32c_append(rizzdb_log::crc32c(&hdr), payload)
+}
+
+fn check_spill_magic(
+    rf: &dyn rizzdb_log::VfsReadFile,
+    file: &str,
+    expected: &[u8; 8],
+) -> Result<()> {
+    let hdr = rf.read_at(0, SPILL_MAGIC_LEN)?;
+    if hdr.as_slice() != expected {
+        return Err(spill_corrupt(file, 0, "invalid spill file magic header"));
+    }
+    Ok(())
+}
+
+/// Poison-on-error sequential writer for temporary `RZ*` spill files (`ADR-0053`).
+struct SpillFrameWriter {
+    file: Box<dyn rizzdb_log::VfsFile>,
+    name: String,
+    written: u64,
+    poisoned: bool,
+}
+
+impl SpillFrameWriter {
+    fn create(vfs: &dyn Vfs, name: &str, magic: &[u8; 8]) -> Result<Self> {
+        let mut file = vfs.create(name)?;
+        if let Err(e) = file.append(magic) {
+            drop(file);
+            let _ = vfs.remove(name);
+            return Err(e);
+        }
+        Ok(Self {
+            file,
+            name: name.to_owned(),
+            written: SPILL_MAGIC_LEN as u64,
+            poisoned: false,
+        })
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.name.clone(),
+                message: "spill writer poisoned after an earlier write error".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn append_parts(&mut self, hdr: &[u8], body: &[u8]) -> Result<u64> {
+        self.check_poisoned()?;
+        if let Err(e) = self.file.append(hdr).and_then(|()| self.file.append(body)) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let n = (hdr.len() + body.len()) as u64;
+        self.written += n;
+        Ok(n)
+    }
+
+    fn write_frame(&mut self, bytes: &[u8]) -> Result<u64> {
+        self.check_poisoned()?;
+        let len = u32::try_from(bytes.len()).expect("spill block fits u32");
+        let crc = spill_frame_crc(len, bytes);
+        let mut hdr = [0u8; SPILL_FRAME_HDR];
+        hdr[0..4].copy_from_slice(&len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+        self.append_parts(&hdr, bytes)
+    }
+
+    fn write_query_chunk(&mut self, bytes: &[u8], row_count: u32) -> Result<u64> {
+        self.check_poisoned()?;
+        let payload_len = u32::try_from(bytes.len()).map_err(|_| Error::InvalidQuery {
+            message: "spill chunk exceeds 4 GiB".into(),
+        })?;
+        let crc = query_spill_chunk_crc(payload_len, row_count, bytes);
+        let mut hdr = [0u8; QUERY_SPILL_CHUNK_HDR];
+        hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+        hdr[8..12].copy_from_slice(&row_count.to_le_bytes());
+        self.append_parts(&hdr, bytes)
+    }
 }
 
 fn read_crc_block_exact(
@@ -184,7 +280,7 @@ fn read_crc_block_exact(
         ));
     }
     let payload = &raw[SPILL_FRAME_HDR..];
-    let got_crc = rizzdb_log::crc32c(payload);
+    let got_crc = spill_frame_crc(hdr_len, payload);
     if got_crc != want_crc {
         return Err(spill_corrupt(
             file,
@@ -208,7 +304,8 @@ fn read_crc_frame_seq(
     if hdr.len() != SPILL_FRAME_HDR {
         return Err(spill_corrupt(file, offset, "short spill frame header read"));
     }
-    let len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+    let len_u32 = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
+    let len = len_u32 as usize;
     let want_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
     let body_offset = offset + SPILL_FRAME_HDR as u64;
     let next_offset = body_offset.saturating_add(len as u64);
@@ -223,7 +320,7 @@ fn read_crc_frame_seq(
             "short spill frame payload read",
         ));
     }
-    let got_crc = rizzdb_log::crc32c(&payload);
+    let got_crc = spill_frame_crc(len_u32, &payload);
     if got_crc != want_crc {
         return Err(spill_corrupt(
             file,
@@ -240,19 +337,17 @@ impl SpillRun {
         file: String,
         iter: impl Iterator<Item = Result<(TableId, RowId, O)>>,
     ) -> Result<Self> {
-        let mut f = vfs.create(&file)?;
+        let mut w = SpillFrameWriter::create(vfs, &file, &TXN_SPILL_MAGIC)?;
         let res = (|| -> Result<Self> {
             let mut blocks = Vec::new();
-            let mut offset = 0u64;
             let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
             let mut block_first: Option<(TableId, RowId)> = None;
             let mut last_key: Option<(TableId, RowId)> = None;
             let mut tables = std::collections::BTreeSet::new();
 
-            let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+            let flush_block = |w: &mut SpillFrameWriter,
                                block: &mut Writer,
                                block_first: &mut Option<(TableId, RowId)>,
-                               offset: &mut u64,
                                blocks: &mut Vec<((TableId, RowId), u64, u32)>|
              -> Result<()> {
                 let Some(first) = block_first.take() else {
@@ -260,9 +355,9 @@ impl SpillRun {
                 };
                 let bytes = std::mem::take(block).into_bytes();
                 let len = u32::try_from(bytes.len()).expect("spill block fits u32");
-                let written = write_crc_frame(f, &bytes)?;
-                blocks.push((first, *offset, len));
-                *offset += written;
+                let offset = w.written;
+                w.write_frame(&bytes)?;
+                blocks.push((first, offset, len));
                 Ok(())
             };
 
@@ -275,31 +370,20 @@ impl SpillRun {
                 tables.insert(t);
                 encode_write_entry(&mut block, t, id, op.borrow());
                 if block.byte_len() >= SPILL_BLOCK_BYTES {
-                    flush_block(
-                        &mut f,
-                        &mut block,
-                        &mut block_first,
-                        &mut offset,
-                        &mut blocks,
-                    )?;
+                    flush_block(&mut w, &mut block, &mut block_first, &mut blocks)?;
                 }
             }
-            flush_block(
-                &mut f,
-                &mut block,
-                &mut block_first,
-                &mut offset,
-                &mut blocks,
-            )?;
+            flush_block(&mut w, &mut block, &mut block_first, &mut blocks)?;
+            w.check_poisoned()?;
             Ok(Self {
                 file: file.clone(),
                 blocks,
                 last_key,
                 tables,
-                bytes: offset,
+                bytes: w.written,
             })
         })();
-        drop(f);
+        drop(w);
         if res.is_err() {
             let _ = vfs.remove(&file);
         }
@@ -321,6 +405,7 @@ impl SpillRun {
         };
         let (_, offset, len) = self.blocks[idx];
         let rf = pool.get_named(&self.file)?;
+        check_spill_magic(rf.as_ref(), &self.file, &TXN_SPILL_MAGIC)?;
         let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
@@ -341,6 +426,7 @@ impl SpillRun {
             run: self,
             pool,
             next_block: 0,
+            magic_checked: false,
             stop_table: None,
             buf: Vec::new(),
             pos: 0,
@@ -353,6 +439,7 @@ impl SpillRun {
                 run: self,
                 pool,
                 next_block: self.blocks.len(),
+                magic_checked: false,
                 stop_table: Some(table),
                 buf: Vec::new(),
                 pos: 0,
@@ -367,6 +454,7 @@ impl SpillRun {
             run: self,
             pool,
             next_block: start_block,
+            magic_checked: false,
             stop_table: Some(table),
             buf: Vec::new(),
             pos: 0,
@@ -379,6 +467,7 @@ struct SpillRunCursor<'a> {
     run: &'a SpillRun,
     pool: &'a FilePool,
     next_block: usize,
+    magic_checked: bool,
     stop_table: Option<TableId>,
     buf: Vec<u8>,
     pos: usize,
@@ -416,8 +505,12 @@ impl SpillRunCursor<'_> {
                 self.next_block = self.run.blocks.len();
                 return Ok(None);
             }
-            self.next_block += 1;
             let rf = self.pool.get_named(&self.run.file)?;
+            if !self.magic_checked {
+                check_spill_magic(rf.as_ref(), &self.run.file, &TXN_SPILL_MAGIC)?;
+                self.magic_checked = true;
+            }
+            self.next_block += 1;
             self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
@@ -442,18 +535,16 @@ impl KeySpillRun {
         file: String,
         iter: impl Iterator<Item = Result<(TableId, K, u32, RowId)>>,
     ) -> Result<Self> {
-        let mut f = vfs.create(&file)?;
+        let mut w = SpillFrameWriter::create(vfs, &file, &TXN_SPILL_MAGIC)?;
         let res = (|| -> Result<Self> {
             let mut blocks = Vec::new();
-            let mut offset = 0u64;
             let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
             let mut block_first: Option<(TableId, Key)> = None;
             let mut last_key: Option<(TableId, Key)> = None;
 
-            let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+            let flush_block = |w: &mut SpillFrameWriter,
                                block: &mut Writer,
                                block_first: &mut Option<(TableId, Key)>,
-                               offset: &mut u64,
                                blocks: &mut Vec<((TableId, Key), u64, u32)>|
              -> Result<()> {
                 let Some(first) = block_first.take() else {
@@ -461,9 +552,9 @@ impl KeySpillRun {
                 };
                 let bytes = std::mem::take(block).into_bytes();
                 let len = u32::try_from(bytes.len()).expect("key spill block fits u32");
-                let written = write_crc_frame(f, &bytes)?;
-                blocks.push((first, *offset, len));
-                *offset += written;
+                let offset = w.written;
+                w.write_frame(&bytes)?;
+                blocks.push((first, offset, len));
                 Ok(())
             };
 
@@ -476,30 +567,19 @@ impl KeySpillRun {
                 encode_key_entry(&mut block, t, key_ref, count, row_id);
                 last_key = Some((t, key_ref.clone()));
                 if block.byte_len() >= SPILL_BLOCK_BYTES {
-                    flush_block(
-                        &mut f,
-                        &mut block,
-                        &mut block_first,
-                        &mut offset,
-                        &mut blocks,
-                    )?;
+                    flush_block(&mut w, &mut block, &mut block_first, &mut blocks)?;
                 }
             }
-            flush_block(
-                &mut f,
-                &mut block,
-                &mut block_first,
-                &mut offset,
-                &mut blocks,
-            )?;
+            flush_block(&mut w, &mut block, &mut block_first, &mut blocks)?;
+            w.check_poisoned()?;
             Ok(Self {
                 file: file.clone(),
                 blocks,
                 last_key,
-                bytes: offset,
+                bytes: w.written,
             })
         })();
-        drop(f);
+        drop(w);
         if res.is_err() {
             let _ = vfs.remove(&file);
         }
@@ -526,6 +606,7 @@ impl KeySpillRun {
         };
         let (_, offset, len) = self.blocks[idx];
         let rf = pool.get_named(&self.file)?;
+        check_spill_magic(rf.as_ref(), &self.file, &TXN_SPILL_MAGIC)?;
         let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
@@ -545,6 +626,7 @@ impl KeySpillRun {
             run: self,
             pool,
             next_block: 0,
+            magic_checked: false,
             buf: Vec::new(),
             pos: 0,
         }
@@ -556,6 +638,7 @@ struct KeySpillCursor<'a> {
     run: &'a KeySpillRun,
     pool: &'a FilePool,
     next_block: usize,
+    magic_checked: bool,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -576,8 +659,12 @@ impl KeySpillCursor<'_> {
                 return Ok(None);
             }
             let (_, offset, len) = self.run.blocks[self.next_block];
-            self.next_block += 1;
             let rf = self.pool.get_named(&self.run.file)?;
+            if !self.magic_checked {
+                check_spill_magic(rf.as_ref(), &self.run.file, &TXN_SPILL_MAGIC)?;
+                self.magic_checked = true;
+            }
+            self.next_block += 1;
             self.buf = read_crc_block_exact(rf.as_ref(), &self.run.file, offset, len)?;
             self.pos = 0;
         }
@@ -1147,8 +1234,9 @@ pub struct IdSpillBuffer {
     file_name: String,
     threshold_bytes: usize,
     mem: Vec<RowId>,
-    spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    spilled_file: Option<SpillFrameWriter>,
     file_created: bool,
+    poisoned: bool,
     spilled_count: u64,
     spilled_len: u64,
     mem_guard: rizzdb_core::MemoryGuard,
@@ -1190,11 +1278,23 @@ impl IdSpillBuffer {
             mem: Vec::new(),
             spilled_file: None,
             file_created: false,
+            poisoned: false,
             spilled_count: 0,
             spilled_len: 0,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
             consumer: Some(consumer),
         }
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.file_name.clone(),
+                message: "spill buffer poisoned after an earlier write error".into(),
+            });
+        }
+        Ok(())
     }
 
     fn effective_threshold_ids(&self) -> usize {
@@ -1217,6 +1317,7 @@ impl IdSpillBuffer {
     /// is reached. Splits large incoming slices to fit tight `TxnSpill` shares without spurious
     /// OOM.
     pub fn push_slice(&mut self, ids: &[RowId]) -> Result<()> {
+        self.check_poisoned()?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -1261,19 +1362,43 @@ impl IdSpillBuffer {
     }
 
     fn flush_to_disk(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         if self.mem.is_empty() {
             return Ok(());
         }
         if self.spilled_file.is_none() {
-            self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
+            let writer = match SpillFrameWriter::create(
+                self.pool.vfs().as_ref(),
+                &self.file_name,
+                &TXN_SPILL_MAGIC,
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
             self.file_created = true;
+            self.spilled_len = writer.written;
+            self.spilled_file = Some(writer);
         }
         let mut buf = Vec::with_capacity(self.mem.len() * 8);
         for &id in &self.mem {
             buf.extend_from_slice(&id.sequence.to_le_bytes());
         }
         let drained = self.mem.len() as u64;
-        let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &buf)?;
+        let written = match self
+            .spilled_file
+            .as_mut()
+            .expect("created")
+            .write_frame(&buf)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         self.spilled_count += drained;
         self.spilled_len += written;
         self.mem = Vec::new();
@@ -1287,6 +1412,7 @@ impl IdSpillBuffer {
         chunk_size: usize,
         mut f: impl FnMut(&[RowId]) -> Result<()>,
     ) -> Result<()> {
+        self.check_poisoned()?;
         let chunk_size = chunk_size.max(1);
         // Unregister our `TxnSpill` consumer before streaming into `f` (which typically writes to
         // the owning `Txn`) so we do not halve `Txn`'s `fair_budget` while consuming.
@@ -1306,7 +1432,11 @@ impl IdSpillBuffer {
         self.mem_guard.clear();
         self.spilled_file.take();
         let total = self.spilled_len;
-        let mut offset = 0u64;
+        {
+            let rf = self.pool.get_named(&self.file_name)?;
+            check_spill_magic(rf.as_ref(), &self.file_name, &TXN_SPILL_MAGIC)?;
+        }
+        let mut offset = SPILL_MAGIC_LEN as u64;
         let mut buf = Vec::with_capacity(chunk_size.min(65_536));
         while offset < total {
             let frame = {
@@ -1348,8 +1478,9 @@ pub struct RowSpillBuffer {
     threshold_bytes: usize,
     mem: Vec<Vec<rizzdb_core::Value>>,
     mem_bytes: usize,
-    spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    spilled_file: Option<SpillFrameWriter>,
     file_created: bool,
+    poisoned: bool,
     spilled_len: u64,
     first_len: Option<usize>,
     mem_guard: rizzdb_core::MemoryGuard,
@@ -1392,11 +1523,23 @@ impl RowSpillBuffer {
             mem_bytes: 0,
             spilled_file: None,
             file_created: false,
+            poisoned: false,
             spilled_len: 0,
             first_len: None,
             mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
             consumer: Some(consumer),
         }
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.file_name.clone(),
+                message: "spill buffer poisoned after an earlier write error".into(),
+            });
+        }
+        Ok(())
     }
 
     fn effective_threshold_bytes(&self) -> usize {
@@ -1417,6 +1560,7 @@ impl RowSpillBuffer {
     /// Appends one row to the buffer, spilling to disk when the fair threshold or `TxnSpill` share
     /// is reached.
     pub fn push(&mut self, row: Vec<rizzdb_core::Value>) -> Result<()> {
+        self.check_poisoned()?;
         const CHARGE_QUANTUM: usize = 16 * 1024;
         if self.first_len.is_none() {
             self.first_len = Some(row.len());
@@ -1455,12 +1599,25 @@ impl RowSpillBuffer {
     }
 
     fn flush_to_disk(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         if self.mem.is_empty() {
             return Ok(());
         }
         if self.spilled_file.is_none() {
-            self.spilled_file = Some(self.pool.vfs().create(&self.file_name)?);
+            let writer = match SpillFrameWriter::create(
+                self.pool.vfs().as_ref(),
+                &self.file_name,
+                &TXN_SPILL_MAGIC,
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
             self.file_created = true;
+            self.spilled_len = writer.written;
+            self.spilled_file = Some(writer);
         }
         let mut w = Writer::with_capacity(self.mem_bytes.min(SPILL_BLOCK_BYTES * 2));
         for vals in &self.mem {
@@ -1468,7 +1625,18 @@ impl RowSpillBuffer {
             put_row(&mut w, &row);
         }
         let bytes = w.into_bytes();
-        let written = write_crc_frame(self.spilled_file.as_mut().expect("created"), &bytes)?;
+        let written = match self
+            .spilled_file
+            .as_mut()
+            .expect("created")
+            .write_frame(&bytes)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         self.spilled_len += written;
         self.mem = Vec::new();
         self.mem_bytes = 0;
@@ -1481,6 +1649,7 @@ impl RowSpillBuffer {
         mut self,
         mut f: impl FnMut(Vec<rizzdb_core::Value>) -> Result<()>,
     ) -> Result<()> {
+        self.check_poisoned()?;
         // Release our `TxnSpill` consumer registration before streaming rows into `f` so we do
         // not contend with the owning `Txn` for `fair_budget`.
         self.consumer = None;
@@ -1504,7 +1673,11 @@ impl RowSpillBuffer {
         self.mem_guard.clear();
         self.spilled_file.take();
         let total = self.spilled_len;
-        let mut offset = 0u64;
+        {
+            let rf = self.pool.get_named(&self.file_name)?;
+            check_spill_magic(rf.as_ref(), &self.file_name, &TXN_SPILL_MAGIC)?;
+        }
+        let mut offset = SPILL_MAGIC_LEN as u64;
         while offset < total {
             let frame_off = offset;
             let frame = {
@@ -1528,7 +1701,7 @@ impl RowSpillBuffer {
 /// Default write-buffer flush size for [`SpillFile`] (16 KiB).
 const QUERY_SPILL_BUF_BYTES: usize = 16 * 1024;
 /// Header length per flushed chunk in [`SpillFile`]: `payload_len: u32`, `crc32c: u32`,
-/// `row_count: u32`.
+/// `row_count: u32` (CRC covers `payload_len || row_count || payload`).
 const QUERY_SPILL_CHUNK_HDR: usize = 12;
 
 fn query_spill_filename(id: u64, seq: u32) -> String {
@@ -1536,22 +1709,24 @@ fn query_spill_filename(id: u64, seq: u32) -> String {
 }
 
 /// Private VFS-backed temporary file of CRC-32C-checked row chunks for query operator spill
-/// (`ADR-0080`, `ADR-0011`).
+/// (`ADR-0080`, `ADR-0011`, `ADR-0053`).
 ///
 /// The backing file is created lazily on the first flushed chunk (so unused partitions create no
 /// VFS files) and deleted unconditionally when the [`SpillFile`] is dropped (including on early
 /// `LIMIT`, cancellation, or error). Any file left behind by a hard process crash is swept on
-/// recovery via `is_query_spill_name`.
+/// recovery via `is_query_spill_name`. Any failed write poisons the writer so partially written
+/// spill files cannot be finalized or read.
 pub struct SpillFile {
     pool: Arc<FilePool>,
     file_name: String,
-    writer: Option<Box<dyn rizzdb_log::VfsFile>>,
+    writer: Option<Box<SpillFrameWriter>>,
     buf: Writer,
     buf_rows: u32,
     write_buf_limit: usize,
     total_rows: u64,
     total_bytes: u64,
     file_created: bool,
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for SpillFile {
@@ -1587,7 +1762,19 @@ impl SpillFile {
             total_rows: 0,
             total_bytes: 0,
             file_created: false,
+            poisoned: false,
         }
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.file_name.clone(),
+                message: "spill file poisoned after an earlier write error".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Creates a lazy private query spill file over `vfs` with a small local [`FilePool`] (tests).
@@ -1634,6 +1821,7 @@ impl SpillFile {
     ///
     /// VFS I/O errors when flushing to disk.
     pub fn append_row(&mut self, values: &[rizzdb_core::Value]) -> Result<()> {
+        self.check_poisoned()?;
         if self.buf_rows == u32::MAX {
             self.flush_chunk()?;
         }
@@ -1650,28 +1838,40 @@ impl SpillFile {
     }
 
     fn flush_chunk(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         if self.buf_rows == 0 {
             return Ok(());
         }
         let bytes = self.buf.as_bytes();
-        let payload_len = u32::try_from(bytes.len()).map_err(|_| Error::InvalidQuery {
-            message: "spill chunk exceeds 4 GiB".into(),
-        })?;
-        let crc = rizzdb_log::crc32c(bytes);
-        let mut hdr = [0u8; QUERY_SPILL_CHUNK_HDR];
-        hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
-        hdr[4..8].copy_from_slice(&crc.to_le_bytes());
-        hdr[8..12].copy_from_slice(&self.buf_rows.to_le_bytes());
         if self.writer.is_none() {
-            let f = self.pool.vfs().create(&self.file_name)?;
+            let w = match SpillFrameWriter::create(
+                self.pool.vfs().as_ref(),
+                &self.file_name,
+                &QUERY_SPILL_MAGIC,
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
             self.file_created = true;
-            self.writer = Some(f);
+            self.total_bytes = w.written;
+            self.writer = Some(Box::new(w));
             rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillFiles, 1);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::SpillBytes,
+                SPILL_MAGIC_LEN as u64,
+            );
         }
         let w = self.writer.as_mut().expect("created above");
-        w.append(&hdr)?;
-        w.append(bytes)?;
-        let written = (QUERY_SPILL_CHUNK_HDR + bytes.len()) as u64;
+        let written = match w.write_query_chunk(bytes, self.buf_rows) {
+            Ok(n) => n,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         let oversized = bytes.len() > self.write_buf_limit.saturating_mul(2);
         self.total_bytes += written;
         rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillBytes, written);
@@ -1690,6 +1890,7 @@ impl SpillFile {
     ///
     /// VFS I/O errors when flushing.
     pub fn finish_write(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         self.flush_chunk()?;
         self.buf = Writer::new();
         self.writer.take();
@@ -1701,8 +1902,9 @@ impl SpillFile {
     ///
     /// # Errors
     ///
-    /// VFS I/O errors when opening the spill file.
+    /// VFS I/O errors when opening the spill file, or `StorageCorrupted` on a corrupt magic header.
     pub fn reader(&self) -> Result<SpillReader> {
+        self.check_poisoned()?;
         debug_assert_eq!(
             self.buf_rows, 0,
             "finish_write must be called before reader()"
@@ -1716,13 +1918,14 @@ impl SpillFile {
                 chunk_rows: std::collections::VecDeque::new(),
             });
         }
-        // Validate availability through the shared `FilePool` without pinning an owned FD across
-        // chunk reads (`ADR-0106`).
-        let _ = self.pool.get_named(&self.file_name)?;
+        // Validate availability and magic header through the shared `FilePool` without pinning an
+        // owned FD across chunk reads (`ADR-0106`, `ADR-0053`).
+        let rf = self.pool.get_named(&self.file_name)?;
+        check_spill_magic(rf.as_ref(), &self.file_name, &QUERY_SPILL_MAGIC)?;
         Ok(SpillReader {
             pool: Some(Arc::clone(&self.pool)),
             file_name: self.file_name.clone(),
-            offset: 0,
+            offset: SPILL_MAGIC_LEN as u64,
             total: self.total_bytes,
             chunk_rows: std::collections::VecDeque::new(),
         })
@@ -1799,9 +2002,11 @@ impl SpillReader {
                     "short read on spill chunk header",
                 ));
             }
-            let payload_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+            let payload_len_u32 = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
+            let payload_len = payload_len_u32 as usize;
             let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
-            let row_count = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
+            let row_count_u32 = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes"));
+            let row_count = row_count_u32 as usize;
             let payload_off = hdr_off + QUERY_SPILL_CHUNK_HDR as u64;
             if (payload_len as u64) > self.total - payload_off {
                 return Err(spill_corrupt(
@@ -1818,7 +2023,7 @@ impl SpillReader {
                     "short read on spill chunk payload",
                 ));
             }
-            if rizzdb_log::crc32c(&payload) != expected_crc {
+            if query_spill_chunk_crc(payload_len_u32, row_count_u32, &payload) != expected_crc {
                 return Err(spill_corrupt(
                     &self.file_name,
                     payload_off,
@@ -1924,10 +2129,15 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
         }
         drop(f);
         let pool = Arc::new(FilePool::new(vfs, 4));
+        if let Ok(rf) = pool.get_named(name)
+            && check_spill_magic(rf.as_ref(), name, &QUERY_SPILL_MAGIC).is_err()
+        {
+            return;
+        }
         let mut reader = SpillReader {
             pool: Some(pool),
             file_name: name.to_owned(),
-            offset: 0,
+            offset: SPILL_MAGIC_LEN as u64,
             total: bytes.len() as u64,
             chunk_rows: std::collections::VecDeque::new(),
         };
@@ -1940,12 +2150,19 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
     };
 
     run_reader(data);
-    if data.len() >= QUERY_SPILL_CHUNK_HDR {
+    if data.len() >= SPILL_MAGIC_LEN + QUERY_SPILL_CHUNK_HDR {
         let mut patched = data.to_vec();
-        let payload_len = (patched.len() - QUERY_SPILL_CHUNK_HDR) as u32;
-        let crc = rizzdb_log::crc32c(&patched[QUERY_SPILL_CHUNK_HDR..]);
-        patched[0..4].copy_from_slice(&payload_len.to_le_bytes());
-        patched[4..8].copy_from_slice(&crc.to_le_bytes());
+        patched[0..SPILL_MAGIC_LEN].copy_from_slice(&QUERY_SPILL_MAGIC);
+        let payload_off = SPILL_MAGIC_LEN + QUERY_SPILL_CHUNK_HDR;
+        let payload_len = (patched.len() - payload_off) as u32;
+        let row_count = u32::from_le_bytes(
+            patched[SPILL_MAGIC_LEN + 8..SPILL_MAGIC_LEN + 12]
+                .try_into()
+                .expect("4"),
+        );
+        let crc = query_spill_chunk_crc(payload_len, row_count, &patched[payload_off..]);
+        patched[SPILL_MAGIC_LEN..SPILL_MAGIC_LEN + 4].copy_from_slice(&payload_len.to_le_bytes());
+        patched[SPILL_MAGIC_LEN + 4..SPILL_MAGIC_LEN + 8].copy_from_slice(&crc.to_le_bytes());
         run_reader(&patched);
     }
 
@@ -1963,8 +2180,11 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
         let Ok(rf) = vfs.open_read(name) else {
             return;
         };
+        if check_spill_magic(rf.as_ref(), name, &TXN_SPILL_MAGIC).is_err() {
+            return;
+        }
         let total = bytes.len() as u64;
-        let mut offset = 0u64;
+        let mut offset = SPILL_MAGIC_LEN as u64;
         for _ in 0..256 {
             if offset >= total {
                 break;
@@ -1980,12 +2200,14 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
         }
     };
     run_crc_frame(data);
-    if data.len() >= SPILL_FRAME_HDR {
+    if data.len() >= SPILL_MAGIC_LEN + SPILL_FRAME_HDR {
         let mut patched = data.to_vec();
-        let payload_len = (patched.len() - SPILL_FRAME_HDR) as u32;
-        let crc = rizzdb_log::crc32c(&patched[SPILL_FRAME_HDR..]);
-        patched[0..4].copy_from_slice(&payload_len.to_le_bytes());
-        patched[4..8].copy_from_slice(&crc.to_le_bytes());
+        patched[0..SPILL_MAGIC_LEN].copy_from_slice(&TXN_SPILL_MAGIC);
+        let payload_off = SPILL_MAGIC_LEN + SPILL_FRAME_HDR;
+        let payload_len = (patched.len() - payload_off) as u32;
+        let crc = spill_frame_crc(payload_len, &patched[payload_off..]);
+        patched[SPILL_MAGIC_LEN..SPILL_MAGIC_LEN + 4].copy_from_slice(&payload_len.to_le_bytes());
+        patched[SPILL_MAGIC_LEN + 4..SPILL_MAGIC_LEN + 8].copy_from_slice(&crc.to_le_bytes());
         run_crc_frame(&patched);
     }
 }
@@ -2095,11 +2317,12 @@ pub(crate) fn seed_corpus_spill_inner() -> Vec<(&'static str, Vec<u8>)> {
     );
 
     // 4. Regression seed for bounded row_count check (huge row_count with empty payload).
-    let mut bomb = vec![0u8; QUERY_SPILL_CHUNK_HDR];
-    let empty_crc = rizzdb_log::crc32c(&[]);
-    bomb[0..4].copy_from_slice(&0u32.to_le_bytes());
-    bomb[4..8].copy_from_slice(&empty_crc.to_le_bytes());
-    bomb[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut bomb = vec![0u8; SPILL_MAGIC_LEN + QUERY_SPILL_CHUNK_HDR];
+    let empty_crc = query_spill_chunk_crc(0, u32::MAX, &[]);
+    bomb[0..SPILL_MAGIC_LEN].copy_from_slice(&QUERY_SPILL_MAGIC);
+    bomb[SPILL_MAGIC_LEN..SPILL_MAGIC_LEN + 4].copy_from_slice(&0u32.to_le_bytes());
+    bomb[SPILL_MAGIC_LEN + 4..SPILL_MAGIC_LEN + 8].copy_from_slice(&empty_crc.to_le_bytes());
+    bomb[SPILL_MAGIC_LEN + 8..SPILL_MAGIC_LEN + 12].copy_from_slice(&u32::MAX.to_le_bytes());
 
     vec![
         ("query_spill_multi_chunk", query_spill_bytes),
@@ -2154,15 +2377,43 @@ mod query_spill_tests {
         }
         assert_eq!(got, expected);
 
-        // Flip 1 bit in the first chunk payload and verify CRC catches it.
+        let orig = vfs.open_read(&name).unwrap().read_all().unwrap();
+        assert_eq!(&orig[0..SPILL_MAGIC_LEN], &QUERY_SPILL_MAGIC);
+
+        let rewrite = |bytes: &[u8]| {
+            sf.pool.forget_named(&name);
+            vfs.remove(&name).unwrap();
+            let mut f = vfs.create(&name).unwrap();
+            f.append(bytes).unwrap();
+        };
+
+        // 1. Corrupt magic header rejected at reader open.
         drop(r);
-        let mut raw = vfs.open_read(&name).unwrap().read_all().unwrap();
-        raw[QUERY_SPILL_CHUNK_HDR + 4] ^= 0x08;
-        sf.pool.forget_named(&name);
-        vfs.remove(&name).unwrap();
-        let mut f = vfs.create(&name).unwrap();
-        f.append(&raw).unwrap();
-        drop(f);
+        let mut bad_magic = orig.clone();
+        bad_magic[2] ^= 0x01;
+        rewrite(&bad_magic);
+        let err = sf.reader().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error, got {err:?}"
+        );
+
+        // 2. Flip 1 bit in row_count header field -> caught by header-inclusive CRC.
+        let mut bad_row_count = orig.clone();
+        bad_row_count[SPILL_MAGIC_LEN + 8] ^= 0x01;
+        rewrite(&bad_row_count);
+        let mut r_rc = sf.reader().unwrap();
+        let err = r_rc.next_row().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC")),
+            "expected CRC error on row_count flip, got {err:?}"
+        );
+        drop(r_rc);
+
+        // 3. Flip 1 bit in the first chunk payload -> caught by CRC.
+        let mut bad_payload = orig;
+        bad_payload[SPILL_MAGIC_LEN + QUERY_SPILL_CHUNK_HDR + 4] ^= 0x08;
+        rewrite(&bad_payload);
         let mut r_bad = sf.reader().unwrap();
         let err = r_bad.next_row().unwrap_err();
         assert!(
@@ -2205,7 +2456,8 @@ mod query_spill_tests {
         ids.push_slice(&batch).unwrap();
         let id_file = ids.file_name.clone();
         let mut raw = vfs.open_read(&id_file).unwrap().read_all().unwrap();
-        raw[SPILL_FRAME_HDR + 3] ^= 0x10;
+        assert_eq!(&raw[0..SPILL_MAGIC_LEN], &TXN_SPILL_MAGIC);
+        raw[SPILL_MAGIC_LEN + SPILL_FRAME_HDR + 3] ^= 0x10;
         vfs.remove(&id_file).unwrap();
         {
             let mut f = vfs.create(&id_file).unwrap();
@@ -2225,7 +2477,8 @@ mod query_spill_tests {
         }
         let row_file = rows.file_name.clone();
         let mut raw = vfs.open_read(&row_file).unwrap().read_all().unwrap();
-        raw[SPILL_FRAME_HDR + 5] ^= 0x04;
+        assert_eq!(&raw[0..SPILL_MAGIC_LEN], &TXN_SPILL_MAGIC);
+        raw[SPILL_MAGIC_LEN + SPILL_FRAME_HDR + 5] ^= 0x04;
         vfs.remove(&row_file).unwrap();
         {
             let mut f = vfs.create(&row_file).unwrap();
@@ -2236,6 +2489,40 @@ mod query_spill_tests {
             matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
             "expected CRC-32C error for RowSpillBuffer, got {err:?}"
         );
+    }
+
+    #[test]
+    fn spill_writers_poison_after_failed_append() {
+        let vfs = Arc::new(SimVfs::new(0x5B11_BAD1));
+        let mut sf = SpillFile::new(vfs.clone(), 0x77, 1).with_buffer_limit(1024);
+        let wide = vec![Value::Int64(1), Value::text(&"a".repeat(2048))];
+        sf.append_row(&wide).unwrap(); // creates file & flushes chunk 1
+        vfs.fail_writes(1.0);
+        let err = sf.append_row(&wide).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "expected Io, got {err:?}");
+        vfs.clear_faults();
+        // Subsequent writes, finish_write, and reader must remain poisoned.
+        let err = sf.append_row(&[Value::Int64(2)]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            "expected poisoned error, got {err:?}"
+        );
+        let err = sf.finish_write().unwrap_err();
+        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        let err = sf.reader().unwrap_err();
+        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+
+        // SpillFrameWriter also poisons directly after a failed write_frame.
+        let mut fw =
+            SpillFrameWriter::create(vfs.as_ref(), "txn-spill-poison.tmp", &TXN_SPILL_MAGIC)
+                .unwrap();
+        vfs.fail_writes(1.0);
+        assert!(fw.write_frame(b"payload").is_err());
+        vfs.clear_faults();
+        let err = fw.write_frame(b"more").unwrap_err();
+        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        drop(fw);
+        let _ = vfs.remove("txn-spill-poison.tmp");
     }
 
     #[test]
@@ -2325,5 +2612,199 @@ mod query_spill_tests {
             vfs.list().unwrap().is_empty(),
             "RowSpillBuffer Drop must remove created .tmp file after first-flush error"
         );
+    }
+
+    #[test]
+    fn id_and_row_spill_buffers_poison_after_failed_flush() {
+        let vfs = Arc::new(SimVfs::new(0x5B11_BAD2));
+        let pool = Arc::new(FilePool::new(vfs.clone(), 4));
+        let mem = rizzdb_core::MemoryManager::unlimited();
+
+        // 1. IdSpillBuffer poisons on a failed flush and rejects subsequent push & drain even
+        // after faults clear.
+        let mut ids = IdSpillBuffer::new(
+            Arc::clone(&pool),
+            TxnId::new(8),
+            1,
+            8 * 1024,
+            Arc::clone(&mem),
+        );
+        let batch: Vec<RowId> = (0..1200u64).map(RowId::new).collect();
+        ids.push_slice(&batch).unwrap(); // first flush creates file cleanly
+        vfs.fail_writes(1.0);
+        assert!(matches!(ids.push_slice(&batch), Err(Error::Io { .. })));
+        vfs.clear_faults();
+        let err = ids.push_slice(&[RowId::new(9999)]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            "expected poisoned error on IdSpillBuffer::push_slice, got {err:?}"
+        );
+        let err = ids.for_each_chunk(64, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            "expected poisoned error on IdSpillBuffer::for_each_chunk, got {err:?}"
+        );
+
+        // 2. RowSpillBuffer poisons on a failed flush and rejects subsequent push & drain even
+        // after faults clear.
+        let mut rows = RowSpillBuffer::new(pool, TxnId::new(8), 2, 64 * 1024, mem);
+        let pad = "q".repeat(1024);
+        for i in 0..80i64 {
+            rows.push(vec![Value::Int64(i), Value::text(&pad)]).unwrap();
+        }
+        vfs.fail_writes(1.0);
+        let mut failed = false;
+        for i in 80..200i64 {
+            if rows.push(vec![Value::Int64(i), Value::text(&pad)]).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "second RowSpillBuffer flush must fail");
+        vfs.clear_faults();
+        let err = rows.push(vec![Value::Int64(999)]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            "expected poisoned error on RowSpillBuffer::push, got {err:?}"
+        );
+        let err = rows.for_each_row(|_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            "expected poisoned error on RowSpillBuffer::for_each_row, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spill_run_and_key_run_validate_magic_on_nonzero_start_block_and_header_crc() {
+        let vfs = Arc::new(SimVfs::new(0x5B11_C0DE));
+        let pool = Arc::new(FilePool::new(vfs.clone(), 4));
+
+        // Build a multi-block SpillRun where Table 2 starts at a block > 0.
+        let big_row = rizzdb_core::Row::new(vec![Value::text(&"r".repeat(2048))]);
+        let mut write_entries = Vec::new();
+        for seq in 0..80u64 {
+            write_entries.push((
+                TableId::new(1),
+                RowId::new(seq),
+                WriteOp::Insert(big_row.clone()),
+            ));
+        }
+        write_entries.push((
+            TableId::new(2),
+            RowId::new(1),
+            WriteOp::Insert(rizzdb_core::Row::new(vec![Value::Int64(42)])),
+        ));
+        let run = SpillRun::write_from_iter(
+            vfs.as_ref(),
+            "txn-spill-run-test.tmp".to_owned(),
+            write_entries.into_iter().map(Ok),
+        )
+        .unwrap();
+        assert!(
+            run.blocks.len() >= 3,
+            "expected >=3 blocks in SpillRun, got {} blocks",
+            run.blocks.len()
+        );
+
+        let orig = vfs.open_read(&run.file).unwrap().read_all().unwrap();
+        assert_eq!(&orig[0..SPILL_MAGIC_LEN], &TXN_SPILL_MAGIC);
+
+        // Clean cursor_for_table(2) seeks past block 0 and reads the Table 2 row.
+        let mut c = run.cursor_for_table(&pool, TableId::new(2));
+        assert!(
+            c.next_block > 0,
+            "expected cursor_for_table(2) to start at a non-zero block, got {}",
+            c.next_block
+        );
+        let item = c.next_item().unwrap().expect("table 2 item");
+        assert_eq!((item.0, item.1), (TableId::new(2), RowId::new(1)));
+        assert!(c.next_item().unwrap().is_none());
+
+        let rewrite = |name: &str, bytes: &[u8]| {
+            pool.forget_named(name);
+            vfs.remove(name).unwrap();
+            let mut f = vfs.create(name).unwrap();
+            f.append(bytes).unwrap();
+        };
+
+        // 1. Corrupt magic byte -> rejected by cursor_for_table (start_block > 0) and get.
+        let mut bad_magic = orig.clone();
+        bad_magic[0] ^= 0x01;
+        rewrite(&run.file, &bad_magic);
+        let err = run
+            .cursor_for_table(&pool, TableId::new(2))
+            .next_item()
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error on cursor_for_table(2), got {err:?}"
+        );
+        let err = run.get(&pool, TableId::new(2), RowId::new(1)).unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error on SpillRun::get, got {err:?}"
+        );
+
+        // 2. Corrupt block header length -> rejected by read_crc_block_exact.
+        let mut bad_len = orig.clone();
+        bad_len[SPILL_MAGIC_LEN] ^= 0x01;
+        rewrite(&run.file, &bad_len);
+        let err = run.cursor(&pool).next_item().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { .. }),
+            "expected StorageCorrupted on length header flip, got {err:?}"
+        );
+
+        // 3. Corrupt block payload -> rejected by CRC-32C.
+        let mut bad_payload = orig;
+        bad_payload[SPILL_MAGIC_LEN + SPILL_FRAME_HDR] ^= 0x80;
+        rewrite(&run.file, &bad_payload);
+        let err = run.cursor(&pool).next_item().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            "expected CRC-32C error on SpillRun payload flip, got {err:?}"
+        );
+
+        // 4. KeySpillRun validates magic and CRC-32C on both cursor and point get.
+        let key_entries = vec![
+            (TableId::new(1), Key::from_bytes(b"a"), 1u32, RowId::new(1)),
+            (TableId::new(1), Key::from_bytes(b"b"), 2u32, RowId::new(2)),
+        ];
+        let krun = KeySpillRun::write_from_sorted(
+            vfs.as_ref(),
+            "txn-spill-key-test.tmp".to_owned(),
+            key_entries.into_iter().map(Ok),
+        )
+        .unwrap();
+        let korig = vfs.open_read(&krun.file).unwrap().read_all().unwrap();
+        assert_eq!(&korig[0..SPILL_MAGIC_LEN], &TXN_SPILL_MAGIC);
+
+        let mut kbad_magic = korig.clone();
+        kbad_magic[7] ^= 0x01;
+        rewrite(&krun.file, &kbad_magic);
+        let err = krun.cursor(&pool).next_item().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error on KeySpillRun::cursor, got {err:?}"
+        );
+        let err = krun
+            .get(&pool, TableId::new(1), &Key::from_bytes(b"a"))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error on KeySpillRun::get, got {err:?}"
+        );
+
+        let mut kbad_payload = korig;
+        kbad_payload[SPILL_MAGIC_LEN + SPILL_FRAME_HDR] ^= 0x04;
+        rewrite(&krun.file, &kbad_payload);
+        let err = krun.cursor(&pool).next_item().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            "expected CRC-32C error on KeySpillRun payload flip, got {err:?}"
+        );
+
+        let _ = vfs.remove(&run.file);
+        let _ = vfs.remove(&krun.file);
     }
 }

@@ -512,6 +512,126 @@ fn format_1_column_run_is_corrupt_under_v6() {
     }
 }
 
+/// Every `.run` format (0, 2, 3, and 4) carries a non-zero header CRC in bytes `28..32` covering
+/// bytes `0..28`, rejecting single-bit header corruption and zeroed legacy padding (`ADR-0053`).
+#[test]
+fn run_header_crc_covers_formats_0_2_3_and_4() {
+    use rizzdb_core::IndexId;
+    use rizzdb_lsm::run::{BlockCompression, RunWriter};
+
+    let check_case = |label: &str,
+                      tree: Tree,
+                      format: BlockFormat,
+                      compression: BlockCompression,
+                      expect_fmt: u8| {
+        let vfs = SimVfs::new(0x0053_0001);
+        let opts = RunOptions {
+            format: format.clone(),
+            compression,
+            group_entries: 16,
+            group_bytes: 1 << 20,
+            max_group_entries: 64,
+            ..RunOptions::default()
+        };
+        let mut w = RunWriter::new(&vfs, FileId(5), tree, TableId::new(1), 2, opts).unwrap();
+        match tree {
+            Tree::Rows => {
+                let row = rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(10),
+                    rizzdb_core::Value::text("hello"),
+                ]);
+                let val = rizzdb_lsm::run::encode_row_value(&row);
+                w.push(&1u64.to_be_bytes(), Timestamp::new(1), Some(&val))
+                    .unwrap();
+            }
+            Tree::Index(_) => {
+                let mut key = b"alpha".to_vec();
+                key.extend_from_slice(&1u64.to_be_bytes());
+                w.push(&key, Timestamp::new(1), Some(&1u64.to_le_bytes()))
+                    .unwrap();
+            }
+        }
+        let run = w.finish().unwrap();
+        let name = file_name(FileId(5), FileKind::Run);
+        let orig = vfs.open_read(&name).unwrap().read_all().unwrap();
+        assert_eq!(orig[17], expect_fmt, "{label}: unexpected format byte");
+        assert_ne!(
+            &orig[28..32],
+            &[0u8; 4],
+            "{label}: header CRC must be non-zero"
+        );
+
+        // Clean open passes.
+        RunHandle::open_format(&vfs, &run, tree, TableId::new(1), &format).unwrap();
+
+        let rewrite = |bytes: &[u8]| {
+            vfs.remove(&name).unwrap();
+            vfs.create(&name).unwrap().append(bytes).unwrap();
+        };
+
+        // Zeroing bytes 28..32 (legacy Format-0/2/3 padding) must fail header CRC check.
+        let mut zeroed = orig.clone();
+        zeroed[28..32].copy_from_slice(&[0u8; 4]);
+        rewrite(&zeroed);
+        let err = RunHandle::open_format(&vfs, &run, tree, TableId::new(1), &format)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("header CRC")),
+            "{label}: expected header CRC error on zeroed CRC, got {err:?}"
+        );
+
+        // Flipping any byte in header_crc (28..32) must fail.
+        let mut bad_crc = orig.clone();
+        bad_crc[30] ^= 0x80;
+        rewrite(&bad_crc);
+        assert!(RunHandle::open_format(&vfs, &run, tree, TableId::new(1), &format).is_err());
+
+        // Flipping format byte between valid entries formats (e.g. 0 <-> 3 or 4 <-> 0) must fail.
+        if expect_fmt == 0 || expect_fmt == 3 || expect_fmt == 4 {
+            let mut flipped_fmt = orig;
+            flipped_fmt[17] = if expect_fmt == 0 { 3 } else { 0 };
+            rewrite(&flipped_fmt);
+            let err = RunHandle::open_format(&vfs, &run, tree, TableId::new(1), &format)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("header CRC")),
+                "{label}: expected header CRC error on format flip, got {err:?}"
+            );
+        }
+    };
+
+    check_case(
+        "format-0",
+        Tree::Rows,
+        BlockFormat::Entries,
+        BlockCompression::None,
+        0,
+    );
+    check_case(
+        "format-2",
+        Tree::Rows,
+        BlockFormat::Columns(specs()),
+        BlockCompression::Lz4,
+        2,
+    );
+    check_case(
+        "format-3",
+        Tree::Rows,
+        BlockFormat::Entries,
+        BlockCompression::Lz4,
+        3,
+    );
+    check_case(
+        "format-4",
+        Tree::Index(IndexId::new(7)),
+        BlockFormat::Entries,
+        BlockCompression::Lz4,
+        4,
+    );
+}
+
 fn corrupt_reason(r: rizzdb_core::Result<impl Sized>) -> String {
     match r {
         Err(Error::StorageCorrupted { reason, .. }) => reason,

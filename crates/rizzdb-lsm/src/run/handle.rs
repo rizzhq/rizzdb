@@ -455,12 +455,8 @@ impl RunHandle {
             ));
         }
         let hdr_crc_bytes = hdr.header_crc.get().to_le_bytes();
-        if hdr.format == ENTRIES_DELTA_FORMAT {
-            if hdr_crc_bytes != super::format::format4_header_crc(&header[..28]) {
-                return Err(corrupt(0, "header CRC".into()));
-            }
-        } else if hdr_crc_bytes != [0; 4] {
-            return Err(corrupt(0, "header padding".into()));
+        if hdr_crc_bytes != super::format::run_header_crc(&header[..28]) {
+            return Err(corrupt(0, "header CRC".into()));
         }
         let f = footer;
         let layout_ok = f.index_offset >= RUN_HEADER_LEN as u64

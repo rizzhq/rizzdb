@@ -43,11 +43,87 @@ fn temp_index_spill_name(table_id: rizzdb_core::TableId, index_id: IndexId) -> S
     format!("txn-spill-{tag:016x}-{seq:08x}.tmp")
 }
 
+/// 8-byte `ADR-0053` magic header for temporary chunked-index spill files.
+const INDEX_SPILL_MAGIC: [u8; 8] = *b"RZSPLI\0\x01";
+const INDEX_SPILL_HDR_LEN: usize = 8;
+const INDEX_SPILL_FRAME_HDR: usize = 8;
+const _: () = assert!(INDEX_SPILL_MAGIC[0] == b'R' && INDEX_SPILL_MAGIC[1] == b'Z');
+const _: () = assert!(INDEX_SPILL_MAGIC.len() == INDEX_SPILL_HDR_LEN);
+
+#[inline]
+fn index_spill_frame_crc(len: u32, payload: &[u8]) -> u32 {
+    rizzdb_log::crc32c_append(rizzdb_log::crc32c(&len.to_le_bytes()), payload)
+}
+
 fn spill_corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
     Error::StorageCorrupted {
         file: file.to_owned(),
         offset,
         reason: reason.into(),
+    }
+}
+
+/// Poison-on-error writer for a temporary `RZSPLI\0\x01` index spill file (`ADR-0053`).
+struct IndexSpillWriter {
+    file: Box<dyn rizzdb_log::VfsFile>,
+    name: String,
+    written: u64,
+    poisoned: bool,
+}
+
+impl IndexSpillWriter {
+    fn create(vfs: &dyn Vfs, name: String) -> Result<Self> {
+        let mut file = vfs.create(&name)?;
+        if let Err(e) = file.append(&INDEX_SPILL_MAGIC) {
+            drop(file);
+            let _ = vfs.remove(&name);
+            return Err(e);
+        }
+        Ok(Self {
+            file,
+            name,
+            written: INDEX_SPILL_HDR_LEN as u64,
+            poisoned: false,
+        })
+    }
+
+    fn write_block(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.name.clone(),
+                message: "index spill writer poisoned after an earlier write error".into(),
+            });
+        }
+        let len = u32::try_from(bytes.len()).expect("index spill block fits u32");
+        let crc = index_spill_frame_crc(len, bytes);
+        let mut hdr = [0u8; INDEX_SPILL_FRAME_HDR];
+        hdr[0..4].copy_from_slice(&len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+        if let Err(e) = self
+            .file
+            .append(&hdr)
+            .and_then(|()| self.file.append(bytes))
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.written += INDEX_SPILL_FRAME_HDR as u64 + u64::from(len);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<IndexSpillFile> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "write",
+                file: self.name,
+                message: "index spill writer poisoned after an earlier write error".into(),
+            });
+        }
+        Ok(IndexSpillFile {
+            file: self.name,
+            len: self.written,
+        })
     }
 }
 
@@ -70,11 +146,26 @@ struct IndexSpillCursor {
 impl IndexSpillCursor {
     fn open(vfs: &dyn Vfs, spill: &IndexSpillFile) -> Result<Self> {
         let rf = vfs.open_read(&spill.file)?;
+        if spill.len < INDEX_SPILL_HDR_LEN as u64 {
+            return Err(spill_corrupt(
+                &spill.file,
+                0,
+                "truncated index spill header",
+            ));
+        }
+        let magic = rf.read_at(0, INDEX_SPILL_HDR_LEN)?;
+        if magic.as_slice() != INDEX_SPILL_MAGIC {
+            return Err(spill_corrupt(
+                &spill.file,
+                0,
+                "invalid index spill magic header",
+            ));
+        }
         Ok(Self {
             file: spill.file.clone(),
             rf,
             file_len: spill.len,
-            offset: 0,
+            offset: INDEX_SPILL_HDR_LEN as u64,
             buf: Vec::new(),
             pos: 0,
         })
@@ -86,24 +177,25 @@ impl IndexSpillCursor {
                 return Ok(None);
             }
             let block_offset = self.offset;
-            if self.offset + 8 > self.file_len {
+            if self.offset + INDEX_SPILL_FRAME_HDR as u64 > self.file_len {
                 return Err(spill_corrupt(
                     &self.file,
                     block_offset,
                     "truncated spill block header",
                 ));
             }
-            let hdr = self.rf.read_at(self.offset, 8)?;
-            if hdr.len() != 8 {
+            let hdr = self.rf.read_at(self.offset, INDEX_SPILL_FRAME_HDR)?;
+            if hdr.len() != INDEX_SPILL_FRAME_HDR {
                 return Err(spill_corrupt(
                     &self.file,
                     block_offset,
                     "short index spill block header read",
                 ));
             }
-            let block_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+            let block_len_u32 = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes"));
+            let block_len = block_len_u32 as usize;
             let want_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
-            self.offset += 8;
+            self.offset += INDEX_SPILL_FRAME_HDR as u64;
             if self.offset + block_len as u64 > self.file_len {
                 return Err(spill_corrupt(
                     &self.file,
@@ -119,7 +211,7 @@ impl IndexSpillCursor {
                     "short index spill block body read",
                 ));
             }
-            let got_crc = rizzdb_log::crc32c(&buf);
+            let got_crc = index_spill_frame_crc(block_len_u32, &buf);
             if got_crc != want_crc {
                 return Err(spill_corrupt(
                     &self.file,
@@ -170,28 +262,9 @@ fn write_index_spill_file(
     file: String,
     entries: impl Iterator<Item = Result<(Vec<u8>, Option<u64>)>>,
 ) -> Result<IndexSpillFile> {
-    let mut f = vfs.create(&file)?;
+    let mut writer = IndexSpillWriter::create(vfs, file.clone())?;
     let res = (|| -> Result<IndexSpillFile> {
-        let mut offset = 0u64;
         let mut block = rizzdb_log::codec::Writer::with_capacity(INDEX_SPILL_BLOCK_BYTES);
-        let flush = |f: &mut Box<dyn rizzdb_log::VfsFile>,
-                     block: &mut rizzdb_log::codec::Writer,
-                     offset: &mut u64|
-         -> Result<()> {
-            if block.byte_len() == 0 {
-                return Ok(());
-            }
-            let bytes = std::mem::take(block).into_bytes();
-            let len = u32::try_from(bytes.len()).expect("index spill block fits u32");
-            let crc = rizzdb_log::crc32c(&bytes);
-            let mut hdr = [0u8; 8];
-            hdr[0..4].copy_from_slice(&len.to_le_bytes());
-            hdr[4..8].copy_from_slice(&crc.to_le_bytes());
-            f.append(&hdr)?;
-            f.append(&bytes)?;
-            *offset += 8 + u64::from(len);
-            Ok(())
-        };
         for item in entries {
             let (key, val) = item?;
             block.len(key.len());
@@ -204,16 +277,16 @@ fn write_index_spill_file(
                 }
             }
             if block.byte_len() >= INDEX_SPILL_BLOCK_BYTES {
-                flush(&mut f, &mut block, &mut offset)?;
+                let bytes = std::mem::take(&mut block).into_bytes();
+                writer.write_block(&bytes)?;
             }
         }
-        flush(&mut f, &mut block, &mut offset)?;
-        Ok(IndexSpillFile {
-            file: file.clone(),
-            len: offset,
-        })
+        if block.byte_len() > 0 {
+            let bytes = std::mem::take(&mut block).into_bytes();
+            writer.write_block(&bytes)?;
+        }
+        writer.finish()
     })();
-    drop(f);
     if res.is_err() {
         let _ = vfs.remove(&file);
     }
@@ -953,5 +1026,84 @@ impl ChunkedL0Builder {
         self.files.clear();
         let _ = FileKind::Run;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_spill_tests {
+    use super::*;
+    use rizzdb_log::SimVfs;
+
+    #[test]
+    fn index_spill_checks_magic_length_crc_and_poisons_writer() {
+        let vfs = SimVfs::new(0x1D5B_1101);
+        let name = "txn-spill-idx-test.tmp".to_owned();
+        let entries = vec![
+            Ok((b"alpha".to_vec(), Some(1))),
+            Ok((b"beta".to_vec(), None)),
+            Ok((b"gamma".to_vec(), Some(3))),
+        ];
+        let spill = write_index_spill_file(&vfs, name.clone(), entries.into_iter()).unwrap();
+        let orig = vfs.open_read(&name).unwrap().read_all().unwrap();
+        assert_eq!(&orig[0..INDEX_SPILL_HDR_LEN], &INDEX_SPILL_MAGIC);
+
+        // Clean round-trip.
+        let mut cur = IndexSpillCursor::open(&vfs, &spill).unwrap();
+        let mut got = Vec::new();
+        while let Some(item) = cur.next_item().unwrap() {
+            got.push(item);
+        }
+        assert_eq!(
+            got,
+            vec![
+                (b"alpha".to_vec(), Some(1)),
+                (b"beta".to_vec(), None),
+                (b"gamma".to_vec(), Some(3)),
+            ]
+        );
+
+        let rewrite = |bytes: &[u8]| {
+            vfs.remove(&name).unwrap();
+            vfs.create(&name).unwrap().append(bytes).unwrap();
+        };
+
+        // 1. Corrupt magic header rejected at open.
+        let mut bad_magic = orig.clone();
+        bad_magic[0] ^= 0x01;
+        rewrite(&bad_magic);
+        let err = IndexSpillCursor::open(&vfs, &spill).err().unwrap();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            "expected magic error, got {err:?}"
+        );
+
+        // 2. Corrupt length field (smaller length with untouched payload) caught by length-inclusive CRC.
+        let mut bad_len = orig.clone();
+        let orig_len = u32::from_le_bytes(
+            bad_len[INDEX_SPILL_HDR_LEN..INDEX_SPILL_HDR_LEN + 4]
+                .try_into()
+                .unwrap(),
+        );
+        bad_len[INDEX_SPILL_HDR_LEN..INDEX_SPILL_HDR_LEN + 4]
+            .copy_from_slice(&(orig_len - 1).to_le_bytes());
+        rewrite(&bad_len);
+        let mut cur_len = IndexSpillCursor::open(&vfs, &spill).unwrap();
+        let err = cur_len.next_item().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            "expected CRC-32C error on length tamper, got {err:?}"
+        );
+
+        // 3. IndexSpillWriter poisons on append failure.
+        let poison_name = "txn-spill-idx-poison.tmp".to_owned();
+        let mut w = IndexSpillWriter::create(&vfs, poison_name.clone()).unwrap();
+        vfs.fail_writes(1.0);
+        assert!(w.write_block(b"block1").is_err());
+        vfs.clear_faults();
+        let err = w.write_block(b"block2").unwrap_err();
+        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        let err = w.finish().err().unwrap();
+        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        let _ = vfs.remove(&poison_name);
     }
 }

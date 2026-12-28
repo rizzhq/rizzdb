@@ -1063,3 +1063,142 @@ fn bitmap_snapshot_clean_value_counts_enforces_budget_and_cancel() {
         Err(rizzdb_core::Error::QueryCancelled { .. })
     ));
 }
+
+#[test]
+fn seg_writer_poisons_after_write_error() {
+    use crate::segment::container::SegWriter;
+    use rizzdb_log::manifest::IndexSegmentFamily;
+
+    let vfs = SimVfs::new(0x5E6_BAD1);
+    let mut writer = SegWriter::create(&vfs, FileId(99), true).unwrap();
+    // Large write (> 64 KiB buffer) flushes directly to VfsFile::append.
+    let big = vec![0xABu8; 70 * 1024];
+    vfs.fail_writes(1.0);
+    let err = writer.write_bytes(&big).unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::Io { .. }));
+    vfs.clear_faults();
+
+    // Writer must remain poisoned for subsequent writes and finish.
+    let err = writer.write_bytes(b"trailing").unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::Io { ref message, .. } if message.contains("poisoned")),
+        "expected poisoned write_bytes error, got {err:?}"
+    );
+    let err = writer
+        .finish(
+            IndexSegmentFamily::Bitmap,
+            b"meta",
+            true,
+            Timestamp::ZERO,
+            Timestamp::new(1),
+            0,
+            0,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::Io { ref message, .. } if message.contains("poisoned")),
+        "expected poisoned finish error, got {err:?}"
+    );
+}
+
+#[test]
+fn seg_envelope_rejects_footer_flags_and_meta_header_mismatches() {
+    use crate::segment::bitmap::BitmapSegmentWriter;
+    use crate::segment::container::{FOOTER_LEN, get_seg_meta_ts_range, put_seg_meta_ts_range};
+    use crate::segment::verify_segment_envelope;
+    use rizzdb_log::manifest::IndexSegmentFamily;
+
+    // 1. `lower_ts > max_ts` rejected by `get_seg_meta_ts_range`.
+    let mut w = rizzdb_log::codec::Writer::new();
+    put_seg_meta_ts_range(
+        &mut w,
+        Timestamp::new(1),
+        Timestamp::new(5),
+        Timestamp::new(6),
+        1,
+    );
+    let bytes = w.into_bytes();
+    let mut r = rizzdb_log::codec::Reader::new(&bytes);
+    let err = get_seg_meta_ts_range(&mut r, "test.seg").unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted { ref reason, .. } if reason.contains("lower_ts > max_ts")),
+        "expected lower_ts > max_ts error, got {err:?}"
+    );
+
+    // 2. Write a valid Bitmap segment and verify `footer.flags` family mismatch is rejected at
+    //    both `verify_segment_envelope` and reader open, and wrong `(IndexId, TableId)` is rejected.
+    let vfs = SimVfs::new(0x5E6_F1A6);
+    let (def, positions) = test_index_def();
+    let expect = BitmapSegmentExpect {
+        def: def.clone(),
+        positions: positions.clone(),
+    };
+    let mut bw = BitmapSegmentWriter::create(&vfs, FileId(1), positions).unwrap();
+    bw.begin_stream(0, Polarity::Add).unwrap();
+    bw.push_entry(Value::Int64(42), Candidates::from_sorted(vec![1]))
+        .unwrap();
+    let live = Candidates::from_sorted(vec![1]);
+    let seg_ref = bw
+        .finish(
+            def.id,
+            def.table,
+            true,
+            Timestamp::ZERO,
+            Timestamp::new(10),
+            Timestamp::new(5),
+            1,
+            live,
+            Candidates::new(),
+        )
+        .unwrap();
+
+    let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::new(
+        rizzdb_core::MemoryManager::unlimited(),
+    ));
+    // Valid family passes.
+    verify_segment_envelope(&vfs, &seg_ref, IndexSegmentFamily::Bitmap, cache.as_ref()).unwrap();
+    // Wrong family tag rejected by envelope validator.
+    assert!(
+        verify_segment_envelope(
+            &vfs,
+            &seg_ref,
+            IndexSegmentFamily::JsonBitmap,
+            cache.as_ref(),
+        )
+        .is_err()
+    );
+    assert!(
+        verify_segment_envelope(&vfs, &seg_ref, IndexSegmentFamily::Fulltext, cache.as_ref())
+            .is_err()
+    );
+
+    // Wrong expected IndexId/TableId rejected via shared `get_seg_meta_header`.
+    let mut wrong_def = def;
+    wrong_def.id = IndexId::new(99);
+    let wrong_expect = BitmapSegmentExpect {
+        def: wrong_def,
+        positions: expect.positions,
+    };
+    assert!(BitmapSegmentReader::open(&vfs, &seg_ref, &wrong_expect, cache.clone()).is_err());
+
+    // Tampered reserved footer flag byte (with recomputed footer CRC) rejected by envelope validator.
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    let mut raw = vfs.open_read(&name).unwrap().read_all().unwrap();
+    let footer_start = raw.len() - FOOTER_LEN;
+    raw[footer_start + 38] = 1; // reserved flag byte 2
+    let new_crc = rizzdb_log::crc32c(&raw[footer_start..footer_start + 44]);
+    raw[footer_start + 44..footer_start + 48].copy_from_slice(&new_crc.to_le_bytes());
+    vfs.remove(&name).unwrap();
+    vfs.create(&name).unwrap().append(&raw).unwrap();
+    let mut tampered_ref = seg_ref;
+    tampered_ref.file.footer_crc = new_crc;
+    assert!(
+        verify_segment_envelope(
+            &vfs,
+            &tampered_ref,
+            IndexSegmentFamily::Bitmap,
+            cache.as_ref(),
+        )
+        .is_err()
+    );
+}

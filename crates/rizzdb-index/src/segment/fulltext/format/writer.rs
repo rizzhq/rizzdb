@@ -12,7 +12,9 @@ use rizzdb_log::{Vfs, crc32c};
 use crate::fts::automaton::BlockBloom;
 use crate::fts::{encode_uvarint, encode_uvarint64};
 use crate::pbitmap::Candidates;
-use crate::segment::container::{SegWriter, encode_candidates_varint};
+use crate::segment::container::{
+    SegWriter, encode_candidates_varint, put_seg_meta_header, put_seg_meta_ts_range,
+};
 
 use super::super::{
     DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, FtsDelta, PositionList64, PostingList64,
@@ -20,7 +22,8 @@ use super::super::{
 };
 use super::{
     DocLenBlockRef, FLAG_ALL_SINGLETON, FLAG_HAS_TITLE, FLAG_TITLE_SAME_AS_ALL,
-    FLAG_TITLE_SINGLETON, FtsAllRef, FtsDictEntry, FtsSparseBlockRef, FtsTitleRef,
+    FLAG_TITLE_SINGLETON, FTS_FORMAT_VERSION, FtsAllRef, FtsDictEntry, FtsSparseBlockRef,
+    FtsTitleRef,
 };
 
 /// Buffered sequential writer for one immutable full-text `.seg` file.
@@ -365,18 +368,35 @@ impl FtsSegmentWriter {
     ) -> Result<IndexSegmentRef> {
         self.flush_dict_block()?;
 
-        let mut meta_buf = Vec::new();
-        meta_buf.push(IndexSegmentFamily::Fulltext as u8);
-        meta_buf.extend_from_slice(&self.index.get().to_le_bytes());
-        meta_buf.extend_from_slice(&self.table.get().to_le_bytes());
+        let row_count = if self.is_base {
+            doc_count_delta.max(0) as u64
+        } else {
+            row_entries
+        };
+        let mut hdr_w = rizzdb_log::codec::Writer::with_capacity(
+            crate::segment::container::SEG_META_HEADER_LEN
+                + crate::segment::container::SEG_META_TS_RANGE_LEN,
+        );
+        put_seg_meta_header(
+            &mut hdr_w,
+            FTS_FORMAT_VERSION,
+            IndexSegmentFamily::Fulltext,
+            self.is_base,
+            self.index,
+            self.table,
+        );
+        put_seg_meta_ts_range(
+            &mut hdr_w,
+            self.min_ts,
+            self.max_ts,
+            self.lower_ts,
+            row_count,
+        );
+        let mut meta_buf = hdr_w.into_bytes();
         meta_buf.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
         for &c in &self.columns {
             meta_buf.extend_from_slice(&u32::from(c.get()).to_le_bytes());
         }
-        meta_buf.push(u8::from(self.is_base));
-        meta_buf.extend_from_slice(&self.min_ts.get().to_le_bytes());
-        meta_buf.extend_from_slice(&self.max_ts.get().to_le_bytes());
-        meta_buf.extend_from_slice(&self.lower_ts.get().to_le_bytes());
         meta_buf.extend_from_slice(&row_entries.to_le_bytes());
         meta_buf.extend_from_slice(&doc_count_delta.to_le_bytes());
         meta_buf.extend_from_slice(&total_doc_len_delta.to_le_bytes());
@@ -413,25 +433,14 @@ impl FtsSegmentWriter {
             meta_buf.extend_from_slice(&b.bloom.0);
         }
 
-        let row_count = if self.is_base {
-            doc_count_delta.max(0) as u64
-        } else {
-            row_entries
-        };
-        let footer_flags = [
-            IndexSegmentFamily::Fulltext as u8,
-            u8::from(self.is_base),
-            0,
-            0,
-        ];
         self.seg.finish(
+            IndexSegmentFamily::Fulltext,
             &meta_buf,
             self.is_base,
             self.min_ts,
             self.max_ts,
             row_count,
             self.dict_dir.len() as u32,
-            footer_flags,
         )
     }
 }

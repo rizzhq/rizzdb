@@ -1864,7 +1864,7 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
     }
 
     // 2. Plant orphan legacy .fts/.jbm/.tmp files and verify an FTS `.seg` file was persisted
-    //    (RZSF footer at end - 48: meta_offset at 0..8, family byte == 2 at 36, magic at 40..44).
+    //    (RZSF footer at end - 48: meta_offset at 0..8, family tag == 3 at 36, magic at 40..44).
     let find_fts_seg = || {
         std::fs::read_dir(dir.path())
             .unwrap()
@@ -1881,7 +1881,8 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
                     return false;
                 }
                 let footer = &raw[raw.len() - 48..];
-                &footer[40..44] == b"RZSF" && footer[36] == 2
+                &footer[40..44] == b"RZSF"
+                    && footer[36] == rizzdb_log::manifest::IndexSegmentFamily::Fulltext.tag()
             })
             .expect("persisted FTS .seg file")
     };

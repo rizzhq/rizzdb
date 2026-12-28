@@ -1042,11 +1042,15 @@ pub(super) fn put_json_block_dir(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_json_meta(
     file: &str,
     bytes: &[u8],
     data_start: u64,
     data_end: u64,
+    expected_index: IndexId,
+    expected_table: TableId,
+    expected_is_base: bool,
     memory: &Arc<MemoryManager>,
 ) -> Result<JsonSegmentMeta> {
     let mut r = Reader::new(bytes);
@@ -1055,6 +1059,9 @@ pub(super) fn decode_json_meta(
         file,
         &[FORMAT_VERSION],
         IndexSegmentFamily::JsonBitmap,
+        expected_index,
+        expected_table,
+        expected_is_base,
     )?;
     let column = ColumnId::new(r.u16().map_err(|e| seg_decode_err(file, e))?);
     let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut r, file)?;

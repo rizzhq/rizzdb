@@ -3,7 +3,7 @@ id: ADR-0053
 title: "Unified RZ* on-disk magic headers and format generation D"
 status: accepted
 created: 2026-12-09
-issues: [IS-79g1, IS-mbzj]
+issues: [IS-79g1, IS-mbzj, IS-vhrj]
 ---
 
 # ADR-0053 — Unified RZ* on-disk magic headers and format generation D
@@ -73,3 +73,31 @@ signature.
 ### 2026-12-18, IS-mbzj
 
 Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), retiring `Tree::Keys` / `LsmEntry::keys` and adding `TableDef::primary_key_index` bumps the manifest magic to `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`), WAL segment format to `9` (`RZWAL\0\0\x09`), and WAL record payload format to `8`. Older directories are refused cleanly with `UnsupportedFormat`.
+
+### 2026-12-28, IS-vhrj
+
+Extended `RZ*` envelope unification, header/frame CRC coverage, and write-failure poisoning across
+`.seg` files, temporary spill files, and `.run` files:
+
+1. **Segmented index containers (`.seg`, `RZSEG\0\0\x01` / `RZSF`):**
+   - `SegWriter` poisons itself on any failed `append`/`sync` or length overflow so partially
+     written segments can never be finalized.
+   - `SegWriter::finish` writes canonical `footer.flags = [family.tag(), is_base as u8, 0, 0]` for
+     all three families (`Bitmap`, `JsonBitmap`, `Fulltext`), and `validate_segment_envelope`
+     verifies `footer.flags`, `row_count`, and `max_ts` centrally before family-specific decoding.
+   - All three `.seg` families (`bitmap`, `json_bitmap`, `fulltext`) share `put_seg_meta_header` /
+     `get_seg_meta_header` (enforcing expected `version`, `family`, `(IndexId, TableId)`, and
+     `is_base`), `put_seg_meta_ts_range` / `get_seg_meta_ts_range` (enforcing `min_ts <= max_ts`
+     and `lower_ts <= max_ts`), and `verify_seg_ref_matches`, backed by compile-time `offset_of!`
+     and size layout assertions.
+2. **Temporary spill files (`RZSPLQ\0\x01`, `RZSPLT\0\x01`, `RZSPLI\0\x01`):**
+   - Query operator spills (`SpillFile`, `RZSPLQ\0\x01`), transaction spills (`SpillRun`,
+     `KeySpillRun`, `IdSpillBuffer`, `RowSpillBuffer`, `RZSPLT\0\x01`), and chunked LSM index
+     spills (`IndexSpillFile`, `RZSPLI\0\x01`) all start with an 8-byte `RZ*` magic header,
+     include frame length (and `row_count` for `SpillFile`) in their per-frame CRC-32C, and poison
+     their writers on any failed append.
+3. **LSM run headers (`.run`, `RZRUN\0\0\x01`):**
+   - Bytes `28..32` of the 32-byte `.run` header now carry the non-zero CRC-32C (`run_header_crc`)
+     over bytes `0..28` for **all** formats (`0`, `2`, `3`, and `4`), enforced unconditionally by
+     `RunHandle::open_format`.
+

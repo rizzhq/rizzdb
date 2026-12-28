@@ -36,9 +36,9 @@ use rizzdb_index::segment::merge::flush_delta_to_segment;
 use rizzdb_log::codec::{Reader, decode_record, encode_record};
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 use rizzdb_log::manifest::{
-    DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, IndexSegmentRef, LsmEntry, LsmTree,
-    MANIFEST_V10_MAGIC, ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry,
-    TableComponent,
+    DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, IndexSegmentFamily, IndexSegmentRef,
+    LsmEntry, LsmTree, MANIFEST_V10_MAGIC, ManifestDecode, ManifestEdit, ManifestV2, RepKey,
+    RunRef, SystemEntry, TableComponent,
 };
 use rizzdb_log::wal::{
     HEADER_LEN as WAL_HEADER_LEN, SEGMENT_FORMAT, SEGMENT_MAGIC, SegmentHeader, frames_end,
@@ -53,7 +53,7 @@ use rizzdb_lsm::encoding::{Encoding, FusedCheck, PackedU64, ValueChunk, encode_s
 use rizzdb_lsm::fsst::FsstTable;
 use rizzdb_lsm::group::{CheckedGroup, ChunkId, decode_directory};
 use rizzdb_lsm::lz4::decompress_block;
-use rizzdb_lsm::run::format4_header_crc;
+use rizzdb_lsm::run::run_header_crc;
 use rizzdb_lsm::{Block, BloomFilter, RunCursor, RunHandle, RunProps, Seek, Tree, key_hash};
 
 use crate::{Engine, EngineConfig, Maintenance, RowStorage};
@@ -333,12 +333,8 @@ fn patch_lsm_run_bytes(data: &[u8], specs: &[ColumnSpec]) -> Option<Vec<u8>> {
     out[0..8].copy_from_slice(&FileKind::Run.magic());
     out[8..16].copy_from_slice(&1u64.to_le_bytes());
     out[18..20].copy_from_slice(&[0, 0]);
-    if out[17] == 4 {
-        let hcrc = format4_header_crc(&out[..28]);
-        out[28..32].copy_from_slice(&hcrc);
-    } else {
-        out[28..32].copy_from_slice(&[0; 4]);
-    }
+    let hcrc = run_header_crc(&out[..28]);
+    out[28..32].copy_from_slice(&hcrc);
 
     let footer_at = out.len() - RUN_FOOTER_LEN;
     let index_off =
@@ -593,7 +589,10 @@ pub fn fuzz_lsm_run_bytes(data: &[u8]) {
     }
 }
 
-fn patch_seg_envelope_crcs(data: &[u8]) -> Option<Vec<u8>> {
+fn patch_seg_envelope_crcs(
+    data: &[u8],
+    family: rizzdb_log::manifest::IndexSegmentFamily,
+) -> Option<Vec<u8>> {
     let magic = FileKind::IndexSegment.magic();
     if data.len() < magic.len() + SEG_FOOTER_LEN {
         return None;
@@ -608,6 +607,10 @@ fn patch_seg_envelope_crcs(data: &[u8]) -> Option<Vec<u8>> {
         let meta_crc = crc32c(&out[meta_off..f_off]);
         out[f_off + 12..f_off + 16].copy_from_slice(&meta_crc.to_le_bytes());
     }
+    out[f_off + 36] = family.tag();
+    out[f_off + 37] &= 1;
+    out[f_off + 38] = 0;
+    out[f_off + 39] = 0;
     out[f_off + 40..f_off + 44].copy_from_slice(b"RZSF");
     let fcrc = crc32c(&out[f_off..f_off + 44]);
     out[f_off + 44..f_off + 48].copy_from_slice(&fcrc.to_le_bytes());
@@ -657,7 +660,7 @@ fn patch_trailing_crc_range(buf: &mut [u8], off: u64, len: u32) {
 }
 
 fn patch_fts_inner_block_crcs(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mut patched = patch_seg_envelope_crcs(bytes, IndexSegmentFamily::Fulltext)?;
     let mem = rizzdb_core::MemoryManager::unlimited();
     let cols = vec![ColumnId::new(1), ColumnId::new(2)];
     let vfs = SimVfs::new(1);
@@ -832,7 +835,7 @@ pub fn fuzz_fts_bytes(data: &[u8]) {
     let _ = try_decode_fts_seg(data);
     if let Some(patched) = patch_fts_inner_block_crcs(data) {
         let _ = try_decode_fts_seg(&patched);
-    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
+    } else if let Some(patched) = patch_seg_envelope_crcs(data, IndexSegmentFamily::Fulltext) {
         let _ = try_decode_fts_seg(&patched);
     }
 }
@@ -881,7 +884,7 @@ fn exercise_jbm_segment(reader: Arc<JsonBitmapSegmentReader>) {
 }
 
 fn patch_jbm_inner_block_crcs(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mut patched = patch_seg_envelope_crcs(bytes, IndexSegmentFamily::JsonBitmap)?;
     let mem = rizzdb_core::MemoryManager::unlimited();
     let vfs = SimVfs::new(1);
     let name = file_name(FileId(1), FileKind::IndexSegment);
@@ -960,13 +963,13 @@ pub fn fuzz_jbm_bytes(data: &[u8]) {
     let _ = try_decode_jbm_seg(data);
     if let Some(patched) = patch_jbm_inner_block_crcs(data) {
         let _ = try_decode_jbm_seg(&patched);
-    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
+    } else if let Some(patched) = patch_seg_envelope_crcs(data, IndexSegmentFamily::JsonBitmap) {
         let _ = try_decode_jbm_seg(&patched);
     }
 }
 
 fn patch_idx_inner_block_crcs(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> Option<Vec<u8>> {
-    let mut patched = patch_seg_envelope_crcs(bytes)?;
+    let mut patched = patch_seg_envelope_crcs(bytes, IndexSegmentFamily::Bitmap)?;
     let mem = rizzdb_core::MemoryManager::unlimited();
     let vfs = SimVfs::new(1);
     let name = file_name(FileId(1), FileKind::IndexSegment);
@@ -1137,7 +1140,7 @@ pub fn fuzz_idx_bytes(data: &[u8]) {
     let _ = try_decode_bitmap_seg(data, &expects);
     if let Some(patched) = patch_idx_inner_block_crcs(data, &expects) {
         let _ = try_decode_bitmap_seg(&patched, &expects);
-    } else if let Some(patched) = patch_seg_envelope_crcs(data) {
+    } else if let Some(patched) = patch_seg_envelope_crcs(data, IndexSegmentFamily::Bitmap) {
         let _ = try_decode_bitmap_seg(&patched, &expects);
     }
 }

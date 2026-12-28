@@ -12,7 +12,7 @@
 //!             position_count: u8 | position_count × PositionMeta
 //! [eof-48..eof] 48-byte footer:
 //!             meta_offset: u64 | meta_len: u32 | meta_crc: u32 | row_count: u64
-//!             max_ts: u64 | block_count: u32 | reserved: u32 | "RZSF" | footer_crc: u32
+//!             max_ts: u64 | block_count: u32 | flags: [u8; 4] | "RZSF" | footer_crc: u32
 //! ```
 //!
 //! Opening a segment reads only the 48-byte footer and the metadata section (no data blocks are
@@ -726,13 +726,13 @@ impl BitmapSegmentWriter {
             &self.positions,
         )?;
         self.seg.finish(
+            IndexSegmentFamily::Bitmap,
             &meta_bytes,
             is_base,
             min_ts,
             max_ts,
             row_count,
             self.total_blocks,
-            [0u8; 4],
         )
     }
 }
@@ -817,26 +817,20 @@ impl BitmapSegmentReader {
         cache: Arc<dyn SegmentCache>,
         evict_on_drop: bool,
     ) -> Result<Self> {
-        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg, cache.as_ref())?;
+        let (opened, meta_bytes, _raw_meta_guard) =
+            open_segment(vfs, seg, IndexSegmentFamily::Bitmap, cache.as_ref())?;
         let memory = cache.memory();
         let meta = decode_meta(
             &opened.name,
             &meta_bytes,
             opened.data_start,
             opened.footer.meta_offset,
+            expect.def.id,
+            expect.def.table,
+            seg.is_base,
             &memory,
         )?;
 
-        // Cross-check metadata against footer, manifest ref, and catalog definition.
-        if meta.index != expect.def.id || meta.table != expect.def.table {
-            return Err(corrupted(
-                &opened.name,
-                format!(
-                    "index/table ({:?}, {:?}) differs from expected ({:?}, {:?})",
-                    meta.index, meta.table, expect.def.id, expect.def.table
-                ),
-            ));
-        }
         let counted_blocks: usize = meta
             .positions
             .iter()
@@ -848,6 +842,7 @@ impl BitmapSegmentReader {
             .sum();
         verify_seg_ref_matches(
             &opened.name,
+            IndexSegmentFamily::Bitmap,
             meta.is_base,
             meta.min_ts,
             meta.max_ts,
@@ -1519,11 +1514,15 @@ fn put_block_dir(file: &str, w: &mut Writer, dir: &[BlockIndexEntry]) -> Result<
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_meta(
     file: &str,
     bytes: &[u8],
     data_start: u64,
     data_end: u64,
+    expected_index: IndexId,
+    expected_table: TableId,
+    expected_is_base: bool,
     memory: &Arc<MemoryManager>,
 ) -> Result<BitmapSegmentMeta> {
     let mut r = Reader::new(bytes);
@@ -1532,6 +1531,9 @@ fn decode_meta(
         file,
         &[FORMAT_VERSION_V1, FORMAT_VERSION],
         IndexSegmentFamily::Bitmap,
+        expected_index,
+        expected_table,
+        expected_is_base,
     )?;
     let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut r, file)?;
     let mut meta_guard = MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);

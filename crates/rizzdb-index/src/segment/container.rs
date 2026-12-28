@@ -42,6 +42,17 @@ pub const FOOTER_LEN: usize = 48;
 /// 4-byte footer magic at bytes `40..44` of every `.seg` trailer.
 pub const FOOTER_MAGIC: [u8; 4] = *b"RZSF";
 
+/// Exact byte length of the common metadata header encoded by [`put_seg_meta_header`].
+pub const SEG_META_HEADER_LEN: usize = 12;
+
+/// Exact byte length of the common timestamp/row-count range encoded by [`put_seg_meta_ts_range`].
+pub const SEG_META_TS_RANGE_LEN: usize = 32;
+
+const _: () = assert!(FOOTER_LEN == rizzdb_wire::seg::SEG_FOOTER_LEN);
+const _: () = assert!(FOOTER_MAGIC[0] == b'R' && FOOTER_MAGIC[1] == b'Z');
+const _: () = assert!(SEG_META_HEADER_LEN == 1 + 1 + 1 + 1 + 4 + 4);
+const _: () = assert!(SEG_META_TS_RANGE_LEN == 8 + 8 + 8 + 8);
+
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[inline]
@@ -58,7 +69,19 @@ pub(crate) fn decode_err<E: std::fmt::Display>(file: &str, e: E) -> Error {
     corrupted(file, e.to_string())
 }
 
+/// Builds the canonical 4-byte `.seg` footer flags: `[family_tag, is_base, 0, 0]` (`ADR-0053`).
+#[inline]
+pub(crate) const fn seg_footer_flags(
+    family: rizzdb_log::manifest::IndexSegmentFamily,
+    is_base: bool,
+) -> [u8; 4] {
+    [family.tag(), is_base as u8, 0, 0]
+}
+
 /// Buffered sequential writer for an immutable `.seg` container file.
+///
+/// Mirrors `RunWriter`/`FileWriter`/`BlobWriter`/`WalWriter`: any failed VFS append or sync
+/// poisons the writer so no partially-written segment can ever be finalized (`ADR-0053`).
 pub(crate) struct SegWriter {
     file: Box<dyn VfsFile>,
     file_id: FileId,
@@ -67,6 +90,7 @@ pub(crate) struct SegWriter {
     buf_len: usize,
     written: u64,
     sync_on_finish: bool,
+    poisoned: bool,
 }
 
 impl SegWriter {
@@ -82,6 +106,7 @@ impl SegWriter {
             buf_len: 0,
             written: 0,
             sync_on_finish,
+            poisoned: false,
         };
         w.write_bytes(&FileKind::IndexSegment.magic())?;
         Ok(w)
@@ -102,26 +127,48 @@ impl SegWriter {
         self.written
     }
 
+    #[inline]
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(io_err(
+                &self.name,
+                "segment writer poisoned after an earlier write error",
+            ));
+        }
+        Ok(())
+    }
+
+    fn append_raw(&mut self, data: &[u8]) -> Result<()> {
+        if let Err(e) = self.file.append(data) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Appends `data` through the 64 KiB sequential write buffer.
     pub(crate) fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.check_poisoned()?;
+        let next_written = self.written.checked_add(data.len() as u64).ok_or_else(|| {
+            self.poisoned = true;
+            io_err(&self.name, "segment file length overflow")
+        })?;
         if self.buf_len + data.len() > WRITE_BUFFER_BYTES {
             self.flush_buf()?;
         }
         if data.len() >= WRITE_BUFFER_BYTES {
-            self.file.append(data)?;
+            self.append_raw(data)?;
         } else {
             self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
             self.buf_len += data.len();
         }
-        self.written = self
-            .written
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| io_err(&self.name, "segment file length overflow"))?;
+        self.written = next_written;
         Ok(())
     }
 
     /// Appends `payload` followed by its 4-byte LE CRC-32C and returns `(offset, payload_len)`.
     pub(crate) fn write_crc_block(&mut self, payload: &[u8]) -> Result<(u64, u32)> {
+        self.check_poisoned()?;
         let len = u32::try_from(payload.len())
             .map_err(|_| io_err(&self.name, "segment block payload exceeds u32"))?;
         let offset = self.written;
@@ -132,8 +179,13 @@ impl SegWriter {
     }
 
     fn flush_buf(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         if self.buf_len > 0 {
-            self.file.append(&self.buf[..self.buf_len])?;
+            let n = self.buf_len;
+            if let Err(e) = self.file.append(&self.buf[..n]) {
+                self.poisoned = true;
+                return Err(e);
+            }
             self.buf_len = 0;
         }
         Ok(())
@@ -144,20 +196,22 @@ impl SegWriter {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish(
         mut self,
+        family: rizzdb_log::manifest::IndexSegmentFamily,
         meta_bytes: &[u8],
         is_base: bool,
         min_ts: Timestamp,
         max_ts: Timestamp,
         row_count: u64,
         block_count: u32,
-        footer_flags: [u8; 4],
     ) -> Result<IndexSegmentRef> {
+        self.check_poisoned()?;
         let meta_offset = self.written;
         let meta_len = u32::try_from(meta_bytes.len())
             .map_err(|_| io_err(&self.name, "segment metadata exceeds u32"))?;
         let meta_crc = crc32c(meta_bytes);
         self.write_bytes(meta_bytes)?;
 
+        let footer_flags = seg_footer_flags(family, is_base);
         let mut footer = [0u8; FOOTER_LEN];
         footer[0..8].copy_from_slice(&meta_offset.to_le_bytes());
         footer[8..12].copy_from_slice(&meta_len.to_le_bytes());
@@ -172,8 +226,11 @@ impl SegWriter {
         self.write_bytes(&footer)?;
 
         self.flush_buf()?;
-        if self.sync_on_finish {
-            self.file.sync()?;
+        if self.sync_on_finish
+            && let Err(e) = self.file.sync()
+        {
+            self.poisoned = true;
+            return Err(e);
         }
 
         Ok(IndexSegmentRef {
@@ -231,15 +288,16 @@ pub(crate) struct OpenedSegment {
 }
 
 /// Opens `<seg.file.id>.seg`, verifies file length, header magic, 48-byte `RZSF` footer + CRC,
-/// manifest `footer_crc`, and metadata bounds + CRC, returning the pooled [`OpenedSegment`] and
-/// validated metadata payload bytes.
+/// manifest `footer_crc`, family/base `footer.flags`, and metadata bounds + CRC, returning the
+/// pooled [`OpenedSegment`] and validated metadata payload bytes.
 pub(crate) fn open_segment(
     vfs: &dyn Vfs,
     seg: &IndexSegmentRef,
+    expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     cache: &dyn SegmentCache,
 ) -> Result<(OpenedSegment, Vec<u8>, rizzdb_core::MemoryGuard)> {
     let (file, name, data_start, footer, meta_bytes, raw_meta_guard) =
-        validate_segment_envelope(vfs, seg, &cache.memory())?;
+        validate_segment_envelope(vfs, seg, expected_family, &cache.memory())?;
     let seg_file = SegmentFile::from_open(cache, seg.file.id, seg.file.len, file);
     Ok((
         OpenedSegment {
@@ -258,6 +316,7 @@ pub(crate) fn open_segment(
 fn validate_segment_envelope(
     vfs: &dyn Vfs,
     seg: &IndexSegmentRef,
+    expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     memory: &std::sync::Arc<MemoryManager>,
 ) -> Result<(
     Box<dyn rizzdb_log::VfsReadFile>,
@@ -309,6 +368,20 @@ fn validate_segment_envelope(
     let block_count = wire_footer.block_count.get();
     let flags = wire_footer.flags;
 
+    let expected_flags = seg_footer_flags(expected_family, seg.is_base);
+    if flags != expected_flags {
+        return Err(corrupted(
+            &name,
+            format!("unexpected segment footer flags {flags:?}, expected {expected_flags:?}"),
+        ));
+    }
+    if row_count != seg.row_count || max_ts != seg.max_ts {
+        return Err(corrupted(
+            &name,
+            "segment footer summary differs from manifest",
+        ));
+    }
+
     if meta_offset < magic_len
         || meta_offset
             .checked_add(u64::from(meta_len))
@@ -339,8 +412,8 @@ fn validate_segment_envelope(
 }
 
 /// Validates a `.seg` file's full container envelope (length, header magic, 48-byte `RZSF`
-/// footer, footer CRC, manifest `footer_crc`, and metadata bounds + CRC) without decoding
-/// family-specific payloads or touching `FilePool` (`ADR-0083`, `ADR-0101`).
+/// footer, footer CRC, manifest `footer_crc`, family/base `footer.flags`, and metadata bounds +
+/// CRC) without decoding family-specific payloads or touching `FilePool` (`ADR-0083`, `ADR-0101`).
 ///
 /// # Errors
 ///
@@ -349,9 +422,10 @@ fn validate_segment_envelope(
 pub fn verify_segment_envelope(
     vfs: &dyn Vfs,
     seg: &IndexSegmentRef,
+    expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     cache: &dyn SegmentCache,
 ) -> Result<u64> {
-    let _ = validate_segment_envelope(vfs, seg, &cache.memory())?;
+    let _ = validate_segment_envelope(vfs, seg, expected_family, &cache.memory())?;
     Ok(seg.file.len)
 }
 
@@ -816,12 +890,17 @@ pub(crate) fn put_seg_meta_header(
 }
 
 /// Decodes and validates the common metadata header `(version, family, is_base, flags==0, index,
-/// table)` against `allowed_versions` and `expected_family`.
+/// table)` against `allowed_versions`, `expected_family`, `expected_is_base`, and expected
+/// `(IndexId, TableId)` (`ADR-0053`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn get_seg_meta_header(
     r: &mut Reader<'_>,
     file: &str,
     allowed_versions: &[u8],
     expected_family: rizzdb_log::manifest::IndexSegmentFamily,
+    expected_index: rizzdb_core::IndexId,
+    expected_table: rizzdb_core::TableId,
+    expected_is_base: bool,
 ) -> Result<(u8, bool, rizzdb_core::IndexId, rizzdb_core::TableId)> {
     let version = r.u8().map_err(|e| decode_err(file, e))?;
     if !allowed_versions.contains(&version) {
@@ -845,6 +924,12 @@ pub(crate) fn get_seg_meta_header(
         1 => true,
         other => return Err(corrupted(file, format!("invalid is_base flag {other}"))),
     };
+    if is_base != expected_is_base {
+        return Err(corrupted(
+            file,
+            format!("segment is_base {is_base} differs from expected {expected_is_base}"),
+        ));
+    }
     let flags = r.u8().map_err(|e| decode_err(file, e))?;
     if flags != 0 {
         return Err(corrupted(
@@ -854,6 +939,14 @@ pub(crate) fn get_seg_meta_header(
     }
     let index = rizzdb_core::IndexId::new(r.u32().map_err(|e| decode_err(file, e))?);
     let table = rizzdb_core::TableId::new(r.u32().map_err(|e| decode_err(file, e))?);
+    if index != expected_index || table != expected_table {
+        return Err(corrupted(
+            file,
+            format!(
+                "index/table ({index:?}, {table:?}) differs from expected ({expected_index:?}, {expected_table:?})"
+            ),
+        ));
+    }
     Ok((version, is_base, index, table))
 }
 
@@ -871,7 +964,8 @@ pub(crate) fn put_seg_meta_ts_range(
     w.u64(row_count);
 }
 
-/// Decodes and validates `(min_ts, max_ts, lower_ts, row_count)` (`min_ts <= max_ts`).
+/// Decodes and validates `(min_ts, max_ts, lower_ts, row_count)` (`min_ts <= max_ts` and
+/// `lower_ts <= max_ts`).
 pub(crate) fn get_seg_meta_ts_range(
     r: &mut Reader<'_>,
     file: &str,
@@ -882,6 +976,9 @@ pub(crate) fn get_seg_meta_ts_range(
     let row_count = r.u64().map_err(|e| decode_err(file, e))?;
     if min_ts > max_ts {
         return Err(corrupted(file, "min_ts > max_ts in segment metadata"));
+    }
+    if lower_ts > max_ts {
+        return Err(corrupted(file, "lower_ts > max_ts in segment metadata"));
     }
     Ok((min_ts, max_ts, lower_ts, row_count))
 }
@@ -907,6 +1004,7 @@ pub(crate) fn put_key_block_dir<E>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_seg_ref_matches(
     file: &str,
+    expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     meta_is_base: bool,
     meta_min_ts: Timestamp,
     meta_max_ts: Timestamp,
@@ -921,6 +1019,7 @@ pub(crate) fn verify_seg_ref_matches(
         || meta_row_count != seg.row_count
         || meta_max_ts != footer.max_ts
         || meta_row_count != footer.row_count
+        || footer.flags != seg_footer_flags(expected_family, seg.is_base)
     {
         return Err(corrupted(file, "metadata disagrees with footer/manifest"));
     }

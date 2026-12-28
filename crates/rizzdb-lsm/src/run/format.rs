@@ -8,7 +8,7 @@ use rizzdb_log::files::HEADER_LEN;
 use rizzdb_log::manifest::RunRef;
 
 /// Length of the run header: the envelope plus `tree`, `format`, padding, `table`, `index`
-/// and padding (32 bytes).
+/// and `header_crc` (32 bytes).
 pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 /// Length of the run footer.
 pub const FOOTER_LEN: usize = 64;
@@ -19,9 +19,9 @@ pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
 /// Format byte of a delta-encoded (tuple-prefix + zigzag owner/ts delta + LZ4) key/index run
 /// (ADR-0014 amendment).
 pub const ENTRIES_DELTA_FORMAT: u8 = 4;
-/// Non-zero CRC32C stored in bytes 28..32 of a Format-4 run header so single-bit flips between
-/// Format-4 (`0b100`) and legacy Format-0 (`0b000`) are always rejected at open.
-pub fn format4_header_crc(prefix: &[u8]) -> [u8; 4] {
+/// Non-zero CRC-32C stored in bytes `28..32` of every `.run` header (Formats 0, 2, 3, and 4;
+/// `ADR-0053`) so any single-bit flip in the 32-byte header is rejected at open.
+pub fn run_header_crc(prefix: &[u8]) -> [u8; 4] {
     let crc = crate::sum::crc32c(prefix);
     (if crc == 0 { 1 } else { crc }).to_le_bytes()
 }

@@ -158,10 +158,23 @@ impl EngineInner {
         &self,
         live: &crate::bitmap_segments::LiveBitmapIndex,
     ) -> std::result::Result<(), String> {
-        let snap = live
-            .load_snapshot()
-            .ok_or_else(|| "the index is not attached".to_owned())?;
-        let ts = snap.upper;
+        // Pin a GC-safe snapshot before loading the index snapshot so background GC cannot reclaim
+        // row versions when non-indexed updates advance `version_horizon` past `snap.upper`.
+        let (_pin, snap) = loop {
+            let pin = crate::SnapshotRegistry::pin_current(
+                &self.snapshots.registry,
+                &self.commit.visible_ts,
+                crate::PinKind::Maintenance(crate::MaintenancePurpose::Verify),
+                &*self.config.clock,
+            );
+            let snap = live
+                .load_snapshot()
+                .ok_or_else(|| "the index is not attached".to_owned())?;
+            if snap.upper <= pin.ts() {
+                break (pin, snap);
+            }
+        };
+        let ts = _pin.ts();
         let catalog = self.catalog_snapshot();
         let ver = catalog.catalog.latest_catalog_version();
         let table_def = catalog

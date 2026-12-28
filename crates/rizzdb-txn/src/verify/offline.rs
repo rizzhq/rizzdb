@@ -710,7 +710,7 @@ pub(super) fn verify_index_segment_on_vfs(
                 ),
             }),
         },
-        (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg, uncached.as_ref()),
+        (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg, family, uncached.as_ref()),
     };
 
     match res {
@@ -732,9 +732,10 @@ pub(super) fn verify_index_segment_on_vfs(
 pub(super) fn verify_seg_envelope_only_on_vfs(
     vfs: &dyn Vfs,
     seg: &rizzdb_log::manifest::IndexSegmentRef,
+    family: IndexSegmentFamily,
     cache: &dyn rizzdb_index::segment::cache::SegmentCache,
 ) -> Result<u64> {
-    verify_segment_envelope(vfs, seg, cache)
+    verify_segment_envelope(vfs, seg, family, cache)
 }
 
 pub(super) fn verify_blob_file_on_vfs(

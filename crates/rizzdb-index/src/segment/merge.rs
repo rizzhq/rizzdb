@@ -90,7 +90,13 @@ pub fn flush_delta_to_segment(
 ) -> Result<IndexSegmentRef> {
     let mut writer =
         BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
-    let lower_ts = prev_lower_ts.max(version_horizon);
+    let min_ts = if as_base {
+        Timestamp::ZERO
+    } else {
+        delta.min_ts.unwrap_or(delta.max_ts)
+    };
+    let max_ts = delta.max_ts;
+    let lower_ts = prev_lower_ts.max(version_horizon).min(max_ts);
 
     for (p, pos) in delta.positions.iter().enumerate() {
         writer.begin_stream(p, Polarity::Add)?;
@@ -122,12 +128,6 @@ pub fn flush_delta_to_segment(
     } else {
         Candidates::from_pbitmap(&delta.live_del)
     };
-    let min_ts = if as_base {
-        Timestamp::ZERO
-    } else {
-        delta.min_ts.unwrap_or(delta.max_ts)
-    };
-    let max_ts = delta.max_ts;
     let row_count = if as_base {
         live_ins.len()
     } else {
@@ -149,7 +149,7 @@ pub fn flush_delta_to_segment(
 ///   exact abelian delta composition (`add = (a1 \ d2) | (a2 \ d1)`, `del = (d1 \ a2) | (d2 \ a1)`).
 ///
 /// In both modes, `dirty_by_ts` entries with `ts <= version_horizon` are pruned and `lower_ts`
-/// advances to `max(max_input_lower_ts, version_horizon)`.
+/// advances to `min(max(max_input_lower_ts, version_horizon), max_ts)`.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_bitmap_segments(
     vfs: &dyn Vfs,
@@ -176,14 +176,6 @@ pub fn merge_bitmap_segments(
         BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
 
     // Compute output timestamps, lower bound, and live_ins / live_del.
-    let mut lower_ts = version_horizon;
-    if let Some(b) = base {
-        lower_ts = lower_ts.max(b.meta().lower_ts);
-    }
-    for d in deltas {
-        lower_ts = lower_ts.max(d.meta().lower_ts);
-    }
-
     let min_ts = if as_base {
         Timestamp::ZERO
     } else {
@@ -194,6 +186,14 @@ pub fn merge_bitmap_segments(
         .map(|d| d.meta().max_ts)
         .or_else(|| base.map(|b| b.meta().max_ts))
         .unwrap_or(Timestamp::ZERO);
+    let mut lower_ts = version_horizon;
+    if let Some(b) = base {
+        lower_ts = lower_ts.max(b.meta().lower_ts);
+    }
+    for d in deltas {
+        lower_ts = lower_ts.max(d.meta().lower_ts);
+    }
+    lower_ts = lower_ts.min(max_ts);
 
     let (live_ins, live_del) = if as_base {
         let mut live = base.map(|b| b.meta().live_ins.clone()).unwrap_or_default();

@@ -13,7 +13,10 @@ use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
 use crate::fts::{decode_uvarint, decode_uvarint64};
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
-use crate::segment::container::open_segment;
+use crate::segment::container::{
+    SEG_META_HEADER_LEN, SEG_META_TS_RANGE_LEN, get_seg_meta_header, get_seg_meta_ts_range,
+    open_segment, verify_seg_ref_matches,
+};
 
 use super::super::{
     DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, PositionList64, PostingList64,
@@ -21,9 +24,9 @@ use super::super::{
 };
 use super::{
     DocLenBlockRef, FLAG_ALL_SINGLETON, FLAG_HAS_TITLE, FLAG_TITLE_SAME_AS_ALL,
-    FLAG_TITLE_SINGLETON, FtsAllRef, FtsDictEntry, FtsSegmentExpect, FtsSegmentMeta,
-    FtsSparseBlockRef, FtsTitleRef, PART_DICT_BLOCK, PART_DOC_LENS, PART_POSITIONS, PART_POSTING,
-    corrupted,
+    FLAG_TITLE_SINGLETON, FTS_FORMAT_VERSION, FtsAllRef, FtsDictEntry, FtsSegmentExpect,
+    FtsSegmentMeta, FtsSparseBlockRef, FtsTitleRef, PART_DICT_BLOCK, PART_DOC_LENS, PART_POSITIONS,
+    PART_POSTING, corrupted,
 };
 
 /// Block-cached immutable reader for one full-text `.seg` file (`IndexSegmentFamily::Fulltext`).
@@ -76,45 +79,42 @@ impl FtsSegmentReader {
         expect: &FtsSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg_ref, cache.as_ref())?;
-        if opened.footer.flags[0] != IndexSegmentFamily::Fulltext as u8 {
-            return Err(corrupted(
-                &opened.name,
-                "unexpected segment family in footer",
-            ));
-        }
-        let footer_is_base = opened.footer.flags[1] != 0;
-        if footer_is_base != expect.is_base || footer_is_base != seg_ref.is_base {
-            return Err(corrupted(&opened.name, "segment is_base mismatch"));
-        }
-        if opened.footer.row_count != seg_ref.row_count || opened.footer.max_ts != seg_ref.max_ts {
-            return Err(corrupted(
-                &opened.name,
-                "segment footer summary differs from manifest",
-            ));
-        }
-
+        let (opened, meta_bytes, _raw_meta_guard) =
+            open_segment(vfs, seg_ref, IndexSegmentFamily::Fulltext, cache.as_ref())?;
         let memory = cache.memory();
         let meta_offset = opened.footer.meta_offset;
-        let meta = decode_meta(
+        let (meta, meta_row_count) = decode_meta(
             &opened.name,
             &meta_bytes,
             opened.footer.block_count,
             meta_offset,
+            expect.index,
+            expect.table,
+            expect.is_base,
             &memory,
         )?;
-        if meta.index != expect.index
-            || meta.table != expect.table
-            || meta.columns != expect.columns
-            || meta.is_base != expect.is_base
-            || meta.min_ts != seg_ref.min_ts
-            || meta.max_ts != seg_ref.max_ts
-        {
+        let derived_row_count = if meta.is_base {
+            meta.doc_count_delta.max(0) as u64
+        } else {
+            meta.row_entries
+        };
+        if meta.columns != expect.columns || meta_row_count != derived_row_count {
             return Err(corrupted(
                 &opened.name,
                 "segment metadata identity mismatch",
             ));
         }
+        verify_seg_ref_matches(
+            &opened.name,
+            IndexSegmentFamily::Fulltext,
+            meta.is_base,
+            meta.min_ts,
+            meta.max_ts,
+            meta_row_count,
+            seg_ref,
+            &opened.footer,
+            meta.dict_dir.len(),
+        )?;
 
         Ok(Self {
             file_name: opened.name,
@@ -1039,21 +1039,31 @@ fn decode_dict_dir(
     Ok(dict_dir)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_meta(
     file_name: &str,
     buf: &[u8],
     footer_blocks: u32,
     meta_offset: u64,
+    expected_index: IndexId,
+    expected_table: TableId,
+    expected_is_base: bool,
     memory: &Arc<MemoryManager>,
-) -> Result<FtsSegmentMeta> {
+) -> Result<(FtsSegmentMeta, u64)> {
+    let mut hdr_r = rizzdb_log::codec::Reader::new(buf);
+    let (_version, is_base, index, table) = get_seg_meta_header(
+        &mut hdr_r,
+        file_name,
+        &[FTS_FORMAT_VERSION],
+        IndexSegmentFamily::Fulltext,
+        expected_index,
+        expected_table,
+        expected_is_base,
+    )?;
+    let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut hdr_r, file_name)?;
     let mut cur = FtsBytesCursor::new(file_name, buf);
+    cur.pos = SEG_META_HEADER_LEN + SEG_META_TS_RANGE_LEN;
 
-    let family = cur.u8("truncated meta u8")?;
-    if family != IndexSegmentFamily::Fulltext as u8 {
-        return Err(corrupted(file_name, "meta family mismatch"));
-    }
-    let index = IndexId::new(cur.u32("truncated meta u32")?);
-    let table = TableId::new(cur.u32("truncated meta u32")?);
     let col_count = cur.u32("truncated meta u32")? as usize;
     let mut columns = Vec::with_capacity(col_count.min(buf.len().saturating_sub(cur.pos) / 4));
     for _ in 0..col_count {
@@ -1062,13 +1072,6 @@ fn decode_meta(
             .map_err(|_| corrupted(file_name, "fts column id out of u16 range"))?;
         columns.push(ColumnId::new(c_u16));
     }
-    let is_base = cur.u8("truncated meta u8")? != 0;
-    let min_ts = Timestamp::new(cur.u64("truncated meta u64")?);
-    let max_ts = Timestamp::new(cur.u64("truncated meta u64")?);
-    if min_ts > max_ts {
-        return Err(corrupted(file_name, "fts segment min_ts > max_ts"));
-    }
-    let lower_ts = Timestamp::new(cur.u64("truncated meta u64")?);
     let row_entries = cur.u64("truncated meta u64")?;
     let doc_count_delta = cur.i64("truncated meta u64")?;
     let total_doc_len_delta = cur.i64("truncated meta u64")?;
@@ -1115,25 +1118,28 @@ fn decode_meta(
         ));
     }
 
-    Ok(FtsSegmentMeta {
-        index,
-        table,
-        columns,
-        is_base,
-        min_ts,
-        max_ts,
-        lower_ts,
-        row_entries,
-        doc_count_delta,
-        total_doc_len_delta,
-        vocab_size,
-        global_min_dl,
-        deleted,
-        written_docs,
-        dirty_by_ts,
-        doc_len_dir,
-        dict_dir,
-    })
+    Ok((
+        FtsSegmentMeta {
+            index,
+            table,
+            columns,
+            is_base,
+            min_ts,
+            max_ts,
+            lower_ts,
+            row_entries,
+            doc_count_delta,
+            total_doc_len_delta,
+            vocab_size,
+            global_min_dl,
+            deleted,
+            written_docs,
+            dirty_by_ts,
+            doc_len_dir,
+            dict_dir,
+        },
+        row_count,
+    ))
 }
 
 impl crate::segment::SegmentReader for FtsSegmentReader {

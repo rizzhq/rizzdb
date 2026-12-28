@@ -291,13 +291,13 @@ impl JsonBitmapSegmentWriter {
         let block_count = u32::try_from(total_blocks)
             .map_err(|_| io_err(self.seg.name(), "block count exceeds u32"))?;
         self.seg.finish(
+            IndexSegmentFamily::JsonBitmap,
             &meta_bytes,
             self.is_base,
             self.min_ts,
             self.max_ts,
             row_count,
             block_count,
-            [0u8; 4],
         )
     }
 }
@@ -359,29 +359,27 @@ impl JsonBitmapSegmentReader {
         expect: &JsonSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes, _raw_meta_guard) = open_segment(vfs, seg_ref, cache.as_ref())?;
+        let (opened, meta_bytes, _raw_meta_guard) =
+            open_segment(vfs, seg_ref, IndexSegmentFamily::JsonBitmap, cache.as_ref())?;
         let memory = cache.memory();
         let meta = decode_json_meta(
             &opened.name,
             &meta_bytes,
             opened.data_start,
             opened.footer.meta_offset,
+            expect.index,
+            expect.table,
+            expect.is_base,
             &memory,
         )?;
 
-        if meta.index != expect.index || meta.table != expect.table || meta.column != expect.column
-        {
-            return Err(corrupted(
-                &opened.name,
-                "segment index/table/column mismatch",
-            ));
-        }
-        if meta.is_base != expect.is_base {
-            return Err(corrupted(&opened.name, "segment base flag mismatch"));
+        if meta.column != expect.column {
+            return Err(corrupted(&opened.name, "segment column mismatch"));
         }
         let actual_blocks = meta.add_blocks.len() + meta.del_blocks.len();
         verify_seg_ref_matches(
             &opened.name,
+            IndexSegmentFamily::JsonBitmap,
             meta.is_base,
             meta.min_ts,
             meta.max_ts,

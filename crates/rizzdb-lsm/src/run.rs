@@ -5,7 +5,7 @@
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (32 bytes) | File envelope (`RZRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| 4 bytes 0 |
+//! | Header (32 bytes) | File envelope (`RZRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 4 delta entries; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| `header_crc: u32` |
 //! | Data blocks | consecutive; each `payload ‖ count_and_flags: u32 ‖ crc: u32` with `crc = crc32c(payload ‖ count_and_flags)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`crate::bloom::BloomFilter`] |

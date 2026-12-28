@@ -227,12 +227,8 @@ impl RunWriter {
         header.extend_from_slice(&[0; 2]);
         header.extend_from_slice(&table.get().to_le_bytes());
         header.extend_from_slice(&tree.index_id().to_le_bytes());
-        if format_tag == ENTRIES_DELTA_FORMAT {
-            let crc = super::format::format4_header_crc(&header);
-            header.extend_from_slice(&crc);
-        } else {
-            header.extend_from_slice(&[0; 4]);
-        }
+        let crc = super::format::run_header_crc(&header);
+        header.extend_from_slice(&crc);
         file.append(&header)?;
         Ok(Self {
             file,

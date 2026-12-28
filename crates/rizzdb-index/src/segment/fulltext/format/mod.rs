@@ -31,6 +31,9 @@ const PART_POSITIONS: u32 = 3;
 /// `SegmentCache` part tag for decoded 4,096-doc document-length blocks.
 const PART_DOC_LENS: u32 = 4;
 
+/// Metadata header format version for full-text `.seg` files (`ADR-0053`).
+const FTS_FORMAT_VERSION: u8 = 1;
+
 const FLAG_ALL_SINGLETON: u8 = 1 << 0;
 const FLAG_HAS_TITLE: u8 = 1 << 1;
 const FLAG_TITLE_SAME_AS_ALL: u8 = 1 << 2;
