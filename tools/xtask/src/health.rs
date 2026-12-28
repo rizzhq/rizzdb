@@ -1401,6 +1401,7 @@ struct SubsystemReport {
     prep_findings: usize,
     soundness: Option<f64>,
     design: Option<f64>,
+    reviewed_date: Option<String>,
     reviewed_commit: Option<String>,
     review_doc: Option<String>,
     review_churn_lines: Option<usize>,
@@ -1435,6 +1436,7 @@ struct BaselineEntry {
     mem_bounded: usize,
     soundness: f64,
     design: f64,
+    reviewed_date: String,
     reviewed_commit: String,
     review_doc: String,
 }
@@ -1739,6 +1741,7 @@ fn build_report(
         let base_entry = baseline.as_ref().and_then(|b| b.subsystems.get(sub.slug));
         let soundness = base_entry.map(|e| e.soundness);
         let design = base_entry.map(|e| e.design);
+        let reviewed_date = base_entry.map(|e| e.reviewed_date.clone());
         let reviewed_commit = base_entry.map(|e| e.reviewed_commit.clone());
         let review_doc = base_entry.map(|e| e.review_doc.clone());
         let prep_findings = prep_counts.get(sub.slug).copied().unwrap_or(0);
@@ -1813,6 +1816,7 @@ fn build_report(
             prep_findings,
             soundness,
             design,
+            reviewed_date,
             reviewed_commit,
             review_doc,
             review_churn_lines,
@@ -1854,11 +1858,14 @@ fn fmt_status_cell(r: &SubsystemReport) -> String {
     }
 }
 
-fn review_link_from_project_doc(commit: &str, review_doc: &str) -> String {
+fn review_link_from_project_doc(date: Option<&str>, commit: &str, review_doc: &str) -> String {
     let rel = review_doc
         .strip_prefix("docs/")
         .map_or_else(|| review_doc.to_owned(), |rest| format!("../{rest}"));
-    format!("[`{commit}`]({rel})")
+    match date {
+        Some(d) => format!("[{d} (`{commit}`)]({rel})"),
+        None => format!("[`{commit}`]({rel})"),
+    }
 }
 
 fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, String> {
@@ -1895,20 +1902,21 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
     }
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS / MemBnd | Oracle gaps | Det-Struct | Sound | Design | Prep | Churn | Status |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS / MemBnd | Oracle gaps | Det-Struct | Sound | Design | Prep | Reviewed | Churn | Status |"
     );
     let _ = writeln!(
         out,
-        "| --- | ---: | :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :--- |"
+        "| --- | ---: | :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | :---: | ---: | :--- |"
     );
     for r in &rows {
         let max_name = Path::new(&r.max_file_rel)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("-");
+        let reviewed_cell = r.reviewed_date.as_deref().unwrap_or("—");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | {} | {} | {} | {} | {} |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | {} | {} | {} | {} | {} | {} |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -1929,6 +1937,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
             fmt_score_opt(r.soundness),
             fmt_score_opt(r.design),
             r.prep_findings,
+            reviewed_cell,
             fmt_churn(r),
             fmt_status_cell(r),
         );
@@ -1946,7 +1955,7 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         let tot_prep: usize = rows.iter().map(|r| r.prep_findings).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{} / {}** | **{}** | — | — | — | **{}** | — | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{} / {}** | **{}** | — | — | — | **{}** | — | — | — |",
             CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
@@ -1981,9 +1990,13 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
                 let pct = r.review_churn_pct.unwrap_or(0.0);
                 let lines = r.review_churn_lines.unwrap_or(0);
                 let commit = r.reviewed_commit.as_deref().unwrap_or("—");
+                let date_part = r
+                    .reviewed_date
+                    .as_deref()
+                    .map_or_else(String::new, |d| format!(", last reviewed {d}"));
                 let _ = writeln!(
                     out,
-                    "- `{}` ({}): **{pct:.1}%** churn ({} lines) since `{}` (Soundness {}, Design {})",
+                    "- `{}` ({}): **{pct:.1}%** churn ({} lines) since `{}` (Soundness {}, Design {}{date_part})",
                     r.slug,
                     r.title,
                     fmt_commas(lines),
@@ -2026,9 +2039,13 @@ fn format_markdown(report: &FullReport, filter: Option<&str>) -> Result<String, 
         }
     } else if let Some(r) = rows.first() {
         if let (Some(commit), Some(doc)) = (r.reviewed_commit.as_deref(), r.review_doc.as_deref()) {
+            let date_prefix = r
+                .reviewed_date
+                .as_deref()
+                .map_or_else(String::new, |d| format!("{d} "));
             let _ = writeln!(
                 out,
-                "\n#### Independent Review Anchor for `{}`\n- Last review: `{commit}` (`{doc}`), Soundness {}, Design {}, Churn: {}",
+                "\n#### Independent Review Anchor for `{}`\n- Last review: {date_prefix}`{commit}` (`{doc}`), Soundness {}, Design {}, Churn: {}",
                 r.slug,
                 fmt_score_opt(r.soundness),
                 fmt_score_opt(r.design),
@@ -2078,8 +2095,13 @@ fn format_health_doc_section(report: &FullReport) -> String {
     );
     for r in &report.subsystems {
         let rev_cell = match (r.reviewed_commit.as_deref(), r.review_doc.as_deref()) {
-            (Some(commit), Some(doc)) => review_link_from_project_doc(commit, doc),
-            (Some(commit), None) => format!("`{commit}`"),
+            (Some(commit), Some(doc)) => {
+                review_link_from_project_doc(r.reviewed_date.as_deref(), commit, doc)
+            }
+            (Some(commit), None) => match r.reviewed_date.as_deref() {
+                Some(d) => format!("{d} (`{commit}`)"),
+                None => format!("`{commit}`"),
+            },
             _ => "—".to_owned(),
         };
         let _ = writeln!(
@@ -2180,6 +2202,7 @@ fn format_json(report: &FullReport) -> Result<String, String> {
                 "prep_findings": r.prep_findings,
                 "soundness": r.soundness,
                 "design": r.design,
+                "reviewed_date": r.reviewed_date,
                 "reviewed_commit": r.reviewed_commit,
                 "review_doc": r.review_doc,
                 "review_churn_lines": r.review_churn_lines,
@@ -2272,6 +2295,16 @@ fn parse_baseline_str(
     Ok(s.to_owned())
 }
 
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
 fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
     let parsed: JsonValue =
         serde_json::from_str(raw).map_err(|e| format!("parse {BASELINE_REL_PATH}: {e}"))?;
@@ -2311,6 +2344,12 @@ fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
         let mem_bounded = parse_baseline_usize(obj, slug, "mem_bounded")?;
         let soundness = parse_baseline_score(obj, slug, "soundness", 1.0, 10.0)?;
         let design = parse_baseline_score(obj, slug, "design", 1.0, 10.0)?;
+        let reviewed_date = parse_baseline_str(obj, slug, "reviewed_date")?;
+        if !is_iso_date(&reviewed_date) {
+            return Err(format!(
+                "{BASELINE_REL_PATH}: `{slug}` `reviewed_date` ({reviewed_date:?}) must be YYYY-MM-DD"
+            ));
+        }
         let reviewed_commit = parse_baseline_str(obj, slug, "reviewed_commit")?;
         if !(7..=40).contains(&reviewed_commit.len())
             || !reviewed_commit.bytes().all(|b| b.is_ascii_hexdigit())
@@ -2329,6 +2368,7 @@ fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
                 mem_bounded,
                 soundness,
                 design,
+                reviewed_date,
                 reviewed_commit,
                 review_doc,
             },
@@ -2346,7 +2386,7 @@ fn format_baseline(report: &FullReport, existing: &BaselineFile) -> Result<Strin
     for r in &report.subsystems {
         let prev = existing.subsystems.get(r.slug).ok_or_else(|| {
             format!(
-                "{BASELINE_REL_PATH}: missing review metadata for `{}` — seed soundness/design/reviewed_commit/review_doc before running --update-baseline",
+                "{BASELINE_REL_PATH}: missing review metadata for `{}` — seed soundness/design/reviewed_date/reviewed_commit/review_doc before running --update-baseline",
                 r.slug
             )
         })?;
@@ -2360,6 +2400,7 @@ fn format_baseline(report: &FullReport, existing: &BaselineFile) -> Result<Strin
                 "mem_bounded": r.mem_bounded,
                 "review_doc": prev.review_doc,
                 "reviewed_commit": prev.reviewed_commit,
+                "reviewed_date": prev.reviewed_date,
                 "soundness": prev.soundness,
             }),
         );
@@ -2774,6 +2815,7 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
                 prep_findings: 0,
                 soundness: Some(7.0),
                 design: Some(7.5),
+                reviewed_date: Some("2026-12-28".to_owned()),
                 reviewed_commit: Some("2cd1fc2".to_owned()),
                 review_doc: Some("docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned()),
                 review_churn_lines: None,
@@ -2801,6 +2843,7 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
                 mem_bounded: 5,
                 soundness: 7.0,
                 design: 7.5,
+                reviewed_date: "2026-12-28".to_owned(),
                 reviewed_commit: "2cd1fc2".to_owned(),
                 review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
             },
@@ -2827,9 +2870,18 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
                 mem_bounded: 5,
                 soundness: 7.0,
                 design: 7.5,
+                reviewed_date: "2026-12-28".to_owned(),
                 reviewed_commit: "2cd1fc2".to_owned(),
                 review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
             }
+        );
+
+        let rendered = format_health_doc_section(&base_report);
+        assert!(
+            rendered.contains(
+                "[2026-12-28 (`2cd1fc2`)](../records/reviews/2026-12-28-blind-reaudit.md)"
+            ),
+            "rendered={rendered}"
         );
 
         // Improvement and exact -0.2 tolerance boundary pass.
@@ -2874,13 +2926,20 @@ pub fn step_alpha(a: usize, b: usize, c: usize) -> usize {
           "subsystems": {
             "core": {
               "big_files": 0, "det_struct": 7.0, "direct_vfs_handles": 0, "mem_bounded": 0,
-              "soundness": 7.0, "design": 7.0, "reviewed_commit": "not-hex!",
+              "soundness": 7.0, "design": 7.0, "reviewed_date": "2026-12-26",
+              "reviewed_commit": "not-hex!",
               "review_doc": "docs/records/reviews/2026-12-26-bars-reaudit.md"
             }
           }
         }"#;
         let err = parse_baseline(bad_commit).unwrap_err();
         assert!(err.contains("reviewed_commit"), "err={err}");
+
+        let bad_date = bad_commit
+            .replace("not-hex!", "7f7b426")
+            .replace("2026-12-26", "12/26/2026");
+        let err = parse_baseline(&bad_date).unwrap_err();
+        assert!(err.contains("reviewed_date"), "err={err}");
 
         let bad_score = bad_commit
             .replace("not-hex!", "7f7b426")
